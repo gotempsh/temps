@@ -118,6 +118,13 @@ impl Drop for Api {
 impl Api {
     /// `None` (the test skips) only when no container runtime is available.
     async fn start() -> Option<Self> {
+        Self::start_with(|_| {}).await
+    }
+
+    /// [`Api::start`], with `configure` applied to the app state first.
+    async fn start_with(
+        configure: impl FnOnce(&mut crate::handlers::types::AppState),
+    ) -> Option<Self> {
         let test_db = match TestDatabase::with_migrations().await {
             Ok(test_db) => test_db,
             Err(error)
@@ -133,9 +140,9 @@ impl Api {
             std::env::temp_dir().join(format!("upload_request_access_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).expect("create temp dir");
         let mut state = create_test_app_state_for_http(db.clone(), temp_dir.clone()).await;
-        Arc::get_mut(&mut state)
-            .expect("test app state is not shared yet")
-            .project_access_checker = Some(Arc::new(ProjectRoles));
+        let state_mut = Arc::get_mut(&mut state).expect("test app state is not shared yet");
+        state_mut.project_access_checker = Some(Arc::new(ProjectRoles));
+        configure(state_mut);
 
         let project = projects::ActiveModel {
             name: Set("Upload project".to_string()),
@@ -556,4 +563,234 @@ async fn an_upload_dropped_while_planning_is_still_settled() {
         state, "failed",
         "a deployment whose upload was dropped mid-planning was left {state}"
     );
+}
+
+/// The deployment the upload under `upload_request_id` committed.
+async fn uploaded_deployment(api: &Api, upload_request_id: &str) -> deployments::Model {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    deployments::Entity::find()
+        .filter(deployments::Column::UploadRequestId.eq(upload_request_id))
+        .one(api.state.db.as_ref())
+        .await
+        .expect("read the upload's deployment")
+        .expect("the upload's deployment is committed")
+}
+
+/// The statuses of `deployment_id`'s job rows.
+async fn job_statuses(api: &Api, deployment_id: i32) -> Vec<temps_entities::types::JobStatus> {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    temps_entities::deployment_jobs::Entity::find()
+        .filter(temps_entities::deployment_jobs::Column::DeploymentId.eq(deployment_id))
+        .all(api.state.db.as_ref())
+        .await
+        .expect("read the deployment's jobs")
+        .into_iter()
+        .map(|job| job.status)
+        .collect()
+}
+
+/// The jobs `receiver` delivers within `wait`.
+async fn published(
+    receiver: &mut Box<dyn temps_core::JobReceiver>,
+    wait: std::time::Duration,
+) -> Vec<temps_core::Job> {
+    let mut jobs = Vec::new();
+    while let Ok(Ok(job)) = tokio::time::timeout(wait, receiver.recv()).await {
+        jobs.push(job);
+    }
+    jobs
+}
+
+/// Astra on #2572: a pending deployment may be cancelled while its upload
+/// is being planned, and planning still writes its job rows. The upload
+/// must then neither announce it as created nor start it, and must close
+/// the jobs it planned, or the stages view polls them forever.
+#[tokio::test]
+async fn an_upload_cancelled_while_planning_is_not_started_and_its_jobs_are_closed() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
+
+    let Some(api) = Api::start().await else {
+        return;
+    };
+    let mut events = api.state.queue_service.subscribe();
+    let db = api.state.db.clone();
+    let upload_request_id = "cancelled-while-planning";
+
+    let lock = db
+        .as_ref()
+        .begin()
+        .await
+        .expect("begin the lock transaction");
+    lock.execute_unprepared("LOCK TABLE deployment_jobs IN EXCLUSIVE MODE")
+        .await
+        .expect("lock the planned jobs table");
+    let mut request = None;
+    for _ in 0..50 {
+        let router = api.router(Some(member(READING_MEMBER)));
+        let handle = tokio::spawn(router.oneshot(source_upload(&api, upload_request_id)));
+        let mut planning_blocked = false;
+        for _ in 0..300 {
+            if handle.is_finished() {
+                break;
+            }
+            let waiting = db
+                .query_one(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    "SELECT count(*) AS waiting FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+                     WHERE c.relname = 'deployment_jobs' AND NOT l.granted",
+                ))
+                .await
+                .expect("read lock waits")
+                .and_then(|row| row.try_get::<i64>("", "waiting").ok())
+                .unwrap_or(0);
+            if waiting > 0 {
+                planning_blocked = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if planning_blocked {
+            request = Some(handle);
+            break;
+        }
+        let response = handle
+            .await
+            .expect("the request task")
+            .expect("route the request");
+        assert_eq!(
+            response.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "the upload ended before planning reached the lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let request = request.expect("planning never reached the job insert");
+
+    // Cancelled as the cancel endpoint does it, while planning waits.
+    let deployment = uploaded_deployment(&api, upload_request_id).await;
+    db.execute_unprepared(&format!(
+        "UPDATE deployments SET state = 'cancelled', cancelled_reason = 'Cancelled by user' \
+         WHERE id = {}",
+        deployment.id
+    ))
+    .await
+    .expect("cancel the pending deployment");
+    lock.rollback().await.expect("release the lock");
+
+    let response = request
+        .await
+        .expect("the request task")
+        .expect("route the request");
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let body = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("read the body");
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("\"state\":\"cancelled\""), "{body}");
+
+    let statuses = job_statuses(&api, deployment.id).await;
+    assert!(!statuses.is_empty(), "planning wrote the deployment's jobs");
+    assert!(
+        statuses
+            .iter()
+            .all(|status| *status == temps_entities::types::JobStatus::Cancelled),
+        "the planned jobs of a cancelled deployment are closed: {statuses:?}"
+    );
+    assert_eq!(
+        uploaded_deployment(&api, upload_request_id).await.state,
+        "cancelled"
+    );
+    let created: Vec<_> = published(&mut events, std::time::Duration::from_millis(500))
+        .await
+        .into_iter()
+        .filter(|job| {
+            matches!(job, temps_core::Job::DeploymentCreated(created) if created.deployment_id == deployment.id)
+        })
+        .collect();
+    assert!(
+        created.is_empty(),
+        "a cancelled deployment is not announced as created"
+    );
+}
+
+/// A gate that always fails, counting its checks.
+struct FailingGate(std::sync::atomic::AtomicUsize);
+
+#[async_trait]
+impl temps_core::DeploymentGate for FailingGate {
+    async fn check(
+        &self,
+        _project_id: i32,
+        _environment_name: &str,
+        _deployment_id: &str,
+    ) -> Result<temps_core::GateDecision, Box<dyn std::error::Error + Send + Sync>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err("gate service unreachable".into())
+    }
+}
+
+/// Astra on #2572: an error starting a planned upload (here, the gate
+/// failing every time) was discarded, so the deployment and its jobs stayed
+/// pending forever and every retry of its `upload_request_id` was told it
+/// started. It is retried, then settled as failed with the error.
+#[tokio::test]
+async fn an_upload_whose_admission_keeps_failing_is_settled_as_failed() {
+    let gate = Arc::new(FailingGate(std::sync::atomic::AtomicUsize::new(0)));
+    let state_gate = gate.clone();
+    let Some(api) = Api::start_with(move |state| {
+        state.deployment_gate = Some(state_gate);
+    })
+    .await
+    else {
+        return;
+    };
+    let mut events = api.state.queue_service.subscribe();
+    let upload_request_id = "admission-keeps-failing";
+
+    // Another test may briefly hold every upload permit: retry on its 429.
+    let (mut status, mut body) = (StatusCode::TOO_MANY_REQUESTS, String::new());
+    for _ in 0..50 {
+        (status, body) = api
+            .send(
+                Some(member(READING_MEMBER)),
+                source_upload(&api, upload_request_id),
+            )
+            .await;
+        if status != StatusCode::TOO_MANY_REQUESTS {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    let mut deployment = uploaded_deployment(&api, upload_request_id).await;
+    for _ in 0..300 {
+        if deployment.state != "pending" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        deployment = uploaded_deployment(&api, upload_request_id).await;
+    }
+    assert_eq!(deployment.state, "failed");
+    let reason = deployment.cancelled_reason.unwrap_or_default();
+    assert!(reason.contains("gate service unreachable"), "{reason}");
+    assert_eq!(
+        gate.0.load(std::sync::atomic::Ordering::SeqCst),
+        crate::services::uploaded_source::ADMISSION_ATTEMPTS as usize,
+        "the gate is retried before the deployment is failed"
+    );
+    let statuses = job_statuses(&api, deployment.id).await;
+    assert!(
+        statuses
+            .iter()
+            .all(|status| *status != temps_entities::types::JobStatus::Pending),
+        "no job of a failed deployment stays pending: {statuses:?}"
+    );
+    let failed = published(&mut events, std::time::Duration::from_millis(500))
+        .await
+        .into_iter()
+        .any(|job| {
+            matches!(job, temps_core::Job::DeploymentFailed(failed) if failed.deployment_id == deployment.id)
+        });
+    assert!(failed, "the failure is announced");
 }

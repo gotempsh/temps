@@ -13,7 +13,7 @@ use sea_orm::{ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, 
 use temps_deployment_logs::LogService;
 use temps_entities::types::JobStatus;
 use temps_entities::{deployment_jobs, deployments, environments, source_bundles};
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 use super::workflow_execution_service::{WorkflowExecutionError, WorkflowExecutionService};
 use super::DeploymentJobTracker;
@@ -210,6 +210,70 @@ async fn record_kept_source_upload_failed(
     })
 }
 
+/// Settle a committed source upload that could not be admitted to run (its
+/// gate or admission kept failing) as failed with `reason`, if it is still
+/// `pending`: in one transaction, record it failed and never started and
+/// close its `Pending` job rows, then publish `DeploymentFailed`. The state
+/// is checked in the same UPDATE, so a deployment admitted meanwhile, or
+/// already ended, is left as it is. Returns whether it was settled.
+pub(crate) async fn fail_unadmitted_source_upload(
+    db: &Arc<DatabaseConnection>,
+    workflow_executor: &WorkflowExecutionService,
+    deployment: &deployments::Model,
+    reason: String,
+) -> Result<bool, DbErr> {
+    let now = chrono::Utc::now();
+    let context_vars = never_started_context(deployment.context_vars.clone());
+    let transaction = db.begin().await?;
+    let settled = deployments::Entity::update_many()
+        .col_expr(deployments::Column::State, Expr::value("failed"))
+        .col_expr(
+            deployments::Column::CancelledReason,
+            Expr::value(reason.clone()),
+        )
+        .col_expr(
+            deployments::Column::ContextVars,
+            Expr::value(context_vars.clone()),
+        )
+        .col_expr(deployments::Column::FinishedAt, Expr::value(now))
+        .col_expr(deployments::Column::UpdatedAt, Expr::value(now))
+        .filter(deployments::Column::Id.eq(deployment.id))
+        .filter(deployments::Column::State.eq("pending"))
+        .exec(&transaction)
+        .await?
+        .rows_affected
+        == 1;
+    if !settled {
+        transaction.rollback().await?;
+        return Ok(false);
+    }
+    deployment_jobs::Entity::update_many()
+        .col_expr(
+            deployment_jobs::Column::Status,
+            Expr::value(JobStatus::Cancelled),
+        )
+        .col_expr(
+            deployment_jobs::Column::ErrorMessage,
+            Expr::value(reason.clone()),
+        )
+        .col_expr(deployment_jobs::Column::FinishedAt, Expr::value(now))
+        .filter(deployment_jobs::Column::DeploymentId.eq(deployment.id))
+        .filter(deployment_jobs::Column::Status.eq(JobStatus::Pending))
+        .exec(&transaction)
+        .await?;
+    transaction.commit().await?;
+    let recorded = deployments::Model {
+        state: "failed".to_string(),
+        cancelled_reason: Some(reason.clone()),
+        context_vars: Some(context_vars),
+        finished_at: Some(now),
+        updated_at: now,
+        ..deployment.clone()
+    };
+    announce_recorded_failure(db, workflow_executor, &recorded, reason).await;
+    Ok(true)
+}
+
 /// Publish `DeploymentFailed` for a kept upload the fallback recorded
 /// failed, as the full settlement would have. Every way the full settlement
 /// fails comes before it publishes, so this is the only announcement. When
@@ -324,6 +388,117 @@ pub(crate) async fn abandon_uploaded_source(
         archive_path,
     )
     .await;
+}
+
+/// Where a committed source upload stands once it is planned.
+pub(crate) enum PlannedSourceUpload {
+    /// Still pending: announce and start it.
+    StillPending,
+    /// It ended while it was being planned (cancelled, say): it is not
+    /// started, and the job rows planning wrote are closed.
+    Ended(Box<deployments::Model>),
+    /// Its row is gone (its project or environment was deleted).
+    Removed,
+}
+
+/// Re-read a source upload's deployment after planning. Cancelling a
+/// pending deployment is allowed while it is being planned, and planning
+/// still writes its job rows: one that is no longer pending must not be
+/// announced or started, and its planned jobs are closed, or its stages
+/// would poll them forever. A failed read counts as still pending:
+/// admission re-checks the state atomically and closes the jobs of a
+/// deployment that ended, so only the early exit is lost.
+pub(crate) async fn planned_source_upload(
+    db: &DatabaseConnection,
+    deployment_id: i32,
+) -> PlannedSourceUpload {
+    match deployments::Entity::find_by_id(deployment_id).one(db).await {
+        Ok(Some(current)) if current.state != "pending" => {
+            info!(
+                deployment_id,
+                state = %current.state,
+                "Source upload's deployment ended while it was being planned; not starting it"
+            );
+            if let Err(error) = super::job_tracker::close_pending_jobs_of_ended_deployment(
+                db,
+                deployment_id,
+                "The deployment ended while it was being planned",
+            )
+            .await
+            {
+                error!(
+                    deployment_id,
+                    %error,
+                    "Could not close the planned jobs of a source deployment that ended while it was being planned"
+                );
+            }
+            PlannedSourceUpload::Ended(Box::new(current))
+        }
+        Ok(Some(_)) => PlannedSourceUpload::StillPending,
+        Ok(None) => PlannedSourceUpload::Removed,
+        Err(error) => {
+            warn!(
+                deployment_id,
+                %error,
+                "Could not re-read a planned source deployment before starting it"
+            );
+            PlannedSourceUpload::StillPending
+        }
+    }
+}
+/// Attempts at the gate check and admission of a planned source upload
+/// before it is settled as failed.
+pub(crate) const ADMISSION_ATTEMPTS: u32 = 4;
+
+/// Gate-check, admit and run a planned source upload. An intentional gate
+/// block leaves it pending for the gate's recheck, as for every deployment.
+/// An error (the gate failing, or the admission UPDATE failing, say on a
+/// pool timeout) is retried with backoff: admission is an atomic
+/// pending-to-running update, so a retry never runs it twice. If it still
+/// fails, the deployment is settled as failed with the error, so it does
+/// not stay pending with nothing to run it while retries of its
+/// `upload_request_id` are told it started.
+pub(crate) async fn run_or_fail_planned_source_upload(
+    db: Arc<DatabaseConnection>,
+    workflow_executor: Arc<WorkflowExecutionService>,
+    deployment_gate: Option<Arc<dyn temps_core::DeploymentGate>>,
+    deployment: deployments::Model,
+    environment_name: String,
+) {
+    let deployment_id = deployment.id;
+    let admission = temps_core::retry::RetryConfig::new(ADMISSION_ATTEMPTS)
+        .with_base_delay(std::time::Duration::from_millis(500))
+        .with_max_delay(std::time::Duration::from_secs(5))
+        .retry(|| {
+            super::job_processor::JobProcessorService::gate_check_then_run(
+                &db,
+                &workflow_executor,
+                &deployment_gate,
+                deployment.project_id,
+                &environment_name,
+                deployment_id,
+            )
+        })
+        .await;
+    let Err(error) = admission else {
+        return;
+    };
+    let reason = format!(
+        "The deployment could not be admitted to run after {ADMISSION_ATTEMPTS} attempts: {error}"
+    );
+    error!(deployment_id, %error, "Source deployment could not be admitted to run; settling it as failed");
+    match fail_unadmitted_source_upload(&db, &workflow_executor, &deployment, reason).await {
+        Ok(true) => {}
+        Ok(false) => info!(
+            deployment_id,
+            "Source deployment left pending meanwhile; not settling it as failed"
+        ),
+        Err(error) => error!(
+            deployment_id,
+            %error,
+            "Could not settle an unadmitted source deployment as failed"
+        ),
+    }
 }
 
 #[cfg(test)]

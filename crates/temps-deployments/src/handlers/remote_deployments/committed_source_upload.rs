@@ -18,7 +18,10 @@ use tracing::error;
 use super::{job_creation_problem, uploaded_source_response, RemoteDeploymentResponse};
 use crate::handlers::audit::DeployFromUploadedSourceAudit;
 use crate::handlers::types::AppState;
-use crate::services::uploaded_source::abandon_uploaded_source;
+use crate::services::uploaded_source::{
+    abandon_uploaded_source, planned_source_upload, run_or_fail_planned_source_upload,
+    PlannedSourceUpload,
+};
 
 /// A source upload whose bundle and deployment rows are committed, waiting
 /// to be planned and queued.
@@ -71,6 +74,22 @@ pub(super) async fn start_committed_source_upload(
         return Err(job_creation_problem(error.as_ref()));
     }
 
+    // Cancelling a pending deployment is allowed while it is being planned,
+    // and planning still writes its job rows. One that is no longer pending
+    // is not announced or started: its planned jobs are closed instead, or
+    // its stages would poll them forever.
+    match planned_source_upload(state.db.as_ref(), deployment_id).await {
+        PlannedSourceUpload::StillPending => {}
+        PlannedSourceUpload::Ended(current) => return Ok(uploaded_source_response(*current)),
+        PlannedSourceUpload::Removed => {
+            return Err(problemdetails::new(StatusCode::NOT_FOUND)
+                .with_title("Deployment Not Found")
+                .with_detail(format!(
+                    "Source deployment {deployment_id} of environment {environment_id} was removed before it started"
+                )));
+        }
+    }
+
     if let Err(error) = state
         .queue_service
         .send(Job::DeploymentCreated(DeploymentCreatedJob {
@@ -97,20 +116,13 @@ pub(super) async fn start_committed_source_upload(
             .with_title("Deployment Queue Failed")
             .with_detail(error.to_string()));
     }
-    let workflow_executor = state.workflow_executor.clone();
-    let deployment_gate = state.deployment_gate.clone();
-    let db = state.db.clone();
-    tokio::spawn(async move {
-        let _ = crate::services::job_processor::JobProcessorService::gate_check_then_run(
-            &db,
-            &workflow_executor,
-            &deployment_gate,
-            project_id,
-            &environment_name,
-            deployment_id,
-        )
-        .await;
-    });
+    tokio::spawn(run_or_fail_planned_source_upload(
+        state.db.clone(),
+        state.workflow_executor.clone(),
+        state.deployment_gate.clone(),
+        deployment.clone(),
+        environment_name,
+    ));
 
     let audit = DeployFromUploadedSourceAudit {
         context: AuditContext {
