@@ -30,9 +30,10 @@
 //! holds its cursor). The triggers record what the backfill would have, so
 //! the result does not depend on when the backfill reaches a row: the first
 //! edit of a row since the upgrade records the version it replaces, a vault
-//! edit keeps the members it already had as members of unknown age, and a
-//! grant or session deleted before the backfill reaches its service or
-//! bundle first records the revisions the backfill would recover from it.
+//! edit keeps the members it already had as members of unknown age, and
+//! grants and sessions deleted before the backfill finishes are kept for it
+//! (`access_foundation_deleted_grants`, `access_foundation_deleted_sessions`),
+//! so it recovers from them what it would have before the deletion.
 //!
 //! Nothing existing is altered and no existing row is rewritten, so the
 //! previous binary keeps working against this schema. A version that changes
@@ -45,8 +46,9 @@
 //! after the upgrade (a membership's `added_at` would be lost); a current
 //! version's revision that no longer matches its service or bundle; a
 //! recovered revision whose source grant or session is gone or no longer
-//! matches (a sandbox deletion cascades its grants away); or a vault whose
-//! membership rows no longer match its `service_ids`.
+//! matches (a sandbox deletion cascades its grants away); a vault whose
+//! membership rows no longer match its `service_ids`; or grants and sessions
+//! deleted before the backfill finished, which it has not used yet.
 
 use sea_orm_migration::prelude::*;
 
@@ -57,7 +59,8 @@ pub struct Migration;
 /// and the tables it creates (present on a rerun).
 const UP_RELATIONS: &str = "'sandboxes','sandbox_access_services','access_bundles','access_vaults',\
      'sandbox_service_grants','access_sessions','access_consumers','access_service_revisions','access_bundle_revisions',\
-     'access_bundle_revision_services','access_vault_services','access_foundation_backfill'";
+     'access_bundle_revision_services','access_vault_services','access_foundation_backfill',\
+     'access_foundation_deleted_grants','access_foundation_deleted_sessions'";
 
 /// The relations the series' later migrations in this binary take, each
 /// migration's list as it declares it, in `ACCESS EXCLUSIVE` mode (the mode
@@ -218,7 +221,7 @@ LANGUAGE plpgsql AS $$ BEGIN
 END $$;
 
 -- `service_ids` arrays have no rule against NULL elements; every use below
--- drops them (`array_remove`), since a NULL member is no member and would
+-- drops them, since a NULL member is no member and would
 -- fail the NOT NULL columns.
 CREATE OR REPLACE FUNCTION access_bundle_record_revision() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN
@@ -228,7 +231,7 @@ LANGUAGE plpgsql AS $$ BEGIN
    ON CONFLICT (bundle_id, revision) DO NOTHING;
   IF FOUND THEN
    INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
-    SELECT OLD.id, OLD.version, service_id FROM unnest(array_remove(OLD.service_ids, NULL)) AS service_id
+    SELECT OLD.id, OLD.version, service_id FROM unnest(ARRAY(SELECT m FROM unnest(OLD.service_ids) AS m WHERE m IS NOT NULL)) AS service_id
     ON CONFLICT DO NOTHING;
   END IF;
  END IF;
@@ -238,9 +241,9 @@ LANGUAGE plpgsql AS $$ BEGIN
    SET vault_id = EXCLUDED.vault_id, name = EXCLUDED.name, ttl_seconds = EXCLUDED.ttl_seconds,
        recovered = false, services_known = true, recorded_at = EXCLUDED.recorded_at;
  DELETE FROM access_bundle_revision_services
-  WHERE bundle_id = NEW.id AND revision = NEW.version AND service_id <> ALL (array_remove(NEW.service_ids, NULL));
+  WHERE bundle_id = NEW.id AND revision = NEW.version AND service_id <> ALL (ARRAY(SELECT m FROM unnest(NEW.service_ids) AS m WHERE m IS NOT NULL));
  INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
-  SELECT NEW.id, NEW.version, service_id FROM unnest(array_remove(NEW.service_ids, NULL)) AS service_id
+  SELECT NEW.id, NEW.version, service_id FROM unnest(ARRAY(SELECT m FROM unnest(NEW.service_ids) AS m WHERE m IS NOT NULL)) AS service_id
   ON CONFLICT DO NOTHING;
  RETURN NULL;
 END $$;
@@ -251,15 +254,15 @@ END $$;
 CREATE OR REPLACE FUNCTION access_vault_sync_services() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN
  DELETE FROM access_vault_services
-  WHERE vault_id = NEW.id AND service_id <> ALL (array_remove(NEW.service_ids, NULL));
+  WHERE vault_id = NEW.id AND service_id <> ALL (ARRAY(SELECT m FROM unnest(NEW.service_ids) AS m WHERE m IS NOT NULL));
  IF TG_OP = 'UPDATE' THEN
   INSERT INTO access_vault_services(vault_id, service_id)
-   SELECT NEW.id, service_id FROM unnest(array_remove(OLD.service_ids, NULL)) AS service_id
+   SELECT NEW.id, service_id FROM unnest(ARRAY(SELECT m FROM unnest(OLD.service_ids) AS m WHERE m IS NOT NULL)) AS service_id
    WHERE service_id = ANY (NEW.service_ids)
    ON CONFLICT DO NOTHING;
  END IF;
  INSERT INTO access_vault_services(vault_id, service_id, added_at)
-  SELECT NEW.id, service_id, now() FROM unnest(array_remove(NEW.service_ids, NULL)) AS service_id
+  SELECT NEW.id, service_id, now() FROM unnest(ARRAY(SELECT m FROM unnest(NEW.service_ids) AS m WHERE m IS NOT NULL)) AS service_id
   ON CONFLICT DO NOTHING;
  RETURN NULL;
 END $$;
@@ -298,10 +301,17 @@ END $$;
 /// `services` is a relation with each service's `id` and `version`. One
 /// pass over the grants, shared by the backfill and the downgrade's checks.
 pub(crate) fn recovered_service_sources(services: &str) -> String {
+    service_sources_among(services, "sandbox_service_grants")
+}
+
+/// [`recovered_service_sources`] among the grants in `grants`, a relation
+/// with their `id`, `service_id`, `service_version`, `policy_snapshot` and
+/// `created_at`.
+pub(crate) fn service_sources_among(services: &str, grants: &str) -> String {
     format!(
         "SELECT DISTINCT ON (g.service_id, g.service_version)
          g.service_id, g.service_version, g.policy_snapshot, g.created_at
-  FROM sandbox_service_grants g JOIN {services} s ON s.id = g.service_id
+  FROM {grants} g JOIN {services} s ON s.id = g.service_id
   WHERE g.service_version > 0 AND g.service_version < s.version
   ORDER BY g.service_id, g.service_version, g.created_at, g.id"
     )
@@ -315,113 +325,102 @@ pub(crate) fn recovered_service_sources(services: &str) -> String {
 /// One pass over the sessions, shared by the backfill and the downgrade's
 /// checks so both apply the same rule.
 pub(crate) fn recovered_bundle_sources(bundles: &str) -> String {
+    bundle_sources_among(bundles, "access_sessions", &["sandbox_service_grants"])
+}
+
+/// [`recovered_bundle_sources`] among the sessions in `sessions` (a relation
+/// with the columns it reads) and the grants in the tables `grant_tables`,
+/// each looked up by its `id` index.
+pub(crate) fn bundle_sources_among(bundles: &str, sessions: &str, grant_tables: &[&str]) -> String {
+    let missing = grant_tables
+        .iter()
+        .map(|table| format!("NOT EXISTS (SELECT 1 FROM {table} g WHERE g.id = grant_id)"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
     format!(
         "SELECT DISTINCT ON (s.bundle_id, s.bundle_version)
          s.bundle_id, s.bundle_version, s.vault_id, s.bundle_name, s.created_at, s.grant_ids,
-         NOT EXISTS (SELECT 1 FROM unnest(s.grant_ids) AS grant_id
-                     WHERE NOT EXISTS (SELECT 1 FROM sandbox_service_grants g WHERE g.id = grant_id))
+         NOT EXISTS (SELECT 1 FROM unnest(s.grant_ids) AS grant_id WHERE {missing})
            AS services_known
-  FROM access_sessions s JOIN {bundles} b ON b.id = s.bundle_id
+  FROM {sessions} s JOIN {bundles} b ON b.id = s.bundle_id
   WHERE s.bundle_version < b.version
   ORDER BY s.bundle_id, s.bundle_version, services_known DESC, s.created_at, s.id"
     )
 }
 
-/// Record the recovered revisions of the bundles in `bundles` (a relation
-/// with each bundle's `id` and `version`), with their services, as the
-/// backfill's bundle batch does.
-fn insert_recovered_bundles(bundles: &str) -> String {
-    format!(
-        "WITH sources AS MATERIALIZED ({sources}),
- recovered AS (
-  INSERT INTO access_bundle_revisions(bundle_id, revision, vault_id, name, ttl_seconds, recovered, services_known, recorded_at)
-  SELECT bundle_id, bundle_version, vault_id, bundle_name, NULL, true, services_known, created_at FROM sources
-  ON CONFLICT DO NOTHING RETURNING bundle_id, revision)
- INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
- SELECT DISTINCT r.bundle_id, r.revision, g.service_id
- FROM recovered r
- JOIN sources s ON s.bundle_id = r.bundle_id AND s.bundle_version = r.revision
- JOIN sandbox_service_grants g ON g.id = ANY (s.grant_ids)
- WHERE s.services_known
- ON CONFLICT DO NOTHING",
-        sources = recovered_bundle_sources(bundles)
-    )
-}
+/// The grants the backfill rebuilds from while it runs: the current ones and
+/// the ones deleted since the upgrade, so a deletion before the backfill
+/// reaches a service or bundle does not change what it recovers.
+pub(crate) const GRANTS_SINCE_UPGRADE: &str =
+    "(SELECT id, service_id, service_version, policy_snapshot, created_at FROM sandbox_service_grants
+      UNION ALL SELECT id, service_id, service_version, policy_snapshot, created_at
+      FROM access_foundation_deleted_grants)";
 
-/// The triggers that keep what the backfill would recover from a grant or a
-/// session that is deleted before the backfill reaches its service or
-/// bundle (a sandbox deletion cascades both away).
+/// The sessions the backfill rebuilds from while it runs; see
+/// [`GRANTS_SINCE_UPGRADE`].
+pub(crate) const SESSIONS_SINCE_UPGRADE: &str =
+    "(SELECT id, bundle_id, bundle_version, vault_id, bundle_name, created_at, grant_ids FROM access_sessions
+      UNION ALL SELECT id, bundle_id, bundle_version, vault_id, bundle_name, created_at, grant_ids
+      FROM access_foundation_deleted_sessions)";
+
+/// Keep the grants and sessions deleted while the backfill is unfinished (a
+/// sandbox deletion cascades both away), so it still rebuilds the older
+/// revisions they were sources of, as it would have before the deletion.
+/// Each deleting statement copies its rows (its transition table) into a
+/// holding table: one insert per statement, no lookups. The backfill reads
+/// them with the current rows ([`GRANTS_SINCE_UPGRADE`],
+/// [`SESSIONS_SINCE_UPGRADE`]) and empties them when it finishes; once it
+/// has, a deletion costs one primary-key read of an empty table.
 ///
-/// Each one runs before the row goes, while the copy is unfinished and has
-/// not reached the service or bundle yet, and records the revisions the copy
-/// would recover from the rows as they stand, deleted row included: a grant
-/// is the source of its service's older revisions, and one of the grants
-/// that decide whether the sessions naming it have every grant; a session
-/// is a source of its bundle's. Once the copy has finished, it is one
-/// primary-key read of an empty table.
-///
-/// It reads the cursor `FOR SHARE`, which a batch holds `FOR UPDATE` until
-/// it commits, so a deletion and a batch never both write a revision: the
-/// deletion waits for the batch in progress and then sees how far it got,
-/// and a batch waits (up to its lock timeout, then retries) for a deletion
-/// that has recorded what it had to.
-fn keep_recovery_sources() -> String {
-    let services = recovered_service_sources(
-        "(SELECT id, version FROM sandbox_access_services WHERE id = OLD.service_id)",
-    );
-    let bundles_of_grant = insert_recovered_bundles(
-        "(SELECT id, version FROM access_bundles
-          WHERE id IN (SELECT bundle_id FROM access_sessions WHERE OLD.id = ANY (grant_ids))
-            AND (copy_phase <> 'bundles' OR id > copy_after))",
-    );
-    let bundle_of_session =
-        insert_recovered_bundles("(SELECT id, version FROM access_bundles WHERE id = OLD.bundle_id)");
-    format!(
-        r#"
-CREATE OR REPLACE FUNCTION access_foundation_keep_grant() RETURNS trigger
-LANGUAGE plpgsql AS $$
-DECLARE copy_phase text; copy_after text;
-BEGIN
- SELECT phase, after_key INTO copy_phase, copy_after FROM access_foundation_backfill
-  WHERE singleton FOR SHARE;
- IF NOT FOUND OR copy_phase = 'vaults' THEN RETURN OLD; END IF;
- IF copy_phase = 'consumers' OR (copy_phase = 'services' AND OLD.service_id > copy_after) THEN
-  INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds, recovered, recorded_at)
-   SELECT service_id, service_version, policy_snapshot, NULL, true, created_at FROM ({services}) source
-   ON CONFLICT DO NOTHING;
+/// The trigger reads the cursor `FOR SHARE`, which the batch that finishes
+/// the backfill holds `FOR UPDATE` while it empties them, so it never adds
+/// a row after that batch and leaves it behind. Rows are no longer needed
+/// once the backfill is in its last phase, the vaults.
+const KEEP_DELETED_SOURCES: &str = r#"
+CREATE TABLE IF NOT EXISTS access_foundation_deleted_grants AS
+ SELECT id, service_id, service_version, policy_snapshot, created_at FROM sandbox_service_grants
+ WITH NO DATA;
+CREATE INDEX IF NOT EXISTS access_foundation_deleted_grants_id
+ ON access_foundation_deleted_grants(id);
+CREATE TABLE IF NOT EXISTS access_foundation_deleted_sessions AS
+ SELECT id, bundle_id, bundle_version, vault_id, bundle_name, created_at, grant_ids FROM access_sessions
+ WITH NO DATA;
+
+CREATE OR REPLACE FUNCTION access_foundation_keep_deleted_grants() RETURNS trigger
+LANGUAGE plpgsql AS $$ BEGIN
+ PERFORM 1 FROM access_foundation_backfill WHERE singleton AND phase <> 'vaults' FOR SHARE;
+ IF FOUND THEN
+  INSERT INTO access_foundation_deleted_grants
+   SELECT id, service_id, service_version, policy_snapshot, created_at FROM deleted_grants;
  END IF;
- {bundles_of_grant};
- RETURN OLD;
+ RETURN NULL;
 END $$;
 
-CREATE OR REPLACE FUNCTION access_foundation_keep_session() RETURNS trigger
-LANGUAGE plpgsql AS $$
-DECLARE copy_phase text; copy_after text;
-BEGIN
- SELECT phase, after_key INTO copy_phase, copy_after FROM access_foundation_backfill
-  WHERE singleton FOR SHARE;
- IF NOT FOUND OR copy_phase = 'vaults' THEN RETURN OLD; END IF;
- IF copy_phase <> 'bundles' OR OLD.bundle_id > copy_after THEN
-  {bundle_of_session};
+CREATE OR REPLACE FUNCTION access_foundation_keep_deleted_sessions() RETURNS trigger
+LANGUAGE plpgsql AS $$ BEGIN
+ PERFORM 1 FROM access_foundation_backfill WHERE singleton AND phase <> 'vaults' FOR SHARE;
+ IF FOUND THEN
+  INSERT INTO access_foundation_deleted_sessions
+   SELECT id, bundle_id, bundle_version, vault_id, bundle_name, created_at, grant_ids FROM deleted_sessions;
  END IF;
- RETURN OLD;
+ RETURN NULL;
 END $$;
 
 DO $$ BEGIN
  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'sandbox_service_grants'::regclass
-                 AND tgname = 'access_foundation_keep_grant') THEN
-  CREATE TRIGGER access_foundation_keep_grant BEFORE DELETE ON sandbox_service_grants
-   FOR EACH ROW EXECUTE FUNCTION access_foundation_keep_grant();
+                 AND tgname = 'access_foundation_keep_deleted_grants') THEN
+  CREATE TRIGGER access_foundation_keep_deleted_grants AFTER DELETE ON sandbox_service_grants
+   REFERENCING OLD TABLE AS deleted_grants
+   FOR EACH STATEMENT EXECUTE FUNCTION access_foundation_keep_deleted_grants();
  END IF;
  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'access_sessions'::regclass
-                 AND tgname = 'access_foundation_keep_session') THEN
-  CREATE TRIGGER access_foundation_keep_session BEFORE DELETE ON access_sessions
-   FOR EACH ROW EXECUTE FUNCTION access_foundation_keep_session();
+                 AND tgname = 'access_foundation_keep_deleted_sessions') THEN
+  CREATE TRIGGER access_foundation_keep_deleted_sessions AFTER DELETE ON access_sessions
+   REFERENCING OLD TABLE AS deleted_sessions
+   FOR EACH STATEMENT EXECUTE FUNCTION access_foundation_keep_deleted_sessions();
  END IF;
 END $$;
-"#
-    )
-}
+"#;
 
 /// The downgrade, once every table it reads, alters or drops is held.
 fn down_checks() -> String {
@@ -432,6 +431,7 @@ fn down_checks() -> String {
 DO $$
 DECLARE
  services_recorded bigint := 0; bundles_recorded bigint := 0; memberships_recorded bigint := 0;
+ sources_deleted bigint := 0;
  services_diverged bigint := 0; bundles_diverged bigint := 0;
  services_lost bigint := 0; bundles_lost bigint := 0; vaults_lost bigint := 0;
 BEGIN
@@ -463,7 +463,7 @@ BEGIN
    WHERE NOT r.recovered AND (r.name IS DISTINCT FROM b.name
       OR r.vault_id IS DISTINCT FROM b.vault_id
       OR r.ttl_seconds IS DISTINCT FROM b.ttl_seconds
-      OR ARRAY(SELECT DISTINCT x FROM unnest(array_remove(b.service_ids, NULL)) AS x ORDER BY 1)
+      OR ARRAY(SELECT DISTINCT x FROM unnest(ARRAY(SELECT m FROM unnest(b.service_ids) AS m WHERE m IS NOT NULL)) AS x ORDER BY 1)
          IS DISTINCT FROM
          ARRAY(SELECT m.service_id FROM access_bundle_revision_services m
                WHERE m.bundle_id = r.bundle_id AND m.revision = r.revision ORDER BY 1));
@@ -493,11 +493,20 @@ BEGIN
   SELECT count(*) INTO memberships_recorded FROM access_vault_services
    WHERE added_at IS NOT NULL;
   SELECT count(*) INTO vaults_lost FROM access_vaults v
-   WHERE ARRAY(SELECT DISTINCT x FROM unnest(array_remove(v.service_ids, NULL)) AS x ORDER BY 1)
+   WHERE ARRAY(SELECT DISTINCT x FROM unnest(ARRAY(SELECT m FROM unnest(v.service_ids) AS m WHERE m IS NOT NULL)) AS x ORDER BY 1)
      IS DISTINCT FROM
      ARRAY(SELECT m.service_id FROM access_vault_services m WHERE m.vault_id = v.id ORDER BY 1)
    -- A vault the backfill has not reached yet has no rows to lose.
    AND EXISTS (SELECT 1 FROM access_vault_services m WHERE m.vault_id = v.id);
+ END IF;
+ -- Grants and sessions deleted before the backfill finished: an upgrade
+ -- would rebuild without them.
+ IF to_regclass('access_foundation_deleted_grants') IS NOT NULL THEN
+  SELECT (SELECT count(*) FROM access_foundation_deleted_grants)
+       + (SELECT count(*) FROM access_foundation_deleted_sessions) INTO sources_deleted;
+ END IF;
+ IF sources_deleted > 0 THEN
+  RAISE EXCEPTION 'Cannot downgrade the access data model foundation: % grants and sessions deleted before its backfill finished are kept for it, and an upgrade would rebuild the history they were sources of without them; let the backfill finish first', sources_deleted;
  END IF;
  IF services_recorded > 0 OR bundles_recorded > 0 OR memberships_recorded > 0 THEN
   RAISE EXCEPTION 'Cannot downgrade the access data model foundation: % service revisions, % bundle revisions and % vault memberships were recorded since the upgrade and cannot be rebuilt', services_recorded, bundles_recorded, memberships_recorded;
@@ -533,7 +542,8 @@ BEGIN
   FROM unnest(ARRAY['sandboxes','sandbox_access_services','sandbox_service_grants',
    'access_vaults','access_bundles','access_sessions','access_consumers',
    'access_service_revisions','access_bundle_revisions',
-   'access_bundle_revision_services','access_vault_services','access_foundation_backfill']) AS name
+   'access_bundle_revision_services','access_vault_services','access_foundation_backfill',
+   'access_foundation_deleted_grants','access_foundation_deleted_sessions']) AS name
   WHERE to_regclass(name) IS NOT NULL;
  LOOP
   BEGIN
@@ -551,10 +561,12 @@ END $$;
 "#;
 
 const DOWN_DROP: &str = r#"
-DROP TRIGGER IF EXISTS access_foundation_keep_session ON access_sessions;
-DROP TRIGGER IF EXISTS access_foundation_keep_grant ON sandbox_service_grants;
-DROP FUNCTION IF EXISTS access_foundation_keep_session();
-DROP FUNCTION IF EXISTS access_foundation_keep_grant();
+DROP TRIGGER IF EXISTS access_foundation_keep_deleted_sessions ON access_sessions;
+DROP TRIGGER IF EXISTS access_foundation_keep_deleted_grants ON sandbox_service_grants;
+DROP FUNCTION IF EXISTS access_foundation_keep_deleted_sessions();
+DROP FUNCTION IF EXISTS access_foundation_keep_deleted_grants();
+DROP TABLE IF EXISTS access_foundation_deleted_sessions;
+DROP TABLE IF EXISTS access_foundation_deleted_grants;
 DROP TRIGGER IF EXISTS access_vault_services_sync ON access_vaults;
 DROP TRIGGER IF EXISTS access_bundle_revision_history ON access_bundles;
 DROP TRIGGER IF EXISTS access_service_revision_history ON sandbox_access_services;
@@ -574,7 +586,7 @@ DROP TABLE IF EXISTS access_consumers;
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let sql = format!("{}{UP}{}", up_locks(), keep_recovery_sources());
+        let sql = format!("{}{UP}{KEEP_DELETED_SOURCES}", up_locks());
         manager.get_connection().execute_unprepared(&sql).await?;
         Ok(())
     }
@@ -1254,7 +1266,9 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             "ALTER TABLE access_vaults DISABLE TRIGGER USER; \
              UPDATE access_vaults SET service_ids = ARRAY['svc_one', NULL, 'svc_two'] WHERE id = 'vault_a'; \
              ALTER TABLE access_vaults ENABLE TRIGGER USER; \
-             UPDATE access_bundles SET service_ids = ARRAY['svc_one', NULL] WHERE id = 'bundle_a'",
+             UPDATE access_bundles SET service_ids = ARRAY['svc_one', NULL] WHERE id = 'bundle_a'; \
+             INSERT INTO access_bundles(id,project_id,vault_id,name,service_ids,ttl_seconds,version) \
+              VALUES ('bundle_md',9941,'vault_a','Grid',ARRAY[['svc_two', NULL], ['svc_one', 'svc_two']],60,1)",
         )
         .await
         .unwrap();
@@ -1268,8 +1282,10 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             rows(&db, BUNDLE_REVISIONS).await,
             [
                 "bundle_a 1 Old A ? true svc_one",
-                "bundle_a 2 A 60 false svc_one"
-            ]
+                "bundle_a 2 A 60 false svc_one",
+                "bundle_md 1 Grid 60 false svc_one,svc_two"
+            ],
+            "a multidimensional array is flattened"
         );
         Migration.down(&manager).await.unwrap();
         upgrade(db.as_ref()).await;
@@ -1293,6 +1309,19 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         assert_eq!(
             rows(&db, BUNDLE_REVISIONS).await[2],
             "bundle_a 3 A 60 false svc_one"
+        );
+        db.execute_unprepared(
+            "UPDATE access_bundles SET service_ids = ARRAY[['svc_two'], [NULL]], version = 2 \
+             WHERE id = 'bundle_md'",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows(&db, BUNDLE_REVISIONS).await[3..],
+            [
+                "bundle_md 1 Grid 60 false svc_one,svc_two",
+                "bundle_md 2 Grid 60 false svc_two"
+            ]
         );
         test.cleanup().await;
     }
@@ -1453,6 +1482,8 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             "access_bundle_revision_services",
             "access_vault_services",
             "access_foundation_backfill",
+            "access_foundation_deleted_grants",
+            "access_foundation_deleted_sessions",
         ];
 
         let (rerun, exclusive) = held(db.begin().await.unwrap()).await;

@@ -25,15 +25,17 @@
 //! waits for at most one batch.
 //!
 //! The older revisions are found with one pass over the batch's grants or
-//! sessions ([`recovered_service_sources`], [`recovered_bundle_sources`]),
-//! never a lookup per revision.
+//! sessions ([`service_sources_among`], [`bundle_sources_among`]), never a
+//! lookup per revision. Grants and sessions deleted since the upgrade are
+//! kept for the backfill and read with the current ones, so a deletion does
+//! not change what it recovers; it empties them when it finishes.
 
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement, TransactionTrait,
 };
 
 use crate::migration::m20261221_000001_access_data_model_foundation::{
-    recovered_bundle_sources, recovered_service_sources,
+    bundle_sources_among, service_sources_among, GRANTS_SINCE_UPGRADE, SESSIONS_SINCE_UPGRADE,
 };
 
 /// Parent rows per committed batch.
@@ -97,7 +99,7 @@ WITH batch AS MATERIALIZED (
 SELECT (SELECT max(id) FROM batch) AS last_key,
        (SELECT count(*) FROM current_revisions) + (SELECT count(*) FROM recovered_revisions) AS written
 "#,
-                sources = recovered_service_sources("batch")
+                sources = service_sources_among("batch", GRANTS_SINCE_UPGRADE)
             ),
         ),
         (
@@ -117,7 +119,7 @@ WITH batch AS MATERIALIZED (
  INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
  SELECT b.id, b.version, service_id
  FROM batch b JOIN current_revisions c ON c.bundle_id = b.id,
-      unnest(array_remove(b.service_ids, NULL)) AS service_id
+      unnest(ARRAY(SELECT m FROM unnest(b.service_ids) AS m WHERE m IS NOT NULL)) AS service_id
  ON CONFLICT DO NOTHING RETURNING 1
 ), sources AS MATERIALIZED (
  {sources}
@@ -131,7 +133,10 @@ WITH batch AS MATERIALIZED (
  SELECT DISTINCT r.bundle_id, r.revision, g.service_id
  FROM recovered_revisions r
  JOIN sources s ON s.bundle_id = r.bundle_id AND s.bundle_version = r.revision
- JOIN sandbox_service_grants g ON g.id = ANY (s.grant_ids)
+ CROSS JOIN LATERAL (
+  SELECT service_id FROM sandbox_service_grants WHERE id = ANY (s.grant_ids)
+  UNION ALL SELECT service_id FROM access_foundation_deleted_grants WHERE id = ANY (s.grant_ids)
+ ) g
  WHERE s.services_known
  ON CONFLICT DO NOTHING RETURNING 1
 )
@@ -139,7 +144,11 @@ SELECT (SELECT max(id) FROM batch) AS last_key,
        (SELECT count(*) FROM current_revisions) + (SELECT count(*) FROM current_services)
        + (SELECT count(*) FROM recovered_revisions) + (SELECT count(*) FROM recovered_services) AS written
 "#,
-                sources = recovered_bundle_sources("batch")
+                sources = bundle_sources_among(
+                    "batch",
+                    SESSIONS_SINCE_UPGRADE,
+                    &["sandbox_service_grants", "access_foundation_deleted_grants"]
+                )
             ),
         ),
         (
@@ -152,7 +161,7 @@ WITH batch AS MATERIALIZED (
  FOR SHARE NOWAIT
 ), members AS (
  INSERT INTO access_vault_services(vault_id, service_id)
- SELECT b.id, service_id FROM batch b, unnest(array_remove(b.service_ids, NULL)) AS service_id
+ SELECT b.id, service_id FROM batch b, unnest(ARRAY(SELECT m FROM unnest(b.service_ids) AS m WHERE m IS NOT NULL)) AS service_id
  ON CONFLICT DO NOTHING RETURNING 1
 )
 SELECT (SELECT max(id) FROM batch) AS last_key, (SELECT count(*) FROM members) AS written
@@ -252,8 +261,12 @@ pub(crate) async fn backfill_in_batches(
                 .await?;
             }
             (None, None) => {
-                tx.execute_unprepared("DELETE FROM access_foundation_backfill WHERE singleton")
-                    .await?;
+                tx.execute_unprepared(
+                    "DELETE FROM access_foundation_backfill WHERE singleton;
+                     DELETE FROM access_foundation_deleted_grants;
+                     DELETE FROM access_foundation_deleted_sessions",
+                )
+                .await?;
             }
         }
         tx.commit().await?;
@@ -523,11 +536,32 @@ ORDER BY 1
             db.execute_unprepared("DELETE FROM sandboxes WHERE id = 9952")
                 .await
                 .unwrap();
+            // A downgrade now would drop what the backfill still needs.
+            let refused = Migration
+                .down(&SchemaManager::new(db))
+                .await
+                .expect_err("deleted sources are kept for the backfill");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("deleted before its backfill finished"),
+                "{refused}"
+            );
             backfill_in_batches(db, 2, &|| false).await.unwrap();
             assert_eq!(
                 rows(db, EVERYTHING).await,
                 expected,
                 "stopped after {stop_after}"
+            );
+            assert!(
+                rows(
+                    db,
+                    "SELECT id FROM access_foundation_deleted_grants \
+                     UNION ALL SELECT id FROM access_foundation_deleted_sessions"
+                )
+                .await
+                .is_empty(),
+                "emptied when the backfill finishes"
             );
             test.cleanup().await;
         }
