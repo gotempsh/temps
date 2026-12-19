@@ -37885,6 +37885,7 @@ export type RunResource = {
     type: 'address_audience';
 } | {
     domain: string;
+    domain_id?: number | null;
     type: 'certificate';
 } | {
     aud: string;

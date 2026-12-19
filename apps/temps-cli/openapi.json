@@ -78936,9 +78936,17 @@
             "type": "object"
           },
           {
+            "description": "The `domains` row the run created for `domain`. Undo deletes the row\nwith id `domain_id` and nothing else, so a row created later under\nany spelling of the name is never removed. `None` only in journals\nwritten before the id was kept; undo then deletes the row stored with\nexactly `domain`.",
             "properties": {
               "domain": {
                 "type": "string"
+              },
+              "domain_id": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "type": {
                 "enum": [
