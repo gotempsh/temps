@@ -244,6 +244,11 @@ pub struct CloudPolicyCache {
     db: Arc<DatabaseConnection>,
     ttl: Duration,
     entries: Mutex<HashMap<i32, CacheEntry>>,
+    /// Bumped by every invalidation, under the `entries` lock. A fill records
+    /// it before its `SELECT` and caches nothing if it moved meanwhile: the
+    /// rows it read may predate the change that invalidated, and caching them
+    /// would restore the withdrawn consent for a whole TTL.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl CloudPolicyCache {
@@ -256,7 +261,13 @@ impl CloudPolicyCache {
             db,
             ttl,
             entries: Mutex::new(HashMap::new()),
+            generation: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The invalidation generation a fill observes before it reads.
+    fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Resolve the policy for every distinct project id in `project_ids`.
@@ -295,6 +306,7 @@ impl CloudPolicyCache {
             return resolved;
         }
 
+        let generation = self.generation();
         let rows = match self.fetch_policy_rows(&missing).await {
             Ok(rows) => rows,
             Err(error) => {
@@ -310,7 +322,7 @@ impl CloudPolicyCache {
             }
         };
 
-        for (project_id, policy) in self.cache_rows(&rows) {
+        for (project_id, policy) in self.cache_rows(&rows, generation) {
             resolved.insert(project_id, policy);
         }
 
@@ -344,11 +356,12 @@ impl CloudPolicyCache {
         &self,
         project_id: i32,
     ) -> Result<CloudTelemetryPolicy, CloudPolicyError> {
+        let generation = self.generation();
         let rows = self
             .fetch_policy_rows(&[project_id])
             .await
             .map_err(|source| CloudPolicyError::Lookup { project_id, source })?;
-        self.cache_rows(&rows);
+        self.cache_rows(&rows, generation);
 
         rows.iter()
             .find(|row| row.id == project_id && row.deleted_at.is_none())
@@ -377,9 +390,23 @@ impl CloudPolicyCache {
     }
 
     /// Store freshly-read rows and hand back the policies they resolved to.
-    fn cache_rows(&self, rows: &[ProjectPolicyRow]) -> Vec<(i32, CloudTelemetryPolicy)> {
+    ///
+    /// `read_generation` is [`Self::generation`] from before the rows were
+    /// read. If an invalidation happened since, the rows are still returned
+    /// to this caller but not cached, so the next lookup reads the new row.
+    fn cache_rows(
+        &self,
+        rows: &[ProjectPolicyRow],
+        read_generation: u64,
+    ) -> Vec<(i32, CloudTelemetryPolicy)> {
         let now = Instant::now();
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if self.generation() != read_generation {
+            return rows
+                .iter()
+                .map(|row| (row.id, CloudTelemetryPolicy::from_project_row(row)))
+                .collect();
+        }
         // Prune before inserting so a long-lived process cannot accumulate an
         // entry per project that ever sent a span.
         entries.retain(|_, entry| entry.resolved_at.elapsed() < self.ttl * 2);
@@ -404,18 +431,19 @@ impl CloudPolicyCache {
     /// Used after an operator edits fidelity so the change is visible on the
     /// very next batch rather than up to one TTL later.
     pub fn invalidate_all(&self) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        entries.clear();
     }
 
-    /// Forget the cached decision for one project.
+    /// Forget the cached decision for one project, and stop any lookup
+    /// already in flight from caching what it read before this call.
     pub fn invalidate(&self, project_id: i32) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&project_id);
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        entries.remove(&project_id);
     }
 }
 
@@ -697,6 +725,37 @@ mod tests {
             cache.policy_for(7).await.fidelity,
             CloudTelemetryFidelity::Metered,
             "lowering fidelity must take effect without a restart"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lookup_that_read_before_an_invalidation_does_not_cache_the_old_row() {
+        // The interleaving, step by step: a miss records the generation and
+        // reads the row while it still allows `url.path`; the operator then
+        // removes the key and the write path invalidates; only then does the
+        // miss reach `cache_rows`. Caching that read would restore the
+        // withdrawn key for a whole TTL.
+        let cache = cache_with(vec![
+            vec![row(7, CloudTelemetryFidelity::Queryable, &["url.path"])],
+            vec![row(7, CloudTelemetryFidelity::Queryable, &[])],
+        ]);
+        let generation = cache.generation();
+        let stale = cache
+            .fetch_policy_rows(&[7])
+            .await
+            .expect("the in-flight lookup reads the old row");
+        cache.invalidate(7);
+        let answered = cache.cache_rows(&stale, generation);
+        assert_eq!(
+            answered.len(),
+            1,
+            "the in-flight caller still gets its answer"
+        );
+
+        let policy = cache.policy_for(7).await;
+        assert!(
+            !policy.allows_attribute("url.path"),
+            "the next lookup must read the row written after the invalidation"
         );
     }
 
