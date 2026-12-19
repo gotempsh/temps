@@ -47,12 +47,13 @@ export function registerMonitorsEndpoints(program: Command): void {
 
   endpoint(group, updateMonitor, {
     name: "update",
-    description: "Update a monitor's name, check interval, check path or healthy status codes",
+    description: "Update a monitor's name, check interval, check path, healthy status codes or failure threshold",
     path: { monitor_id: 'int' },
     body: {
       accepted_statuses: { kind: 'strings', help: "Status code, class or range counted as healthy, e.g. 200, 2xx or 200-299 (replaces the list). Back to any response below 500: --set accepted_statuses=[]" },
       check_interval_seconds: { kind: 'int', help: "How often to probe, in seconds. **Clamped, not rejected**, exactly like on create: values below 30 are..." },
       check_path: { kind: 'string', help: "Path probed on the monitored environment; must start with '/'" },
+      failure_threshold: { kind: 'int', help: "Failed checks in a row that open an outage, 1 to 10; 1 goes back to the default" },
       name: { kind: 'string', help: "Display name; 1 to 255 characters after trimming" },
     },
   })

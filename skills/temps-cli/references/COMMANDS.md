@@ -8279,7 +8279,7 @@ Manage uptime monitors for status pages
 - `status` - Get current status — all monitors for a project, or a single monitor by ID
 - `history` - Get monitor uptime history
 - `get-health` - Get monitor-based health summaries for multiple projects in a single query
-- `update` - Update a monitor's name, check interval, check path or healthy status codes
+- `update` - Update a monitor's name, check interval, check path, healthy status codes or failure threshold
 - `get-bucketed-status` - Get bucketed status data for a monitor using TimescaleDB
 - `crons` - Crons commands
 - `http-checks` - Http checks commands
@@ -8310,6 +8310,7 @@ Create a new monitor for a project
 | `--check-path <path>` | HTTP health-check path (must start with "/", e.g. /api/healthz). Defaults to "/" for HTTP monitors. | - | No |
 | `--environment-id <id>` | Environment ID (default: 0 for production) | - | No |
 | `--accepted-statuses <codes>` | HTTP codes counted as healthy, e.g. 200 or 2xx,3xx or 200-299,401 (default: any response below 500) | - | No |
+| `--failure-threshold <n>` | Failed checks in a row before an outage opens, 1 to 10 (default 1) | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
 
 ### `monitors add-target`
@@ -8327,6 +8328,7 @@ Monitor a URL, port, TLS certificate or DNS record outside Temps
 | `-i, --interval <seconds>` | Check interval in seconds (default 60, at least 30) | - | No |
 | `--keyword-absent` | Fail when --keyword is present instead of missing | - | No |
 | `--from-nodes` | Also check from online worker nodes; down only when most locations agree | - | No |
+| `--failure-threshold <n>` | Failed checks in a row before an outage opens, 1 to 10 (default 1) | - | No |
 | `--method <method>` | HTTP method (default GET) | - | No |
 | `--expect-status <codes>` | Codes or classes counted as up, e.g. 200,204 or 2xx (default 2xx or 3xx) | - | No |
 | `--keyword <text>` | Text the response body must contain (first 256 KiB; never stored) | - | No |
@@ -8357,6 +8359,7 @@ Change a monitor of a target outside Temps; omitted flags keep their value
 | `--resume` | Start checking again | - | No |
 | `--from-nodes` | Also check from online worker nodes | - | No |
 | `--no-from-nodes` | Check from this server only | - | No |
+| `--failure-threshold <n>` | Failed checks in a row before an outage opens, 1 to 10 (1 is the default) | - | No |
 | `--method <method>` | HTTP method (default GET) | - | No |
 | `--expect-status <codes>` | Codes or classes counted as up, e.g. 200,204 or 2xx (default 2xx or 3xx) | - | No |
 | `--keyword <text>` | Text the response body must contain (first 256 KiB; never stored) | - | No |
@@ -8442,7 +8445,7 @@ Get monitor-based health summaries for multiple projects in a single query
 
 ### `monitors update`
 
-Update a monitor's name, check interval, check path or healthy status codes
+Update a monitor's name, check interval, check path, healthy status codes or failure threshold
 
 **Usage:** `monitors update <monitor-id> [options]`
 
@@ -8453,6 +8456,7 @@ Update a monitor's name, check interval, check path or healthy status codes
 | `--accepted-statuses <value>` | Status code, class or range counted as healthy, e.g. 200, 2xx or 200-299 (replaces the list). Back to any response below 500: --set accepted_statuses=[] (repeatable) | - | No |
 | `--check-interval-seconds <n>` | How often to probe, in seconds. **Clamped, not rejected**, exactly like on create: values below 30 are... | - | No |
 | `--check-path <value>` | Path probed on the monitored environment; must start with '/' | - | No |
+| `--failure-threshold <n>` | Failed checks in a row that open an outage, 1 to 10; 1 goes back to the default | - | No |
 | `--name <value>` | Display name; 1 to 255 characters after trimming | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |

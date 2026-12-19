@@ -21801,6 +21801,17 @@
             "format": "int32",
             "type": "integer"
           },
+          "failure_threshold": {
+            "description": "Failed checks in a row that open an outage, 1 to 10; omitted means 1, the first failed check.",
+            "example": 3,
+            "format": "int32",
+            "maximum": 10,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "monitor_type": {
             "type": "string"
           },
@@ -23395,6 +23406,17 @@
           "check_interval_seconds": {
             "description": "How often to check, in seconds (default 60, at least 30).",
             "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failure_threshold": {
+            "description": "Failed checks in a row that open an outage, 1 to 10; omitted means 1, the first failed check.",
+            "example": 3,
+            "format": "int32",
+            "maximum": 10,
+            "minimum": 1,
             "type": [
               "integer",
               "null"
@@ -58121,6 +58143,11 @@
               "null"
             ]
           },
+          "failure_threshold": {
+            "description": "Failed checks in a row that open an outage; 1, the default, opens it on the first failed check.",
+            "format": "int32",
+            "type": "integer"
+          },
           "id": {
             "format": "int32",
             "type": "integer"
@@ -58184,6 +58211,7 @@
           "check_kind",
           "probe_from_nodes",
           "check_interval_seconds",
+          "failure_threshold",
           "is_active",
           "created_at",
           "updated_at"
@@ -99865,6 +99893,17 @@
               "null"
             ]
           },
+          "failure_threshold": {
+            "description": "Failed checks in a row that open an outage, 1 to 10; 1 goes back to the default, the first failed check.",
+            "example": 3,
+            "format": "int32",
+            "maximum": 10,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "description": "Display name; 1 to 255 characters after trimming.",
             "example": "API health",
@@ -101443,6 +101482,17 @@
           },
           "check_interval_seconds": {
             "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failure_threshold": {
+            "description": "Failed checks in a row that open an outage, 1 to 10; 1 goes back to the default, the first failed check.",
+            "example": 3,
+            "format": "int32",
+            "maximum": 10,
+            "minimum": 1,
             "type": [
               "integer",
               "null"

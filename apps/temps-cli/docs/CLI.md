@@ -3890,6 +3890,7 @@ Create a new monitor for a project
 | `--check-path <path>` | HTTP health-check path (must start with "/", e.g. /api/healthz). Defaults to "/" for HTTP monitors. | - | No |
 | `--environment-id <id>` | Environment ID (default: 0 for production) | - | No |
 | `--accepted-statuses <codes>` | HTTP codes counted as healthy, e.g. 200 or 2xx,3xx or 200-299,401 (default: any response below 500) | - | No |
+| `--failure-threshold <n>` | Failed checks in a row before an outage opens, 1 to 10 (default 1) | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
 
 ### `monitors add-target`
@@ -3907,6 +3908,7 @@ Monitor a URL, port, TLS certificate or DNS record outside Temps
 | `-i, --interval <seconds>` | Check interval in seconds (default 60, at least 30) | - | No |
 | `--keyword-absent` | Fail when --keyword is present instead of missing | - | No |
 | `--from-nodes` | Also check from online worker nodes; down only when most locations agree | - | No |
+| `--failure-threshold <n>` | Failed checks in a row before an outage opens, 1 to 10 (default 1) | - | No |
 | `--method <method>` | HTTP method (default GET) | - | No |
 | `--expect-status <codes>` | Codes or classes counted as up, e.g. 200,204 or 2xx (default 2xx or 3xx) | - | No |
 | `--keyword <text>` | Text the response body must contain (first 256 KiB; never stored) | - | No |
@@ -3937,6 +3939,7 @@ Change a monitor of a target outside Temps; omitted flags keep their value
 | `--resume` | Start checking again | - | No |
 | `--from-nodes` | Also check from online worker nodes | - | No |
 | `--no-from-nodes` | Check from this server only | - | No |
+| `--failure-threshold <n>` | Failed checks in a row before an outage opens, 1 to 10 (1 is the default) | - | No |
 | `--method <method>` | HTTP method (default GET) | - | No |
 | `--expect-status <codes>` | Codes or classes counted as up, e.g. 200,204 or 2xx (default 2xx or 3xx) | - | No |
 | `--keyword <text>` | Text the response body must contain (first 256 KiB; never stored) | - | No |

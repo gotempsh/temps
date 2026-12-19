@@ -57,6 +57,9 @@ pub struct StatusPageMutationAudit {
     /// empty for the default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accepted_statuses: Option<Vec<String>>,
+    /// The monitor's failure threshold after a mutation that sets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_threshold: Option<i32>,
 }
 
 impl AuditOperation for StatusPageMutationAudit {
@@ -428,6 +431,7 @@ mod tests {
             status: Some("resolved".to_string()),
             is_public: Some(true),
             accepted_statuses: None,
+            failure_threshold: None,
         };
 
         assert_eq!(
@@ -502,6 +506,7 @@ pub struct TargetMonitorAudit {
     pub header_names: Vec<String>,
     pub is_active: bool,
     pub probe_from_nodes: bool,
+    pub failure_threshold: i32,
 }
 
 impl AuditOperation for TargetMonitorAudit {

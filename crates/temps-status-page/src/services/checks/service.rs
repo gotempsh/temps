@@ -32,7 +32,9 @@ use super::types::{
     UpdateTargetMonitorRequest,
 };
 use crate::services::interval_history::record_interval_change;
-use crate::services::types::{normalize_check_interval_seconds, DEFAULT_CHECK_INTERVAL_SECS};
+use crate::services::types::{
+    normalize_check_interval_seconds, stored_failure_threshold, DEFAULT_CHECK_INTERVAL_SECS,
+};
 
 /// Target monitors one project may have. Each probes at most every 30 s.
 pub const MAX_TARGET_MONITORS_PER_PROJECT: u64 = 50;
@@ -66,6 +68,19 @@ fn validate_name(project_id: i32, name: &str) -> Result<String, TargetMonitorErr
         });
     }
     Ok(name.to_string())
+}
+
+fn validate_failure_threshold(
+    project_id: i32,
+    requested: i32,
+) -> Result<Option<i32>, TargetMonitorError> {
+    stored_failure_threshold(requested).map_err(|error| TargetMonitorError::Config {
+        project_id,
+        source: CheckConfigError::Invalid {
+            field: "failure_threshold",
+            reason: error.to_string(),
+        },
+    })
 }
 
 /// How long a save waits for a target's address. A lookup that takes
@@ -192,6 +207,11 @@ impl TargetMonitorService {
         request: CreateTargetMonitorRequest,
     ) -> Result<status_monitors::Model, TargetMonitorError> {
         let name = validate_name(project_id, &request.name)?;
+        let failure_threshold = request
+            .failure_threshold
+            .map(|requested| validate_failure_threshold(project_id, requested))
+            .transpose()?
+            .flatten();
         let kind = request.check.kind();
         let target = parse_target(kind, &request.target).map_err(config(project_id))?;
         let check_request = request.request.unwrap_or_default();
@@ -240,6 +260,7 @@ impl TargetMonitorService {
             request_encrypted: Set(request_encrypted),
             probe_from_nodes: Set(request.probe_from_nodes),
             location_results: Set(None),
+            failure_threshold: Set(failure_threshold),
             ..Default::default()
         }
         .insert(&txn)
@@ -319,6 +340,10 @@ impl TargetMonitorService {
         if MonitorCheckKind::from_stored(&model.check_kind) == MonitorCheckKind::Environment {
             return Err(TargetMonitorError::NotTargetMonitor { monitor_id });
         }
+        let failure_threshold = request
+            .failure_threshold
+            .map(|requested| validate_failure_threshold(project_id, requested))
+            .transpose()?;
         let current = self.checks.decode(&model)?;
 
         let spec = request.check.unwrap_or_else(|| current.stored.spec.clone());
@@ -360,6 +385,9 @@ impl TargetMonitorService {
         active.request_encrypted = Set(request_encrypted);
         if let Some(probe_from_nodes) = request.probe_from_nodes {
             active.probe_from_nodes = Set(probe_from_nodes);
+        }
+        if let Some(threshold) = failure_threshold {
+            active.failure_threshold = Set(threshold);
         }
         // The last answers were for the old settings.
         active.location_results = Set(None);

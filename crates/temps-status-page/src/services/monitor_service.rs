@@ -22,10 +22,10 @@ use super::checks::MonitorCheckKind;
 use super::db_retry::with_db_retry;
 use super::interval_history::record_interval_change;
 use super::types::{
-    normalize_check_interval_seconds, validate_accepted_statuses, validate_check_path,
-    CreateMonitorRequest, MonitorResponse, MonitorStatus, StatusBucket, StatusCheckResponse,
-    StatusPageError, UpdateMonitorRequest, UptimeDataPoint, UptimeHistoryResponse,
-    DEFAULT_CHECK_INTERVAL_SECS,
+    normalize_check_interval_seconds, stored_failure_threshold, validate_accepted_statuses,
+    validate_check_path, CreateMonitorRequest, MonitorResponse, MonitorStatus, StatusBucket,
+    StatusCheckResponse, StatusPageError, UpdateMonitorRequest, UptimeDataPoint,
+    UptimeHistoryResponse, DEFAULT_CHECK_INTERVAL_SECS,
 };
 
 const USER_CREATED_MONITOR_BOOTSTRAP_MESSAGE: &str =
@@ -694,6 +694,12 @@ impl MonitorService {
             Some(patterns) => validate_accepted_statuses(patterns)?,
             None => None,
         };
+        let failure_threshold = request
+            .failure_threshold
+            .map(stored_failure_threshold)
+            .transpose()
+            .map_err(|error| StatusPageError::Validation(error.to_string()))?
+            .flatten();
 
         let environment_project_id = environments::Entity::find_by_id(request.environment_id)
             .select_only()
@@ -720,6 +726,7 @@ impl MonitorService {
             monitor_type: Set(monitor_type),
             check_path: Set(request.check_path),
             accepted_statuses: Set(accepted_statuses.map(|patterns| serde_json::json!(patterns))),
+            failure_threshold: Set(failure_threshold),
             // Normalise at the write boundary rather than storing the
             // request verbatim and letting the scheduler silently clamp it.
             // `0`, `-120` and `i32::MAX` all used to round-trip through the
@@ -807,12 +814,20 @@ impl MonitorService {
             && request.check_interval_seconds.is_none()
             && request.check_path.is_none()
             && request.accepted_statuses.is_none()
+            && request.failure_threshold.is_none()
         {
             return Err(StatusPageError::Validation(format!(
                 "nothing to update on monitor {monitor_id}: send at least one of \
-                 name, check_interval_seconds, check_path or accepted_statuses"
+                 name, check_interval_seconds, check_path, accepted_statuses or failure_threshold"
             )));
         }
+        let failure_threshold = request
+            .failure_threshold
+            .map(stored_failure_threshold)
+            .transpose()
+            .map_err(|error| {
+                StatusPageError::Validation(format!("monitor {monitor_id}: {error}"))
+            })?;
         let name = match request.name.as_deref() {
             Some(name) => Some(self.checked_monitor_rename(monitor_id, name).await?),
             None => None,
@@ -835,8 +850,18 @@ impl MonitorService {
             }
         }
 
-        let mut update = status_monitors::Entity::update_many()
-            .col_expr(status_monitors::Column::UpdatedAt, Expr::value(Utc::now()));
+        // `updated_at` is the token that discards a probe result a change made
+        // stale. A running probe checks the same thing whatever the failure
+        // threshold, so an edit of the threshold alone keeps it: a recovery
+        // in flight is still recorded.
+        let only_threshold = name.is_none()
+            && request.check_interval_seconds.is_none()
+            && request.check_path.is_none()
+            && accepted_statuses.is_none();
+        let mut update = status_monitors::Entity::update_many();
+        if !only_threshold {
+            update = update.col_expr(status_monitors::Column::UpdatedAt, Expr::value(Utc::now()));
+        }
         if let Some(name) = name {
             update = update.col_expr(status_monitors::Column::Name, Expr::value(name));
         }
@@ -874,6 +899,13 @@ impl MonitorService {
                 Expr::value(accepted.map(|patterns| serde_json::json!(patterns))),
             );
             check_on_next_sweep = true;
+        }
+        if let Some(threshold) = failure_threshold {
+            // Judged from the next check on; the count of failures so far is kept.
+            update = update.col_expr(
+                status_monitors::Column::FailureThreshold,
+                Expr::value(threshold),
+            );
         }
         if check_on_next_sweep {
             update = update.col_expr(
@@ -2086,6 +2118,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             accepted_statuses: None,
+            failure_threshold: None,
         }
     }
 
@@ -2177,6 +2210,7 @@ mod tests {
                     check_interval_seconds: Some(10),
                     check_path: None,
                     accepted_statuses: None,
+                    failure_threshold: None,
                 },
             )
             .await
@@ -2611,6 +2645,7 @@ mod tests {
                     check_interval_seconds: Some(60),
                     check_path: Some("/api/ready".to_string()),
                     accepted_statuses: None,
+                    failure_threshold: None,
                 },
             )
             .await
@@ -2779,6 +2814,7 @@ mod tests {
                     check_interval_seconds: Some(90),
                     check_path: Some("/user-health".to_string()),
                     accepted_statuses: None,
+                    failure_threshold: None,
                 },
             )
             .await
@@ -2913,6 +2949,7 @@ mod tests {
                     check_interval_seconds: Some(60),
                     check_path: None,
                     accepted_statuses: None,
+                    failure_threshold: None,
                 },
             )
             .await;
@@ -2949,6 +2986,7 @@ mod tests {
                     check_interval_seconds: Some(60),
                     check_path: None,
                     accepted_statuses: None,
+                    failure_threshold: None,
                 },
             )
             .await;
@@ -2983,6 +3021,7 @@ mod tests {
                     check_interval_seconds: Some(60),
                     check_path: None,
                     accepted_statuses: None,
+                    failure_threshold: None,
                 },
             )
             .await;
@@ -4563,6 +4602,111 @@ mod tests {
         assert_eq!(created.accepted_statuses, ["200"]);
     }
 
+    /// A failure threshold is stored only above the default, and one outside 1 to 10 changes nothing.
+    #[tokio::test]
+    async fn failure_threshold_is_stored_above_the_default_only() {
+        let Ok(test_db) = TestDatabase::with_migrations().await else {
+            println!("Docker not available, skipping");
+            return;
+        };
+        let db = test_db.connection_arc();
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+        let project = create_test_project(&db).await;
+        let environment = create_test_environment(&db, project.id).await;
+        let create = |name: &str, failure_threshold: Option<i32>| CreateMonitorRequest {
+            name: name.to_string(),
+            monitor_type: "web".to_string(),
+            environment_id: environment.id,
+            failure_threshold,
+            ..Default::default()
+        };
+
+        let default = service
+            .create_monitor(project.id, create("Default", None))
+            .await
+            .unwrap();
+        assert_eq!(default.failure_threshold, 1);
+        let one = service
+            .create_monitor(project.id, create("One", Some(1)))
+            .await
+            .unwrap();
+        assert_eq!(one.failure_threshold, 1);
+        let three = service
+            .create_monitor(project.id, create("Three", Some(3)))
+            .await
+            .unwrap();
+        assert_eq!(three.failure_threshold, 3);
+        for (id, stored) in [(default.id, None), (one.id, None), (three.id, Some(3))] {
+            let model = service.find_monitor_model(id).await.unwrap();
+            assert_eq!(model.failure_threshold, stored, "monitor {id}");
+        }
+        let refused = service
+            .create_monitor(project.id, create("Zero", Some(0)))
+            .await
+            .expect_err("zero failed checks");
+        assert!(
+            refused.to_string().contains("failure_threshold"),
+            "{refused}"
+        );
+
+        let threshold = |failure_threshold: i32| UpdateMonitorRequest {
+            failure_threshold: Some(failure_threshold),
+            ..Default::default()
+        };
+        let updated = service
+            .update_monitor(default.id, threshold(5))
+            .await
+            .unwrap();
+        assert_eq!(updated.failure_threshold, 5);
+        assert_eq!(updated.name, "Default", "only the threshold changes");
+        assert_eq!(
+            updated.updated_at, default.updated_at,
+            "a probe running when only the threshold changed still records its result"
+        );
+        for out_of_range in [0, -1, 11] {
+            let error = service
+                .update_monitor(default.id, threshold(out_of_range))
+                .await
+                .expect_err("out of range");
+            assert!(
+                matches!(error, StatusPageError::Validation(ref message)
+                    if message.contains(&format!("monitor {}", default.id))
+                        && message.contains(&format!("got {out_of_range}"))),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            service
+                .get_monitor(default.id)
+                .await
+                .unwrap()
+                .failure_threshold,
+            5
+        );
+
+        let reset = service
+            .update_monitor(default.id, threshold(1))
+            .await
+            .unwrap();
+        assert_eq!(reset.failure_threshold, 1);
+        let stored = service.find_monitor_model(default.id).await.unwrap();
+        assert_eq!(stored.failure_threshold, None, "NULL, not 1");
+
+        // An edit of anything else with it still moves the token.
+        let renamed = service
+            .update_monitor(
+                default.id,
+                UpdateMonitorRequest {
+                    name: Some("Renamed".into()),
+                    failure_threshold: Some(2),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(renamed.updated_at > default.updated_at, "{renamed:?}");
+    }
+
     /// Due an hour from now, so an update that reschedules has something to
     /// bring forward.
     async fn push_next_check_out(db: &DatabaseConnection, monitor_id: i32) {
@@ -4651,6 +4795,7 @@ mod tests {
                 check_interval_seconds: (fields & 2 != 0).then_some(interval),
                 check_path: (fields & 4 != 0).then(|| path.clone()),
                 accepted_statuses: (fields & 8 != 0).then(|| accepted.clone()),
+                failure_threshold: None,
             };
 
             service

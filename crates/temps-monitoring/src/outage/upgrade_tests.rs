@@ -11,7 +11,7 @@ use temps_core::notifications::{EmailMessage, NotificationError};
 use temps_entities::{alarms, status_incident_updates};
 
 #[derive(Default)]
-struct Sent(Mutex<Vec<NotificationData>>);
+pub(super) struct Sent(Mutex<Vec<NotificationData>>);
 
 #[async_trait::async_trait]
 impl NotificationService for Sent {
@@ -27,16 +27,16 @@ impl NotificationService for Sent {
     }
 }
 
-struct Installation {
+pub(super) struct Installation {
     _database: temps_test_utils::TestDatabase,
-    db: Arc<DatabaseConnection>,
+    pub(super) db: Arc<DatabaseConnection>,
     sent: Arc<Sent>,
-    service: Arc<OutageDetectionService>,
+    pub(super) service: Arc<OutageDetectionService>,
     project_id: i32,
     environment_id: i32,
-    deployment_id: i32,
+    pub(super) deployment_id: i32,
     old_deployment_id: i32,
-    monitor_id: i32,
+    pub(super) monitor_id: i32,
 }
 
 const REFUSED: &str =
@@ -46,7 +46,7 @@ const HTTP_403: &str = "HTTP 403 Forbidden (after 1 attempts)";
 
 /// An environment with a replaced deployment, a current one and a monitor.
 /// `None` without a container runtime.
-async fn installation() -> Option<Installation> {
+pub(super) async fn installation() -> Option<Installation> {
     let database = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(database) => database,
         Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
@@ -156,6 +156,11 @@ fn started(db: &Arc<DatabaseConnection>, sent: &Arc<Sent>) -> Arc<OutageDetectio
 }
 
 impl Installation {
+    /// Another process on the same database, as after a restart.
+    pub(super) fn restarted(&self) -> Arc<OutageDetectionService> {
+        started(&self.db, &self.sent)
+    }
+
     async fn incident(&self, status: &str, message: Option<&str>, hours_ago: i64) -> i32 {
         let started = Utc::now() - Duration::hours(hours_ago);
         status_incidents::ActiveModel {
@@ -175,7 +180,7 @@ impl Installation {
         .id
     }
 
-    async fn alarm(&self, deployment_id: i32, message: &str, hours_ago: i64) -> i32 {
+    pub(super) async fn alarm(&self, deployment_id: i32, message: &str, hours_ago: i64) -> i32 {
         let fired = Utc::now() - Duration::hours(hours_ago);
         alarms::ActiveModel {
             project_id: Set(Some(self.project_id)),
@@ -200,8 +205,15 @@ impl Installation {
         .id
     }
 
-    async fn check(&self, status: &str, message: Option<&str>, minutes_ago: i64) {
+    /// Save a check of the monitor's current target, as the scheduler does; its id.
+    pub(super) async fn check(&self, status: &str, message: Option<&str>, minutes_ago: i64) -> i32 {
+        let monitor = status_monitors::Entity::find_by_id(self.monitor_id)
+            .one(self.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
         status_checks::ActiveModel {
+            checked_subject: Set(Some(monitor.checked_subject())),
             monitor_id: Set(self.monitor_id),
             status: Set(status.into()),
             checked_at: Set(Utc::now() - Duration::minutes(minutes_ago)),
@@ -210,11 +222,12 @@ impl Installation {
         }
         .insert(self.db.as_ref())
         .await
-        .unwrap();
+        .unwrap()
+        .id
     }
 
     /// A check as the scheduler reports it, through the event loop.
-    async fn report(&self, status: &str, message: Option<&str>) {
+    pub(super) async fn report(&self, status: &str, message: Option<&str>) {
         struct OneJob(Option<Job>);
         #[async_trait::async_trait]
         impl JobReceiver for OneJob {
@@ -229,6 +242,7 @@ impl Installation {
             monitor_id: self.monitor_id,
             status: status.into(),
             error_message: message.map(str::to_string),
+            check_id: None,
         });
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -247,7 +261,7 @@ impl Installation {
             .unwrap()
     }
 
-    async fn alarm_row(&self, id: i32) -> alarms::Model {
+    pub(super) async fn alarm_row(&self, id: i32) -> alarms::Model {
         alarms::Entity::find_by_id(id)
             .one(self.db.as_ref())
             .await
@@ -263,11 +277,11 @@ impl Installation {
             .unwrap()
     }
 
-    async fn open_incidents(&self) -> usize {
+    pub(super) async fn open_incidents(&self) -> usize {
         self.service.get_active_incidents().await.unwrap().len()
     }
 
-    fn sent(&self) -> Vec<NotificationData> {
+    pub(super) fn sent(&self) -> Vec<NotificationData> {
         self.sent.0.lock().unwrap().clone()
     }
 }
@@ -311,7 +325,7 @@ async fn the_first_operational_check_closes_what_was_left_open() {
     i.report("operational", Some("Returning HTTP 401")).await;
     let restarted = started(&i.db, &i.sent);
     restarted
-        .process_check(i.monitor_id, MonitorStatus::Operational, None)
+        .process_check(i.monitor_id, None, MonitorStatus::Operational, None)
         .await
         .unwrap();
     assert_eq!(i.sent().len(), 1);
