@@ -38,6 +38,9 @@ use temps_core::CronConcurrencyPolicy;
 use temps_entities::{environments, nodes, projects};
 use temps_workload_plane::{ApplyRequest, Owner, WorkloadPlane};
 
+mod pending_completions;
+use pending_completions::{PendingCompletion, PendingCompletions};
+
 #[derive(Error, Debug)]
 pub enum CronServiceError {
     #[error("Database error: {0}")]
@@ -211,21 +214,10 @@ pub struct DatabaseCronConfigService {
     /// loaded. Unset means `workflow` crons are recorded as failed with
     /// that reason.
     workflows: OnceLock<Arc<dyn temps_core::WorkflowControl>>,
-    /// Answers of `http` calls whose row this server could not update (the
-    /// database failed while the answer was written), by cron. The row is
-    /// still `running`, which would skip the cron's next occurrences, so the
-    /// answer is written again before the cron's next claim. At most one
-    /// per cron: a cron with one is not called again until it is written.
-    unrecorded_answers: std::sync::Mutex<HashMap<i32, UnrecordedAnswer>>,
-}
-
-/// An `http` call's answer that could not be written to its `running` row.
-struct UnrecordedAnswer {
-    execution_id: i32,
-    answered: cron_executions::ActiveModel,
-    /// When the call started. Past [`HTTP_CALL_STALE_AFTER`], the next claim
-    /// closes the row as interrupted instead, so the answer is dropped.
-    at: DateTime<Utc>,
+    /// Results and alarms of `http` calls the database could not take when
+    /// the call ended, written again on every sweep before anything is
+    /// claimed ([`pending_completions`]).
+    pending: Arc<PendingCompletions>,
 }
 
 /// Whether a database error is one that clears without operator action (no
@@ -456,33 +448,26 @@ impl DatabaseCronConfigService {
             alarm_service: OnceLock::new(),
             plane: OnceLock::new(),
             workflows: OnceLock::new(),
-            unrecorded_answers: std::sync::Mutex::new(HashMap::new()),
+            pending: Arc::new(PendingCompletions::default()),
         })
     }
 
-    fn unrecorded_answers(&self) -> std::sync::MutexGuard<'_, HashMap<i32, UnrecordedAnswer>> {
-        // Held only to insert or remove one entry, never across an await;
-        // a panic while holding it leaves the map intact.
-        self.unrecorded_answers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Write the answer of `call`, the `running` row the claim recorded for
-    /// `cron`, retrying a transient database failure. If it still cannot be
-    /// written, it is kept and written before the cron's next claim
-    /// ([`Self::write_unrecorded_answer`]); the HTTP request is never made
-    /// again for it.
-    async fn record_answer(
+    /// Close `call`, the `running` row the claim recorded for `cron`, with
+    /// `completed` (its answer, or why it was not made), retrying a
+    /// transient database failure. If it still cannot be written, it is kept
+    /// and written again by the next sweep, on this server, whoever claims
+    /// the cron's next occurrence ([`pending_completions::flush`]); the HTTP
+    /// request is never made again for it.
+    async fn record_completion(
         &self,
         cron: &crons::Model,
         call: i32,
-        answered: cron_executions::ActiveModel,
+        completed: cron_executions::ActiveModel,
         at: DateTime<Utc>,
     ) -> Result<(), CronServiceError> {
         let written = answer_write_retry()
             .retry_if(
-                || answered.clone().update(self.db.as_ref()),
+                || completed.clone().update(self.db.as_ref()),
                 is_transient_db_error,
             )
             .await;
@@ -493,16 +478,17 @@ impl DatabaseCronConfigService {
                     cron_id = cron.id,
                     project_id = cron.project_id,
                     execution_id = call,
-                    "Could not record the answer of cron {}'s call (execution {}); it is \
-                     written again before the cron's next run: {e}",
+                    "Could not record the result of cron {}'s call (execution {}); it is \
+                     written again on the next sweep: {e}",
                     cron.id,
                     call
                 );
-                self.unrecorded_answers().insert(
-                    cron.id,
-                    UnrecordedAnswer {
-                        execution_id: call,
-                        answered,
+                self.pending.keep(
+                    call,
+                    PendingCompletion {
+                        cron_id: cron.id,
+                        execution: Some(completed),
+                        alarm: None,
                         at,
                     },
                 );
@@ -511,38 +497,15 @@ impl DatabaseCronConfigService {
         }
     }
 
-    /// Write the answer [`Self::record_answer`] could not, if `cron_id` has
-    /// one, so its `running` row does not skip the occurrence about to be
-    /// claimed. Best effort: a failure keeps it for the next attempt.
-    async fn write_unrecorded_answer(&self, cron_id: i32) {
-        let Some(pending) = self.unrecorded_answers().remove(&cron_id) else {
-            return;
-        };
-        let stale = Utc::now() - pending.at
-            > chrono::Duration::from_std(HTTP_CALL_STALE_AFTER).unwrap_or(chrono::Duration::MAX);
-        if stale {
-            // The claim closes the row as interrupted.
-            return;
-        }
-        match pending.answered.clone().update(self.db.as_ref()).await {
-            Ok(_) => info!(
-                cron_id,
-                execution_id = pending.execution_id,
-                "Recorded the answer of a cron call that could not be written when it came"
-            ),
-            // The row is gone (the cron was removed): nothing to close.
-            Err(sea_orm::DbErr::RecordNotUpdated | sea_orm::DbErr::RecordNotFound(_)) => {}
-            Err(e) => {
-                warn!(
-                    cron_id,
-                    execution_id = pending.execution_id,
-                    "Still could not record the answer of cron {cron_id}'s call (execution \
-                     {}); trying again before its next run: {e}",
-                    pending.execution_id
-                );
-                self.unrecorded_answers().entry(cron_id).or_insert(pending);
-            }
-        }
+    /// Write the kept completions of `cron_id`, or of every cron.
+    async fn flush_pending_completions(&self, cron_id: Option<i32>) {
+        pending_completions::flush(
+            &self.pending,
+            self.db.as_ref(),
+            self.alarm_service.get(),
+            cron_id,
+        )
+        .await;
     }
 
     /// Wire in the workflows engine that `workflow` crons start runs on.
@@ -1147,6 +1110,9 @@ impl DatabaseCronConfigService {
     /// once a slot frees up. Each run records its own result, as before.
     async fn run_due_crons(self: &Arc<Self>, runs: &mut CronRuns, now: DateTime<Utc>) {
         runs.begin_sweep();
+        // Before any claim, and whether or not the cron is due now: a row
+        // left `running` skips the cron's next occurrence on every server.
+        self.flush_pending_completions(None).await;
 
         let crons_list = match Self::due_crons_query(now).all(self.db.as_ref()).await {
             Ok(crons_list) => crons_list,
@@ -1456,7 +1422,7 @@ impl DatabaseCronConfigService {
             // that one while it can still start in time: the claim takes it
             // too, and it is started below ([`after_due`]).
             if cron.mode == crons::MODE_HTTP {
-                self.write_unrecorded_answer(cron.id).await;
+                self.flush_pending_completions(Some(cron.id)).await;
             }
             let (claimed_at, http_call, catch_up) =
                 match self.claim_occurrence(cron, due_at, &schedule, now).await? {
@@ -1525,30 +1491,21 @@ impl DatabaseCronConfigService {
                 Err(CronServiceError::DatabaseError(e)) => {
                     // Not left `running`, which would skip the cron's next
                     // occurrences until it went stale.
+                    // Kept and written again by the next sweep if the
+                    // database fails here too.
                     if let Some(call) = http_call {
-                        let ended = cron_executions::Entity::update_many()
-                            .col_expr(
-                                cron_executions::Column::State,
-                                Expr::value(cron_executions::STATE_FAILED),
-                            )
-                            .col_expr(cron_executions::Column::FinishedAt, Expr::value(Utc::now()))
-                            .col_expr(cron_executions::Column::StatusCode, Expr::value(500))
-                            .col_expr(
-                                cron_executions::Column::ErrorMessage,
-                                Expr::value(format!(
-                                    "DatabaseError: could not resolve the deployment to call: {e}"
-                                )),
-                            )
-                            .filter(cron_executions::Column::Id.eq(call))
-                            .exec(self.db.as_ref())
-                            .await;
-                        if let Err(end_error) = ended {
-                            warn!(
-                                cron_id = cron.id,
-                                execution_id = call,
-                                "Could not record the call that was not made: {end_error}"
-                            );
-                        }
+                        let not_made = cron_executions::ActiveModel {
+                            id: sea_orm::ActiveValue::Unchanged(call),
+                            state: Set(Some(cron_executions::STATE_FAILED.to_string())),
+                            finished_at: Set(Some(Utc::now())),
+                            status_code: Set(500),
+                            error_message: Set(Some(format!(
+                                "DatabaseError: could not resolve the deployment to call: {e}"
+                            ))),
+                            ..Default::default()
+                        };
+                        // Logged, and kept, by `record_completion`.
+                        let _ = self.record_completion(cron, call, not_made, now).await;
                     }
                     return Err(CronServiceError::DatabaseError(e));
                 }
@@ -1605,7 +1562,7 @@ impl DatabaseCronConfigService {
                     let mut answered = new_execution;
                     answered.id = sea_orm::ActiveValue::Unchanged(call);
                     answered.state = Set(None);
-                    self.record_answer(cron, call, answered, now).await
+                    self.record_completion(cron, call, answered, now).await
                 }
                 None => new_execution
                     .insert(self.db.as_ref())
@@ -1630,33 +1587,16 @@ impl DatabaseCronConfigService {
                 };
 
                 if let Some(alarm_service) = self.alarm_service.get() {
-                    let alarm_service = Arc::clone(alarm_service);
-                    let request = Self::failure_alarm(cron, &e, &url, last_successful_run);
-                    let (cron_id, project_id) = (cron.id, cron.project_id);
-                    // Delivery waits on notification providers; the scheduler
-                    // must not, or one stalled provider would hold up every
-                    // later cron.
-                    tokio::spawn(async move {
-                        match time::timeout(
-                            ALARM_DELIVERY_TIMEOUT,
-                            alarm_service.fire_alarm(request),
-                        )
-                        .await
-                        {
-                            Ok(Ok(_)) => {}
-                            Ok(Err(alarm_err)) => error!(
-                                "Failed to raise alarm for failed cron {} in project {}: {}",
-                                cron_id, project_id, alarm_err
-                            ),
-                            Err(_) => error!(
-                                "Raising the alarm for failed cron {} in project {} did not \
-                                 finish within {}s; notification delivery may be stalled",
-                                cron_id,
-                                project_id,
-                                ALARM_DELIVERY_TIMEOUT.as_secs()
-                            ),
-                        }
-                    });
+                    // Kept with the call, and raised again by the next
+                    // sweep, if the database fails while it is stored.
+                    pending_completions::spawn_alarm(
+                        Arc::clone(alarm_service),
+                        Arc::clone(&self.pending),
+                        Self::failure_alarm(cron, &e, &url, last_successful_run),
+                        cron.id,
+                        http_call,
+                        now,
+                    );
                 } else {
                     warn!(
                         "Cron {} in project {} failed but no alarm service is wired; \

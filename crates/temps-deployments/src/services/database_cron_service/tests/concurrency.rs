@@ -1488,12 +1488,11 @@ async fn an_http_call_whose_deployment_lookup_failed_does_not_hold_the_cron() {
 }
 
 /// The endpoint answered, but the database failed while the answer was
-/// written. The failed call still raises its alarm, and its row, left
-/// `running`, does not skip the cron's next occurrences until it goes stale:
-/// the answer is written before the next claim.
+/// written, and while the call's alarm was stored. Both are kept and written
+/// by the next sweep: the alarm is raised, and the row, left `running`, does
+/// not skip the cron's next occurrences until it goes stale.
 #[tokio::test]
 async fn an_answer_that_could_not_be_recorded_neither_holds_the_cron_nor_loses_its_alarm() {
-    use sea_orm::ConnectionTrait;
     let Some(test_db) = database_or_skip().await else {
         return;
     };
@@ -1502,7 +1501,14 @@ async fn an_answer_that_could_not_be_recorded_neither_holds_the_cron_nor_loses_i
         b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
     )
     .await;
-    let (project, environment, _) = cron_fixture_on_port(&db, endpoint.port).await;
+    let (project, environment, fixture) = cron_fixture_on_port(&db, endpoint.port).await;
+    // Only the cron under test is due when the sweep runs.
+    set_next_run(
+        db.as_ref(),
+        fixture.id,
+        Utc::now() + chrono::Duration::hours(1),
+    )
+    .await;
     let slow = crons::ActiveModel {
         project_id: Set(project.id),
         environment_id: Set(environment.id),
@@ -1543,18 +1549,13 @@ async fn an_answer_that_could_not_be_recorded_neither_holds_the_cron_nor_loses_i
     let calling = service.clone();
     let call = tokio::spawn(async move { calling.process_cron(&first, Utc::now()).await });
     endpoint.slow_called().await;
-    // The answer comes while its row cannot be written.
-    db.execute_unprepared("ALTER TABLE cron_executions RENAME TO cron_executions_away")
-        .await
-        .expect("hide the executions");
+    // The answer comes while neither its row nor its alarm can be stored.
+    hide(db.as_ref(), &["cron_executions", "alarms"]).await;
     endpoint.gate.add_permits(1);
     let failed = tokio::time::timeout(Duration::from_secs(10), call)
         .await
         .expect("the call ends")
         .expect("call task");
-    db.execute_unprepared("ALTER TABLE cron_executions_away RENAME TO cron_executions")
-        .await
-        .expect("restore the executions");
     assert!(
         matches!(
             failed,
@@ -1562,8 +1563,15 @@ async fn an_answer_that_could_not_be_recorded_neither_holds_the_cron_nor_loses_i
         ),
         "the call's failure is reported, not the write's: {failed:?}"
     );
-    let alarms = wait_for_cron_alarms(db.as_ref(), project.id).await;
-    assert_eq!(alarms.len(), 1, "the failed call raised its alarm");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while service.pending.alarms() == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the alarm that could not be stored is kept"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    restore(db.as_ref(), &["cron_executions", "alarms"]).await;
     let history = executions_of(db.as_ref(), slow.id).await;
     let [unanswered] = history.as_slice() else {
         panic!("the call's row only: {history:?}");
@@ -1572,6 +1580,20 @@ async fn an_answer_that_could_not_be_recorded_neither_holds_the_cron_nor_loses_i
         unanswered.state.as_deref(),
         Some(cron_executions::STATE_RUNNING),
         "{unanswered:?}"
+    );
+
+    // The next sweep, with nothing due, writes both.
+    service
+        .run_due_crons(&mut CronRuns::new(1), Utc::now())
+        .await;
+    let alarms = wait_for_cron_alarms(db.as_ref(), project.id).await;
+    assert_eq!(alarms.len(), 1, "the failed call raised its alarm");
+    let history = executions_of(db.as_ref(), slow.id).await;
+    assert!(
+        history
+            .iter()
+            .all(|row| row.state.is_none() && row.status_code == 503),
+        "answered: {history:?}"
     );
 
     // The next occurrence is called, not skipped behind that row, and the
@@ -1661,7 +1683,7 @@ fn answer_of(model: &cron_executions::Model) -> cron_executions::ActiveModel {
 
 /// A dropped connection while the answer is written is retried, and the
 /// answer is recorded; an error that retrying cannot fix is not retried,
-/// and the answer is kept and written before the cron's next claim.
+/// and the answer is kept and written by the next sweep.
 #[tokio::test]
 async fn an_answer_write_is_retried_only_when_the_failure_is_transient() {
     use sea_orm::{DatabaseBackend, DbErr, MockDatabase, RuntimeErr};
@@ -1676,10 +1698,10 @@ async fn an_answer_write_is_retried_only_when_the_failure_is_transient() {
     );
     let service = cron_service(&db);
     service
-        .record_answer(&http_cron(), call.id, answer_of(&call), Utc::now())
+        .record_completion(&http_cron(), call.id, answer_of(&call), Utc::now())
         .await
         .expect("recorded on the second attempt");
-    assert!(service.unrecorded_answers().is_empty());
+    assert_eq!(service.pending.len(), 0);
     drop(service);
     let log = Arc::try_unwrap(db)
         .unwrap_or_else(|_| panic!("db still has owners"))
@@ -1694,15 +1716,15 @@ async fn an_answer_write_is_retried_only_when_the_failure_is_transient() {
     );
     let service = cron_service(&db);
     let failed = service
-        .record_answer(&http_cron(), call.id, answer_of(&call), Utc::now())
+        .record_completion(&http_cron(), call.id, answer_of(&call), Utc::now())
         .await;
     assert!(
         matches!(failed, Err(CronServiceError::DatabaseError(_))),
         "{failed:?}"
     );
-    assert!(service.unrecorded_answers().contains_key(&9), "kept");
-    service.write_unrecorded_answer(9).await;
-    assert!(service.unrecorded_answers().is_empty(), "written");
+    assert_eq!(service.pending.len(), 1, "kept");
+    service.flush_pending_completions(Some(9)).await;
+    assert_eq!(service.pending.len(), 0, "written");
     drop(service);
     let log = Arc::try_unwrap(db)
         .unwrap_or_else(|_| panic!("db still has owners"))
@@ -1732,4 +1754,260 @@ fn only_a_failure_that_clears_by_itself_is_transient() {
     ] {
         assert!(!is_transient_db_error(&lasting), "{lasting}");
     }
+}
+
+/// Rename each of `tables` away, so statements on it fail.
+async fn hide(db: &DatabaseConnection, tables: &[&str]) {
+    use sea_orm::ConnectionTrait;
+    for table in tables {
+        db.execute_unprepared(&format!("ALTER TABLE {table} RENAME TO {table}_away"))
+            .await
+            .unwrap_or_else(|e| panic!("hide {table}: {e}"));
+    }
+}
+
+/// Undo [`hide`].
+async fn restore(db: &DatabaseConnection, tables: &[&str]) {
+    use sea_orm::ConnectionTrait;
+    for table in tables {
+        db.execute_unprepared(&format!("ALTER TABLE {table}_away RENAME TO {table}"))
+            .await
+            .unwrap_or_else(|e| panic!("restore {table}: {e}"));
+    }
+}
+
+async fn http_cron_at(
+    db: &DatabaseConnection,
+    project_id: i32,
+    environment_id: i32,
+    schedule: &str,
+) -> crons::Model {
+    crons::ActiveModel {
+        project_id: Set(project_id),
+        environment_id: Set(environment_id),
+        path: Set("/slow".to_string()),
+        schedule: Set(schedule.to_string()),
+        next_run: Set(Some(whole_minute_ago(2))),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("cron insert")
+}
+
+async fn cron_row(db: &DatabaseConnection, cron_id: i32) -> crons::Model {
+    crons::Entity::find_by_id(cron_id)
+        .one(db)
+        .await
+        .expect("cron lookup")
+        .expect("cron row")
+}
+
+/// Call `cron_id` on `service` while its answer cannot be written, and
+/// return the call's row, left `running`.
+async fn call_losing_its_answer(
+    db: &Arc<DatabaseConnection>,
+    endpoint: &GatedEndpoint,
+    service: &Arc<DatabaseCronConfigService>,
+    cron_id: i32,
+) -> cron_executions::Model {
+    let due = cron_row(db.as_ref(), cron_id).await;
+    let calling = Arc::clone(service);
+    let call = tokio::spawn(async move { calling.process_cron(&due, Utc::now()).await });
+    endpoint.slow_called().await;
+    hide(db.as_ref(), &["cron_executions"]).await;
+    endpoint.gate.add_permits(1);
+    let lost = tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .expect("the call ends")
+        .expect("call task");
+    restore(db.as_ref(), &["cron_executions"]).await;
+    assert!(
+        matches!(lost, Err(CronServiceError::DatabaseError(_))),
+        "{lost:?}"
+    );
+    let history = executions_of(db.as_ref(), cron_id).await;
+    let [running] = history.as_slice() else {
+        panic!("the call's row only: {history:?}");
+    };
+    assert_eq!(
+        running.state.as_deref(),
+        Some(cron_executions::STATE_RUNNING),
+        "{running:?}"
+    );
+    running.clone()
+}
+
+async fn execution(db: &DatabaseConnection, id: i32) -> cron_executions::Model {
+    cron_executions::Entity::find_by_id(id)
+        .one(db)
+        .await
+        .expect("execution lookup")
+        .expect("execution row")
+}
+
+/// An hourly cron's answer that could not be written is written by the
+/// next sweep, not an hour later at the cron's next occurrence, by when it
+/// would be past the stale cutoff and the call recorded as interrupted.
+#[tokio::test]
+async fn a_lost_answer_is_written_by_the_next_sweep_though_the_cron_is_not_due() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let endpoint = GatedEndpoint::start().await;
+    let (project, environment, fixture) = cron_fixture_on_port(&db, endpoint.port).await;
+    // Only the cron under test is due when the sweep runs.
+    set_next_run(
+        db.as_ref(),
+        fixture.id,
+        Utc::now() + chrono::Duration::hours(1),
+    )
+    .await;
+    let hourly = http_cron_at(db.as_ref(), project.id, environment.id, "0 * * * *").await;
+    let service = Arc::new(cron_service(&db));
+
+    let call = call_losing_its_answer(&db, &endpoint, &service, hourly.id).await;
+    assert!(
+        cron_row(db.as_ref(), hourly.id)
+            .await
+            .next_run
+            .is_some_and(|next| next > Utc::now()),
+        "not due again before the next hour"
+    );
+    service
+        .run_due_crons(&mut CronRuns::new(1), Utc::now())
+        .await;
+    let answered = execution(db.as_ref(), call.id).await;
+    assert_eq!(answered.state, None, "{answered:?}");
+    assert_eq!(answered.status_code, 200, "{answered:?}");
+}
+
+/// Two servers share the database. The one whose answer could not be
+/// written writes it on its own sweep, though the other claimed the cron's
+/// next occurrence first (and skipped it behind the `running` row), so the
+/// cron is never due on the first server again before it does.
+#[tokio::test]
+async fn a_lost_answer_is_written_though_another_server_claims_the_cron_first() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let endpoint = GatedEndpoint::start().await;
+    let (project, environment, fixture) = cron_fixture_on_port(&db, endpoint.port).await;
+    // Only the cron under test is due when the sweep runs.
+    set_next_run(
+        db.as_ref(),
+        fixture.id,
+        Utc::now() + chrono::Duration::hours(1),
+    )
+    .await;
+    let cron = http_cron_at(db.as_ref(), project.id, environment.id, "* * * * *").await;
+    let (this_server, other_server) = (Arc::new(cron_service(&db)), cron_service(&db));
+
+    let call = call_losing_its_answer(&db, &endpoint, &this_server, cron.id).await;
+    set_next_run(db.as_ref(), cron.id, whole_minute_ago(1)).await;
+    other_server
+        .process_cron(&cron_row(db.as_ref(), cron.id).await, Utc::now())
+        .await
+        .expect("skip");
+    let history = executions_of(db.as_ref(), cron.id).await;
+    assert!(
+        history
+            .iter()
+            .any(|row| row.state.as_deref() == Some(cron_executions::STATE_SKIPPED)),
+        "the other server skipped behind the running row: {history:?}"
+    );
+
+    this_server
+        .run_due_crons(&mut CronRuns::new(1), Utc::now())
+        .await;
+    let answered = execution(db.as_ref(), call.id).await;
+    assert_eq!(answered.state, None, "{answered:?}");
+    assert_eq!(answered.status_code, 200, "{answered:?}");
+
+    // And the other server calls the next occurrence.
+    set_next_run(db.as_ref(), cron.id, whole_minute_ago(1)).await;
+    endpoint.gate.add_permits(1);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        other_server.process_cron(&cron_row(db.as_ref(), cron.id).await, Utc::now()),
+    )
+    .await
+    .expect("the next call ends")
+    .expect("run");
+    assert_eq!(endpoint.slow_calls.load(Ordering::SeqCst), 2, "called");
+}
+
+/// A call whose deployment could not be looked up, and whose row could not
+/// then be closed as failed either, is closed by the next sweep: left
+/// `running`, it would skip the cron's next occurrences until it went stale.
+#[tokio::test]
+async fn a_call_not_made_whose_row_could_not_be_closed_is_closed_by_the_next_sweep() {
+    use sea_orm::ConnectionTrait;
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let endpoint = GatedEndpoint::start().await;
+    let (_, _, cron) = cron_fixture_on_port(&db, endpoint.port).await;
+    set_next_run(db.as_ref(), cron.id, whole_minute_ago(2)).await;
+    let service = Arc::new(cron_service(&db));
+
+    // The claim reads only `crons` and `cron_executions`; the lookup that
+    // follows fails, and so does closing the call's row as failed.
+    db.execute_unprepared(
+        "CREATE FUNCTION refuse_failed_call() RETURNS trigger AS $$ BEGIN \
+         IF NEW.state = 'failed' THEN RAISE EXCEPTION 'closing the call is refused'; END IF; \
+         RETURN NEW; END $$ LANGUAGE plpgsql",
+    )
+    .await
+    .expect("trigger function");
+    db.execute_unprepared(
+        "CREATE TRIGGER refuse_failed_call BEFORE UPDATE ON cron_executions \
+         FOR EACH ROW EXECUTE FUNCTION refuse_failed_call()",
+    )
+    .await
+    .expect("trigger");
+    hide(db.as_ref(), &["deployment_containers"]).await;
+    let failed = service
+        .process_cron(&cron_row(db.as_ref(), cron.id).await, Utc::now())
+        .await;
+    restore(db.as_ref(), &["deployment_containers"]).await;
+    db.execute_unprepared("DROP TRIGGER refuse_failed_call ON cron_executions")
+        .await
+        .expect("drop trigger");
+    assert!(
+        matches!(failed, Err(CronServiceError::DatabaseError(_))),
+        "{failed:?}"
+    );
+    let history = executions_of(db.as_ref(), cron.id).await;
+    let [call] = history.as_slice() else {
+        panic!("one record of the call that was not made: {history:?}");
+    };
+    assert_eq!(
+        call.state.as_deref(),
+        Some(cron_executions::STATE_RUNNING),
+        "{call:?}"
+    );
+
+    service
+        .run_due_crons(&mut CronRuns::new(1), Utc::now())
+        .await;
+    let closed = execution(db.as_ref(), call.id).await;
+    assert_eq!(
+        closed.state.as_deref(),
+        Some(cron_executions::STATE_FAILED),
+        "{closed:?}"
+    );
+    assert!(
+        closed
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("DatabaseError")),
+        "{closed:?}"
+    );
+    assert_eq!(endpoint.answered.load(Ordering::SeqCst), 0, "not called");
 }
