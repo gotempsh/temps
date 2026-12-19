@@ -55,7 +55,7 @@ pub struct AccessFoundationBackfillSummary {
 }
 
 /// The walk, in order: each phase, the next one, and its batch statement.
-/// A statement takes the last key copied (`''` at the start) and the batch
+/// A statement takes the last key copied (NULL at the start) and the batch
 /// size, and returns the last key of its batch (none once the table is
 /// walked) and the rows it wrote.
 fn phases() -> [(&'static str, Option<&'static str>, String); 4] {
@@ -66,7 +66,7 @@ fn phases() -> [(&'static str, Option<&'static str>, String); 4] {
             r#"
 WITH batch AS MATERIALIZED (
  SELECT id, created_at FROM sandboxes
- WHERE id > coalesce(nullif($1, '')::integer, -1) ORDER BY id LIMIT $2
+ WHERE ($1::text IS NULL OR id > $1::integer) ORDER BY id LIMIT $2
  FOR KEY SHARE NOWAIT
 ), consumers AS (
  INSERT INTO access_consumers(id, kind, sandbox_id, created_at)
@@ -84,7 +84,7 @@ SELECT (SELECT max(id)::text FROM batch) AS last_key, (SELECT count(*) FROM cons
                 r#"
 WITH batch AS MATERIALIZED (
  SELECT id, version, policy, max_ttl_seconds, updated_at FROM sandbox_access_services
- WHERE id > $1 ORDER BY id LIMIT $2
+ WHERE ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2
  FOR SHARE NOWAIT
 ), current_revisions AS (
  INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds, recorded_at)
@@ -109,7 +109,7 @@ SELECT (SELECT max(id) FROM batch) AS last_key,
                 r#"
 WITH batch AS MATERIALIZED (
  SELECT id, version, vault_id, name, ttl_seconds, service_ids, updated_at FROM access_bundles
- WHERE id > $1 ORDER BY id LIMIT $2
+ WHERE ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2
  FOR SHARE NOWAIT
 ), current_revisions AS (
  INSERT INTO access_bundle_revisions(bundle_id, revision, vault_id, name, ttl_seconds, recorded_at)
@@ -157,7 +157,7 @@ SELECT (SELECT max(id) FROM batch) AS last_key,
             r#"
 WITH batch AS MATERIALIZED (
  SELECT id, service_ids FROM access_vaults
- WHERE id > $1 ORDER BY id LIMIT $2
+ WHERE ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2
  FOR SHARE NOWAIT
 ), members AS (
  INSERT INTO access_vault_services(vault_id, service_id)
@@ -217,12 +217,20 @@ pub(crate) async fn backfill_in_batches(
             ))
             .await?;
         let Some(cursor) = cursor else {
+            // A deletion that read the cursor just before the last batch
+            // removed it may have kept rows after that batch emptied them.
+            tx.execute_unprepared(
+                "DELETE FROM access_foundation_deleted_grants;
+                 DELETE FROM access_foundation_deleted_sessions",
+            )
+            .await?;
             tx.commit().await?;
             summary.complete = true;
             return Ok(summary);
         };
         let phase: String = cursor.try_get("", "phase")?;
-        let after: String = cursor.try_get("", "after_key")?;
+        // None until the phase has copied a batch: a key can be '' or -1.
+        let after: Option<String> = cursor.try_get("", "after_key")?;
         let Some((_, next, sql)) = phases.iter().find(|(name, _, _)| *name == phase) else {
             return Err(DbErr::Custom(format!(
                 "The access data model backfill cursor is in unknown phase {phase:?}"
@@ -255,7 +263,7 @@ pub(crate) async fn backfill_in_batches(
             (None, Some(next)) => {
                 tx.execute(Statement::from_sql_and_values(
                     DatabaseBackend::Postgres,
-                    "UPDATE access_foundation_backfill SET phase = $1, after_key = '' WHERE singleton",
+                    "UPDATE access_foundation_backfill SET phase = $1, after_key = NULL WHERE singleton",
                     [(*next).into()],
                 ))
                 .await?;
@@ -526,7 +534,7 @@ ORDER BY 1
                 assert_eq!(
                     rows(
                         db,
-                        "SELECT phase || ' ' || after_key FROM access_foundation_backfill"
+                        "SELECT phase || ' ' || coalesce(after_key, '(none)') FROM access_foundation_backfill"
                     )
                     .await,
                     ["bundles bundle_f_4"],
@@ -565,6 +573,92 @@ ORDER BY 1
             );
             test.cleanup().await;
         }
+    }
+
+    /// The first batch of each phase has no lower bound, so a key that is
+    /// the empty string or -1 is copied too.
+    #[tokio::test]
+    async fn the_lowest_possible_keys_are_copied() {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping the access data model backfill keys: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection();
+        Migration.down(&SchemaManager::new(db)).await.unwrap();
+        db.execute_unprepared(FIXTURE).await.unwrap();
+        db.execute_unprepared(
+            r#"INSERT INTO sandboxes(id,public_id,name,user_id,project_id,status,backend)
+                 VALUES (-1,'sbx_backfill_low','Low',9951,9951,'running','docker');
+               INSERT INTO sandbox_access_services(id,project_id,name,policy,max_ttl_seconds,enabled,credential_encrypted,version)
+                 VALUES ('',9951,'Empty','{"v":1}',60,true,'encrypted-fixture',1);
+               INSERT INTO access_vaults(id,project_id,name,service_ids) VALUES ('',9951,'Empty',ARRAY['']);
+               INSERT INTO access_bundles(id,project_id,vault_id,name,service_ids,ttl_seconds,version)
+                 VALUES ('',9951,'','Empty',ARRAY[''],60,1)"#,
+        )
+        .await
+        .unwrap();
+        Migration.up(&SchemaManager::new(db)).await.unwrap();
+        backfill_in_batches(db, 2, &|| false).await.unwrap();
+        assert_eq!(
+            rows(
+                db,
+                "SELECT 'consumer ' || id FROM access_consumers WHERE sandbox_id = -1 \
+                 UNION ALL SELECT 'service ' || revision FROM access_service_revisions WHERE service_id = '' \
+                 UNION ALL SELECT 'bundle ' || revision FROM access_bundle_revisions WHERE bundle_id = '' \
+                 UNION ALL SELECT 'member ' || service_id FROM access_vault_services WHERE vault_id = '' \
+                 ORDER BY 1"
+            )
+            .await,
+            ["bundle 1", "consumer consumer_sandbox_-1", "member ", "service 1"]
+        );
+        test.cleanup().await;
+    }
+
+    /// A deletion never waits for a batch in progress, even one that holds
+    /// the cursor, and rows kept after the backfill finished are emptied by
+    /// the next run and do not hold off a downgrade.
+    #[tokio::test]
+    async fn a_deletion_does_not_wait_for_a_batch() {
+        let Some(mut test) = fixture_database().await else {
+            eprintln!("Skipping the access data model deletion wait: database unavailable");
+            return;
+        };
+        let db = test.connection();
+        let batch = db.begin().await.unwrap();
+        batch
+            .execute_unprepared(
+                "SELECT 1 FROM access_foundation_backfill WHERE singleton FOR UPDATE",
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            db.execute_unprepared("DELETE FROM sandboxes WHERE id = 9952"),
+        )
+        .await
+        .expect("the deletion does not wait for the batch")
+        .unwrap();
+        batch.rollback().await.unwrap();
+        backfill_in_batches(db, 1_000_000, &|| false).await.unwrap();
+
+        // A row kept by a deletion that raced the last batch.
+        db.execute_unprepared(
+            "INSERT INTO access_foundation_deleted_grants(id, service_id, service_version, policy_snapshot, created_at) \
+             VALUES ('grant_late', 'svc_f_01', 1, '{}', now())",
+        )
+        .await
+        .unwrap();
+        let again = backfill_in_batches(db, 1_000_000, &|| false).await.unwrap();
+        assert!(again.complete);
+        assert!(rows(db, "SELECT id FROM access_foundation_deleted_grants")
+            .await
+            .is_empty());
+        test.cleanup().await;
     }
 
     /// A batch never waits for a writer while holding rows: it fails at once

@@ -187,7 +187,7 @@ CREATE INDEX IF NOT EXISTS access_vault_services_service ON access_vault_service
 CREATE TABLE IF NOT EXISTS access_foundation_backfill (
  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
  phase text NOT NULL CHECK (phase IN ('consumers', 'services', 'bundles', 'vaults')),
- after_key text NOT NULL DEFAULT ''
+ after_key text
 );
 INSERT INTO access_foundation_backfill(phase) VALUES ('consumers') ON CONFLICT DO NOTHING;
 
@@ -372,10 +372,14 @@ pub(crate) const SESSIONS_SINCE_UPGRADE: &str =
 /// [`SESSIONS_SINCE_UPGRADE`]) and empties them when it finishes; once it
 /// has, a deletion costs one primary-key read of an empty table.
 ///
-/// The trigger reads the cursor `FOR SHARE`, which the batch that finishes
-/// the backfill holds `FOR UPDATE` while it empties them, so it never adds
-/// a row after that batch and leaves it behind. Rows are no longer needed
-/// once the backfill is in its last phase, the vaults.
+/// The trigger reads the cursor without locking it, so a deletion never
+/// waits for a batch. A deletion and the rows it keeps become visible
+/// together, so a batch sees a deleted row either still in its table or
+/// kept, never both or neither. Rows are no longer needed once the backfill
+/// is in its last phase, the vaults. A deletion that read the cursor just
+/// before the last batch removed it can keep rows after that batch emptied
+/// the tables; the next run, which finds no cursor, empties them again, and
+/// the downgrade ignores kept rows once the cursor is gone.
 const KEEP_DELETED_SOURCES: &str = r#"
 CREATE TABLE IF NOT EXISTS access_foundation_deleted_grants AS
  SELECT id, service_id, service_version, policy_snapshot, created_at FROM sandbox_service_grants
@@ -388,7 +392,7 @@ CREATE TABLE IF NOT EXISTS access_foundation_deleted_sessions AS
 
 CREATE OR REPLACE FUNCTION access_foundation_keep_deleted_grants() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN
- PERFORM 1 FROM access_foundation_backfill WHERE singleton AND phase <> 'vaults' FOR SHARE;
+ PERFORM 1 FROM access_foundation_backfill WHERE singleton AND phase <> 'vaults';
  IF FOUND THEN
   INSERT INTO access_foundation_deleted_grants
    SELECT id, service_id, service_version, policy_snapshot, created_at FROM deleted_grants;
@@ -398,7 +402,7 @@ END $$;
 
 CREATE OR REPLACE FUNCTION access_foundation_keep_deleted_sessions() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN
- PERFORM 1 FROM access_foundation_backfill WHERE singleton AND phase <> 'vaults' FOR SHARE;
+ PERFORM 1 FROM access_foundation_backfill WHERE singleton AND phase <> 'vaults';
  IF FOUND THEN
   INSERT INTO access_foundation_deleted_sessions
    SELECT id, bundle_id, bundle_version, vault_id, bundle_name, created_at, grant_ids FROM deleted_sessions;
@@ -431,7 +435,7 @@ fn down_checks() -> String {
 DO $$
 DECLARE
  services_recorded bigint := 0; bundles_recorded bigint := 0; memberships_recorded bigint := 0;
- sources_deleted bigint := 0;
+ sources_deleted bigint := 0; consumers_redated bigint := 0;
  services_diverged bigint := 0; bundles_diverged bigint := 0;
  services_lost bigint := 0; bundles_lost bigint := 0; vaults_lost bigint := 0;
 BEGIN
@@ -501,9 +505,18 @@ BEGIN
  END IF;
  -- Grants and sessions deleted before the backfill finished: an upgrade
  -- would rebuild without them.
- IF to_regclass('access_foundation_deleted_grants') IS NOT NULL THEN
+ IF to_regclass('access_foundation_deleted_grants') IS NOT NULL
+    AND EXISTS (SELECT 1 FROM access_foundation_backfill) THEN
   SELECT (SELECT count(*) FROM access_foundation_deleted_grants)
        + (SELECT count(*) FROM access_foundation_deleted_sessions) INTO sources_deleted;
+ END IF;
+ -- `up` dates a sandbox's consumer by the sandbox.
+ IF to_regclass('access_consumers') IS NOT NULL THEN
+  SELECT count(*) INTO consumers_redated FROM access_consumers c
+   JOIN sandboxes s ON s.id = c.sandbox_id WHERE c.created_at IS DISTINCT FROM s.created_at;
+ END IF;
+ IF consumers_redated > 0 THEN
+  RAISE EXCEPTION 'Cannot downgrade the access data model foundation: % sandbox consumers are dated differently from their sandboxes, and an upgrade would date them by the sandbox, losing their dates', consumers_redated;
  END IF;
  IF sources_deleted > 0 THEN
   RAISE EXCEPTION 'Cannot downgrade the access data model foundation: % grants and sessions deleted before its backfill finished are kept for it, and an upgrade would rebuild the history they were sources of without them; let the backfill finish first', sources_deleted;
@@ -690,10 +703,10 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         assert_eq!(
             rows(
                 &db,
-                "SELECT phase || ' ' || after_key FROM access_foundation_backfill"
+                "SELECT phase || ' ' || coalesce(after_key, '(none)') FROM access_foundation_backfill"
             )
             .await,
-            ["consumers "]
+            ["consumers (none)"]
         );
         upgrade(db.as_ref()).await;
         assert_eq!(
@@ -1114,6 +1127,45 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
     /// A current version's revision that no longer matches its row (a write
     /// that bypassed the trigger: a restore, replication with triggers off)
     /// would be rebuilt from the row, so the downgrade refuses to drop it.
+    /// `up` dates a sandbox's consumer by its sandbox, so a consumer dated
+    /// otherwise (a restore) would lose its date: `down` refuses.
+    #[tokio::test]
+    async fn a_consumer_dated_unlike_its_sandbox_is_refused() {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model consumer dates: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let manager = SchemaManager::new(db.as_ref());
+        Migration.down(&manager).await.unwrap();
+        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+        upgrade(db.as_ref()).await;
+        db.execute_unprepared(
+            "UPDATE access_consumers SET created_at = created_at - interval '1 day' \
+             WHERE id = 'consumer_sandbox_9941'",
+        )
+        .await
+        .unwrap();
+        let refused = Migration.down(&manager).await.unwrap_err().to_string();
+        assert!(
+            refused.contains("1 sandbox consumers are dated differently from their sandboxes"),
+            "{refused}"
+        );
+        db.execute_unprepared(
+            "UPDATE access_consumers c SET created_at = s.created_at FROM sandboxes s \
+             WHERE s.id = c.sandbox_id",
+        )
+        .await
+        .unwrap();
+        Migration.down(&manager).await.unwrap();
+        test.cleanup().await;
+    }
+
     #[tokio::test]
     async fn a_current_revision_that_no_longer_matches_its_row_is_refused() {
         if !temps_test_utils::external_database_configured()
