@@ -55,7 +55,7 @@ use tracing::{debug, error, warn};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::apikey_service::{ApiKeyServiceError, CreateApiKeyRequest};
-use crate::audit::LoginAudit;
+use crate::audit::{ApiKeyCreatedAudit, LoginAudit};
 use crate::permission_guard;
 use crate::permissions::Role;
 use crate::rate_limit::{AuthRateLimitConfig, AuthRateLimiter};
@@ -611,6 +611,30 @@ pub async fn cli_device_approve(
     };
     if let Err(e) = state.audit_service.create_audit_log(&audit).await {
         error!("Failed to create CLI device approve audit log: {}", e);
+    }
+
+    // The approval minted an API key carrying the approver's role, so it is
+    // recorded as a key creation too: under the login row alone an
+    // administrator key would appear in the trail as a sign-in.
+    let key_audit = ApiKeyCreatedAudit {
+        context: AuditContext {
+            user_id: user.id,
+            ip_address: Some(metadata.ip_address.to_string()),
+            user_agent: metadata.user_agent.as_str().to_string(),
+        },
+        owner_user_id: user.id,
+        api_key_id: created.id,
+        api_key_name: created.name.clone(),
+        project_id: created.project_id,
+        environment_id: created.environment_id,
+        role_type: role_name.clone(),
+        permissions: None,
+    };
+    if let Err(e) = state.audit_service.create_audit_log(&key_audit).await {
+        error!(
+            api_key_id = created.id,
+            "Failed to create CLI device API key audit log: {}", e
+        );
     }
 
     Ok(Json(CliDeviceApproveResponse {
@@ -1433,6 +1457,84 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+
+        /// Approving a device login mints an API key with the approver's
+        /// role. It is audited as a key creation, not only as a login, so an
+        /// administrator key reaches the audit trail (and the security
+        /// notifications) as what it is, without the key itself.
+        #[tokio::test]
+        async fn approving_a_device_login_audits_the_minted_key_without_its_secret() {
+            let mut test_db = match TestDatabase::with_migrations().await {
+                Ok(db) => db,
+                Err(error)
+                    if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+                {
+                    println!("Docker not available, skipping test: {error}");
+                    return;
+                }
+                Err(error) => panic!("test database setup failed: {error}"),
+            };
+            let db = test_db.db.clone();
+            let audit = Arc::new(crate::http_test_support::RecordingAudit::default());
+            let state = crate::http_test_support::auth_state_with_audit(db.clone(), audit.clone());
+            let app = router(state.clone(), db.clone());
+            state.user_service.initialize_roles().await.unwrap();
+            let admin =
+                insert_user(&db, &format!("admin-{}@example.com", uuid::Uuid::new_v4())).await;
+            state
+                .user_service
+                .assign_role_by_type(admin.id, RoleType::Admin)
+                .await
+                .unwrap();
+            let cookie = session_cookie(&state, admin.id).await;
+
+            let (status, started) = send(
+                &app,
+                "POST",
+                "/auth/cli/device/start",
+                None,
+                Some(serde_json::json!({ "client_name": "test-host" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "device start: {started}");
+            let (status, approved) = send(
+                &app,
+                "POST",
+                "/auth/cli/device/approve",
+                Some(("cookie", &cookie)),
+                Some(serde_json::json!({ "user_code": started["user_code"] })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "device approve: {approved}");
+            let (status, polled) = send(
+                &app,
+                "POST",
+                "/auth/cli/device/poll",
+                None,
+                Some(serde_json::json!({ "device_code": started["device_code"] })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "device poll: {polled}");
+            let minted = polled["api_key"].as_str().unwrap().to_string();
+
+            let events = audit.events();
+            let (_, key_audit) = events
+                .iter()
+                .find(|(operation, _)| operation == "API_KEY_CREATED")
+                .unwrap_or_else(|| panic!("no API_KEY_CREATED in {events:?}"));
+            assert_eq!(key_audit["owner_user_id"], admin.id);
+            assert_eq!(key_audit["context"]["user_id"], admin.id);
+            assert_eq!(key_audit["role_type"], "admin");
+            assert!(key_audit["api_key_id"].as_i64().is_some());
+            assert!(
+                !key_audit.to_string().contains(&minted),
+                "the audit row must not carry the minted key: {key_audit}"
+            );
+            assert!(events
+                .iter()
+                .any(|(operation, _)| operation == "LOGIN_SUCCESS"));
+            test_db.cleanup().await;
         }
     }
 }

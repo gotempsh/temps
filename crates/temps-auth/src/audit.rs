@@ -33,6 +33,13 @@ pub struct UserCreatedAudit {
     pub target_user_id: i32,
     pub username: String,
     pub assigned_roles: Vec<String>,
+    /// How the account came to exist when no administrator created it:
+    /// `oidc_sign_in` for an account created on its first single sign-on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The OIDC provider that signed the account in, for `oidc_sign_in`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,6 +81,13 @@ pub struct RoleAssignedAudit {
     pub username: String,
     pub target_user_id: i32,
     pub role: String,
+    /// How the role was given when no administrator assigned it:
+    /// `oidc_sign_in` for a role an OIDC role mapping gave at sign-in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The OIDC provider whose role mapping gave the role, for `oidc_sign_in`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

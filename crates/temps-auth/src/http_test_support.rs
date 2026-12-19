@@ -59,11 +59,47 @@ impl temps_core::notifications::NotificationService for NoopNotifications {
     }
 }
 
+/// Keeps every audited operation with the payload it would store.
+#[derive(Default)]
+pub(crate) struct RecordingAudit {
+    events: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+}
+
+impl RecordingAudit {
+    /// Each recorded operation type with its serialized payload, in order.
+    pub(crate) fn events(&self) -> Vec<(String, serde_json::Value)> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl temps_core::AuditLogger for RecordingAudit {
+    async fn create_audit_log(
+        &self,
+        operation: &dyn temps_core::audit::AuditOperation,
+    ) -> temps_core::AuditResult<()> {
+        let payload = serde_json::from_str(&operation.serialize()?).unwrap();
+        self.events
+            .lock()
+            .unwrap()
+            .push((operation.operation_type(), payload));
+        Ok(())
+    }
+}
+
 /// Auth state over `db` with no-op audit, notification and telemetry sinks.
 pub(crate) fn auth_state(db: Arc<DatabaseConnection>) -> Arc<AuthState> {
+    auth_state_with_audit(db, Arc::new(NoopAudit))
+}
+
+/// [`auth_state`] writing its audit rows to `audit`.
+pub(crate) fn auth_state_with_audit(
+    db: Arc<DatabaseConnection>,
+    audit: Arc<dyn temps_core::AuditLogger>,
+) -> Arc<AuthState> {
     Arc::new(AuthState::new(
         db,
-        Arc::new(NoopAudit),
+        audit,
         Arc::new(temps_core::EncryptionService::new_from_password(
             "auth-http-test",
         )),

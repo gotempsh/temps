@@ -1042,6 +1042,8 @@ pub async fn register(
                 target_user_id: user.id,
                 username: username.clone(),
                 assigned_roles: vec![],
+                source: None,
+                provider_name: None,
             };
 
             if let Err(e) = state.audit_service.create_audit_log(&user_audit).await {
@@ -2088,6 +2090,8 @@ async fn assign_role(
         target_user_id,
         role: assign_req.role_type.clone(),
         username: user_to_update.name.clone(),
+        source: None,
+        provider_name: None,
     };
 
     if let Err(e) = app_state.audit_service.create_audit_log(&role_audit).await {
@@ -2168,6 +2172,8 @@ async fn create_user(
         target_user_id: user.user.id,
         username: user.user.name.clone(),
         assigned_roles: roles.iter().map(|r| r.to_string()).collect(),
+        source: None,
+        provider_name: None,
     };
 
     if let Err(e) = app_state.audit_service.create_audit_log(&user_audit).await {

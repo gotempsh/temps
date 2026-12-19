@@ -237,6 +237,15 @@ pub struct OidcLoginState {
 
 pub struct OidcResolvedUser {
     pub user: users::Model,
+    /// The account was created by this sign-in (JIT provisioning), with
+    /// [`OidcResolvedUser::role`].
+    pub provisioned: bool,
+    /// The role the provider's role mappings resolved for this sign-in.
+    pub role: RoleType,
+    /// Set when this sign-in gave an existing account `role`, which it did
+    /// not hold before. `None` when the account already held it, and for a
+    /// provisioned account (its role is part of its creation).
+    pub granted_role: Option<RoleType>,
 }
 
 pub struct OidcExchangeResult {
@@ -1363,8 +1372,13 @@ impl OidcService {
             .one(self.db.as_ref())
             .await?
         {
-            self.sync_user_sso_role(user.id, role).await?;
-            return Ok(OidcResolvedUser { user });
+            let granted_role = self.sync_user_sso_role(user.id, role.clone()).await?;
+            return Ok(OidcResolvedUser {
+                user,
+                provisioned: false,
+                role,
+                granted_role,
+            });
         }
 
         if let Some(user) = users::Entity::find()
@@ -1425,8 +1439,13 @@ impl OidcService {
                 active.email_verified = Set(true);
             }
             let linked = active.update(self.db.as_ref()).await?;
-            self.sync_user_sso_role(linked.id, role).await?;
-            return Ok(OidcResolvedUser { user: linked });
+            let granted_role = self.sync_user_sso_role(linked.id, role.clone()).await?;
+            return Ok(OidcResolvedUser {
+                user: linked,
+                provisioned: false,
+                role,
+                granted_role,
+            });
         }
 
         if !provider.jit_provisioning {
@@ -1497,9 +1516,14 @@ impl OidcService {
             active.email_verified = Set(true);
         }
         let user = active.update(self.db.as_ref()).await?;
-        self.sync_user_sso_role(user.id, role).await?;
+        self.sync_user_sso_role(user.id, role.clone()).await?;
 
-        Ok(OidcResolvedUser { user })
+        Ok(OidcResolvedUser {
+            user,
+            provisioned: true,
+            role,
+            granted_role: None,
+        })
     }
 
     async fn load_role_mappings(
@@ -1514,7 +1538,13 @@ impl OidcService {
             .await?)
     }
 
-    async fn sync_user_sso_role(&self, user_id: i32, role: RoleType) -> Result<(), OidcError> {
+    /// Make `role` the account's only role. Returns `Some(role)` when the
+    /// account did not hold it before, so the caller can audit the grant.
+    async fn sync_user_sso_role(
+        &self,
+        user_id: i32,
+        role: RoleType,
+    ) -> Result<Option<RoleType>, OidcError> {
         let user = self
             .user_service
             .get_user_with_roles(user_id)
@@ -1540,17 +1570,17 @@ impl OidcService {
             }
         }
 
-        if !has_role {
-            self.user_service
-                .assign_role_by_type(user_id, role)
-                .await
-                .map_err(|e| OidcError::DiscoveryFailed {
-                    issuer: "local".into(),
-                    reason: format!("failed to assign SSO role: {e}"),
-                })?;
+        if has_role {
+            return Ok(None);
         }
-
-        Ok(())
+        self.user_service
+            .assign_role_by_type(user_id, role.clone())
+            .await
+            .map_err(|e| OidcError::DiscoveryFailed {
+                issuer: "local".into(),
+                reason: format!("failed to assign SSO role: {e}"),
+            })?;
+        Ok(Some(role))
     }
 
     pub async fn cleanup_expired_login_states(&self) -> Result<(), OidcError> {
@@ -3754,11 +3784,15 @@ mod tests {
             users::Entity::find().count(db.db.as_ref()).await.unwrap(),
             0
         );
-        let user = service
+        let created = service
             .resolve_user(provider.id, &claims(Some(true)), &owner)
             .await
-            .unwrap()
-            .user;
+            .unwrap();
+        // Created by this sign-in, with its role: the caller audits both.
+        assert!(created.provisioned);
+        assert_eq!(created.role, RoleType::Admin);
+        assert_eq!(created.granted_role, None);
+        let user = created.user;
         assert!(user.email_verified);
         // Simulate a row written by an older binary before it reconnects.
         let mut legacy: oidc_providers::ActiveModel = provider.clone().into();
@@ -3799,6 +3833,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(returning.user.id, user.id);
+        // Already held, so nothing was granted.
+        assert!(!returning.provisioned);
+        assert_eq!(returning.granted_role, None);
+
+        // Lowered locally; the next sign-in's role mapping raises it back,
+        // and says so.
+        service
+            .user_service
+            .remove_role_from_user(user.id, RoleType::Admin)
+            .await
+            .unwrap();
+        let raised = service
+            .resolve_user(provider.id, &claims(Some(true)), &owner)
+            .await
+            .unwrap();
+        assert!(!raised.provisioned);
+        assert_eq!(raised.granted_role, Some(RoleType::Admin));
         println!("PASS: real Postgres managed Cloud identity requires verified email for new/returning subjects, rejects viewer roles, reuses stable identity and removes the legacy trust exception on reconnect");
     }
     #[tokio::test]

@@ -24,10 +24,10 @@ use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::audit::{
     LoginAudit, OidcProviderCreatedAudit, OidcProviderDeletedAudit, OidcProviderUpdatedAudit,
-    OidcRoleMappingCreatedAudit, OidcRoleMappingDeletedAudit,
+    OidcRoleMappingCreatedAudit, OidcRoleMappingDeletedAudit, RoleAssignedAudit, UserCreatedAudit,
 };
 use crate::oidc_errors::OidcError;
-use crate::oidc_service::{OidcLoginStart, OidcService, LOGIN_STATE_TTL_MINUTES};
+use crate::oidc_service::{OidcLoginStart, OidcResolvedUser, OidcService, LOGIN_STATE_TTL_MINUTES};
 use crate::oidc_types::{
     provider_to_response, provider_user_to_response, CreateOidcProviderRequest,
     CreateOidcRoleMappingRequest, OidcProviderResponse, OidcProviderSummary,
@@ -668,6 +668,7 @@ async fn complete_oidc_login(
         .oidc_service
         .resolve_user(login_state.provider_id, &claims.claims, &claims.raw_claims)
         .await?;
+    audit_sign_in_account_changes(state, metadata, &provider.name, &resolved).await;
     let user = resolved.user;
 
     let return_to = OidcService::sanitize_return_to(login_state.return_to);
@@ -874,6 +875,66 @@ async fn complete_oidc_login(
     }
 
     Ok((headers, Redirect::to(&return_to)).into_response())
+}
+
+/// `source` of the user and role audit rows written for a single sign-on.
+pub(crate) const OIDC_SIGN_IN_SOURCE: &str = "oidc_sign_in";
+
+/// The audit rows for what a sign-in changed on the account itself: the
+/// account created on its first sign-in (JIT provisioning), or a role the
+/// provider's role mappings gave an existing account. Either can make the
+/// account an administrator, so neither may happen without a record. The
+/// actor is the account signing in: no administrator made the change.
+///
+/// Written before the session is issued. A failed write is logged and the
+/// sign-in continues: the change is already stored.
+async fn audit_sign_in_account_changes(
+    state: &AuthState,
+    metadata: &RequestMetadata,
+    provider_name: &str,
+    resolved: &OidcResolvedUser,
+) {
+    let user = &resolved.user;
+    let context = AuditContext {
+        user_id: user.id,
+        ip_address: Some(metadata.ip_address.to_string()),
+        user_agent: metadata.user_agent.as_str().to_string(),
+    };
+    let result = if resolved.provisioned {
+        state
+            .audit_service
+            .create_audit_log(&UserCreatedAudit {
+                context,
+                target_user_id: user.id,
+                username: user.name.clone(),
+                assigned_roles: vec![resolved.role.as_str().to_string()],
+                source: Some(OIDC_SIGN_IN_SOURCE.to_string()),
+                provider_name: Some(provider_name.to_string()),
+            })
+            .await
+    } else if let Some(role) = &resolved.granted_role {
+        state
+            .audit_service
+            .create_audit_log(&RoleAssignedAudit {
+                context,
+                username: user.name.clone(),
+                target_user_id: user.id,
+                role: role.as_str().to_string(),
+                source: Some(OIDC_SIGN_IN_SOURCE.to_string()),
+                provider_name: Some(provider_name.to_string()),
+            })
+            .await
+    } else {
+        return;
+    };
+    if let Err(error) = result {
+        error!(
+            user_id = user.id,
+            provisioned = resolved.provisioned,
+            %error,
+            "Failed to audit the account change made by an OIDC sign-in"
+        );
+    }
 }
 
 fn redirect_login_error(reason: &str) -> Response {
@@ -2276,5 +2337,116 @@ mod callback_schema_tests {
             let json = serde_json::to_value(parameter).unwrap();
             assert_eq!(json["in"], "query");
         }
+    }
+}
+
+#[cfg(test)]
+mod sign_in_account_audit_tests {
+    use super::*;
+    use crate::http_test_support::{auth_state_with_audit, RecordingAudit};
+    use chrono::Utc;
+    use temps_entities::types::RoleType;
+    use temps_entities::users;
+
+    fn user() -> users::Model {
+        let now = Utc::now();
+        users::Model {
+            id: 7,
+            name: "Sam".to_string(),
+            email: "sam@example.test".to_string(),
+            password_hash: None,
+            email_verified: true,
+            email_verification_token: None,
+            email_verification_expires: None,
+            password_reset_token: None,
+            password_reset_expires: None,
+            must_change_password: false,
+            deleted_at: None,
+            mfa_secret: None,
+            mfa_enabled: false,
+            mfa_recovery_codes: None,
+            oidc_subject: Some("subject-7".to_string()),
+            oidc_provider_id: Some(3),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn metadata() -> RequestMetadata {
+        RequestMetadata {
+            ip_address: "203.0.113.9".to_string(),
+            user_agent: "temps-auth-test".to_string(),
+            headers: HeaderMap::new(),
+            visitor_id_cookie: None,
+            session_id_cookie: None,
+            base_url: "http://temps.test".to_string(),
+            scheme: "http".to_string(),
+            host: "temps.test".to_string(),
+            is_secure: false,
+        }
+    }
+
+    async fn audited(resolved: OidcResolvedUser) -> Vec<(String, serde_json::Value)> {
+        let audit = Arc::new(RecordingAudit::default());
+        // The helper only writes audit rows; it never reads the database.
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let state = auth_state_with_audit(db, audit.clone());
+        audit_sign_in_account_changes(&state, &metadata(), "workforce", &resolved).await;
+        audit.events()
+    }
+
+    #[tokio::test]
+    async fn an_account_created_by_its_first_sign_in_is_audited_with_its_role() {
+        let events = audited(OidcResolvedUser {
+            user: user(),
+            provisioned: true,
+            role: RoleType::Admin,
+            granted_role: None,
+        })
+        .await;
+
+        assert_eq!(events.len(), 1, "{events:?}");
+        let (operation, payload) = &events[0];
+        assert_eq!(operation, "USER_CREATED");
+        assert_eq!(payload["target_user_id"], 7);
+        assert_eq!(payload["context"]["user_id"], 7);
+        assert_eq!(payload["context"]["ip_address"], "203.0.113.9");
+        assert_eq!(payload["assigned_roles"], serde_json::json!(["admin"]));
+        assert_eq!(payload["source"], OIDC_SIGN_IN_SOURCE);
+        assert_eq!(payload["provider_name"], "workforce");
+    }
+
+    #[tokio::test]
+    async fn a_role_a_sign_in_gives_an_existing_account_is_audited() {
+        let events = audited(OidcResolvedUser {
+            user: user(),
+            provisioned: false,
+            role: RoleType::Admin,
+            granted_role: Some(RoleType::Admin),
+        })
+        .await;
+
+        assert_eq!(events.len(), 1, "{events:?}");
+        let (operation, payload) = &events[0];
+        assert_eq!(operation, "ROLE_ASSIGNED");
+        assert_eq!(payload["target_user_id"], 7);
+        assert_eq!(payload["role"], "admin");
+        assert_eq!(payload["source"], OIDC_SIGN_IN_SOURCE);
+        assert_eq!(payload["provider_name"], "workforce");
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_changes_nothing_on_the_account_audits_nothing_here() {
+        let events = audited(OidcResolvedUser {
+            user: user(),
+            provisioned: false,
+            role: RoleType::Admin,
+            granted_role: None,
+        })
+        .await;
+
+        assert!(events.is_empty(), "{events:?}");
     }
 }
