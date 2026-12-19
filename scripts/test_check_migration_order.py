@@ -109,6 +109,21 @@ class MisorderedTests(unittest.TestCase):
             [("m20261216_000001_webhook_outbox", "m20261218_000001_ai_usage_logs_write_id")],
         )
 
+    def test_a_branch_behind_the_base_is_not_reported(self) -> None:
+        older = {"m20261216_000001_webhook_outbox"}
+        self.assertEqual(check.misordered(order(BASE), order(older)), [])
+        self.assertEqual(
+            check.misordered(order(BASE), order(older | {"m20261221_000001_later"})), []
+        )
+
+    def test_a_gap_in_the_base_order_is_reported(self) -> None:
+        base = BASE | {"m20261219_000001_newest"}
+        current = {"m20261216_000001_webhook_outbox", "m20261219_000001_newest"}
+        self.assertEqual(
+            check.misordered(order(base), order(current)),
+            [("m20261218_000001_ai_usage_logs_write_id", "m20261219_000001_newest")],
+        )
+
     def test_a_malformed_exceptions_file_is_an_error(self) -> None:
         with self.assertRaises(ValueError):
             check.parse_exceptions("before m20261216_000001_webhook_outbox:\n")

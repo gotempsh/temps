@@ -18,6 +18,10 @@ pub struct Model {
     pub ttl_seconds: Option<i32>,
     /// Rebuilt from older sessions when the table was introduced.
     pub recovered: bool,
+    /// False for a recovered revision none of whose sessions still had all
+    /// their grants: its services are unknown, not none, and it has no
+    /// `access_bundle_revision_services` rows.
+    pub services_known: bool,
     pub recorded_at: temps_core::DBDateTime,
 }
 

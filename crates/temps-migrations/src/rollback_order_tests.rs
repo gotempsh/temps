@@ -90,7 +90,10 @@ fn order_on_main(on_main: BTreeSet<String>) -> Vec<String> {
 /// A migration this branch adds that runs between two of `main`'s is applied
 /// last on an installation upgrading from `main`, yet a rollback of two or
 /// more steps reverts the `main` one after it first. Checked on the whole
-/// order, not only the newest migration, with each side's exceptions.
+/// order, not only the newest migration, with each side's exceptions. A
+/// branch behind `main` lacks `main`'s newest migrations: only the ones it
+/// has are compared, and they must be `main`'s first ones, in its order,
+/// ahead of every migration the branch adds.
 #[test]
 fn main_s_migration_order_is_a_prefix_of_this_one() {
     let Some(on_main) = migrations_on_main() else {
@@ -99,28 +102,63 @@ fn main_s_migration_order_is_a_prefix_of_this_one() {
         );
         return;
     };
-    let main_order = order_on_main(on_main);
+    let main_order = order_on_main(on_main.clone());
     let order: Vec<String> = Migrator::migrations()
         .iter()
         .map(|migration| migration.name().to_string())
         .collect();
-    if let Some(position) = main_order
-        .iter()
-        .zip(&order)
-        .position(|(on_main, here)| on_main != here)
-    {
+    if let Some(position) = misplaced(&main_order, &on_main, &order) {
         panic!(
             "migration {position} is {} here but {} on origin/main: every migration this \
              branch adds must run after all of main's, so give it a stamp later than main's \
              newest and no order exception",
-            order[position], main_order[position]
+            order[position],
+            main_order.get(position).map_or("nothing", String::as_str)
         );
     }
-    assert!(
-        order.len() >= main_order.len(),
-        "origin/main has {} migrations and this branch only {}",
-        main_order.len(),
-        order.len()
+}
+
+/// The first position of `order` that breaks the rule in
+/// [`main_s_migration_order_is_a_prefix_of_this_one`], if any.
+fn misplaced(main_order: &[String], on_main: &BTreeSet<String>, order: &[String]) -> Option<usize> {
+    let shared = order.iter().filter(|name| on_main.contains(*name)).count();
+    order
+        .iter()
+        .take(shared)
+        .zip(main_order.iter().take(shared))
+        .position(|(here, on_main)| here != on_main)
+}
+
+#[test]
+fn a_branch_behind_main_is_not_misplaced_but_an_interleaved_migration_is() {
+    let names = |list: &[&str]| list.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+    let main_order = names(&["m1", "m2", "m3"]);
+    let on_main: BTreeSet<String> = main_order.iter().cloned().collect();
+    assert_eq!(
+        misplaced(&main_order, &on_main, &names(&["m1", "m2", "m3", "n1"])),
+        None
+    );
+    assert_eq!(
+        misplaced(&main_order, &on_main, &names(&["m1", "m2"])),
+        None,
+        "behind main"
+    );
+    assert_eq!(
+        misplaced(&main_order, &on_main, &names(&["m1", "m2", "n1"])),
+        None
+    );
+    assert_eq!(
+        misplaced(&main_order, &on_main, &names(&["m1", "n1", "m2"])),
+        Some(1)
+    );
+    assert_eq!(
+        misplaced(&main_order, &on_main, &names(&["m2", "m1"])),
+        Some(0)
+    );
+    assert_eq!(
+        misplaced(&main_order, &on_main, &names(&["m1", "m3"])),
+        Some(1),
+        "a gap"
     );
 }
 

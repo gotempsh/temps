@@ -72,14 +72,18 @@ def registry(names: set[str], exceptions: list[tuple[str, list[str]]]) -> list[s
 
 
 def misordered(base: list[str], current: list[str]) -> list[tuple[str, str]]:
-    """Each migration of `current` that is not the base's and runs before the
-    last of the base's, with that last one; and each base migration that no
-    longer runs where it did, with the one that runs there now. Empty when
-    the base's order is a prefix of the current one."""
-    if current[: len(base)] == base:
-        return []
+    """Where `current` breaks the base's order, as (migration, what runs in its
+    place) pairs: a migration the base lacks that runs before the last of the
+    base's, or a base migration that no longer runs where it did. The base
+    migrations `current` has must be the base's first ones, in its order, and
+    run before every migration it adds. A branch behind the base lacks the
+    base's newest migrations; that alone is not reported (CI checks the
+    merge, which has them)."""
     known = set(base)
-    last_base = max((i for i, name in enumerate(current) if name in known), default=-1)
+    shared = sum(1 for name in current if name in known)
+    if current[:shared] == base[:shared]:
+        return []
+    last_base = max(i for i, name in enumerate(current) if name in known)
     problems = [
         (name, current[last_base])
         for name in current[:last_base]
@@ -87,9 +91,9 @@ def misordered(base: list[str], current: list[str]) -> list[tuple[str, str]]:
     ]
     if not problems:
         problems = [
-            (expected, current[i] if i < len(current) else "nothing")
-            for i, expected in enumerate(base)
-            if i >= len(current) or current[i] != expected
+            (expected, current[i])
+            for i, expected in enumerate(base[:shared])
+            if current[i] != expected
         ][:1]
     return problems
 
@@ -163,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     if problems:
         return 1
-    added = len(current) - len(base)
+    added = len(current_names - base_names)
     print(
         f"Migration order OK: {added} added, all after {base[-1] if base else 'nothing'}"
     )

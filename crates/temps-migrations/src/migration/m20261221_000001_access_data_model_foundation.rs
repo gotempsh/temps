@@ -978,6 +978,17 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             ]
         );
         assert_eq!(rows(&db, SOURCE).await, ["session_v1_early false"]);
+        // The entity reads the column, so code can tell unknown from none.
+        use sea_orm::EntityTrait;
+        let revision = temps_entities::access_bundle_revisions::Entity::find_by_id((
+            "bundle_a".to_string(),
+            1,
+        ))
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(revision.recovered && !revision.services_known, "{revision:?}");
         Migration.down(&manager).await.unwrap();
         test.cleanup().await;
     }
