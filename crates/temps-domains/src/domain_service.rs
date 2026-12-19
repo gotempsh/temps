@@ -1675,23 +1675,40 @@ impl DomainService {
         Ok(None)
     }
 
-    /// Delete the domain stored under exactly `domain_name`, and its
-    /// certificates.
+    /// Delete one domain and its certificates.
     ///
-    /// Unlike the other by-name lookups this never folds case: two rows can
-    /// differ only in capitals (one stored before names were normalized),
-    /// and a retried delete, or one typed with other capitals, must not
-    /// remove the other row and its certificate. A name no row is stored
-    /// under, such as the one a successful delete just removed, is
-    /// `NotFound`.
+    /// The row is resolved to at most one, then deleted by its primary key:
+    ///
+    /// 1. the row stored under the canonical form of `domain_name`
+    ///    ([`normalize_domain_name`]), so `App.Example.com` deletes the
+    ///    `app.example.com` row `create_domain` stored;
+    /// 2. only if there is none, the row stored with exactly `domain_name`
+    ///    (a row written before names were normalized keeps its capitals).
+    ///
+    /// Case is never folded beyond that. When a canonical row and a legacy
+    /// capitalized row coexist, the canonical row is the target; the legacy
+    /// row is reached only by its exact spelling once no canonical row is
+    /// left. A retried delete under any other spelling, such as the
+    /// canonical one, is `NotFound` and never removes another
+    /// capitalization variant or its certificate.
     pub async fn delete_domain(&self, domain_name: &str) -> Result<(), DomainServiceError> {
         info!("Deleting domain: {}", domain_name);
 
-        let domain = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain_name))
-            .one(self.db.as_ref())
-            .await?
-            .ok_or_else(|| DomainServiceError::NotFound(domain_name.to_string()))?;
+        let canonical = normalize_domain_name(domain_name);
+        let mut domain = None;
+        for name in [canonical.as_str(), domain_name] {
+            if name.is_empty() {
+                continue;
+            }
+            domain = domains::Entity::find()
+                .filter(domains::Column::Domain.eq(name))
+                .one(self.db.as_ref())
+                .await?;
+            if domain.is_some() || canonical == domain_name {
+                break;
+            }
+        }
+        let domain = domain.ok_or_else(|| DomainServiceError::NotFound(domain_name.to_string()))?;
         let result = domains::Entity::delete_by_id(domain.id)
             .exec(self.db.as_ref())
             .await?;
@@ -5725,15 +5742,9 @@ mod tests {
             .unwrap()
             .is_none());
 
-        // Delete matches the stored name exactly: another spelling removes
-        // nothing, the stored one removes only that row, and the legacy row
-        // sharing its name ignoring case survives.
-        let err = service.delete_domain("App.Example.TEST").await.unwrap_err();
-        assert!(
-            matches!(&err, DomainServiceError::NotFound(n) if n == "App.Example.TEST"),
-            "{err:?}"
-        );
-        service.delete_domain("app.example.test").await.unwrap();
+        // Delete resolves the canonical row first, under any spelling; the
+        // legacy row sharing its name ignoring case survives.
+        service.delete_domain("App.Example.TEST").await.unwrap();
         assert!(domains::Entity::find_by_id(created.id)
             .one(db)
             .await
@@ -5746,9 +5757,78 @@ mod tests {
             .is_some());
     }
 
-    /// Two rows differing only in capitals, each with a certificate:
-    /// deleting one, then retrying that delete, never removes the other row
-    /// or its certificate, and the retry is `NotFound`.
+    fn delete_test_row(name: &str) -> domains::ActiveModel {
+        domains::ActiveModel {
+            domain: Set(name.to_string()),
+            status: Set("active".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn delete_test_cert(name: &str) -> tls_acme_certificates::ActiveModel {
+        tls_acme_certificates::ActiveModel {
+            domain: Set(name.to_string()),
+            certificate: Set(format!("cert for {name}")),
+            private_key: Set(format!("key for {name}")),
+            expires_at: Set(Utc::now() + Duration::days(60)),
+            issued_at: Set(Utc::now()),
+            ..Default::default()
+        }
+    }
+
+    /// The ids of the `domains` rows and certificates left.
+    async fn remaining(db: &DatabaseConnection) -> (Vec<i32>, Vec<i32>) {
+        let rows = domains::Entity::find()
+            .order_by_asc(domains::Column::Id)
+            .all(db)
+            .await
+            .unwrap();
+        let certs = tls_acme_certificates::Entity::find()
+            .order_by_asc(tls_acme_certificates::Column::Id)
+            .all(db)
+            .await
+            .unwrap();
+        (
+            rows.into_iter().map(|r| r.id).collect(),
+            certs.into_iter().map(|c| c.id).collect(),
+        )
+    }
+
+    /// A name typed with capitals deletes the row stored lowercase, with
+    /// its certificate.
+    #[tokio::test]
+    async fn test_delete_domain_by_capitals_deletes_the_canonical_row() {
+        let Some((test_db, service)) = normalization_test_service("delete by capitals").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        delete_test_row("app.example.test")
+            .insert(db)
+            .await
+            .unwrap();
+        delete_test_cert("app.example.test")
+            .insert(db)
+            .await
+            .unwrap();
+        let other = delete_test_row("other.example.test")
+            .insert(db)
+            .await
+            .unwrap();
+
+        service.delete_domain("App.Example.TEST.").await.unwrap();
+
+        assert_eq!(remaining(db).await, (vec![other.id], vec![]));
+    }
+
+    /// A canonical row and a legacy row differing only in capitals, each
+    /// with a certificate. The legacy spelling deletes the canonical row
+    /// (the target whenever it exists) and nothing else; the canonical
+    /// spelling retried is then `NotFound` and the legacy row and its
+    /// certificate survive. Only its exact spelling, once no canonical row
+    /// is left, reaches the legacy row.
     #[tokio::test]
     async fn test_delete_domain_retry_keeps_a_case_variant_and_its_certificate() {
         let Some((test_db, service)) =
@@ -5757,56 +5837,49 @@ mod tests {
             return;
         };
         let db = test_db.db.as_ref();
-        let row = |name: &str| domains::ActiveModel {
-            domain: Set(name.to_string()),
-            status: Set("active".to_string()),
-            is_wildcard: Set(false),
-            verification_method: Set("http-01".to_string()),
-            ..Default::default()
-        };
-        let cert = |name: &str| tls_acme_certificates::ActiveModel {
-            domain: Set(name.to_string()),
-            certificate: Set(format!("cert for {name}")),
-            private_key: Set(format!("key for {name}")),
-            expires_at: Set(Utc::now() + Duration::days(60)),
-            issued_at: Set(Utc::now()),
-            ..Default::default()
-        };
-        let canonical = row("shop.example.test").insert(db).await.unwrap();
-        cert("shop.example.test").insert(db).await.unwrap();
-        let legacy = row("Shop.Example.TEST").insert(db).await.unwrap();
-        let legacy_cert = cert("Shop.Example.TEST").insert(db).await.unwrap();
-
-        service.delete_domain("shop.example.test").await.unwrap();
-        let retry = service
-            .delete_domain("shop.example.test")
+        delete_test_row("shop.example.test")
+            .insert(db)
             .await
-            .unwrap_err();
-        assert!(
-            matches!(&retry, DomainServiceError::NotFound(n) if n == "shop.example.test"),
-            "a retried delete is NotFound: {retry:?}"
+            .unwrap();
+        delete_test_cert("shop.example.test")
+            .insert(db)
+            .await
+            .unwrap();
+        let legacy = delete_test_row("Shop.Example.TEST")
+            .insert(db)
+            .await
+            .unwrap();
+        let legacy_cert = delete_test_cert("Shop.Example.TEST")
+            .insert(db)
+            .await
+            .unwrap();
+
+        service.delete_domain("Shop.Example.TEST").await.unwrap();
+        assert_eq!(
+            remaining(db).await,
+            (vec![legacy.id], vec![legacy_cert.id]),
+            "only the canonical row and its certificate are gone"
         );
 
-        assert!(domains::Entity::find_by_id(canonical.id)
-            .one(db)
-            .await
-            .unwrap()
-            .is_none());
+        for retry in [
+            "shop.example.test",
+            "SHOP.example.test",
+            "shop.example.test.",
+        ] {
+            let err = service.delete_domain(retry).await.unwrap_err();
+            assert!(
+                matches!(&err, DomainServiceError::NotFound(n) if n == retry),
+                "a retried delete as {retry:?} is NotFound: {err:?}"
+            );
+        }
         assert_eq!(
-            domains::Entity::find_by_id(legacy.id)
-                .one(db)
-                .await
-                .unwrap()
-                .map(|r| r.domain)
-                .as_deref(),
-            Some("Shop.Example.TEST")
+            remaining(db).await,
+            (vec![legacy.id], vec![legacy_cert.id]),
+            "the legacy row and its certificate survive every retry"
         );
-        let certs = tls_acme_certificates::Entity::find().all(db).await.unwrap();
-        assert_eq!(
-            certs.iter().map(|c| c.id).collect::<Vec<_>>(),
-            vec![legacy_cert.id],
-            "only the deleted row's certificate is gone"
-        );
+
+        service.delete_domain("Shop.Example.TEST").await.unwrap();
+        assert_eq!(remaining(db).await, (vec![], vec![]));
     }
 
     /// `cert-status` for a name with several legacy spellings and no

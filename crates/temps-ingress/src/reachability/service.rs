@@ -3400,6 +3400,19 @@ impl LiveOps {
     }
 }
 
+/// Undo a run's certificate for `host`: delete the row `start_certificate`
+/// created, which is stored under the canonical name. Asked by that name, a
+/// legacy row stored with other capitals is never resolved, so undo cannot
+/// remove a registration the run did not create.
+pub(crate) async fn delete_run_certificate(
+    domains: &DomainService,
+    host: &str,
+) -> Result<(), temps_domains::DomainServiceError> {
+    domains
+        .delete_domain(&temps_domains::normalize_domain_name(host))
+        .await
+}
+
 #[async_trait]
 impl RunOps for LiveOps {
     async fn find(&self, intent: &Intent) -> Result<Option<RunResource>, String> {
@@ -3972,10 +3985,9 @@ impl RunOps for LiveOps {
     }
 
     async fn delete_certificate(&self, host: &str) -> Result<(), String> {
-        // The row `start_certificate` created is stored under the canonical
-        // name, and delete matches that name exactly.
-        let host = temps_domains::normalize_domain_name(host);
-        self.deps.domains.delete_domain(&host).await.map_err(text)
+        delete_run_certificate(&self.deps.domains, host)
+            .await
+            .map_err(text)
     }
 
     async fn resolve(&self, host: &str) -> Vec<IpAddr> {
@@ -4904,6 +4916,80 @@ fn active_rows_cover(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run's undo deletes the canonical row it created, under any
+    /// spelling of its host, and never a legacy row stored with other
+    /// capitals once that canonical row is gone.
+    #[tokio::test]
+    async fn undo_deletes_only_the_canonical_row_the_run_created() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+        use temps_entities::domains;
+
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping reachability undo test: {error}");
+                return;
+            }
+            Err(error) => panic!("failed to create test database: {error}"),
+        };
+        let encryption = Arc::new(
+            temps_core::EncryptionService::new(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            )
+            .expect("encryption service"),
+        );
+        let repository = Arc::new(temps_domains::tls::DefaultCertificateRepository::new(
+            test_db.db.clone(),
+            encryption.clone(),
+        ));
+        let provider = Arc::new(temps_domains::tls::providers::LetsEncryptProvider::new(
+            repository.clone(),
+        ));
+        let domains_service =
+            DomainService::new(test_db.db.clone(), provider, repository, encryption);
+        let db = test_db.db.as_ref();
+        let row = |name: &str| domains::ActiveModel {
+            domain: Set(name.to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        };
+
+        let created = row("app.example.test")
+            .insert(db)
+            .await
+            .expect("canonical row");
+        let legacy = row("App.Example.TEST")
+            .insert(db)
+            .await
+            .expect("legacy row");
+
+        delete_run_certificate(&domains_service, "App.Example.TEST")
+            .await
+            .expect("undo deletes the run's row");
+        // Undo again, as a resumed run would: the run's row is gone, and the
+        // legacy spelling of the same host is not the run's to delete.
+        let again = delete_run_certificate(&domains_service, "App.Example.TEST").await;
+        assert!(
+            matches!(again, Err(temps_domains::DomainServiceError::NotFound(_))),
+            "{again:?}"
+        );
+
+        assert!(domains::Entity::find_by_id(created.id)
+            .one(db)
+            .await
+            .expect("query")
+            .is_none());
+        assert!(domains::Entity::find_by_id(legacy.id)
+            .one(db)
+            .await
+            .expect("query")
+            .is_some());
+    }
 
     /// #2407: the reachability setup does not order a certificate for an apex
     /// the wildcard named after it already lists, and still orders one when
