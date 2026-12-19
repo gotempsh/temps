@@ -355,15 +355,20 @@ fn effective_base_url(provider: &temps_entities::git_providers::Model) -> Option
 /// prefix is what precedes that owner, whatever the repository's own name:
 /// the connection's repository and its siblings under the same owner share
 /// one root, and a repository matched beneath it is always in that same
-/// directory. Otherwise the stored URL is read as `<prefix>/<owner>/<name>`
-/// with a single-segment owner.
+/// directory.
+///
+/// For any other `repository` the root cannot be known: the stored URL
+/// does not say which of its segments are the server's mount path and which
+/// the connection's repository's (possibly nested) owner, so `/group/sub/
+/// api.git` may be `/group` + `sub/api` or `` + `group/sub/api`. That yields
+/// `None`, so the project's grant never rests on a guessed root; such a
+/// repository is cloned under the ordinary rules for a connection.
 ///
 /// Without a `repository` (an explicit source, whose clone is checked only
 /// against the connection's origin) the origin is derived even when the
-/// clone URL has no `<owner>/<name>` to split, and the prefix is then empty.
-/// With one, a clone URL too short to hold a prefix, an owner and a name
-/// yields `None`, so no repository is matched by guessing a root.
-/// `None` when the connection stores no usable clone URL.
+/// clone URL has no `<owner>/<name>` to split, with the stored URL read as
+/// `<prefix>/<owner>/<name>` and a single-segment owner. `None` when the
+/// connection stores no usable clone URL.
 fn generic_repository_root(
     connection: &temps_entities::git_provider_connections::Model,
     repository: Option<(&str, &str)>,
@@ -410,7 +415,9 @@ fn generic_repository_root(
         .map(|prefix_len| joined(&segments[..prefix_len]));
     let prefix = match (owner_root, repository) {
         (Some(prefix), _) => prefix.to_string(),
-        (None, Some(_)) => single_owner_prefix?,
+        // Which segments are a mount path cannot be told apart from a nested
+        // owner: no root, so no grant beneath a guessed one.
+        (None, Some(_)) => return None,
         // Only the origin is compared for an explicit source.
         (None, None) => single_owner_prefix.unwrap_or_default(),
     };
@@ -1363,6 +1370,15 @@ impl SandboxService {
                         provider.id, connection_id, error
                     ),
                 })?;
+            // Deactivated meanwhile: nothing more is cloned through it.
+            if !current.is_active {
+                return Err(SandboxError::Validation {
+                    message: format!(
+                        "Git provider {} for connection {} is inactive",
+                        current.id, connection_id
+                    ),
+                });
+            }
             if current.auth_config != provider.auth_config
                 || !current.auth_method.eq_ignore_ascii_case("basic")
             {
@@ -1382,6 +1398,7 @@ impl SandboxService {
                 .map_err(|e| SandboxError::Validation {
                     message: format!("Git connection {} not available: {}", connection_id, e),
                 })?;
+            require_active_connection(&reread)?;
             if reread.credential_generation != connection.credential_generation {
                 return Ok(ConnectionCreds::GrantReplaced);
             }
