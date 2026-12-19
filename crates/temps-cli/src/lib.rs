@@ -22,8 +22,8 @@ pub(crate) mod service_definition;
 
 use clap::{Parser, Subcommand};
 use commands::{
-    AgentCommand, ApiKeyCommand, BackfillCommand, BackupCommand, BuildCommand, DeployCommand,
-    DoctorCommand, DomainCommand, EdgeCommand, FirecrackerCommand, JoinCommand,
+    AdminGateCommand, AgentCommand, ApiKeyCommand, BackfillCommand, BackupCommand, BuildCommand,
+    DeployCommand, DoctorCommand, DomainCommand, EdgeCommand, FirecrackerCommand, JoinCommand,
     MicrosandboxCommand, MigrateCommand, NetworkCommand, NodeCommand, ProxyCommand,
     ResetPasswordCommand, SandboxCommand, ServeCommand, ServicesCommand, SetupCommand,
     UpgradeCommand,
@@ -73,6 +73,8 @@ pub enum Commands {
     Migrate(MigrateCommand),
     /// Reset admin user password
     ResetAdminPassword(ResetPasswordCommand),
+    /// Recover console access from the host (clear the console access allowlist)
+    AdminGate(AdminGateCommand),
     /// Create an API key with a specified role
     #[command(alias = "create-api-key")]
     ApiKey(ApiKeyCommand),
@@ -319,6 +321,7 @@ pub fn dispatch_with_request_policy_gate(
         Commands::Setup(setup_cmd) => setup_cmd.execute(),
         Commands::Migrate(migrate_cmd) => migrate_cmd.execute(),
         Commands::ResetAdminPassword(reset_cmd) => reset_cmd.execute(),
+        Commands::AdminGate(admin_gate_cmd) => admin_gate_cmd.execute(),
         Commands::ApiKey(api_key_cmd) => api_key_cmd.execute(),
         Commands::Backup(backup_cmd) => backup_cmd.execute(),
         Commands::Backfill(backfill_cmd) => backfill_cmd.execute(),

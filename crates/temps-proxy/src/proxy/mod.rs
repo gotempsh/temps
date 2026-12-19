@@ -2922,6 +2922,201 @@ fn resolve_client_fingerprint_with_proxy_trust(
 }
 
 impl LoadBalancer {
+    /// What `early_request_filter` does once it knows the client address.
+    ///
+    /// Nothing here looks at the `Host` header: the instance block list is
+    /// answered from the client address alone, so it covers the console and
+    /// its API exactly as it covers an application.
+    async fn early_filter_for_client(
+        &self,
+        session: &mut PingoraSession,
+        ctx: &mut ProxyContext,
+        client_ip: String,
+    ) -> Result<()> {
+        ctx.ip_address = Some(client_ip.clone());
+
+        // Extract user-agent FIRST (needed for TLS fingerprinting)
+        ctx.user_agent = session
+            .req_header()
+            .headers
+            .get("user-agent")
+            .map(|h| h.to_str().unwrap_or_default().to_string())
+            .unwrap_or_default();
+
+        // Extract TLS fingerprint AFTER IP and user-agent are set
+        self.extract_tls_info(session, ctx);
+
+        // Get the request path early to check if this is a CAPTCHA/WASM request
+        let path = session.req_header().uri.path();
+
+        // The solver files bypass IP access control: the challenge page needs them.
+        let is_wasm_request = path == temps_shield::assets::SOLVER_JS_PATH
+            || path == temps_shield::assets::SOLVER_WASM_PATH
+            || path == temps_shield::assets::NEUTRAL_SOLVER_JS_PATH
+            || path == temps_shield::assets::NEUTRAL_SOLVER_WASM_PATH;
+
+        // Check if IP is blocked - this happens at infrastructure level before any processing
+        // WASM routes bypass this check since they're needed for challenge solving
+        if !is_wasm_request {
+            match self.ip_access_control_service.is_blocked(&client_ip).await {
+                Ok(is_blocked) => {
+                    if is_blocked {
+                        warn!("Blocked request from IP: {}", client_ip);
+
+                        // Return 403 Forbidden immediately
+                        let mut response = ResponseHeader::build(StatusCode::FORBIDDEN, None)?;
+                        response.insert_header("Content-Type", "text/plain")?;
+                        response.insert_header("X-Blocked-Reason", "IP address blocked")?;
+                        self.mark_response_source(
+                            session,
+                            &mut response,
+                            ResponseSource::AccessRules,
+                        )?;
+
+                        session
+                            .write_response_header(Box::new(response), true)
+                            .await?;
+                        session
+                            .write_response_body(
+                                Some(Bytes::from("Access denied: IP address blocked")),
+                                true,
+                            )
+                            .await?;
+
+                        // Return error to stop request processing
+                        return Err(Error::because(
+                            pingora::ErrorType::HTTPStatus(403),
+                            "IP address blocked",
+                            pingora_core::Error::new(pingora::ErrorType::HTTPStatus(403)),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    // Log error but don't block request if IP check fails
+                    error!("Failed to check IP access control for {}: {}", client_ip, e);
+                }
+            }
+        }
+
+        // Check if client accepts SSE (Server-Sent Events)
+        let accepts_sse = session
+            .req_header()
+            .headers
+            .get("accept")
+            .and_then(|v| v.to_str().ok())
+            .map(|accept| accept.contains("text/event-stream"))
+            .unwrap_or(false);
+        let is_chunked = session
+            .req_header()
+            .headers
+            .get("transfer-encoding")
+            .and_then(|v| v.to_str().ok())
+            .map(|transfer_encoding| transfer_encoding.to_lowercase().contains("chunked"))
+            .unwrap_or(false);
+        // Check if this is a WebSocket upgrade request
+        let is_websocket_upgrade = session
+            .req_header()
+            .headers
+            .get("upgrade")
+            .and_then(|v| v.to_str().ok())
+            .map(|upgrade| upgrade.to_lowercase().contains("websocket"))
+            .unwrap_or(false);
+
+        // Check if the request path suggests it might return streaming data
+        let req_path = session.req_header().uri.path().to_string();
+        let is_streaming_path = req_path.starts_with("/api/")
+            || req_path.contains("/stream")
+            || req_path.contains("/events")
+            || req_path.contains("/logs")
+            || req_path.contains("/webhook");
+
+        // Compressed bodies are streamed with chunked transfer encoding, which
+        // an HTTP/1.0 client cannot parse.
+        let is_http10_client = matches!(
+            session.req_header().version,
+            pingora_http::Version::HTTP_09 | pingora_http::Version::HTTP_10
+        );
+        let compression_disabled = accepts_sse
+            || is_websocket_upgrade
+            || is_chunked
+            || is_streaming_path
+            || is_http10_client;
+        if compression_disabled {
+            // Disable compression for SSE/WebSocket/streaming paths
+            // compression requires buffering which breaks streaming responses
+            session.upstream_compression.adjust_level(0);
+            debug!(
+                "Disabling compression for: sse={}, ws={}, chunked={}, path={}",
+                accepts_sse, is_websocket_upgrade, is_chunked, req_path
+            );
+
+            if accepts_sse {
+                ctx.is_sse = true;
+                debug!("SSE request detected, disabling compression for streaming");
+            }
+
+            if is_websocket_upgrade {
+                ctx.is_websocket = true;
+                debug!("WebSocket upgrade detected, disabling compression for streaming");
+            }
+
+            if is_streaming_path {
+                debug!(
+                    "Streaming path detected: {}, disabling compression",
+                    req_path
+                );
+            }
+        } else {
+            // Enable compression for normal requests
+            session
+                .upstream_compression
+                .adjust_level(RESPONSE_COMPRESSION_LEVEL);
+        }
+
+        // Detect whether the client prefers a Markdown response.
+        // We check for `text/markdown` in the Accept header (case-insensitive substring match
+        // is sufficient — quality values and ordering are intentionally ignored here because
+        // we only convert when the client explicitly lists `text/markdown`, not as a fallback).
+        let wants_markdown = session
+            .req_header()
+            .headers
+            .get("accept")
+            .and_then(|v| v.to_str().ok())
+            .map(|accept| {
+                accept
+                    .split(',')
+                    .any(|part| part.trim().to_lowercase().starts_with("text/markdown"))
+            })
+            .unwrap_or(false);
+
+        if wants_markdown {
+            // Markdown conversion requires buffering the full body, which is incompatible
+            // with streaming responses. Guard here: if early_request_filter already detected
+            // SSE or WebSocket we must not buffer.
+            if !ctx.is_sse && !ctx.is_websocket {
+                ctx.wants_markdown = true;
+                if !compression_disabled {
+                    ctx.markdown_fallback_accept_encoding =
+                        compression::accept_encoding(session.req_header())
+                            .and_then(|value| String::from_utf8(value.into_owned()).ok());
+                }
+                // Don't compress the response ourselves, and ask the upstream
+                // not to either, so the body filter receives raw HTML.
+                session.upstream_compression.adjust_level(0);
+                request_identity_encoding_for_markdown(session.req_header_mut());
+                debug!("Client requested text/markdown — enabling HTML-to-Markdown conversion");
+            } else {
+                debug!(
+                    "Client requested text/markdown but response is streaming (SSE/WS) — ignoring"
+                );
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl LoadBalancer {
     /// Serve a request for a sandbox preview host
     /// (`ws-<hex>-<port>.<preview_domain>`): the password form and its
     /// logout, the Temps-login exchange, then the access check. Returns
@@ -4218,186 +4413,7 @@ impl ProxyHttp for LoadBalancer {
             self.trust_loopback_forwarded_ip.load(Ordering::Relaxed),
         )
         .unwrap_or_else(|| "unknown".to_string());
-        ctx.ip_address = Some(client_ip.clone());
-
-        // Extract user-agent FIRST (needed for TLS fingerprinting)
-        ctx.user_agent = session
-            .req_header()
-            .headers
-            .get("user-agent")
-            .map(|h| h.to_str().unwrap_or_default().to_string())
-            .unwrap_or_default();
-
-        // Extract TLS fingerprint AFTER IP and user-agent are set
-        self.extract_tls_info(session, ctx);
-
-        // Get the request path early to check if this is a CAPTCHA/WASM request
-        let path = session.req_header().uri.path();
-
-        // The solver files bypass IP access control: the challenge page needs them.
-        let is_wasm_request = path == temps_shield::assets::SOLVER_JS_PATH
-            || path == temps_shield::assets::SOLVER_WASM_PATH
-            || path == temps_shield::assets::NEUTRAL_SOLVER_JS_PATH
-            || path == temps_shield::assets::NEUTRAL_SOLVER_WASM_PATH;
-
-        // Check if IP is blocked - this happens at infrastructure level before any processing
-        // WASM routes bypass this check since they're needed for challenge solving
-        if !is_wasm_request {
-            match self.ip_access_control_service.is_blocked(&client_ip).await {
-                Ok(is_blocked) => {
-                    if is_blocked {
-                        warn!("Blocked request from IP: {}", client_ip);
-
-                        // Return 403 Forbidden immediately
-                        let mut response = ResponseHeader::build(StatusCode::FORBIDDEN, None)?;
-                        response.insert_header("Content-Type", "text/plain")?;
-                        response.insert_header("X-Blocked-Reason", "IP address blocked")?;
-                        self.mark_response_source(
-                            session,
-                            &mut response,
-                            ResponseSource::AccessRules,
-                        )?;
-
-                        session
-                            .write_response_header(Box::new(response), true)
-                            .await?;
-                        session
-                            .write_response_body(
-                                Some(Bytes::from("Access denied: IP address blocked")),
-                                true,
-                            )
-                            .await?;
-
-                        // Return error to stop request processing
-                        return Err(Error::because(
-                            pingora::ErrorType::HTTPStatus(403),
-                            "IP address blocked",
-                            pingora_core::Error::new(pingora::ErrorType::HTTPStatus(403)),
-                        ));
-                    }
-                }
-                Err(e) => {
-                    // Log error but don't block request if IP check fails
-                    error!("Failed to check IP access control for {}: {}", client_ip, e);
-                }
-            }
-        }
-
-        // Check if client accepts SSE (Server-Sent Events)
-        let accepts_sse = session
-            .req_header()
-            .headers
-            .get("accept")
-            .and_then(|v| v.to_str().ok())
-            .map(|accept| accept.contains("text/event-stream"))
-            .unwrap_or(false);
-        let is_chunked = session
-            .req_header()
-            .headers
-            .get("transfer-encoding")
-            .and_then(|v| v.to_str().ok())
-            .map(|transfer_encoding| transfer_encoding.to_lowercase().contains("chunked"))
-            .unwrap_or(false);
-        // Check if this is a WebSocket upgrade request
-        let is_websocket_upgrade = session
-            .req_header()
-            .headers
-            .get("upgrade")
-            .and_then(|v| v.to_str().ok())
-            .map(|upgrade| upgrade.to_lowercase().contains("websocket"))
-            .unwrap_or(false);
-
-        // Check if the request path suggests it might return streaming data
-        let req_path = session.req_header().uri.path().to_string();
-        let is_streaming_path = req_path.starts_with("/api/")
-            || req_path.contains("/stream")
-            || req_path.contains("/events")
-            || req_path.contains("/logs")
-            || req_path.contains("/webhook");
-
-        // Compressed bodies are streamed with chunked transfer encoding, which
-        // an HTTP/1.0 client cannot parse.
-        let is_http10_client = matches!(
-            session.req_header().version,
-            pingora_http::Version::HTTP_09 | pingora_http::Version::HTTP_10
-        );
-        let compression_disabled = accepts_sse
-            || is_websocket_upgrade
-            || is_chunked
-            || is_streaming_path
-            || is_http10_client;
-        if compression_disabled {
-            // Disable compression for SSE/WebSocket/streaming paths
-            // compression requires buffering which breaks streaming responses
-            session.upstream_compression.adjust_level(0);
-            debug!(
-                "Disabling compression for: sse={}, ws={}, chunked={}, path={}",
-                accepts_sse, is_websocket_upgrade, is_chunked, req_path
-            );
-
-            if accepts_sse {
-                ctx.is_sse = true;
-                debug!("SSE request detected, disabling compression for streaming");
-            }
-
-            if is_websocket_upgrade {
-                ctx.is_websocket = true;
-                debug!("WebSocket upgrade detected, disabling compression for streaming");
-            }
-
-            if is_streaming_path {
-                debug!(
-                    "Streaming path detected: {}, disabling compression",
-                    req_path
-                );
-            }
-        } else {
-            // Enable compression for normal requests
-            session
-                .upstream_compression
-                .adjust_level(RESPONSE_COMPRESSION_LEVEL);
-        }
-
-        // Detect whether the client prefers a Markdown response.
-        // We check for `text/markdown` in the Accept header (case-insensitive substring match
-        // is sufficient — quality values and ordering are intentionally ignored here because
-        // we only convert when the client explicitly lists `text/markdown`, not as a fallback).
-        let wants_markdown = session
-            .req_header()
-            .headers
-            .get("accept")
-            .and_then(|v| v.to_str().ok())
-            .map(|accept| {
-                accept
-                    .split(',')
-                    .any(|part| part.trim().to_lowercase().starts_with("text/markdown"))
-            })
-            .unwrap_or(false);
-
-        if wants_markdown {
-            // Markdown conversion requires buffering the full body, which is incompatible
-            // with streaming responses. Guard here: if early_request_filter already detected
-            // SSE or WebSocket we must not buffer.
-            if !ctx.is_sse && !ctx.is_websocket {
-                ctx.wants_markdown = true;
-                if !compression_disabled {
-                    ctx.markdown_fallback_accept_encoding =
-                        compression::accept_encoding(session.req_header())
-                            .and_then(|value| String::from_utf8(value.into_owned()).ok());
-                }
-                // Don't compress the response ourselves, and ask the upstream
-                // not to either, so the body filter receives raw HTML.
-                session.upstream_compression.adjust_level(0);
-                request_identity_encoding_for_markdown(session.req_header_mut());
-                debug!("Client requested text/markdown — enabling HTML-to-Markdown conversion");
-            } else {
-                debug!(
-                    "Client requested text/markdown but response is streaming (SSE/WS) — ignoring"
-                );
-            }
-        }
-
-        Ok(())
+        self.early_filter_for_client(session, ctx, client_ip).await
     }
 
     async fn request_filter(
