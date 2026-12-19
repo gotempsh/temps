@@ -134,7 +134,13 @@ machine:
 1. starts a session with the key;
 2. opens a proxy on `127.0.0.1` with a random password made up for this run;
 3. starts the command with:
-   - `HTTPS_PROXY` and `HTTP_PROXY` pointing at that port, password included;
+   - `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY`, and their lowercase forms,
+     pointing at that port, password included: many clients read the
+     lowercase form first, so an inherited `https_proxy` would otherwise win;
+   - `NO_PROXY` and `no_proxy` replaced by loopback only (`127.0.0.1,localhost,::1`):
+     an inherited bypass list (`no_proxy=*`, or a list naming an upstream)
+     would send the request, placeholder and all, straight to the upstream,
+     where it fails, instead of through the proxy;
    - `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and `REQUESTS_CA_BUNDLE` pointing
      at a file of the system roots plus the Temps CA;
    - the placeholders the session returned (`ANTHROPIC_API_KEY=<placeholder>`);
@@ -227,11 +233,15 @@ deleted key still say whose they were.
   event details carry no header, body or query string, but a path segment
   can carry a secret (`/v1/<token>/...`), and a secret can be short, lower
   case or all digits (a 12-letter webhook token, `1234`), so no rule about
-  what a segment looks like can tell it apart. The shipper keeps a segment
-  only when it is a literal segment of one of the service's path rules, the
-  policy an admin wrote: `v1` and `messages` from `/v1/messages`. Every other
-  segment is stored as `*`: one a rule matched with a wildcard, one no rule
-  names, and every segment of a request no rule matched. The same applies to
+  what a segment looks like can tell it apart. Nor does appearing in a
+  rule: a rule can name a secret literally (a webhook's path is its
+  credential). So every segment is stored as `*` unless an admin marked the
+  rule that matched as safe to log (`log_path`, a per-rule flag, off by
+  default, audit-logged like any policy edit); then the shipper keeps the
+  rule's literal segments, `v1` and `messages` from `/v1/messages`, and
+  still masks what the rule matched with a wildcard. A request no rule
+  matched has every segment masked. The rule that matched is stored either
+  way, so the log still says which endpoint was called. The same applies to
   the free text of an event: a refusal reason is stored as its reason code,
   and any path or value it quotes is masked the same way. The redaction the
   phase 1 access log already ships (by the shape of a segment) is replaced
@@ -496,15 +506,18 @@ values (an API key with `bundle_id`, a consumer of kind `api_key`), as the
   - the child process is never given the key or the session token, in its
     environment or arguments;
   - the session renews before expiry and ends when the command exits or is
-    interrupted.
+    interrupted;
+  - with an inherited lowercase `https_proxy` and `no_proxy=*`, the child's
+    requests still go through the local proxy.
 - **Public listener:** it refuses requests without a live session token, and
   sandbox placeholders.
 - **Access log:**
   - rows are written for sandbox and agent requests;
-  - no header, body, query string or secret material is stored: a path keeps
-    only the literal segments of the service's path rules, with tests for
-    short lower-case credentials, numeric secrets and credentials inside
-    refusal reasons;
+  - no header, body, query string or secret material is stored: a path is
+    fully masked unless its rule is marked `log_path`, and then keeps only
+    that rule's literal segments, with tests for a rule that names a secret
+    literally, short lower-case credentials, numeric secrets and
+    credentials inside refusal reasons;
   - a refused request that no rule matched is attributed to its agent
     consumer through the binding's labels and counts toward the alarm;
   - a deleted key's events keep its name and the issuer recorded at issue

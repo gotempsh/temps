@@ -148,13 +148,19 @@ only: no existing table is altered and no existing row is rewritten.
 The migration only creates the tables and the triggers, plus a cursor
 (`access_foundation_backfill`) for the copy of what predates it. The copy runs
 after the migration commits, in committed batches of 1,000 parent rows
-(`temps_migrations::access_foundation_backfill`), so it never holds a table
-lock and an interrupted run resumes where it stopped. `temps serve` runs it
+(`temps_migrations::access_foundation_backfill`), and an interrupted run
+resumes where it stopped. Each batch locks its parent rows, which takes a
+`ROW SHARE` lock on their tables for that batch's transaction: it holds off
+only `EXCLUSIVE` and `ACCESS EXCLUSIVE` locks (such as the downgrade's), for
+at most one batch. `temps serve` runs it
 detached and gated by the self-update handoff; `temps migrate` runs it after
 the other maintenance and, on Ctrl+C, lets the batch under way finish. It
-cannot run inside the migration: `temps serve` applies every pending
+cannot run inside the migration: `temps serve` usually applies every pending
 migration in one Sea-ORM transaction, so a copy in the migration holds that
-migration's locks until the whole upgrade commits. The first version did
+migration's locks until the whole upgrade commits. (With progress, or with
+migrations from another build in the ledger, migrations are applied and
+committed one at a time, below; the copy would still hold its own
+migration's locks for its whole run.) The first version did
 that, holding `ACCESS EXCLUSIVE` locks on sandboxes, services, bundles and
 vaults for the whole copy, and rebuilt each recovered bundle revision with a
 lookup of its own over the sessions. On PostgreSQL 18, with 100,000 sessions
@@ -162,7 +168,8 @@ and 2,500 recovered bundle revisions, that was 12.7 s of blocked reads and
 writes, and the downgrade's checks another 13 s. Now the migration takes
 about 10 ms and holds writes only (`SHARE ROW EXCLUSIVE`, the mode
 `CREATE TRIGGER` and a new foreign key need; reads are never held), and the
-copy takes about 0.5 s in batches that hold only row locks. Recovered
+copy takes about 0.5 s in batches that hold their parent rows and a
+`ROW SHARE` table lock for one batch each. Recovered
 revisions are found with one pass over a batch's grants or sessions
 (`DISTINCT ON`), shared with the downgrade's checks, which take about 0.5 s
 on the same data.
@@ -179,8 +186,9 @@ members it already had as members of unknown age. A NULL element of a
 `service_ids` array is no member: the copy, the triggers and the downgrade's
 checks skip it. Nothing reads the new tables until phase 2, which completes
 the copy before relying on it: the copy is complete exactly when
-`access_foundation_backfill` has no row. A successful `temps migrate` does
-not say so. It reports a failed copy and leaves it to `temps serve`, and the
+`access_foundation_backfill` has no row. A `temps migrate` whose copy fails
+reports it as deferred (a `maintenance_backfill_deferred` event in JSON
+output) instead of complete, and leaves it to `temps serve`; the
 previous binary, if restored, keeps the triggers but has no copy to resume.
 
 A deletion does not depend on the copy's timing either. A recovered
@@ -192,18 +200,23 @@ and the copy rebuilds from the current rows and these together: what it
 recovers is what it would have recovered before the deletion. That is one
 insert per deleting statement and no lookups. The copy empties both tables
 when it finishes; from then on, a deletion costs one read of the empty
-cursor table. The trigger reads the cursor `FOR SHARE`, which the finishing
-batch holds `FOR UPDATE` while it empties them, so no row is left behind.
-`down` refuses while they hold rows, since an upgrade would rebuild
-without them.
+cursor table. The trigger reads the cursor without locking it, so a
+deletion never waits for a batch: a deletion and the rows it keeps become
+visible together, so a batch sees each deleted row exactly once. A deletion
+that raced the last batch can leave kept rows behind; the next run, finding
+no cursor, empties them. While the copy is unfinished, `down` refuses when
+they hold rows, since an upgrade would rebuild without them.
 
 Accepted limit of copying after the upgrade:
 - A schema downgrade drops the triggers. A versioned service or bundle edit
   made before upgrading again leaves the version it replaced recoverable
   only from a surviving grant or session, without its lifetime, or not at
-  all, and `down` cannot refuse what happens after it returns. So an
-  operator who downgrades the schema makes no access service, bundle or
-  vault edits until the upgrade is applied again and the copy has finished.
+  all. Deleting a sandbox, vault or project then cascades away grants and
+  sessions that recovered revisions were rebuilt from, without any edit.
+  `down` cannot refuse what happens after it returns. So an operator who
+  downgrades the schema makes no access service, bundle or vault edits and
+  deletes no sandbox, vault or project until the upgrade is applied again
+  and the copy has finished.
   Rolling back the binary only keeps the schema and its triggers. The
   previous binary does not run the copy, so an unfinished copy waits; in the
   meantime the triggers record every versioned edit and keep every deleted
