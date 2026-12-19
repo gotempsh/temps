@@ -1,0 +1,21 @@
+{
+  "name": "@temps/paseo-plugin",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Paseo plugin that runs agents in a Temps sandbox through `temps run`",
+  "license": "MIT OR Apache-2.0",
+  "files": [
+    "paseo-plugin.json",
+    "index.server.ts",
+    "server/"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.21.6",
+    "@types/bun": "latest",
+    "typescript": "^5.9.3"
+  }
+}

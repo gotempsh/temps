@@ -16,6 +16,7 @@ pub mod sandboxes;
 pub(crate) mod shared_streams;
 pub mod snapshots;
 pub mod terminal;
+pub(crate) mod terminal_session_env;
 pub mod version_header;
 
 use std::sync::Arc;
