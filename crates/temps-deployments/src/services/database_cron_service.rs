@@ -225,10 +225,13 @@ pub(crate) fn interrupted_call_message() -> String {
 
 /// What [`DatabaseCronConfigService::claim_occurrence`] did.
 enum Claim {
-    /// Claimed at `at`; for an `http` cron, the call's `running` row.
+    /// Claimed at `at`; for an `http` cron, the call's `running` row. The
+    /// claim also took `catch_up`, a later occurrence that has already
+    /// come and can still start, which this run starts straight after.
     Claimed {
         at: DateTime<Utc>,
         http_call: Option<i32>,
+        catch_up: Option<UtcDateTime>,
     },
     /// Claimed, and recorded as skipped: the cron's previous call has not
     /// finished.
@@ -808,44 +811,66 @@ impl DatabaseCronConfigService {
         Ok(())
     }
 
-    /// Claim `cron`'s occurrence due at `due_at` for this scheduler: move
-    /// `next_run` to `upcoming`, or park the row on the terminal sentinel
-    /// when this is its final run, only while the row still names that
-    /// occurrence and the configuration that was read. Returns whether it
-    /// was claimed; `false` means another scheduler ran or skipped it, or a
-    /// redeploy changed or removed the cron, since it was read.
+    /// Claim `cron`'s occurrence due at `due_at` for this scheduler, only
+    /// while the row still names that occurrence and the configuration that
+    /// was read; [`Claim::Elsewhere`] means another scheduler ran or skipped
+    /// it, or a redeploy changed or removed the cron, since it was read.
+    ///
+    /// The claim first takes the cron's row lock, so claims of one cron by
+    /// servers sharing the database take turns, and only then reads its
+    /// time and decides what follows ([`after_due`]): a claim that waited on
+    /// the lock past the starting deadline is seen as late, and the
+    /// occurrence it catches up is one that can still start. `next_run`
+    /// moves past that time (or onto the terminal sentinel when nothing is
+    /// left), never onto an occurrence that is already due: the occurrence
+    /// caught up is taken by this same claim, so no other scheduler can
+    /// claim and run it too.
     ///
     /// Like [`Self::persist_next_run`], it leaves `updated_at` alone.
     ///
-    /// The claim holds the cron's row lock until it commits, so claims of
-    /// one cron by servers sharing the database take turns. Its time is read
-    /// once the lock is held: a claim that waited on it past the starting
-    /// deadline is seen as late. An `http` cron, whose overlap is always
-    /// forbidden, is not called while another call of it, from any server,
-    /// is unfinished: the occurrence is recorded as skipped instead. A call
-    /// that is made is recorded as `running` in the same commit.
+    /// An `http` cron, whose overlap is always forbidden, is not called
+    /// while another call of it, from any server, is unfinished: the
+    /// occurrence is recorded as skipped instead. A call that is made is
+    /// recorded as `running` in the same commit.
     async fn claim_occurrence(
         &self,
         cron: &crons::Model,
         due_at: UtcDateTime,
-        upcoming: Option<UtcDateTime>,
+        schedule: &Schedule,
+        now: DateTime<Utc>,
     ) -> Result<Claim, CronServiceError> {
         let txn = self.db.begin().await?;
-        let claimed = crons::Entity::update_many()
-            .col_expr(
-                crons::Column::NextRun,
-                Expr::value(upcoming.unwrap_or_else(Self::retired_sentinel)),
-            )
+        // Locked only while it still names the occurrence that was read: a
+        // claim that waited on another one re-reads the row, finds it moved
+        // on and claims nothing.
+        let locked = crons::Entity::find()
             .filter(crons::Column::Id.eq(cron.id))
             .filter(crons::Column::NextRun.eq(due_at))
             .filter(crons::Column::UpdatedAt.eq(cron.updated_at))
             .filter(crons::Column::DeletedAt.is_null())
-            .exec(&txn)
+            .lock_exclusive()
+            .one(&txn)
             .await?;
-        if claimed.rows_affected == 0 {
+        if locked.is_none() {
             return Ok(Claim::Elsewhere);
         }
         let at = Utc::now();
+        // An `http` cron does not enforce a starting deadline: it is called
+        // however late, so nothing after it is caught up.
+        let deadline = if cron.mode == crons::MODE_HTTP {
+            None
+        } else {
+            cron.starting_deadline_seconds
+        };
+        let after = after_due(schedule, due_at, now.max(at), deadline);
+        crons::Entity::update_many()
+            .col_expr(
+                crons::Column::NextRun,
+                Expr::value(after.next_run.unwrap_or_else(Self::retired_sentinel)),
+            )
+            .filter(crons::Column::Id.eq(cron.id))
+            .exec(&txn)
+            .await?;
         let mut http_call = None;
         if cron.mode == crons::MODE_HTTP {
             let stale_before = at
@@ -917,14 +942,20 @@ impl DatabaseCronConfigService {
             http_call = Some(call.id);
         }
         txn.commit().await?;
-        if upcoming.is_none() {
+        if after.next_run.is_none() {
             info!(
                 cron_id = cron.id,
                 schedule = %cron.schedule,
-                "Cron schedule has no further occurrences; retiring it (redeploy with a live schedule to resume)"
+                catch_up = ?after.catch_up.map(|at| at.to_rfc3339()),
+                "Cron schedule has no further occurrences; retiring it once this run (and any \
+                 occurrence it catches up) has started (redeploy with a live schedule to resume)"
             );
         }
-        Ok(Claim::Claimed { at, http_call })
+        Ok(Claim::Claimed {
+            at,
+            http_call,
+            catch_up: after.catch_up,
+        })
     }
 
     /// Terminal `next_run` for a cron that can never fire again.
@@ -1284,19 +1315,16 @@ impl DatabaseCronConfigService {
             // it runs the occurrence: another Temps server sharing this
             // database may have run it or recorded it as skipped, or a
             // redeploy may have changed the cron, since it was read.
-            // The occurrence after this one counts from the one being run,
-            // not from the clock: a run that waited into its next
-            // occurrence must not discard that one while it can still
-            // start in time.
-            let upcoming = occurrence_after_due(
-                &schedule,
-                due_at,
-                Utc::now(),
-                cron.starting_deadline_seconds,
-            );
-            let (claimed_at, http_call) =
-                match self.claim_occurrence(cron, due_at, upcoming).await? {
-                    Claim::Claimed { at, http_call } => (at, http_call),
+            // A run that waited into its next occurrence must not discard
+            // that one while it can still start in time: the claim takes it
+            // too, and it is started below ([`after_due`]).
+            let (claimed_at, http_call, catch_up) =
+                match self.claim_occurrence(cron, due_at, &schedule, now).await? {
+                    Claim::Claimed {
+                        at,
+                        http_call,
+                        catch_up,
+                    } => (at, http_call, catch_up),
                     Claim::StillCalling => {
                         claim();
                         return Ok(());
@@ -1315,24 +1343,28 @@ impl DatabaseCronConfigService {
             // deadline and the record count from when it was taken.
             let now = now.max(claimed_at);
 
-            if cron.mode == crons::MODE_WORKFLOW {
-                return super::cron_workflows::dispatch_workflow(
-                    self.db.as_ref(),
-                    self.workflows.get(),
-                    cron,
-                    due_at,
-                    now,
-                )
-                .await
-                .map_err(CronServiceError::from);
+            // A `workflow` or `job` cron is dispatched by its policy; after
+            // its due occurrence, the one the claim caught up, if any.
+            if cron.mode == crons::MODE_WORKFLOW || cron.mode == crons::MODE_JOB {
+                let dispatched = self.dispatch_occurrence(cron, due_at, now).await;
+                let Some(catch_up) = catch_up else {
+                    return dispatched;
+                };
+                info!(
+                    cron_id = cron.id,
+                    project_id = cron.project_id,
+                    due_at = %due_at.to_rfc3339(),
+                    catch_up = %catch_up.to_rfc3339(),
+                    "Cron's run started late; starting the occurrence that came meanwhile and \
+                     can still start within its starting deadline"
+                );
+                let caught_up = self
+                    .dispatch_occurrence(cron, catch_up, now.max(Utc::now()))
+                    .await;
+                return dispatched.and(caught_up);
             }
 
-            // A `job` cron runs on the workload plane; everything below is
-            // the `http` path, unchanged.
-            if cron.mode == crons::MODE_JOB {
-                return self.dispatch_job(cron, due_at, now).await;
-            }
-
+            // Everything below is the `http` path, which catches nothing up.
             // Execute the cron. The address is resolved once, so the URL that
             // is recorded is the URL that was called. A cron with no replica
             // to call is recorded and alarmed like any failed run, with why.
@@ -1515,6 +1547,28 @@ impl DatabaseCronConfigService {
         }
 
         Ok(())
+    }
+
+    /// Dispatch the claimed occurrence of `workflow` or `job` cron `cron`
+    /// due at `due_at`, at `now`.
+    async fn dispatch_occurrence(
+        &self,
+        cron: &crons::Model,
+        due_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), CronServiceError> {
+        if cron.mode == crons::MODE_WORKFLOW {
+            return super::cron_workflows::dispatch_workflow(
+                self.db.as_ref(),
+                self.workflows.get(),
+                cron,
+                due_at,
+                now,
+            )
+            .await
+            .map_err(CronServiceError::from);
+        }
+        self.dispatch_job(cron, due_at, now).await
     }
 
     /// Dispatch the run of `job` cron `cron` due at `due_at` to the
@@ -2100,34 +2154,60 @@ fn request_failure(error: &reqwest::Error) -> String {
     described
 }
 
-/// The occurrence `next_run` moves to once the one due at `due_at` is
-/// claimed, at `clock`.
+/// What claiming the occurrence due at `due_at`, at `clock`, also decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AfterDue {
+    /// An occurrence after `due_at` that has already come by `clock` but
+    /// can still start within its starting deadline. The claim takes it
+    /// with the due one and the same run starts it straight after, since
+    /// the next sweep would already find it past its deadline.
+    pub(crate) catch_up: Option<UtcDateTime>,
+    /// What `next_run` becomes: always after `clock`, so a claim never
+    /// publishes an occurrence that is already due. `None`: the schedule
+    /// has nothing left and the cron is retired.
+    pub(crate) next_run: Option<UtcDateTime>,
+}
+
+/// The occurrences that follow the one due at `due_at` once it is claimed
+/// at `clock`.
 ///
-/// Normally the first occurrence after `clock`. But a run can wait for a
-/// slot (or a lock) into its next occurrence: with a starting deadline,
-/// the latest occurrence after `due_at` that has come by `clock` and can
-/// still start within that deadline is next instead, so the late run being
-/// skipped does not also discard it, nor retire a schedule whose last
-/// occurrence it is. At most that one occurrence is caught up; older ones
-/// past their deadline stay missed. Without a deadline a late run starts
-/// anyway, and the schedule resumes after `clock` as before.
-pub(crate) fn occurrence_after_due(
+/// Without a starting deadline a late run starts anyway, and the schedule
+/// resumes at the first occurrence after `clock`. With one, the next run is
+/// the earliest occurrence after `due_at` whose deadline has not passed at
+/// `clock`. When that occurrence has already come it is caught up
+/// ([`AfterDue::catch_up`]) by the run that claims `due_at`, and `next_run`
+/// moves to the first occurrence after `clock`: at most one occurrence is
+/// caught up per claim, so a backlog converges instead of each occurrence
+/// being published already late and missing its deadline at the next sweep.
+/// A schedule whose final occurrence is still within its deadline is
+/// retired only together with that occurrence's catch-up, never instead of
+/// it.
+pub(crate) fn after_due(
     schedule: &Schedule,
     due_at: DateTime<Utc>,
     clock: DateTime<Utc>,
     starting_deadline_seconds: Option<i32>,
-) -> Option<DateTime<Utc>> {
-    if let Some(deadline) = starting_deadline_seconds {
-        let deadline = chrono::Duration::seconds(i64::from(deadline.max(0)));
-        // `after(t).next_back()` is the latest occurrence before `t`.
-        let latest = schedule
-            .after(&(clock + chrono::Duration::nanoseconds(1)))
-            .next_back();
-        if let Some(latest) = latest.filter(|at| *at > due_at && clock - *at <= deadline) {
-            return Some(latest);
-        }
+) -> AfterDue {
+    let following = schedule.after(&clock).next();
+    let Some(deadline) = starting_deadline_seconds else {
+        return AfterDue {
+            catch_up: None,
+            next_run: following,
+        };
+    };
+    let deadline = chrono::Duration::seconds(i64::from(deadline.max(0)));
+    // Occurrences before `clock - deadline` have missed their deadline;
+    // start just before that, so a long-idle schedule is not walked from
+    // `due_at` one occurrence at a time.
+    let from = due_at.max(clock - deadline - chrono::Duration::seconds(1));
+    let earliest = schedule
+        .after(&from)
+        .take_while(|at| *at <= clock)
+        .find(|at| clock - *at <= deadline);
+    AfterDue {
+        catch_up: earliest,
+        next_run: following,
     }
-    schedule.after(&clock).next()
 }
 
 #[cfg(test)]

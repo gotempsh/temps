@@ -708,7 +708,8 @@ async fn a_run_counts_as_started_only_once_it_has_claimed_its_occurrence() {
 /// having missed it: the deadline counts to when the run could start, not
 /// to the sweep that found it due. Having waited into its cron's next
 /// occurrence, it does not discard that one too: the next occurrence can
-/// still start within its deadline, so it is next and runs.
+/// still start within its deadline, so the same run starts it, and the
+/// cron moves on to the occurrence after.
 #[tokio::test]
 async fn a_run_that_waited_past_its_starting_deadline_misses_it() {
     use chrono::Timelike;
@@ -750,16 +751,15 @@ async fn a_run_that_waited_past_its_starting_deadline_misses_it() {
     let plane = nodeless_plane(&db);
     service.set_workload_plane(plane.clone());
 
-    run_task(service.clone(), read, swept_at).await;
+    assert!(run_task(service, read, swept_at).await, "claimed");
 
+    // The 12:00 occurrence missed its deadline; the 12:01 one started.
     let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
-    assert!(
-        plane.list_active(&owner).await.expect("active").is_empty(),
-        "no run started after its deadline"
-    );
+    let active = plane.list_active(&owner).await.expect("active");
+    assert_eq!(active.len(), 1, "the 12:01 run started: {active:?}");
     let history = executions_of(db.as_ref(), cron.id).await;
-    let [missed] = history.as_slice() else {
-        panic!("one record of the missed occurrence: {history:?}");
+    let [missed, caught_up] = history.as_slice() else {
+        panic!("the missed occurrence and the one caught up: {history:?}");
     };
     assert_eq!(
         missed.state.as_deref(),
@@ -773,77 +773,316 @@ async fn a_run_that_waited_past_its_starting_deadline_misses_it() {
             .is_some_and(|m| m.starts_with("MissedStartingDeadline")),
         "{missed:?}"
     );
-
-    // The 12:01 occurrence is next, not discarded, and the cron is not
-    // retired.
-    let next_run = next_run_of(db.as_ref(), cron.id).await;
-    assert_eq!(next_run, Some(next), "the next occurrence is kept");
-    assert_ne!(
-        next_run,
-        Some(DatabaseCronConfigService::retired_sentinel())
+    assert_eq!(
+        caught_up.state.as_deref(),
+        Some(cron_executions::STATE_RUNNING),
+        "{caught_up:?}"
     );
 
-    // And it starts.
+    // The cron moves on to 12:02: not retired, and not left on 12:01,
+    // which would be started again or found past its deadline.
+    let next_run = next_run_of(db.as_ref(), cron.id).await;
+    assert_eq!(next_run, Some(next + chrono::Duration::minutes(1)));
+}
+
+/// A fixed instant on 18 December 2030, after any clock these tests run
+/// at, so a run's lateness is the one the test says. The run's clock is the
+/// later of the one passed and the real one.
+fn in_2030(hour: u32, minute: u32, second: u32) -> UtcDateTime {
+    Utc.with_ymd_and_hms(2030, 12, 18, hour, minute, second)
+        .single()
+        .expect("a valid time")
+}
+
+/// A `job` cron on `schedule` with a starting deadline of `deadline`
+/// seconds, next due at `due_at`, read back, with a plane its runs start on.
+async fn job_cron_due(
+    db: &Arc<DatabaseConnection>,
+    policy: CronConcurrencyPolicy,
+    schedule: &str,
+    deadline: i32,
+    due_at: UtcDateTime,
+) -> (crons::Model, Arc<WorkloadPlane>) {
+    let cron = job_cron_fixture(db, policy).await;
+    crons::Entity::update_many()
+        .col_expr(crons::Column::Schedule, Expr::value(schedule))
+        .col_expr(
+            crons::Column::StartingDeadlineSeconds,
+            Expr::value(deadline),
+        )
+        .col_expr(crons::Column::NextRun, Expr::value(due_at))
+        .filter(crons::Column::Id.eq(cron.id))
+        .exec(db.as_ref())
+        .await
+        .expect("schedule update");
     let read = crons::Entity::find_by_id(cron.id)
         .one(db.as_ref())
         .await
         .expect("cron lookup")
         .expect("cron row");
-    assert!(
-        run_task(service, read, next).await,
-        "the 12:01 run is claimed"
-    );
-    let active = plane.list_active(&owner).await.expect("active");
-    assert_eq!(active.len(), 1, "the 12:01 run started: {active:?}");
+    (read, nodeless_plane(db))
 }
 
-/// The occurrence after a claimed one: the first after the clock, except
-/// that a run which waited into its next occurrence keeps that one while it
-/// can still start within its starting deadline.
+/// The state and message of each recorded run of `cron_id`, oldest first.
+async fn outcomes(db: &DatabaseConnection, cron_id: i32) -> Vec<(String, String)> {
+    executions_of(db, cron_id)
+        .await
+        .into_iter()
+        .map(|run| {
+            (
+                run.state.unwrap_or_default(),
+                run.error_message
+                    .and_then(|m| m.split(':').next().map(str::to_string))
+                    .unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+fn skipped(reason: &str) -> (String, String) {
+    (
+        cron_executions::STATE_SKIPPED.to_string(),
+        reason.to_string(),
+    )
+}
+
+fn started() -> (String, String) {
+    (cron_executions::STATE_RUNNING.to_string(), String::new())
+}
+
+/// A run that started past its starting deadline is skipped. When the
+/// cron's final occurrence came meanwhile and can still start, that run
+/// starts it, and only then is the cron retired. The skip used to publish
+/// the final occurrence as already due and leave it to the next sweep, a
+/// minute later: past its deadline, it was skipped and the cron retired
+/// without its last run.
+#[tokio::test]
+async fn a_late_run_starts_the_final_occurrence_before_the_cron_is_retired() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    // Its last two occurrences are 12:00 and 12:01.
+    let (cron, plane) = job_cron_due(
+        &db,
+        CronConcurrencyPolicy::Forbid,
+        "0 0,1 12 18 12 * 2030",
+        30,
+        in_2030(12, 0, 0),
+    )
+    .await;
+    let service = cron_service(&db);
+    service.set_workload_plane(plane.clone());
+
+    // 70s late: 12:00 missed its deadline, 12:01 is 10s late and starts.
+    service
+        .process_cron(&cron, in_2030(12, 1, 10))
+        .await
+        .expect("run");
+
+    assert_eq!(
+        outcomes(db.as_ref(), cron.id).await,
+        vec![skipped("MissedStartingDeadline"), started()]
+    );
+    let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+    assert_eq!(plane.list_active(&owner).await.expect("active").len(), 1);
+    assert_eq!(
+        next_run_of(db.as_ref(), cron.id).await,
+        Some(DatabaseCronConfigService::retired_sentinel()),
+        "retired once its last occurrence started"
+    );
+}
+
+/// An every-minute cron whose run started late, with a starting deadline
+/// shorter than the minute between sweeps. The next run is the earliest
+/// occurrence that can still start: the one that came meanwhile, started by
+/// the late run itself, and then the cron is back on time. It used to be
+/// published as due and found by the next sweep, a minute later, already
+/// past its deadline; that skip published the next one already late in
+/// turn, and no occurrence ever ran again.
+#[tokio::test]
+async fn a_delayed_every_minute_cron_is_back_on_time_after_one_catch_up() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (cron, plane) = job_cron_due(
+        &db,
+        CronConcurrencyPolicy::Allow,
+        "* * * * *",
+        10,
+        in_2030(12, 0, 0),
+    )
+    .await;
+    let service = cron_service(&db);
+    service.set_workload_plane(plane.clone());
+
+    // A first sweep delayed past 12:01; then sweeps a second into each
+    // following minute, as the scheduler makes them.
+    for swept_at in [in_2030(12, 1, 5), in_2030(12, 2, 1), in_2030(12, 3, 1)] {
+        let due = DatabaseCronConfigService::due_crons_query(swept_at)
+            .all(db.as_ref())
+            .await
+            .expect("due crons");
+        for cron in due.iter().filter(|due| due.id == cron.id) {
+            service.process_cron(cron, swept_at).await.expect("run");
+        }
+    }
+
+    // 12:00 missed; 12:01 (caught up), 12:02 and 12:03 started.
+    assert_eq!(
+        outcomes(db.as_ref(), cron.id).await,
+        vec![
+            skipped("MissedStartingDeadline"),
+            started(),
+            started(),
+            started()
+        ]
+    );
+    assert_eq!(
+        next_run_of(db.as_ref(), cron.id).await,
+        Some(in_2030(12, 4, 0))
+    );
+}
+
+/// Two Temps servers sharing a database run the same late occurrence at
+/// once, and then sweep again. Exactly one of them claims it and the
+/// occurrence it catches up, and starts that one once: the claim never
+/// publishes an occurrence that is already due, so the other server cannot
+/// claim and start it too while the first is still dispatching.
+#[tokio::test]
+async fn a_caught_up_occurrence_is_started_once_across_schedulers() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    // `allow`, so a second start would not be hidden by a forbid skip.
+    let (cron, plane) = job_cron_due(
+        &db,
+        CronConcurrencyPolicy::Allow,
+        "* * * * *",
+        30,
+        in_2030(12, 0, 0),
+    )
+    .await;
+    let (this_server, other_server) = (cron_service(&db), cron_service(&db));
+    this_server.set_workload_plane(plane.clone());
+    other_server.set_workload_plane(plane.clone());
+    let now = in_2030(12, 1, 10);
+
+    let (this_run, other_run) = tokio::join!(
+        this_server.process_cron(&cron, now),
+        other_server.process_cron(&cron, now)
+    );
+    this_run.expect("this server's run");
+    other_run.expect("the other server's run");
+
+    // Both sweep again within the same minute: nothing is due.
+    let due = DatabaseCronConfigService::due_crons_query(now)
+        .all(db.as_ref())
+        .await
+        .expect("due crons");
+    assert!(
+        due.iter().all(|due| due.id != cron.id),
+        "no occurrence of the cron is left due: {:?}",
+        next_run_of(db.as_ref(), cron.id).await
+    );
+    let read = crons::Entity::find_by_id(cron.id)
+        .one(db.as_ref())
+        .await
+        .expect("cron lookup")
+        .expect("cron row");
+    let (this_run, other_run) = tokio::join!(
+        this_server.process_cron(&read, now),
+        other_server.process_cron(&read, now)
+    );
+    this_run.expect("this server's sweep");
+    other_run.expect("the other server's sweep");
+
+    assert_eq!(
+        outcomes(db.as_ref(), cron.id).await,
+        vec![skipped("MissedStartingDeadline"), started()],
+        "12:00 missed once, 12:01 started once"
+    );
+    let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+    assert_eq!(plane.list_active(&owner).await.expect("active").len(), 1);
+    assert_eq!(
+        next_run_of(db.as_ref(), cron.id).await,
+        Some(in_2030(12, 2, 0))
+    );
+}
+
+/// What follows a claimed occurrence: the earliest occurrence that can
+/// still start. One that has already come is caught up by the claiming run,
+/// and `next_run` is always after the clock, never an occurrence already due
+/// (which the next sweep would find past its deadline).
 #[test]
-fn the_occurrence_after_a_late_run_counts_from_its_due_time() {
+fn the_occurrence_after_a_late_run_is_the_earliest_that_can_still_start() {
     let at = |h: u32, m: u32, s: u32| {
         Utc.with_ymd_and_hms(2026, 12, 18, h, m, s)
             .single()
             .expect("a valid time")
+    };
+    let after = |catch_up: Option<UtcDateTime>, next_run: Option<UtcDateTime>| AfterDue {
+        catch_up,
+        next_run,
     };
     let every_minute = Schedule::from_str("0 * * * * *").expect("schedule");
     // Its last two occurrences are 12:00 and 12:01.
     let ending = Schedule::from_str("0 0,1 12 18 12 * 2026").expect("schedule");
     let due = at(12, 0, 0);
 
-    // Waited into 12:01, which can still start within 30s: kept.
+    // Waited into 12:01, which can still start within 30s: caught up, and
+    // the cron moves on to 12:02.
     assert_eq!(
-        occurrence_after_due(&every_minute, due, at(12, 1, 10), Some(30)),
-        Some(at(12, 1, 0))
+        after_due(&every_minute, due, at(12, 1, 10), Some(30)),
+        after(Some(at(12, 1, 0)), Some(at(12, 2, 0)))
     );
     assert_eq!(
-        occurrence_after_due(&ending, due, at(12, 1, 10), Some(30)),
-        Some(at(12, 1, 0)),
-        "a schedule whose last occurrence is 12:01 is not retired"
+        after_due(&ending, due, at(12, 1, 10), Some(30)),
+        after(Some(at(12, 1, 0)), None),
+        "the final occurrence is caught up, not retired with the late run"
+    );
+    // A deadline shorter than the minute between sweeps: 12:01 still runs
+    // now, rather than being published for a sweep it would miss.
+    assert_eq!(
+        after_due(&every_minute, due, at(12, 1, 5), Some(10)),
+        after(Some(at(12, 1, 0)), Some(at(12, 2, 0)))
     );
     // 12:01 is itself past its deadline: missed too, on to 12:02.
     assert_eq!(
-        occurrence_after_due(&every_minute, due, at(12, 1, 40), Some(30)),
-        Some(at(12, 2, 0))
+        after_due(&every_minute, due, at(12, 1, 40), Some(30)),
+        after(None, Some(at(12, 2, 0)))
     );
     assert_eq!(
-        occurrence_after_due(&ending, due, at(12, 1, 40), Some(30)),
-        None
+        after_due(&ending, due, at(12, 1, 40), Some(30)),
+        after(None, None)
     );
-    // Only the latest occurrence within the deadline is caught up.
+    // A backlog: the earliest occurrence within the deadline is caught up,
+    // only that one, and the cron resumes after the clock.
     assert_eq!(
-        occurrence_after_due(&every_minute, due, at(12, 5, 10), Some(300)),
-        Some(at(12, 5, 0))
+        after_due(&every_minute, due, at(12, 5, 10), Some(300)),
+        after(Some(at(12, 1, 0)), Some(at(12, 6, 0)))
+    );
+    assert_eq!(
+        after_due(&every_minute, due, at(12, 10, 10), Some(300)),
+        after(Some(at(12, 6, 0)), Some(at(12, 11, 0))),
+        "occurrences past their deadline are not caught up"
     );
     // On time, or with no deadline: the first occurrence after the clock.
     assert_eq!(
-        occurrence_after_due(&every_minute, due, at(12, 0, 2), Some(30)),
-        Some(at(12, 1, 0))
+        after_due(&every_minute, due, at(12, 0, 2), Some(30)),
+        after(None, Some(at(12, 1, 0)))
     );
     assert_eq!(
-        occurrence_after_due(&every_minute, due, at(12, 1, 10), None),
-        Some(at(12, 2, 0))
+        after_due(&every_minute, due, at(12, 1, 10), None),
+        after(None, Some(at(12, 2, 0)))
+    );
+    // An occurrence exactly on the clock is due, so it is caught up rather
+    // than published.
+    assert_eq!(
+        after_due(&every_minute, due, at(12, 1, 0), Some(30)),
+        after(Some(at(12, 1, 0)), Some(at(12, 2, 0)))
     );
 }
 
