@@ -144,6 +144,18 @@ describe('CronJobDetail workflow crons', () => {
     expect(at('failed', 0).tone).toBe('error')
   })
 
+  test('reads an http call from an older server, which reports no state, by its status code', () => {
+    const older = (state: null | undefined, status_code: number) =>
+      executionStatus({
+        ...execution,
+        state: state as unknown as CronRunState,
+        status_code,
+      })
+    expect(older(null, 204)).toEqual({ tone: 'ok', label: 'Success' })
+    expect(older(undefined, 200)).toEqual({ tone: 'ok', label: 'Success' })
+    expect(older(null, 503)).toEqual({ tone: 'error', label: 'Failed' })
+  })
+
   test('shows an HTTP call still waiting for its answer as running, without a status or duration', () => {
     const markup = renderPanel({
       executions: [
