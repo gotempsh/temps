@@ -3838,6 +3838,22 @@ mod tests {
     }
 
     #[test]
+    fn inactive_git_connection_problem_is_a_bad_request_naming_the_connection_and_the_fix() {
+        let problem = Problem::from(SandboxError::GitConnectionInactive { connection_id: 11 });
+        assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(problem.body["title"], "Git Connection Inactive");
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("Git connection 11"), "{detail}");
+        assert!(detail.contains("deactivated"), "{detail}");
+        // The detail says how to recover, not only what failed.
+        assert!(detail.contains("reactivate it"), "{detail}");
+        assert!(
+            detail.contains("link the project to an active connection"),
+            "{detail}"
+        );
+    }
+
+    #[test]
     fn platform_admin_cannot_pass_create_sandbox_permission_guard() {
         let auth = AuthContext::new_session(test_user(), Role::PlatformAdmin);
 
