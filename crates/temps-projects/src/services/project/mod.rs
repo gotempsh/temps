@@ -62,6 +62,7 @@ use crate::handlers::{UpdateDeploymentConfigRequest, UpdateServiceTemplateRuntim
 use temps_core::docker_socket_grant::DeployCaller;
 
 mod create;
+mod creation_clearance;
 mod deletion;
 mod delivery;
 mod git_settings;

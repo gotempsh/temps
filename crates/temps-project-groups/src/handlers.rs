@@ -48,6 +48,30 @@ pub struct ProjectGroupsAppState {
     /// Present when a plugin (teams) restricts project access. `None` means
     /// every caller with the instance-wide permission sees every project.
     pub project_access_checker: Option<Arc<dyn ProjectAccessChecker>>,
+    /// Asked before a repository change is written through to the projects
+    /// that follow it: that changes each project's source (ADR-136).
+    pub sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
+}
+
+/// Changing a project's repository through its group cannot be held for a
+/// second person. While the policy wants one for changing a project's
+/// source, the change is refused for every project it would reach.
+async fn require_source_change_not_held(
+    authorizer: &dyn temps_core::SensitiveActionAuthorizer,
+    auth: &temps_authz::context::AuthContext,
+    project_ids: impl IntoIterator<Item = i32>,
+) -> Result<(), Problem> {
+    for project_id in project_ids {
+        temps_authz::second_person::require_unheld(
+            authorizer,
+            auth,
+            temps_core::SensitiveAction::ChangeProjectSource { project_id },
+            "Change the service's repository in its own Git settings \
+             (POST /projects/{id}/git), which waits for the approval.",
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 pub fn router(state: Arc<ProjectGroupsAppState>) -> Router {
@@ -1829,6 +1853,12 @@ pub async fn set_group_repository(
     // change each follower, not merely see it.
     require_access_to_all_members(&group, &hidden)?;
     let authorized_followers = require_write_on_followers(&state, &auth, &group).await?;
+    require_source_change_not_held(
+        state.sensitive_action_authorizer.as_ref(),
+        &auth,
+        authorized_followers.iter().copied(),
+    )
+    .await?;
 
     let source = match (req.git_provider_connection_id, req.public_provider) {
         (Some(connection_id), None) => RepositorySource::Connection(connection_id),
@@ -1919,6 +1949,12 @@ pub async fn clear_group_repository(
     )?;
     require_access_to_all_members(&group, &hidden)?;
     let authorized_followers = require_write_on_followers(&state, &auth, &group).await?;
+    require_source_change_not_held(
+        state.sensitive_action_authorizer.as_ref(),
+        &auth,
+        authorized_followers.iter().copied(),
+    )
+    .await?;
 
     state
         .repository
@@ -1979,6 +2015,12 @@ pub async fn set_repository_inheritance(
         &hidden,
         ProjectGroupError::NotFound { group_id },
     )?;
+    require_source_change_not_held(
+        state.sensitive_action_authorizer.as_ref(),
+        &auth,
+        [project_id],
+    )
+    .await?;
 
     state
         .repository
@@ -2247,6 +2289,115 @@ mod tests {
     use super::*;
     use temps_authz::context::AuthContext;
     use temps_authz::permissions::Role;
+
+    struct AllowSensitiveActions;
+
+    #[async_trait::async_trait]
+    impl temps_core::SensitiveActionAuthorizer for AllowSensitiveActions {
+        async fn authorize(
+            &self,
+            _action: &temps_core::SensitiveAction,
+            _principal: &temps_core::SensitiveActionPrincipal,
+        ) -> Result<
+            temps_core::SensitiveActionDecision,
+            temps_core::SensitiveActionAuthorizationError,
+        > {
+            Ok(temps_core::SensitiveActionDecision::Allow)
+        }
+    }
+
+    /// Wants a second person for a change of source, and remembers which
+    /// projects it was asked about.
+    #[derive(Default)]
+    struct SecondPersonForSourceChanges {
+        asked: std::sync::Mutex<Vec<i32>>,
+    }
+
+    #[async_trait::async_trait]
+    impl temps_core::SensitiveActionAuthorizer for SecondPersonForSourceChanges {
+        async fn authorize(
+            &self,
+            action: &temps_core::SensitiveAction,
+            _principal: &temps_core::SensitiveActionPrincipal,
+        ) -> Result<
+            temps_core::SensitiveActionDecision,
+            temps_core::SensitiveActionAuthorizationError,
+        > {
+            match action {
+                temps_core::SensitiveAction::ChangeProjectSource { project_id } => {
+                    self.asked.lock().unwrap().push(*project_id);
+                    Ok(temps_core::SensitiveActionDecision::RequireApproval)
+                }
+                _ => Ok(temps_core::SensitiveActionDecision::Allow),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_group_repository_change_passes_while_the_policy_allows_it() {
+        require_source_change_not_held(&AllowSensitiveActions, &user_auth(Role::Admin), [4, 5])
+            .await
+            .expect("with approvals off the change goes through as before");
+        // A change that reaches no project has nothing to ask about.
+        require_source_change_not_held(
+            &SecondPersonForSourceChanges::default(),
+            &user_auth(Role::Admin),
+            [],
+        )
+        .await
+        .expect("no follower, no source change");
+    }
+
+    #[tokio::test]
+    async fn a_group_repository_change_is_refused_while_a_second_person_is_required() {
+        let authorizer = SecondPersonForSourceChanges::default();
+
+        let problem = require_source_change_not_held(&authorizer, &user_auth(Role::Admin), [4, 5])
+            .await
+            .expect_err("it cannot be held, so it is refused");
+
+        assert_eq!(problem.status_code, StatusCode::FORBIDDEN);
+        assert_eq!(
+            problem
+                .body
+                .get("error_code")
+                .and_then(|code| code.as_str()),
+            Some("APPROVAL_NOT_AVAILABLE")
+        );
+        assert_eq!(
+            problem
+                .body
+                .get("action")
+                .and_then(|action| action.as_str()),
+            Some("change_project_source")
+        );
+        // Refused at the first project it would have reached.
+        assert_eq!(*authorizer.asked.lock().unwrap(), vec![4]);
+    }
+
+    /// Each handler that writes a repository through to projects asks first.
+    /// A source scan, like the other handler-order checks in this repository:
+    /// the handlers need a database to run.
+    #[test]
+    fn every_repository_write_through_asks_before_it_writes() {
+        let source = include_str!("handlers.rs");
+        for (handler, write) in [
+            ("pub async fn set_group_repository(", ".set_repository("),
+            ("pub async fn clear_group_repository(", ".clear_repository("),
+            (
+                "pub async fn set_repository_inheritance(",
+                ".set_inheritance(",
+            ),
+        ] {
+            let start = source.find(handler).expect(handler);
+            let body = &source[start..];
+            let asked = body
+                .find("require_source_change_not_held(")
+                .expect("the handler asks the policy");
+            let written = body.find(write).expect(write);
+            assert!(asked < written, "{handler} writes before it asks");
+        }
+    }
 
     fn user_auth(role: Role) -> AuthContext {
         AuthContext::new_session(
@@ -2656,6 +2807,7 @@ mod tests {
             routes: Arc::new(crate::routes::GroupRouteService::new(conn.clone())),
             audit: audit.clone(),
             project_access_checker: checker,
+            sensitive_action_authorizer: Arc::new(AllowSensitiveActions),
         });
         Some(DeleteFixture {
             _db: db,

@@ -216,6 +216,7 @@ impl TempsPlugin for ProjectsPlugin {
             telemetry,
             project_access_checker,
             sensitive_action_authorizer,
+            approval_gate: temps_auth::ApprovalGate::from_context(context),
             // Registered (possibly empty) by `register_services`, so always
             // present; plugins add their hooks to the same list.
             project_deletion_hooks: context.require_service::<temps_core::ProjectDeletionHooks>(),

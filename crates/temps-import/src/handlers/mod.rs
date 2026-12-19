@@ -193,7 +193,7 @@ async fn create_plan(
         (status = 202, description = "Import execution started", body = ExecuteImportResponse),
         (status = 400, description = "Invalid request"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: second-person approvals are on and an import cannot be held for approval"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -218,6 +218,19 @@ async fn execute_import(
     // create what it was not granted.
     for permission in required_execute_permissions(&scope, dry_run, start) {
         permission_check!(auth, permission);
+    }
+    // An import creates services first and the project last, so it is
+    // refused before it creates anything while creating a project needs a
+    // second person: it cannot be held, and the project service would refuse
+    // the project only after the services exist. A dry run creates nothing.
+    if !dry_run {
+        temps_authz::second_person::require_unheld(
+            state.sensitive_action_authorizer.as_ref(),
+            &auth,
+            temps_core::SensitiveAction::CreateProject,
+            "Create the project with POST /projects, which waits for the approval.",
+        )
+        .await?;
     }
 
     let requested = audit::ImportExecutionRequested {
@@ -325,6 +338,28 @@ mod tests {
     use super::*;
     use temps_authz::permissions::Role;
     use temps_entities::users;
+
+    /// An import that is not a dry run asks the policy before it creates
+    /// anything. A source scan: running the handler needs an import session
+    /// and a live source platform.
+    #[test]
+    fn an_import_asks_about_creating_a_project_before_it_runs() {
+        let source = include_str!("mod.rs");
+        let start = source
+            .find("async fn execute_import(")
+            .expect("the execute handler");
+        let body = &source[start..];
+        let asked = body
+            .find("second_person::require_unheld(")
+            .expect("the handler asks the policy");
+        let ran = body.find(".execute_import(").expect("the import runs");
+        assert!(asked < ran, "the import runs before the policy is asked");
+        let guard = &body[..asked];
+        assert!(
+            guard.ends_with("if !dry_run {\n        temps_authz::"),
+            "only a dry run, which creates nothing, skips the question"
+        );
+    }
 
     fn auth(role: Role) -> AuthContext {
         let now = chrono::Utc::now();

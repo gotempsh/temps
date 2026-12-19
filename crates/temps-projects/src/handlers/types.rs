@@ -50,6 +50,10 @@ pub struct AppState {
     /// in the handler, so the challenge cannot drift away from the guard it
     /// protects. See [`temps_core::SensitiveActionAuthorizer`].
     pub sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
+    /// The gate in front of the changes that can wait for a second person's
+    /// approval (ADR-136): creating a project, changing its source and
+    /// changing its Compose security policy.
+    pub approval_gate: temps_auth::ApprovalGate,
     /// Hooks run right after the deletion fence commits and before the
     /// project's rows are deleted, so features that serve project data
     /// publicly stop doing so before cleanup starts, and features that run
@@ -1467,6 +1471,15 @@ impl From<ProjectError> for Problem {
                     "The requested project could not be found: {}",
                     reason
                 )),
+            ProjectError::CreationNeedsSecondPerson { .. } => {
+                temps_core::error_builder::ErrorBuilder::new(StatusCode::FORBIDDEN)
+                    .type_("https://temps.sh/probs/approval-not-available")
+                    .title("Approval Not Available")
+                    .detail(error.to_string())
+                    .value("error_code", "APPROVAL_NOT_AVAILABLE")
+                    .value("action", "create_project")
+                    .build()
+            }
             ProjectError::GitProviderConnectionNotFound { connection_id } => {
                 problemdetails::new(StatusCode::NOT_FOUND)
                     .with_title("Git Provider Connection Not Found")

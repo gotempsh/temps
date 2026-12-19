@@ -1,0 +1,146 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The project service's own check that a creation passed the approval gate
+//! (ADR-136).
+
+use crate::services::types::{ProjectError, SlugClaimCaller};
+
+/// Every way of creating a project ends in the project service, and only two
+/// handlers can hold a creation for a second person (ADR-136). While
+/// second-person approvals are on, a creation that did not come through the
+/// approval gate is refused here, so a path that cannot be held (an import,
+/// an application workspace, a template run) is not a way around the
+/// approval. With approvals off, and for a cleared caller, this changes
+/// nothing; a cleared caller is not even looked up.
+pub(super) async fn require_creation_clearance<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    project_name: &str,
+    caller: &SlugClaimCaller<'_>,
+) -> Result<(), ProjectError> {
+    if caller.cleared_by_approval_gate {
+        return Ok(());
+    }
+    let settings = temps_auth::approvals::load_approval_settings(conn)
+        .await
+        .map_err(|error| ProjectError::DatabaseError {
+            reason: format!(
+                "could not read the approval settings before creating project \
+                 '{project_name}': {error}"
+            ),
+        })?;
+    if settings.enabled {
+        tracing::warn!(
+            project_name,
+            creator_user_id = ?caller.creator_user_id,
+            "Refused a project creation that did not pass the approval gate"
+        );
+        return Err(ProjectError::CreationNeedsSecondPerson {
+            name: project_name.to_string(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+    use temps_entities::approval_settings;
+
+    use super::*;
+
+    fn settings(enabled: bool) -> approval_settings::Model {
+        let now = chrono::Utc::now();
+        approval_settings::Model {
+            id: approval_settings::SETTINGS_ROW_ID,
+            enabled,
+            approver_mfa_min_age_hours: 24,
+            request_ttl_hours: 24,
+            updated_by: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn mock() -> MockDatabase {
+        MockDatabase::new(DatabaseBackend::Postgres)
+    }
+
+    #[tokio::test]
+    async fn with_approvals_off_every_creation_path_creates_as_before() {
+        // No stored settings at all: the default, off.
+        let db = mock()
+            .append_query_results([Vec::<approval_settings::Model>::new()])
+            .into_connection();
+        require_creation_clearance(&db, "shop", &SlugClaimCaller::project_writer())
+            .await
+            .expect("nothing stored means approvals are off");
+
+        // Stored, and off.
+        let db = mock()
+            .append_query_results([vec![settings(false)]])
+            .into_connection();
+        require_creation_clearance(&db, "shop", &SlugClaimCaller::project_writer())
+            .await
+            .expect("approvals are off");
+    }
+
+    #[tokio::test]
+    async fn with_approvals_on_a_creation_that_skipped_the_gate_is_refused() {
+        let db = mock()
+            .append_query_results([vec![settings(true)]])
+            .into_connection();
+
+        let error = require_creation_clearance(&db, "shop", &SlugClaimCaller::project_writer())
+            .await
+            .expect_err("an import or a workspace cannot create around the approval");
+
+        assert!(matches!(
+            &error,
+            ProjectError::CreationNeedsSecondPerson { name } if name == "shop"
+        ));
+        assert!(error.to_string().contains("'shop'"));
+        assert!(error.to_string().contains("POST /projects"));
+    }
+
+    #[tokio::test]
+    async fn a_creation_the_gate_cleared_is_not_looked_up_again() {
+        // A database that fails every query: a cleared caller reads nothing.
+        let db = mock().into_connection();
+
+        require_creation_clearance(
+            &db,
+            "shop",
+            &SlugClaimCaller::project_writer().cleared_by_approval_gate(),
+        )
+        .await
+        .expect("the gate already decided");
+    }
+
+    #[tokio::test]
+    async fn settings_that_cannot_be_read_stop_the_creation() {
+        let db = mock()
+            .append_query_errors([DbErr::Custom("connection lost".to_string())])
+            .into_connection();
+
+        let error = require_creation_clearance(&db, "shop", &SlugClaimCaller::project_writer())
+            .await
+            .expect_err("fails closed");
+
+        assert!(matches!(
+            &error,
+            ProjectError::DatabaseError { reason }
+                if reason.contains("'shop'") && reason.contains("connection lost")
+        ));
+    }
+
+    #[test]
+    fn a_caller_is_not_cleared_unless_the_gate_says_so() {
+        assert!(!SlugClaimCaller::project_writer().cleared_by_approval_gate);
+        assert!(
+            SlugClaimCaller::project_writer()
+                .cleared_by_approval_gate()
+                .cleared_by_approval_gate
+        );
+    }
+}

@@ -1159,7 +1159,7 @@ fn refuse_assistant_supplied_service_secrets(
     responses(
         (status = 200, description = "Project created successfully, with its variables, service links and any managed services it asked for", body = ProjectResponse),
         (status = 400, description = "Invalid input, including an invalid managed service or variable; nothing was created"),
-        (status = 403, description = "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)"),
+        (status = 403, description = "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created"),
         (status = 409, description = "Expected project slug, or a managed service name, is already in use"),
         (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
         (status = 500, description = "Internal server error. A failure after the project was inserted removes it and every service the request created; the detail says if anything could not be removed")
@@ -1173,7 +1173,11 @@ pub async fn create_project(
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
     ai_call: Option<Extension<temps_core::ai_tool_call::AiToolCall>>,
-    Json(project): Json<CreateProjectRequest>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
+    temps_auth::HeldJson {
+        value: project,
+        request: held,
+    }: temps_auth::HeldJson<CreateProjectRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     super::compose_security::reject_legacy_sandbox_grants(project.preset_config.as_ref())?;
     require_project_creation_permissions(&auth, &project, ai_call.is_some())?;
@@ -1196,6 +1200,17 @@ pub async fn create_project(
                 Use source_type 'docker_image' or 'static_files' for Git-less deployments.",
             ));
     }
+    super::approval_gates::create_project(
+        super::approval_gates::GateCall {
+            gate: &state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held,
+        },
+        &project,
+    )
+    .await?;
 
     let project_req = crate::services::types::CreateProjectRequest {
         cloudflare_enabled: project.cloudflare_enabled,
@@ -1280,10 +1295,12 @@ pub async fn create_project(
                 .create_project_with_services_as(
                     project_req,
                     managed_services,
+                    // The approval gate above let this creation through.
                     &crate::services::types::SlugClaimCaller::from_request(
                         &auth,
                         authorizer.as_ref(),
-                    ),
+                    )
+                    .cleared_by_approval_gate(),
                 )
                 .await;
             if let Ok((new_project, created_services)) = &created {
@@ -1659,7 +1676,7 @@ pub async fn get_project_by_slug(
         (status = 200, description = "Project updated successfully", body = ProjectResponse),
         (status = 400, description = "Invalid update, such as storage variable aliases, which are set on the service link, or managed services, which are only created with a new project"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden"),
+        (status = 403, description = "Forbidden; or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"),
         (status = 404, description = "Project not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -1673,7 +1690,11 @@ pub async fn update_project(
     Path(id): Path<i32>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
-    Json(project): Json<CreateProjectRequest>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
+    temps_auth::HeldJson {
+        value: project,
+        request: held,
+    }: temps_auth::HeldJson<CreateProjectRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     super::compose_security::reject_legacy_sandbox_grants(project.preset_config.as_ref())?;
     project_permission_guard!(auth, ProjectsWrite, id, state.project_access_checker);
@@ -1689,6 +1710,32 @@ pub async fn update_project(
             ))
             .build());
     }
+    // This update rewrites the repository and the branch; when it changes
+    // either, it is a change of source.
+    super::approval_gates::change_project_source(
+        super::approval_gates::GateCall {
+            gate: &state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held,
+        },
+        id,
+        || super::approval_gates::current_source(&state.project_service, id),
+        |current| super::approval_gates::ProjectSource {
+            repo_owner: project
+                .repo_owner
+                .clone()
+                .unwrap_or_else(|| current.repo_owner.clone()),
+            repo_name: project
+                .repo_name
+                .clone()
+                .unwrap_or_else(|| current.repo_name.clone()),
+            branch: project.main_branch.clone(),
+            ..current.clone()
+        },
+    )
+    .await?;
 
     let project_req = crate::services::types::CreateProjectRequest {
         cloudflare_enabled: None,
@@ -1784,7 +1831,7 @@ pub async fn update_project(
         (status = 200, description = "Source type changed", body = ProjectResponse),
         (status = 400, description = "Invalid source type change (e.g. switching to Git here)"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden"),
+        (status = 403, description = "Forbidden; or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"),
         (status = 404, description = "Project not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -1795,11 +1842,31 @@ pub async fn change_project_source(
     Path(id): Path<i32>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
-    Json(req): Json<super::types::ChangeProjectSourceRequest>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
+    temps_auth::HeldJson {
+        value: req,
+        request: held,
+    }: temps_auth::HeldJson<super::types::ChangeProjectSourceRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ProjectsWrite);
     project_scope_guard!(auth, id);
     project_access_guard!(auth, id, state.project_access_checker);
+    super::approval_gates::change_project_source(
+        super::approval_gates::GateCall {
+            gate: &state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held,
+        },
+        id,
+        || super::approval_gates::current_source(&state.project_service, id),
+        |current| super::approval_gates::ProjectSource {
+            source_type: req.source_type,
+            ..current.clone()
+        },
+    )
+    .await?;
 
     let updated = state
         .project_service
@@ -2241,7 +2308,7 @@ pub async fn delete_project(
     responses(
         (status = 200, description = "Project settings updated successfully", body = ProjectResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden, or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)"),
+        (status = 403, description = "Forbidden, or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045); or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"),
         (status = 404, description = "Project not found"),
         (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
         (status = 500, description = "Internal server error")
@@ -2258,12 +2325,57 @@ pub async fn update_project_settings(
     Path(project_id): Path<i32>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
-    Json(settings): Json<UpdateProjectSettingsRequest>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
+    temps_auth::HeldJson {
+        value: settings,
+        request: held,
+    }: temps_auth::HeldJson<UpdateProjectSettingsRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     super::compose_security::reject_legacy_sandbox_grants(settings.preset_config.as_ref())?;
     permission_guard!(auth, ProjectsWrite);
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
+    // A settings save that names a repository, a connection or a branch
+    // other than the project's is a change of source.
+    if settings.git_provider_connection_id.is_some()
+        || settings.main_branch.is_some()
+        || settings.repo_owner.is_some()
+        || settings.repo_name.is_some()
+        || approved.is_some()
+    {
+        super::approval_gates::change_project_source(
+            super::approval_gates::GateCall {
+                gate: &state.approval_gate,
+                auth: &auth,
+                metadata: &metadata,
+                approved: approved.as_deref(),
+                held,
+            },
+            project_id,
+            || super::approval_gates::current_source(&state.project_service, project_id),
+            |current| super::approval_gates::ProjectSource {
+                git_provider_connection_id: match settings.git_provider_connection_id {
+                    Some(connection_id) if connection_id > 0 => Some(connection_id),
+                    Some(_) => None,
+                    None => current.git_provider_connection_id,
+                },
+                repo_owner: settings
+                    .repo_owner
+                    .clone()
+                    .unwrap_or_else(|| current.repo_owner.clone()),
+                repo_name: settings
+                    .repo_name
+                    .clone()
+                    .unwrap_or_else(|| current.repo_name.clone()),
+                branch: settings
+                    .main_branch
+                    .clone()
+                    .unwrap_or_else(|| current.branch.clone()),
+                ..current.clone()
+            },
+        )
+        .await?;
+    }
 
     // Capture the pre-update state only when a field that audits its previous
     // value is actually changing, so an unrelated settings save (attack mode,
@@ -2429,7 +2541,7 @@ pub async fn update_automatic_deploy(
     responses(
         (status = 200, description = "Git settings updated successfully", body = ProjectResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden"),
+        (status = 403, description = "Forbidden; or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"),
         (status = 404, description = "Project not found"),
         (status = 400, description = "Invalid git configuration or branch does not exist"),
         (status = 500, description = "Internal server error")
@@ -2446,13 +2558,46 @@ pub async fn update_git_settings(
     Path(project_id): Path<i32>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
-    Json(settings): Json<UpdateGitSettingsRequest>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
+    temps_auth::HeldJson {
+        value: settings,
+        request: held,
+    }: temps_auth::HeldJson<UpdateGitSettingsRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     super::compose_security::reject_legacy_sandbox_grants(settings.preset_config.as_ref())?;
     permission_guard!(auth, ProjectsWrite);
     require_git_settings_permissions(&auth)?;
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
+    super::approval_gates::change_project_source(
+        super::approval_gates::GateCall {
+            gate: &state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held,
+        },
+        project_id,
+        || super::approval_gates::current_source(&state.project_service, project_id),
+        |current| super::approval_gates::ProjectSource {
+            // Saving Git settings makes the project a Git project.
+            source_type: temps_entities::source_type::SourceType::Git,
+            git_provider_connection_id: match settings.git_provider_connection_id {
+                Some(connection_id) if connection_id > 0 => Some(connection_id),
+                Some(_) => None,
+                None => current.git_provider_connection_id,
+            },
+            git_url: settings
+                .git_url
+                .clone()
+                .filter(|url| !url.is_empty())
+                .or_else(|| current.git_url.clone()),
+            repo_owner: settings.repo_owner.clone(),
+            repo_name: settings.repo_name.clone(),
+            branch: settings.main_branch.clone(),
+        },
+    )
+    .await?;
 
     info!(
         "Updating git settings for project: {} (branch: {}, repo: {}/{})",
@@ -3814,7 +3959,7 @@ pub async fn list_project_template_tags(
         (status = 201, description = "Project created successfully", body = super::templates::CreateProjectFromTemplateResponse),
         (status = 400, description = "Invalid input"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions, or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)"),
+        (status = 403, description = "Insufficient permissions, or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created"),
         (status = 404, description = "Template not found"),
         (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
         (status = 500, description = "Internal server error")
@@ -3825,7 +3970,11 @@ pub async fn create_project_from_template(
     State(state): State<Arc<AppState>>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
-    Json(request): Json<super::templates::CreateProjectFromTemplateRequest>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
+    temps_auth::HeldJson {
+        value: request,
+        request: held,
+    }: temps_auth::HeldJson<super::templates::CreateProjectFromTemplateRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     require_template_creation_permissions(&auth)?;
     let storage_service_claim_ids = if !request.storage_service_ids.is_empty() {
@@ -3834,6 +3983,17 @@ pub async fn create_project_from_template(
     } else {
         Vec::new()
     };
+    super::approval_gates::create_project_from_template(
+        super::approval_gates::GateCall {
+            gate: &state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held,
+        },
+        &request,
+    )
+    .await?;
 
     // 1. Get the template
     let template = state
@@ -3914,10 +4074,12 @@ pub async fn create_project_from_template(
     // repository creation below, so it can pre-flight-check authorization
     // and step-up before that irreversible external side effect — and then
     // reused for the authoritative check at creation time.
+    // The approval gate above let this creation through.
     let slug_claim_caller = crate::services::types::SlugClaimCaller::from_request(
         &auth,
         state.sensitive_action_authorizer.as_ref(),
-    );
+    )
+    .cleared_by_approval_gate();
     state
         .project_service
         .preflight_guard_reserved_slug(&planned_project_slug, &slug_claim_caller)

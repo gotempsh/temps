@@ -57,17 +57,33 @@ pub async fn get_compose_security(
 
 #[utoipa::path(put, path = "/projects/{id}/compose-security", tag = "Projects",
     params(("id" = i32, Path, description = "Project ID")), request_body = UpdateComposeSecurityRequest,
-    responses((status = 200, body = ComposeSecurityResponse), (status = 400, description = "Invalid settings or missing acknowledgement"), (status = 409, description = "Policy changed; refresh before retrying"), (status = 403, description = "Instance administrator required"), (status = 404, description = "Project not found")))]
+    responses((status = 200, body = ComposeSecurityResponse), (status = 400, description = "Invalid settings or missing acknowledgement"), (status = 409, description = "Policy changed; refresh before retrying"), (status = 403, description = "Instance administrator required, or the change now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`)"), (status = 404, description = "Project not found")))]
 pub async fn update_compose_security(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i32>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
-    Json(request): Json<UpdateComposeSecurityRequest>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
+    temps_auth::HeldJson {
+        value: request,
+        request: held,
+    }: temps_auth::HeldJson<UpdateComposeSecurityRequest>,
 ) -> Result<Json<ComposeSecurityResponse>, Problem> {
     project_permission_guard!(auth, ProjectsWrite, id, state.project_access_checker);
     project_scope_guard!(auth, id);
     require_policy_admin(&auth)?;
+    super::approval_gates::compose_security_policy(
+        super::approval_gates::GateCall {
+            gate: &state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held,
+        },
+        id,
+        &request.policy,
+    )
+    .await?;
     let previous = state
         .project_service
         .update_compose_security_policy(

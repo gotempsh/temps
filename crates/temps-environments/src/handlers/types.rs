@@ -33,6 +33,9 @@ pub struct AppState {
     pub project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
     /// Central policy evaluator for sensitive mutations.
     pub sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
+    /// The gate in front of changing the branch an environment deploys,
+    /// which can wait for a second person's approval (ADR-136).
+    pub approval_gate: temps_auth::ApprovalGate,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -47,6 +50,7 @@ pub fn create_environment_app_state(
     telemetry: Arc<dyn temps_core::telemetry::TelemetryReporter>,
     project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
     sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
+    approval_gate: temps_auth::ApprovalGate,
 ) -> Arc<AppState> {
     Arc::new(AppState {
         environment_service,
@@ -59,6 +63,7 @@ pub fn create_environment_app_state(
         telemetry,
         project_access_checker,
         sensitive_action_authorizer,
+        approval_gate,
     })
 }
 

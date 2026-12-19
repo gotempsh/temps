@@ -131,6 +131,8 @@ impl TempsPlugin for ImportPlugin {
         let app_state = Arc::new(handlers::types::AppState {
             import_orchestrator,
             audit_service,
+            sensitive_action_authorizer: context
+                .require_service::<dyn temps_core::SensitiveActionAuthorizer>(),
         });
 
         let routes = handlers::configure_routes().with_state(app_state);

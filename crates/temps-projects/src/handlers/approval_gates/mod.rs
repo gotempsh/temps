@@ -1,0 +1,327 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! What the project handlers tell a second person about a change that waits
+//! for their approval (ADR-136).
+//!
+//! Each function is the handler's gate for one action: it asks the policy,
+//! and when the policy wants a second person it records the request with a
+//! description built here. Descriptions name things (a repository, a branch,
+//! which checks are turned off, how many variables); they never carry a
+//! variable's value or a credential.
+
+use temps_auth::{ApprovalGate, ApprovalSubmission, AuthContext, Permission};
+use temps_core::problemdetails::Problem;
+use temps_core::{ApprovalDetail, ApprovedChange, ReplayableRequest, RequestMetadata, SensitiveAction};
+use temps_entities::compose_security::ComposeSecurityPolicy;
+use temps_entities::source_type::SourceType;
+
+use super::types::CreateProjectRequest;
+
+/// Who is asking, and on which request: what every gate needs.
+pub(super) struct GateCall<'a> {
+    pub gate: &'a ApprovalGate,
+    pub auth: &'a AuthContext,
+    pub metadata: &'a RequestMetadata,
+    pub approved: Option<&'a ApprovedChange>,
+    pub held: ReplayableRequest,
+}
+
+fn optional(value: Option<&str>) -> &str {
+    value.filter(|value| !value.is_empty()).unwrap_or("(none)")
+}
+
+fn repository(owner: Option<&str>, name: Option<&str>) -> String {
+    match (
+        owner.filter(|value| !value.is_empty()),
+        name.filter(|value| !value.is_empty()),
+    ) {
+        (Some(owner), Some(name)) => format!("{owner}/{name}"),
+        (None, Some(name)) => name.to_string(),
+        (Some(_), None) | (None, None) => "(none)".to_string(),
+    }
+}
+
+/// `PUT /projects/{id}/compose-security`.
+pub(super) async fn compose_security_policy(
+    call: GateCall<'_>,
+    project_id: i32,
+    policy: &ComposeSecurityPolicy,
+) -> Result<(), Problem> {
+    call.gate
+        .require(
+            call.auth,
+            call.metadata,
+            call.approved,
+            SensitiveAction::UpdateComposeSecurityPolicy { project_id },
+            || {
+                let disabled: Vec<String> = policy
+                    .disabled_checks
+                    .iter()
+                    .filter_map(|check| serde_json::to_value(check).ok())
+                    .filter_map(|value| value.as_str().map(str::to_string))
+                    .collect();
+                ApprovalSubmission {
+                    project_id: Some(project_id),
+                    environment_id: None,
+                    required_permission: Permission::ProjectsWrite,
+                    summary: format!(
+                        "Changing the Compose security policy of project {project_id}"
+                    ),
+                    details: vec![ApprovalDetail::new(
+                        "Checks turned off",
+                        if disabled.is_empty() {
+                            "None: every check is enforced".to_string()
+                        } else {
+                            disabled.join(", ")
+                        },
+                    )],
+                    request: call.held,
+                }
+            },
+        )
+        .await
+}
+
+/// `POST /projects`.
+pub(super) async fn create_project(
+    call: GateCall<'_>,
+    project: &CreateProjectRequest,
+) -> Result<(), Problem> {
+    call.gate
+        .require(
+            call.auth,
+            call.metadata,
+            call.approved,
+            SensitiveAction::CreateProject,
+            || {
+                let mut details = vec![
+                    ApprovalDetail::new("Name", project.name.as_str()),
+                    ApprovalDetail::new("Source", source_label(&project.source_type)),
+                    ApprovalDetail::new(
+                        "Repository",
+                        project.git_url.clone().unwrap_or_else(|| {
+                            repository(project.repo_owner.as_deref(), project.repo_name.as_deref())
+                        }),
+                    ),
+                    ApprovalDetail::new("Branch", optional(Some(project.main_branch.as_str()))),
+                    ApprovalDetail::new("Preset", optional(Some(project.preset.as_str()))),
+                    ApprovalDetail::new(
+                        "Deploys on push",
+                        if project.automatic_deploy.unwrap_or(false) {
+                            "Yes"
+                        } else {
+                            "No"
+                        },
+                    ),
+                ];
+                let variables = project
+                    .environment_variables
+                    .as_ref()
+                    .map_or(0, |variables| variables.len());
+                if variables > 0 {
+                    details.push(ApprovalDetail::new(
+                        "Environment variables",
+                        format!("{variables} (values not shown)"),
+                    ));
+                }
+                if !project.managed_services.is_empty() {
+                    details.push(ApprovalDetail::new(
+                        "Managed services created",
+                        project
+                            .managed_services
+                            .iter()
+                            .map(|service| service.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    ));
+                }
+                if !project.storage_service_ids.is_empty() {
+                    details.push(ApprovalDetail::new(
+                        "Existing services linked",
+                        project
+                            .storage_service_ids
+                            .iter()
+                            .map(i32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    ));
+                }
+                ApprovalSubmission {
+                    project_id: None,
+                    environment_id: None,
+                    required_permission: Permission::ProjectsCreate,
+                    summary: format!("Creating project '{}'", project.name),
+                    details,
+                    request: call.held,
+                }
+            },
+        )
+        .await
+}
+
+/// `POST /projects/from-template`.
+pub(super) async fn create_project_from_template(
+    call: GateCall<'_>,
+    request: &super::templates::CreateProjectFromTemplateRequest,
+) -> Result<(), Problem> {
+    call.gate
+        .require(
+            call.auth,
+            call.metadata,
+            call.approved,
+            SensitiveAction::CreateProject,
+            || {
+                let mut details = vec![
+                    ApprovalDetail::new("Name", request.project_name.as_str()),
+                    ApprovalDetail::new("Template", request.template_slug.as_str()),
+                ];
+                if let Some(image) = request.image.as_deref() {
+                    details.push(ApprovalDetail::new("Image", image));
+                }
+                if let Some(repository_name) = request.repository_name.as_deref() {
+                    details.push(ApprovalDetail::new(
+                        "New repository",
+                        repository(request.repository_owner.as_deref(), Some(repository_name)),
+                    ));
+                }
+                if !request.environment_variables.is_empty() {
+                    details.push(ApprovalDetail::new(
+                        "Environment variables",
+                        format!(
+                            "{} (values not shown)",
+                            request.environment_variables.len()
+                        ),
+                    ));
+                }
+                ApprovalSubmission {
+                    project_id: None,
+                    environment_id: None,
+                    required_permission: Permission::ProjectsCreate,
+                    summary: format!(
+                        "Creating project '{}' from template '{}'",
+                        request.project_name, request.template_slug
+                    ),
+                    details,
+                    request: call.held,
+                }
+            },
+        )
+        .await
+}
+
+/// Where a project's code comes from, as far as a source change is
+/// concerned: the kind of source, the repository, the connection it is read
+/// through and the branch deployed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ProjectSource {
+    pub source_type: SourceType,
+    pub git_provider_connection_id: Option<i32>,
+    pub git_url: Option<String>,
+    pub repo_owner: String,
+    pub repo_name: String,
+    pub branch: String,
+}
+
+impl ProjectSource {
+    pub fn of(project: &crate::services::types::Project) -> Self {
+        Self {
+            source_type: project.source_type,
+            git_provider_connection_id: project.git_provider_connection_id,
+            git_url: project.git_url.clone().filter(|url| !url.is_empty()),
+            repo_owner: project.repo_owner.clone().unwrap_or_default(),
+            repo_name: project.repo_name.clone().unwrap_or_default(),
+            branch: project.main_branch.clone(),
+        }
+    }
+
+    fn repository(&self) -> String {
+        self.git_url.clone().unwrap_or_else(|| {
+            repository(Some(self.repo_owner.as_str()), Some(self.repo_name.as_str()))
+        })
+    }
+}
+
+fn source_label(source_type: &SourceType) -> String {
+    serde_json::to_value(source_type)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{source_type:?}"))
+}
+
+/// A change to a project's source: `PATCH /projects/{id}/source`,
+/// `POST /projects/{id}/git`, `PUT /projects/{id}` and
+/// `POST /projects/{id}/settings`.
+///
+/// Those requests carry more than the source, so the gate has to compare
+/// what the request would leave with what the project has: `load_current`
+/// reads the project's name and source, `wanted` says what the request
+/// makes of it. Neither runs while the policy lets the action through, so
+/// with approvals off the handler does exactly what it did before.
+pub(super) async fn change_project_source<L, Fut, W>(
+    call: GateCall<'_>,
+    project_id: i32,
+    load_current: L,
+    wanted: W,
+) -> Result<(), Problem>
+where
+    L: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(String, ProjectSource), Problem>>,
+    W: FnOnce(&ProjectSource) -> ProjectSource,
+{
+    let action = SensitiveAction::ChangeProjectSource { project_id };
+    if call.approved.is_none() && call.gate.allows(call.auth, &action).await {
+        return Ok(());
+    }
+    let (project_name, current) = load_current().await?;
+    let wanted = wanted(&current);
+    if call.approved.is_none() && wanted == current {
+        return Ok(());
+    }
+    call.gate
+        .require(call.auth, call.metadata, call.approved, action, || {
+            ApprovalSubmission {
+                project_id: Some(project_id),
+                environment_id: None,
+                required_permission: Permission::ProjectsWrite,
+                summary: format!("Changing the source of project '{project_name}'"),
+                details: vec![
+                    ApprovalDetail::new(
+                        "Source",
+                        format!(
+                            "{} (now {})",
+                            source_label(&wanted.source_type),
+                            source_label(&current.source_type)
+                        ),
+                    ),
+                    ApprovalDetail::new(
+                        "Repository",
+                        format!("{} (now {})", wanted.repository(), current.repository()),
+                    ),
+                    ApprovalDetail::new(
+                        "Branch",
+                        format!(
+                            "{} (now {})",
+                            optional(Some(wanted.branch.as_str())),
+                            optional(Some(current.branch.as_str()))
+                        ),
+                    ),
+                ],
+                request: call.held,
+            }
+        })
+        .await
+}
+
+/// The project's name and source, for [`change_project_source`].
+pub(super) async fn current_source(
+    projects: &crate::services::ProjectService,
+    project_id: i32,
+) -> Result<(String, ProjectSource), Problem> {
+    let project = projects.get_project(project_id).await?;
+    let source = ProjectSource::of(&project);
+    Ok((project.name, source))
+}
+
+#[cfg(test)]
+mod tests;

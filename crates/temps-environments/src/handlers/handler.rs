@@ -1631,7 +1631,7 @@ fn settings_change_granted_runtime(settings: &UpdateEnvironmentSettingsRequest) 
     responses(
         (status = 200, description = "Environment settings updated successfully", body = EnvironmentResponse),
         (status = 401, description = "Missing or invalid authentication"),
-        (status = 403, description = "Missing environments:write, or containers:exec when container_exec_enabled is sent"),
+        (status = 403, description = "Missing environments:write, or containers:exec when container_exec_enabled is sent; or `APPROVAL_REQUIRED`: the change of branch now waits for a second person's approval and nothing was saved"),
         (status = 404, description = "Project or environment not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -1646,7 +1646,11 @@ pub async fn update_environment_settings(
     Path((project_id, env_id)): Path<(i32, i32)>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
-    Json(settings): Json<UpdateEnvironmentSettingsRequest>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
+    temps_auth::HeldJson {
+        value: settings,
+        request: held,
+    }: temps_auth::HeldJson<UpdateEnvironmentSettingsRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     project_permission_guard!(
         auth,
@@ -1715,6 +1719,25 @@ pub async fn update_environment_settings(
         .environment_service
         .get_environment(project_id, env_id)
         .await?;
+
+    super::approval_gates::environment_branch(
+        super::approval_gates::BranchChange {
+            gate: &state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held,
+        },
+        super::approval_gates::BranchTarget {
+            project_id,
+            project_name: &project.name,
+            environment_id: environment.id,
+            environment_name: &environment.name,
+            current: &environment.branch,
+        },
+        settings.branch.as_ref(),
+    )
+    .await?;
 
     let updated_environment = state
         .environment_service
@@ -3970,6 +3993,11 @@ mod tests {
                 telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
                 project_access_checker,
                 sensitive_action_authorizer: Arc::new(AllowSensitiveActions),
+                approval_gate: temps_auth::ApprovalGate::new(
+                    Arc::new(AllowSensitiveActions),
+                    Arc::new(temps_core::NoChangeApprovals),
+                    Arc::new(temps_core::NoopAuditLogger),
+                ),
             });
             configure_routes().with_state(state)
         }

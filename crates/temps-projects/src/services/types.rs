@@ -214,6 +214,12 @@ pub struct SlugClaimCaller<'a> {
     /// caller (an application's starter project) still knows who they are.
     /// `None` for importers and internal callers.
     pub creator_user_id: Option<i32>,
+    /// Whether this creation passed the approval gate (ADR-136): the policy
+    /// let it through, or a second person approved it. `false` for every
+    /// path that does not ask the gate (importers, application workspaces,
+    /// template runs), which the project service then refuses while
+    /// second-person approvals are on.
+    pub cleared_by_approval_gate: bool,
 }
 
 /// The step-up half of [`SlugClaimCaller`].
@@ -233,6 +239,7 @@ impl<'a> SlugClaimCaller<'a> {
             authority: SlugClaimAuthority::from_instance_admin(auth.is_instance_admin()),
             step_up: Some(SlugClaimStepUp { authorizer, auth }),
             creator_user_id: auth.user_id_opt(),
+            cleared_by_approval_gate: false,
         }
     }
 
@@ -243,7 +250,16 @@ impl<'a> SlugClaimCaller<'a> {
             authority: SlugClaimAuthority::ProjectWriter,
             step_up: None,
             creator_user_id: None,
+            cleared_by_approval_gate: false,
         }
+    }
+
+    /// The same caller, for a creation the approval gate let through. Only a
+    /// handler that has just passed `ApprovalGate::require` for
+    /// `SensitiveAction::CreateProject` calls this.
+    pub fn cleared_by_approval_gate(mut self) -> Self {
+        self.cleared_by_approval_gate = true;
+        self
     }
 
     /// The same caller, recording `user_id` as the project's creator.
@@ -627,6 +643,13 @@ pub enum ProjectError {
         project_id: i32,
         service_ids: Vec<i32>,
     },
+
+    #[error(
+        "Project '{name}' was not created: second-person approvals are on, and a project created \
+         this way cannot be held for approval. Create it with POST /projects or \
+         POST /projects/from-template, which wait for the approval"
+    )]
+    CreationNeedsSecondPerson { name: String },
 
     #[error("Invalid input: {0}")]
     InvalidInput(String),

@@ -17,6 +17,9 @@ use crate::services::ImportOrchestrator;
 pub struct AppState {
     pub import_orchestrator: Arc<ImportOrchestrator>,
     pub audit_service: Arc<dyn temps_core::AuditLogger>,
+    /// Asked before an import creates anything: an import creates a project,
+    /// which cannot be held for a second person here (ADR-136).
+    pub sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
 }
 
 /// Information about an import source

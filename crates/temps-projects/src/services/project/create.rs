@@ -262,7 +262,14 @@ impl ProjectService {
         instantiation_token: Option<String>,
         managed_services: NewManagedServices,
     ) -> Result<(Project, Vec<temps_providers::ExternalServiceInfo>), ProjectError> {
+        // Input that is invalid on its face is refused before anything is read.
         validate_storage_aliases(&request)?;
+        super::creation_clearance::require_creation_clearance(
+            self.db.as_ref(),
+            &request.name,
+            caller,
+        )
+        .await?;
         let mut request = request;
         if request.source_type == temps_entities::source_type::SourceType::External {
             if request.repo_name.is_some()
