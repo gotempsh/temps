@@ -933,6 +933,107 @@ async fn cancellation_is_honoured_at_a_chunk_boundary_with_the_cursor_intact() {
     assert_eq!(harness.write_mode_of(project).await, "cloud");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_job_after_a_cancelled_one_starts_where_it_stopped() {
+    // The Console's Resume (and Retry) creates a new job for the same
+    // project. Batches the cancelled job already had acknowledged are gone
+    // and billed (ADR-042 §7): the new job must start after them, not ship
+    // them again under new submission ids.
+    let Some(harness) = Harness::start(Duration::from_millis(120)).await else {
+        return;
+    };
+    let project = harness
+        .project("bulk-resume-new-job", CloudTelemetryFidelity::Queryable)
+        .await;
+    for offset in 0..PROJECT_ONE_DAYS {
+        harness
+            .insert_spans(
+                project,
+                &format!("resume-d{offset}"),
+                day(offset),
+                SPANS_PER_DAY,
+            )
+            .await;
+    }
+    let total = (PROJECT_ONE_DAYS as usize * SPANS_PER_DAY) as i64;
+
+    let jobs = harness.jobs();
+    let plan_of = || plan(project, day(0), day(PROJECT_ONE_DAYS), total as u64);
+    let first = jobs
+        .enqueue_job(EnqueueBulkJobRequest {
+            trigger: BulkJobTrigger::Operator,
+            requested_by_user_id: None,
+            plan_hash: None,
+            projects: vec![plan_of()],
+        })
+        .await
+        .expect("the first job must be queued")
+        .job
+        .id;
+
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let worker = harness.worker(jobs.clone(), Arc::clone(&harness.link));
+    let running = tokio::spawn(async move { worker.run_once(&rx).await });
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            let shipped = harness
+                .scalar::<i64>(
+                    "SELECT spans_shipped AS v FROM cloud_telemetry_bulk_job_projects \
+                     WHERE job_id = $1 AND project_id = $2",
+                    vec![first.into(), project.into()],
+                )
+                .await
+                .unwrap_or(0);
+            if shipped > 0 && shipped < total {
+                harness.request_cancel_directly(first).await;
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a chunk must be acknowledged before the cancellation");
+    let cycle = tokio::time::timeout(TEST_TIMEOUT, running)
+        .await
+        .expect("the cancelled worker must return")
+        .expect("the worker task must not panic");
+    assert_eq!(cycle, BulkActivationCycle::Cancelled { job_id: first });
+    let shipped_before = harness.stub.total();
+    assert!(shipped_before > 0 && (shipped_before as i64) < total);
+
+    let second = jobs
+        .enqueue_job(EnqueueBulkJobRequest {
+            trigger: BulkJobTrigger::Operator,
+            requested_by_user_id: None,
+            plan_hash: None,
+            projects: vec![plan_of()],
+        })
+        .await
+        .expect("the resume job must be queued");
+    assert!(
+        second.projects[0].resume_start_time.is_some(),
+        "the new job inherits the cancelled job's cursor"
+    );
+
+    let resume_worker = harness.worker(jobs.clone(), Arc::clone(&harness.link));
+    let (_resume_tx, resume_rx) = tokio::sync::watch::channel(false);
+    let cycle = run_to_completion(&resume_worker, &resume_rx).await;
+    assert!(
+        matches!(cycle, BulkActivationCycle::Finished { .. }),
+        "{cycle:?}"
+    );
+    assert_eq!(
+        harness.stub.duplicates(),
+        Vec::<String>::new(),
+        "a new job must not re-send what the cancelled one already delivered"
+    );
+    assert_eq!(
+        harness.stub.total() as i64,
+        total,
+        "everything arrives, exactly once"
+    );
+}
+
 // ── 5. One active job at a time (ADR-042 §8) ──────────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

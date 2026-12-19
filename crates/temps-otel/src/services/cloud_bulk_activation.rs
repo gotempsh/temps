@@ -335,6 +335,12 @@ impl CloudBulkActivationService {
             });
         }
 
+        // ADR-042 §7: a Retry or Resume is a new job, but batches an earlier
+        // job already had acknowledged are gone and billed. Start each project
+        // where its last unfinished run stopped, or they ship again under new
+        // submission ids.
+        let carried = self.carried_cursors(&request.projects).await?;
+
         let job_id = Uuid::new_v4();
         let now = chrono::Utc::now();
         let estimated_spans = request.projects.iter().fold(0i64, |total, plan| {
@@ -394,6 +400,7 @@ impl CloudBulkActivationService {
         };
 
         for plan in &request.projects {
+            let resume = carried.get(&plan.project_id).cloned().unwrap_or_default();
             job_projects::ActiveModel {
                 job_id: Set(job_id),
                 project_id: Set(plan.project_id),
@@ -405,9 +412,9 @@ impl CloudBulkActivationService {
                 estimated_bytes: Set(clamp_to_i64(plan.estimated_bytes)),
                 spans_shipped: Set(0),
                 bytes_shipped: Set(0),
-                resume_start_time: Set(None),
-                resume_row_id: Set(None),
-                resume_span_id: Set(None),
+                resume_start_time: Set(resume.last_start_time),
+                resume_row_id: Set(resume.last_row_id),
+                resume_span_id: Set(resume.last_span_id),
                 last_error: Set(None),
                 started_at: Set(None),
                 completed_at: Set(None),
@@ -444,6 +451,50 @@ impl CloudBulkActivationService {
             job,
             projects: self.projects_of(job_id).await?,
         })
+    }
+
+    /// The resume cursor each planned project inherits from its most recent
+    /// earlier run, read in one query.
+    ///
+    /// Inherited only when that run did not finish (a `done` row means the
+    /// history was delivered, and a new job for the project is a deliberate
+    /// re-send), it got far enough to record a cursor, and its window started
+    /// no later than the new one: otherwise the cursor would skip history the
+    /// earlier run never covered.
+    async fn carried_cursors(
+        &self,
+        plans: &[BulkJobProjectPlan],
+    ) -> Result<std::collections::HashMap<i32, CloudBackfillCursor>, CloudBulkActivationError> {
+        let project_ids: Vec<i32> = plans.iter().map(|plan| plan.project_id).collect();
+        let earlier = job_projects::Entity::find()
+            .filter(job_projects::Column::ProjectId.is_in(project_ids))
+            .filter(
+                sea_orm::Condition::any()
+                    .add(job_projects::Column::Status.eq(BulkJobProjectStatus::Done))
+                    .add(job_projects::Column::ResumeStartTime.is_not_null()),
+            )
+            .order_by_desc(job_projects::Column::Id)
+            .all(self.db.as_ref())
+            .await
+            .map_err(|source| CloudBulkActivationError::Store {
+                operation: "read the resume cursors of earlier runs",
+                source,
+            })?;
+
+        let mut latest: std::collections::HashMap<i32, &BulkJobProject> =
+            std::collections::HashMap::new();
+        for row in &earlier {
+            latest.entry(row.project_id).or_insert(row);
+        }
+        Ok(plans
+            .iter()
+            .filter_map(|plan| {
+                let row = latest.get(&plan.project_id)?;
+                let unfinished = row.status != BulkJobProjectStatus::Done;
+                (unfinished && row.window_from <= plan.window_from)
+                    .then(|| (plan.project_id, cursor_of(row)))
+            })
+            .collect())
     }
 
     /// Ask a job to stop.

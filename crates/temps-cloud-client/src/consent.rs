@@ -71,6 +71,15 @@ impl AttributeConsent {
         self.projects.contains_key(&project_id)
     }
 
+    /// Whether `project_id` may still send queryable spans: it was answered,
+    /// and answered `Queryable`.
+    pub fn allows_queryable(&self, project_id: i32) -> bool {
+        matches!(
+            self.projects.get(&project_id),
+            Some(ProjectConsent::Queryable { .. })
+        )
+    }
+
     /// Add the answers of a later lookup.
     pub fn extend(&mut self, other: AttributeConsent) {
         self.projects.extend(other.projects);

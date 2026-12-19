@@ -175,6 +175,17 @@ impl OutboxSpiller {
     }
 }
 
+/// The outbox worker's hook for a project whose queued spans may no longer go
+/// to Cloud as queryable data: they are written back here rather than replaced
+/// by a metered placeholder (ADR-040 §10). Bounded like a settings spill, so a
+/// slow local store cannot hold the drain for long.
+#[async_trait]
+impl temps_cloud_client::outbox_worker::OutboxSpill for OutboxSpiller {
+    async fn spill_projects(&self, project_ids: &[i32]) -> usize {
+        self.spill(project_ids, SETTINGS_SPILL_BUDGET).await
+    }
+}
+
 #[async_trait]
 impl crate::services::telemetry_write_mode::TelemetrySpiller for OutboxSpiller {
     async fn spill_projects(&self, project_ids: &[i32]) -> usize {
@@ -246,6 +257,7 @@ impl CloudPrimaryFallback {
                     &self.link,
                     &self.outbox,
                     self.consent.as_ref(),
+                    self.spiller.as_ref(),
                     1,
                 ),
             )

@@ -64,6 +64,16 @@ use temps_cloud_client::outbox_worker::drain_until_idle;
 /// `cloud_fidelity`'s and `consent`'s re-projection tests cover.
 struct KeepConsent;
 
+/// Every project here stays queryable, so nothing is ever spilled.
+struct NoSpill;
+
+#[async_trait::async_trait]
+impl temps_cloud_client::outbox_worker::OutboxSpill for NoSpill {
+    async fn spill_projects(&self, _project_ids: &[i32]) -> usize {
+        0
+    }
+}
+
 #[async_trait::async_trait]
 impl temps_cloud_client::ConsentReprojector for KeepConsent {
     async fn current_consent(
@@ -378,12 +388,13 @@ async fn sustains_the_target_rate_with_cloud_reachable_and_drains_to_empty() {
     let drain_stop = stop.clone();
     let drainer = tokio::spawn(async move {
         while !drain_stop.load(Ordering::SeqCst) {
-            drain_until_idle(&drain_link, &drain_outbox, &KeepConsent, 40).await;
+            drain_until_idle(&drain_link, &drain_outbox, &KeepConsent, &NoSpill, 40).await;
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         // Final catch-up after production stops.
         for _ in 0..200 {
-            let outcome = drain_until_idle(&drain_link, &drain_outbox, &KeepConsent, 40).await;
+            let outcome =
+                drain_until_idle(&drain_link, &drain_outbox, &KeepConsent, &NoSpill, 40).await;
             if matches!(outcome, temps_cloud_client::DrainOutcome::Idle) {
                 break;
             }
@@ -486,7 +497,7 @@ async fn with_cloud_down_nothing_is_lost_until_the_byte_cap() {
     }
 
     // Attempting to ship while Cloud is down must keep every row.
-    let outcome = drain_until_idle(&harness.link, &outbox, &KeepConsent, 5).await;
+    let outcome = drain_until_idle(&harness.link, &outbox, &KeepConsent, &NoSpill, 5).await;
     assert!(
         matches!(outcome, temps_cloud_client::DrainOutcome::Failed { .. }),
         "a failed shipment must be reported as failed, not as progress: {outcome:?}"
@@ -612,7 +623,7 @@ async fn everything_enqueued_before_a_restart_still_ships_after_it() {
         }
         // A failed attempt before the "crash", so the rows carry an attempt
         // count too — a restart must not lose that either.
-        drain_until_idle(&harness.link, &outbox, &KeepConsent, 2).await;
+        drain_until_idle(&harness.link, &outbox, &KeepConsent, &NoSpill, 2).await;
         queued
     };
 
@@ -638,7 +649,7 @@ async fn everything_enqueued_before_a_restart_still_ships_after_it() {
     harness.stub.down.store(false, Ordering::SeqCst);
     for _ in 0..50 {
         if matches!(
-            drain_until_idle(&harness.link, &restarted, &KeepConsent, 40).await,
+            drain_until_idle(&harness.link, &restarted, &KeepConsent, &NoSpill, 40).await,
             temps_cloud_client::DrainOutcome::Idle
         ) {
             break;

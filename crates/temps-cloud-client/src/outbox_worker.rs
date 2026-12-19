@@ -162,6 +162,20 @@ async fn release_unoffered(outbox: &SpanOutbox, ids: &[i64]) {
     }
 }
 
+/// Writes a project's queued Cloud-primary spans back to local storage.
+///
+/// The outbox holds the only copy of a Cloud-primary span. When a project may
+/// no longer send queryable spans (its fidelity was lowered after a late
+/// enqueue, or it is gone), its rows must not be settled against a metered
+/// placeholder; the host writes them to local storage and settles them as
+/// spilled instead.
+#[async_trait::async_trait]
+pub trait OutboxSpill: Send + Sync {
+    /// Spill what is queued for `project_ids`; returns how many spans were
+    /// written and settled.
+    async fn spill_projects(&self, project_ids: &[i32]) -> usize;
+}
+
 /// A claim the ship path has not offered to Cloud yet.
 ///
 /// Dropping it before [`Self::disarm`] while nothing was offered (the drain
@@ -218,6 +232,7 @@ pub async fn drain_until_idle(
     link: &CloudLink,
     outbox: &SpanOutbox,
     consent: &dyn ConsentReprojector,
+    spill: &dyn OutboxSpill,
     max_batches: usize,
 ) -> DrainOutcome {
     let mut shipped_spans = 0usize;
@@ -373,6 +388,31 @@ pub async fn drain_until_idle(
                     reason,
                 };
             }
+            OutboxShipOutcome::NotQueryable { project_ids, .. } => {
+                // Nothing was offered. Give the attempt back, then move these
+                // projects' queued spans to local storage, where they are kept
+                // rather than replaced by a metered placeholder in Cloud.
+                release_unoffered(outbox, &ids).await;
+                let spilled = spill.spill_projects(&project_ids).await;
+                if spilled == 0 {
+                    return DrainOutcome::Failed {
+                        spans: shipped_spans,
+                        batches: shipped_batches,
+                        reason: format!(
+                            "queued spans of projects {project_ids:?} may no longer be sent to \
+                             Temps Cloud as queryable data and could not be written back to \
+                             local storage; they stay queued"
+                        ),
+                    };
+                }
+                tracing::info!(
+                    ?project_ids,
+                    spilled,
+                    "Wrote queued Cloud-primary spans of projects that may no longer send \
+                     queryable spans back to local storage"
+                );
+                continue;
+            }
             OutboxShipOutcome::NotLinked if offered => {
                 // Export was switched off, or the link changed, after the
                 // request started: Cloud may hold the batch. That attempt
@@ -457,6 +497,7 @@ pub async fn run(
     link: Arc<CloudLink>,
     outbox: Arc<SpanOutbox>,
     consent: Arc<dyn ConsentReprojector>,
+    spill: Arc<dyn OutboxSpill>,
     cap_source: Option<Arc<dyn OutboxCapSource>>,
     observer: Option<Arc<dyn DrainObserver>>,
     mut cancel: tokio::sync::watch::Receiver<bool>,
@@ -497,7 +538,7 @@ pub async fn run(
                     // the rows are durable, which is the entire point.
                     match tokio::time::timeout(
                         SHUTDOWN_DRAIN_TIMEOUT,
-                        drain_until_idle(&link, &outbox, consent.as_ref(), MAX_BATCHES_PER_CYCLE),
+                        drain_until_idle(&link, &outbox, consent.as_ref(), spill.as_ref(), MAX_BATCHES_PER_CYCLE),
                     )
                     .await
                     {
@@ -523,8 +564,14 @@ pub async fn run(
         // drain sees the post-fallback queue.
         link.run_pending_telemetry_fallback().await;
 
-        let outcome =
-            drain_until_idle(&link, &outbox, consent.as_ref(), MAX_BATCHES_PER_CYCLE).await;
+        let outcome = drain_until_idle(
+            &link,
+            &outbox,
+            consent.as_ref(),
+            spill.as_ref(),
+            MAX_BATCHES_PER_CYCLE,
+        )
+        .await;
         interval = next_interval(interval, &outcome);
 
         // Before logging, so the write-mode owner reacts to a quota refusal in
@@ -625,6 +672,33 @@ async fn refresh_settings(outbox: &SpanOutbox, cap_source: Option<&Arc<dyn Outbo
 mod tests {
     use super::*;
 
+    /// Spills nothing, as a host with no local store would.
+    struct NoSpill;
+
+    #[async_trait::async_trait]
+    impl OutboxSpill for NoSpill {
+        async fn spill_projects(&self, _project_ids: &[i32]) -> usize {
+            0
+        }
+    }
+
+    /// Records which projects it was asked to spill and reports `spilled`.
+    struct RecordingSpill {
+        asked: std::sync::Mutex<Vec<i32>>,
+        spilled: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl OutboxSpill for RecordingSpill {
+        async fn spill_projects(&self, project_ids: &[i32]) -> usize {
+            self.asked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend_from_slice(project_ids);
+            self.spilled
+        }
+    }
+
     /// Refuses every batch, as when the project rows cannot be read.
     struct UnreadableConsent;
 
@@ -708,7 +782,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let link = CloudLink::load(directory.path().to_path_buf(), "test");
 
-        match drain_until_idle(&link, &outbox, &UnreadableConsent, 1).await {
+        match drain_until_idle(&link, &outbox, &UnreadableConsent, &NoSpill, 1).await {
             DrainOutcome::Failed { spans, reason, .. } => {
                 assert_eq!(spans, 0);
                 assert!(
@@ -818,7 +892,7 @@ mod tests {
             later: Later::Fails,
         };
 
-        match drain_until_idle(&link, &outbox, &consent, 1).await {
+        match drain_until_idle(&link, &outbox, &consent, &NoSpill, 1).await {
             DrainOutcome::Failed { spans, reason, .. } => {
                 assert_eq!(spans, 0);
                 assert!(reason.contains("connection reset"), "{reason}");
@@ -850,7 +924,7 @@ mod tests {
 
         let drain = tokio::spawn({
             let (link, outbox, consent) = (link.clone(), outbox.clone(), consent.clone());
-            async move { drain_until_idle(&link, &outbox, consent.as_ref(), 1).await }
+            async move { drain_until_idle(&link, &outbox, consent.as_ref(), &NoSpill, 1).await }
         });
         tokio::time::timeout(Duration::from_secs(30), entered.notified())
             .await
@@ -944,7 +1018,7 @@ mod tests {
 
         let outcome = tokio::time::timeout(
             CONSENT_READ_TIMEOUT * 10,
-            drain_until_idle(&link, &outbox, &StalledConsent, 1),
+            drain_until_idle(&link, &outbox, &StalledConsent, &NoSpill, 1),
         )
         .await
         .expect("the pre-claim consent read must be bounded");
@@ -1051,7 +1125,7 @@ mod tests {
 
         let drain = tokio::spawn({
             let (link, outbox) = (link.clone(), outbox.clone());
-            async move { drain_until_idle(&link, &outbox, &QueryableConsent, 1).await }
+            async move { drain_until_idle(&link, &outbox, &QueryableConsent, &NoSpill, 1).await }
         });
         tokio::time::timeout(Duration::from_secs(30), uploading.notified())
             .await
@@ -1077,6 +1151,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_batch_whose_project_may_no_longer_send_queryable_spans_is_spilled_not_sent() {
+        // A late Cloud-primary enqueue committed after the project was moved
+        // to local storage and lowered to metered. Its row holds the only copy
+        // of the span: it goes back to local storage, and no metered
+        // placeholder is sent in its place.
+        let db = claim_then_release();
+        let outbox = SpanOutbox::new(db.clone(), 1_000_000);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = linked_link(directory.path());
+        let spill = RecordingSpill {
+            asked: Default::default(),
+            spilled: 1,
+        };
+
+        let outcome = drain_until_idle(&link, &outbox, &MeteredOnlyConsent, &spill, 1).await;
+        assert_eq!(
+            outcome,
+            DrainOutcome::Drained {
+                spans: 0,
+                batches: 0
+            },
+            "nothing was sent to Cloud"
+        );
+        assert_eq!(*spill.asked.lock().expect("spill record"), vec![7]);
+        drop(outbox);
+        let log = transaction_log(db);
+        assert!(
+            log.contains("GREATEST(attempts - 1, 0)"),
+            "the claim gives its attempt back before the spill: {log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_not_queryable_batch_that_cannot_be_spilled_stays_queued_and_backs_off() {
+        let db = claim_then_release();
+        let outbox = SpanOutbox::new(db.clone(), 1_000_000);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = linked_link(directory.path());
+
+        match drain_until_idle(&link, &outbox, &MeteredOnlyConsent, &NoSpill, 1).await {
+            DrainOutcome::Failed { spans, reason, .. } => {
+                assert_eq!(spans, 0);
+                assert!(reason.contains("local storage"), "{reason}");
+            }
+            other => panic!("expected a failed drain, got {other:?}"),
+        }
+        drop(outbox);
+        assert!(transaction_log(db).contains("GREATEST(attempts - 1, 0)"));
+    }
+
+    #[tokio::test]
     async fn a_batch_claimed_while_the_instance_is_unlinked_goes_back_unsent() {
         // An unlinked instance cannot send, nor pseudonymise a span that may
         // leave only in the metered shape: the rows go back unsent with their
@@ -1087,7 +1212,7 @@ mod tests {
         let link = CloudLink::load(directory.path().to_path_buf(), "test");
 
         assert_eq!(
-            drain_until_idle(&link, &outbox, &MeteredOnlyConsent, 1).await,
+            drain_until_idle(&link, &outbox, &MeteredOnlyConsent, &NoSpill, 1).await,
             DrainOutcome::NotLinked
         );
         drop(outbox);

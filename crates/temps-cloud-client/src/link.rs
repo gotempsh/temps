@@ -155,6 +155,12 @@ pub enum OutboxShipOutcome {
     /// The projects' current consent could not be read in time, so nothing
     /// was offered. Not a delivery failure: the attempt should be given back.
     ConsentUnavailable { spans: usize, reason: String },
+    /// Some of the batch's projects may no longer send queryable spans (their
+    /// fidelity was lowered, or they are gone), so nothing was offered. A
+    /// Cloud-primary row holds the only copy of its span: sending a metered
+    /// placeholder and settling the row would lose it, so the caller writes
+    /// these projects' queued spans back to local storage instead.
+    NotQueryable { spans: usize, project_ids: Vec<i32> },
 }
 
 struct IncomingBatch {
@@ -816,6 +822,17 @@ impl CloudLink {
         self.save_state(&next)?;
         *guard = Some(next);
         Ok(())
+    }
+
+    /// Whether a request built for link `generation` may still start: export
+    /// is on and the link was neither disconnected nor re-pointed meanwhile.
+    /// Disconnecting does not signal `telemetry_revocations`, so a path that
+    /// awaited something (a consent read) under the flush lock checks this
+    /// right before it offers anything.
+    fn still_offering(&self, generation: u64) -> bool {
+        self.telemetry_enabled.load(Ordering::Acquire)
+            && self.linked.load(Ordering::Acquire)
+            && self.generation.load(Ordering::SeqCst) == generation
     }
 
     /// Replace the pending batch `previous` with `spans` under a fresh
@@ -1910,8 +1927,10 @@ impl CloudLink {
     /// Each project's current consent (ADR-040 §10) is read and applied only
     /// once the lock is held, right before the request: the wait for the lock
     /// can include another submission in flight, and a key removed during that
-    /// wait must not leave. `offered` is set just before the request starts, so
-    /// a caller cancelled before then knows nothing reached Cloud.
+    /// wait must not leave. A project that may no longer send queryable spans
+    /// makes the whole batch [`OutboxShipOutcome::NotQueryable`], unsent.
+    /// `offered` is set just before the request starts, so a caller cancelled
+    /// before then knows nothing reached Cloud.
     pub async fn ship_outbox_batch(
         &self,
         submission_id: Uuid,
@@ -1990,6 +2009,17 @@ impl CloudLink {
                 }
             }
         };
+        let not_queryable: Vec<i32> = projects
+            .iter()
+            .copied()
+            .filter(|project_id| !current.allows_queryable(*project_id))
+            .collect();
+        if !not_queryable.is_empty() {
+            return OutboxShipOutcome::NotQueryable {
+                spans: count,
+                project_ids: not_queryable,
+            };
+        }
         let pseudonymize =
             |domain: &'static str, value: &str| self.pseudonymize_telemetry_id(domain, value).ok();
         let spans: Vec<SpanRecord> = claimed
@@ -2003,6 +2033,10 @@ impl CloudLink {
             return OutboxShipOutcome::NotLinked;
         }
 
+        if !self.still_offering(generation) {
+            // Disconnected or re-pointed while the consent was read.
+            return OutboxShipOutcome::NotLinked;
+        }
         offered.store(true, Ordering::Release);
         let result = tokio::select! {
             biased;
@@ -2189,6 +2223,11 @@ impl CloudLink {
         // leaves under a new id, persisted before the upload so a retry after
         // a restart reuses it. Cloud's record of the old id, if any, is
         // outside what this instance can change.
+        if !self.still_offering(generation) {
+            // Disconnected or re-pointed while the consent was read: the
+            // batch belongs to a link that is gone.
+            return FlushOutcome::NotLinked;
+        }
         let submission_id = if spans == pending.spans {
             pending.submission_id
         } else {
@@ -2275,6 +2314,35 @@ impl CloudLink {
     }
 }
 
+/// Confirms, once a scoped flush holds the flush lock, that the batch its
+/// caller projected may still leave as projected (ADR-040 §10).
+///
+/// A scope's caller projects a batch under the consent it read, then waits
+/// for the lock it shares with the mirror and the outbox. A consent change
+/// during that wait must reach the batch, so the check runs after the wait,
+/// right before the request. A refusal discards the scope's queued batch:
+/// nothing was offered under its submission id, and the caller re-projects
+/// or stops.
+#[async_trait::async_trait]
+pub trait ScopedOfferCheck: Send + Sync {
+    /// Why the batch may not leave as projected.
+    type Refusal: Send;
+
+    async fn confirm(&self) -> Result<(), Self::Refusal>;
+}
+
+/// The check of a caller with nothing to confirm.
+struct NothingToConfirm;
+
+#[async_trait::async_trait]
+impl ScopedOfferCheck for NothingToConfirm {
+    type Refusal = std::convert::Infallible;
+
+    async fn confirm(&self) -> Result<(), Self::Refusal> {
+        Ok(())
+    }
+}
+
 /// One caller's private view of the link's submission path (ADR-042 §2).
 ///
 /// Obtained from [`CloudLink::submission_scope`] and released by dropping it.
@@ -2311,9 +2379,9 @@ impl SubmissionScope<'_> {
             .as_mut()
         {
             // A scope's spans are projected by its caller under the consent
-            // read just before (the backfill reads it per batch) and are
-            // shipped by the same caller, never persisted, so they need no
-            // project to re-apply it.
+            // read just before, and are never persisted. The caller confirms
+            // that consent again under the flush lock through
+            // `flush_checked`, so they need no project to re-apply it here.
             scope
                 .spool
                 .push(spans.into_iter().map(SpooledSpan::unattributed));
@@ -2366,10 +2434,27 @@ impl SubmissionScope<'_> {
     /// caller carrying its own durable cursor does not need, for the same
     /// reason [`CloudLink::ship_outbox_batch`] avoids it.
     pub async fn flush(&self) -> FlushOutcome {
+        match self.flush_checked(&NothingToConfirm).await {
+            Ok(outcome) => outcome,
+            Err(never) => match never {},
+        }
+    }
+
+    /// [`Self::flush`], confirming with `check` once the flush lock is held
+    /// that the queued batch may still leave as its caller projected it.
+    ///
+    /// The check is bounded like a consent read and raced against telemetry
+    /// revocation. If it cannot answer in time the batch stays queued and the
+    /// flush returns `Retained`. If it refuses, the scope's queued batch is
+    /// discarded unsent and the refusal is returned for the caller to act on.
+    pub async fn flush_checked<C>(&self, check: &C) -> Result<FlushOutcome, C::Refusal>
+    where
+        C: ScopedOfferCheck + ?Sized,
+    {
         let _flush = self.link.flush_lock.lock().await;
         let mut telemetry_revocations = self.link.telemetry_revocations.subscribe();
         if !self.link.telemetry_enabled.load(Ordering::Acquire) {
-            return FlushOutcome::NotLinked;
+            return Ok(FlushOutcome::NotLinked);
         }
         let (base_url, token, generation) = {
             let guard = self.link.state.read().unwrap_or_else(|p| p.into_inner());
@@ -2379,7 +2464,7 @@ impl SubmissionScope<'_> {
                     state.token.clone().unwrap_or_default(),
                     self.link.generation.load(Ordering::SeqCst),
                 ),
-                _ => return FlushOutcome::NotLinked,
+                _ => return Ok(FlushOutcome::NotLinked),
             }
         };
 
@@ -2393,14 +2478,14 @@ impl SubmissionScope<'_> {
                 // The scope was cleared under us by a revocation or a
                 // disconnect. Reporting `Idle` here would tell the caller its
                 // batch shipped.
-                return FlushOutcome::NotLinked;
+                return Ok(FlushOutcome::NotLinked);
             };
             match scope.pending.clone() {
                 Some(pending) => pending,
                 None => {
                     let spans = scope.spool.take(BATCH_SIZE);
                     if spans.is_empty() {
-                        return FlushOutcome::Idle;
+                        return Ok(FlushOutcome::Idle);
                     }
                     let next = PendingSubmission::from_spooled(Uuid::new_v4(), spans);
                     scope.pending = Some(next.clone());
@@ -2413,27 +2498,73 @@ impl SubmissionScope<'_> {
         let backend = match self.link.parse_backend(&base_url) {
             Ok(backend) => backend,
             Err(error) => {
-                return FlushOutcome::Blocked {
+                return Ok(FlushOutcome::Blocked {
                     spans: count,
                     reason: error.to_string(),
-                }
+                })
             }
         };
         let client = match CloudClient::new(backend) {
             Ok(client) => client,
             Err(error) => {
-                return FlushOutcome::Blocked {
+                return Ok(FlushOutcome::Blocked {
                     spans: count,
                     reason: error.to_string(),
-                }
+                })
             }
         };
+
+        let confirmed = tokio::select! {
+            biased;
+            changed = telemetry_revocations.changed() => {
+                let _ = changed;
+                return Ok(FlushOutcome::NotLinked);
+            }
+            confirmed = tokio::time::timeout(CONSENT_READ_TIMEOUT, check.confirm()) => confirmed,
+        };
+        match confirmed {
+            Ok(Ok(())) => {}
+            Ok(Err(refusal)) => {
+                // What the caller projected no longer reflects consent. Nothing
+                // was offered under this submission id, so dropping it is safe.
+                if let Some(scope) = self
+                    .link
+                    .scoped_submission
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_mut()
+                {
+                    if scope
+                        .pending
+                        .as_ref()
+                        .is_some_and(|value| value.submission_id == submission.submission_id)
+                    {
+                        scope.pending = None;
+                    }
+                    scope.spool.take(usize::MAX);
+                }
+                return Err(refusal);
+            }
+            Err(_) => {
+                return Ok(FlushOutcome::Retained {
+                    spans: count,
+                    reason: format!(
+                        "the Temps Cloud telemetry consent of a scoped batch could not be \
+                         confirmed within {} s, so it was not sent this attempt",
+                        CONSENT_READ_TIMEOUT.as_secs()
+                    ),
+                })
+            }
+        }
+        if !self.link.still_offering(generation) {
+            return Ok(FlushOutcome::NotLinked);
+        }
 
         let result = tokio::select! {
             biased;
             changed = telemetry_revocations.changed() => {
                 let _ = changed;
-                return FlushOutcome::NotLinked;
+                return Ok(FlushOutcome::NotLinked);
             }
             result = client.ship(&token, submission.submission_id, submission.spans.clone()) => result,
         };
@@ -2444,10 +2575,10 @@ impl SubmissionScope<'_> {
             // Consent was withdrawn, or the link changed origin, while the
             // request was in flight. The batch must not be counted as shipped
             // against a link that no longer exists.
-            return FlushOutcome::NotLinked;
+            return Ok(FlushOutcome::NotLinked);
         }
 
-        match result {
+        Ok(match result {
             Ok(ack) => {
                 self.link.credential_rejected.store(false, Ordering::SeqCst);
                 if let Some(scope) = self
@@ -2498,7 +2629,7 @@ impl SubmissionScope<'_> {
                     }
                 }
             }
-        }
+        })
     }
 }
 
@@ -4016,5 +4147,131 @@ mod consent_reprojection_tests {
             accepted[0].submission_id, accepted[1].submission_id,
             "an unchanged retry is the same submission, so Cloud can deduplicate it"
         );
+    }
+
+    /// Answers like `inner`, but only once the test releases it, so a test
+    /// can act while the read is in progress.
+    struct GatedConsent {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        inner: Allowlists,
+    }
+
+    impl GatedConsent {
+        fn allowing(project_id: i32, keys: &[&str]) -> Arc<Self> {
+            let gated = Arc::new(Self {
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                inner: Allowlists::default(),
+            });
+            gated.inner.set(project_id, keys);
+            gated
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ConsentReprojector for GatedConsent {
+        async fn current_consent(
+            &self,
+            project_ids: &[i32],
+        ) -> Result<AttributeConsent, ConsentLookupError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.inner.current_consent(project_ids).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mirror_batch_whose_link_disconnects_during_the_consent_read_is_not_sent() {
+        // Disconnecting does not signal a telemetry revocation, so the flush
+        // must notice the link is gone after the read, before the upload.
+        let stub = Stub::default();
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        let consent = GatedConsent::allowing(7, &["http.route"]);
+        link.set_consent_source(consent.clone());
+        link.record_for_projects(checkout_span());
+
+        let flush = tokio::spawn({
+            let link = link.clone();
+            async move { link.flush().await }
+        });
+        tokio::time::timeout(Duration::from_secs(30), consent.entered.notified())
+            .await
+            .expect("the flush must reach the consent read");
+        link.disconnect().expect("disconnect the link");
+        consent.release.notify_one();
+
+        let outcome = flush.await.expect("the flush task completes");
+        assert_eq!(outcome, FlushOutcome::NotLinked);
+        assert!(
+            stub.accepted().is_empty(),
+            "nothing may be posted for a link that disconnected"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_outbox_batch_whose_link_disconnects_during_the_consent_read_is_not_offered() {
+        let stub = Stub::default();
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        let consent = GatedConsent::allowing(7, &["http.route"]);
+
+        let shipping = tokio::spawn({
+            let link = link.clone();
+            let consent = consent.clone();
+            async move {
+                let offered = AtomicBool::new(false);
+                let outcome = link
+                    .ship_outbox_batch(Uuid::new_v4(), checkout_span(), consent.as_ref(), &offered)
+                    .await;
+                (outcome, offered.load(Ordering::Acquire))
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(30), consent.entered.notified())
+            .await
+            .expect("the ship path must reach the consent read");
+        link.disconnect().expect("disconnect the link");
+        consent.release.notify_one();
+
+        let (outcome, offered) = shipping.await.expect("the ship task completes");
+        assert!(
+            matches!(outcome, OutboxShipOutcome::NotLinked),
+            "{outcome:?}"
+        );
+        assert!(
+            !offered,
+            "nothing was offered, so the attempt can be given back"
+        );
+        assert!(stub.accepted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_scoped_batch_refused_by_its_check_is_discarded_unsent() {
+        // The caller's projection no longer reflects consent: nothing leaves,
+        // and the scope's queue is emptied for the caller to project again.
+        struct Refuses;
+
+        #[async_trait::async_trait]
+        impl ScopedOfferCheck for Refuses {
+            type Refusal = &'static str;
+
+            async fn confirm(&self) -> Result<(), &'static str> {
+                Err("policy changed")
+            }
+        }
+
+        let stub = Stub::default();
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        let scope = link.submission_scope().expect("open a scope");
+        scope.record(vec![span("historical", &[("http.route", "/old")])]);
+
+        assert_eq!(scope.flush_checked(&Refuses).await, Err("policy changed"));
+        assert_eq!(scope.spooled(), 0);
+        assert!(stub.accepted().is_empty());
     }
 }

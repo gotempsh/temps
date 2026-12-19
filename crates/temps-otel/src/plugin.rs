@@ -1825,6 +1825,8 @@ impl TempsPlugin for OtelPlugin {
                         local_storage.clone(),
                     ))
                 });
+                let worker_spill: Arc<dyn temps_cloud_client::outbox_worker::OutboxSpill> =
+                    spiller.clone();
                 link.set_telemetry_fallback(Arc::new(
                     crate::services::CloudPrimaryFallback::with_spiller(
                         telemetry_write_modes.clone(),
@@ -1868,6 +1870,7 @@ impl TempsPlugin for OtelPlugin {
                         worker_link,
                         worker_outbox,
                         worker_consent,
+                        worker_spill,
                         cap_source,
                         Some(observer),
                         cancel_rx,
