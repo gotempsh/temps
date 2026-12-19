@@ -2872,13 +2872,15 @@ async fn a_generic_basic_auth_connection_resolves_its_stored_username() {
     let db = MockDatabase::new(DatabaseBackend::Postgres)
         // The connection and its provider for authorization, then
         // get_connection_token's connection, provider and provider service,
-        // then the provider again to confirm its credential did not change.
+        // then the provider and the connection again to confirm the
+        // credential did not change.
         .append_query_results([vec![connection.clone()]])
         .append_query_results([vec![provider.clone()]])
-        .append_query_results([vec![connection]])
+        .append_query_results([vec![connection.clone()]])
         .append_query_results([vec![provider.clone()]])
         .append_query_results([vec![provider.clone()]])
         .append_query_results([vec![provider]])
+        .append_query_results([vec![connection]])
         .into_connection();
 
     let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
@@ -2924,13 +2926,14 @@ async fn a_basic_auth_rotation_during_a_seed_never_pairs_the_old_username_with_t
         .append_query_results([vec![rotated.clone()]])
         .append_query_results([vec![rotated.clone()]])
         .append_query_results([vec![rotated.clone()]])
-        // Second read: everything rotated.
+        // Second read: everything rotated. The provider service is cached
+        // by now, so get_connection_token reads the provider only once.
         .append_query_results([vec![rotated_connection.clone()]])
         .append_query_results([vec![rotated.clone()]])
-        .append_query_results([vec![rotated_connection]])
-        .append_query_results([vec![rotated.clone()]])
+        .append_query_results([vec![rotated_connection.clone()]])
         .append_query_results([vec![rotated.clone()]])
         .append_query_results([vec![rotated]])
+        .append_query_results([vec![rotated_connection]])
         .into_connection();
 
     let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
@@ -2941,6 +2944,54 @@ async fn a_basic_auth_rotation_during_a_seed_never_pairs_the_old_username_with_t
 
     assert_eq!(username, "new-user");
     assert_eq!(password, "new-password");
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
+#[tokio::test]
+async fn a_basic_auth_rotation_and_restore_during_a_seed_never_pairs_one_username_with_the_other_password(
+) {
+    // The username is read from credential A. Before the password is read
+    // the provider rotates to B, so the password read is B's; then A is
+    // restored before the provider is read again. The provider's credential
+    // compares equal to the one first read, but each password rotation
+    // advanced the connection's generation: the seed reads everything again
+    // and resolves A's username with A's password.
+    let a = basic_generic_provider("user-a", "password-a");
+    let mut at_read = git_connection(Some(1), "password-a");
+    at_read.credential_generation = 4;
+    let mut rotated_to_b = git_connection(Some(1), "password-b");
+    rotated_to_b.credential_generation = 5;
+    let mut restored_to_a = git_connection(Some(1), "password-a");
+    restored_to_a.credential_generation = 6;
+    let data_root = unique_data_root("basic-auth-rotate-restore");
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        // First read: A's connection and provider, then B's password through
+        // get_connection_token, A's provider again, and the connection at
+        // the generation the restore left it at.
+        .append_query_results([vec![at_read]])
+        .append_query_results([vec![a.clone()]])
+        .append_query_results([vec![rotated_to_b]])
+        .append_query_results([vec![a.clone()]])
+        .append_query_results([vec![a.clone()]])
+        .append_query_results([vec![a.clone()]])
+        .append_query_results([vec![restored_to_a.clone()]])
+        // Second read: A throughout, with the provider service now cached.
+        .append_query_results([vec![restored_to_a.clone()]])
+        .append_query_results([vec![a.clone()]])
+        .append_query_results([vec![restored_to_a.clone()]])
+        .append_query_results([vec![a.clone()]])
+        .append_query_results([vec![a]])
+        .append_query_results([vec![restored_to_a]])
+        .into_connection();
+
+    let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+    let (username, password) = service
+        .resolve_connection_creds(1, 3, "https://git.example.test/acme/api.git", None)
+        .await
+        .expect("the restored credential resolves");
+
+    assert_eq!(username, "user-a");
+    assert_eq!(password, "password-a");
     let _ = std::fs::remove_dir_all(&data_root);
 }
 

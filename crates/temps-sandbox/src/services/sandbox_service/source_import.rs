@@ -1368,6 +1368,23 @@ impl SandboxService {
             {
                 return Ok(ConnectionCreds::GrantReplaced);
             }
+            // Equal credentials do not prove nothing happened: a rotation to
+            // another credential and a restore of this one, both between the
+            // reads, leave the provider's credential as it was while the
+            // password read is the other credential's. Every password
+            // rotation advances the connection's `credential_generation` in
+            // the same transaction, so the pair is one credential's only if
+            // that generation is still the one read before the username.
+            let reread = self
+                .git_provider_manager
+                .get_connection(connection_id)
+                .await
+                .map_err(|e| SandboxError::Validation {
+                    message: format!("Git connection {} not available: {}", connection_id, e),
+                })?;
+            if reread.credential_generation != connection.credential_generation {
+                return Ok(ConnectionCreds::GrantReplaced);
+            }
             username
         } else {
             None
