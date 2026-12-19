@@ -48,8 +48,11 @@ import { Checkbox } from '@/components/ui/checkbox'
 import {
   CLOUD_AI_METADATA_KEYS,
   cloudAiMetadataMissing,
-  withCloudAiMetadata,
 } from '@/lib/cloud-ai-metadata'
+import {
+  cloudRequestPathAllowed,
+  nextCloudAllowlist,
+} from '@/lib/cloud-request-path'
 import { Label } from '@/components/ui/label'
 import { SettingsSection } from '@/components/ui/settings-section'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
@@ -261,6 +264,7 @@ export function TelemetrySettings({ project }: TelemetrySettingsProps) {
   const [writeMode, setWriteMode] = useState<CloudTelemetryWriteMode>('local')
   const [fidelity, setFidelity] = useState<CloudTelemetryFidelity>('metered')
   const [aiMetadata, setAiMetadata] = useState(false)
+  const [requestPath, setRequestPath] = useState(false)
 
   // Reset the draft controls only when the *saved* values change (a save, or
   // another operator's edit). Keyed on the whole response, the delivery-state
@@ -276,6 +280,7 @@ export function TelemetrySettings({ project }: TelemetrySettingsProps) {
     setAiMetadata(
       CLOUD_AI_METADATA_KEYS.every((key) => savedAllowlist.includes(key))
     )
+    setRequestPath(cloudRequestPathAllowed(savedAllowlist))
   }, [savedWriteMode, savedFidelity, savedAllowlist])
 
   const save = useMutation({
@@ -283,19 +288,21 @@ export function TelemetrySettings({ project }: TelemetrySettingsProps) {
       nextWriteMode,
       nextFidelity,
       metadataChange,
+      requestPathChange,
       writeModeChanged,
       fidelityChanged,
     }: {
       nextWriteMode: CloudTelemetryWriteMode
       nextFidelity: CloudTelemetryFidelity
       metadataChange: boolean | null
+      requestPathChange: boolean | null
       writeModeChanged: boolean
       fidelityChanged: boolean
     }) => {
       // The allowlist is a replacement field. Read it from the server at save
       // time so another operator's additions and removals survive this edit.
       const latest =
-        metadataChange === null
+        metadataChange === null && requestPathChange === null
           ? null
           : (
               await getProjectCloudTelemetry({
@@ -303,19 +310,18 @@ export function TelemetrySettings({ project }: TelemetrySettingsProps) {
                 throwOnError: true,
               })
             ).data
+      const allowlist = latest
+        ? nextCloudAllowlist(latest.attribute_allowlist, {
+            aiMetadata: metadataChange,
+            requestPath: requestPathChange,
+          })
+        : null
       const { data } = await updateProjectCloudTelemetry({
         path: { project_id: project.id },
         body: {
           ...(writeModeChanged ? { write_mode: nextWriteMode } : {}),
           ...(fidelityChanged ? { fidelity: nextFidelity } : {}),
-          ...(latest && metadataChange !== null
-            ? {
-                attribute_allowlist: withCloudAiMetadata(
-                  latest.attribute_allowlist,
-                  metadataChange
-                ),
-              }
-            : {}),
+          ...(allowlist ? { attribute_allowlist: allowlist } : {}),
         },
         throwOnError: true,
       })
@@ -397,10 +403,12 @@ export function TelemetrySettings({ project }: TelemetrySettingsProps) {
   const savedAiMetadata = CLOUD_AI_METADATA_KEYS.every((key) =>
     settings.attribute_allowlist.includes(key)
   )
+  const savedRequestPath = cloudRequestPathAllowed(settings.attribute_allowlist)
   const dirty =
     writeMode !== settings.write_mode ||
     fidelity !== settings.fidelity ||
-    aiMetadata !== savedAiMetadata
+    aiMetadata !== savedAiMetadata ||
+    requestPath !== savedRequestPath
   // Lowering fidelity while Cloud-primary is refused by the server; saying so
   // here is cheaper for the operator than a round trip that ends in an error.
   const downgradeBlocked = writeMode === 'cloud' && fidelity === 'metered'
@@ -593,6 +601,27 @@ export function TelemetrySettings({ project }: TelemetrySettingsProps) {
             </div>
           </div>
 
+          <div className="flex items-start gap-3 rounded-lg border p-4">
+            <Checkbox
+              id="cloud-request-path"
+              checked={requestPath}
+              onCheckedChange={(value) => setRequestPath(value === true)}
+              disabled={fidelity !== 'queryable'}
+            />
+            <div className="space-y-1">
+              <Label htmlFor="cloud-request-path">
+                Allow request paths in Cloud
+              </Label>
+              <p className="text-xs leading-5 text-muted-foreground">
+                Send url.path and http.target, so a page’s backend requests can
+                be found in Cloud-served windows. http.target includes the query
+                string. It applies to new spans after saving; spans already sent
+                without these attributes cannot be matched. Requires queryable
+                fidelity.
+              </p>
+            </div>
+          </div>
+
           {settings.attribute_allowlist.length > 0 && (
             <div className="rounded-md border bg-muted/30 p-3">
               <p className="text-xs font-medium">Attributes allowed to leave</p>
@@ -633,6 +662,7 @@ export function TelemetrySettings({ project }: TelemetrySettingsProps) {
                 setWriteMode(settings.write_mode)
                 setFidelity(settings.fidelity)
                 setAiMetadata(savedAiMetadata)
+                setRequestPath(savedRequestPath)
               }}
               disabled={save.isPending}
             >
@@ -646,6 +676,8 @@ export function TelemetrySettings({ project }: TelemetrySettingsProps) {
                 nextFidelity: fidelity,
                 metadataChange:
                   aiMetadata !== savedAiMetadata ? aiMetadata : null,
+                requestPathChange:
+                  requestPath !== savedRequestPath ? requestPath : null,
                 writeModeChanged: writeMode !== settings.write_mode,
                 fidelityChanged: fidelity !== settings.fidelity,
               })
