@@ -75,7 +75,8 @@ async fn a_stale_read_of_the_occurrence_that_just_ran_does_not_run_it_again() {
 }
 
 /// An endpoint that answers `/slow` only once the test opens its gate, and
-/// every other path at once.
+/// every other path at once, with `200` unless built with
+/// [`GatedEndpoint::answering`].
 struct GatedEndpoint {
     port: u16,
     gate: Arc<Semaphore>,
@@ -83,8 +84,15 @@ struct GatedEndpoint {
     answered: Arc<AtomicUsize>,
 }
 
+const ANSWER_OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
 impl GatedEndpoint {
     async fn start() -> Self {
+        Self::answering(ANSWER_OK).await
+    }
+
+    /// Like [`Self::start`], answering every request with `response`.
+    async fn answering(response: &'static [u8]) -> Self {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -109,11 +117,7 @@ impl GatedEndpoint {
                     } else {
                         answered.fetch_add(1, Ordering::SeqCst);
                     }
-                    let _ = socket
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                        )
-                        .await;
+                    let _ = socket.write_all(response).await;
                 });
             }
         });
@@ -1481,4 +1485,251 @@ async fn an_http_call_whose_deployment_lookup_failed_does_not_hold_the_cron() {
         .expect("cron row");
     service.process_cron(&read, Utc::now()).await.expect("run");
     assert_eq!(endpoint.answered.load(Ordering::SeqCst), 1, "called");
+}
+
+/// The endpoint answered, but the database failed while the answer was
+/// written. The failed call still raises its alarm, and its row, left
+/// `running`, does not skip the cron's next occurrences until it goes stale:
+/// the answer is written before the next claim.
+#[tokio::test]
+async fn an_answer_that_could_not_be_recorded_neither_holds_the_cron_nor_loses_its_alarm() {
+    use sea_orm::ConnectionTrait;
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let endpoint = GatedEndpoint::answering(
+        b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+    )
+    .await;
+    let (project, environment, _) = cron_fixture_on_port(&db, endpoint.port).await;
+    let slow = crons::ActiveModel {
+        project_id: Set(project.id),
+        environment_id: Set(environment.id),
+        path: Set("/slow".to_string()),
+        schedule: Set("* * * * *".to_string()),
+        next_run: Set(Some(whole_minute_ago(2))),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("slow cron insert");
+    let read = |db: Arc<DatabaseConnection>| async move {
+        crons::Entity::find_by_id(slow.id)
+            .one(db.as_ref())
+            .await
+            .expect("cron lookup")
+            .expect("cron row")
+    };
+    let queue = Arc::new(RecordingQueue(std::sync::Mutex::new(Vec::new())));
+    let service = Arc::new(
+        DatabaseCronConfigService::new(
+            db.clone(),
+            queue.clone(),
+            create_test_deployment_token_service(db.clone()),
+            test_encryption_service(),
+        )
+        .expect("cron service"),
+    );
+    service.set_alarm_service(Arc::new(AlarmService::new(
+        db.clone(),
+        Arc::new(NoopNotificationService),
+        queue.clone(),
+    )));
+
+    let first = read(db.clone()).await;
+    let calling = service.clone();
+    let call = tokio::spawn(async move { calling.process_cron(&first, Utc::now()).await });
+    endpoint.slow_called().await;
+    // The answer comes while its row cannot be written.
+    db.execute_unprepared("ALTER TABLE cron_executions RENAME TO cron_executions_away")
+        .await
+        .expect("hide the executions");
+    endpoint.gate.add_permits(1);
+    let failed = tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .expect("the call ends")
+        .expect("call task");
+    db.execute_unprepared("ALTER TABLE cron_executions_away RENAME TO cron_executions")
+        .await
+        .expect("restore the executions");
+    assert!(
+        matches!(
+            failed,
+            Err(CronServiceError::ExecutionFailed { status: 503, .. })
+        ),
+        "the call's failure is reported, not the write's: {failed:?}"
+    );
+    let alarms = wait_for_cron_alarms(db.as_ref(), project.id).await;
+    assert_eq!(alarms.len(), 1, "the failed call raised its alarm");
+    let history = executions_of(db.as_ref(), slow.id).await;
+    let [unanswered] = history.as_slice() else {
+        panic!("the call's row only: {history:?}");
+    };
+    assert_eq!(
+        unanswered.state.as_deref(),
+        Some(cron_executions::STATE_RUNNING),
+        "{unanswered:?}"
+    );
+
+    // The next occurrence is called, not skipped behind that row, and the
+    // first call's answer is in the history.
+    set_next_run(db.as_ref(), slow.id, whole_minute_ago(1)).await;
+    let second = read(db.clone()).await;
+    endpoint.gate.add_permits(1);
+    let next = tokio::time::timeout(
+        Duration::from_secs(10),
+        service.process_cron(&second, Utc::now()),
+    )
+    .await
+    .expect("the next call ends");
+    assert!(
+        matches!(
+            next,
+            Err(CronServiceError::ExecutionFailed { status: 503, .. })
+        ),
+        "{next:?}"
+    );
+    assert_eq!(
+        endpoint.slow_calls.load(Ordering::SeqCst),
+        2,
+        "called again"
+    );
+    let history = executions_of(db.as_ref(), slow.id).await;
+    assert_eq!(history.len(), 2, "{history:?}");
+    assert!(
+        history
+            .iter()
+            .all(|row| row.state.is_none() && row.status_code == 503),
+        "both calls answered, none skipped or left running: {history:?}"
+    );
+}
+
+fn answered_call(id: i32) -> cron_executions::Model {
+    let at = Utc::now();
+    cron_executions::Model {
+        id,
+        cron_id: 9,
+        executed_at: at,
+        url: "http://127.0.0.1:3000/api/cron/finalize".to_string(),
+        status_code: 503,
+        headers: "{}".to_string(),
+        response_time_ms: 5,
+        error_message: Some("unavailable".to_string()),
+        workload_id: None,
+        state: None,
+        exit_code: None,
+        attempt: None,
+        finished_at: None,
+        output_tail: None,
+        workflow_run_id: None,
+    }
+}
+
+fn http_cron() -> crons::Model {
+    let at = Utc::now();
+    crons::Model {
+        id: 9,
+        project_id: 1,
+        environment_id: 2,
+        path: "/api/cron/finalize".to_string(),
+        schedule: "* * * * *".to_string(),
+        created_at: at,
+        updated_at: at,
+        next_run: Some(at),
+        deleted_at: None,
+        mode: crons::MODE_HTTP.to_string(),
+        command: None,
+        concurrency_policy: "forbid".to_string(),
+        starting_deadline_seconds: None,
+        retry_limit: 0,
+        timeout_seconds: None,
+        ttl_seconds_after_finished: None,
+        workflow_name: None,
+        workflow_input: None,
+    }
+}
+
+fn answer_of(model: &cron_executions::Model) -> cron_executions::ActiveModel {
+    let mut answered: cron_executions::ActiveModel = model.clone().into();
+    answered.id = sea_orm::ActiveValue::Unchanged(model.id);
+    answered.state = Set(None);
+    answered
+}
+
+/// A dropped connection while the answer is written is retried, and the
+/// answer is recorded; an error that retrying cannot fix is not retried,
+/// and the answer is kept and written before the cron's next claim.
+#[tokio::test]
+async fn an_answer_write_is_retried_only_when_the_failure_is_transient() {
+    use sea_orm::{DatabaseBackend, DbErr, MockDatabase, RuntimeErr};
+    let call = answered_call(41);
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([DbErr::Conn(RuntimeErr::Internal(
+                "connection reset".to_string(),
+            ))])
+            .append_query_results([[call.clone()]])
+            .into_connection(),
+    );
+    let service = cron_service(&db);
+    service
+        .record_answer(&http_cron(), call.id, answer_of(&call), Utc::now())
+        .await
+        .expect("recorded on the second attempt");
+    assert!(service.unrecorded_answers().is_empty());
+    drop(service);
+    let log = Arc::try_unwrap(db)
+        .unwrap_or_else(|_| panic!("db still has owners"))
+        .into_transaction_log();
+    assert_eq!(log.len(), 2, "written twice: {log:?}");
+
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([DbErr::Custom("statement refused".to_string())])
+            .append_query_results([[call.clone()]])
+            .into_connection(),
+    );
+    let service = cron_service(&db);
+    let failed = service
+        .record_answer(&http_cron(), call.id, answer_of(&call), Utc::now())
+        .await;
+    assert!(
+        matches!(failed, Err(CronServiceError::DatabaseError(_))),
+        "{failed:?}"
+    );
+    assert!(service.unrecorded_answers().contains_key(&9), "kept");
+    service.write_unrecorded_answer(9).await;
+    assert!(service.unrecorded_answers().is_empty(), "written");
+    drop(service);
+    let log = Arc::try_unwrap(db)
+        .unwrap_or_else(|_| panic!("db still has owners"))
+        .into_transaction_log();
+    assert_eq!(log.len(), 2, "tried once, then written once: {log:?}");
+}
+
+#[test]
+fn only_a_failure_that_clears_by_itself_is_transient() {
+    use sea_orm::{sqlx, ConnAcquireErr, DbErr, RuntimeErr};
+    for transient in [
+        DbErr::Conn(RuntimeErr::Internal("reset".to_string())),
+        DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
+        DbErr::Exec(RuntimeErr::SqlxError(sqlx::Error::PoolTimedOut)),
+        DbErr::Exec(RuntimeErr::SqlxError(sqlx::Error::Io(
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+        ))),
+        DbErr::Query(RuntimeErr::SqlxError(sqlx::Error::PoolClosed)),
+    ] {
+        assert!(is_transient_db_error(&transient), "{transient}");
+    }
+    for lasting in [
+        DbErr::Custom("refused".to_string()),
+        DbErr::RecordNotUpdated,
+        DbErr::Exec(RuntimeErr::Internal("syntax".to_string())),
+        DbErr::Query(RuntimeErr::SqlxError(sqlx::Error::RowNotFound)),
+    ] {
+        assert!(!is_transient_db_error(&lasting), "{lasting}");
+    }
 }
