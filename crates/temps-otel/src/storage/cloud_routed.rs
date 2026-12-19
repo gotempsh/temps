@@ -58,7 +58,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use temps_entities::cloud_telemetry_write_mode::CloudTelemetryWriteMode;
 
-use crate::error::OtelError;
+use crate::error::{CloudUnsupportedTraceFilter, OtelError};
 use crate::services::telemetry_write_mode::{TelemetryWriteModeService, WindowResolution};
 use crate::storage::{
     BaselinePoint, DeployEvent, MinuteAggregate, OtelStorage, StorageResult, TraceRefProject,
@@ -123,6 +123,93 @@ pub trait CloudSpanSource: Send + Sync {
     }
     async fn query_span_stats(&self, query: SpanStatsQuery) -> StorageResult<Vec<SpanStats>>;
     async fn count_span_stats(&self, query: SpanStatsQuery) -> StorageResult<u64>;
+}
+
+/// The environment or deployment filter of a trace read whose window Temps
+/// Cloud serves: Cloud spans carry neither, so it cannot apply them
+/// ([`OtelError::TraceFilterUnavailableInCloud`]). The span list, the trace
+/// count and the trace summaries all go through it, so the Traces page gets
+/// one clear answer instead of a list and count that ignore the filter and
+/// return other environments' or deployments' spans.
+fn environment_or_deployment_filter(query: &TraceQuery) -> Option<CloudUnsupportedTraceFilter> {
+    match (query.environment_id, query.deployment_id) {
+        (Some(environment_id), _) => {
+            Some(CloudUnsupportedTraceFilter::Environment { environment_id })
+        }
+        (None, Some(deployment_id)) => {
+            Some(CloudUnsupportedTraceFilter::Deployment { deployment_id })
+        }
+        (None, None) => None,
+    }
+}
+
+/// Whether `query` carries a value keyed by a span attribute (an attribute
+/// or a request path filter), which may only go to Cloud for an allowlisted
+/// key.
+fn has_attribute_filters(query: &TraceQuery) -> bool {
+    query.attributes.as_ref().is_some_and(|a| !a.is_empty()) || query.attribute_path.is_some()
+}
+
+/// The first attribute or request path filter of `query` whose key is not in
+/// the project's Temps Cloud attribute allowlist (`None` = no allowlist,
+/// which allows nothing). Its value must not leave the instance: the
+/// allowlist is the project's consent for which attribute values Cloud may
+/// see, and a filter value is one (a path holding a customer ID, an email).
+///
+/// `genai`: the GenAI pages' provider filter is named `gen_ai.system` but
+/// also matches `gen_ai.provider.name`, so either key allows it.
+fn disallowed_attribute_filter(
+    query: &TraceQuery,
+    allowlist: Option<&std::collections::BTreeSet<String>>,
+    genai: bool,
+) -> Option<CloudUnsupportedTraceFilter> {
+    let allowed = |key: &str| {
+        allowlist.is_some_and(|list| {
+            list.contains(key)
+                || (genai && key == "gen_ai.system" && list.contains("gen_ai.provider.name"))
+        })
+    };
+    if let Some(key) = query
+        .attributes
+        .iter()
+        .flatten()
+        .map(|(key, _)| key)
+        .find(|key| !allowed(key))
+    {
+        return Some(CloudUnsupportedTraceFilter::Attribute { key: key.clone() });
+    }
+    query
+        .attribute_path
+        .as_ref()
+        .filter(|wanted| !allowed(&wanted.key))
+        .map(|wanted| CloudUnsupportedTraceFilter::RequestPath {
+            key: wanted.key.clone(),
+        })
+}
+
+/// Keep only `allowlist`'s keys in a Cloud span row's attributes (a JSON
+/// object). Cloud stored only what was allowlisted when the span was
+/// written; this applies the allowlist as it is now, so a key the operator
+/// has since withdrawn is not shown either.
+fn retain_allowlisted_attributes(
+    mut row: super::global_traces::GlobalTraceRow,
+    allowlist: Option<&std::collections::BTreeSet<String>>,
+) -> StorageResult<super::global_traces::GlobalTraceRow> {
+    if row.attributes.is_empty() || row.attributes == "{}" {
+        return Ok(row);
+    }
+    let mut attributes: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&row.attributes).map_err(|error| OtelError::Storage {
+            kind: crate::error::StorageErrorKind::ClickHouseOther,
+            message: format!(
+                "Temps Cloud returned span {} of trace {} (project {}) with attributes that are \
+                 not a JSON object: {error}",
+                row.span_id, row.trace_id, row.project_id
+            ),
+        })?;
+    attributes.retain(|key, _| allowlist.is_some_and(|list| list.contains(key)));
+    row.attributes = serde_json::to_string(&attributes)?;
+    Ok(row)
 }
 
 /// The Cloud-side half of the metric read path (ADR-043 §3 Phase C1).
@@ -273,6 +360,45 @@ impl CloudRoutedOtelStorage {
         query
     }
 
+    /// Refuse a trace read bound for Temps Cloud with a filter Cloud cannot
+    /// apply (an environment or a deployment), or may not be sent (an
+    /// attribute or request path key outside the project's Cloud attribute
+    /// allowlist), before anything is asked of Cloud. A failure to read the
+    /// allowlist refuses too: nothing is sent on a consent that could not be
+    /// checked.
+    async fn refuse_cloud_unsupported_filters(&self, query: &TraceQuery) -> StorageResult<()> {
+        if let Some(filter) = environment_or_deployment_filter(query) {
+            return Err(OtelError::TraceFilterUnavailableInCloud {
+                project_id: query.project_id,
+                filter,
+            });
+        }
+        self.refuse_disallowed_attribute_filters(query, false).await
+    }
+
+    /// The allowlist half of [`Self::refuse_cloud_unsupported_filters`],
+    /// alone for the GenAI reads (see [`disallowed_attribute_filter`]).
+    async fn refuse_disallowed_attribute_filters(
+        &self,
+        query: &TraceQuery,
+        genai: bool,
+    ) -> StorageResult<()> {
+        if !has_attribute_filters(query) {
+            return Ok(());
+        }
+        let allowlists = self
+            .write_modes
+            .cloud_attribute_allowlists(&[query.project_id])
+            .await?;
+        match disallowed_attribute_filter(query, allowlists.get(&query.project_id), genai) {
+            Some(filter) => Err(OtelError::TraceFilterUnavailableInCloud {
+                project_id: query.project_id,
+                filter,
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// Resolve a window against the project's **analytics** ledger
     /// (`signal_group = 'analytics'`) — the independent switch metrics route
     /// on (ADR-043 §3). Same fail-safe-to-local direction as [`Self::resolve`].
@@ -327,6 +453,35 @@ impl OtelStorage for CloudRoutedOtelStorage {
             let local_ready = self.local.global_lifetime_summaries_ready().await?;
             align_global_trace_semantics(&mut query, local_ready);
         }
+        // The Cloud scopes' allowlists: the attribute keys a filter may send
+        // to Cloud and a span row may show, per project. Read only when one
+        // of the two needs it.
+        let cloud_projects: Vec<i32> = query
+            .scopes
+            .iter()
+            .filter(|scope| scope.cloud)
+            .map(|scope| scope.project_id)
+            .collect();
+        let filters_attributes = has_attribute_filters(&query.filter);
+        let allowlists = if !cloud_projects.is_empty() && (filters_attributes || !query.summaries) {
+            self.write_modes
+                .cloud_attribute_allowlists(&cloud_projects)
+                .await?
+        } else {
+            Default::default()
+        };
+        if filters_attributes {
+            for project_id in &cloud_projects {
+                if let Some(filter) =
+                    disallowed_attribute_filter(&query.filter, allowlists.get(project_id), false)
+                {
+                    return Err(OtelError::TraceFilterUnavailableInCloud {
+                        project_id: *project_id,
+                        filter,
+                    });
+                }
+            }
+        }
         if query.use_preaggregated_summaries && query.scopes.iter().any(|scope| scope.cloud) {
             let mut cloud_query = query.clone();
             cloud_query.scopes.retain(|scope| scope.cloud);
@@ -351,7 +506,17 @@ impl OtelStorage for CloudRoutedOtelStorage {
                 self.cloud.global_trace_stream(cloud).await
             }
         };
-        let (local, cloud) = tokio::try_join!(local_read, cloud_read)?;
+        let (local, mut cloud) = tokio::try_join!(local_read, cloud_read)?;
+        if !query.summaries {
+            // A span row shows its attributes, limited to the allowlist.
+            use futures::StreamExt;
+            cloud.rows = Box::pin(cloud.rows.map(move |row| {
+                row.and_then(|row| {
+                    let allowlist = allowlists.get(&row.project_id);
+                    retain_allowlisted_attributes(row, allowlist)
+                })
+            }));
+        }
         super::global_traces::merge(vec![local, cloud], &query).await
     }
     // ── Writes: never routed ─────────────────────────────────────────────
@@ -507,6 +672,7 @@ impl OtelStorage for CloudRoutedOtelStorage {
         match resolution.source {
             CloudTelemetryWriteMode::Local => self.local.query_spans(query).await,
             CloudTelemetryWriteMode::Cloud => {
+                self.refuse_cloud_unsupported_filters(&query).await?;
                 self.cloud
                     .query_spans(Self::clamped(query, &resolution))
                     .await
@@ -521,6 +687,7 @@ impl OtelStorage for CloudRoutedOtelStorage {
         match resolution.source {
             CloudTelemetryWriteMode::Local => self.local.query_trace_summaries(query).await,
             CloudTelemetryWriteMode::Cloud => {
+                self.refuse_cloud_unsupported_filters(&query).await?;
                 self.cloud
                     .query_trace_summaries(Self::clamped(query, &resolution))
                     .await
@@ -535,6 +702,7 @@ impl OtelStorage for CloudRoutedOtelStorage {
         match resolution.source {
             CloudTelemetryWriteMode::Local => self.local.count_traces(query).await,
             CloudTelemetryWriteMode::Cloud => {
+                self.refuse_cloud_unsupported_filters(&query).await?;
                 self.cloud
                     .count_traces(Self::clamped(query, &resolution))
                     .await
@@ -625,6 +793,9 @@ impl OtelStorage for CloudRoutedOtelStorage {
     }
 
     async fn query_span_stats(&self, query: SpanStatsQuery) -> StorageResult<Vec<SpanStats>> {
+        let Some(query) = self.scope_span_stats_to_environment(query).await? else {
+            return Ok(Vec::new());
+        };
         match self.resolve_span_stats(&query).await? {
             CloudTelemetryWriteMode::Local => self.local.query_span_stats(query).await,
             CloudTelemetryWriteMode::Cloud => self.cloud.query_span_stats(query).await,
@@ -632,6 +803,9 @@ impl OtelStorage for CloudRoutedOtelStorage {
     }
 
     async fn count_span_stats(&self, query: SpanStatsQuery) -> StorageResult<u64> {
+        let Some(query) = self.scope_span_stats_to_environment(query).await? else {
+            return Ok(0);
+        };
         match self.resolve_span_stats(&query).await? {
             CloudTelemetryWriteMode::Local => self.local.count_span_stats(query).await,
             CloudTelemetryWriteMode::Cloud => self.cloud.count_span_stats(query).await,
@@ -679,6 +853,8 @@ impl OtelStorage for CloudRoutedOtelStorage {
                     .await
             }
             CloudTelemetryWriteMode::Cloud => {
+                self.refuse_disallowed_attribute_filters(&query, true)
+                    .await?;
                 self.cloud
                     .query_genai_trace_summaries(Self::clamped(query, &resolution))
                     .await
@@ -747,6 +923,8 @@ impl OtelStorage for CloudRoutedOtelStorage {
                     .await
             }
             CloudTelemetryWriteMode::Cloud => {
+                self.refuse_disallowed_attribute_filters(&query, true)
+                    .await?;
                 self.cloud
                     .count_genai_traces(Self::clamped(query, &resolution))
                     .await
@@ -989,6 +1167,31 @@ fn split_global_trace_query(
 }
 
 impl CloudRoutedOtelStorage {
+    /// Narrow an environment-filtered span-stats query to the environment's
+    /// project. An environment belongs to one project, and every backend
+    /// already looks for its spans there only, so the other selected
+    /// projects contribute nothing to the report; left in, they would make
+    /// a report on a local project's environment refuse as mixed-source
+    /// whenever a Cloud-primary project is also selected (or no project is
+    /// named, which selects them all). `None` when the environment does not
+    /// exist or its project is not selected: nothing matches.
+    async fn scope_span_stats_to_environment(
+        &self,
+        mut query: SpanStatsQuery,
+    ) -> StorageResult<Option<SpanStatsQuery>> {
+        let Some(environment_id) = query.environment_id else {
+            return Ok(Some(query));
+        };
+        let Some(project_id) = self.write_modes.environment_project(environment_id).await? else {
+            return Ok(None);
+        };
+        if !query.project_ids.contains(&project_id) {
+            return Ok(None);
+        }
+        query.project_ids = vec![project_id];
+        Ok(Some(query))
+    }
+
     /// Resolve a multi-project span-stats query.
     ///
     /// Span stats aggregate across several projects at once, and there is no
@@ -1013,6 +1216,30 @@ impl CloudRoutedOtelStorage {
             .into_iter()
             .filter(|s| selected.contains(&s.project_id))
         {
+            // A project whose spans moved between this instance and Temps
+            // Cloud inside the window has its spans in two stores. Either
+            // store alone covers only part of the window, and the report has
+            // no way to say it was narrowed, so it is not produced.
+            if let Some(cutover) = scope.window_clamped_at {
+                return Err(OtelError::Validation {
+                    message: format!(
+                        "This operation report cannot cover {} to {}: project {} moved its \
+                         spans between this instance and Temps Cloud at {}, inside that window, \
+                         so they are split across two stores and percentiles from either \
+                         alone would describe only part of it. Choose a window that starts \
+                         after {} or ends before it.",
+                        query
+                            .start_time
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                        query
+                            .end_time
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                        scope.project_id,
+                        cutover.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                        cutover.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    ),
+                });
+            }
             if scope.cloud {
                 cloud_projects.push(scope.project_id);
             } else {
@@ -1044,6 +1271,7 @@ impl CloudRoutedOtelStorage {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use temps_entities::cloud_telemetry_fidelity::CloudTelemetryFidelity;
 
     fn global_query(cloud_scopes: &[bool]) -> super::super::global_traces::GlobalTraceQuery {
         let from = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
@@ -1079,11 +1307,17 @@ mod tests {
     #[derive(Default)]
     struct CountingCloudSource {
         query_spans: AtomicUsize,
+        span_stats: AtomicUsize,
+        trace_summaries: AtomicUsize,
+        count_traces: AtomicUsize,
         get_trace: AtomicUsize,
         has_traces: AtomicUsize,
         genai_summaries: AtomicUsize,
         genai_count: AtomicUsize,
         genai_detail: AtomicUsize,
+        global_streams: AtomicUsize,
+        /// Rows `global_trace_stream` answers with.
+        global_rows: std::sync::Mutex<Vec<super::super::global_traces::GlobalTraceRow>>,
     }
 
     #[test]
@@ -1140,6 +1374,17 @@ mod tests {
 
     #[async_trait]
     impl CloudSpanSource for CountingCloudSource {
+        async fn global_trace_stream(
+            &self,
+            _query: super::super::global_traces::GlobalTraceQuery,
+        ) -> StorageResult<super::super::global_traces::GlobalTraceStream> {
+            self.global_streams.fetch_add(1, Ordering::SeqCst);
+            let rows = std::mem::take(&mut *self.global_rows.lock().unwrap());
+            Ok(super::super::global_traces::GlobalTraceStream {
+                total: rows.len() as u64,
+                rows: Box::pin(futures::stream::iter(rows.into_iter().map(Ok))),
+            })
+        }
         async fn query_genai_trace_summaries(
             &self,
             query: TraceQuery,
@@ -1169,9 +1414,11 @@ mod tests {
             &self,
             _query: TraceQuery,
         ) -> StorageResult<Vec<TraceSummary>> {
+            self.trace_summaries.fetch_add(1, Ordering::SeqCst);
             Ok(Vec::new())
         }
         async fn count_traces(&self, _query: TraceQuery) -> StorageResult<u64> {
+            self.count_traces.fetch_add(1, Ordering::SeqCst);
             Ok(0)
         }
         async fn has_traces(&self, _project_id: i32) -> StorageResult<bool> {
@@ -1187,9 +1434,11 @@ mod tests {
             Ok(Vec::new())
         }
         async fn query_span_stats(&self, _query: SpanStatsQuery) -> StorageResult<Vec<SpanStats>> {
+            self.span_stats.fetch_add(1, Ordering::SeqCst);
             Ok(Vec::new())
         }
         async fn count_span_stats(&self, _query: SpanStatsQuery) -> StorageResult<u64> {
+            self.span_stats.fetch_add(1, Ordering::SeqCst);
             Ok(0)
         }
     }
@@ -1333,6 +1582,755 @@ mod tests {
         assert_eq!(cloud.genai_summaries.load(Ordering::SeqCst), 1);
         assert_eq!(cloud.genai_count.load(Ordering::SeqCst), 1);
         assert_eq!(cloud.genai_detail.load(Ordering::SeqCst), 1);
+    }
+
+    /// A routed store whose spans ledger serves the last two days from
+    /// Temps Cloud for project 7, with `reads` interval lookups queued.
+    fn cloud_served_routed(
+        reads: usize,
+    ) -> (
+        CloudRoutedOtelStorage,
+        Arc<CountingCloudSource>,
+        chrono::DateTime<chrono::Utc>,
+    ) {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        use temps_entities::project_telemetry_write_intervals::{
+            Model, TelemetrySignalGroup, TelemetryWriteIntervalReason,
+        };
+        let now = chrono::Utc::now();
+        let interval = Model {
+            id: 1,
+            project_id: 7,
+            signal_group: TelemetrySignalGroup::Spans,
+            mode: CloudTelemetryWriteMode::Cloud,
+            effective_from: now - chrono::Duration::days(2),
+            effective_to: None,
+            reason: TelemetryWriteIntervalReason::Operator,
+        };
+        let mut db = MockDatabase::new(DatabaseBackend::Postgres);
+        for _ in 0..reads {
+            db = db.append_query_results([vec![interval.clone()]]);
+        }
+        let cloud = Arc::new(CountingCloudSource::default());
+        let routed = CloudRoutedOtelStorage::new(
+            Arc::new(crate::test_support::MockOtelStorage::default()),
+            cloud.clone(),
+            Arc::new(TelemetryWriteModeService::new(Arc::new(
+                db.into_connection(),
+            ))),
+        );
+        (routed, cloud, now)
+    }
+
+    /// Asked for one environment's traces in a window Temps Cloud serves,
+    /// the span list, the count and the summaries all give the same typed
+    /// refusal, and none of them asks Cloud: before, the summaries failed
+    /// while the list and count answered with every environment's spans.
+    #[tokio::test]
+    async fn an_environment_filter_on_a_cloud_served_window_is_refused_by_every_trace_read() {
+        let (routed, cloud, now) = cloud_served_routed(3);
+        let query = TraceQuery {
+            project_id: 7,
+            environment_id: Some(3),
+            start_time: Some(now - chrono::Duration::hours(1)),
+            end_time: Some(now),
+            ..Default::default()
+        };
+        assert_every_trace_read_refuses(
+            &routed,
+            &cloud,
+            query,
+            CloudUnsupportedTraceFilter::Environment { environment_id: 3 },
+        )
+        .await;
+    }
+
+    /// The span list, the count and the summaries all refuse `query` with
+    /// the Cloud filter refusal naming `filter`, without asking Cloud.
+    async fn assert_every_trace_read_refuses(
+        routed: &CloudRoutedOtelStorage,
+        cloud: &CountingCloudSource,
+        query: TraceQuery,
+        filter: CloudUnsupportedTraceFilter,
+    ) {
+        let refused = |error: OtelError| match error {
+            OtelError::TraceFilterUnavailableInCloud { project_id, filter } => (project_id, filter),
+            other => panic!("expected the Cloud filter refusal, got {other:?}"),
+        };
+        let spans = routed
+            .query_spans(query.clone())
+            .await
+            .expect_err("span list");
+        assert_eq!(refused(spans), (7, filter.clone()));
+        let count = routed.count_traces(query.clone()).await.expect_err("count");
+        assert_eq!(refused(count), (7, filter.clone()));
+        let summaries = routed
+            .query_trace_summaries(query)
+            .await
+            .expect_err("summaries");
+        assert_eq!(refused(summaries), (7, filter));
+        assert_eq!(cloud.query_spans.load(Ordering::SeqCst), 0);
+        assert_eq!(cloud.count_traces.load(Ordering::SeqCst), 0);
+        assert_eq!(cloud.trace_summaries.load(Ordering::SeqCst), 0);
+    }
+
+    /// Cloud spans carry no deployment, so a deployment filter on a window
+    /// Cloud serves is refused the same way: before, the span list and the
+    /// count ignored it, and a page of one span could be another
+    /// deployment's.
+    #[tokio::test]
+    async fn a_deployment_filter_on_a_cloud_served_window_is_refused_by_every_trace_read() {
+        let (routed, cloud, now) = cloud_served_routed(3);
+        let query = TraceQuery {
+            project_id: 7,
+            deployment_id: Some(42),
+            start_time: Some(now - chrono::Duration::hours(1)),
+            end_time: Some(now),
+            limit: Some(1),
+            ..Default::default()
+        };
+        assert_every_trace_read_refuses(
+            &routed,
+            &cloud,
+            query,
+            CloudUnsupportedTraceFilter::Deployment { deployment_id: 42 },
+        )
+        .await;
+    }
+
+    /// The refusal tells the operator which filter Cloud cannot apply, and
+    /// how to get an answer.
+    #[test]
+    fn the_cloud_filter_refusal_names_the_filter_and_the_way_out() {
+        let message = OtelError::TraceFilterUnavailableInCloud {
+            project_id: 7,
+            filter: CloudUnsupportedTraceFilter::Deployment { deployment_id: 42 },
+        }
+        .to_string();
+        assert!(message.contains("project 7"), "{message}");
+        assert!(message.contains("by deployment 42"), "{message}");
+        assert!(message.contains("Clear the deployment filter"), "{message}");
+    }
+
+    /// Without an environment filter the same Cloud-served reads still go
+    /// to Cloud.
+    #[tokio::test]
+    async fn an_unfiltered_cloud_served_window_still_reads_from_cloud() {
+        let (routed, cloud, now) = cloud_served_routed(3);
+        let query = TraceQuery {
+            project_id: 7,
+            start_time: Some(now - chrono::Duration::hours(1)),
+            end_time: Some(now),
+            ..Default::default()
+        };
+        routed.query_spans(query.clone()).await.expect("span list");
+        routed.count_traces(query.clone()).await.expect("count");
+        routed
+            .query_trace_summaries(query)
+            .await
+            .expect("summaries");
+        assert_eq!(cloud.query_spans.load(Ordering::SeqCst), 1);
+        assert_eq!(cloud.count_traces.load(Ordering::SeqCst), 1);
+        assert_eq!(cloud.trace_summaries.load(Ordering::SeqCst), 1);
+    }
+
+    /// A routed store over a database answering, per span-stats read, the
+    /// environment's project (1), then projects 1 (local) and 2 (Cloud-primary
+    /// for the whole window), `reads` times; and its Cloud source.
+    fn local_and_cloud_projects_routed(
+        reads: usize,
+    ) -> (
+        CloudRoutedOtelStorage,
+        Arc<CountingCloudSource>,
+        Arc<crate::test_support::MockOtelStorage>,
+    ) {
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        use temps_entities::project_telemetry_write_intervals::{
+            Model, TelemetrySignalGroup, TelemetryWriteIntervalReason,
+        };
+        let now = chrono::Utc::now();
+        let cloud_interval = Model {
+            id: 1,
+            project_id: 2,
+            signal_group: TelemetrySignalGroup::Spans,
+            mode: CloudTelemetryWriteMode::Cloud,
+            effective_from: now - chrono::Duration::days(30),
+            effective_to: None,
+            reason: TelemetryWriteIntervalReason::Operator,
+        };
+        let project = |id: i32| {
+            BTreeMap::from([
+                ("id", Value::Int(Some(id))),
+                (
+                    "name",
+                    Value::String(Some(Box::new(format!("project-{id}")))),
+                ),
+                (
+                    "slug",
+                    Value::String(Some(Box::new(format!("project-{id}")))),
+                ),
+            ])
+        };
+        let mut db = MockDatabase::new(DatabaseBackend::Postgres);
+        for _ in 0..reads {
+            db = db
+                .append_query_results([vec![BTreeMap::from([("project_id", Value::Int(Some(1)))])]])
+                .append_query_results([vec![project(1), project(2)]])
+                .append_query_results([vec![cloud_interval.clone()]]);
+        }
+        let cloud = Arc::new(CountingCloudSource::default());
+        let local = Arc::new(crate::test_support::MockOtelStorage::default());
+        let routed = CloudRoutedOtelStorage::new(
+            local.clone(),
+            cloud.clone(),
+            Arc::new(TelemetryWriteModeService::new(Arc::new(
+                db.into_connection(),
+            ))),
+        );
+        (routed, cloud, local)
+    }
+
+    fn span_stats_query(project_ids: Vec<i32>, environment_id: Option<i32>) -> SpanStatsQuery {
+        let end = chrono::Utc::now();
+        SpanStatsQuery {
+            project_ids,
+            start_time: end - chrono::Duration::hours(1),
+            end_time: end,
+            service_name: None,
+            span_name: None,
+            name_pattern: None,
+            kind: None,
+            status: None,
+            environment_id,
+            deployment_id: None,
+            attributes: None,
+            min_duration_ms: None,
+            min_count: 1,
+            sort_by: Default::default(),
+            sort_order: Default::default(),
+            limit: None,
+            offset: None,
+            apdex_threshold_ms: None,
+        }
+    }
+
+    /// An operations report on local project 1's environment, with
+    /// Cloud-primary project 2 also selected (as when no project is named
+    /// and every project is), is served by the local store for project 1
+    /// alone: before, it was refused as a report spanning two sources.
+    #[tokio::test]
+    async fn an_environment_report_is_scoped_to_the_environment_project() {
+        let (routed, cloud, local) = local_and_cloud_projects_routed(2);
+        let query = span_stats_query(vec![1, 2], Some(5));
+        local.spans.lock().unwrap().extend([
+            stats_span(1, "checkout", query.start_time),
+            stats_span(2, "checkout", query.start_time),
+        ]);
+        let stats = routed
+            .query_span_stats(query.clone())
+            .await
+            .expect("an environment report over local and Cloud projects");
+        let count = routed.count_span_stats(query).await.expect("its count");
+        assert_eq!(cloud.span_stats.load(Ordering::SeqCst), 0);
+        // Only the environment's project is reported on.
+        assert_eq!(stats.iter().map(|s| s.project_id).collect::<Vec<_>>(), [1]);
+        assert_eq!(count, 1);
+    }
+
+    fn stats_span(
+        project_id: i32,
+        name: &str,
+        window_start: chrono::DateTime<chrono::Utc>,
+    ) -> SpanRecord {
+        let at = window_start + chrono::Duration::minutes(10);
+        SpanRecord {
+            ingest_identity: None,
+            project_id,
+            deployment_id: None,
+            resource: crate::types::ResourceInfo {
+                service_name: "checkout-api".to_string(),
+                service_version: None,
+                deployment_environment: None,
+                attributes: Default::default(),
+            },
+            trace_id: format!("{project_id:032x}"),
+            span_id: format!("{project_id:016x}"),
+            parent_span_id: None,
+            name: name.to_string(),
+            kind: crate::types::SpanKind::Server,
+            start_time: at,
+            end_time: at + chrono::Duration::milliseconds(20),
+            duration_ms: 20.0,
+            status_code: crate::types::SpanStatusCode::Ok,
+            status_message: String::new(),
+            attributes: Default::default(),
+            events: Vec::new(),
+        }
+    }
+
+    /// An environment whose project is not selected matches nothing, and
+    /// no store is asked.
+    #[tokio::test]
+    async fn an_environment_outside_the_selected_projects_reports_nothing() {
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![BTreeMap::from([("project_id", Value::Int(Some(9)))])]]);
+        let cloud = Arc::new(CountingCloudSource::default());
+        let routed = CloudRoutedOtelStorage::new(
+            Arc::new(crate::test_support::MockOtelStorage::default()),
+            cloud.clone(),
+            Arc::new(TelemetryWriteModeService::new(Arc::new(
+                db.into_connection(),
+            ))),
+        );
+        let stats = routed
+            .query_span_stats(span_stats_query(vec![1, 2], Some(5)))
+            .await
+            .expect("an empty report");
+        assert!(stats.is_empty());
+        assert_eq!(cloud.span_stats.load(Ordering::SeqCst), 0);
+    }
+
+    /// A routed store whose spans ledger serves the last two days from
+    /// Temps Cloud for project 7, whose Cloud attribute allowlist is
+    /// `allowlist`, answering `reads` reads that each resolve the window and
+    /// then look the allowlist up.
+    fn cloud_served_with_allowlist(
+        reads: usize,
+        allowlist: &[&str],
+    ) -> (
+        CloudRoutedOtelStorage,
+        Arc<CountingCloudSource>,
+        chrono::DateTime<chrono::Utc>,
+    ) {
+        cloud_served_with_policy(reads, CloudTelemetryFidelity::Queryable, allowlist)
+    }
+
+    /// [`cloud_served_with_allowlist`] for a project at `fidelity` now.
+    fn cloud_served_with_policy(
+        reads: usize,
+        fidelity: CloudTelemetryFidelity,
+        allowlist: &[&str],
+    ) -> (
+        CloudRoutedOtelStorage,
+        Arc<CountingCloudSource>,
+        chrono::DateTime<chrono::Utc>,
+    ) {
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        use temps_entities::project_telemetry_write_intervals::{
+            Model, TelemetrySignalGroup, TelemetryWriteIntervalReason,
+        };
+        let now = chrono::Utc::now();
+        let interval = Model {
+            id: 1,
+            project_id: 7,
+            signal_group: TelemetrySignalGroup::Spans,
+            mode: CloudTelemetryWriteMode::Cloud,
+            effective_from: now - chrono::Duration::days(2),
+            effective_to: None,
+            reason: TelemetryWriteIntervalReason::Operator,
+        };
+        let allowlist: Vec<String> = allowlist.iter().map(|key| key.to_string()).collect();
+        let row = BTreeMap::from([
+            ("id", Value::Int(Some(7))),
+            (
+                "cloud_telemetry_fidelity",
+                Value::from(fidelity.to_string()),
+            ),
+            (
+                "cloud_telemetry_attribute_allowlist",
+                Value::from(allowlist),
+            ),
+        ]);
+        let mut db = MockDatabase::new(DatabaseBackend::Postgres);
+        for _ in 0..reads {
+            db = db
+                .append_query_results([vec![interval.clone()]])
+                .append_query_results([vec![row.clone()]]);
+        }
+        let cloud = Arc::new(CountingCloudSource::default());
+        let routed = CloudRoutedOtelStorage::new(
+            Arc::new(crate::test_support::MockOtelStorage::default()),
+            cloud.clone(),
+            Arc::new(TelemetryWriteModeService::new(Arc::new(
+                db.into_connection(),
+            ))),
+        );
+        (routed, cloud, now)
+    }
+
+    /// An attribute filter whose key is outside the project's Cloud
+    /// attribute allowlist (empty by default) never reaches Cloud: the span
+    /// list, the count and the summaries refuse it, naming the key and not
+    /// the value. Before, the value (an email here) was sent to Temps Cloud.
+    #[tokio::test]
+    async fn an_attribute_filter_outside_the_allowlist_is_never_sent_to_cloud() {
+        let (routed, cloud, now) = cloud_served_with_allowlist(3, &[]);
+        let query = TraceQuery {
+            project_id: 7,
+            attributes: Some(std::collections::BTreeMap::from([(
+                "user.email".to_string(),
+                "someone@example.test".to_string(),
+            )])),
+            start_time: Some(now - chrono::Duration::hours(1)),
+            end_time: Some(now),
+            ..Default::default()
+        };
+        assert_every_trace_read_refuses(
+            &routed,
+            &cloud,
+            query,
+            CloudUnsupportedTraceFilter::Attribute {
+                key: "user.email".into(),
+            },
+        )
+        .await;
+        let message = OtelError::TraceFilterUnavailableInCloud {
+            project_id: 7,
+            filter: CloudUnsupportedTraceFilter::Attribute {
+                key: "user.email".into(),
+            },
+        }
+        .to_string();
+        assert!(message.contains("attribute `user.email`"), "{message}");
+        assert!(message.contains("allowlist"), "{message}");
+    }
+
+    /// A request path counts as its attribute key: a path (which can hold a
+    /// customer ID) is not sent to Cloud unless the key is allowlisted.
+    #[tokio::test]
+    async fn a_request_path_filter_outside_the_allowlist_is_never_sent_to_cloud() {
+        let (routed, cloud, now) = cloud_served_with_allowlist(3, &["http.route"]);
+        let query = TraceQuery {
+            project_id: 7,
+            attribute_path: Some(crate::types::AttributePath {
+                key: "url.path".into(),
+                path: "/customers/4821/invoices".into(),
+            }),
+            start_time: Some(now - chrono::Duration::hours(1)),
+            end_time: Some(now),
+            ..Default::default()
+        };
+        assert_every_trace_read_refuses(
+            &routed,
+            &cloud,
+            query,
+            CloudUnsupportedTraceFilter::RequestPath {
+                key: "url.path".into(),
+            },
+        )
+        .await;
+    }
+
+    /// An allowlisted key is filtered by Cloud as before.
+    #[tokio::test]
+    async fn an_allowlisted_attribute_filter_still_reads_from_cloud() {
+        let (routed, cloud, now) = cloud_served_with_allowlist(3, &["http.route", "url.path"]);
+        let query = TraceQuery {
+            project_id: 7,
+            attributes: Some(std::collections::BTreeMap::from([(
+                "http.route".to_string(),
+                "/cart".to_string(),
+            )])),
+            attribute_path: Some(crate::types::AttributePath {
+                key: "url.path".into(),
+                path: "/cart".into(),
+            }),
+            start_time: Some(now - chrono::Duration::hours(1)),
+            end_time: Some(now),
+            ..Default::default()
+        };
+        routed.query_spans(query.clone()).await.expect("span list");
+        routed.count_traces(query.clone()).await.expect("count");
+        routed
+            .query_trace_summaries(query)
+            .await
+            .expect("summaries");
+        assert_eq!(cloud.query_spans.load(Ordering::SeqCst), 1);
+        assert_eq!(cloud.count_traces.load(Ordering::SeqCst), 1);
+        assert_eq!(cloud.trace_summaries.load(Ordering::SeqCst), 1);
+    }
+
+    /// A page's backend breakdown on a Cloud-primary project whose
+    /// allowlist lacks `http.target` still answers: the local vitals, and
+    /// the requests the allowlisted key finds. The refused key sends nothing
+    /// to Cloud and finds nothing, as Cloud holds no such attribute; before,
+    /// its refusal failed the whole breakdown, vitals included.
+    #[tokio::test]
+    async fn a_page_breakdown_skips_a_key_cloud_may_not_be_sent() {
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        let (routed, cloud, now) = cloud_served_with_allowlist(2, &["url.path"]);
+        let vitals = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![BTreeMap::from([
+                    ("page_loads", Value::from(12_i64)),
+                    ("ttfb", Value::from(Some(400.0_f64))),
+                    ("fcp", Value::from(None::<f64>)),
+                    ("lcp", Value::from(None::<f64>)),
+                    ("inp", Value::from(None::<f64>)),
+                ])]])
+                .into_connection(),
+        );
+        let service = crate::services::OperationTrendService::new(vitals, Arc::new(routed));
+        let page = service
+            .page_backend(7, "/customers/4821", now - chrono::Duration::hours(1), now)
+            .await
+            .expect("the breakdown answers");
+        assert_eq!(page.vitals.page_loads, 12);
+        assert_eq!(page.requests, 0);
+        assert_eq!(
+            cloud.query_spans.load(Ordering::SeqCst),
+            1,
+            "only the allowlisted key is asked of Cloud"
+        );
+    }
+
+    /// A project lowered back to `metered` keeps its stored allowlist, but a
+    /// historical Cloud window's page breakdown must send Cloud no path at
+    /// all: the allowlist is consent only at `queryable`. Both keys are
+    /// reported as not looked up, and the local vitals still answer.
+    #[tokio::test]
+    async fn a_page_breakdown_sends_no_path_to_cloud_after_a_downgrade_to_metered() {
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        let (routed, cloud, now) = cloud_served_with_policy(
+            2,
+            CloudTelemetryFidelity::Metered,
+            &["url.path", "http.target"],
+        );
+        let vitals = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![BTreeMap::from([
+                    ("page_loads", Value::from(12_i64)),
+                    ("ttfb", Value::from(Some(400.0_f64))),
+                    ("fcp", Value::from(None::<f64>)),
+                    ("lcp", Value::from(None::<f64>)),
+                    ("inp", Value::from(None::<f64>)),
+                ])]])
+                .into_connection(),
+        );
+        let service = crate::services::OperationTrendService::new(vitals, Arc::new(routed));
+        let page = service
+            .page_backend(7, "/customers/4821", now - chrono::Duration::hours(1), now)
+            .await
+            .expect("the breakdown answers");
+        assert_eq!(page.vitals.page_loads, 12);
+        assert_eq!(
+            cloud.query_spans.load(Ordering::SeqCst),
+            0,
+            "no path filter reaches Cloud once fidelity is metered"
+        );
+        assert_eq!(page.unavailable_path_keys, vec!["url.path", "http.target"]);
+    }
+
+    /// A routed store whose database answers one allowlist lookup with
+    /// project 7's `allowlist`.
+    fn global_routed(allowlist: &[&str]) -> (CloudRoutedOtelStorage, Arc<CountingCloudSource>) {
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        let allowlist: Vec<String> = allowlist.iter().map(|key| key.to_string()).collect();
+        let db = MockDatabase::new(DatabaseBackend::Postgres).append_query_results([vec![
+            BTreeMap::from([
+                ("id", Value::Int(Some(7))),
+                (
+                    "cloud_telemetry_fidelity",
+                    Value::from(CloudTelemetryFidelity::Queryable.to_string()),
+                ),
+                (
+                    "cloud_telemetry_attribute_allowlist",
+                    Value::from(allowlist),
+                ),
+            ]),
+        ]]);
+        let cloud = Arc::new(CountingCloudSource::default());
+        let routed = CloudRoutedOtelStorage::new(
+            Arc::new(crate::test_support::MockOtelStorage::default()),
+            cloud.clone(),
+            Arc::new(TelemetryWriteModeService::new(Arc::new(
+                db.into_connection(),
+            ))),
+        );
+        (routed, cloud)
+    }
+
+    fn global_cloud_query(summaries: bool) -> super::super::global_traces::GlobalTraceQuery {
+        let to = chrono::Utc::now();
+        super::super::global_traces::GlobalTraceQuery {
+            filter: TraceQuery {
+                limit: Some(20),
+                ..Default::default()
+            },
+            scopes: vec![super::super::global_traces::TraceReadScope {
+                project_id: 7,
+                from: to - chrono::Duration::hours(1),
+                to,
+                cloud: true,
+                window_clamped_at: None,
+            }],
+            summaries,
+            use_preaggregated_summaries: false,
+            lifetime_candidate_total: None,
+            source_offset: 0,
+        }
+    }
+
+    /// The global trace and span lists refuse an attribute filter outside a
+    /// Cloud-served project's allowlist before asking Cloud.
+    #[tokio::test]
+    async fn a_global_attribute_filter_outside_the_allowlist_is_never_sent_to_cloud() {
+        let (routed, cloud) = global_routed(&[]);
+        let mut query = global_cloud_query(true);
+        query.filter.attributes = Some(std::collections::BTreeMap::from([(
+            "user.email".to_string(),
+            "someone@example.test".to_string(),
+        )]));
+        let Err(error) = routed.global_trace_page(query).await else {
+            panic!("an attribute filter outside the allowlist must be refused");
+        };
+        assert!(
+            matches!(
+                &error,
+                OtelError::TraceFilterUnavailableInCloud {
+                    project_id: 7,
+                    filter: CloudUnsupportedTraceFilter::Attribute { key },
+                } if key == "user.email"
+            ),
+            "{error:?}"
+        );
+        assert!(!error.to_string().contains("someone@example.test"));
+        assert_eq!(cloud.global_streams.load(Ordering::SeqCst), 0);
+    }
+
+    /// A global span read from Cloud returns each span's attributes, limited
+    /// to the project's allowlist as it is now. Before, every Cloud span came
+    /// back with no attributes, even the one the list was filtered by.
+    #[tokio::test]
+    async fn global_cloud_spans_carry_their_allowlisted_attributes() {
+        let (routed, cloud) = global_routed(&["http.route"]);
+        cloud
+            .global_rows
+            .lock()
+            .unwrap()
+            .push(super::super::global_traces::GlobalTraceRow {
+                project_id: 7,
+                trace_id: "trace-a".into(),
+                span_id: "span-a".into(),
+                parent_span_id: String::new(),
+                name: "GET /cart".into(),
+                service_name: "api".into(),
+                environment: String::new(),
+                kind: "SERVER".into(),
+                status: "OK".into(),
+                start_ms: 1_700_000_000_000,
+                duration: 3.0,
+                span_count: 1,
+                error_count: 0,
+                attributes: r#"{"http.route":"/cart","tier":"withdrawn"}"#.into(),
+                events: "[]".into(),
+                status_message: String::new(),
+            });
+        let mut query = global_cloud_query(false);
+        query.filter.attributes = Some(std::collections::BTreeMap::from([(
+            "http.route".to_string(),
+            "/cart".to_string(),
+        )]));
+        let page = routed.global_trace_page(query).await.expect("span page");
+        let span = page
+            .data
+            .into_iter()
+            .next()
+            .expect("one span")
+            .span()
+            .expect("decodes");
+        assert_eq!(
+            span.attributes,
+            std::collections::BTreeMap::from([("http.route".to_string(), "/cart".to_string())]),
+            "the filtered attribute is shown, the withdrawn key is not"
+        );
+    }
+
+    /// Project 1, the environment's project, moved its spans from Cloud back
+    /// to this instance half an hour ago; project 2 stays on Cloud. A report
+    /// on the last hour of that environment would be local-only stats for
+    /// half of it, labelled as the whole hour, so it is refused.
+    #[tokio::test]
+    async fn an_environment_report_across_its_project_cutover_is_refused() {
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        use temps_entities::project_telemetry_write_intervals::{
+            Model, TelemetrySignalGroup, TelemetryWriteIntervalReason,
+        };
+        let now = chrono::Utc::now();
+        let cutover = now - chrono::Duration::minutes(30);
+        let interval = |id: i64, project_id: i32, mode, from, to| Model {
+            id,
+            project_id,
+            signal_group: TelemetrySignalGroup::Spans,
+            mode,
+            effective_from: from,
+            effective_to: to,
+            reason: TelemetryWriteIntervalReason::Operator,
+        };
+        let project = |id: i32| {
+            BTreeMap::from([
+                ("id", Value::Int(Some(id))),
+                (
+                    "name",
+                    Value::String(Some(Box::new(format!("project-{id}")))),
+                ),
+                (
+                    "slug",
+                    Value::String(Some(Box::new(format!("project-{id}")))),
+                ),
+            ])
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![BTreeMap::from([("project_id", Value::Int(Some(1)))])]])
+            .append_query_results([vec![project(1), project(2)]])
+            .append_query_results([vec![
+                interval(
+                    1,
+                    1,
+                    CloudTelemetryWriteMode::Cloud,
+                    now - chrono::Duration::days(30),
+                    Some(cutover),
+                ),
+                interval(2, 1, CloudTelemetryWriteMode::Local, cutover, None),
+                interval(
+                    3,
+                    2,
+                    CloudTelemetryWriteMode::Cloud,
+                    now - chrono::Duration::days(30),
+                    None,
+                ),
+            ]]);
+        let cloud = Arc::new(CountingCloudSource::default());
+        let local = Arc::new(crate::test_support::MockOtelStorage::default());
+        let routed = CloudRoutedOtelStorage::new(
+            local.clone(),
+            cloud.clone(),
+            Arc::new(TelemetryWriteModeService::new(Arc::new(
+                db.into_connection(),
+            ))),
+        );
+        let query = span_stats_query(vec![1, 2], Some(5));
+        local.spans.lock().unwrap().push(stats_span(
+            1,
+            "checkout",
+            query.start_time + chrono::Duration::minutes(25),
+        ));
+        let error = routed
+            .query_span_stats(query)
+            .await
+            .expect_err("a report across the cutover is refused");
+        let message = error.to_string();
+        assert!(message.contains("project 1"), "{message}");
+        assert!(message.contains("moved its spans"), "{message}");
+        assert_eq!(cloud.span_stats.load(Ordering::SeqCst), 0);
     }
 
     // ── Metric routing (ADR-043 §3) ───────────────────────────────────────

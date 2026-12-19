@@ -12897,6 +12897,7 @@ Query log records with optional filters
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--project-id <n>` | Project ID [required] | - | No |
+| `--environment-id <n>` | Filter by environment ID | - | No |
 | `--severity <value>` | Filter by severity (TRACE, DEBUG, INFO, WARN, ERROR, FATAL) | - | No |
 | `--service-name <value>` | Filter by service name | - | No |
 | `--search <value>` | Full-text search in log body (ILIKE) | - | No |
@@ -28035,6 +28036,7 @@ Access vaults, the services they hold and their sessions
 - `get-service` - Get access service general
 - `update-service` - Update access service general
 - `sessions` - Sessions commands
+- `access-log` - List requests sandboxes made with vault credentials, newest first (instance admins; sandboxes on worker nodes are not logged yet)
 - `list` - List access vaults general
 - `create` - Create access vault general
 - `delete` - Delete access vault general
@@ -28211,6 +28213,24 @@ Create access session general
 | `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault access-log`
+
+List requests sandboxes made with vault credentials, newest first (instance admins; sandboxes on worker nodes are not logged yet)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--vault-id <value>` | Only this vault's requests | - | No |
+| `--sandbox-id <value>` | Only this sandbox's requests, by its public ID | - | No |
+| `--consumer-id <value>` | Only this consumer's requests, e.g. consumer_sandbox_42 | - | No |
+| `--outcome <value>` | success, denied or failure | - | No |
+| `--since <value>` | From this time, ISO 8601 (e.g. 2026-12-17T00:00:00Z) | - | No |
+| `--until <value>` | Before this time, ISO 8601 | - | No |
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Query parameter page_size | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `vault list`

@@ -999,6 +999,11 @@ impl ClickHouseLineIndex {
     /// own TTL (one day longer than the lines', see `set_retention_days`), so
     /// it keeps masking those rows until they are dropped.
     async fn reclaim_pass(&self) -> Result<u64, LogAggregatorError> {
+        // Only tombstones that existed when the pass started are cleared:
+        // one written meanwhile masks rows that landed after this pass
+        // deleted the chunk's rows (a late reindex write), and its chunk-day
+        // entry may have gone in the same pass's delete.
+        let started = Utc::now();
         let client = self.read_client()?;
         let days: Vec<ReclaimDayRow> = client
             .query(&format!(
@@ -1048,7 +1053,7 @@ impl ClickHouseLineIndex {
         let reclaimed_seqs: Vec<u64> = reclaimed_seqs.into_iter().collect();
         for seqs in reclaimed_seqs.chunks(RECLAIM_SEQS_PER_STATEMENT) {
             client
-                .query(&clear_reclaimed_tombstones_sql(seqs))
+                .query(&clear_reclaimed_tombstones_sql(seqs, started))
                 .execute()
                 .await
                 .map_err(ch_err)?;
@@ -1327,13 +1332,16 @@ fn parse_partition_day(day: &str) -> Result<chrono::NaiveDate, LogAggregatorErro
 }
 
 /// `1,2,3` for an `IN (...)` list of numeric seqs.
-/// Drop the tombstones of `seqs` (all reclaimed by this pass) that no longer
-/// have any `(chunk, day)` entry left.
-fn clear_reclaimed_tombstones_sql(seqs: &[u64]) -> String {
+/// Drop the tombstones of `seqs` (all reclaimed by this pass) written no
+/// later than `pass_started` that no longer have any `(chunk, day)` entry
+/// left.
+fn clear_reclaimed_tombstones_sql(seqs: &[u64], pass_started: DateTime<Utc>) -> String {
     let list = seq_list(seqs);
+    let started_ms = pass_started.timestamp_millis();
     format!(
         "DELETE FROM {LOCAL_FORGOTTEN_CHUNKS_TABLE} \
          WHERE chunk_seq IN ({list}) \
+         AND forgotten_at <= fromUnixTimestamp64Milli({started_ms}) \
          AND chunk_seq NOT IN (SELECT chunk_seq FROM {LOCAL_CHUNK_DAYS_TABLE} \
          WHERE chunk_seq IN ({list}))"
     )
@@ -1638,10 +1646,15 @@ mod tests {
 
     #[test]
     fn clearing_tombstones_is_limited_to_the_reclaimed_seqs() {
-        let sql = clear_reclaimed_tombstones_sql(&[7, 9]);
+        let started = DateTime::from_timestamp_millis(1_766_059_200_123).unwrap();
+        let sql = clear_reclaimed_tombstones_sql(&[7, 9], started);
         assert!(
             sql.starts_with("DELETE FROM log_forgotten_chunks WHERE chunk_seq IN (7,9)"),
             "{sql}"
+        );
+        assert!(
+            sql.contains("AND forgotten_at <= fromUnixTimestamp64Milli(1766059200123)"),
+            "only tombstones the pass found are cleared: {sql}"
         );
         assert!(
             sql.contains("NOT IN (SELECT chunk_seq FROM log_chunk_days WHERE chunk_seq IN (7,9))"),

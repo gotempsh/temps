@@ -757,6 +757,7 @@ async fn assert_batched_session_query_budget(
             name: bundle.name.clone(),
             ttl_seconds: Some(bundle.ttl_seconds),
             recovered: false,
+            services_known: true,
             recorded_at: Utc::now(),
         };
         let revision_services: Vec<_> = selected

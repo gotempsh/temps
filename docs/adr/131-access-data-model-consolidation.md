@@ -132,13 +132,97 @@ only: no existing table is altered and no existing row is rewritten.
   - a trigger records every later version.
 - `access_bundle_revisions` and `access_bundle_revision_services`:
   - each bundle's current version;
-  - plus older versions recovered from the sessions approved for them (the
-    session's bundle name, and its grants' services), marked `recovered`;
+  - plus older versions recovered from the sessions approved for them,
+    marked `recovered`: per version, the earliest session whose grants all
+    still exist gives the name, vault, date and services (its grants'
+    services). When no session of that version still has all its grants, the
+    earliest session gives the name, vault and date, and the revision is
+    marked `services_known = false` with no services, rather than a service
+    set missing the grants that are gone;
   - a trigger records every later version.
 - `access_vault_services`:
   - current membership as rows, kept in step with `service_ids` by a
     trigger;
   - `added_at` is unknown for members older than the table.
+
+The migration only creates the tables and the triggers, plus a cursor
+(`access_foundation_backfill`) for the copy of what predates it. The copy runs
+after the migration commits, in committed batches of 1,000 parent rows
+(`temps_migrations::access_foundation_backfill`), and an interrupted run
+resumes where it stopped. Each batch locks its parent rows, which takes a
+`ROW SHARE` lock on their tables for that batch's transaction: it holds off
+only `EXCLUSIVE` and `ACCESS EXCLUSIVE` locks (such as the downgrade's), for
+at most one batch. `temps serve` runs it
+detached and gated by the self-update handoff; `temps migrate` runs it after
+the other maintenance and, on Ctrl+C, lets the batch under way finish. It
+cannot run inside the migration: `temps serve` usually applies every pending
+migration in one Sea-ORM transaction, so a copy in the migration holds that
+migration's locks until the whole upgrade commits. (With progress, or with
+migrations from another build in the ledger, migrations are applied and
+committed one at a time, below; the copy would still hold its own
+migration's locks for its whole run.) The first version did
+that, holding `ACCESS EXCLUSIVE` locks on sandboxes, services, bundles and
+vaults for the whole copy, and rebuilt each recovered bundle revision with a
+lookup of its own over the sessions. On PostgreSQL 18, with 100,000 sessions
+and 2,500 recovered bundle revisions, that was 12.7 s of blocked reads and
+writes, and the downgrade's checks another 13 s. Now the migration takes
+about 10 ms and holds writes only (`SHARE ROW EXCLUSIVE`, the mode
+`CREATE TRIGGER` and a new foreign key need; reads are never held), and the
+copy takes about 0.5 s in batches that hold their parent rows and a
+`ROW SHARE` table lock for one batch each. Recovered
+revisions are found with one pass over a batch's grants or sessions
+(`DISTINCT ON`), shared with the downgrade's checks, which take about 0.5 s
+on the same data.
+
+The result does not depend on when the copy reaches a row. Each insert skips
+a row already there. A batch reads its parent rows `NOWAIT` (sandboxes in
+`KEY SHARE` mode, the rest in `SHARE` mode), so it reads each row as it now
+is, no edit lands between that read and its commit, and it never waits for a
+writer while holding rows: a batch that meets a write in progress fails at
+once and is retried. The triggers record what the copy would have: the first
+version change of a service or bundle since the upgrade also records the
+version it replaces (with its lifetime and date), and a vault edit keeps the
+members it already had as members of unknown age. A NULL element of a
+`service_ids` array is no member: the copy, the triggers and the downgrade's
+checks skip it. Nothing reads the new tables until phase 2, which completes
+the copy before relying on it: the copy is complete exactly when
+`access_foundation_backfill` has no row. A `temps migrate` whose copy fails
+reports it as deferred (a `maintenance_backfill_deferred` event in JSON
+output) instead of complete, and leaves it to `temps serve`; the
+previous binary, if restored, keeps the triggers but has no copy to resume.
+
+A deletion does not depend on the copy's timing either. A recovered
+revision is rebuilt from grants and sessions, which a sandbox deletion
+cascades away. So, while the copy is unfinished, each statement that
+deletes grants or sessions copies the deleted rows (its transition table)
+into `access_foundation_deleted_grants` or `access_foundation_deleted_sessions`,
+and the copy rebuilds from the current rows and these together: what it
+recovers is what it would have recovered before the deletion. That is one
+insert per deleting statement and no lookups. The copy empties both tables
+when it finishes; from then on, a deletion costs one read of the empty
+cursor table. The trigger reads the cursor without locking it, so a
+deletion never waits for a batch: a deletion and the rows it keeps become
+visible together, so a batch sees each deleted row exactly once. A deletion
+that raced the last batch can leave kept rows behind; the next run, finding
+no cursor, empties them. While the copy is unfinished, `down` refuses when
+they hold rows, since an upgrade would rebuild without them.
+
+Accepted limit of copying after the upgrade:
+- A schema downgrade drops the triggers. A versioned service or bundle edit
+  made before upgrading again leaves the version it replaced recoverable
+  only from a surviving grant or session, without its lifetime, or not at
+  all. Deleting a sandbox, vault or project then cascades away grants and
+  sessions that recovered revisions were rebuilt from, without any edit.
+  `down` cannot refuse what happens after it returns. So an operator who
+  downgrades the schema makes no access service, bundle or vault edits and
+  deletes no sandbox, vault or project until the upgrade is applied again
+  and the copy has finished.
+  Rolling back the binary only keeps the schema and its triggers. The
+  previous binary does not run the copy, so an unfinished copy waits; in the
+  meantime the triggers record every versioned edit and keep every deleted
+  grant and session for it, and the copy resumes when a binary with it
+  starts again, with the result it would have had before the rollback. The
+  kept rows grow only with the deletions made in the meantime.
 
 A change that does not move the version number only happens through manual
 SQL and test fixtures: the service code bumps the version on every edit.
@@ -149,36 +233,54 @@ gives a current version, so a downgrade and upgrade rebuild it. The one
 exception is a later save that changes nothing a revision records: it
 moves only `updated_at`, and a rebuilt
 current revision takes that later date. Refusing the downgrade for it would
-refuse nearly every downgrade for a date nothing reads yet. `down` refuses when
-`up` could not rebuild what it would drop: a revision or a vault membership
-recorded since the upgrade (a membership's `added_at` cannot be rebuilt); a
-recovered revision whose source grant or session has gone (a sandbox
-deletion cascades its grants away) or changed, including when a later one
-with the same content remains, which would rebuild it with a later date; or a vault whose membership
-rows no longer match its `service_ids`. It locks the tables its checks read
-against writes first, so nothing changes between a check and the drop. It
-locks every table it reads, alters or drops in the strongest mode any step
-needs (`ACCESS EXCLUSIVE`), all at once or not at all, retrying for up to 30
-seconds, so it never waits holding one and cannot deadlock with a write
-under way, even one that locked a row before writing it. `up` does the
-same before its first step, because it runs while the previous binary
-still serves and dropping a trigger takes its table in `ACCESS EXCLUSIVE`
-mode. `temps serve` usually applies every pending migration in one
-transaction, so each migration of this series also takes, with its own,
-the relations the series' later migrations in the same binary alter:
-otherwise a request of the previous binary holding one of those and
-waiting on one already taken would make the later migration give up and
-roll the whole upgrade back. A binary that carries only this migration
-takes only its own. `temps migrate` with progress, and `temps serve` on a
-database that also carries migrations from another build, apply and
-commit one migration at a time instead: there the extra locks are only
-held until that migration commits, and a later migration that fails
-leaves the earlier ones applied. Its stamp sorts
-after every migration on `main`: Sea-ORM rolls back in registry order, so a
-one-step rollback must find it last. `scripts/check_migration_order.py`
-checks that for every pull request into `main` against `main` as it is
-then, and again on a push to `main` against the commit before it, and
-`rollback_order_tests` upgrades from `main`'s schema, rolls back one step
+refuse nearly every downgrade for a date nothing reads yet.
+
+`down` refuses when `up` and the copy could not rebuild what it would drop:
+- a revision or a vault membership recorded since the upgrade (a
+  membership's `added_at` cannot be rebuilt);
+- a current version's revision that no longer matches its row: the policy or
+  lifetime of a service, or the name, vault, lifetime or full service set of
+  a bundle. The triggers keep them equal, so this takes a write that bypassed
+  them (a restore, replication with triggers off), and a rebuild would
+  replace the revision with the row;
+- a recovered revision that the same rule would now rebuild differently: its
+  source grant or session has gone (a sandbox deletion cascades its grants
+  away) or changed, a later one with the same content remains, which would
+  rebuild it with a later date, or a session that was complete has lost a
+  grant;
+- a vault whose membership rows no longer match its `service_ids`.
+
+A downgrade before the copy finished is allowed: what is not copied yet is
+not lost. `down` locks the tables its checks read against writes first, so
+nothing changes between a check and the drop. It locks every table it reads,
+alters or drops in the strongest mode any step needs (`ACCESS EXCLUSIVE`),
+all at once or not at all, retrying for up to 30 seconds, so it never waits
+holding one and cannot deadlock with a write under way, even one that locked
+a row before writing it. `up` does the same with its own mode before its
+first step, because it runs while the previous binary still serves; it
+creates a missing trigger rather than dropping and recreating it, since
+`DROP TRIGGER` takes its table in `ACCESS EXCLUSIVE` mode. `temps serve`
+usually applies every pending migration in one transaction, so each
+migration of this series also takes, with its own, the relations the
+series' later migrations in the same binary alter (in `ACCESS EXCLUSIVE`
+mode, which their `ALTER TABLE`s need): otherwise a request of the previous
+binary holding one of those and waiting on one already taken would make the
+later migration give up and roll the whole upgrade back. A binary that
+carries only this migration takes only its own. `temps migrate` with
+progress, and `temps serve` on a database that also carries migrations from
+another build, apply and commit one migration at a time instead: there the
+extra locks are only held until that migration commits, and a later
+migration that fails leaves the earlier ones applied.
+
+Its stamp sorts after every migration on `main`: Sea-ORM rolls back in
+registry order (file names, with `order_exceptions.txt` applied), so a
+rollback must find this series' migrations after all of `main`'s.
+`scripts/check_migration_order.py` works out `main`'s order and this
+change's, each from its own files and exceptions, and requires `main`'s to
+be a prefix of this change's. It runs for every pull request into `main`
+against `main` as it is then, and again on a push to `main` against the
+commit before it. `rollback_order_tests` checks the same prefix against the
+generated registry, and upgrades from `main`'s schema, rolls back one step
 and checks what was reverted. The push check is not a guarantee: a queued
 run on `main` can be dropped when another merge arrives, and then nothing
 compares the two merges; only merging branches that are up to date with
@@ -207,15 +309,22 @@ compares the two merges; only merging branches that are up to date with
     already have a `consumer_id` column (the sandbox's public ID, read by the
     previous binary), hence the longer name on both tables. A trigger fills
     it for rows the previous binary writes. Existing rows are filled after
-    the migration in committed batches, by `temps migrate` and at startup;
+    the migration in committed batches, by `temps migrate` and at startup,
+    once phase 1's copy is complete (its cursor row is gone), since that
+    copy creates the consumer rows the references point at;
     until then readers derive it from `sandbox_id`.
   - The revision references are composite foreign keys on the columns the
     rows already have: `(service_id, service_version)` to
     `access_service_revisions` and `(bundle_id, bundle_version)` to
     `access_bundle_revisions`. No new columns are needed, and the previous
-    binary writes them unchanged. Phase 1 recorded a revision for every
-    version in use, so they hold for all history; they are added `NOT VALID`
-    and validated by the post-migration maintenance.
+    binary writes them unchanged. Phase 1's copy records a revision for
+    every version in use, so once it is complete they hold for all history;
+    they are added `NOT VALID` and validated after the migration, in one
+    step with the consumer fill: copy, then fill, then validate, each once
+    the one before is complete (`run_access_data_model_backfill_until`, run
+    by `temps migrate` and detached at startup). Validating them with the
+    other post-migration maintenance, as first written, could run before
+    the copy finished and fail on rows it had not reached.
   - `access_grants.session_id` is left to phase 3, with the arrays.
 - `sandbox_service_grants` is renamed to `access_grants` and
   `sandbox_access_services` to `access_services`. A writable view keeps the
@@ -244,9 +353,9 @@ compares the two merges; only merging branches that are up to date with
   phase 1's, so an approval writing a session and then its grants, or a
   writer that locked an API key first, cannot deadlock with it.
   The table has a row per sandbox, so its new foreign key and checks are
-  added `NOT VALID`: every write is checked from the migration on, and the
-  post-migration maintenance validates them against existing rows and
-  builds the `api_key_id` index concurrently. The column needs no unique
+  added `NOT VALID`: every write is checked from the migration on; the
+  same post-copy step validates them against existing rows, and the
+  post-migration maintenance builds the `api_key_id` index concurrently. The column needs no unique
   index: the consumer ID, the primary key, is derived from it.
 
 **Phase 3: arrays become derived.**
@@ -289,22 +398,37 @@ compares the two merges; only merging branches that are up to date with
   keeping them in step. Writes to vaults, bundles and services do slightly
   more work.
 - Revisions recovered from grants and sessions are best effort: their
-  lifetimes are unknown. A version no grant or session ever used is not
-  recovered at all.
+  lifetimes are unknown, and a bundle version none of whose sessions still
+  has all its grants has unknown services. A version no grant or session
+  ever used is not recovered at all.
+- Until the copy finishes, the new tables hold only what was written since
+  the upgrade; phase 2 waits for it before reading them.
 - Four migrations, each with a guarded downgrade, are more work than one
   rewrite. A rewrite would break the downgrade guarantee ADR-103 makes.
 
 ## Required verification
 
-- **Phase 1** (in the migration's test, against a real database):
-  - existing sandboxes, services, bundles, sessions, grants and vaults are
-    mirrored, including the recovered revisions;
+- **Phase 1** (in the migration's and the copy's tests, against a real
+  database):
+  - the migration copies nothing and holds no reads; existing sandboxes,
+    services, bundles, sessions, grants and vaults are mirrored by the copy,
+    including the recovered revisions;
+  - batches of any size, and a copy stopped part way and resumed, give the
+    same rows as one batch per table on a larger fixture; a batch that meets
+    a write fails at once and the next run completes;
+  - a row edited before the copy reaches it ends as if the copy ran first,
+    and so does a sandbox deleted (with its grants and sessions) before the
+    copy starts or part way through the bundles; `down` refuses until the
+    copy has used the deleted rows, and they are gone once it finishes;
+  - a recovered bundle revision comes from the earliest session with all
+    its grants, or has unknown services when none has them;
   - `down` and `up` again give the same result while nothing has been
-    recorded;
+    recorded, and `down` is allowed before the copy finishes;
   - new and deleted sandboxes, and versioned edits to services, bundles and
     vaults, are kept in step;
   - a same-version change amends its revision;
-  - `down` refuses once history or a membership was recorded, and when a
+  - `down` refuses once history or a membership was recorded, when a current
+    version's revision no longer matches its service or bundle, and when a
     recovered revision's source grant or session is gone or a vault's
     membership rows disagree with its array;
   - a sandbox deletion that commits while `down` runs is seen by its checks;

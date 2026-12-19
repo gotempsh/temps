@@ -458,6 +458,18 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
         let unfilled = "SELECT id FROM access_grants WHERE access_consumer_id IS NULL \
              UNION ALL SELECT id FROM access_sessions WHERE access_consumer_id IS NULL ORDER BY 1";
         assert_eq!(strings(&db, unfilled).await.len(), 4);
+        // Nothing is filled while the foundation copy is still under way: the
+        // consumers the references point at may not all exist yet.
+        assert!(crate::access_foundation_copy_pending(&db).await.unwrap());
+        let waiting = crate::access_consumer_backfill::backfill_in_batches(&db, 1, &|| false)
+            .await
+            .unwrap();
+        assert!(waiting.foundation_pending, "{waiting:?}");
+        assert_eq!((waiting.batches, waiting.sessions, waiting.grants), (0, 0, 0));
+        assert_eq!(strings(&db, unfilled).await.len(), 4);
+        let copied = crate::backfill_access_foundation(&db).await.unwrap();
+        assert!(copied.complete, "{copied:?}");
+        assert!(!crate::access_foundation_copy_pending(&db).await.unwrap());
         // Asked to stop after one batch, it commits that batch and returns
         // before starting another.
         let checks = std::sync::atomic::AtomicUsize::new(0);

@@ -15,6 +15,10 @@
 //! maintenance), so a run after the backfill finished reads one empty index
 //! per table and stops.
 //!
+//! It starts only once the foundation copy is complete (its cursor row is
+//! gone), since that copy creates the consumer rows the references point at;
+//! until then a run does nothing and reports `foundation_pending`.
+//!
 //! Until a row is filled, readers derive its consumer from `sandbox_id`, so
 //! nothing waits for this to finish.
 
@@ -36,6 +40,9 @@ pub struct AccessConsumerBackfillSummary {
     pub grants: i64,
     /// The run stopped early because its caller asked it to, between batches.
     pub stopped: bool,
+    /// The run did nothing because the foundation copy is still under way:
+    /// the consumers the references point at may not all exist yet.
+    pub foundation_pending: bool,
 }
 
 /// The two tables, each with the statement that fills one batch after a key.
@@ -98,6 +105,12 @@ pub(crate) async fn backfill_in_batches(
 ) -> Result<AccessConsumerBackfillSummary, DbErr> {
     let mut summary = AccessConsumerBackfillSummary::default();
     if !references_present(db).await? {
+        return Ok(summary);
+    }
+    // A sandbox's consumer row is created by the foundation copy, so filling
+    // a reference to one not copied yet would break its foreign key.
+    if crate::access_foundation_copy_pending(db).await? {
+        summary.foundation_pending = true;
         return Ok(summary);
     }
     for (table, sql) in TABLES {

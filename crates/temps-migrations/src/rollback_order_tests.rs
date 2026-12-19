@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! A one-step rollback after upgrading from `main` reverts the newest
-//! migration this branch adds, and nothing `main` has.
+//! migration this branch adds, and nothing `main` has; and `main`'s whole
+//! migration order is a prefix of this branch's, so every rollback reverts
+//! this branch's migrations before any of `main`'s.
 //!
 //! Sea-ORM rolls back in `Migrator::migrations()` order, not in the order a
 //! database applied its migrations. A new migration whose stamp sorts before
@@ -62,6 +64,102 @@ fn migrations_on_main() -> Option<BTreeSet<String>> {
     // An empty listing means the path or the ref was not what we expected,
     // not that main has no migrations.
     (!names.is_empty()).then_some(names)
+}
+
+/// `main`'s migration order: its migration files with its own
+/// `order_exceptions.txt` applied, as its `build.rs` would generate it.
+fn order_on_main(on_main: BTreeSet<String>) -> Vec<String> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/migration");
+    let exceptions = git(
+        &directory,
+        &[
+            "show",
+            &format!(
+                "origin/main:crates/temps-migrations/src/migration/{}",
+                crate::migration_order::EXCEPTIONS_FILE
+            ),
+        ],
+    )
+    .unwrap_or_default();
+    let placements = crate::migration_order::parse_exceptions(&exceptions)
+        .unwrap_or_else(|error| panic!("origin/main's order exceptions do not parse: {error}"));
+    crate::migration_order::order(on_main.into_iter().collect(), &placements)
+        .unwrap_or_else(|error| panic!("origin/main's migration order cannot be built: {error}"))
+}
+
+/// A migration this branch adds that runs between two of `main`'s is applied
+/// last on an installation upgrading from `main`, yet a rollback of two or
+/// more steps reverts the `main` one after it first. Checked on the whole
+/// order, not only the newest migration, with each side's exceptions. A
+/// branch behind `main` lacks `main`'s newest migrations: only the ones it
+/// has are compared, and they must be `main`'s first ones, in its order,
+/// ahead of every migration the branch adds.
+#[test]
+fn main_s_migration_order_is_a_prefix_of_this_one() {
+    let Some(on_main) = migrations_on_main() else {
+        eprintln!(
+            "Skipping the migration order prefix check: git cannot list origin/main's migrations"
+        );
+        return;
+    };
+    let main_order = order_on_main(on_main.clone());
+    let order: Vec<String> = Migrator::migrations()
+        .iter()
+        .map(|migration| migration.name().to_string())
+        .collect();
+    if let Some(position) = misplaced(&main_order, &on_main, &order) {
+        panic!(
+            "migration {position} is {} here but {} on origin/main: every migration this \
+             branch adds must run after all of main's, so give it a stamp later than main's \
+             newest and no order exception",
+            order[position],
+            main_order.get(position).map_or("nothing", String::as_str)
+        );
+    }
+}
+
+/// The first position of `order` that breaks the rule in
+/// [`main_s_migration_order_is_a_prefix_of_this_one`], if any.
+fn misplaced(main_order: &[String], on_main: &BTreeSet<String>, order: &[String]) -> Option<usize> {
+    let shared = order.iter().filter(|name| on_main.contains(*name)).count();
+    order
+        .iter()
+        .take(shared)
+        .zip(main_order.iter().take(shared))
+        .position(|(here, on_main)| here != on_main)
+}
+
+#[test]
+fn a_branch_behind_main_is_not_misplaced_but_an_interleaved_migration_is() {
+    let names = |list: &[&str]| list.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+    let main_order = names(&["m1", "m2", "m3"]);
+    let on_main: BTreeSet<String> = main_order.iter().cloned().collect();
+    assert_eq!(
+        misplaced(&main_order, &on_main, &names(&["m1", "m2", "m3", "n1"])),
+        None
+    );
+    assert_eq!(
+        misplaced(&main_order, &on_main, &names(&["m1", "m2"])),
+        None,
+        "behind main"
+    );
+    assert_eq!(
+        misplaced(&main_order, &on_main, &names(&["m1", "m2", "n1"])),
+        None
+    );
+    assert_eq!(
+        misplaced(&main_order, &on_main, &names(&["m1", "n1", "m2"])),
+        Some(1)
+    );
+    assert_eq!(
+        misplaced(&main_order, &on_main, &names(&["m2", "m1"])),
+        Some(0)
+    );
+    assert_eq!(
+        misplaced(&main_order, &on_main, &names(&["m1", "m3"])),
+        Some(1),
+        "a gap"
+    );
 }
 
 async fn applied(db: &impl ConnectionTrait) -> Vec<String> {

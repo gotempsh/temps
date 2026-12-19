@@ -24045,17 +24045,16 @@
             ]
           },
           "response_time_ms": {
+            "description": "How long the `http` call took. `0` while `state` is `running`.",
             "format": "int32",
             "type": "integer"
           },
           "state": {
-            "description": "`running | succeeded | failed | skipped` for a `job` or `workflow`\nrun; absent for an `http` call, whose outcome is `status_code`.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "$ref": "#/components/schemas/CronRunState",
+            "description": "Whether the run is still going, and how it ended: read this before\n`status_code`, which an `http` call only has once it is answered."
           },
           "status_code": {
+            "description": "The `http` call's answer status. `0` while `state` is `running` and\nfor a skipped occurrence; set by the gateway for `job` and `workflow`\nruns (200 succeeded, 500 failed).",
             "format": "int32",
             "type": "integer"
           },
@@ -24086,7 +24085,8 @@
           "url",
           "status_code",
           "headers",
-          "response_time_ms"
+          "response_time_ms",
+          "state"
         ],
         "type": "object"
       },
@@ -24431,6 +24431,16 @@
           "consecutive_successes"
         ],
         "type": "object"
+      },
+      "CronRunState": {
+        "description": "Where a cron run is: still going, or how it ended.",
+        "enum": [
+          "running",
+          "succeeded",
+          "failed",
+          "skipped"
+        ],
+        "type": "string"
       },
       "CrossProjectSiblingRef": {
         "description": "A sibling project that shares the same `trace_id`, returned by the\nPhase 1 cross-project banner endpoint.",
@@ -103019,6 +103029,174 @@
         ],
         "type": "object"
       },
+      "VaultAccessEventList": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/VaultAccessEventResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "page",
+          "page_size",
+          "total"
+        ],
+        "type": "object"
+      },
+      "VaultAccessEventResponse": {
+        "description": "One request a sandbox made through the credential proxy. Never carries\nheaders, bodies, query strings or credentials.",
+        "properties": {
+          "action": {
+            "description": "e.g. `proxy.inject`, `proxy.response`, `proxy.deny`, or\n`access_log.dropped` where events could not be recorded.",
+            "type": "string"
+          },
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "consumer_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detail": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Why a request was refused or failed, its request and credential IDs,\nand rate-limit figures.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "duration_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "grant_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "host": {
+            "description": "`host:port` of the upstream.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "method": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "description": "`success`, `denied` or `failure`.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The request path, without its query string.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sandbox_id": {
+            "description": "The sandbox's public ID, when it still exists.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sandbox_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_id": {
+            "description": "The Temps access session the request was granted by.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "The upstream's HTTP status, on `proxy.response`.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "vault_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vault_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "event_id",
+          "at",
+          "action",
+          "outcome",
+          "detail"
+        ],
+        "type": "object"
+      },
       "VaultLinkList": {
         "properties": {
           "items": {
@@ -161295,6 +161473,16 @@
             }
           },
           {
+            "description": "Only this environment's logs: by the log's deployment, or for a log with no deployment (an External project) by its deployment.environment resource attribute matching the environment's name or slug, ignoring case; also the outbound connections the platform records for the environment",
+            "in": "query",
+            "name": "environment_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
             "description": "Filter by severity (TRACE, DEBUG, INFO, WARN, ERROR, FATAL)",
             "in": "query",
             "name": "severity",
@@ -163670,6 +163858,16 @@
             },
             "description": "Missing or invalid API key"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The path's environment or deployment is outside the token's scope, or not where the path says"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -163783,6 +163981,16 @@
             },
             "description": "Missing or invalid API key"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The path's environment or deployment is outside the token's scope, or not where the path says"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -163895,6 +164103,16 @@
               }
             },
             "description": "Missing or invalid API key"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The path's environment or deployment is outside the token's scope, or not where the path says"
           },
           "413": {
             "content": {
@@ -221144,6 +221362,9 @@
           "404": {
             "description": "User not found"
           },
+          "409": {
+            "description": "The user's original email now belongs to another account, or cannot be recovered"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -221608,7 +221829,7 @@
                 }
               }
             },
-            "description": "The project stores no clone URL and its git connection could not look up the project's repository"
+            "description": "The project's git connection could not look up the project's repository"
           }
         },
         "security": [
@@ -224656,6 +224877,125 @@
           "Sandboxes"
         ],
         "x-maturity": "experimental"
+      }
+    },
+    "/vault-access-events": {
+      "get": {
+        "description": "Every request a sandbox on this control plane made through the credential proxy, newest first: what it asked for, whether it was brokered or refused, and what the upstream answered. Headers, bodies, query strings and credentials are never recorded. Requests from sandboxes on worker nodes are not logged yet. Kept for 30 days.",
+        "operationId": "list_vault_access_events",
+        "parameters": [
+          {
+            "description": "Only events that used this vault's credentials.",
+            "in": "query",
+            "name": "vault_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only events from this sandbox (its public ID, as in `/sandboxes/{id}`).",
+            "in": "query",
+            "name": "sandbox_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only events from this consumer (`consumer_sandbox_<id>`).",
+            "in": "query",
+            "name": "consumer_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`success`, `denied` or `failure`.",
+            "in": "query",
+            "name": "outcome",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Events at or after this time (ISO 8601).",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Events before this time (ISO 8601).",
+            "in": "query",
+            "name": "until",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Page number, from 1.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Events per page: 20 by default, at most 100.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VaultAccessEventList"
+                }
+              }
+            },
+            "description": "Access events, newest first"
+          },
+          "400": {
+            "description": "Invalid filter"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Requires an instance administrator"
+          },
+          "500": {
+            "description": "Storage failure"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List requests sandboxes made with vault credentials",
+        "tags": [
+          "Vault"
+        ]
       }
     },
     "/visitors/{visitor_id}/session-replays": {
