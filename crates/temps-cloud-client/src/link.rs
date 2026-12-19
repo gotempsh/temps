@@ -679,9 +679,15 @@ impl CloudLink {
     /// Keep the pending batch of `count` spans for the next attempt and say
     /// why in the mirror's health, so it never reads "all mirrored" while a
     /// batch waits. Spans already dropped stay counted.
+    ///
+    /// Producer batches accepted while this attempt was in flight are moved
+    /// into the spool first, so the stored count includes them (and any
+    /// overflow that move causes is counted as dropped): `health` returns this
+    /// count as stored until something drops.
     fn retain_pending(&self, count: usize, reason: String) -> FlushOutcome {
+        self.drain_incoming();
         let spool = self.spool.lock().unwrap_or_else(|p| p.into_inner());
-        let spooled = spool.len() + count;
+        let spooled = self.incoming_spans.load(Ordering::Relaxed) + spool.len() + count;
         let dropped = spool
             .dropped()
             .saturating_add(self.incoming_dropped.load(Ordering::Relaxed));
@@ -3652,12 +3658,23 @@ mod consent_reprojection_tests {
         let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
             return;
         };
-        link.set_consent_source(Arc::new(StalledConsent::default()));
+        let consent = Arc::new(StalledConsent::default());
+        link.set_consent_source(consent.clone());
         link.record_for_projects(checkout_span());
 
-        let outcome = tokio::time::timeout(CONSENT_READ_TIMEOUT * 5, link.flush())
+        let flush = tokio::spawn({
+            let link = Arc::clone(&link);
+            async move { link.flush().await }
+        });
+        // A producer batch accepted while the read is stuck must show in the
+        // waiting count too, not only the batch being retained.
+        consent.entered.notified().await;
+        link.record_for_projects(checkout_span());
+
+        let outcome = tokio::time::timeout(CONSENT_READ_TIMEOUT * 5, flush)
             .await
-            .expect("the flush must give up on the consent read");
+            .expect("the flush must give up on the consent read")
+            .expect("the flush task completes");
         match outcome {
             FlushOutcome::Retained { spans, reason } => {
                 assert_eq!(spans, 1);
@@ -3666,14 +3683,20 @@ mod consent_reprojection_tests {
             other => panic!("a stalled consent read must keep the batch: {other:?}"),
         }
         assert!(stub.accepted().is_empty(), "nothing may leave unchecked");
-        assert!(matches!(
-            link.health(),
-            MirrorHealth::Buffering { spooled: 1, .. }
-        ));
+        match link.health() {
+            MirrorHealth::Buffering { spooled, .. } => assert_eq!(
+                spooled,
+                link.spooled(),
+                "the retained batch and the one accepted meanwhile both wait"
+            ),
+            other => panic!("health must say spans are waiting, not {other:?}"),
+        }
+        assert_eq!(link.spooled(), 2);
 
         let consent = Arc::new(Allowlists::default());
         consent.set(7, &["http.route"]);
         link.set_consent_source(consent);
+        assert_eq!(link.flush().await, FlushOutcome::Shipped { spans: 1 });
         assert_eq!(link.flush().await, FlushOutcome::Shipped { spans: 1 });
     }
 
