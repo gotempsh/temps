@@ -605,7 +605,7 @@ async fn undo_reachability_run(
         .await?;
     require_all(&auth, &undo_permissions(&pending), "Undoing this run")?;
     if let Some(domain) = pending.iter().find_map(|r| match r {
-        RunResource::Certificate { domain } => Some(domain.clone()),
+        RunResource::Certificate { domain, .. } => Some(domain.clone()),
         _ => None,
     }) {
         require_sensitive_action(
@@ -696,7 +696,7 @@ async fn decide_reachability_conflict(
             .await?;
         require_all(&auth, &undo_permissions(&pending), "Undoing this run")?;
         if let Some(domain) = pending.iter().find_map(|r| match r {
-            RunResource::Certificate { domain } => Some(domain.clone()),
+            RunResource::Certificate { domain, .. } => Some(domain.clone()),
             _ => None,
         }) {
             require_sensitive_action(

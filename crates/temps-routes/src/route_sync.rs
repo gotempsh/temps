@@ -618,15 +618,19 @@ async fn lookup_acme_challenge(
     if !node.public_ingress_enabled {
         return Err(AcmeChallengeError::Disabled { node_id: node.id });
     }
-    let host = requested_host.trim_end_matches('.').to_ascii_lowercase();
+    let host = domains::normalize_name(requested_host);
     if host.is_empty() || token.is_empty() || token.len() > 512 {
         return Err(AcmeChallengeError::Invalid {
             node_id: node.id,
             reason: "host and token must be non-empty and token must not exceed 512 bytes",
         });
     }
+    // Any spelling of the host: a row written before names were normalized
+    // keeps its capitals (`App.Example.com`), and its challenge must answer
+    // the lowercase validation request like the proxy's own responder does.
+    // The token is random, so it picks the one row that published it.
     domains::Entity::find()
-        .filter(domains::Column::Domain.eq(host.clone()))
+        .filter(domains::stored_under_any_spelling([host.clone()]))
         .filter(domains::Column::HttpChallengeToken.eq(token))
         .one(db)
         .await
@@ -2824,6 +2828,30 @@ pub(crate) mod tests {
         .await;
 
         assert_eq!(result.unwrap(), "challenge-token.thumbprint");
+    }
+
+    /// A worker answering a validation request finds a challenge published
+    /// on a row stored before names were normalized (`App.Example.TEST`):
+    /// the row is selected by its name ignoring case, as the proxy's own
+    /// responder keys it, and by the token it published.
+    #[tokio::test]
+    async fn test_lookup_acme_challenge_matches_a_legacy_capitalized_row() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![challenge_domain(
+                "App.Example.TEST",
+                "legacy-token",
+                Some("legacy-token.thumbprint"),
+            )]])
+            .into_connection();
+
+        let result =
+            lookup_acme_challenge(&db, &test_node(true), "app.example.test", "legacy-token").await;
+        assert_eq!(result.unwrap(), "legacy-token.thumbprint");
+
+        let log = db.into_transaction_log();
+        let sql = format!("{log:?}");
+        assert!(sql.contains(r#"LOWER(\"domain\") IN"#), "{sql}");
+        assert!(sql.contains("app.example.test"), "{sql}");
     }
 
     #[tokio::test]

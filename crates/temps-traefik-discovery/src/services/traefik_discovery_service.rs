@@ -666,9 +666,9 @@ impl TraefikDiscoveryAdminService {
         }
 
         // 3. domains — a row for this host owned by a different certificate.
-        let domain_row = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(host))
-            .one(self.db.as_ref())
+        //    Matched ignoring case: a legacy row stored as `App.Example.com`
+        //    is the same DNS name, and the provisioner would reuse it.
+        let domain_row = find_domain_row_ignoring_case(self.db.as_ref(), host)
             .await
             .map_err(|e| {
                 TraefikDiscoveryAdminError::database("checking domains table for host ownership", e)
@@ -1005,9 +1005,7 @@ impl TraefikDiscoveryAdminService {
         // definitely exists now — link the claim to it via `certificate_id`
         // and mark it authorized.
         let now = chrono::Utc::now();
-        let domain_id = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(host.clone()))
-            .one(self.db.as_ref())
+        let domain_id = find_domain_row_ignoring_case(self.db.as_ref(), &host)
             .await
             .map_err(|e| {
                 TraefikDiscoveryAdminError::database("looking up domain to link authorization", e)
@@ -1381,6 +1379,30 @@ fn contenders_for_host(conflicts: &[TraefikDiscoveryConflictResponse], host: &st
         .filter(|c| c.host.eq_ignore_ascii_case(host) && c.reason == "claimed_by_another_container")
         .map(|c| c.container_name.clone())
         .collect()
+}
+
+/// The `domains` row for `host` (already lowercased by the caller): the row
+/// stored with exactly that name, else the oldest row whose name equals it
+/// ignoring case. Rows written before domain names were normalized keep their
+/// original capitals (`App.Example.com`) and are the same DNS name, so the
+/// ownership check and the certificate link must see them too.
+async fn find_domain_row_ignoring_case(
+    db: &DatabaseConnection,
+    host: &str,
+) -> Result<Option<domains::Model>, DbErr> {
+    use sea_orm::sea_query::{Expr, Func};
+    if let Some(row) = domains::Entity::find()
+        .filter(domains::Column::Domain.eq(host))
+        .one(db)
+        .await?
+    {
+        return Ok(Some(row));
+    }
+    domains::Entity::find()
+        .filter(Expr::expr(Func::lower(Expr::col(domains::Column::Domain))).eq(host))
+        .order_by_asc(domains::Column::Id)
+        .one(db)
+        .await
 }
 
 #[cfg(test)]
@@ -1897,9 +1919,11 @@ mod tests {
             .append_query_results([vec![route_model("app.example.com", true)]])
             // existing cert row lookup (none)
             .append_query_results([Vec::<certs::Model>::new()])
-            // ownership checks (env_domains, project_custom_domains, domains)
+            // ownership checks (env_domains, project_custom_domains, domains
+            // by exact name, then ignoring case)
             .append_query_results([vec![count_row(0)]])
             .append_query_results([vec![count_row(0)]])
+            .append_query_results([Vec::<temps_entities::domains::Model>::new()])
             .append_query_results([Vec::<temps_entities::domains::Model>::new()])
             // claim row insert (Step 5), before the provisioner is called
             .append_query_results([vec![cert_model("app.example.com")]])
@@ -2061,6 +2085,74 @@ mod tests {
         assert!(
             matches!(&err, TraefikDiscoveryAdminError::HostOwned { .. }),
             "expected HostOwned, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_acme_cert_rejects_a_host_owned_by_a_legacy_mixed_case_domains_row() {
+        // A `domains` row written before names were normalized keeps its
+        // capitals. It is the same DNS name as the lowercased host, so with
+        // no claim row it still belongs to another feature and is rejected.
+        let now = Utc::now();
+        let legacy = temps_entities::domains::Model {
+            id: 9,
+            domain: "App.Example.com".to_string(),
+            certificate: Some("pem".to_string()),
+            private_key: Some("key".to_string()),
+            expiration_time: None,
+            last_renewed: None,
+            status: "active".to_string(),
+            dns_challenge_token: None,
+            dns_challenge_value: None,
+            http_challenge_token: None,
+            http_challenge_key_authorization: None,
+            last_error: None,
+            last_error_type: None,
+            is_wildcard: false,
+            verification_method: "http-01".to_string(),
+            on_demand_backoff_until: None,
+            on_demand_failure_streak: 0,
+            on_demand_last_failure_at: None,
+            failure_cause: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            // discovered route lookup
+            .append_query_results([vec![route_model("app.example.com", true)]])
+            // existing cert row lookup — no traefik_route_certificates row
+            .append_query_results([Vec::<certs::Model>::new()])
+            // ownership checks (env_domains, project_custom_domains)
+            .append_query_results([vec![count_row(0)]])
+            .append_query_results([vec![count_row(0)]])
+            // domains: no exact match, the legacy spelling ignoring case
+            .append_query_results([Vec::<temps_entities::domains::Model>::new()])
+            .append_query_results([vec![legacy]])
+            .into_connection();
+        let db = Arc::new(db);
+        let service =
+            TraefikDiscoveryAdminService::new(db.clone(), disabled_handle(), noop_provisioner());
+
+        let req = RequestDiscoveredRouteCertRequest {
+            challenge_type: "http-01".to_string(),
+            acknowledge_manual_dns_renewal: false,
+        };
+        let err = service
+            .authorize_acme_cert("App.Example.com", &req, 1)
+            .await
+            .expect_err("a legacy mixed-case domains row with no claim must be rejected");
+        assert!(
+            matches!(&err, TraefikDiscoveryAdminError::HostOwned { .. }),
+            "expected HostOwned, got {err:?}"
+        );
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("the service was dropped")
+            .into_transaction_log();
+        let statements = format!("{log:?}");
+        assert!(
+            statements.contains(r#"LOWER(\"domain\")"#),
+            "the ownership check compares the domain name ignoring case: {statements}"
         );
     }
 
