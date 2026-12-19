@@ -1,0 +1,32 @@
+apiVersion: ai-sdlc.io/v1alpha1
+kind: Pipeline
+metadata:
+  name: default
+spec:
+  triggers:
+    - event: issue.assigned
+  providers:
+    sourceControl:
+      type: github
+      config:
+        org: gotempsh
+        repo: temps
+  # backlog: holds settings specific to the backlog-task (/ai-sdlc execute)
+  # workflow. These were formerly in a separate pipeline-backlog.yaml file
+  # (deprecated by AISDLC-245.5). Slash commands + pipeline-cli readers
+  # prefer this canonical location.
+  backlog:
+    branching:
+      pattern: 'ai-sdlc/{issueIdLower}-{slug}'
+      targetBranch: main
+      cleanup: on-merge
+    pullRequest:
+      # Temps PR titles are Conventional Commits (`fix(scope): ...`). The issue
+      # title is not, so the /sdlc skill retitles the PR after it opens.
+      titleTemplate: '{issueTitle} ({issueId})'
+      descriptionSections:
+        - summary
+        - changes
+        - closes
+      includeProvenance: true
+      closeKeyword: Closes
