@@ -1489,7 +1489,12 @@ mod tests {
         Some((db, project.id))
     }
     /// An SDK check-in configuring a five-minute interval at `severity`.
-    fn sdk_check_in(slug: &str, id: char, status: &str, severity: Option<&str>) -> MonitorCheckIn {
+    fn severity_check_in(
+        slug: &str,
+        id: char,
+        status: &str,
+        severity: Option<&str>,
+    ) -> MonitorCheckIn {
         let mut config = serde_json::json!({
             "schedule": {"type": "interval", "value": 5, "unit": "minute"}
         });
@@ -1530,7 +1535,7 @@ mod tests {
                 project,
                 None,
                 None,
-                vec![sdk_check_in("synthetic-start", 'a', "error", None)],
+                vec![severity_check_in("synthetic-start", 'a', "error", None)],
                 now,
             )
             .await
@@ -1542,7 +1547,7 @@ mod tests {
                 project,
                 None,
                 None,
-                vec![sdk_check_in(
+                vec![severity_check_in(
                     "synthetic-start",
                     'b',
                     "in_progress",
@@ -1578,7 +1583,12 @@ mod tests {
                         project,
                         None,
                         None,
-                        vec![sdk_check_in("synthetic-escalation", id, "error", severity)],
+                        vec![severity_check_in(
+                            "synthetic-escalation",
+                            id,
+                            "error",
+                            severity,
+                        )],
                         now + Duration::minutes(minutes),
                     )
                     .await
@@ -1616,7 +1626,7 @@ mod tests {
                 project,
                 None,
                 None,
-                vec![sdk_check_in(
+                vec![severity_check_in(
                     "synthetic-escalation",
                     'd',
                     "ok",
@@ -1655,7 +1665,7 @@ mod tests {
                 project,
                 None,
                 None,
-                vec![sdk_check_in(
+                vec![severity_check_in(
                     "synthetic-manual",
                     'a',
                     "error",
@@ -1710,7 +1720,7 @@ mod tests {
                     owner,
                     None,
                     None,
-                    vec![sdk_check_in(
+                    vec![severity_check_in(
                         "nightly-synthetic",
                         id,
                         "error",
@@ -1750,7 +1760,7 @@ mod tests {
                 project,
                 None,
                 None,
-                vec![sdk_check_in(
+                vec![severity_check_in(
                     "synthetic-critical",
                     'a',
                     "error",
@@ -1772,7 +1782,7 @@ mod tests {
                 project,
                 None,
                 None,
-                vec![sdk_check_in(
+                vec![severity_check_in(
                     "synthetic-critical",
                     'b',
                     "ok",
