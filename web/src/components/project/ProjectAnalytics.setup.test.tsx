@@ -158,3 +158,58 @@ test(
   },
   TEST_TIMEOUT
 )
+
+test(
+  'the setup of a project hosted elsewhere stays up instead of reloading the identity mode in a loop',
+  async () => {
+    const api = mockApi({
+      'GET /projects/17/has-events': () => jsonResponse({ has_events: false }),
+      'GET /projects/17/analytics/identity': () =>
+        jsonResponse({
+          accept_browser_identify: true,
+          limitations: [],
+          mode: 'persistent',
+          project_id: 17,
+          updated_at: '2026-01-01T00:00:00Z',
+        }),
+    })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const view = render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/setup']}>
+          <ProjectAnalytics
+            project={{ ...project, hosting: 'external' } as ProjectResponse}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>
+    )
+    const identityReads = () =>
+      api.calls.filter(
+        (call) =>
+          call.method === 'GET' &&
+          call.path === '/projects/17/analytics/identity'
+      ).length
+    try {
+      await act(async () => {
+        fireEvent.click(view.getByRole('button', { name: /Continue/ }))
+      })
+      await waitFor(
+        () => expect(view.queryByText('Analytics ingest key')).not.toBeNull(),
+        WAIT
+      )
+      // The ingest key setup reads the mode too. Mounting under the gate
+      // must not start a read that hides it again, over and over.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 500))
+      })
+      expect(view.queryByTestId('identity-mode-loading')).toBeNull()
+      expect(view.queryByText('Analytics ingest key')).not.toBeNull()
+      expect(identityReads()).toBeLessThanOrEqual(2)
+    } finally {
+      api.restore()
+    }
+  },
+  TEST_TIMEOUT
+)

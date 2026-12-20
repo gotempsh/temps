@@ -27,6 +27,16 @@ export type CookielessTracker = {
 }
 
 /**
+ * How long a read of the mode counts as current. `IdentityModeGate` hides its
+ * children while a read is in flight, and some of them (the ingest key
+ * setup, the plain HTTP setup) read the mode too. With data stale at once,
+ * each of them mounting under the gate started a read that hid it again,
+ * forever. A read this recent is reused instead; an invalidation, or a save
+ * writing its result, still replaces it at once.
+ */
+const IDENTITY_FRESH_MS = 30_000
+
+/**
  * The project's identity mode as the tracker snippets and prompts need it.
  * With `enabled` false the mode is not read and the answer is a known
  * `false`, for a caller whose output does not depend on it.
@@ -38,6 +48,7 @@ export function useCookielessTracker(
   const identity = useQuery({
     ...getAnalyticsIdentitySettingsOptions({ path: { project_id: projectId } }),
     enabled,
+    staleTime: IDENTITY_FRESH_MS,
   })
   if (!enabled) {
     return { cookieless: false, known: true, failed: false, retry: () => {} }
