@@ -139,14 +139,32 @@ fn setting_absent(db: MockDatabase) -> MockDatabase {
     db.append_query_results([Vec::<security_notification_settings::Model>::new()])
 }
 
+/// When [`event`] says its row was recorded.
+const EVENT_RECORDED_AT: &str = "2026-03-04T05:06:07Z";
+
+fn at(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(rfc3339)
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+}
+
+/// A setting last changed before the events of these tests were recorded.
 fn setting_stored(db: MockDatabase, key: &str, enabled: bool) -> MockDatabase {
-    let now = chrono::Utc::now();
+    setting_changed_at(db, key, enabled, at("2026-01-01T00:00:00Z"))
+}
+
+fn setting_changed_at(
+    db: MockDatabase,
+    key: &str,
+    enabled: bool,
+    changed_at: chrono::DateTime<chrono::Utc>,
+) -> MockDatabase {
     db.append_query_results([vec![security_notification_settings::Model {
         event_key: key.to_string(),
         enabled,
         updated_by: None,
-        created_at: now,
-        updated_at: now,
+        created_at: changed_at,
+        updated_at: changed_at,
     }]])
 }
 
@@ -195,9 +213,7 @@ fn event(
         user_agent: "user-agent-chosen-by-the-caller".to_string(),
         data: data.to_string(),
         network: Some(lisbon()),
-        recorded_at: chrono::DateTime::parse_from_rfc3339("2026-03-04T05:06:07Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc),
+        recorded_at: at(EVENT_RECORDED_AT),
     }
 }
 
@@ -304,12 +320,28 @@ fn cases() -> Vec<Case> {
                 "owner_user_id": 1, "project_id": null, "environment_id": null, "permissions": null
             }),
             rule: "administrator_api_key_created",
-            sentence: "Ada <ada@example.test> created an API key with an administrator role.",
+            sentence: "Ada <ada@example.test> created an API key with administrator access.",
             object: &[
                 "API key: deploy",
                 "API key ID: 3",
                 "Role: admin",
                 "Owner user ID: 1",
+            ],
+        },
+        Case {
+            operation: "API_KEY_CREATED",
+            actor: Some(1),
+            fields: serde_json::json!({
+                "api_key_id": 4, "api_key_name": "ops", "role_type": "custom",
+                "owner_user_id": 1, "project_id": null, "environment_id": null,
+                "permissions": ["projects:read", "users:manage"]
+            }),
+            rule: "administrator_api_key_created",
+            sentence: "Ada <ada@example.test> created an API key with administrator access.",
+            object: &[
+                "API key: ops",
+                "Role: custom",
+                "Permissions: projects:read; users:manage",
             ],
         },
         Case {
@@ -652,6 +684,39 @@ async fn a_notification_turned_off_is_not_sent() {
 
     assert_eq!(outcome, DispatchOutcome::TurnedOff);
     assert!(notifier.sent().is_empty());
+}
+
+/// The worker can reach an event after an administrator turned its
+/// notification off; what happened while it was on is still notified.
+#[tokio::test]
+async fn an_event_recorded_before_its_notification_was_turned_off_is_still_sent() {
+    let notifier = RecordingNotifier::new(Behaviour::Accept);
+    let (dispatcher, _stats) = dispatcher_over(
+        actor_row(
+            setting_changed_at(
+                postgres(),
+                "administrator_granted",
+                false,
+                at(EVENT_RECORDED_AT) + chrono::Duration::seconds(1),
+            ),
+            "Ada",
+            "ada@example.test",
+            true,
+        ),
+        notifier.clone(),
+    );
+
+    let outcome = dispatcher
+        .dispatch(&event(
+            "ROLE_ASSIGNED",
+            Some(1),
+            payload(serde_json::json!({"target_user_id": 7, "username": "sam", "role": "admin"})),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, DispatchOutcome::Delivered);
+    assert_eq!(notifier.sent().len(), 1);
 }
 
 /// Turning a notification off is announced whatever the settings say: the

@@ -1660,6 +1660,26 @@ mod tests {
     }
 
     #[test]
+    fn administrator_permissions_named_by_security_alerts_are_held_only_by_administrators() {
+        // The admin API key alert treats a custom key carrying one of these as
+        // an administrator key; that is only sound while no other role holds
+        // them, and while each name is a real permission.
+        for name in temps_core::security_events::ADMINISTRATOR_PERMISSIONS {
+            let permission =
+                Permission::from_str(name).unwrap_or_else(|| panic!("{name} is not a permission"));
+            for role in Role::all() {
+                if role.has_permission(&permission) {
+                    assert!(
+                        temps_core::security_events::ADMINISTRATOR_ROLES
+                            .contains(&role.to_string().as_str()),
+                        "role {role} holds {name} but is not an administrator role"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_only_admin_holds_users_manage() {
         // `users:manage` is the elevated gate for user administration. It must be
         // held by `Admin` alone; if any weaker role (notably `PlatformAdmin`,

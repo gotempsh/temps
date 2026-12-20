@@ -20,6 +20,12 @@ use serde_json::Value;
 /// instance.
 pub const ADMINISTRATOR_ROLES: &[&str] = &["admin", "platform_admin"];
 
+/// Permissions only [`ADMINISTRATOR_ROLES`] hold. A key or account given one
+/// of them through a custom permission list administers the instance as
+/// much as one given the role (`temps-authz` checks that no other role holds
+/// them).
+pub const ADMINISTRATOR_PERMISSIONS: &[&str] = &["system:admin", "users:manage"];
+
 /// Longest rendered value of one detail, in characters. A longer value is cut
 /// and ends with an ellipsis.
 pub const MAX_DETAIL_CHARS: usize = 240;
@@ -62,6 +68,13 @@ pub enum SecurityEventCondition {
     /// Rows where one of `fields` names a role in [`ADMINISTRATOR_ROLES`]. A
     /// field may hold one role or a list of them.
     AdministratorRole { fields: &'static [&'static str] },
+    /// Rows where one of `role_fields` names a role in
+    /// [`ADMINISTRATOR_ROLES`], or one of `permission_fields` lists a
+    /// permission in [`ADMINISTRATOR_PERMISSIONS`].
+    AdministratorAccess {
+        role_fields: &'static [&'static str],
+        permission_fields: &'static [&'static str],
+    },
     /// Rows where the user in `target_field` is not the actor.
     AnotherUser { target_field: &'static str },
     /// Sign-ins by an administrator from a network not remembered for that
@@ -161,19 +174,22 @@ pub const SECURITY_EVENT_RULES: &[SecurityEventRule] = &[
     SecurityEventRule {
         key: "administrator_api_key_created",
         label: "Administrator API key created",
-        description: "An API key is created with an administrator role.",
+        description: "An API key is created with an administrator role, or with \
+                      custom permissions that only administrators hold.",
         severity: SecurityEventSeverity::Critical,
         operations: &[op(
             "API_KEY_CREATED",
-            "created an API key with an administrator role",
+            "created an API key with administrator access",
         )],
-        condition: SecurityEventCondition::AdministratorRole {
-            fields: &["role_type"],
+        condition: SecurityEventCondition::AdministratorAccess {
+            role_fields: &["role_type"],
+            permission_fields: &["permissions"],
         },
         details: &[
             detail("API key", "api_key_name"),
             detail("API key ID", "api_key_id"),
             detail("Role", "role_type"),
+            detail("Permissions", "permissions"),
             detail("Owner user ID", "owner_user_id"),
             detail("Project ID", "project_id"),
             detail("Environment ID", "environment_id"),
@@ -400,6 +416,19 @@ pub fn classify_security_event(
             .iter()
             .filter_map(|field| lookup(&payload, field))
             .any(names_administrator_role),
+        SecurityEventCondition::AdministratorAccess {
+            role_fields,
+            permission_fields,
+        } => {
+            role_fields
+                .iter()
+                .filter_map(|field| lookup(&payload, field))
+                .any(names_administrator_role)
+                || permission_fields
+                    .iter()
+                    .filter_map(|field| lookup(&payload, field))
+                    .any(lists_administrator_permission)
+        }
         SecurityEventCondition::AnotherUser { target_field } => {
             match lookup(&payload, target_field).and_then(Value::as_i64) {
                 Some(target) => actor_user_id.map(i64::from) != Some(target),
@@ -437,6 +466,14 @@ fn names_administrator_role(value: &Value) -> bool {
     match value {
         Value::String(role) => ADMINISTRATOR_ROLES.contains(&role.as_str()),
         Value::Array(roles) => roles.iter().any(names_administrator_role),
+        _ => false,
+    }
+}
+
+fn lists_administrator_permission(value: &Value) -> bool {
+    match value {
+        Value::String(permission) => ADMINISTRATOR_PERMISSIONS.contains(&permission.as_str()),
+        Value::Array(permissions) => permissions.iter().any(lists_administrator_permission),
         _ => false,
     }
 }
@@ -617,6 +654,38 @@ mod tests {
         );
         assert_eq!(
             classify_security_event("API_KEY_CREATED", Some(1), &key("custom")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_custom_api_key_with_an_administrator_permission_matches() {
+        let key = |permissions: &str| {
+            format!(
+                r#"{{"api_key_id":4,"api_key_name":"ops","role_type":"custom","owner_user_id":1,"permissions":{permissions}}}"#
+            )
+        };
+        let matched = classify_security_event(
+            "API_KEY_CREATED",
+            Some(1),
+            &key(r#"["projects:read","system:admin"]"#),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(matched.rule.key, "administrator_api_key_created");
+        assert!(details(&matched).contains(&("Permissions", "projects:read; system:admin")));
+        assert!(
+            classify_security_event("API_KEY_CREATED", Some(1), &key(r#"["users:manage"]"#))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            classify_security_event(
+                "API_KEY_CREATED",
+                Some(1),
+                &key(r#"["projects:read","deployments:create"]"#)
+            )
+            .unwrap(),
             None
         );
     }
