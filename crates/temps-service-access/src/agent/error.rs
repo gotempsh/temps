@@ -22,9 +22,17 @@ pub enum AgentAccessError {
     )]
     KeyRotated { api_key_id: i32 },
     #[error("Agent session {session_id} was not served by the agent proxy ({reason}), so it was ended; start a new session")]
-    SessionNotServed { session_id: String, reason: String },
-    #[error("Agent session {session_id} has ended, but the agent proxy has not confirmed its connections are closed ({reason}); end it again to confirm")]
-    SessionNotCut { session_id: String, reason: String },
+    SessionNotServed {
+        session_id: String,
+        #[source]
+        reason: NotServed,
+    },
+    #[error("Agent session {session_id} has ended, but the agent proxy has not confirmed its connections are closed ({source}); end it again to confirm")]
+    SessionNotCut {
+        session_id: String,
+        #[source]
+        source: crate::agent::gateway::GatewayError,
+    },
     #[error("Agent key {api_key_id} has no live link to its vault; the link was revoked")]
     LinkRevoked { api_key_id: i32 },
     #[error("Agent session {session_id} has ended; start a new session")]
@@ -98,4 +106,13 @@ impl AgentAccessError {
             reason: reason.into(),
         }
     }
+}
+
+/// Why the agent proxy did not serve a session it was asked to.
+#[derive(Debug, thiserror::Error)]
+pub enum NotServed {
+    #[error(transparent)]
+    Apply(#[from] crate::agent::gateway::GatewayError),
+    #[error("its policy had no room for this session")]
+    NoRoom,
 }

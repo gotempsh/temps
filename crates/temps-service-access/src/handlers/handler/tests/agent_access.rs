@@ -205,14 +205,14 @@ async fn agent_errors_map_to_problem_details_without_storage_internals() {
         (
             AgentAccessError::SessionNotServed {
                 session_id: "session_x".into(),
-                reason: "timed out".into(),
+                reason: crate::agent::error::NotServed::NoRoom,
             },
             StatusCode::SERVICE_UNAVAILABLE,
         ),
         (
             AgentAccessError::SessionNotCut {
                 session_id: "session_x".into(),
-                reason: "timed out".into(),
+                source: crate::agent::gateway::GatewayError::Timeout { seconds: 10 },
             },
             StatusCode::SERVICE_UNAVAILABLE,
         ),
