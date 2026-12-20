@@ -2414,21 +2414,106 @@ impl NotificationService {
 
     /// Providers on routes covering `routed_at`, or the notification's own
     /// severity when `None`: each once, plus Temps Cloud when it delivers.
+    #[cfg(test)]
     async fn get_enabled_providers(
         &self,
         notification: &Notification,
         routed_at: Option<&[NotificationSeverity]>,
     ) -> Result<Vec<Box<dyn NotificationProvider>>, NotificationRouteError> {
+        let target = match routed_at {
+            Some(severities) => Target::Severities(severities),
+            None => Target::Own,
+        };
+        Ok(self
+            .destinations(notification, target)
+            .await?
+            .into_iter()
+            .map(|(_, provider)| provider)
+            .collect())
+    }
+
+    /// The providers `target` reaches, each once and keyed as
+    /// [`temps_core::notifications::NotificationService::send_notification_tracked`]
+    /// names them. Routes decide unless the target lists destinations; Temps
+    /// Cloud, when it delivers, is reached by every routed notification and
+    /// by a listed one that names it.
+    async fn destinations(
+        &self,
+        notification: &Notification,
+        target: Target<'_>,
+    ) -> Result<Vec<(String, Box<dyn NotificationProvider>)>, NotificationRouteError> {
         let own = [notification.effective_severity()];
-        let db_providers = self
-            .routing_service
-            .resolve_provider_models_for_any(routed_at.unwrap_or(&own))
-            .await?;
-        let mut providers = vec![];
+        let (db_providers, with_cloud) = match target {
+            Target::Own => (
+                self.routing_service
+                    .resolve_provider_models_for_any(&own)
+                    .await?,
+                true,
+            ),
+            Target::Severities(severities) => (
+                self.routing_service
+                    .resolve_provider_models_for_any(severities)
+                    .await?,
+                true,
+            ),
+            Target::Only(listed) => {
+                let mut ids = Vec::new();
+                let mut severities = Vec::new();
+                let mut with_cloud = false;
+                for destination in listed {
+                    if destination == CLOUD_DESTINATION {
+                        with_cloud = true;
+                    } else if let Some(id) = destination
+                        .strip_prefix(PROVIDER_DESTINATION)
+                        .and_then(|id| id.parse::<i32>().ok())
+                    {
+                        ids.push(id);
+                    } else if let Some(severity) = destination
+                        .strip_prefix(temps_core::notifications::SEVERITY_DESTINATION)
+                        .and_then(NotificationSeverity::from_str)
+                    {
+                        severities.push(severity);
+                    } else {
+                        warn!(destination = %destination, title = %notification.title, "Skipping an unknown notification destination");
+                    }
+                }
+                // Every destination of a listed severity, Cloud included.
+                with_cloud |= !severities.is_empty();
+                let mut providers = if severities.is_empty() {
+                    Vec::new()
+                } else {
+                    self.routing_service
+                        .resolve_provider_models_for_any(&severities)
+                        .await?
+                };
+                if !ids.is_empty() {
+                    // Still enabled; one removed or disabled since is skipped.
+                    let named = notification_providers::Entity::find()
+                        .filter(notification_providers::Column::Id.is_in(ids))
+                        .filter(notification_providers::Column::Enabled.eq(true))
+                        .order_by_asc(notification_providers::Column::Id)
+                        .all(self.db.as_ref())
+                        .await
+                        .map_err(|source| NotificationRouteError::Database {
+                            route_id: None,
+                            operation: "load the listed providers of",
+                            source,
+                        })?;
+                    providers.extend(named);
+                }
+                providers.sort_by_key(|provider| provider.id);
+                providers.dedup_by_key(|provider| provider.id);
+                (providers, with_cloud)
+            }
+        };
+        let mut providers: Vec<(String, Box<dyn NotificationProvider>)> = vec![];
         for db_provider in db_providers {
             match self.load_provider(&db_provider).await {
                 Ok(provider) => {
-                    providers.push(provider);
+                    providers.push((
+                        format!("{PROVIDER_DESTINATION}{}", db_provider.id),
+                        provider,
+                    ));
                 }
                 Err(e) => {
                     error!("Failed to load provider {}: {}", db_provider.name, e);
@@ -2438,11 +2523,14 @@ impl NotificationService {
         if let Some(cloud) = self
             .cloud
             .as_ref()
-            .filter(|cloud| cloud.notifications_enabled())
+            .filter(|cloud| with_cloud && cloud.notifications_enabled())
         {
-            providers.push(Box::new(TempsCloudProvider {
-                cloud: cloud.clone(),
-            }));
+            providers.push((
+                CLOUD_DESTINATION.to_string(),
+                Box::new(TempsCloudProvider {
+                    cloud: cloud.clone(),
+                }),
+            ));
         }
         Ok(providers)
     }
@@ -2556,9 +2644,11 @@ impl NotificationService {
         Ok(
             match self.deliver_with_batch_key(notification, batch_key).await? {
                 Delivery::Batched => NotificationOutcome::Throttled,
-                Delivery::Sent { accepted: 0, .. } => NotificationOutcome::Undelivered,
+                Delivery::Sent { accepted, .. } if accepted.is_empty() => {
+                    NotificationOutcome::Undelivered
+                }
                 Delivery::Sent { accepted, .. } => NotificationOutcome::Delivered {
-                    destinations: accepted,
+                    destinations: accepted.len(),
                 },
             },
         )
@@ -2597,7 +2687,7 @@ impl NotificationService {
         let delivery = self
             .deliver_with_batch_key(notification, batch_key.to_string())
             .await?;
-        if let Delivery::Sent { row, accepted: 0 } = delivery {
+        if let Some(Delivery::Sent { row, .. }) = delivery.filter(|accepted| accepted.is_empty()) {
             // Nobody got it: leave the episode closed so the next open
             // retries, rather than "once per episode" becoming never.
             Self::mark_episode_row(self.db.as_ref(), *row, Self::EPISODE_UNDELIVERED_AT).await?;
@@ -2661,16 +2751,17 @@ impl NotificationService {
         notification: Notification,
         batch_key_str: String,
     ) -> Result<Delivery> {
-        self.deliver_routed(notification, batch_key_str, None).await
+        self.deliver_routed(notification, batch_key_str, Target::Own)
+            .await
     }
 
     /// [`Self::deliver_with_batch_key`], delivered once to each destination
-    /// of `routed_at`, or of the notification's own severity when `None`.
+    /// of `target`.
     async fn deliver_routed(
         &self,
         notification: Notification,
         batch_key_str: String,
-        routed_at: Option<&[NotificationSeverity]>,
+        target: Target<'_>,
     ) -> Result<Delivery> {
         let now = Utc::now();
 
@@ -2775,14 +2866,16 @@ impl NotificationService {
 
         // Resolve routes and deliver once to each matching provider.
         let providers = self
-            .get_enabled_providers(&notification, routed_at)
+            .destinations(&notification, target)
             .await
             .map_err(|source| NotificationError::ProviderResolution { source })?;
-        let mut accepted = 0;
-        for provider in &providers {
+        let mut accepted = Vec::new();
+        for (destination, provider) in &providers {
             match provider.send(&notification).await {
-                Ok(()) => accepted += 1,
-                Err(e) => error!("Failed to send notification via provider: {}", e),
+                Ok(()) => accepted.push(destination.clone()),
+                Err(e) => {
+                    error!(destination = %destination, "Failed to send notification via provider: {}", e)
+                }
             }
         }
 
@@ -3833,18 +3926,51 @@ impl CoreNotificationService for NotificationService {
         let notification = notification_from_core(notification_data);
         // With no readable routing severity, route at its own so it still
         // reaches someone.
-        let (batch_key, routed_at) = if routed_at.is_empty() {
-            (Self::get_batch_key(&notification), None)
+        let (batch_key, target) = if routed_at.is_empty() {
+            (Self::get_batch_key(&notification), Target::Own)
         } else {
             (
                 Self::get_routed_batch_key(&notification, &routed_at),
-                Some(routed_at.as_slice()),
+                Target::Severities(routed_at.as_slice()),
             )
         };
-        self.deliver_routed(notification, batch_key, routed_at)
+        self.deliver_routed(notification, batch_key, target)
             .await
             .map(|_| ())
             .map_err(|e| CoreNotificationError::SendError(e.to_string()))
+    }
+
+    async fn send_notification_tracked(
+        &self,
+        notification_data: NotificationData,
+    ) -> Result<Vec<String>, CoreNotificationError> {
+        let notification = notification_from_core(notification_data);
+        let batch_key = Self::get_batch_key(&notification);
+        match self
+            .deliver_with_batch_key(notification, batch_key)
+            .await
+            .map_err(|e| CoreNotificationError::SendError(e.to_string()))?
+        {
+            Delivery::Batched => Ok(Vec::new()),
+            Delivery::Sent { accepted, .. } => Ok(accepted),
+        }
+    }
+
+    async fn send_notification_to(
+        &self,
+        notification_data: NotificationData,
+        destinations: &[String],
+        batch_key: &str,
+    ) -> Result<(), CoreNotificationError> {
+        let notification = notification_from_core(notification_data);
+        self.deliver_routed(
+            notification,
+            batch_key.to_string(),
+            Target::Only(destinations),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| CoreNotificationError::SendError(e.to_string()))
     }
 
     async fn send_notification_confirmed(
@@ -3857,7 +3983,7 @@ impl CoreNotificationService for NotificationService {
             .deliver_with_batch_key(notification, batch_key)
             .await
             .map_err(|e| CoreNotificationError::SendError(e.to_string()))?;
-        Ok(matches!(delivery, Delivery::Sent { accepted, .. } if accepted > 0))
+        Ok(matches!(delivery, Delivery::Sent { accepted, .. } if !accepted.is_empty()))
     }
 
     async fn open_episode(
@@ -3918,12 +4044,38 @@ pub enum NotificationOutcome {
 enum Delivery {
     /// Throttled: counted on the previous row, not sent.
     Batched,
-    /// Recorded as `row`; `accepted` destinations took it.
+    /// Recorded as `row`; the `accepted` destinations took it.
     Sent {
         row: Box<notifications::Model>,
-        accepted: usize,
+        accepted: Vec<String>,
     },
 }
+
+impl Delivery {
+    /// The delivery, when it was sent and `keep` holds for who accepted it.
+    fn filter(self, keep: impl FnOnce(&[String]) -> bool) -> Option<Self> {
+        match &self {
+            Delivery::Sent { accepted, .. } if keep(accepted) => Some(self),
+            _ => None,
+        }
+    }
+}
+
+/// Who a delivery reaches.
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    /// The routes covering the notification's own severity.
+    Own,
+    /// The routes covering any of these severities.
+    Severities(&'a [NotificationSeverity]),
+    /// Exactly these destinations, as keyed by [`NotificationService::destinations`].
+    Only(&'a [String]),
+}
+
+/// Destination key prefix of a configured provider (`provider:12`).
+const PROVIDER_DESTINATION: &str = "provider:";
+/// Destination key of Temps Cloud.
+const CLOUD_DESTINATION: &str = "cloud";
 
 /// Whether an episode row's metadata says its condition cleared.
 fn episode_cleared(metadata: &str) -> bool {
@@ -4558,6 +4710,195 @@ mod tests {
         assert!(
             format!("{:?}", update.values).contains("episode_undelivered_at"),
             "the row is left retryable"
+        );
+    }
+
+    fn core_data(title: &str) -> NotificationData {
+        NotificationData {
+            id: format!("{title}-id"),
+            title: title.into(),
+            message: "m".into(),
+            notification_type: temps_core::notifications::NotificationType::Error,
+            priority: temps_core::notifications::NotificationPriority::Critical,
+            severity: Some("critical".into()),
+            timestamp: Utc::now(),
+            metadata: Default::default(),
+            bypass_throttling: false,
+        }
+    }
+
+    /// A send to listed destinations consults no route, skips a provider
+    /// removed since, and is throttled and counted under the caller's key,
+    /// not its title.
+    #[tokio::test]
+    async fn a_send_to_listed_destinations_reaches_only_those_under_its_own_key() {
+        let db = Arc::new(
+            MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([Vec::<notifications::Model>::new()])
+                .append_query_results([[episode_row("{}")]])
+                .append_query_results([Vec::<notification_providers::Model>::new()])
+                .into_connection(),
+        );
+        let cloud = Arc::new(MockManagedNotificationSender::new(true, true));
+        let service = service_with_managed_sender(
+            db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "listed-destinations-test",
+            )),
+            cloud.clone(),
+        );
+        CoreNotificationService::send_notification_to(
+            &service,
+            core_data("Resolved: synthetic"),
+            &["provider:5".to_string(), "cloud".to_string()],
+            "alarm:2:resolved",
+        )
+        .await
+        .expect("send");
+        assert_eq!(cloud.requests.lock().expect("requests").len(), 1);
+        drop(service);
+        let statements: Vec<(String, String)> = Arc::try_unwrap(db)
+            .expect("the service released its handle")
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| {
+                transaction
+                    .statements()
+                    .iter()
+                    .map(|statement| (statement.sql.clone(), format!("{:?}", statement.values)))
+            })
+            .collect();
+        assert!(
+            !statements
+                .iter()
+                .any(|(sql, _)| sql.contains("notification_routes")),
+            "{statements:?}"
+        );
+        let lookup = &statements[0];
+        assert!(lookup.0.contains("batch_key"), "{lookup:?}");
+        assert!(lookup.1.contains("alarm:2:resolved"), "{lookup:?}");
+        let insert = statements
+            .iter()
+            .find(|(sql, _)| sql.starts_with("INSERT"))
+            .expect("recorded");
+        assert!(insert.1.contains("alarm:2:resolved"), "{insert:?}");
+        let providers = statements
+            .iter()
+            .find(|(sql, _)| sql.contains("FROM \"notification_providers\""))
+            .expect("the listed provider was looked up");
+        assert!(
+            providers.0.contains(r#""notification_providers"."id" IN"#),
+            "{providers:?}"
+        );
+        assert!(
+            providers
+                .0
+                .contains(r#""notification_providers"."enabled" ="#),
+            "{providers:?}"
+        );
+    }
+
+    /// A tracked send names the destinations that accepted it, and none
+    /// when every one refused it.
+    #[tokio::test]
+    async fn a_tracked_send_names_the_destinations_that_accepted_it() {
+        async fn track(cloud: MockManagedNotificationSender) -> Vec<String> {
+            let db = Arc::new(
+                MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results([Vec::<notifications::Model>::new()])
+                    .append_query_results([[episode_row("{}")]])
+                    .append_query_results([Vec::<notification_routes::Model>::new()])
+                    .into_connection(),
+            );
+            let service = service_with_managed_sender(
+                db,
+                Arc::new(temps_core::EncryptionService::new_from_password(
+                    "tracked-send-test",
+                )),
+                Arc::new(cloud),
+            );
+            CoreNotificationService::send_notification_tracked(&service, core_data("page"))
+                .await
+                .expect("send")
+        }
+        assert_eq!(
+            track(MockManagedNotificationSender::new(true, true)).await,
+            vec!["cloud".to_string()]
+        );
+        assert!(track(MockManagedNotificationSender::failing())
+            .await
+            .is_empty());
+    }
+
+    /// Of two destinations a critical page reached, only the one that
+    /// accepted it is named, and a recovery to it reaches nobody else. Each
+    /// incident's recovery is counted under its own key, so the second
+    /// all-clear does not claim the first one's occurrence.
+    #[tokio::test]
+    async fn a_recovery_reaches_only_the_destination_that_accepted_the_page() {
+        let test_db = test_database_or_skip!();
+        let cloud = Arc::new(MockManagedNotificationSender::new(true, true));
+        let service = service_with_managed_sender(
+            test_db.db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "accepted-destination-test",
+            )),
+            cloud.clone(),
+        );
+        // On its own catch-all route; a `.invalid` name never resolves, so
+        // it returns an error for the page.
+        service
+            .add_provider(
+                "Refusing".to_string(),
+                "webhook".to_string(),
+                serde_json::json!({"url": "https://refusing.invalid/hook"}),
+                true,
+            )
+            .await
+            .unwrap();
+        let accepted = CoreNotificationService::send_notification_tracked(
+            &service,
+            core_data("Cron monitor synthetic (#1) is failing"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted, vec!["cloud".to_string()]);
+
+        let reached = service
+            .destinations(
+                &notification_from_core(core_data("Resolved")),
+                Target::Only(&accepted),
+            )
+            .await
+            .unwrap();
+        let keys: Vec<&str> = reached.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["cloud"],
+            "the refusing webhook gets no all-clear"
+        );
+
+        let recovery = || NotificationData {
+            bypass_throttling: true,
+            severity: None,
+            ..core_data("Resolved: Cron monitor synthetic (#1) is failing")
+        };
+        for alarm in [1, 2] {
+            CoreNotificationService::send_notification_to(
+                &service,
+                recovery(),
+                &accepted,
+                &format!("alarm:{alarm}:resolved"),
+            )
+            .await
+            .unwrap();
+        }
+        let requests = cloud.requests.lock().expect("requests").clone();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(
+            !requests[2].message.contains("occurred"),
+            "a second incident's all-clear counts only itself: {}",
+            requests[2].message
         );
     }
 
