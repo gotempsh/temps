@@ -25,7 +25,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use openidconnect::core::CoreIdTokenClaims;
 use sea_orm::{
     sea_query::Expr, ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use temps_entities::{oidc_providers, user_oidc_identities, user_sso_link_permits, users};
 
@@ -88,8 +88,9 @@ pub struct SsoLinkStatus {
     pub identities: Vec<LinkedIdentity>,
     /// Set while a decision to let the next sign-in link an identity is open.
     pub link_allowed_until: Option<chrono::DateTime<Utc>>,
-    /// True when the account holds a privileged role, so a sign-in links an
-    /// identity to it only under such a decision.
+    /// True when the account holds a privileged role and an enabled provider
+    /// that confirms privileged access has no identity bound to it, so a
+    /// sign-in through that provider links only under such a decision.
     pub link_requires_permission: bool,
 }
 
@@ -522,7 +523,7 @@ impl OidcService {
             .one(db)
             .await?
             .ok_or(OidcError::UserNotFound { user_id })?;
-        let identities = user_oidc_identities::Entity::find()
+        let identities: Vec<LinkedIdentity> = user_oidc_identities::Entity::find()
             .filter(user_oidc_identities::Column::UserId.eq(user.id))
             .find_also_related(oidc_providers::Entity)
             .order_by_asc(user_oidc_identities::Column::CreatedAt)
@@ -543,8 +544,26 @@ impl OidcService {
             .await?
             .map(|permit| permit.allowed_until)
             .filter(|allowed_until| *allowed_until > Utc::now());
+        // The same conditions `link_identity` refuses on: a privileged
+        // account, and a provider that confirms privileged access, is not
+        // the Cloud-managed one, and is not already bound to the account.
         let link_requires_permission =
-            crate::user_service::holds_privileged_role(db, user.id).await?;
+            if crate::user_service::holds_privileged_role(db, user.id).await? {
+                let bound: Vec<i32> = identities
+                    .iter()
+                    .map(|identity| identity.provider_id)
+                    .collect();
+                oidc_providers::Entity::find()
+                    .filter(oidc_providers::Column::Enabled.eq(true))
+                    .filter(oidc_providers::Column::ConfirmPrivilegedRoles.eq(true))
+                    .filter(oidc_providers::Column::ManagedByCloud.eq(false))
+                    .filter(oidc_providers::Column::Id.is_not_in(bound))
+                    .count(db)
+                    .await?
+                    > 0
+            } else {
+                false
+            };
         Ok(SsoLinkStatus {
             identities,
             link_allowed_until,

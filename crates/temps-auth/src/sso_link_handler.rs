@@ -46,9 +46,11 @@ pub struct SsoLinkStatusResponse {
     /// Set while the next sign-in may link an identity to the account.
     #[schema(value_type = Option<String>, format = DateTime, example = "2026-01-15T11:30:00Z")]
     pub link_allowed_until: Option<UtcDateTime>,
-    /// True when the account holds a privileged role: signing in through a
-    /// provider links an identity to it only after `POST
-    /// /users/me/sso-link/allow`, or an administrator's reset.
+    /// True when the account holds a privileged role and an enabled provider
+    /// that confirms admin access (`confirm_privileged_roles`) has no
+    /// identity linked to it: signing in through that provider links an
+    /// identity only after `POST /users/me/sso-link/allow`, or an
+    /// administrator's reset.
     pub link_requires_permission: bool,
 }
 
@@ -331,6 +333,48 @@ mod tests {
     }
 
     impl Fixture {
+        /// `link_requires_permission` as the signed-in user reads it.
+        async fn link_requires_permission(&self, cookie: &str) -> serde_json::Value {
+            let (status, body) = send(
+                &self.app,
+                "GET",
+                "/users/me/sso-link",
+                Some(("cookie", cookie)),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["link_requires_permission"].clone()
+        }
+
+        /// Another provider, one that confirms admin access.
+        async fn confirming_provider(&self, name: &str) -> oidc_providers::Model {
+            oidc_providers::ActiveModel {
+                name: Set(name.to_string()),
+                issuer_url: Set(format!(
+                    "https://idp.example.test/{}",
+                    name.to_lowercase().replace(' ', "-")
+                )),
+                client_id: Set("console".to_string()),
+                client_secret_encrypted: Set("sealed".to_string()),
+                scopes: Set("openid email profile".to_string()),
+                jit_provisioning: Set(true),
+                enabled: Set(true),
+                template: Set("generic".to_string()),
+                group_claim: Set("groups".to_string()),
+                role_claim: Set("roles".to_string()),
+                default_role: Set("user".to_string()),
+                trust_idp_email: Set(false),
+                managed_by_cloud: Set(false),
+                admin_only_role_required: Set(false),
+                confirm_privileged_roles: Set(true),
+                ..Default::default()
+            }
+            .insert(self.db.as_ref())
+            .await
+            .unwrap()
+        }
+
         async fn user(&self, label: &str, admin: bool) -> users::Model {
             let user = insert_user(
                 &self.db,
@@ -587,6 +631,9 @@ mod tests {
         };
         let admin = fx.user("admin", true).await;
         fx.link(&admin, "subject-admin").await;
+        // Linked where it is, the account still needs permission for a
+        // provider that confirms admin access and has no identity of its.
+        fx.confirming_provider("Contractor directory").await;
         let cookie = session_cookie(&fx.state, admin.id).await;
         let neighbour = fx.user("neighbour", true).await;
 
@@ -671,6 +718,55 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["link_requires_permission"], false, "{body}");
         assert_eq!(body["identities"].as_array().unwrap().len(), 0, "{body}");
+    }
+
+    /// An administrator needs no permission while no provider would ask for
+    /// it: the fixture's provider does not confirm admin access, and one that
+    /// does is already linked or disabled.
+    #[tokio::test]
+    async fn an_admin_needs_no_permission_where_no_provider_would_ask_for_it() {
+        let Some(fx) = fixture().await else {
+            return;
+        };
+        let admin = fx.user("admin", true).await;
+        let cookie = session_cookie(&fx.state, admin.id).await;
+        assert_eq!(
+            fx.link_requires_permission(&cookie).await,
+            false,
+            "the only provider does not confirm"
+        );
+
+        let confirming = fx.confirming_provider("Contractor directory").await;
+        assert_eq!(
+            fx.link_requires_permission(&cookie).await,
+            true,
+            "an unlinked confirming provider asks"
+        );
+
+        user_oidc_identities::ActiveModel {
+            user_id: Set(admin.id),
+            provider_id: Set(confirming.id),
+            subject: Set("subject-contractor".to_string()),
+            ..Default::default()
+        }
+        .insert(fx.db.as_ref())
+        .await
+        .unwrap();
+        assert_eq!(
+            fx.link_requires_permission(&cookie).await,
+            false,
+            "already linked there"
+        );
+
+        let disabled = fx.confirming_provider("Retired directory").await;
+        let mut active: oidc_providers::ActiveModel = disabled.into();
+        active.enabled = Set(false);
+        active.update(fx.db.as_ref()).await.unwrap();
+        assert_eq!(
+            fx.link_requires_permission(&cookie).await,
+            false,
+            "a disabled provider signs nobody in"
+        );
     }
 
     /// Opening an account to a new identity is the account holder's own,

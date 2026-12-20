@@ -42440,9 +42440,11 @@ export type SsoLinkStatusResponse = {
      */
     link_allowed_until?: string | null;
     /**
-     * True when the account holds a privileged role: signing in through a
-     * provider links an identity to it only after `POST
-     * /users/me/sso-link/allow`, or an administrator's reset.
+     * True when the account holds a privileged role and an enabled provider
+     * that confirms admin access (`confirm_privileged_roles`) has no
+     * identity linked to it: signing in through that provider links an
+     * identity only after `POST /users/me/sso-link/allow`, or an
+     * administrator's reset.
      */
     link_requires_permission: boolean;
 };

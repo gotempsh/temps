@@ -90243,7 +90243,7 @@
             ]
           },
           "link_requires_permission": {
-            "description": "True when the account holds a privileged role: signing in through a\nprovider links an identity to it only after `POST\n/users/me/sso-link/allow`, or an administrator's reset.",
+            "description": "True when the account holds a privileged role and an enabled provider\nthat confirms admin access (`confirm_privileged_roles`) has no\nidentity linked to it: signing in through that provider links an\nidentity only after `POST /users/me/sso-link/allow`, or an\nadministrator's reset.",
             "type": "boolean"
           }
         },
