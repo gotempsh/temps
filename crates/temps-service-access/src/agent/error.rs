@@ -82,6 +82,14 @@ pub enum AgentAccessError {
         #[source]
         source: temps_config::ConfigServiceError,
     },
+    #[error(
+        "The agent proxy settings update stopped before reporting its result; \
+         the settings may have been saved, and are applied within 10 seconds if so"
+    )]
+    ProxySettingsTask {
+        #[source]
+        source: tokio::task::JoinError,
+    },
     #[error("The agent proxy could not {operation}: {reason}")]
     Gateway {
         operation: &'static str,

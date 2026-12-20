@@ -239,6 +239,14 @@ async fn agent_errors_map_to_problem_details_without_storage_internals() {
             StatusCode::SERVICE_UNAVAILABLE,
         ),
         (
+            AgentAccessError::ProxySettingsTask {
+                source: tokio::spawn(async { panic!("secret-driver-payload") })
+                    .await
+                    .unwrap_err(),
+            },
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
             AgentAccessError::Database {
                 operation: "lock agent key",
                 id: "5".into(),

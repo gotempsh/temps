@@ -4,13 +4,18 @@
 //! The agent proxy listener's settings: a section of the instance settings
 //! row, changed only here, and applied to the listener at once.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use temps_config::VaultAgentProxySettings;
 
 use super::gateway::listener::ListenerState;
 use super::types::{AgentProxyStatus, PatchAgentProxySettings};
 use super::{AgentAccessError, AgentAccessService, PROXY_SETUP_PATH};
+
+/// How often a saved setting not yet in force is applied again.
+const PROXY_RESYNC_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The host agents connect to: the configured one, else the external URL's.
 pub fn effective_host(public_host: &str, external_url: Option<&str>) -> Option<String> {
@@ -96,11 +101,32 @@ impl AgentAccessService {
     }
 
     /// Saves the settings and starts, moves or stops the listener to match.
+    /// The save and the apply run in a task of their own, so a request
+    /// dropped after the save still applies it.
     pub async fn update_proxy_settings(
-        &self,
+        self: &Arc<Self>,
         patch: PatchAgentProxySettings,
     ) -> Result<(AgentProxyStatus, VaultAgentProxySettings), AgentAccessError> {
         validate(&patch)?;
+        let service = Arc::clone(self);
+        let (current, saved) = tokio::spawn(async move { service.save_and_apply(patch).await })
+            .await
+            .map_err(|source| AgentAccessError::ProxySettingsTask { source })??;
+        let external =
+            self.config
+                .get_external_url()
+                .await
+                .map_err(|source| AgentAccessError::Settings {
+                    operation: "reading the external URL",
+                    source,
+                })?;
+        Ok((self.status_of(&current, external.as_deref()), saved))
+    }
+
+    async fn save_and_apply(
+        &self,
+        patch: PatchAgentProxySettings,
+    ) -> Result<(VaultAgentProxySettings, VaultAgentProxySettings), AgentAccessError> {
         let saved = self
             .config
             .update_vault_agent_proxy_settings(|proxy| {
@@ -119,16 +145,20 @@ impl AgentAccessService {
                 operation: "saving the agent proxy settings",
                 source,
             })?;
+        self.proxy_saved.fetch_add(1, Ordering::SeqCst);
         let current = self.apply_stored_proxy_settings().await?;
-        let external =
-            self.config
-                .get_external_url()
-                .await
-                .map_err(|source| AgentAccessError::Settings {
-                    operation: "reading the external URL",
-                    source,
-                })?;
-        Ok((self.status_of(&current, external.as_deref()), saved))
+        Ok((current, saved))
+    }
+
+    /// Applies the stored settings again if a save is not yet in force: its
+    /// apply failed to read them, or the instance started without them.
+    pub(super) async fn resync_proxy_settings(&self) {
+        if self.proxy_applied.load(Ordering::SeqCst) >= self.proxy_saved.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Err(error) = self.apply_stored_proxy_settings().await {
+            tracing::warn!(%error, "Agent proxy settings are saved but not applied; retrying in 10 seconds");
+        }
     }
 
     /// Reads the stored settings and applies them to the listener, under
@@ -139,6 +169,9 @@ impl AgentAccessService {
         &self,
     ) -> Result<VaultAgentProxySettings, AgentAccessError> {
         let _apply = self.proxy_apply.lock().await;
+        // Read before the settings: a save committed after this read is
+        // counted above it and applied again by the resync.
+        let generation = self.proxy_saved.load(Ordering::SeqCst);
         let current = self
             .config
             .get_settings_uncached()
@@ -157,24 +190,41 @@ impl AgentAccessService {
         if let Err(error) = self.gateway.apply_now().await {
             tracing::warn!(%error, "Agent proxy did not apply its new settings at once; it retries within 10 seconds");
         }
+        self.proxy_applied.fetch_max(generation, Ordering::SeqCst);
         Ok(current)
     }
 
-    /// Starts the listener the stored settings ask for, at startup.
+    /// Starts the listener the stored settings ask for, at startup, and the
+    /// resync that applies any saved setting not yet in force.
     pub async fn start_proxy(self: &Arc<Self>) {
-        let _apply = self.proxy_apply.lock().await;
-        match self.config.get_settings_uncached().await {
-            Ok(settings) => {
-                let proxy = settings.vault_agent_proxy;
-                self.gateway
-                    .supervisor()
-                    .apply(&self.gateway, proxy.enabled, proxy.port)
-                    .await;
-            }
-            Err(error) => {
-                tracing::error!(%error, "Cannot read the agent proxy settings; the listener stays off until they are saved again");
+        {
+            let _apply = self.proxy_apply.lock().await;
+            let generation = self.proxy_saved.load(Ordering::SeqCst);
+            match self.config.get_settings_uncached().await {
+                Ok(settings) => {
+                    let proxy = settings.vault_agent_proxy;
+                    self.gateway
+                        .supervisor()
+                        .apply(&self.gateway, proxy.enabled, proxy.port)
+                        .await;
+                    self.proxy_applied.fetch_max(generation, Ordering::SeqCst);
+                }
+                Err(error) => {
+                    tracing::error!(%error, "Cannot read the agent proxy settings; the listener stays off and they are read again in 10 seconds");
+                }
             }
         }
         self.gateway.start();
+        // Weak: the resync ends once the service is dropped.
+        let service = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(PROXY_RESYNC_INTERVAL).await;
+                let Some(service) = service.upgrade() else {
+                    break;
+                };
+                service.resync_proxy_settings().await;
+            }
+        });
     }
 }

@@ -52,6 +52,13 @@ pub struct AgentAccessService {
     /// listener, so applies run in commit order and the last one applies the
     /// latest settings.
     proxy_apply: tokio::sync::Mutex<()>,
+    /// Counts the proxy settings saved, from 1 for the settings stored at
+    /// startup.
+    proxy_saved: std::sync::atomic::AtomicU64,
+    /// The last of [`Self::proxy_saved`] the listener has applied. Below it,
+    /// a saved setting is not yet in force, and the resync applies the
+    /// stored settings again.
+    proxy_applied: std::sync::atomic::AtomicU64,
     /// Whether the access data model's copy is complete (ADR-131).
     foundation_copy: crate::foundation_copy::FoundationCopy,
 }
@@ -67,6 +74,8 @@ impl AgentAccessService {
             config,
             gateway,
             proxy_apply: tokio::sync::Mutex::new(()),
+            proxy_saved: std::sync::atomic::AtomicU64::new(1),
+            proxy_applied: std::sync::atomic::AtomicU64::new(0),
             foundation_copy: Default::default(),
         }
     }

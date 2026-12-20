@@ -94,6 +94,11 @@ impl From<AgentAccessError> for Problem {
                 "Agent access storage failed",
                 false,
             ),
+            AgentAccessError::ProxySettingsTask { .. } => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Agent proxy settings update failed",
+                false,
+            ),
             AgentAccessError::Gateway { .. } => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Agent proxy unavailable",

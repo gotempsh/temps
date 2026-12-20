@@ -973,6 +973,101 @@ async fn an_older_proxy_save_applied_late_does_not_undo_a_newer_one() {
     ));
 }
 
+async fn stored_proxy_enabled(f: &Fixture) -> bool {
+    f.agent
+        .config
+        .get_settings_uncached()
+        .await
+        .unwrap()
+        .vault_agent_proxy
+        .enabled
+}
+
+/// Turning the proxy off takes effect even when the request is dropped
+/// once the setting is saved, before the listener applied it.
+#[tokio::test]
+async fn a_disable_saved_by_a_dropped_request_still_cuts_access() {
+    let Some(f) = fixture("agent proxy disable from a dropped request").await else {
+        return;
+    };
+    f.agent
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.agent.gateway().live_sessions(), 1);
+    // Hold the apply, so the request is still applying when it is dropped.
+    let held = f.agent.proxy_apply.lock().await;
+    let request = f.agent.update_proxy_settings(PatchAgentProxySettings {
+        enabled: Some(false),
+        port: None,
+        public_host: None,
+    });
+    tokio::pin!(request);
+    let deadline = std::time::Instant::now() + StdDuration::from_secs(10);
+    while stored_proxy_enabled(&f).await {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the disable never saved"
+        );
+        assert!(
+            tokio::time::timeout(StdDuration::from_millis(20), &mut request)
+                .await
+                .is_err(),
+            "the request finished while the apply was held"
+        );
+    }
+    // The client goes away right after the save.
+    drop(request);
+    drop(held);
+
+    let deadline = std::time::Instant::now() + StdDuration::from_secs(10);
+    while f.agent.gateway().supervisor().accepting() || f.agent.gateway().live_sessions() > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a saved disable left the proxy accepting agents"
+        );
+        tokio::time::sleep(StdDuration::from_millis(20)).await;
+    }
+    assert_eq!(f.agent.gateway().supervisor().listening_port(), None);
+}
+
+/// A saved setting whose apply did not happen, such as one whose read of
+/// the stored settings failed, is applied from storage by the resync.
+#[tokio::test]
+async fn the_resync_applies_a_saved_setting_not_yet_in_force() {
+    let Some(f) = fixture("agent proxy resync").await else {
+        return;
+    };
+    f.agent
+        .config
+        .update_vault_agent_proxy_settings(|proxy| proxy.enabled = false)
+        .await
+        .unwrap();
+    // Nothing is pending, so the resync leaves the listener alone.
+    f.agent.resync_proxy_settings().await;
+    assert!(f.agent.gateway().supervisor().accepting());
+    // A save counted but not applied is read from storage and applied.
+    f.agent
+        .proxy_saved
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    f.agent.resync_proxy_settings().await;
+    assert!(!f.agent.gateway().supervisor().accepting());
+    assert_eq!(f.agent.gateway().supervisor().listening_port(), None);
+    assert_eq!(
+        f.agent
+            .proxy_applied
+            .load(std::sync::atomic::Ordering::SeqCst),
+        f.agent
+            .proxy_saved
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+}
+
 /// A session the proxy did not serve is not returned as started: the
 /// command would run with a token every connection refuses. It is ended
 /// instead, so it holds no grants or capacity, and the caller can retry.
