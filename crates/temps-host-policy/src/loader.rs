@@ -117,17 +117,39 @@ impl HostPolicy {
 }
 
 /// Open `path`, or `None` when nothing exists there. Any other failure
-/// (permission denied, a broken symlink target, an I/O error) is an error:
-/// only a path that is plainly absent may mean "no file".
+/// (permission denied, a broken symlink, an I/O error) is an error: only a
+/// path that is plainly absent may mean "no file".
+///
+/// The path is examined before it is opened, so a FIFO or a device is
+/// refused rather than blocking startup in `open(2)`, and a link to a missing
+/// target is told apart from an absent path (both make `open` fail with
+/// `NotFound`). [`read_policy`] checks the opened handle again, so the file
+/// checked is still the file read.
 fn open(path: &Path) -> Result<Option<std::fs::File>, HostPolicyError> {
-    match std::fs::File::open(path) {
-        Ok(file) => Ok(Some(file)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(HostPolicyError::Unreadable {
-            path: path.to_path_buf(),
-            source,
-        }),
+    let unreadable = |source| HostPolicyError::Unreadable {
+        path: path.to_path_buf(),
+        source,
+    };
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(unreadable(source)),
     }
+    let target = match std::fs::metadata(path) {
+        Ok(target) => target,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(HostPolicyError::BrokenSymlink {
+                path: path.to_path_buf(),
+            })
+        }
+        Err(source) => return Err(unreadable(source)),
+    };
+    if !target.is_file() {
+        return Err(HostPolicyError::NotAFile {
+            path: path.to_path_buf(),
+        });
+    }
+    std::fs::File::open(path).map(Some).map_err(unreadable)
 }
 
 /// Check and read an opened file. The metadata comes from the open handle,
@@ -421,13 +443,52 @@ compose_exceptions = ["privileged", "docker_socket", "capabilities", "devices", 
     fn a_directory_at_the_path_refuses_to_start() {
         let dir = tempfile::tempdir().unwrap();
         let error = HostPolicy::load_from(Some(dir.path()), Path::new("/nonexistent")).unwrap_err();
+        assert!(matches!(error, HostPolicyError::NotAFile { .. }), "{error}");
+    }
+
+    /// A link to a missing file at the default path is not "no file": it
+    /// would otherwise turn a policy the operator meant to install into none.
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_symlink_at_the_default_path_refuses_to_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_path = dir.path().join("host-policy.toml");
+        std::os::unix::fs::symlink(dir.path().join("missing.toml"), &default_path).unwrap();
+        let error = HostPolicy::load_from(None, &default_path).unwrap_err();
         assert!(
-            matches!(
-                error,
-                HostPolicyError::NotAFile { .. } | HostPolicyError::Unreadable { .. }
-            ),
+            matches!(&error, HostPolicyError::BrokenSymlink { path } if path == &default_path),
             "{error}"
         );
+        assert!(error.to_string().contains("host-policy.toml"), "{error}");
+    }
+
+    /// A FIFO is refused from its type, without opening it: opening one with
+    /// no writer would block startup.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_the_path_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host-policy.toml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let error = HostPolicy::load_from(Some(&path), Path::new("/nonexistent")).unwrap_err();
+        assert!(matches!(error, HostPolicyError::NotAFile { .. }), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_valid_file_is_followed() {
+        let (dir, target) = write_policy(
+            "version = 1\n[deny]\ncapabilities = [\"self_update\"]\n",
+            0o600,
+        );
+        let link = dir.path().join("link.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let policy = HostPolicy::load_from(None, &link).unwrap();
+        assert!(policy.denies(crate::HostCapability::SelfUpdate));
     }
 
     #[test]
@@ -603,6 +664,20 @@ compose_exceptions = ["privileged", "docker_socket", "capabilities", "devices", 
     }
 
     // --- Format ---
+
+    /// The example in ADR-133 §3 is what operators copy: it must load as
+    /// written.
+    #[test]
+    fn the_adr_format_example_loads_as_written() {
+        let adr = include_str!("../../../docs/adr/133-host-policy-file.md");
+        let format = &adr[adr.find("### 3. Format").expect("ADR-133 has §3")..];
+        let start = format.find("```toml\n").expect("§3 has a TOML example") + "```toml\n".len();
+        let example = &format[start..start + format[start..].find("```").unwrap()];
+        let policy = parse(example).unwrap();
+        assert!(policy.denies(crate::HostCapability::ContainerExec));
+        assert!(policy.denies(crate::HostCapability::SelfUpdate));
+        assert!(policy.compose_pins().pins(ComposeSecurityCheck::Privileged));
+    }
 
     #[test]
     fn the_documented_example_loads_in_full() {
