@@ -48,6 +48,10 @@ pub struct AgentAccessService {
     db: Arc<DatabaseConnection>,
     config: Arc<temps_config::ConfigService>,
     gateway: Arc<AgentGateway>,
+    /// Held while the stored proxy settings are read and applied to the
+    /// listener, so applies run in commit order and the last one applies the
+    /// latest settings.
+    proxy_apply: tokio::sync::Mutex<()>,
 }
 
 impl AgentAccessService {
@@ -60,6 +64,7 @@ impl AgentAccessService {
             db,
             config,
             gateway,
+            proxy_apply: tokio::sync::Mutex::new(()),
         }
     }
 

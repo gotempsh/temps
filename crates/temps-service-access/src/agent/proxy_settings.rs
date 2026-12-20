@@ -119,15 +119,7 @@ impl AgentAccessService {
                 operation: "saving the agent proxy settings",
                 source,
             })?;
-        self.gateway
-            .supervisor()
-            .apply(&self.gateway, saved.enabled, saved.port)
-            .await;
-        // Turning the proxy off cuts the tunnels already open, now rather
-        // than on the next tick.
-        if let Err(error) = self.gateway.apply_now().await {
-            tracing::warn!(%error, "Agent proxy did not apply its new settings at once; it retries within 10 seconds");
-        }
+        let current = self.apply_stored_proxy_settings().await?;
         let external =
             self.config
                 .get_external_url()
@@ -136,12 +128,42 @@ impl AgentAccessService {
                     operation: "reading the external URL",
                     source,
                 })?;
-        Ok((self.status_of(&saved, external.as_deref()), saved))
+        Ok((self.status_of(&current, external.as_deref()), saved))
+    }
+
+    /// Reads the stored settings and applies them to the listener, under
+    /// `proxy_apply`. Applying what this request saved instead would let a
+    /// save that committed earlier, but applied later, undo a newer one: an
+    /// older enable reopening the port after a newer disable.
+    async fn apply_stored_proxy_settings(
+        &self,
+    ) -> Result<VaultAgentProxySettings, AgentAccessError> {
+        let _apply = self.proxy_apply.lock().await;
+        let current = self
+            .config
+            .get_settings_uncached()
+            .await
+            .map_err(|source| AgentAccessError::Settings {
+                operation: "reading the agent proxy settings to apply",
+                source,
+            })?
+            .vault_agent_proxy;
+        self.gateway
+            .supervisor()
+            .apply(&self.gateway, current.enabled, current.port)
+            .await;
+        // Turning the proxy off cuts the tunnels already open, now rather
+        // than on the next tick.
+        if let Err(error) = self.gateway.apply_now().await {
+            tracing::warn!(%error, "Agent proxy did not apply its new settings at once; it retries within 10 seconds");
+        }
+        Ok(current)
     }
 
     /// Starts the listener the stored settings ask for, at startup.
     pub async fn start_proxy(self: &Arc<Self>) {
-        match self.config.get_settings().await {
+        let _apply = self.proxy_apply.lock().await;
+        match self.config.get_settings_uncached().await {
             Ok(settings) => {
                 let proxy = settings.vault_agent_proxy;
                 self.gateway

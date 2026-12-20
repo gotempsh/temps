@@ -806,6 +806,60 @@ async fn turning_the_proxy_off_stops_serving_live_sessions() {
     assert_eq!(f.agent.gateway().live_sessions(), 1);
 }
 
+/// A save applies the stored settings, in commit order: one that committed
+/// first but reaches the listener after a newer save cannot undo it.
+#[tokio::test]
+async fn an_older_proxy_save_applied_late_does_not_undo_a_newer_one() {
+    let Some(f) = fixture("agent proxy apply order").await else {
+        return;
+    };
+    assert!(f.agent.gateway().supervisor().accepting());
+    // Hold the apply, as a request still applying would.
+    let held = f.agent.proxy_apply.lock().await;
+    let agent = Arc::clone(&f.agent);
+    let older = tokio::spawn(async move {
+        agent
+            .update_proxy_settings(PatchAgentProxySettings {
+                enabled: Some(false),
+                port: None,
+                public_host: None,
+            })
+            .await
+    });
+    // The older save commits "off" and waits to apply it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while f
+        .agent
+        .config
+        .get_settings_uncached()
+        .await
+        .unwrap()
+        .vault_agent_proxy
+        .enabled
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the older save never committed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // A newer save commits "on" before the older one applies.
+    f.agent
+        .config
+        .update_vault_agent_proxy_settings(|proxy| proxy.enabled = true)
+        .await
+        .unwrap();
+    drop(held);
+
+    let (status, _) = older.await.unwrap().unwrap();
+    assert!(status.enabled, "{status:?}");
+    assert!(f.agent.gateway().supervisor().accepting());
+    assert!(matches!(
+        f.agent.gateway().supervisor().state(),
+        crate::agent::gateway::listener::ListenerState::Listening { .. }
+    ));
+}
+
 #[tokio::test]
 async fn no_session_starts_while_the_agent_proxy_is_off() {
     let Some(f) = fixture("agent proxy off").await else {
