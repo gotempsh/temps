@@ -510,7 +510,7 @@ mod tests {
             pulled
                 .images
                 .iter()
-                .map(|image| image.split('/').next().unwrap_or_default())
+                .map(|image| image.split('/').next().unwrap_or_default().to_string())
                 .collect::<BTreeSet<_>>(),
             set(&["registry.example.com", "node"])
         );
