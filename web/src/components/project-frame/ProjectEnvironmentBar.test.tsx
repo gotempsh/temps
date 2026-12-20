@@ -64,7 +64,12 @@ function renderBar(
   {
     environment = production,
     routes = {},
-  }: { environment?: EnvironmentResponse; routes?: Routes } = {}
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  }: {
+    environment?: EnvironmentResponse
+    routes?: Routes
+    client?: QueryClient
+  } = {}
 ) {
   mockApi({
     'GET /projects/7/group': () => jsonResponse({ group: membership }),
@@ -82,11 +87,7 @@ function renderBar(
     setDefault: () => {},
   } as unknown as ProjectEnvironmentContextValue
   return render(
-    <QueryClientProvider
-      client={
-        new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      }
-    >
+    <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={['/projects/synthetic-api/project']}>
         <ProjectEnvironmentContext.Provider value={bar}>
           <ProjectEnvironmentBar project={project} onDeploy={() => {}} />
@@ -384,12 +385,32 @@ test("the project's logo stands before its name: the latest deployment's favicon
 })
 
 test('a project with no deployment media shows its initial before its name', async () => {
+  // Hold the lookup until the test answers it: the initial is also what
+  // shows while it is pending, so checking before the answer proves nothing.
+  let answer: (response: Response) => void = () => {}
+  let asked = false
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
   const view = renderBar(service, null, {
+    client,
     routes: {
-      'GET /deployments/latest-media': () => jsonResponse({ projects: {} }),
+      'GET /deployments/latest-media': () => {
+        asked = true
+        return new Promise<Response>((resolve) => {
+          answer = resolve
+        })
+      },
     },
   })
 
-  await waitFor(() => expect(iconBeforeHeading(view).textContent).toBe('S'))
+  await waitFor(() => expect(asked).toBe(true))
+  answer(jsonResponse({ projects: {} }))
+  await waitFor(() =>
+    expect(client.getQueryState(['service-media', 7])?.status).toBe('success')
+  )
+  expect(client.getQueryData(['service-media', 7])).toBeNull()
+
+  expect(iconBeforeHeading(view).textContent).toBe('S')
   expect(iconBeforeHeading(view).querySelector('img')).toBeNull()
 })

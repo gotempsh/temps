@@ -2,12 +2,20 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, test } from 'bun:test'
-import { cleanup, render, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { MemoryRouter } from 'react-router'
+import { useEffect } from 'react'
+import { Link, MemoryRouter, Route, Routes } from 'react-router'
+import type { ProjectResponse } from '@/api/client'
+import { ProjectRevenue } from '@/components/project/ProjectRevenue'
+import {
+  BreadcrumbProvider,
+  useBreadcrumbs,
+} from '@/contexts/BreadcrumbContext'
+import { DeploymentDetails } from '@/pages/DeploymentDetails'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
-import { ProjectSwitcher } from './Header'
+import { HeaderBreadcrumbs, ProjectSwitcher } from './Header'
 
 installBrowserWindow()
 afterEach(cleanup)
@@ -55,3 +63,98 @@ test('a crumb that names no project keeps to its label', () => {
   expect(button.firstElementChild?.textContent).toBe('synthetic-api')
   expect(api.calls).toEqual([])
 })
+
+const project = {
+  id: 7,
+  slug: 'synthetic-api',
+  name: 'synthetic-api',
+} as ProjectResponse
+
+/**
+ * Stands in for `ProjectDetail`: it stays mounted while its nested pages
+ * change, and sets the trail with the project's details once.
+ */
+function ProjectLayout() {
+  const { setBreadcrumbs } = useBreadcrumbs()
+  useEffect(() => {
+    setBreadcrumbs([
+      { label: 'Projects', href: '/projects' },
+      {
+        label: project.slug,
+        href: `/projects/${project.slug}`,
+        service: { id: project.id, name: project.name },
+      },
+    ])
+  }, [setBreadcrumbs])
+  return (
+    <Routes>
+      <Route
+        index
+        element={
+          <nav>
+            <Link to="revenue">Open revenue</Link>
+            <Link to="deployments/12">Open deployment</Link>
+          </nav>
+        }
+      />
+      <Route path="revenue" element={<ProjectRevenue project={project} />} />
+      <Route
+        path="deployments/:deploymentId"
+        element={<DeploymentDetails project={project} />}
+      />
+    </Routes>
+  )
+}
+
+function renderProject() {
+  return render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <MemoryRouter initialEntries={['/projects/synthetic-api']}>
+        <BreadcrumbProvider>
+          <HeaderBreadcrumbs />
+          <Routes>
+            <Route path="/projects/:slug/*" element={<ProjectLayout />} />
+          </Routes>
+        </BreadcrumbProvider>
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+}
+
+async function expectCrumbLogo(view: ReturnType<typeof render>) {
+  await waitFor(() =>
+    expect(
+      view
+        .getByRole('button', { name: 'synthetic-api: switch service' })
+        .querySelector('img')
+        ?.getAttribute('src')
+    ).toBe('https://app.example.com/favicon.ico')
+  )
+}
+
+for (const [page, link, lastCrumb] of [
+  ['Revenue', 'Open revenue', 'Revenue'],
+  ['a deployment', 'Open deployment', 'Deployment 12'],
+] as const) {
+  test(`opening ${page} from the project keeps the logo on the breadcrumb's project`, async () => {
+    mockApi({
+      'GET /deployments/latest-media': () =>
+        jsonResponse({ projects: { 7: { url: 'https://app.example.com/' } } }),
+    })
+    const view = renderProject()
+    await expectCrumbLogo(view)
+
+    fireEvent.click(view.getByRole('link', { name: link }))
+    // The nested page has replaced the trail with its own.
+    await waitFor(() =>
+      expect(
+        view.container.querySelector('[aria-current="page"]')?.textContent
+      ).toBe(lastCrumb)
+    )
+    await expectCrumbLogo(view)
+  })
+}

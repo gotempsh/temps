@@ -132,12 +132,10 @@ export function ProjectSwitcher({
   )
 }
 
-export function Header() {
+/** The page's breadcrumb trail; a project's crumb is its switcher. */
+export function HeaderBreadcrumbs() {
   const { breadcrumbs } = useBreadcrumbs()
   const location = useLocation()
-  // Extension-provided header actions (e.g. EE's SRE Copilot), rendered
-  // leftmost in the top-right control cluster.
-  const { headerActions } = useConsoleExtensions()
 
   const projectSlugMatch = location.pathname.match(/^\/projects\/([^/]+)/)
   const projectSlug =
@@ -145,6 +143,54 @@ export function Header() {
     !['new', 'import-wizard', 'import'].includes(projectSlugMatch[1])
       ? projectSlugMatch[1]
       : null
+
+  return (
+    <Breadcrumb className="min-w-0">
+      <BreadcrumbList className="flex-nowrap min-w-0">
+        {breadcrumbs.map((item, index) => {
+          const isLast = index === breadcrumbs.length - 1
+          const isProjectCrumb =
+            projectSlug !== null &&
+            (item.label === projectSlug ||
+              item.href === `/projects/${projectSlug}`)
+          return (
+            <React.Fragment key={index}>
+              <BreadcrumbItem className="min-w-0">
+                {isProjectCrumb ? (
+                  <ProjectSwitcher
+                    currentSlug={projectSlug}
+                    label={item.label}
+                    service={item.service}
+                  />
+                ) : !isLast ? (
+                  <BreadcrumbLink asChild href={item.href ?? '#'}>
+                    <Link
+                      to={item.href ?? '#'}
+                      className="block max-w-[120px] truncate sm:max-w-[200px] lg:max-w-[260px]"
+                    >
+                      {item.label}
+                    </Link>
+                  </BreadcrumbLink>
+                ) : (
+                  <BreadcrumbPage className="block max-w-[160px] truncate sm:max-w-[280px] lg:max-w-[360px]">
+                    {item.label}
+                  </BreadcrumbPage>
+                )}
+              </BreadcrumbItem>
+              {!isLast && <BreadcrumbSeparator />}
+            </React.Fragment>
+          )
+        })}
+      </BreadcrumbList>
+    </Breadcrumb>
+  )
+}
+
+export function Header() {
+  const location = useLocation()
+  // Extension-provided header actions (e.g. EE's SRE Copilot), rendered
+  // leftmost in the top-right control cluster.
+  const { headerActions } = useConsoleExtensions()
   const featureKey = featureKeyForPath(location.pathname)
 
   return (
@@ -153,44 +199,7 @@ export function Header() {
         <div className="flex min-w-0 items-center overflow-hidden">
           <SidebarTrigger className="-ml-1 shrink-0" />
           <Separator orientation="vertical" className="mr-2 h-4 shrink-0" />
-          <Breadcrumb className="min-w-0">
-            <BreadcrumbList className="flex-nowrap min-w-0">
-              {breadcrumbs.map((item, index) => {
-                const isLast = index === breadcrumbs.length - 1
-                const isProjectCrumb =
-                  projectSlug !== null &&
-                  (item.label === projectSlug ||
-                    item.href === `/projects/${projectSlug}`)
-                return (
-                  <React.Fragment key={index}>
-                    <BreadcrumbItem className="min-w-0">
-                      {isProjectCrumb ? (
-                        <ProjectSwitcher
-                          currentSlug={projectSlug}
-                          label={item.label}
-                          service={item.service}
-                        />
-                      ) : !isLast ? (
-                        <BreadcrumbLink asChild href={item.href ?? '#'}>
-                          <Link
-                            to={item.href ?? '#'}
-                            className="block max-w-[120px] truncate sm:max-w-[200px] lg:max-w-[260px]"
-                          >
-                            {item.label}
-                          </Link>
-                        </BreadcrumbLink>
-                      ) : (
-                        <BreadcrumbPage className="block max-w-[160px] truncate sm:max-w-[280px] lg:max-w-[360px]">
-                          {item.label}
-                        </BreadcrumbPage>
-                      )}
-                    </BreadcrumbItem>
-                    {!isLast && <BreadcrumbSeparator />}
-                  </React.Fragment>
-                )
-              })}
-            </BreadcrumbList>
-          </Breadcrumb>
+          <HeaderBreadcrumbs />
           <FeatureMaturityBadge featureKey={featureKey} className="ml-2" />
         </div>
         <div className="ml-auto flex shrink-0 items-center space-x-0 sm:space-x-2">
