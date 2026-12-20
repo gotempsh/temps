@@ -252,7 +252,7 @@ Content-Type: application/json
 The environment in the body must match an environment-scoped key. Project-scoped
 keys can manage deployment and environment APIs beneath that project's URL;
 environment-scoped keys can use explicit endpoints for that environment and the
-pipeline endpoint above. Project-scoped keys can also read (`GET` only) their
+pipeline endpoint above. Project-scoped keys can also read (`GET` and `HEAD` only) their
 project's errors, telemetry (logs, traces and metrics), check-in monitors, and
 uptime monitors and incidents; environment-scoped keys cannot. Instance settings,
 credential management, AI/tool APIs, global lists and deployment-by-ID URLs are
