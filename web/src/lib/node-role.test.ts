@@ -6,6 +6,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   nodeRoleChangeCommand,
   nodeSchedulingRole,
+  topologyRoleSignature,
   targetNodesHint,
 } from './node-role'
 
@@ -84,5 +85,37 @@ describe('nodeRoleChangeCommand', () => {
         'temps agent labels unset temps.sh/role'
       )
     }
+  })
+})
+
+describe('topologyRoleSignature', () => {
+  const node = (id: number, labels: unknown, status = 'active') => ({
+    id,
+    role: 'worker',
+    status,
+    labels,
+    public_ingress_enabled: false,
+  })
+
+  test('ignores the order of the nodes and labels the status does not read', () => {
+    expect(topologyRoleSignature([node(1, {}), node(2, { zone: 'a' })])).toBe(
+      topologyRoleSignature([node(2, { zone: 'b' }), node(1, {})])
+    )
+  })
+
+  test('changes when a node is relabelled, changes state or opens ingress', () => {
+    const before = topologyRoleSignature([node(1, { 'temps.sh/role': 'edge' })])
+    expect(topologyRoleSignature([node(1, {})])).not.toBe(before)
+    expect(
+      topologyRoleSignature([node(1, { 'temps.sh/role': 'edge' }, 'offline')])
+    ).not.toBe(before)
+    expect(
+      topologyRoleSignature([
+        {
+          ...node(1, { 'temps.sh/role': 'edge' }),
+          public_ingress_enabled: true,
+        },
+      ])
+    ).not.toBe(before)
   })
 })

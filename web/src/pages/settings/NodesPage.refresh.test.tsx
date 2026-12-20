@@ -108,3 +108,56 @@ test('a worker joining while the page is open re-reads where roles run', async (
     expect(reads('/platform/topology')).toBeGreaterThan(before)
   )
 })
+
+test('relabelling a worker while the page is open re-reads where roles run', async () => {
+  const worker = (labels: Record<string, string>) => ({
+    id: 2,
+    name: 'worker-a',
+    role: 'worker',
+    status: 'active',
+    address: '10.0.0.2',
+    private_address: '10.0.0.2',
+    created_at: '2026-01-01T00:00:00Z',
+    last_heartbeat: '2026-01-01T00:00:00Z',
+    capacity: {},
+    labels,
+    build_limits: {},
+    public_ingress_enabled: false,
+    public_ingress_unsupported_reasons: [],
+  })
+  let nodes: unknown[] = [worker({ 'temps.sh/role': 'edge' })]
+  const api = mockApi({
+    'GET /internal/nodes': () => jsonResponse({ nodes, total: nodes.length }),
+    'GET /nodes/wireguard': () =>
+      jsonResponse({ state: 'disabled', nodes: [] }),
+    'GET /settings/cluster-network': () => jsonResponse({}),
+  })
+  const reads = (path: string) =>
+    api.calls.filter((call) => call.method === 'GET' && call.path === path)
+      .length
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  })
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter>
+        <BreadcrumbProvider>
+          <NodesPage />
+        </BreadcrumbProvider>
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+  await waitFor(() => expect(reads('/internal/nodes')).toBeGreaterThan(0))
+  await waitFor(() => expect(reads('/platform/topology')).toBeGreaterThan(0))
+  // Let the roster settle so only the relabel below can cause a re-read.
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  const before = reads('/platform/topology')
+
+  // The only edge becomes an application worker: the count stays at one.
+  nodes = [worker({})]
+  await queryClient.invalidateQueries({ queryKey: adminListNodesQueryKey() })
+
+  await waitFor(() =>
+    expect(reads('/platform/topology')).toBeGreaterThan(before)
+  )
+})

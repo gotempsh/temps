@@ -50,7 +50,11 @@ import { NodeLabelsCard } from '@/components/nodes/NodeLabelsCard'
 import { LabelRequestBadge } from '@/components/nodes/NodeLabelRequest'
 import { NodeRowActions } from '@/components/nodes/NodeRowActions'
 import { useNodeRemoval } from '@/components/nodes/useNodeRemoval'
-import { NODE_ROLE_BADGE, nodeSchedulingRole } from '@/lib/node-role'
+import {
+  NODE_ROLE_BADGE,
+  nodeSchedulingRole,
+  topologyRoleSignature,
+} from '@/lib/node-role'
 import { canManageSandboxPlacement } from '@/components/sandboxes/helpers'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { PageTabStrip } from '@/components/navigation/PageTabStrip'
@@ -1900,13 +1904,18 @@ export function NodesPage() {
 
   // This list polls, so it is the first thing in the console to learn that a
   // worker finished `temps join` (or dropped out). Re-read the capability
-  // and where roles run whenever the roster changes so this page — and the
-  // banner every other page renders from the same cache entry — stops
-  // contradicting it.
+  // whenever the roster changes so this page — and the banner every other
+  // page renders from the same cache entry — stops contradicting it.
   useEffect(() => {
     invalidateCapability()
+  }, [nodeCount, invalidateCapability])
+  // Where roles run also changes when a node's role label, state or public
+  // ingress changes without the count changing (an edge relabelled as a
+  // worker), so it follows every fact the status counts.
+  const roleSignature = topologyRoleSignature(nodes)
+  useEffect(() => {
     void queryClient.invalidateQueries({ queryKey: getTopologyQueryKey() })
-  }, [nodeCount, invalidateCapability, queryClient])
+  }, [roleSignature, queryClient])
 
   useEffect(() => {
     setBreadcrumbs([{ label: 'Worker nodes' }])
