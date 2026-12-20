@@ -9387,6 +9387,7 @@ Worker nodes and workload placement
 **Subcommands:**
 
 - `capability` - Show whether this install can run workloads at all — local workloads plus joined worker nodes — so a deploy that could never be scheduled is visible before it is queued
+- `transport` - Show which nodes the control plane reaches without mutual TLS and whether the shared join token is still accepted, with the setting that closes each
 - `mesh` - WireGuard mesh: lets nodes that only share the internet with the control plane join it, encrypted. Shows whether it is on and how each node is connected
 - `pair` - Pair nodes this control plane dials: for a control plane nodes cannot reach (a laptop, a server behind NAT). Lists recent pairings and their progress
 - `ssh` - Add servers over SSH: the control plane logs in, installs temps if needed, pairs the server and starts its agent. Lists recent ones and their progress
@@ -9406,6 +9407,16 @@ Worker nodes and workload placement
 ### `nodes capability`
 
 Show whether this install can run workloads at all — local workloads plus joined worker nodes — so a deploy that could never be scheduled is visible before it is queued
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `nodes transport`
+
+Show which nodes the control plane reaches without mutual TLS and whether the shared join token is still accepted, with the setting that closes each
 
 **Options:**
 
@@ -15206,6 +15217,8 @@ Manage network policy for workloads: rules, egress/ingress profiles and the effe
 - `rules` - Manage network policy rules
 - `effective` - Show the policy in force for a workload: profile, rules, inbound links and where it is enforced. <kind> is one of deployment, sandbox, service, function, job; <id> is the environment id for a deployment
 - `profile` - Manage a workload's egress and ingress profile
+- `environment` - Show an environment's egress and ingress profile, its rules and whether the nodes it runs on enforce them (readable with access to the project)
+- `settings` - Instance-wide network policy settings
 - `list-node-modes` - List node modes
 - `set-node-mode` - Set node mode
 
@@ -15314,6 +15327,48 @@ Set a workload's profile. Each direction is open, restricted, none; a direction 
 |------|-------------|---------|----------|
 | `--egress <profile>` | Outbound profile (open, restricted, none). Omit for the kind's default | - | No |
 | `--ingress <profile>` | Inbound profile (open, restricted, none). Omit for the kind's default | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `network-policy environment`
+
+Show an environment's egress and ingress profile, its rules and whether the nodes it runs on enforce them (readable with access to the project)
+
+**Usage:** `network-policy environment <projectId> <environmentId> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `network-policy settings`
+
+Instance-wide network policy settings
+
+**Subcommands:**
+
+- `show` - Show the egress profile new environments start with, and whether every node enforces it
+- `set` - Set the egress profile new environments start with; existing environments keep theirs
+
+#### `network-policy settings show`
+
+Show the egress profile new environments start with, and whether every node enforces it
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+#### `network-policy settings set`
+
+Set the egress profile new environments start with; existing environments keep theirs
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--default-environment-egress <profile>` | Egress profile of a newly created environment (open, restricted) | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 ### `network-policy list-node-modes`

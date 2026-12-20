@@ -877,6 +877,7 @@ mod command_tree_tests {
 
     fn expected_leaf_paths() -> BTreeSet<String> {
         [
+            "admin-gate clear",
             "agent ingress delegated",
             "agent ingress fixed",
             "agent ingress off",
