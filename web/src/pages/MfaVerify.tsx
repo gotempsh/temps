@@ -157,7 +157,9 @@ export const MfaVerify = () => {
             onClick={() => startEnrollment.mutate({})}
             disabled={startEnrollment.isPending}
           >
-            {startEnrollment.isPending ? 'Preparing...' : 'Set up authenticator'}
+            {startEnrollment.isPending
+              ? 'Preparing...'
+              : 'Set up authenticator'}
           </Button>
         ) : null}
         {startEnrollment.data ? (

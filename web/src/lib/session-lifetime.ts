@@ -11,7 +11,10 @@ export function validateSessionLifetimeHours(value: number): true | string {
   if (!Number.isInteger(value)) {
     return 'Enter a whole number of hours'
   }
-  if (value < SESSION_LIFETIME_HOURS_MIN || value > SESSION_LIFETIME_HOURS_MAX) {
+  if (
+    value < SESSION_LIFETIME_HOURS_MIN ||
+    value > SESSION_LIFETIME_HOURS_MAX
+  ) {
     return `Enter between ${SESSION_LIFETIME_HOURS_MIN} and ${SESSION_LIFETIME_HOURS_MAX} hours (90 days)`
   }
   return true

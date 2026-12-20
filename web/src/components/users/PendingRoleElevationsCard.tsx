@@ -6,7 +6,6 @@ import {
   dismissSsoRoleElevationMutation,
   listSsoRoleElevationsOptions,
 } from '@/api/client/@tanstack/react-query.gen'
-import type { SsoRoleElevationResponse } from '@/api/client/types.gen'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -23,13 +22,9 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2, ShieldAlert } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
+import { elevationSummary } from './pending-role-elevations'
 
 const PAGE_SIZE = 20
-
-/** "Asked for ADMIN through Example SSO", the line under a request's name. */
-export function elevationSummary(request: SsoRoleElevationResponse): string {
-  return `Asked for ${request.requested_role.toUpperCase()} through ${request.provider_name}; holds ${request.granted_role.toUpperCase()} until confirmed`
-}
 
 /**
  * Role changes single sign-on asked for and Temps held back, because the
@@ -53,9 +48,7 @@ export function PendingRoleElevationsCard({ enabled }: { enabled: boolean }) {
     void queryClient.invalidateQueries({
       predicate: (q) => {
         const key = q.queryKey[0] as { _id?: string } | undefined
-        return (
-          key?._id === 'listSsoRoleElevations' || key?._id === 'listUsers'
-        )
+        return key?._id === 'listSsoRoleElevations' || key?._id === 'listUsers'
       },
     })
   }

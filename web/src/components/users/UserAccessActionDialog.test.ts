@@ -5,7 +5,7 @@ import { expect, test } from 'bun:test'
 import {
   userAccessActionCopy,
   userAccessActionDone,
-} from './UserAccessActionDialog'
+} from './user-access-action'
 
 test('resetting single sign-on says it unlinks and signs out', () => {
   const copy = userAccessActionCopy('reset_sso_link', 'Pat')

@@ -37,10 +37,11 @@ test('a second-factor step asks for a code and sets nothing up', () => {
   const api = mockApi({})
   const view = render(page('/mfa-verify'))
   expect(view.getByText('Two-factor authentication')).toBeTruthy()
-  expect(view.queryByRole('button', { name: 'Set up authenticator' })).toBeNull()
   expect(
-    (view.getByRole('button', { name: 'Verify' }) as HTMLButtonElement)
-      .disabled
+    view.queryByRole('button', { name: 'Set up authenticator' })
+  ).toBeNull()
+  expect(
+    (view.getByRole('button', { name: 'Verify' }) as HTMLButtonElement).disabled
   ).toBe(false)
   expect(api.calls).toHaveLength(0)
 })
@@ -66,7 +67,6 @@ test('an enrolment step sets up an authenticator before it takes a code', async 
   expect(view.getByText('AAAAA-BBBBB')).toBeTruthy()
   expect(api.called('POST', '/auth/mfa-enrollment')).toBe(true)
   expect(
-    (view.getByRole('button', { name: 'Verify' }) as HTMLButtonElement)
-      .disabled
+    (view.getByRole('button', { name: 'Verify' }) as HTMLButtonElement).disabled
   ).toBe(false)
 })

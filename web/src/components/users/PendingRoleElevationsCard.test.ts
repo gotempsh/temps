@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test } from 'bun:test'
-import { elevationSummary } from './PendingRoleElevationsCard'
+import { elevationSummary } from './pending-role-elevations'
 
 test('a request says what was asked for, through which provider, and what is held', () => {
   expect(

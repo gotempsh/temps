@@ -58,10 +58,8 @@ import { Link, useNavigate } from 'react-router'
 import { toast } from 'sonner'
 import { ResetMfaDialog, ResetMfaTarget } from './ResetMfaDialog'
 import { PendingRoleElevationsCard } from './PendingRoleElevationsCard'
-import {
-  UserAccessActionDialog,
-  type UserAccessActionTarget,
-} from './UserAccessActionDialog'
+import { UserAccessActionDialog } from './UserAccessActionDialog'
+import type { UserAccessActionTarget } from './user-access-action'
 import { ResetPasswordDialog, ResetPasswordTarget } from './ResetPasswordDialog'
 import { RolePermissionDetails } from './RolePermissionDetails'
 
