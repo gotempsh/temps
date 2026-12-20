@@ -7,18 +7,21 @@ import {
   userAccessActionDone,
 } from './user-access-action'
 
+/** The title the confirmation dialog builds from the copy. */
+function title(copy: { verb: string; resourceType: string }, name: string) {
+  return `${copy.verb} ${copy.resourceType} ${name}?`
+}
+
 test('resetting single sign-on says it unlinks and signs out', () => {
-  const copy = userAccessActionCopy('reset_sso_link', 'Pat')
-  expect(copy.title).toBe('Reset single sign-on for Pat?')
-  expect(copy.description).toContain('signs out all of their sessions')
-  expect(copy.confirm).toBe('Reset link')
+  const copy = userAccessActionCopy('reset_sso_link')
+  expect(title(copy, 'Pat')).toBe('Reset single sign-on for Pat?')
+  expect(copy.consequences).toContain('signs out all of their sessions')
 })
 
 test('signing out everywhere says what it keeps', () => {
-  const copy = userAccessActionCopy('revoke_sessions', 'Pat')
-  expect(copy.title).toBe('Sign out Pat everywhere?')
-  expect(copy.description).toContain('API keys are kept')
-  expect(copy.confirm).toBe('Sign out')
+  const copy = userAccessActionCopy('revoke_sessions')
+  expect(title(copy, 'Pat')).toBe('Sign out every session of Pat?')
+  expect(copy.consequences).toContain('API keys are kept')
 })
 
 test('the result counts the sessions it ended', () => {

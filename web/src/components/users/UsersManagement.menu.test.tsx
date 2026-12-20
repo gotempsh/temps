@@ -141,6 +141,6 @@ test('an administrator can reset single sign-on and sign another user out everyw
     fireEvent.click(signOut)
   })
   expect(
-    await view.findByText('Sign out Listed Person everywhere?')
+    await view.findByText('Sign out every session of Listed Person?')
   ).toBeTruthy()
 })

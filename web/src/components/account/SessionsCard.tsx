@@ -14,6 +14,7 @@ import {
 import type { UserSessionResponse } from '@/api/client'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
 import {
   Card,
   CardContent,
@@ -24,28 +25,21 @@ import {
 import { ResponsivePagination } from '@/components/ui/responsive-pagination'
 import { Skeleton } from '@/components/ui/skeleton'
 import { problemDetail } from '@/lib/api-problem'
+import { sessionIssued, sessionOrigin } from './session-text'
 
 const PAGE_SIZE = 20
 
-/** How a session was opened, in words. */
-export function sessionOrigin(session: UserSessionResponse): string {
-  if (session.sso_provider_id == null) return 'Password sign-in'
-  return session.sso_provider_name
-    ? `Single sign-on (${session.sso_provider_name})`
-    : 'Single sign-on'
-}
-
-/** When a session was issued, or that it is not known. */
-export function sessionIssued(session: UserSessionResponse): string {
-  return session.created_at
-    ? `Signed in ${new Date(session.created_at).toLocaleString()}`
-    : 'Signed in before sign-in times were recorded'
-}
+/** The sign-out waiting for confirmation: one other session, or all of them. */
+type PendingSignOut =
+  { kind: 'one'; session: UserSessionResponse } | { kind: 'others' }
 
 /** The caller's console sessions, with sign-out for each and for the rest. */
 export function SessionsCard() {
   const queryClient = useQueryClient()
   const [page, setPage] = useState(1)
+  const [pendingSignOut, setPendingSignOut] = useState<PendingSignOut | null>(
+    null
+  )
   const query = { page, page_size: PAGE_SIZE }
   const sessions = useQuery(listOwnSessionsOptions({ query }))
   const refresh = () =>
@@ -55,12 +49,15 @@ export function SessionsCard() {
     ...revokeOwnSessionMutation(),
     onSuccess: () => {
       toast.success('Session signed out')
+      setPendingSignOut(null)
       void refresh()
     },
-    onError: (error) =>
+    onError: (error) => {
+      setPendingSignOut(null)
       toast.error('Could not sign out the session', {
         description: problemDetail(error, 'Try again in a moment.'),
-      }),
+      })
+    },
   })
   const revokeOthers = useMutation({
     ...revokeOtherOwnSessionsMutation(),
@@ -70,12 +67,15 @@ export function SessionsCard() {
           ? 'Signed out 1 other session'
           : `Signed out ${data.sessions_revoked} other sessions`
       )
+      setPendingSignOut(null)
       void refresh()
     },
-    onError: (error) =>
+    onError: (error) => {
+      setPendingSignOut(null)
       toast.error('Could not sign out other sessions', {
         description: problemDetail(error, 'Try again in a moment.'),
-      }),
+      })
+    },
   })
 
   const total = sessions.data?.total ?? 0
@@ -121,9 +121,7 @@ export function SessionsCard() {
                     variant="outline"
                     size="sm"
                     disabled={revokeOne.isPending}
-                    onClick={() =>
-                      revokeOne.mutate({ path: { session_id: session.id } })
-                    }
+                    onClick={() => setPendingSignOut({ kind: 'one', session })}
                   >
                     Sign out
                   </Button>
@@ -143,7 +141,7 @@ export function SessionsCard() {
         ) : null}
         <Button
           variant="outline"
-          onClick={() => revokeOthers.mutate({})}
+          onClick={() => setPendingSignOut({ kind: 'others' })}
           disabled={revokeOthers.isPending || total <= 1}
         >
           {revokeOthers.isPending && (
@@ -152,6 +150,33 @@ export function SessionsCard() {
           Sign out others
         </Button>
       </CardContent>
+      <ConfirmDeleteDialog
+        open={pendingSignOut !== null}
+        onOpenChange={(open) => !open && setPendingSignOut(null)}
+        verb="Sign out"
+        resourceType={pendingSignOut?.kind === 'one' ? 'the' : 'every session'}
+        resourceName={
+          pendingSignOut?.kind === 'one'
+            ? `${sessionOrigin(pendingSignOut.session)} session`
+            : 'but this browser'
+        }
+        consequences={
+          pendingSignOut?.kind === 'one'
+            ? sessionIssued(pendingSignOut.session)
+            : 'Every other browser signed in as you has to sign in again.'
+        }
+        irreversible={false}
+        isPending={revokeOne.isPending || revokeOthers.isPending}
+        onConfirm={() => {
+          if (pendingSignOut?.kind === 'one') {
+            revokeOne.mutate({
+              path: { session_id: pendingSignOut.session.id },
+            })
+          } else {
+            revokeOthers.mutate({})
+          }
+        }}
+      />
     </Card>
   )
 }

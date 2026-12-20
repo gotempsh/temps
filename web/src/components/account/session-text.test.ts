@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test } from 'bun:test'
-import { sessionIssued, sessionOrigin } from './SessionsCard'
+import { sessionIssued, sessionOrigin } from './session-text'
 
 const base = {
   id: 1,

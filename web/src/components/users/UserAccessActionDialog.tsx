@@ -5,19 +5,10 @@ import {
   resetUserSsoLinkMutation,
   revokeUserSessionsMutation,
 } from '@/api/client/@tanstack/react-query.gen'
-import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
+import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import { problemDetail } from '@/lib/api-problem'
 import { useMutation } from '@tanstack/react-query'
-import { Loader2 } from 'lucide-react'
 import { toast } from 'sonner'
 
 import type { UserAccessActionTarget } from './user-access-action'
@@ -67,7 +58,7 @@ export function UserAccessActionDialog({ target, onClose }: Props) {
   })
 
   const pending = resetLink.isPending || revokeSessions.isPending
-  const copy = target ? userAccessActionCopy(target.action, name) : null
+  const copy = target ? userAccessActionCopy(target.action) : null
   const run = () => {
     if (!target) return
     const options = { path: { user_id: target.id } }
@@ -78,26 +69,17 @@ export function UserAccessActionDialog({ target, onClose }: Props) {
   return (
     <>
       {verificationDialog}
-      <Dialog
+      <ConfirmDeleteDialog
         open={target !== null}
-        onOpenChange={(open) => !open && !pending && onClose()}
-      >
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>{copy?.title}</DialogTitle>
-            <DialogDescription>{copy?.description}</DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={onClose} disabled={pending}>
-              Cancel
-            </Button>
-            <Button variant="destructive" onClick={run} disabled={pending}>
-              {pending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-              {copy?.confirm}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        onOpenChange={(open) => !open && onClose()}
+        verb={copy?.verb ?? 'Confirm'}
+        resourceType={copy?.resourceType ?? 'access for'}
+        resourceName={name}
+        consequences={copy?.consequences}
+        irreversible={false}
+        isPending={pending}
+        onConfirm={run}
+      />
     </>
   )
 }
