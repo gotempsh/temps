@@ -21,7 +21,7 @@ use crate::error::NetworkPolicyError;
 use crate::service::{NetworkPolicyService, NodeModeEntry, CONTROL_PLANE_NODE_ID};
 use sea_orm::EntityTrait;
 use temps_entities::deployment_config::DeploymentConfig;
-use temps_entities::{environments, projects};
+use temps_entities::{compose_placements, environments, projects};
 
 /// Where an operator sets a node's mode.
 pub const NODE_MODE_SETUP_PATH: &str = "/settings/network-policy";
@@ -191,6 +191,30 @@ pub fn placement_candidates(
         .collect()
 }
 
+/// Where an environment that runs nowhere yet starts on its next deployment.
+///
+/// A Compose stack with a stored home (`compose_placements`, `Some(None)`
+/// being the control plane) goes back to that home whatever Target Nodes
+/// now say, because its volumes live there; a requested move has already
+/// rewritten the home to the destination. Otherwise the environment's
+/// non-empty `target_nodes`, else its project's, as the scheduler resolves
+/// them; `None` when nothing pins it.
+pub fn next_home(
+    compose_home: Option<Option<i32>>,
+    environment: Option<&DeploymentConfig>,
+    project: Option<&DeploymentConfig>,
+) -> Option<Vec<i32>> {
+    if let Some(home) = compose_home {
+        return Some(vec![home.unwrap_or(CONTROL_PLANE_NODE_ID)]);
+    }
+    let pinned = |config: Option<&DeploymentConfig>| {
+        config
+            .and_then(|c| c.target_nodes.clone())
+            .filter(|nodes| !nodes.is_empty())
+    };
+    pinned(environment).or_else(|| pinned(project))
+}
+
 /// Assesses the whole instance: what a workload created now would get,
 /// wherever it is placed. Used where an instance-wide default is set.
 pub fn assess_instance(nodes: &[NodeModeEntry]) -> Enforcement {
@@ -303,10 +327,9 @@ impl NetworkPolicyService {
         Ok(self.assess_placement(subject, &placed_on, &nodes, pinned.as_deref()))
     }
 
-    /// The nodes an environment that runs nowhere yet is pinned to: its
-    /// `deployment_config.target_nodes`, else its project's, as the
-    /// scheduler resolves them. `None` when it is placed (its placement is
-    /// what counts), for other kinds, or when nothing is pinned.
+    /// The nodes an environment that runs nowhere yet will run on next: see
+    /// [`next_home`]. `None` when it is placed (its placement is what
+    /// counts), for other kinds, or when nothing is pinned.
     pub(crate) async fn pinned_nodes(
         &self,
         subject: WorkloadRef,
@@ -328,13 +351,18 @@ impl NetworkPolicyService {
         else {
             return Ok(None);
         };
-        let pinned = |config: Option<&DeploymentConfig>| {
-            config
-                .and_then(|c| c.target_nodes.clone())
-                .filter(|nodes| !nodes.is_empty())
-        };
-        Ok(pinned(environment.deployment_config.as_ref())
-            .or_else(|| pinned(project.as_ref().and_then(|p| p.deployment_config.as_ref()))))
+        let compose_home = compose_placements::Entity::find_by_id(id)
+            .one(self.db.as_ref())
+            .await
+            .map_err(NetworkPolicyError::db(
+                "read the stored home of a Compose environment",
+            ))?
+            .map(|placement| placement.node_id);
+        Ok(next_home(
+            compose_home,
+            environment.deployment_config.as_ref(),
+            project.as_ref().and_then(|p| p.deployment_config.as_ref()),
+        ))
     }
 
     /// [`assess`] for a workload that runs nowhere yet against the nodes it
@@ -612,5 +640,56 @@ mod tests {
         );
         assert!(!result.configured);
         assert!(result.nodes.is_empty());
+    }
+
+    fn targets(nodes: &[i32]) -> DeploymentConfig {
+        DeploymentConfig {
+            target_nodes: Some(nodes.to_vec()),
+            ..Default::default()
+        }
+    }
+
+    /// A Compose stack goes back to its stored home whatever Target Nodes
+    /// now say, so that home is what it is judged against.
+    #[test]
+    fn a_stored_compose_home_wins_over_target_nodes() {
+        let env_targets = targets(&[4]);
+        let project = targets(&[5]);
+        assert_eq!(
+            next_home(Some(Some(7)), Some(&env_targets), Some(&project)),
+            Some(vec![7])
+        );
+        // `None` as the home is the control plane.
+        assert_eq!(
+            next_home(Some(None), Some(&env_targets), None),
+            Some(vec![CONTROL_PLANE_NODE_ID])
+        );
+        // Without a stored home: the environment's targets, else the
+        // project's; an empty list pins nothing.
+        assert_eq!(
+            next_home(None, Some(&env_targets), Some(&project)),
+            Some(vec![4])
+        );
+        assert_eq!(
+            next_home(None, Some(&targets(&[])), Some(&project)),
+            Some(vec![5])
+        );
+        assert_eq!(next_home(None, None, None), None);
+
+        // Home on a node that is off, new targets that enforce: still a gap.
+        let nodes = [
+            node(4, "worker-1", NodeMode::Enforce, true),
+            node(7, "worker-home", NodeMode::Off, true),
+        ];
+        let home = next_home(Some(Some(7)), Some(&env_targets), None);
+        let result = assess(
+            environment(1),
+            &[],
+            &placement_candidates(&nodes, true, home.as_deref()),
+        );
+        assert!(!result.configured, "{result:?}");
+        assert!(result
+            .reason
+            .is_some_and(|r| r.contains("worker-home (off)")));
     }
 }

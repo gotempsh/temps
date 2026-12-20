@@ -520,6 +520,27 @@ async fn a_restricted_environment_on_a_node_that_is_not_enforcing_says_so() {
     let (_, policy) = send(state.clone(), admin(), "GET", &subject, None).await;
     assert_eq!(policy["enforcement"]["placed"], false, "{policy}");
     assert_eq!(policy["enforcement"]["configured"], true, "{policy}");
+    // A Compose stack whose stored home is worker-1 goes back there on its
+    // next deployment whatever Target Nodes say, so the pin to the control
+    // plane does not protect it.
+    c.execute_unprepared(&format!(
+        "INSERT INTO compose_placements (environment_id, node_id) \
+         VALUES ({environment}, {worker})"
+    ))
+    .await
+    .expect("compose home");
+    let (_, policy) = send(state.clone(), admin(), "GET", &subject, None).await;
+    assert_eq!(policy["enforcement"]["placed"], false, "{policy}");
+    assert_eq!(policy["enforcement"]["configured"], false, "{policy}");
+    assert!(
+        policy["enforcement"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("worker-1 (off)") && !r.contains("control-plane")),
+        "{policy}"
+    );
+    c.execute_unprepared("DELETE FROM compose_placements")
+        .await
+        .expect("drop compose home");
     c.execute_unprepared(&format!(
         "UPDATE environments SET deployment_config = NULL WHERE id = {environment}"
     ))
