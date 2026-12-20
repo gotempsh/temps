@@ -170,13 +170,16 @@ fn make_audit_context(auth: &temps_authz::AuthContext, metadata: &RequestMetadat
 }
 
 /// Longest the notices to destinations a channel change took away may take.
-/// Providers have their own timeouts; this only bounds the background task.
-const DEPARTED_NOTICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// They are sent at once, so this bounds the slowest; providers have their
+/// own timeouts, up to 120 seconds for a webhook.
+const DEPARTED_NOTICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Before a notification provider or route changes: the destinations that
 /// receive the alert about such a change now, so the ones the change takes
-/// away can be told afterwards. `None`, logged, when they cannot be read;
-/// the change itself goes ahead.
+/// away can be told afterwards. Call it holding
+/// `NotificationService::lock_channel_changes` until
+/// [`tell_departed_destinations`]. `None`, logged, when they cannot be
+/// read; the change itself goes ahead.
 async fn channel_destinations_before(app_state: &NotificationState) -> Option<DestinationSnapshot> {
     match app_state
         .notification_service
@@ -194,10 +197,12 @@ async fn channel_destinations_before(app_state: &NotificationState) -> Option<De
     }
 }
 
-/// After a notification provider or route change succeeded: tell, in the
-/// background, each destination of `before` that the change took away (see
-/// [`crate::security_events::departed`]). The request does not wait for it.
-fn tell_departed_destinations(
+/// After a notification provider or route change succeeded: work out, still
+/// holding the channel-change lock, which destinations of `before` it took
+/// away, then tell them in the background (see
+/// [`crate::security_events::departed`]). The request does not wait for the
+/// sends.
+async fn tell_departed_destinations(
     app_state: &NotificationState,
     before: Option<DestinationSnapshot>,
     auth: &temps_authz::AuthContext,
@@ -217,15 +222,29 @@ fn tell_departed_destinations(
     ) else {
         return;
     };
+    let departures = match app_state.notification_service.departed_since(before).await {
+        Ok(departures) => departures,
+        Err(error) => {
+            warn!(
+                operation,
+                error = %error,
+                "could not work out which destinations a channel change took away"
+            );
+            return;
+        }
+    };
+    if departures.provider_ids().is_empty() {
+        return;
+    }
     let service = app_state.notification_service.clone();
     tokio::spawn(async move {
         match tokio::time::timeout(
             DEPARTED_NOTICE_TIMEOUT,
-            service.notify_departed(before, &notice),
+            service.tell_departed(departures, &notice),
         )
         .await
         {
-            Ok(Ok(told)) => {
+            Ok(told) => {
                 if told > 0 {
                     info!(
                         operation,
@@ -233,11 +252,6 @@ fn tell_departed_destinations(
                     );
                 }
             }
-            Ok(Err(error)) => warn!(
-                operation,
-                error = %error,
-                "could not tell the destinations a channel change took away"
-            ),
             Err(_) => warn!(
                 operation,
                 timeout_secs = DEPARTED_NOTICE_TIMEOUT.as_secs(),
@@ -1070,6 +1084,7 @@ async fn update_notification_provider(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
     info!("Updating notification provider {}", id);
+    let _channel_change = app_state.notification_service.lock_channel_changes().await;
     let departed_before = channel_destinations_before(&app_state).await;
     match app_state
         .notification_service
@@ -1096,7 +1111,8 @@ async fn update_notification_provider(
                     ("provider_id", provider.id.to_string()),
                     ("provider_type", provider.provider_type.clone()),
                 ],
-            );
+            )
+            .await;
 
             let config = app_state
                 .notification_service
@@ -1156,6 +1172,7 @@ async fn delete_notification_provider(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersDelete);
     info!("Deleting notification provider {}", id);
+    let _channel_change = app_state.notification_service.lock_channel_changes().await;
     let departed_before = channel_destinations_before(&app_state).await;
     match app_state.notification_service.delete_provider(id).await {
         Ok(true) => {
@@ -1175,7 +1192,8 @@ async fn delete_notification_provider(
                 &metadata,
                 "NOTIFICATION_PROVIDER_DELETED",
                 vec![("provider_id", id.to_string())],
-            );
+            )
+            .await;
 
             Ok(StatusCode::NO_CONTENT)
         }
@@ -1434,6 +1452,7 @@ async fn update_slack_provider(
         config: request.config.map(SlackConfig::into_stored_value),
         enabled: request.enabled,
     };
+    let _channel_change = app_state.notification_service.lock_channel_changes().await;
     let departed_before = channel_destinations_before(&app_state).await;
     match app_state
         .notification_service
@@ -1460,7 +1479,8 @@ async fn update_slack_provider(
                     ("provider_id", provider.id.to_string()),
                     ("provider_type", provider.provider_type.clone()),
                 ],
-            );
+            )
+            .await;
 
             let config = app_state
                 .notification_service
@@ -1528,6 +1548,7 @@ async fn update_notification_email_provider(
         config: request.config.map(EmailConfig::into_stored_value),
         enabled: request.enabled,
     };
+    let _channel_change = app_state.notification_service.lock_channel_changes().await;
     let departed_before = channel_destinations_before(&app_state).await;
     match app_state
         .notification_service
@@ -1554,7 +1575,8 @@ async fn update_notification_email_provider(
                     ("provider_id", provider.id.to_string()),
                     ("provider_type", provider.provider_type.clone()),
                 ],
-            );
+            )
+            .await;
 
             let config = app_state
                 .notification_service
@@ -1702,6 +1724,7 @@ async fn update_webhook_provider(
         config: request.config.map(WebhookConfig::into_stored_value),
         enabled: request.enabled,
     };
+    let _channel_change = app_state.notification_service.lock_channel_changes().await;
     let departed_before = channel_destinations_before(&app_state).await;
     match app_state
         .notification_service
@@ -1728,7 +1751,8 @@ async fn update_webhook_provider(
                     ("provider_id", provider.id.to_string()),
                     ("provider_type", provider.provider_type.clone()),
                 ],
-            );
+            )
+            .await;
 
             let config = app_state
                 .notification_service
@@ -1868,6 +1892,7 @@ async fn update_cloudflare_provider(
         config: request.config.map(CloudflareConfig::into_stored_value),
         enabled: request.enabled,
     };
+    let _channel_change = app_state.notification_service.lock_channel_changes().await;
     let departed_before = channel_destinations_before(&app_state).await;
     match app_state
         .notification_service
@@ -1894,7 +1919,8 @@ async fn update_cloudflare_provider(
                     ("provider_id", provider.id.to_string()),
                     ("provider_type", provider.provider_type.clone()),
                 ],
-            );
+            )
+            .await;
 
             let config = app_state
                 .notification_service
@@ -2024,6 +2050,7 @@ async fn update_telegram_provider(
         config: request.config.map(TelegramConfig::into_stored_value),
         enabled: request.enabled,
     };
+    let _channel_change = app_state.notification_service.lock_channel_changes().await;
     let departed_before = channel_destinations_before(&app_state).await;
     let provider = app_state
         .notification_service
@@ -2060,7 +2087,8 @@ async fn update_telegram_provider(
             ("provider_id", provider.id.to_string()),
             ("provider_type", provider.provider_type.clone()),
         ],
-    );
+    )
+    .await;
 
     let response = provider_response(&app_state, provider)?;
     Ok((StatusCode::OK, Json(response)))
@@ -2655,6 +2683,7 @@ async fn update_notification_route(
     Json(request): Json<UpdateNotificationRouteRequest>,
 ) -> Result<Json<NotificationRoute>, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
+    let _channel_change = app_state.notification_service.lock_channel_changes().await;
     let departed_before = channel_destinations_before(&app_state).await;
     let route = app_state
         .notification_routing_service
@@ -2685,7 +2714,8 @@ async fn update_notification_route(
         &metadata,
         "NOTIFICATION_ROUTE_UPDATED",
         vec![("route_id", route.id.to_string())],
-    );
+    )
+    .await;
     Ok(Json(route))
 }
 
@@ -2708,6 +2738,7 @@ async fn delete_notification_route(
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<StatusCode, Problem> {
     permission_guard!(auth, NotificationProvidersDelete);
+    let _channel_change = app_state.notification_service.lock_channel_changes().await;
     let departed_before = channel_destinations_before(&app_state).await;
     app_state
         .notification_routing_service
@@ -2729,7 +2760,8 @@ async fn delete_notification_route(
         &metadata,
         "NOTIFICATION_ROUTE_DELETED",
         vec![("route_id", id.to_string())],
-    );
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -2381,7 +2381,8 @@ fn destination_keys(provider_type: &str) -> Option<&'static [&'static str]> {
     match provider_type {
         "email" => Some(&["smtp_host", "smtp_port"]),
         "cloudflare" => Some(&["account_id"]),
-        "slack" => Some(&["webhook_url", "channel"]),
+        // The webhook decides the channel; the stored `channel` is not sent.
+        "slack" => Some(&["webhook_url"]),
         "webhook" => Some(&["url"]),
         TELEGRAM_PROVIDER_TYPE => Some(&["chat_id", "message_thread_id"]),
         _ => None,
@@ -2393,7 +2394,17 @@ fn has_recipient_list(provider_type: &str) -> bool {
     matches!(provider_type, "email" | "cloudflare")
 }
 
-/// The recipients in `config`'s `to_addresses`, trimmed and lowercased.
+/// The mailbox a recipient value delivers to, for comparing two values:
+/// its address without a display name, lowercased (`Ops <ops@example.test>`
+/// and `ops@example.test` are the same mailbox).
+fn mailbox_address(value: &str) -> String {
+    match value.parse::<Mailbox>() {
+        Ok(mailbox) => mailbox.email.to_string().to_ascii_lowercase(),
+        Err(_) => value.trim().to_ascii_lowercase(),
+    }
+}
+
+/// The mailboxes in `config`'s `to_addresses`; see [`mailbox_address`].
 fn recipients(config: &serde_json::Value) -> Vec<String> {
     config
         .get("to_addresses")
@@ -2402,7 +2413,7 @@ fn recipients(config: &serde_json::Value) -> Vec<String> {
             addresses
                 .iter()
                 .filter_map(serde_json::Value::as_str)
-                .map(|address| address.trim().to_ascii_lowercase())
+                .map(mailbox_address)
                 .collect()
         })
         .unwrap_or_default()
@@ -2440,7 +2451,7 @@ fn departed_destination(
         .filter(|address| {
             address
                 .as_str()
-                .is_some_and(|address| !kept.contains(&address.trim().to_ascii_lowercase()))
+                .is_some_and(|address| !kept.contains(&mailbox_address(address)))
         })
         .cloned()
         .collect();
@@ -2488,11 +2499,52 @@ impl DestinationSnapshot {
     }
 }
 
+/// The destinations a change took away; see
+/// [`NotificationService::departed_since`]. Holds their configuration as it
+/// was, decrypted, only until [`NotificationService::tell_departed`] sends;
+/// its `Debug` shows provider IDs alone.
+pub struct Departures {
+    destinations: Vec<DepartedDestination>,
+    /// No email provider reaches the administrators any more.
+    tell_administrators: bool,
+}
+
+struct DepartedDestination {
+    provider: notification_providers::Model,
+    /// The configuration to tell it with.
+    config: serde_json::Value,
+    /// No longer reached at all, as opposed to reached somewhere else.
+    gone: bool,
+}
+
+impl Departures {
+    /// The providers it would tell.
+    pub fn provider_ids(&self) -> Vec<i32> {
+        self.destinations
+            .iter()
+            .map(|destination| destination.provider.id)
+            .collect()
+    }
+}
+
+impl std::fmt::Debug for Departures {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Departures")
+            .field("provider_ids", &self.provider_ids())
+            .field("tell_administrators", &self.tell_administrators)
+            .finish()
+    }
+}
+
 pub struct NotificationService {
     db: Arc<DatabaseConnection>,
     encryption_service: Arc<temps_core::EncryptionService>,
     cloud: Option<Arc<dyn ManagedNotificationSender>>,
     routing_service: NotificationRoutingService,
+    /// Held across a notification provider or route change, from the
+    /// snapshot of who receives security alerts to the comparison after it,
+    /// so the two bracket exactly that change.
+    channel_changes: tokio::sync::Mutex<()>,
 }
 
 impl NotificationService {
@@ -2502,6 +2554,7 @@ impl NotificationService {
     ) -> Self {
         Self {
             routing_service: NotificationRoutingService::new(db.clone()),
+            channel_changes: tokio::sync::Mutex::new(()),
             db,
             encryption_service,
             cloud: None,
@@ -2515,6 +2568,7 @@ impl NotificationService {
     ) -> Self {
         Self {
             routing_service: NotificationRoutingService::new(db.clone()),
+            channel_changes: tokio::sync::Mutex::new(()),
             db,
             encryption_service,
             cloud: Some(cloud),
@@ -3713,7 +3767,7 @@ impl NotificationService {
 
     /// The providers a notification at `severity` reaches now, each with
     /// the configuration it is stored with: taken before a notification
-    /// provider or route changes, so [`Self::notify_departed`] can tell the
+    /// provider or route changes, so [`Self::departed_since`] can tell the
     /// destinations the change takes away.
     pub async fn snapshot_destinations(
         &self,
@@ -3735,25 +3789,32 @@ impl NotificationService {
         })
     }
 
-    /// Send `notification` to every destination of `before` that a change
-    /// since took away: a provider no longer reached at the snapshot's
-    /// severity (deleted, disabled, or no longer on a route covering it), or
-    /// reached somewhere else (see [`departed_destination`]: a new URL,
-    /// channel, chat or mail server, or recipients removed from its list).
-    /// Each goes out with the configuration it had when the snapshot was
-    /// taken, narrowed to the removed recipients when only some were, so
-    /// the old destination hears that it was replaced.
+    /// Serialize notification provider and route changes: hold the guard
+    /// from [`Self::snapshot_destinations`] until [`Self::departed_since`],
+    /// so a concurrent change cannot slip between them and be reported as
+    /// this one. Temps runs one control plane per instance, so a lock in
+    /// this process covers every change.
+    pub async fn lock_channel_changes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.channel_changes.lock().await
+    }
+
+    /// The destinations of `before` that a change since took away: a
+    /// provider no longer reached at the snapshot's severity (deleted,
+    /// disabled, or no longer on a route covering it), or reached somewhere
+    /// else (see [`departed_destination`]: a new URL, chat or mail server,
+    /// or recipients removed from its list). Each keeps the configuration it
+    /// had when the snapshot was taken, narrowed to the removed recipients
+    /// when only some were. A destination still reached as before is left
+    /// out, whatever else changed (a rotated password or token, a new sender
+    /// name): the change's own notification reaches it.
     ///
-    /// A destination still reached as before is skipped, whatever else
-    /// changed (a rotated password or token, a new sender name): the
-    /// change's own notification reaches it. Failures are logged per
-    /// destination and do not stop the others. Returns how many
-    /// destinations accepted it.
-    pub async fn notify_departed(
+    /// Call it right after the change, under the same
+    /// [`Self::lock_channel_changes`] guard as the snapshot, and hand the
+    /// result to [`Self::tell_departed`].
+    pub async fn departed_since(
         &self,
         before: DestinationSnapshot,
-        notification: &Notification,
-    ) -> std::result::Result<usize, NotificationRouteError> {
+    ) -> std::result::Result<Departures, NotificationRouteError> {
         let reached = self
             .routing_service
             .resolve_provider_models(before.severity)
@@ -3767,8 +3828,7 @@ impl NotificationService {
             .into_iter()
             .map(|provider| (provider.id, self.stored_config(&provider)))
             .collect();
-        let mut accepted = 0;
-        let mut admins_told = false;
+        let mut destinations = Vec::new();
         for (provider, config) in before.providers {
             let Some(config) = config else {
                 warn!(
@@ -3778,72 +3838,183 @@ impl NotificationService {
                 );
                 continue;
             };
+            let gone = !now.contains_key(&provider.id);
             let current = now.get(&provider.id).and_then(Option::as_ref);
-            let Some(departed) = departed_destination(&provider.provider_type, &config, current)
-            else {
-                continue;
-            };
-            let delivered = if provider.provider_type == "email" {
-                // Only the recipients taken away: the administrators are
-                // told only when the change left no email provider reaching
-                // them, and once.
-                let include_admins =
-                    !admins_told && !now.contains_key(&provider.id) && !email_still_reached;
-                let told = self
-                    .tell_departed_email(provider.id, &departed, include_admins, notification)
-                    .await;
-                admins_told |= include_admins && matches!(told, Ok(true));
-                told
-            } else {
-                match self
-                    .encryption_service
-                    .encrypt_string(&departed.to_string())
-                {
-                    Ok(encrypted) => {
-                        let mut model = provider.clone();
-                        model.config = encrypted;
-                        match self.load_provider(&model).await {
-                            Ok(loaded) => loaded.send(notification).await.map(|()| true),
-                            Err(error) => Err(error),
-                        }
+            if let Some(config) = departed_destination(&provider.provider_type, &config, current) {
+                destinations.push(DepartedDestination {
+                    provider,
+                    config,
+                    gone,
+                });
+            }
+        }
+        Ok(Departures {
+            destinations,
+            tell_administrators: !email_still_reached,
+        })
+    }
+
+    /// Send `notification` to every destination in `departures`, all at
+    /// once so a slow one does not hold up the others, each with the
+    /// configuration it had before the change. An email provider writes
+    /// only to the recipients taken away. When the change left no email
+    /// provider reaching the administrators, they are told too, through an
+    /// email provider the change removed, each once. Failures are logged per
+    /// destination. Returns how many destinations accepted it.
+    pub async fn tell_departed(
+        &self,
+        departures: Departures,
+        notification: &Notification,
+    ) -> usize {
+        let Departures {
+            destinations,
+            tell_administrators,
+        } = departures;
+        let carriers: Vec<&DepartedDestination> = if tell_administrators {
+            destinations
+                .iter()
+                .filter(|destination| {
+                    destination.gone && destination.provider.provider_type == "email"
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (told, _) = futures::future::join(
+            futures::future::join_all(
+                destinations
+                    .iter()
+                    .map(|destination| self.tell_one_departed(destination, notification)),
+            ),
+            self.tell_administrators_departed(&carriers, notification),
+        )
+        .await;
+        told.into_iter().filter(|told| *told).count()
+    }
+
+    /// Tell one departed destination. `false` when it was not told: it
+    /// failed (logged), or an email provider listed nobody but the
+    /// administrators.
+    async fn tell_one_departed(
+        &self,
+        destination: &DepartedDestination,
+        notification: &Notification,
+    ) -> bool {
+        let provider = &destination.provider;
+        let delivered = if provider.provider_type == "email" {
+            match self
+                .email_from_config(provider.id, &destination.config)
+                .await
+            {
+                Ok(email) if email.to_addresses.is_empty() => return false,
+                Ok(email) => {
+                    let recipients = email.to_addresses.clone();
+                    email.send_only_to(notification, recipients).await
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            match self
+                .encryption_service
+                .encrypt_string(&destination.config.to_string())
+            {
+                Ok(encrypted) => {
+                    let mut model = provider.clone();
+                    model.config = encrypted;
+                    match self.load_provider(&model).await {
+                        Ok(loaded) => loaded.send(notification).await,
+                        Err(error) => Err(error),
                     }
-                    Err(error) => Err(NotificationError::ConfigDecryption {
-                        provider_id: Some(provider.id),
-                        reason: error.to_string(),
-                    }),
                 }
-            };
-            match delivered {
-                Ok(false) => {}
-                Ok(true) => {
-                    accepted += 1;
-                    info!(
-                        provider_id = provider.id,
-                        provider_type = %provider.provider_type,
-                        "told a notification destination that a change took it away"
-                    );
-                }
-                Err(error) => warn!(
+                Err(error) => Err(NotificationError::ConfigDecryption {
+                    provider_id: Some(provider.id),
+                    reason: error.to_string(),
+                }),
+            }
+        };
+        match delivered {
+            Ok(()) => {
+                info!(
+                    provider_id = provider.id,
+                    provider_type = %provider.provider_type,
+                    "told a notification destination that a change took it away"
+                );
+                true
+            }
+            Err(error) => {
+                warn!(
                     provider_id = provider.id,
                     provider_type = %provider.provider_type,
                     error = %error,
                     "could not tell a notification destination that a change took it away"
-                ),
+                );
+                false
             }
         }
-        Ok(accepted)
     }
 
-    /// Send `notification` through an email provider configured as `config`
-    /// to its listed recipients only, and to the administrators when
-    /// `include_admins`. `Ok(false)` when that leaves nobody to tell.
-    async fn tell_departed_email(
+    /// Tell each administrator once, through the first of `carriers` (email
+    /// providers the change removed) that accepts a message to them: an
+    /// administrator one server refuses is tried on the next. Returns how
+    /// many were told.
+    async fn tell_administrators_departed(
+        &self,
+        carriers: &[&DepartedDestination],
+        notification: &Notification,
+    ) -> usize {
+        let mut pending: Option<Vec<String>> = None;
+        let mut told = 0;
+        for carrier in carriers {
+            let email = match self
+                .email_from_config(carrier.provider.id, &carrier.config)
+                .await
+            {
+                Ok(email) => email,
+                Err(error) => {
+                    warn!(
+                        provider_id = carrier.provider.id,
+                        error = %error,
+                        "could not prepare an email provider to tell the administrators of a channel change"
+                    );
+                    continue;
+                }
+            };
+            if pending.is_none() {
+                pending = Some(email.admin_emails().await);
+            }
+            let Some(remaining) = pending.as_mut() else {
+                continue;
+            };
+            let mut refused = Vec::new();
+            for administrator in std::mem::take(remaining) {
+                match email
+                    .send_only_to(notification, vec![administrator.clone()])
+                    .await
+                {
+                    Ok(()) => told += 1,
+                    Err(_) => refused.push(administrator),
+                }
+            }
+            *remaining = refused;
+            if remaining.is_empty() {
+                break;
+            }
+        }
+        if let Some(remaining) = pending.filter(|remaining| !remaining.is_empty()) {
+            warn!(
+                administrators = remaining.len(),
+                "some administrators could not be told that a channel change took away their last email destination"
+            );
+        }
+        told
+    }
+
+    /// An email provider configured as `config`, ready to send.
+    async fn email_from_config(
         &self,
         provider_id: i32,
         config: &serde_json::Value,
-        include_admins: bool,
-        notification: &Notification,
-    ) -> Result<bool> {
+    ) -> Result<EmailProvider> {
         let mut email: EmailProvider = serde_json::from_value(config.clone()).map_err(|error| {
             NotificationError::ConfigParse {
                 provider_id: Some(provider_id),
@@ -3851,15 +4022,7 @@ impl NotificationService {
             }
         })?;
         email.initialize(self.db.clone()).await?;
-        let mut recipients = email.to_addresses.clone();
-        if include_admins {
-            recipients.extend(email.admin_emails().await);
-        }
-        if recipients.is_empty() {
-            return Ok(false);
-        }
-        email.send_only_to(notification, recipients).await?;
-        Ok(true)
+        Ok(email)
     }
 
     /// A provider's configuration as stored, for comparing two versions of
@@ -4651,6 +4814,7 @@ mod tests {
     ) -> NotificationService {
         NotificationService {
             routing_service: NotificationRoutingService::new(db.clone()),
+            channel_changes: tokio::sync::Mutex::new(()),
             db,
             encryption_service,
             cloud: Some(cloud),
@@ -4679,6 +4843,7 @@ mod tests {
     fn episode_service(db: Arc<DatabaseConnection>) -> NotificationService {
         NotificationService {
             routing_service: NotificationRoutingService::new(db.clone()),
+            channel_changes: tokio::sync::Mutex::new(()),
             db,
             encryption_service: Arc::new(temps_core::EncryptionService::new_from_password(
                 "notification-episode-test",
@@ -5323,6 +5488,19 @@ mod tests {
             None
         );
 
+        // The Slack webhook decides the channel; the stored one is not sent.
+        let slack =
+            serde_json::json!({"webhook_url": "https://hooks.example.test/s", "channel": "#ops"});
+        let renamed =
+            serde_json::json!({"webhook_url": "https://hooks.example.test/s", "channel": "#all"});
+        assert_eq!(departed_destination("slack", &slack, Some(&renamed)), None);
+
+        // A new display name on the same mailbox removes nobody.
+        let named = email_destination("old-secret", "Temps", &["Ops <ops@example.test>"]);
+        let renamed = email_destination("old-secret", "Temps", &["Team <OPS@example.test>"]);
+        assert_eq!(departed_destination("email", &named, Some(&renamed)), None);
+        assert_eq!(departed_destination("email", &before, Some(&renamed)), None);
+
         // Adding a recipient removes nobody.
         let added = email_destination(
             "old-secret",
@@ -5359,10 +5537,10 @@ mod tests {
 
         let slack =
             serde_json::json!({"webhook_url": "https://hooks.example.test/s", "channel": "#ops"});
-        let other_channel =
-            serde_json::json!({"webhook_url": "https://hooks.example.test/s", "channel": "#all"});
+        let other_hook =
+            serde_json::json!({"webhook_url": "https://hooks.example.test/t", "channel": "#ops"});
         assert_eq!(
-            departed_destination("slack", &slack, Some(&other_channel)),
+            departed_destination("slack", &slack, Some(&other_hook)),
             Some(slack.clone())
         );
 
@@ -5487,7 +5665,9 @@ mod tests {
             Some("Temps alerts"),
         ));
         rewritten.update(db.as_ref()).await.unwrap();
-        assert_eq!(service.notify_departed(before, &notice).await.unwrap(), 0);
+        let departures = service.departed_since(before).await.unwrap();
+        assert!(departures.provider_ids().is_empty(), "{departures:?}");
+        assert_eq!(service.tell_departed(departures, &notice).await, 0);
         assert!(delivered.lock().unwrap().is_empty());
 
         // A provider is given a new address.
@@ -5498,7 +5678,8 @@ mod tests {
         let mut redirected: notification_providers::ActiveModel = moved.clone().into();
         redirected.config = Set(stored_email_config(&service, port, "new@example.test"));
         redirected.update(db.as_ref()).await.unwrap();
-        let told = service.notify_departed(before, &notice).await.unwrap();
+        let departures = service.departed_since(before).await.unwrap();
+        let told = service.tell_departed(departures, &notice).await;
 
         assert_eq!(told, 1);
         assert_eq!(*delivered.lock().unwrap(), vec!["old@example.test"]);
@@ -5511,7 +5692,8 @@ mod tests {
             .unwrap();
         assert_eq!(before.provider_ids().len(), 2);
         routing.delete(route.id).await.unwrap();
-        let told = service.notify_departed(before, &notice).await.unwrap();
+        let departures = service.departed_since(before).await.unwrap();
+        let told = service.tell_departed(departures, &notice).await;
 
         // No email provider reaches the administrators any more, so they
         // are told too, once; while one still did (the steps above) they

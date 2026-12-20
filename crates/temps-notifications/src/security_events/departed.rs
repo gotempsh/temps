@@ -12,7 +12,8 @@
 //! ([`crate::services::NotificationService::snapshot_destinations`]), and
 //! once the change succeeded it sends each one the change took away the
 //! notice built here, with the configuration it had before
-//! ([`crate::services::NotificationService::notify_departed`]).
+//! ([`crate::services::NotificationService::departed_since`] and
+//! [`crate::services::NotificationService::tell_departed`]).
 
 use chrono::{DateTime, Utc};
 use temps_core::security_events::{

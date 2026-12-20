@@ -19,6 +19,7 @@ temps-entities = { path = "../temps-entities" }
 temps-cloud = { path = "../temps-cloud" }
 temps-cloud-protocol = { path = "../temps-cloud-protocol" }
 tokio = { workspace = true }
+futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sea-orm = { workspace = true }

@@ -15275,6 +15275,7 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "futures",
  "lettre",
  "reqwest 0.12.28",
  "sea-orm 1.1.20",
