@@ -41,6 +41,36 @@ export function oneShotSensitiveActionRetry(retry: () => void): () => void {
   }
 }
 
+/** Per-call callbacks a save passes to its mutation. */
+export interface SaveCallbacks {
+  onSuccess: () => void
+  onError: (error: unknown) => void
+}
+
+/**
+ * A save whose retry after identity verification carries the same `onSaved`
+ * as the first attempt. Retrying with the bare variables would drop the
+ * per-call callback, so whatever the caller does once the server stored the
+ * body (moving an editor's baseline) would never run.
+ */
+export function saveWithVerificationRetry<V>(
+  mutate: (variables: V, callbacks: SaveCallbacks) => void,
+  handleSensitiveActionError: (error: unknown, retry: () => void) => boolean,
+  onFailure: (error: unknown) => void
+): (variables: V, onSaved: () => void) => void {
+  const save = (variables: V, onSaved: () => void): void => {
+    mutate(variables, {
+      onSuccess: onSaved,
+      onError: (error) => {
+        if (handleSensitiveActionError(error, () => save(variables, onSaved)))
+          return
+        onFailure(error)
+      },
+    })
+  }
+  return save
+}
+
 export function canCloseSensitiveActionDialog(isVerifying: boolean): boolean {
   return !isVerifying
 }

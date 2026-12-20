@@ -46,6 +46,7 @@ import {
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { saveWithVerificationRetry } from '@/lib/sensitiveActionProblem'
 import {
   keepPreviousData,
   useMutation,
@@ -120,17 +121,15 @@ export function OidcProviderDetailPage() {
         queryKey: listOidcProvidersQueryKey(),
       })
     },
-    onError: (error, variables) => {
-      if (
-        handleSensitiveActionError(error, () =>
-          updateProvider.mutate(variables)
-        )
-      ) {
-        return
-      }
-      toast.error(problemMessage(error, 'Failed to update SSO provider'))
-    },
   })
+  // The retry after identity verification keeps the editor's `onSaved`, so a
+  // save that needed verification still moves the editor's baseline.
+  const saveProvider = saveWithVerificationRetry(
+    updateProvider.mutate,
+    handleSensitiveActionError,
+    (error) =>
+      toast.error(problemMessage(error, 'Failed to update SSO provider'))
+  )
 
   const deleteProvider = useMutation({
     ...deleteOidcProviderMutation(),
@@ -276,10 +275,7 @@ export function OidcProviderDetailPage() {
         provider={provider}
         redirectUri={redirectUri}
         onSave={(body, onSaved) =>
-          updateProvider.mutate(
-            { path: { provider_id: provider.id }, body },
-            { onSuccess: onSaved }
-          )
+          saveProvider({ path: { provider_id: provider.id }, body }, onSaved)
         }
         saving={updateProvider.isPending}
         onTest={() => {
