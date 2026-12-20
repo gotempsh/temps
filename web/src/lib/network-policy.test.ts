@@ -9,6 +9,7 @@ import {
   allowedEgressDestinations,
   applyProfileChange,
   egressDenyRules,
+  enforcementNotChecked,
   effectivePolicyEnforcementText,
   egressProfileSummary,
   HOST_RULES_UNAVAILABLE,
@@ -323,7 +324,7 @@ describe('applyProfileChange', () => {
     // Everything else about the policy is kept.
     expect(next.subject_id).toBe(1)
   })
-  test('keeps the loaded enforcement when the server could not read it', () => {
+  test('reads as not checked, never enforced, when the server could not read it', () => {
     const before = policy()
     const next = applyProfileChange(before, {
       egress: 'open',
@@ -333,8 +334,15 @@ describe('applyProfileChange', () => {
       enforcement: null,
     })
     expect(next.profile.egress).toBe('open')
-    expect(next.enforcement).toEqual(before.enforcement)
-    expect(next.enforced).toBe(true)
+    // The earlier report may be out of date; it is not reused.
+    expect(next.enforced).toBe(false)
+    expect(enforcementNotChecked(next.enforcement)).toBe(true)
+    expect(next.enforcement.nodes).toEqual([])
+    expect(enforcementNotChecked(before.enforcement)).toBe(false)
+    // Not reported as an unenforced restriction either: it is unknown.
+    expect(
+      unenforcedRestrictionReason({ ...next, profile: before.profile })
+    ).toBeNull()
   })
 })
 
@@ -376,8 +384,18 @@ describe('allowedEgressDestinations', () => {
       })
     )
     expect(destinations).toEqual([
-      { id: 1, origin: 'link', text: 'service 12 on 5432/tcp' },
-      { id: 2, origin: 'operator', text: 'cidr 10.20.0.0/16 on every port' },
+      {
+        id: 1,
+        origin: 'link',
+        text: 'service 12 on 5432/tcp',
+        enforceable: true,
+      },
+      {
+        id: 2,
+        origin: 'operator',
+        text: 'cidr 10.20.0.0/16 on every port',
+        enforceable: true,
+      },
     ])
   })
 })
@@ -400,10 +418,28 @@ describe('egressDenyRules', () => {
           port_start: 5432,
         }),
         rule({ id: 3, action: 'deny', direction: 'ingress' }),
+        rule({
+          id: 4,
+          action: 'deny',
+          peer_kind: 'hostname',
+          peer_ref: 'example.test',
+          enforceable: false,
+        }),
       ],
     })
     expect(egressDenyRules(both)).toEqual([
-      { id: 2, origin: 'operator', text: 'cidr 10.20.0.0/16 on 5432/tcp' },
+      {
+        id: 2,
+        origin: 'operator',
+        text: 'cidr 10.20.0.0/16 on 5432/tcp',
+        enforceable: true,
+      },
+      {
+        id: 4,
+        origin: 'operator',
+        text: 'hostname example.test on every port/tcp',
+        enforceable: false,
+      },
     ])
     expect(egressDenyRules(policy())).toEqual([])
   })

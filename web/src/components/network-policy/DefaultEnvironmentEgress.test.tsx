@@ -108,7 +108,7 @@ test('an admin makes restricted the default and is told where it will not hold',
   api.restore()
 })
 
-test('a saved default whose enforcement could not be read keeps the last report', async () => {
+test('a saved default whose enforcement could not be read says so, then shows the re-read report', async () => {
   let stored = settings()
   const api = mockApi({
     [READ]: () => jsonResponse(stored),
@@ -131,8 +131,42 @@ test('a saved default whose enforcement could not be read keeps the last report'
   expect(
     await view.findByText(/whether every node enforces it could not be checked/)
   ).toBeTruthy()
-  // The report loaded before still names the node that does not enforce.
-  expect(view.getAllByText(REASON).length).toBeGreaterThan(0)
+  // The re-read brings a current report, naming the node that does not
+  // enforce.
+  await waitFor(() =>
+    expect(view.getAllByText(REASON).length).toBeGreaterThan(0)
+  )
+  api.restore()
+})
+
+test('a failed re-read after a save keeps the saved default on screen', async () => {
+  let reads = 0
+  const api = mockApi({
+    [READ]: () => {
+      reads += 1
+      return reads === 1
+        ? jsonResponse(settings())
+        : jsonResponse({ title: 'Unavailable', status: 503 }, 503)
+    },
+    [WRITE]: () =>
+      jsonResponse(
+        settings({ default_environment_egress: 'restricted', updated_by: 1 })
+      ),
+  })
+  const view = renderSection(true)
+  await waitFor(() => expect(pressed(view, /^Open/)).toBe('true'))
+
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: /^Restricted/ }))
+  })
+
+  await waitFor(() => expect(reads).toBeGreaterThan(1))
+  await waitFor(() => expect(pressed(view, /^Restricted/)).toBe('true'))
+  // The failure is said, next to the value, not instead of it.
+  await waitFor(() =>
+    expect(view.getByRole('button', { name: /^Open/ })).toBeTruthy()
+  )
+  expect(pressed(view, /^Restricted/)).toBe('true')
   api.restore()
 })
 

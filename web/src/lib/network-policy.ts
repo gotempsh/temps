@@ -468,20 +468,42 @@ export function effectivePolicyEnforcementText(
   return `Enforced on ${enforcement.nodes.map((node) => node.name).join(', ')}.`
 }
 
+/** Why the enforcement report is missing after a saved change. */
+export const ENFORCEMENT_NOT_CHECKED =
+  'The change was saved, but whether it is enforced where the workload runs could not be checked. It is shown again once the policy reloads.'
+
+/**
+ * Whether `enforcement` is the placeholder for a report the server could
+ * not produce after a saved change, rather than a report.
+ */
+export function enforcementNotChecked(
+  enforcement: EffectivePolicy['enforcement']
+): boolean {
+  return (
+    !enforcement.configured && enforcement.reason === ENFORCEMENT_NOT_CHECKED
+  )
+}
+
 /**
  * The policy as it reads after a profile change: the new profile, and
  * whether it is enforced where the workload runs.
  *
  * The server leaves `enforcement` out (`null`) when the profile was saved
- * but reading the nodes then failed. Enforcement depends on where the
- * workload runs and the nodes' modes, not on the profile, so the report
- * already loaded still holds until the policy is fetched again.
+ * but reading the nodes then failed. The report loaded earlier may be out of
+ * date (a node can have changed mode since), so it is not reused: the policy
+ * reads as not checked, never as enforced, until it is fetched again.
  */
 export function applyProfileChange(
   policy: EffectivePolicy,
   change: ProfileChange
 ): EffectivePolicy {
-  const enforcement = change.enforcement ?? policy.enforcement
+  const enforcement = change.enforcement ?? {
+    configured: false,
+    reason: ENFORCEMENT_NOT_CHECKED,
+    setup_path: null,
+    placed: policy.enforcement.placed,
+    nodes: [],
+  }
   return {
     ...policy,
     profile: {
@@ -514,6 +536,8 @@ export interface EgressRuleLine {
   id: number
   origin: string
   text: string
+  /** `false` for a rule stored but not enforced (a hostname rule). */
+  enforceable: boolean
 }
 
 function egressRuleLines(
@@ -526,6 +550,7 @@ function egressRuleLines(
       id: rule.id,
       origin: rule.origin,
       text: `${rule.peer_kind} ${rule.peer_ref} on ${describePorts(rule)}`,
+      enforceable: rule.enforceable,
     }))
 }
 
@@ -575,6 +600,8 @@ export function unenforcedRestrictionReason(
   policy: Pick<EffectivePolicy, 'profile' | 'enforcement' | 'rules'>
 ): string | null {
   if (policy.enforcement.configured) return null
+  // Not a report: the caller says it could not be checked instead.
+  if (enforcementNotChecked(policy.enforcement)) return null
   if (!policyRestrictsSomething(policy)) return null
   return (
     policy.enforcement.reason ??

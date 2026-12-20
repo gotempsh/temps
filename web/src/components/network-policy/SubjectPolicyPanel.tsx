@@ -20,6 +20,7 @@ import {
   describePorts,
   describeSubject,
   effectivePolicyEnforcementText,
+  enforcementNotChecked,
   getEffectivePolicy,
   networkPolicyKeys,
   profileUpdate,
@@ -157,6 +158,17 @@ export function SubjectPolicyPanel({
     onSettled: () => queryClient.invalidateQueries({ queryKey }),
   })
   const title = `Effective policy of ${describeSubject(subjectKind, subjectId)}`
+  const readFailure = (
+    <ReadFailure
+      resource="Effective policy"
+      error={query.error}
+      embedded
+      onRetry={
+        isForbiddenRead(query.error) ? undefined : () => void query.refetch()
+      }
+      retrying={query.isFetching}
+    />
+  )
 
   return (
     <section
@@ -172,27 +184,23 @@ export function SubjectPolicyPanel({
           <Skeleton className="h-9 w-full" />
           <Skeleton className="h-4 w-1/2" />
         </div>
-      ) : query.isError ? (
-        <ReadFailure
-          resource="Effective policy"
-          error={query.error}
-          embedded
-          onRetry={
-            isForbiddenRead(query.error)
-              ? undefined
-              : () => void query.refetch()
-          }
-          retrying={query.isFetching}
-        />
+      ) : !query.data ? (
+        readFailure
       ) : (
         <div className="space-y-4">
+          {/* A failed re-read keeps the policy on screen. */}
+          {query.isError ? readFailure : null}
           <div className="flex flex-wrap items-center gap-2 text-sm">
             <Badge
               variant={
                 query.data.enforced ? 'success-subtle' : 'neutral-subtle'
               }
             >
-              {query.data.enforced ? 'Enforced' : 'Not enforced'}
+              {query.data.enforced
+                ? 'Enforced'
+                : enforcementNotChecked(query.data.enforcement)
+                  ? 'Not checked'
+                  : 'Not enforced'}
             </Badge>
             <span className="text-muted-foreground">
               {effectivePolicyEnforcementText(query.data)}

@@ -59,15 +59,9 @@ export function DefaultEnvironmentEgress({ canEdit }: { canEdit: boolean }) {
     mutationFn: updateNetworkPolicySettings,
     meta: { errorTitle: 'Could not change the default' },
     onSuccess: (saved) => {
-      // The report covers every node, not the default, so when the server
-      // could not read it the one already loaded still holds.
-      const previous = queryClient.getQueryData<NetworkPolicySettings>(
-        networkPolicyKeys.settings
-      )
-      const settings = {
-        ...saved,
-        enforcement: saved.enforcement ?? previous?.enforcement ?? null,
-      }
+      // A missing report stays missing: the one loaded earlier may be out of
+      // date, so it is not reused. The re-read in onSettled replaces it.
+      const settings = saved
       queryClient.setQueryData(networkPolicyKeys.settings, settings)
       const message = `New environments start ${settings.default_environment_egress}`
       if (!saved.enforcement) {
@@ -96,6 +90,18 @@ export function DefaultEnvironmentEgress({ canEdit }: { canEdit: boolean }) {
       queryClient.invalidateQueries({ queryKey: networkPolicyKeys.settings }),
   })
 
+  const readFailure = (
+    <ReadFailure
+      resource="Network policy settings"
+      error={query.error}
+      embedded
+      onRetry={
+        isForbiddenRead(query.error) ? undefined : () => void query.refetch()
+      }
+      retrying={query.isFetching}
+    />
+  )
+
   return (
     <section
       aria-labelledby="np-new-environments"
@@ -113,25 +119,19 @@ export function DefaultEnvironmentEgress({ canEdit }: { canEdit: boolean }) {
           <Skeleton className="h-20 w-full" />
           <Skeleton className="h-20 w-full" />
         </div>
-      ) : query.isError ? (
-        <ReadFailure
-          resource="Network policy settings"
-          error={query.error}
-          embedded
-          onRetry={
-            isForbiddenRead(query.error)
-              ? undefined
-              : () => void query.refetch()
-          }
-          retrying={query.isFetching}
-        />
+      ) : query.data ? (
+        <>
+          {/* A failed re-read keeps the saved value on screen. */}
+          {query.isError ? readFailure : null}
+          <DefaultEgressOptions
+            settings={query.data}
+            canEdit={canEdit}
+            pending={update.isPending ? update.variables : undefined}
+            onSelect={(value) => update.mutate(value)}
+          />
+        </>
       ) : (
-        <DefaultEgressOptions
-          settings={query.data}
-          canEdit={canEdit}
-          pending={update.isPending ? update.variables : undefined}
-          onSelect={(value) => update.mutate(value)}
-        />
+        readFailure
       )}
     </section>
   )
@@ -181,6 +181,12 @@ function DefaultEgressOptions({
           </button>
         ))}
       </div>
+      {settings.enforcement ? null : (
+        <p className="text-sm text-muted-foreground" role="status">
+          Saved, but whether every node enforces it could not be checked. It is
+          shown again once these settings reload.
+        </p>
+      )}
       {notEnforced ? (
         <Alert variant="warning">
           <AlertTriangle className="h-4 w-4" />

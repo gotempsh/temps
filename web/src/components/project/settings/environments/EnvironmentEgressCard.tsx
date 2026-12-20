@@ -17,6 +17,7 @@ import {
   applyProfileChange,
   egressDenyRules,
   egressProfileSummary,
+  enforcementNotChecked,
   getEnvironmentNetworkPolicy,
   networkPolicyKeys,
   profileUpdate,
@@ -84,6 +85,12 @@ function AllowedDestinations({ policy }: { policy: EffectivePolicy }) {
           <li key={deny.id} className="flex flex-wrap items-center gap-2 p-3">
             <Badge variant="warning-subtle">deny</Badge>
             <span className="[overflow-wrap:anywhere]">{deny.text}</span>
+            {deny.enforceable ? null : (
+              <span className="text-muted-foreground">
+                Not enforced: hostname rules need the egress proxy, which no
+                node runs yet, so this destination is not blocked.
+              </span>
+            )}
           </li>
         ))}
       </ul>
@@ -179,7 +186,7 @@ export function EnvironmentEgressCard({
     )
   }
 
-  if (policyQuery.isError) {
+  if (!policyQuery.data) {
     return (
       <SettingsSection
         id={SECTION_ID}
@@ -201,8 +208,20 @@ export function EnvironmentEgressCard({
   }
 
   const policy = policyQuery.data
+  const refreshFailure = policyQuery.isError ? (
+    <ErrorAlert
+      title="Could not reload outbound access"
+      description={problemDetail(
+        policyQuery.error,
+        'Showing what was loaded before.'
+      )}
+      retry={() => policyQuery.refetch()}
+      retrying={policyQuery.isFetching}
+    />
+  ) : null
   const egress = policy.profile.egress
   const notEnforced = unenforcedRestrictionReason(policy)
+  const notChecked = enforcementNotChecked(policy.enforcement)
   const setupPath = policy.enforcement.setup_path ?? '/settings/network-policy'
 
   return (
@@ -213,6 +232,7 @@ export function EnvironmentEgressCard({
       icon={Network}
     >
       <div className="space-y-5">
+        {refreshFailure}
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           {PROFILES.map((profile) => (
             <button
@@ -255,6 +275,12 @@ export function EnvironmentEgressCard({
             {egressProfileSummary(egress)}
           </span>
         </p>
+
+        {notChecked ? (
+          <p className="text-sm text-muted-foreground" role="status">
+            {policy.enforcement.reason}
+          </p>
+        ) : null}
 
         {notEnforced ? (
           <Alert variant="warning">

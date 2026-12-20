@@ -155,20 +155,28 @@ test('a restricted environment lists what it still reaches and says when the nod
   api.restore()
 })
 
-function cidrRule(id: number, action: 'allow' | 'deny') {
+function cidrRule(
+  id: number,
+  action: 'allow' | 'deny',
+  peer: { kind: string; ref: string; enforceable: boolean } = {
+    kind: 'cidr',
+    ref: '10.20.0.0/16',
+    enforceable: true,
+  }
+) {
   return {
     id,
     subject_kind: 'deployment',
     subject_id: 8,
     direction: 'egress',
-    peer_kind: 'cidr',
-    peer_ref: '10.20.0.0/16',
+    peer_kind: peer.kind,
+    peer_ref: peer.ref,
     port_start: 5432,
     port_end: null,
     protocol: 'tcp',
     action,
     origin: 'operator',
-    enforceable: true,
+    enforceable: peer.enforceable,
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
   }
@@ -191,6 +199,70 @@ test('a deny rule is listed next to the allow it overrides, not hidden behind it
   expect(await view.findByText(/deny rules are checked first/)).toBeTruthy()
   const blocked = view.getByRole('list', { name: 'Blocked by deny rules' })
   expect(blocked.textContent).toContain('cidr 10.20.0.0/16 on 5432/tcp')
+  api.restore()
+})
+
+test('a hostname deny is marked as not enforced rather than as blocking', async () => {
+  const api = mockApi({
+    [READ]: () =>
+      jsonResponse(
+        policy({
+          profile: RESTRICTED,
+          enforced: true,
+          enforcement: ENFORCING,
+          rules: [
+            cidrRule(31, 'allow'),
+            cidrRule(32, 'deny', {
+              kind: 'hostname',
+              ref: 'example.test',
+              enforceable: false,
+            }),
+          ],
+        })
+      ),
+  })
+  const view = renderCard('admin')
+
+  const blocked = await view.findByRole('list', {
+    name: 'Blocked by deny rules',
+  })
+  expect(blocked.textContent).toContain('hostname example.test')
+  expect(blocked.textContent).toContain('Not enforced')
+  api.restore()
+})
+
+test('a saved change whose enforcement could not be read says so, not that it is enforced', async () => {
+  let stored = policy({ enforced: true, enforcement: ENFORCING })
+  let reads = 0
+  const api = mockApi({
+    [READ]: () => {
+      reads += 1
+      // The re-read after the save fails, so the answer to the save is all
+      // the card has.
+      return reads === 1
+        ? jsonResponse(stored)
+        : jsonResponse({ title: 'Unavailable', status: 503 }, 503)
+    },
+    [WRITE]: () => {
+      stored = policy({ profile: RESTRICTED })
+      return jsonResponse({ ...RESTRICTED, enforcement: null })
+    },
+  })
+  const view = renderCard('admin')
+  await view.findByText('Current profile: open (the default for environments).')
+
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: /^Restricted/ }))
+  })
+
+  expect(
+    await view.findByText(
+      /whether it is enforced where the workload runs could not be checked/
+    )
+  ).toBeTruthy()
+  expect(
+    view.queryByText('Not enforced where this environment runs')
+  ).toBeNull()
   api.restore()
 })
 
