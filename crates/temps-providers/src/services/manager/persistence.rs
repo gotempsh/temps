@@ -113,15 +113,40 @@ impl ExternalServiceManager {
                 ),
             }
         })?;
+        // What the engine creates the container from (MinIO's former Docker
+        // Hub defaults become `quay.io/...`), and the local copies it falls
+        // back to when that cannot be pulled: the same image the engine
+        // would find is the one checked here.
+        let effective = instance.effective_image(image);
         let docker = self.require_docker()?;
-        crate::utils::pull_image_with_retry(docker.as_ref(), image, None)
-            .await
-            .map_err(|reason| ExternalServiceError::ParameterValidationFailed {
-                service_id: service.id,
-                reason: format!(
-                    "image '{image}' is not available on this host ({reason}); nothing was saved and the service was not stopped"
-                ),
-            })
+        let Err(reason) =
+            crate::utils::pull_image_with_retry(docker.as_ref(), &effective, None).await
+        else {
+            return Ok(());
+        };
+        for local in instance.local_image_fallbacks(&effective) {
+            if docker.inspect_image(&local).await.is_ok() {
+                tracing::info!(
+                    service_id = service.id,
+                    image = %effective,
+                    local = %local,
+                    "Image of service {} cannot be pulled; the engine uses its local copy",
+                    service.id
+                );
+                return Ok(());
+            }
+        }
+        let named = if effective == image {
+            format!("image '{image}'")
+        } else {
+            format!("image '{image}' (used as '{effective}')")
+        };
+        Err(ExternalServiceError::ParameterValidationFailed {
+            service_id: service.id,
+            reason: format!(
+                "{named} is not available on this host ({reason}); nothing was saved and the service was not stopped"
+            ),
+        })
     }
 
     /// Refuse a change that recreates `service`'s local container with
@@ -875,6 +900,72 @@ mod tests {
             .await
             .expect("a remote service is not checked on this host");
         assert_eq!(fake.calls().len(), calls_before);
+    }
+
+    /// Review of #2555: the check pulled the requested name, while MinIO
+    /// creates its container from `quay.io/minio/minio:<tag>` for a former
+    /// Docker Hub default and retags a local Docker Hub copy when the quay.io
+    /// one cannot be pulled. MinIO no longer publishes either, so an image
+    /// the engine would use from the host was refused. The engine's image is
+    /// checked now, with the local copies it falls back to.
+    #[tokio::test]
+    async fn a_minio_image_the_engine_finds_on_the_host_is_accepted() {
+        const TAG: &str = "RELEASE.2025-04-22T22-12-26Z";
+        // The parameters an update of a MinIO service checks: its backend
+        // picks the engine.
+        let minio_image = |reference: String| {
+            HashMap::from([
+                ("backend".to_string(), serde_json::json!("minio")),
+                ("docker_image".to_string(), serde_json::json!(reference)),
+            ])
+        };
+        let minio = external_services::Model {
+            service_type: "s3".to_string(),
+            ..encrypted_service_model(7, serde_json::json!({}))
+        };
+
+        // Asked for the Docker Hub spelling; the host holds the quay.io image
+        // the container is created from.
+        let (manager, fake) = manager_without_images().await;
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            &format!("/images/quay.io/minio/minio:{TAG}/json"),
+            200,
+            serde_json::json!({ "Id": "sha256:minio" }),
+        );
+        manager
+            .ensure_new_image_available(&minio, &minio_image(format!("minio/minio:{TAG}")))
+            .await
+            .expect("the quay.io image the engine uses is on the host");
+
+        // Asked for the quay.io image; the host holds it only under the
+        // Docker Hub spelling, which the engine retags.
+        let (manager, fake) = manager_without_images().await;
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            &format!("/images/minio/minio:{TAG}/json"),
+            200,
+            serde_json::json!({ "Id": "sha256:minio" }),
+        );
+        manager
+            .ensure_new_image_available(&minio, &minio_image(format!("quay.io/minio/minio:{TAG}")))
+            .await
+            .expect("the local Docker Hub copy the engine retags is accepted");
+
+        // On a host with neither, it is refused, naming the image used.
+        let (manager, _fake) = manager_without_images().await;
+        let error = manager
+            .ensure_new_image_available(&minio, &minio_image(format!("minio/minio:{TAG}")))
+            .await
+            .expect_err("no copy of the image is on the host");
+        assert!(
+            matches!(
+                &error,
+                ExternalServiceError::ParameterValidationFailed { reason, .. }
+                    if reason.contains(&format!("used as 'quay.io/minio/minio:{TAG}'"))
+            ),
+            "{error:?}"
+        );
     }
 
     /// Review of #2555: the pull ran before the engine's own image policy,

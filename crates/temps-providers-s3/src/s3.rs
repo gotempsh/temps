@@ -503,6 +503,15 @@ fn legacy_docker_hub_minio_spelling(image: &str) -> Option<String> {
         .map(|rest| format!("minio/{rest}"))
 }
 
+/// The local copy [`S3Service::ensure_server_image`] retags as `image` when
+/// `image` cannot be pulled: its Docker Hub spelling. A digest reference
+/// can't be satisfied by retagging (`docker tag` refuses digests), and
+/// falling back to `:latest` would silently relabel an arbitrary release, so
+/// a digest pin has none.
+fn minio_local_fallback(image: &str) -> Option<String> {
+    legacy_docker_hub_minio_spelling(image).filter(|_| !image.contains('@'))
+}
+
 /// Error for a MinIO server image that is neither pullable nor on the host.
 fn minio_image_unavailable_error(image: &str, pull_error: &str) -> EngineError {
     EngineError::engine_failure("S3", format!("Cannot start S3 service: its MinIO image '{image}' could not be pulled ({pull_error}) \
@@ -1108,8 +1117,7 @@ echo '[restore] complete'"#;
         // refuses digests), and falling back to `:latest` would silently
         // relabel an arbitrary release, so digest pins go straight to the
         // actionable error.
-        let legacy = legacy_docker_hub_minio_spelling(image).filter(|_| !image.contains('@'));
-        if let Some(legacy) = legacy {
+        if let Some(legacy) = minio_local_fallback(image) {
             if docker.inspect_image(&legacy).await.is_ok() {
                 let repository = image_repository(image);
                 let tag = image
@@ -1435,6 +1443,13 @@ impl ExternalService for S3Service {
 
     fn effective_image(&self, requested: &str) -> String {
         normalize_minio_registry(requested.to_string())
+    }
+
+    /// The Docker Hub spelling a `quay.io/minio/...` image was pulled under,
+    /// which [`Self::ensure_server_image`] retags when the image cannot be
+    /// pulled. Never for a digest reference, which it does not retag.
+    fn local_image_fallbacks(&self, image: &str) -> Vec<String> {
+        minio_local_fallback(image).into_iter().collect()
     }
 
     fn recreate_plan(
@@ -3918,6 +3933,25 @@ mod tests {
         );
         assert_eq!(
             legacy_docker_hub_minio_spelling("registry.internal:5000/minio/minio:latest"),
+            None
+        );
+    }
+
+    /// The local copies an update's image check accepts are the ones
+    /// `ensure_server_image` retags: the Docker Hub spelling of a quay.io
+    /// MinIO image, never for a digest pin or another registry.
+    #[test]
+    fn minio_falls_back_to_the_local_copy_it_retags() {
+        assert_eq!(
+            minio_local_fallback("quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z").as_deref(),
+            Some("minio/minio:RELEASE.2025-09-07T16-13-09Z")
+        );
+        assert_eq!(
+            minio_local_fallback("quay.io/minio/minio@sha256:0123456789abcdef"),
+            None
+        );
+        assert_eq!(
+            minio_local_fallback("registry.internal:5000/minio/minio:latest"),
             None
         );
     }

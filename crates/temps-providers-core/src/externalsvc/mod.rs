@@ -3184,6 +3184,16 @@ pub trait ExternalService: Send + Sync {
         requested.to_string()
     }
 
+    /// Other names a host may hold `image` under (an
+    /// [`Self::effective_image`]), which the engine uses instead of `image`
+    /// when it cannot be pulled and is not present itself: MinIO retags a
+    /// local copy pulled under its former Docker Hub spelling. A check that
+    /// the engine can create its container from `image` accepts a host that
+    /// holds one of these. None by default.
+    fn local_image_fallbacks(&self, _image: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Docker container and volume names this service owns, derived from its
     /// name. `None` when the engine does not report them, which callers must
     /// treat as "unknown" and never as "nothing exists".
