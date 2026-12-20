@@ -91,6 +91,8 @@ The equivalent in any language is just an authenticated JSON POST — Python (`r
 
 `environment_id`/`deployment_id`/`project_id` are **not** currently among the auto-injected env vars (unlike `TEMPS_API_URL`/`TEMPS_API_TOKEN`) — read them from the Temps dashboard (**Project Settings**) or from whatever IDs your deployment automation already has on hand, and set them yourself (e.g. as regular env vars) if a backend needs to call this endpoint repeatedly.
 
+For browser-side tracking, first read the project's visitor identity mode: `bunx @temps-sdk/cli analytics identity show -p <project> --json`. New projects start `cookieless`. For a `cookieless` project, the script tag carries `data-cookieless="true"` (it needs an `@temps-sdk/analytics-browser` release that reads the attribute; check `auto.js` for `cookieless`, and tell the user if it does not), and hand-written code stores nothing on the device and sends no `visitor_id` or `session_id`: the server derives them. For a `persistent` project, generate and keep both ids and send them with every event.
+
 For browser-side tracking in a non-React frontend (vanilla JS, Vue, Svelte, a mobile app's WebView), POST directly to `/api/_temps/event` with `fetch`/`XMLHttpRequest`/equivalent using the `EventMetricsPayload` shape above — no auth needed, but it only resolves a project when the request's `Host` matches a routed deployment domain, so this only works called from code actually running on/against the deployed app's own origin.
 
 Do not place secrets, emails, raw identifiers, payment data, or sensitive URL query values in `event_data`, `request_query`, URLs, or referrers. The endpoint stores application-provided event data; see [hygiene.md](hygiene.md).

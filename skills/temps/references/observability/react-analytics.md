@@ -37,6 +37,8 @@ Peer deps: React 18 or 19 (`react`, `react-dom`).
 
 1. **The package already ships `'use client'`** at the top of its build. In the Next.js App Router you import `TempsAnalyticsProvider` **directly into your Server Component `layout.tsx`** — you do **not** need to author your own `'use client'` wrapper component around it.
 2. **`ignoreLocalhost` defaults to `true`** → the SDK sends **nothing** while running on localhost. Correct for production, but it means you see no network requests in local dev. Pass `ignoreLocalhost={false}` only when you explicitly want to test locally.
+3. **Read the project's visitor identity mode first**: `bunx @temps-sdk/cli analytics identity show -p <project> --json` (`mode` is `cookieless` or `persistent`; new projects start `cookieless`). For a `cookieless` project, pass `cookieless` on every `<TempsAnalyticsProvider>`: left on its default, the tracker stores a visitor and a session id on the device on the first page view, before any consent. Do not add session replay or `identify` for a cookieless project; neither records anything. If the user asked for `cookieless` in the skill invocation, pass it even if the mode cannot be read.
+   > **Requires an SDK release with `cookieless` support.** Check the installed package's exported `TempsAnalyticsProviderProps` for `cookieless`, as for `ingestKey`. If it is missing (the pinned release above predates it), do not ship the provider silently: tell the user that this release stores ids on the device although the project is cookieless, and let them choose a release that supports it or accept that.
 
 ## basePath: what to set
 
