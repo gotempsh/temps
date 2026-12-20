@@ -509,6 +509,22 @@ async fn a_restricted_environment_on_a_node_that_is_not_enforcing_says_so() {
             .is_some_and(|r| r.contains("is not running yet") && r.contains("worker-1 (off)")),
         "{policy}"
     );
+    // Pinned to the control plane, which enforces, it can never land on
+    // worker-1, so worker-1 being off is no gap for it.
+    c.execute_unprepared(&format!(
+        "UPDATE environments SET deployment_config = '{{\"targetNodes\":[0]}}' \
+         WHERE id = {environment}"
+    ))
+    .await
+    .expect("pin");
+    let (_, policy) = send(state.clone(), admin(), "GET", &subject, None).await;
+    assert_eq!(policy["enforcement"]["placed"], false, "{policy}");
+    assert_eq!(policy["enforcement"]["configured"], true, "{policy}");
+    c.execute_unprepared(&format!(
+        "UPDATE environments SET deployment_config = NULL WHERE id = {environment}"
+    ))
+    .await
+    .expect("unpin");
     // Running again, it is.
     c.execute_unprepared("UPDATE deployment_containers SET status = 'running'")
         .await

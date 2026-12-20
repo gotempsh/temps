@@ -19,6 +19,9 @@ use temps_workload_netpol::NodeMode;
 
 use crate::error::NetworkPolicyError;
 use crate::service::{NetworkPolicyService, NodeModeEntry, CONTROL_PLANE_NODE_ID};
+use sea_orm::EntityTrait;
+use temps_entities::deployment_config::DeploymentConfig;
+use temps_entities::{environments, projects};
 
 /// Where an operator sets a node's mode.
 pub const NODE_MODE_SETUP_PATH: &str = "/settings/network-policy";
@@ -163,18 +166,27 @@ pub fn assess(subject: WorkloadRef, placed_on: &[i32], nodes: &[NodeModeEntry]) 
     }
 }
 
-/// The nodes a new workload can be placed on: every node, except the control
+/// The nodes a new workload can be placed on. With `pinned` (an
+/// environment's `target_nodes`, environment over project, as the scheduler
+/// reads them) only those nodes; otherwise every node, except the control
 /// plane (node 0) when it runs no workloads (the control-plane serve
-/// profile). Telling the operator to enforce on a node nothing runs on would
-/// be a false alarm. A workload actually placed on node 0 is still assessed
-/// there: [`assess`] reports every node it is placed on.
+/// profile). Telling the operator to enforce on a node the workload can
+/// never use would be a false alarm. A workload actually placed somewhere is
+/// still assessed there: [`assess`] reports every node it is placed on.
+///
+/// Label selectors are not applied: they can only narrow the set further,
+/// so leaving them out can add a warning, never hide one.
 pub fn placement_candidates(
     nodes: &[NodeModeEntry],
     control_plane_hosts_workloads: bool,
+    pinned: Option<&[i32]>,
 ) -> Vec<NodeModeEntry> {
     nodes
         .iter()
-        .filter(|n| control_plane_hosts_workloads || n.node_id != CONTROL_PLANE_NODE_ID)
+        .filter(|n| match pinned {
+            Some(pinned) => pinned.contains(&n.node_id),
+            None => control_plane_hosts_workloads || n.node_id != CONTROL_PLANE_NODE_ID,
+        })
         .cloned()
         .collect()
 }
@@ -286,20 +298,58 @@ impl NetworkPolicyService {
         subject: WorkloadRef,
     ) -> Result<Enforcement, NetworkPolicyError> {
         let placed_on = self.placement(subject).await?;
+        let pinned = self.pinned_nodes(subject, &placed_on).await?;
         let nodes = self.node_modes().await?;
-        Ok(self.assess_placement(subject, &placed_on, &nodes))
+        Ok(self.assess_placement(subject, &placed_on, &nodes, pinned.as_deref()))
     }
 
-    /// [`assess`], with the control plane left out of the candidates when it
-    /// runs no workloads (see [`placement_candidates`]).
+    /// The nodes an environment that runs nowhere yet is pinned to: its
+    /// `deployment_config.target_nodes`, else its project's, as the
+    /// scheduler resolves them. `None` when it is placed (its placement is
+    /// what counts), for other kinds, or when nothing is pinned.
+    pub(crate) async fn pinned_nodes(
+        &self,
+        subject: WorkloadRef,
+        placed_on: &[i32],
+    ) -> Result<Option<Vec<i32>>, NetworkPolicyError> {
+        if !placed_on.is_empty() || subject.kind != WorkloadKind::Deployment {
+            return Ok(None);
+        }
+        let Ok(id) = i32::try_from(subject.id) else {
+            return Ok(None);
+        };
+        let Some((environment, project)) = environments::Entity::find_by_id(id)
+            .find_also_related(projects::Entity)
+            .one(self.db.as_ref())
+            .await
+            .map_err(NetworkPolicyError::db(
+                "read the nodes an environment is pinned to",
+            ))?
+        else {
+            return Ok(None);
+        };
+        let pinned = |config: Option<&DeploymentConfig>| {
+            config
+                .and_then(|c| c.target_nodes.clone())
+                .filter(|nodes| !nodes.is_empty())
+        };
+        Ok(pinned(environment.deployment_config.as_ref())
+            .or_else(|| pinned(project.as_ref().and_then(|p| p.deployment_config.as_ref()))))
+    }
+
+    /// [`assess`] for a workload that runs nowhere yet against the nodes it
+    /// could land on (see [`placement_candidates`]); a placed workload
+    /// against where it runs.
     pub(crate) fn assess_placement(
         &self,
         subject: WorkloadRef,
         placed_on: &[i32],
         nodes: &[NodeModeEntry],
+        pinned: Option<&[i32]>,
     ) -> Enforcement {
         if placed_on.is_empty() {
-            let candidates = placement_candidates(nodes, self.control_plane_hosts_workloads);
+            let candidates =
+                placement_candidates(nodes, self.control_plane_hosts_workloads, pinned);
             assess(subject, placed_on, &candidates)
         } else {
             assess(subject, placed_on, nodes)
@@ -347,6 +397,7 @@ impl NetworkPolicyService {
         Ok(assess_instance(&placement_candidates(
             &nodes,
             self.control_plane_hosts_workloads,
+            None,
         )))
     }
 }
@@ -488,21 +539,21 @@ mod tests {
             node(0, "control-plane", NodeMode::Off, true),
             node(4, "worker-1", NodeMode::Enforce, true),
         ];
-        let candidates = placement_candidates(&nodes, false);
+        let candidates = placement_candidates(&nodes, false, None);
         let instance = assess_instance(&candidates);
         assert!(instance.configured, "{instance:?}");
         assert_eq!(instance.nodes.len(), 1);
         assert!(assess(environment(1), &[], &candidates).configured);
 
         // When it does run workloads, it is one of the candidates.
-        let instance = assess_instance(&placement_candidates(&nodes, true));
+        let instance = assess_instance(&placement_candidates(&nodes, true, None));
         assert!(!instance.configured);
         assert!(instance
             .reason
             .is_some_and(|r| r.contains("control-plane (off)")));
 
         // No worker at all: nothing can enforce, and it says so.
-        let alone = placement_candidates(&nodes[..1], false);
+        let alone = placement_candidates(&nodes[..1], false, None);
         let instance = assess_instance(&alone);
         assert!(!instance.configured);
         assert!(instance.nodes.is_empty());
@@ -522,11 +573,44 @@ mod tests {
         ];
         assert!(
             service
-                .assess_placement(environment(1), &[], &nodes)
+                .assess_placement(environment(1), &[], &nodes, None)
                 .configured
         );
-        let placed = service.assess_placement(environment(1), &[0], &nodes);
+        let placed = service.assess_placement(environment(1), &[0], &nodes, None);
         assert!(!placed.configured);
         assert_eq!(placed.nodes[0].node_id, 0);
+    }
+
+    /// An environment pinned to nodes is judged only against them: a node
+    /// it can never use does not make it read as unprotected.
+    #[test]
+    fn an_unplaced_environment_is_judged_against_its_pinned_nodes() {
+        let nodes = [
+            node(0, "control-plane", NodeMode::Off, true),
+            node(4, "worker-1", NodeMode::Enforce, true),
+            node(5, "worker-2", NodeMode::Off, true),
+        ];
+        let pinned = placement_candidates(&nodes, true, Some(&[4]));
+        assert_eq!(pinned.len(), 1);
+        let result = assess(environment(1), &[], &pinned);
+        assert!(result.configured, "{result:?}");
+
+        // Pinned to a node that does not enforce: named, and still a gap.
+        let result = assess(
+            environment(1),
+            &[],
+            &placement_candidates(&nodes, false, Some(&[5])),
+        );
+        assert!(!result.configured);
+        assert!(result.reason.is_some_and(|r| r.contains("worker-2 (off)")));
+
+        // Pinned to a node that no longer exists: nothing can enforce.
+        let result = assess(
+            environment(1),
+            &[],
+            &placement_candidates(&nodes, true, Some(&[9])),
+        );
+        assert!(!result.configured);
+        assert!(result.nodes.is_empty());
     }
 }

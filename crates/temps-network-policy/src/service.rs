@@ -846,8 +846,9 @@ impl NetworkPolicyService {
         // mode rather than missed. The two reads are not one snapshot; the
         // report is informational, and the next read reflects any change.
         let placed_on = self.placement(subject).await?;
+        let pinned = self.pinned_nodes(subject, &placed_on).await?;
         let nodes = self.node_modes().await?;
-        let enforcement = self.assess_placement(subject, &placed_on, &nodes);
+        let enforcement = self.assess_placement(subject, &placed_on, &nodes, pinned.as_deref());
         // A stored `enforce` on a node without a live enforcer is not real.
         let enforcing_nodes = nodes
             .into_iter()
