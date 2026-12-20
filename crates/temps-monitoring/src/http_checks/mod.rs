@@ -292,6 +292,12 @@ pub struct SetHttpCheckEnabled {
     pub enabled: bool,
 }
 
+/// `last_notified_fingerprint` of a check whose recovery reached no
+/// destination. A finding code is snake_case, so no result's fingerprint
+/// equals it: the next healthy run retries the recovery, and the next failure
+/// alerts even when it is the failure that was last delivered.
+const RECOVERY_PENDING_FINGERPRINT: &str = "pending:recovery";
+
 pub struct HttpChecksService {
     db: Arc<DatabaseConnection>,
     encryption: Arc<EncryptionService>,
@@ -1051,7 +1057,7 @@ impl HttpChecksService {
             )
             .await
             {
-                Ok(Ok(true)) => notified = fingerprint,
+                Ok(Ok(true)) => notified = fingerprint.clone(),
                 // No route matched or the send was throttled: keep the old fingerprint so the next regular run tries again.
                 Ok(Ok(false)) => tracing::debug!(
                     project_id = row.project_id,
@@ -1067,6 +1073,13 @@ impl HttpChecksService {
                     );
                 }
             }
+        }
+        // A recovery no destination took still ends the failure it recovers
+        // from: keeping that failure's fingerprint would suppress the next
+        // identical failure. Recorded as a pending recovery instead, which the
+        // next healthy run sends again and any failure replaces.
+        if result.status == CheckStatus::Healthy && notified != fingerprint {
+            notified = RECOVERY_PENDING_FINGERPRINT.to_string();
         }
         let regular = !(retry || (result.status == CheckStatus::Unknown && unknowns < 2));
         self.finish_run(&row, notified, regular, now).await
@@ -2309,6 +2322,86 @@ mod tests {
             finish.contains("values: Some(Values([String(Some(\"\")),"),
             "the fingerprint must stay unsent when no destination accepted it: {finish}"
         );
+    }
+
+    /// Runs `row` once against a server answering `status`, with
+    /// `notifications`, and returns the fingerprint the run stored.
+    async fn run_and_store(
+        notifications: Arc<dyn NotificationService>,
+        status: u16,
+        last_notified: &str,
+    ) -> String {
+        let mut service = service(
+            MockDatabase::new(DatabaseBackend::Postgres).append_exec_results([
+                MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                },
+                MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                },
+            ]),
+        );
+        service.notifications = notifications;
+        service.transport = Arc::new(ResponseTransport(status));
+        let mut record = row();
+        let mut spec = temps_credential_checks::provider_presets().remove(0).spec;
+        spec.credential_header = None;
+        record.encrypted_spec = service
+            .encryption
+            .encrypt_string(&serde_json::to_string(&spec).unwrap())
+            .unwrap();
+        record.encrypted_credential = None;
+        record.lease_token = Some("test-lease".into());
+        record.last_notified_fingerprint = last_notified.into();
+        service.execute(record).await.unwrap();
+        let db = Arc::try_unwrap(service.db).expect("the test holds the only connection");
+        let log = format!("{:?}", db.into_transaction_log());
+        let finish = log
+            .split("SET \\\"last_notified_fingerprint\\\" = $1")
+            .nth(1)
+            .expect("the run should be finished");
+        let stored = finish
+            .split("values: Some(Values([String(Some(\"")
+            .nth(1)
+            .and_then(|rest| rest.split("\")").next())
+            .expect("the stored fingerprint");
+        stored.to_string()
+    }
+
+    /// A failure is delivered, the check recovers while no route takes the
+    /// recovery, then the same failure comes back: it must alert again, not
+    /// be taken for the failure already delivered.
+    #[tokio::test]
+    async fn a_failure_after_an_undelivered_recovery_alerts_again() {
+        let delivered = Arc::new(RecordingNotifications(Default::default()));
+        let failed = run_and_store(delivered.clone(), 401, "").await;
+        assert_eq!(delivered.0.lock().unwrap().len(), 1);
+        assert_eq!(failed, "authentication_rejected");
+
+        let unrouted = Arc::new(UnroutedNotifications(Default::default()));
+        let recovered = run_and_store(unrouted.clone(), 200, &failed).await;
+        assert_eq!(unrouted.0.lock().unwrap().len(), 1, "the recovery is tried");
+        assert_ne!(
+            recovered, failed,
+            "an undelivered recovery must not keep the failure it recovers from"
+        );
+
+        let again = Arc::new(RecordingNotifications(Default::default()));
+        run_and_store(again.clone(), 401, &recovered).await;
+        {
+            let sent = again.0.lock().unwrap();
+            assert_eq!(sent.len(), 1, "the returning failure alerts");
+            assert!(sent[0].title.contains("failed"), "{}", sent[0].title);
+        }
+
+        // Still healthy on the next run: the pending recovery is sent then.
+        let later = Arc::new(RecordingNotifications(Default::default()));
+        let cleared = run_and_store(later.clone(), 200, &recovered).await;
+        assert_eq!(later.0.lock().unwrap().len(), 1);
+        assert!(later.0.lock().unwrap()[0].title.contains("recovered"));
+        assert_eq!(cleared, "");
     }
 
     #[tokio::test]
