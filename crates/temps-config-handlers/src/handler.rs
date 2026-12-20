@@ -453,8 +453,8 @@ impl AuditOperation for SecuritySettingsUpdatedAudit {
 
 /// The security settings whose value differs between `previous` and `next`.
 fn security_setting_changes(
-    previous: &AppSettings,
-    next: &AppSettings,
+    previous: temps_config::SecuritySettingValues,
+    next: temps_config::SecuritySettingValues,
 ) -> std::collections::BTreeMap<&'static str, SecuritySettingChange> {
     [
         (
@@ -464,13 +464,13 @@ fn security_setting_changes(
         ),
         (
             "multi_node.require_mtls",
-            previous.multi_node.require_mtls,
-            next.multi_node.require_mtls,
+            previous.require_mtls,
+            next.require_mtls,
         ),
         (
             "multi_node.legacy_shared_token_enabled",
-            previous.multi_node.legacy_shared_token_enabled,
-            next.multi_node.legacy_shared_token_enabled,
+            previous.legacy_shared_token_enabled,
+            next.legacy_shared_token_enabled,
         ),
     ]
     .into_iter()
@@ -4319,7 +4319,6 @@ async fn update_settings(
         TrustedPrivateNetworksIntent::Unchanged
     };
 
-    let security_changes = security_setting_changes(&stored_settings, &settings);
     let expected_revision =
         revision_for_settings_write(expected_revision, &settings, &stored_settings);
     let body_proxy_cidrs = settings.trusted_proxy_cidrs.clone();
@@ -4343,6 +4342,10 @@ async fn update_settings(
         .await
     {
         Ok(saved) => {
+            // From the row the save locked, not the copy read before it: a
+            // save committed in between must not hide a change from the trail.
+            let security_changes =
+                security_setting_changes(saved.previous_security, saved.security);
             let saved_revision = saved.revision;
             let previous_trusted_private_networks = saved.previous_trusted_private_networks;
             let next_trusted_private_networks = saved.trusted_private_networks;
@@ -8933,13 +8936,14 @@ mod tests {
     #[test]
     fn only_the_security_settings_that_differ_are_reported() {
         let previous = AppSettings::default();
-        assert!(security_setting_changes(&previous, &previous).is_empty());
+        let values = temps_config::SecuritySettingValues::of;
+        assert!(security_setting_changes(values(&previous), values(&previous)).is_empty());
 
         let mut next = previous.clone();
         next.multi_node.require_mtls = !previous.multi_node.require_mtls;
         next.preview_domain = "preview.example.test".to_string();
 
-        let changes = security_setting_changes(&previous, &next);
+        let changes = security_setting_changes(values(&previous), values(&next));
         assert_eq!(
             changes.into_iter().collect::<Vec<_>>(),
             vec![(

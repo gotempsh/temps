@@ -73,6 +73,25 @@ pub enum TrustedProxyRangesIntent {
     Replace(Vec<String>),
 }
 
+/// The settings that decide who may administer the instance and how nodes
+/// join it, as stored at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SecuritySettingValues {
+    pub require_mfa_for_admins: bool,
+    pub require_mtls: bool,
+    pub legacy_shared_token_enabled: bool,
+}
+
+impl SecuritySettingValues {
+    pub fn of(settings: &AppSettings) -> Self {
+        Self {
+            require_mfa_for_admins: settings.require_mfa_for_admins,
+            require_mtls: settings.multi_node.require_mtls,
+            legacy_shared_token_enabled: settings.multi_node.legacy_shared_token_enabled,
+        }
+    }
+}
+
 /// Values from the locked row and the committed update, for accurate auditing.
 pub struct SettingsUpdateResult {
     pub previous_trusted_proxy_cidrs: Vec<String>,
@@ -81,6 +100,10 @@ pub struct SettingsUpdateResult {
     pub trusted_private_networks: Vec<String>,
     pub previous_unrouted_hosts: crate::UnroutedHostSettings,
     pub unrouted_hosts: crate::UnroutedHostSettings,
+    /// The security settings in the row this write locked, and as written:
+    /// what actually changed, even when another save committed in between.
+    pub previous_security: SecuritySettingValues,
+    pub security: SecuritySettingValues,
     /// Revision of the saved settings, when the write carried a
     /// [`SettingsRevisionCheck`].
     pub revision: Option<String>,
@@ -2234,6 +2257,8 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             trusted_private_networks: settings.trusted_private_networks.clone(),
             previous_unrouted_hosts: locked_settings.unrouted_hosts.clone(),
             unrouted_hosts: settings.unrouted_hosts.clone(),
+            previous_security: SecuritySettingValues::of(&locked_settings),
+            security: SecuritySettingValues::default(),
             revision: None,
         };
         // Consent belongs to the SystemAdmin-only plugin endpoint. A generic
@@ -2479,6 +2504,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             };
             new_settings.insert(&txn).await?;
         }
+        result.security = SecuritySettingValues::of(&settings);
         // Of exactly what is written, which is also what the next read sees.
         result.revision = revision_check
             .as_ref()
@@ -7076,6 +7102,39 @@ mod tests {
             ["workers.example.test"]
         );
         assert_eq!(saved.unrouted_hosts, crate::UnroutedHostSettings::default());
+    }
+
+    /// A save that turns a security setting off reports the value in the row
+    /// it locked, even when its caller read the setting before another save
+    /// turned it on: the audit must see that change.
+    #[tokio::test]
+    async fn security_settings_are_reported_from_the_locked_row() {
+        let mut locked = settings_row("example.test");
+        locked.data["require_mfa_for_admins"] = serde_json::json!(true);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Sqlite)
+                .append_query_results(vec![vec![locked]; 4])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 1,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let service = ConfigService::new(test_config(), db);
+        // The caller's copy, read before the other save, has it off.
+        let stale = AppSettings::default();
+        assert!(!stale.require_mfa_for_admins);
+        let saved = service
+            .update_settings_with_proxy_intent(
+                stale,
+                GeoLicenseKeyIntent::Unchanged,
+                TrustedPrivateNetworksIntent::Unchanged,
+                TrustedProxyRangesIntent::Unchanged,
+            )
+            .await
+            .unwrap();
+        assert!(saved.previous_security.require_mfa_for_admins);
+        assert!(!saved.security.require_mfa_for_admins);
     }
 
     #[tokio::test]
