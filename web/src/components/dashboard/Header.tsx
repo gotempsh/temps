@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { getProjectsOptions } from '@/api/client/@tanstack/react-query.gen'
+import {
+  getProjectBySlugOptions,
+  getProjectsOptions,
+} from '@/api/client/@tanstack/react-query.gen'
 import { AgentHandoffButton } from '@/components/agent-handoff/AgentHandoffButton'
 import { AiAssistantButton } from '@/components/ai/AiAssistantButton'
 import { BackupAlertsButton } from '@/components/dashboard/BackupAlertsButton'
@@ -132,7 +135,26 @@ export function ProjectSwitcher({
   )
 }
 
-/** The page's breadcrumb trail; a project's crumb is its switcher. */
+/** Whether `href` leads to the project `slug` or one of its pages. */
+function linksToProject(href: string | undefined, slug: string) {
+  const path = `/projects/${slug}`
+  return (
+    href !== undefined &&
+    (href === path ||
+      href.startsWith(`${path}/`) ||
+      href.startsWith(`${path}?`))
+  )
+}
+
+/**
+ * The page's breadcrumb trail; a project's crumb is its switcher.
+ *
+ * The project's icon comes from the route: the project is looked up by the
+ * URL's slug with the project page's own query, so it is read from that
+ * page's cache. Only one crumb shows it: the first that names the project
+ * and links into it, else the first that names it. A group or environment
+ * crumb that shares the project's slug never gets it.
+ */
 export function HeaderBreadcrumbs() {
   const { breadcrumbs } = useBreadcrumbs()
   const location = useLocation()
@@ -143,24 +165,37 @@ export function HeaderBreadcrumbs() {
     !['new', 'import-wizard', 'import'].includes(projectSlugMatch[1])
       ? projectSlugMatch[1]
       : null
+  const { data: project } = useQuery({
+    ...getProjectBySlugOptions({ path: { slug: projectSlug ?? '' } }),
+    enabled: projectSlug !== null,
+  })
+
+  const isProjectCrumb = (item: { label: string; href?: string }) =>
+    projectSlug !== null &&
+    (item.label === projectSlug || item.href === `/projects/${projectSlug}`)
+  const linkedCrumb =
+    projectSlug === null
+      ? -1
+      : breadcrumbs.findIndex(
+          (item) =>
+            isProjectCrumb(item) && linksToProject(item.href, projectSlug)
+        )
+  const iconCrumb =
+    linkedCrumb !== -1 ? linkedCrumb : breadcrumbs.findIndex(isProjectCrumb)
 
   return (
     <Breadcrumb className="min-w-0">
       <BreadcrumbList className="flex-nowrap min-w-0">
         {breadcrumbs.map((item, index) => {
           const isLast = index === breadcrumbs.length - 1
-          const isProjectCrumb =
-            projectSlug !== null &&
-            (item.label === projectSlug ||
-              item.href === `/projects/${projectSlug}`)
           return (
             <React.Fragment key={index}>
               <BreadcrumbItem className="min-w-0">
-                {isProjectCrumb ? (
+                {projectSlug !== null && isProjectCrumb(item) ? (
                   <ProjectSwitcher
                     currentSlug={projectSlug}
                     label={item.label}
-                    service={item.service}
+                    service={index === iconCrumb ? project : undefined}
                   />
                 ) : !isLast ? (
                   <BreadcrumbLink asChild href={item.href ?? '#'}>

@@ -11,6 +11,7 @@ import { AiAssistantProvider } from '@/components/ai/AiAssistantContext'
 import { ProjectRevenue } from '@/components/project/ProjectRevenue'
 import { ProjectStorage } from '@/components/project/ProjectStorage'
 import {
+  type BreadcrumbItem,
   BreadcrumbProvider,
   useBreadcrumbs,
 } from '@/contexts/BreadcrumbContext'
@@ -75,22 +76,39 @@ const project = {
   name: 'Synthetic API',
 } as ProjectResponse
 
+/** Sets a fixed trail, as the reachability page under a project does. */
+function TrailPage({ trail }: { trail: BreadcrumbItem[] }) {
+  const { setBreadcrumbs } = useBreadcrumbs()
+  useEffect(() => setBreadcrumbs(trail), [setBreadcrumbs, trail])
+  return null
+}
+
+// An environment that shares the project's slug, in the trail of the page
+// that makes it reachable.
+const reachabilityTrail: BreadcrumbItem[] = [
+  { label: 'Projects', href: '/projects' },
+  { label: 'synthetic-api', href: '/projects/synthetic-api' },
+  { label: 'Environments', href: '/projects/synthetic-api/environments' },
+  {
+    label: 'synthetic-api',
+    href: '/projects/synthetic-api/environments?environment=3',
+  },
+  { label: 'Make it reachable' },
+]
+
 /**
  * Stands in for `ProjectDetail`: it stays mounted while its nested pages
- * change, and sets the trail with the project's details once.
+ * change, and sets its trail (optionally under a group) once.
  */
-function ProjectLayout() {
+function ProjectLayout({ groupName }: { groupName?: string }) {
   const { setBreadcrumbs } = useBreadcrumbs()
   useEffect(() => {
     setBreadcrumbs([
       { label: 'Projects', href: '/projects' },
-      {
-        label: project.slug,
-        href: `/projects/${project.slug}`,
-        service: { id: project.id, name: project.name },
-      },
+      ...(groupName ? [{ label: groupName, href: '/groups/synthetic' }] : []),
+      { label: project.slug, href: `/projects/${project.slug}` },
     ])
-  }, [setBreadcrumbs])
+  }, [setBreadcrumbs, groupName])
   return (
     <>
       <nav>
@@ -98,6 +116,7 @@ function ProjectLayout() {
         <Link to="/projects/synthetic-api/databases">Open databases</Link>
         <Link to="/projects/synthetic-api/logs">Open logs</Link>
         <Link to="/projects/synthetic-api/deployments/12">Open deployment</Link>
+        <Link to="/projects/synthetic-api/reachable">Open reachability</Link>
       </nav>
       <Routes>
         <Route index element={null} />
@@ -111,12 +130,21 @@ function ProjectLayout() {
           path="deployments/:deploymentId"
           element={<DeploymentDetails project={project} />}
         />
+        <Route
+          path="reachable"
+          element={<TrailPage trail={reachabilityTrail} />}
+        />
       </Routes>
     </>
   )
 }
 
-function renderProject() {
+function renderProject(groupName?: string) {
+  mockApi({
+    'GET /projects/by-slug/synthetic-api': () => jsonResponse(project),
+    'GET /deployments/latest-media': () =>
+      jsonResponse({ projects: { 7: { url: 'https://app.example.com/' } } }),
+  })
   return render(
     <QueryClientProvider
       client={
@@ -128,7 +156,10 @@ function renderProject() {
           <BreadcrumbProvider>
             <HeaderBreadcrumbs />
             <Routes>
-              <Route path="/projects/:slug/*" element={<ProjectLayout />} />
+              <Route
+                path="/projects/:slug/*"
+                element={<ProjectLayout groupName={groupName} />}
+              />
             </Routes>
           </BreadcrumbProvider>
         </AiAssistantProvider>
@@ -145,79 +176,61 @@ async function expectLastCrumb(view: ReturnType<typeof render>, label: string) {
   )
 }
 
+/** The `src` of each project switcher's logo, in trail order. */
+function switcherLogos(view: ReturnType<typeof render>, label: string) {
+  return view
+    .getAllByRole('button', { name: `${label}: switch service` })
+    .map((button) => button.querySelector('img')?.getAttribute('src') ?? null)
+}
+
+const logo = 'https://app.example.com/favicon.ico'
+
 async function expectCrumbLogo(
   view: ReturnType<typeof render>,
   label = 'synthetic-api'
 ) {
-  await waitFor(() =>
-    expect(
-      view
-        .getByRole('button', { name: `${label}: switch service` })
-        .querySelector('img')
-        ?.getAttribute('src')
-    ).toBe('https://app.example.com/favicon.ico')
-  )
+  await waitFor(() => expect(switcherLogos(view, label)).toEqual([logo]))
 }
 
-for (const [page, link, lastCrumb] of [
-  ['Revenue', 'Open revenue', 'Revenue'],
-  ['a deployment', 'Open deployment', 'Deployment 12'],
-] as const) {
-  test(`opening ${page} from the project keeps the logo on the breadcrumb's project`, async () => {
-    mockApi({
-      'GET /deployments/latest-media': () =>
-        jsonResponse({ projects: { 7: { url: 'https://app.example.com/' } } }),
-    })
-    const view = renderProject()
-    await expectCrumbLogo(view)
-
-    fireEvent.click(view.getByRole('link', { name: link }))
-    // The nested page has replaced the trail with its own.
-    await expectLastCrumb(view, lastCrumb)
-    await expectCrumbLogo(view)
-  })
-}
-
-test('the logo comes back on Revenue after a project page whose trail names no project', async () => {
-  mockApi({
-    'GET /deployments/latest-media': () =>
-      jsonResponse({ projects: { 7: { url: 'https://app.example.com/' } } }),
-  })
+test("the project's crumb shows its logo on every page under it, whatever each page names it", async () => {
   const view = renderProject()
   await expectCrumbLogo(view)
 
-  fireEvent.click(view.getByRole('link', { name: 'Open revenue' }))
-  await expectLastCrumb(view, 'Revenue')
-  await expectCrumbLogo(view)
-
-  // Databases' trail is its own label alone: no project crumb at all.
-  fireEvent.click(view.getByRole('link', { name: 'Open databases' }))
-  await expectLastCrumb(view, 'Databases')
-  expect(
-    view.queryByRole('button', { name: 'synthetic-api: switch service' })
-  ).toBeNull()
-
-  fireEvent.click(view.getByRole('link', { name: 'Open revenue' }))
-  await expectLastCrumb(view, 'Revenue')
-  await expectCrumbLogo(view)
-})
-
-test('a project whose name is not its slug keeps its logo from Logs through Databases to Revenue', async () => {
-  mockApi({
-    'GET /deployments/latest-media': () =>
-      jsonResponse({ projects: { 7: { url: 'https://app.example.com/' } } }),
-  })
-  const view = renderProject()
-  await expectCrumbLogo(view)
-
+  // Logs names the project by its name.
   fireEvent.click(view.getByRole('link', { name: 'Open logs' }))
   await expectLastCrumb(view, 'Logs')
   await expectCrumbLogo(view, 'Synthetic API')
 
+  // Databases names no project at all.
   fireEvent.click(view.getByRole('link', { name: 'Open databases' }))
   await expectLastCrumb(view, 'Databases')
+  expect(view.queryByRole('button', { name: /switch service/ })).toBeNull()
 
+  // Revenue names it by its slug, under another path.
   fireEvent.click(view.getByRole('link', { name: 'Open revenue' }))
   await expectLastCrumb(view, 'Revenue')
   await expectCrumbLogo(view)
+
+  fireEvent.click(view.getByRole('link', { name: 'Open deployment' }))
+  await expectLastCrumb(view, 'Deployment 12')
+  await expectCrumbLogo(view)
+})
+
+test("an environment crumb that shares the project's slug gets no logo", async () => {
+  const view = renderProject()
+  await expectCrumbLogo(view)
+
+  fireEvent.click(view.getByRole('link', { name: 'Open reachability' }))
+  await expectLastCrumb(view, 'Make it reachable')
+  // Both crumbs read as the project's switcher; only the project's has the logo.
+  await waitFor(() =>
+    expect(switcherLogos(view, 'synthetic-api')).toEqual([logo, null])
+  )
+})
+
+test("a group named like the project's slug gets no logo", async () => {
+  const view = renderProject('synthetic-api')
+  await waitFor(() =>
+    expect(switcherLogos(view, 'synthetic-api')).toEqual([null, logo])
+  )
 })

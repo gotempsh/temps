@@ -119,7 +119,7 @@ import { ProjectAgentActivity } from './AiGateway'
 import { ErrorGroupAutofixRedirect } from '@/components/autofix/ErrorGroupAutofixRedirect'
 import { AutopilotRunDetail } from '@/components/agents/AutopilotRunDetail'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Route,
   Routes,
@@ -337,32 +337,6 @@ export function ProjectDetail() {
 
   // Breadcrumb shows the project (group) this service belongs to.
   const serviceGroup = useServiceGroup(project?.id).data?.group ?? null
-  // The project crumb shows the project's icon, from the same media the
-  // sidebar and the title row use.
-  const projectId = project?.id
-  const projectName = project?.name
-  const projectTemplateImage = project?.service_template_image_url
-  const projectSourceType = project?.source_type
-  const projectIsPlugin = project?.is_plugin
-  const crumbService = useMemo(
-    () =>
-      projectId === undefined || projectName === undefined
-        ? undefined
-        : {
-            id: projectId,
-            name: projectName,
-            service_template_image_url: projectTemplateImage,
-            source_type: projectSourceType,
-            is_plugin: projectIsPlugin,
-          },
-    [
-      projectId,
-      projectName,
-      projectTemplateImage,
-      projectSourceType,
-      projectIsPlugin,
-    ]
-  )
 
   useEffect(() => {
     const projectPath = `/projects/${project?.slug || slug}`
@@ -375,7 +349,6 @@ export function ProjectDetail() {
       {
         label: project?.slug || `${TERMS.service.singular} details`,
         href: projectPath,
-        service: crumbService,
       },
       ...(isVariableRoute
         ? [
@@ -412,7 +385,6 @@ export function ProjectDetail() {
     reachabilityEnvironment,
     setBreadcrumbs,
     project?.slug,
-    crumbService,
     serviceGroup,
     slug,
     isVariableRoute,
