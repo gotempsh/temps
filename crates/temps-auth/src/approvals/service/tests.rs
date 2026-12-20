@@ -821,29 +821,55 @@ async fn a_request_whose_requester_is_gone_cannot_be_approved() {
 }
 
 #[tokio::test]
-async fn a_request_from_a_credential_without_an_account_can_be_approved() {
+async fn an_unattended_request_without_an_account_can_be_approved() {
+    // A plugin's call has no account behind it and no credential a person
+    // made; a second person decides it like any other.
     let recorder = Recorder::default();
-    let mut from_token = request_row(41, None, ApprovalStatus::Pending);
-    from_token.requester_kind = ChangeRequesterKind::DeploymentToken.as_str().to_string();
-    from_token.requester_credential_id = Some(9);
+    let mut unattended = request_row(41, None, ApprovalStatus::Pending);
+    unattended.requester_kind = ChangeRequesterKind::Unattended.as_str().to_string();
     let db = mock()
-        .append_query_results([vec![from_token.clone()]])
-        // The token is still active, and someone else created it.
-        .append_query_results([vec![deployment_token(9, Some(REQUESTER), true)]])
-        // No requester lookup: there is no account to look up.
+        .append_query_results([vec![unattended.clone()]])
+        // No requester or credential lookup: there is none to look up.
         .append_query_results([vec![user(APPROVER, true)]])
         .append_query_results([vec![enrollment(APPROVER, 48)]])
         .append_query_results([vec![settings_row(true, 24, 24)]])
         .append_query_results([vec![verified_session()]])
         .append_exec_results([updated(1), updated(1)])
-        .append_query_results([vec![from_token]])
-        // Nobody to name; the token is read again for the view.
-        .append_query_results([vec![deployment_token(9, Some(REQUESTER), true)]]);
+        .append_query_results([vec![unattended]]);
     let (service, _db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
 
     service.approve(41, &approver()).await.expect("approved");
 
     assert_eq!(recorder.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn a_request_from_a_token_a_person_created_cannot_be_approved_either() {
+    // The deploy path reuses a person's non-expiring token for a running
+    // deployment when one fits, so its creator does not prove who used it.
+    let recorder = Recorder::default();
+    let db = mock()
+        .append_query_results([vec![asked_with(
+            ChangeRequesterKind::DeploymentToken,
+            None,
+            9,
+        )]])
+        .append_query_results([vec![deployment_token(9, Some(REQUESTER), true)]]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service.approve(41, &approver()).await.expect_err("refused");
+
+    assert!(
+        matches!(
+            error,
+            ApprovalError::UnattributedCredential {
+                request_id: 41,
+                token_id: 9
+            }
+        ),
+        "{error:?}"
+    );
+    assert_nothing_ran(&recorder, service, db);
 }
 
 #[tokio::test]
@@ -931,6 +957,38 @@ async fn a_request_from_a_token_temps_minted_for_a_workload_cannot_be_approved()
             9,
         )]])
         .append_query_results([vec![deployment_token(9, None, true)]]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service.approve(41, &approver()).await.expect_err("refused");
+
+    assert!(
+        matches!(
+            error,
+            ApprovalError::UnattributedCredential {
+                request_id: 41,
+                token_id: 9
+            }
+        ),
+        "{error:?}"
+    );
+    assert_nothing_ran(&recorder, service, db);
+}
+
+#[tokio::test]
+async fn a_request_from_a_workspace_token_cannot_be_approved_even_by_another_member() {
+    // A workspace's TEMPS_API_TOKEN names the workspace's creator, but every
+    // member who can open a shell in the workspace can read it. Binding the
+    // creator would let such a member ask with it and approve alone.
+    let recorder = Recorder::default();
+    let mut workspace_token = deployment_token(9, Some(REQUESTER), true);
+    workspace_token.sandbox_id = Some(12);
+    let db = mock()
+        .append_query_results([vec![asked_with(
+            ChangeRequesterKind::DeploymentToken,
+            None,
+            9,
+        )]])
+        .append_query_results([vec![workspace_token]]);
     let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
 
     let error = service.approve(41, &approver()).await.expect_err("refused");

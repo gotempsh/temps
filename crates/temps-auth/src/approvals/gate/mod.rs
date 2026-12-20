@@ -19,14 +19,15 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::de::DeserializeOwned;
 use temps_authz::second_person::{
-    authorization_failed_problem, denied_problem, sensitive_action_principal_or_unattended,
-    session_required_problem, verification_required_problem,
+    approval_unheld_problem, authorization_failed_problem, denied_problem,
+    sensitive_action_principal_or_unattended, session_required_problem,
+    verification_required_problem,
 };
 use temps_core::problemdetails::Problem;
 use temps_core::{
     ApprovalDetail, ApprovedChange, AuditLogger, ChangeApprovalError, ChangeApprovals,
     ChangeRequestTicket, ChangeRequester, NewChangeRequest, ReplayableRequest, RequestMetadata,
-    SensitiveAction, SensitiveActionAuthorizer, SensitiveActionDecision,
+    SensitiveAction, SensitiveActionAuthorizer, SensitiveActionDecision, SensitiveActionPrincipal,
 };
 
 use super::audit::ApprovalRequestedAudit;
@@ -150,6 +151,20 @@ impl ApprovalGate {
             }
             Ok(SensitiveActionDecision::Deny { reason }) => {
                 Err(denied_problem(action_name, &reason))
+            }
+            Ok(SensitiveActionDecision::RequireApproval)
+                if matches!(principal, SensitiveActionPrincipal::DeploymentToken { .. }) =>
+            {
+                // Temps hands deployment tokens to what it runs: every
+                // deployment gets one and a workspace's TEMPS_API_TOKEN is
+                // one, so whoever can read that environment may hold it. No
+                // person can be bound to what it asks, so nobody could
+                // approve it: refuse now rather than record a dead request.
+                Err(approval_unheld_problem(
+                    action_name,
+                    "A deployment token cannot ask for a second person's approval; ask with \
+                     an API key or from the console, so the request names who made it.",
+                ))
             }
             Ok(SensitiveActionDecision::RequireApproval) => {
                 let submission = submission();

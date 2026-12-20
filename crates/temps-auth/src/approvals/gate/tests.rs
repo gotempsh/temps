@@ -157,14 +157,6 @@ async fn machine_credentials_can_ask_and_are_recorded_as_what_they_are() {
         55,
     );
     let cli_token = AuthContext::new_cli_token(user(REQUESTER, false), Role::User);
-    let deployment_token = AuthContext::new_deployment_token(
-        5,
-        None,
-        None,
-        66,
-        "deploy".to_string(),
-        vec![temps_entities::deployment_tokens::DeploymentTokenPermission::FullAccess],
-    );
     // A session the server holds no row for has nobody to challenge.
     let unpersisted = AuthContext::new_session(user(REQUESTER, false), Role::User);
 
@@ -180,12 +172,6 @@ async fn machine_credentials_can_ask_and_are_recorded_as_what_they_are() {
             ChangeRequesterKind::CliToken,
             Some(REQUESTER),
             None,
-        ),
-        (
-            deployment_token,
-            ChangeRequesterKind::DeploymentToken,
-            None,
-            Some(66),
         ),
         (
             unpersisted,
@@ -217,6 +203,54 @@ async fn machine_credentials_can_ask_and_are_recorded_as_what_they_are() {
             "{kind:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_deployment_token_is_refused_rather_than_recorded() {
+    // Deployments and workspaces carry deployment tokens in their
+    // environment, so nobody could be bound to a request one made.
+    let holding = harness(SensitiveActionDecision::RequireApproval);
+    let deployment_token = AuthContext::new_deployment_token(
+        5,
+        None,
+        None,
+        66,
+        "deploy".to_string(),
+        vec![temps_entities::deployment_tokens::DeploymentTokenPermission::FullAccess],
+    );
+
+    let problem = holding
+        .gate
+        .require(
+            &deployment_token,
+            &metadata(),
+            None,
+            SensitiveAction::CreateProject,
+            || panic!("nothing is recorded for a deployment token"),
+        )
+        .await
+        .expect_err("refused");
+
+    assert_eq!(problem.status_code, StatusCode::FORBIDDEN);
+    assert_eq!(error_code(&problem), Some("APPROVAL_NOT_AVAILABLE"));
+    assert_eq!(problem.body["action"], "create_project");
+    let detail = problem.body["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("API key"), "{detail}");
+    assert!(holding.approvals.recorded().is_empty());
+
+    // Allowed actions are unchanged for it.
+    let allowing = harness(SensitiveActionDecision::Allow);
+    allowing
+        .gate
+        .require(
+            &deployment_token,
+            &metadata(),
+            None,
+            SensitiveAction::CreateProject,
+            submission,
+        )
+        .await
+        .expect("allowed");
 }
 
 #[tokio::test]

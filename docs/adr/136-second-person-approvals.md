@@ -156,12 +156,11 @@ state. Requests that create something, or that carry their whole subject
 All of these hold at the moment of approval, checked against the database
 and not against the session's cached copy:
 
-1. The approver is signed in with a browser session. API keys, CLI tokens and
-   deployment tokens can request; they can never approve or reject.
+1. The approver is signed in with a browser session. API keys and CLI tokens
+   can request; they can never approve or reject.
 2. The approver is not the requester, and did not create the credential that
-   asked: a deployment token records who created it, and an API key issued
-   for another user records who issued it. That person stands behind the
-   request as much as its owner does.
+   asked: an API key issued for another user records who issued it, and that
+   person stands behind the request as much as its owner does.
 3. The approver holds `approvals:write` and the permission the action itself
    needs.
 4. The approver has a Temps-local second factor, enrolled longer ago than
@@ -181,14 +180,19 @@ and separation as approving, without the second-factor age.
 `approvals:write` sees only their own. `approvals:write` is the
 administrator's.
 
-A request made by a deployment token, or by an unattended caller, has no
-account behind it. Rule 2 binds the token's creator instead. A token Temps
-minted for a running workload has no creator, and whoever can read that
-workload's environment holds it, so it binds nobody: what it asks for can be
-rejected but never approved (`409 APPROVAL_REQUESTER_UNATTRIBUTED`); a
-deployment to a protected environment asks with a token someone created. An
-unattended caller (a plugin's call) binds nobody either, and the approver is
-shown the kind of credential that asked. The list offers a decision only to someone these rules allow.
+A deployment token cannot ask at all. Temps hands deployment tokens to what
+it runs: every deployment receives one (reusing a non-expiring token a
+person created when one fits), and a workspace's `TEMPS_API_TOKEN` is one.
+Whoever can read such an environment may hold the token, so the account that
+created it proves nothing about who used it, and no person can be bound to
+what it asks. The gate refuses it with `403 APPROVAL_NOT_AVAILABLE`, naming
+an API key or the console instead; a request recorded from one anyway can be
+rejected but never approved (`409 APPROVAL_REQUESTER_UNATTRIBUTED`).
+
+An unattended caller (a plugin's call) has no account behind it and binds
+nobody; the approver is shown the kind of credential that asked. The list
+offers a decision only to someone these rules allow, and Approve only when
+the credential that asked still stands.
 
 ### D7. A held request answers `403`, and a path that cannot hold one refuses
 

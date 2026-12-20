@@ -76,9 +76,10 @@ pub enum ApprovalError {
     ApproverCreatedCredential { request_id: i32, user_id: i32 },
 
     #[error(
-        "Approval request {request_id} was asked for by deployment token {token_id}, which \
-         Temps minted for a running workload and nobody created, so no person stands behind \
-         it and it cannot be approved; ask again with a token someone created"
+        "Approval request {request_id} was asked for by deployment token {token_id}; Temps \
+         hands deployment tokens to the deployments and workspaces it runs, so no person \
+         stands behind it and it cannot be approved; ask again with an API key or from the \
+         console"
     )]
     UnattributedCredential { request_id: i32, token_id: i32 },
 

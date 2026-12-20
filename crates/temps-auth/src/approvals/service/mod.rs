@@ -154,9 +154,12 @@ pub struct RequestCredential {
     /// The credential was deleted, deactivated or expired since it asked, so
     /// nobody stands behind the request any more.
     pub revoked: bool,
-    /// A deployment token Temps minted for a running workload: nobody
-    /// created it and whoever can read the workload's environment holds it,
-    /// so no person can be bound to what it asks for.
+    /// A deployment token. Temps hands these to what it runs (every
+    /// deployment gets one, reusing a token a person created when one
+    /// fits, and a workspace's `TEMPS_API_TOKEN` is one), so whoever can
+    /// read that environment may hold it and its creator proves nothing
+    /// about who used it. No person can be bound to what it asks for. The
+    /// gate refuses such requests; this keeps any recorded one unapprovable.
     pub unattributed: bool,
 }
 
@@ -808,7 +811,7 @@ impl ApprovalService {
                     let credential = RequestCredential {
                         created_by: token.created_by,
                         revoked: !token.is_active || expired,
-                        unattributed: token.created_by.is_none(),
+                        unattributed: true,
                     };
                     (token.id, credential)
                 })
