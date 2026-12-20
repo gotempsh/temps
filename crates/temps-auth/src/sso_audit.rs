@@ -350,6 +350,8 @@ pub struct SsoRoleElevationConfirmedAudit {
     pub username: String,
     pub provider_id: i32,
     pub role: String,
+    /// The user's sessions the newly granted role ended.
+    pub sessions_revoked: u64,
 }
 actor_audit_operation!(
     SsoRoleElevationConfirmedAudit,

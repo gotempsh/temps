@@ -177,12 +177,13 @@ pub(crate) async fn confirm_sso_role_elevation(
                 user,
                 provider_id,
                 requested_role,
+                sessions_revoked,
             } = app_state
                 .oidc_service
                 .confirm_role_elevation(user_id)
                 .await?;
             info!(
-                "Admin {admin_id} confirmed the SSO role elevation of user {user_id} to {requested_role}"
+                "Admin {admin_id} confirmed the SSO role elevation of user {user_id} to {requested_role} ({sessions_revoked} session(s) ended)"
             );
             let audit = SsoRoleElevationConfirmedAudit {
                 context,
@@ -190,6 +191,7 @@ pub(crate) async fn confirm_sso_role_elevation(
                 username: user.name,
                 provider_id,
                 role: requested_role.clone(),
+                sessions_revoked,
             };
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!(user_id, "Failed to create audit log: {e}");
@@ -239,6 +241,7 @@ pub(crate) async fn dismiss_sso_role_elevation(
                 user,
                 provider_id,
                 requested_role,
+                ..
             } = app_state
                 .oidc_service
                 .dismiss_role_elevation(user_id)

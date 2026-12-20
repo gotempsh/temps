@@ -909,7 +909,15 @@ async fn role_sync_does_not_raise_an_existing_user_until_an_admin_confirms() {
     assert!(first.pending_elevation.is_some());
     assert!(open_elevation(&fx, account.id).await.is_some());
 
-    fx.service.confirm_role_elevation(account.id).await.unwrap();
+    // The session the sign-in issued without the role (it passed the sign-in
+    // requirements for a user without it) does not carry the role once
+    // granted: confirming ends it, and the neighbour's session stays.
+    fx.session(account.id, None).await;
+    fx.session(neighbour.id, None).await;
+    let confirmed = fx.service.confirm_role_elevation(account.id).await.unwrap();
+    assert_eq!(confirmed.sessions_revoked, 1);
+    assert_eq!(fx.session_count(account.id).await, 0);
+    assert_eq!(fx.session_count(neighbour.id).await, 1);
     assert_eq!(fx.role_names(account.id).await, vec!["admin".to_string()]);
     assert!(open_elevation(&fx, account.id).await.is_none());
     assert_eq!(

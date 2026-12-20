@@ -1860,14 +1860,22 @@ async fn get_settings_on<C: sea_orm::ConnectionTrait>(
 
 /// How long a session issued now lasts (`session_lifetime_hours`), read
 /// through `conn` so a caller inside a transaction needs no second pool
-/// connection. A settings read failure falls back to the default rather than
-/// failing the sign-in, the same contract as the other sign-in settings reads.
+/// connection.
+///
+/// A settings read failure does not fail the sign-in, the same contract as
+/// the other sign-in settings reads, but it issues the shortest lifetime an
+/// administrator can configure: falling back to the default could hand out a
+/// session that outlives a shorter limit the administrator set, and a stored
+/// expiry cannot be shortened later.
 async fn session_lifetime_on<C: sea_orm::ConnectionTrait>(conn: &C) -> Duration {
     let hours = match get_settings_on(conn).await {
         Ok(settings) => settings.effective_session_lifetime_hours(),
         Err(error) => {
-            warn!(%error, "Could not read the session lifetime setting; using the default");
-            temps_config::AppSettings::default().effective_session_lifetime_hours()
+            warn!(
+                %error,
+                "Could not read the session lifetime setting; issuing the shortest allowed lifetime"
+            );
+            temps_config::SESSION_LIFETIME_HOURS_MIN
         }
     };
     Duration::hours(i64::from(hours))
@@ -2310,6 +2318,29 @@ mod tests {
     }
 
     // Session Management Tests
+
+    /// A failed settings read issues the shortest lifetime an administrator
+    /// can configure, never the default, which could outlive a shorter limit.
+    #[tokio::test]
+    async fn an_unreadable_session_lifetime_issues_the_shortest_one() {
+        let failing = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("settings unavailable".into())])
+            .into_connection();
+        assert_eq!(
+            session_lifetime_on(&failing).await,
+            Duration::hours(i64::from(temps_config::SESSION_LIFETIME_HOURS_MIN))
+        );
+
+        let configured = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![settings::Model {
+                id: 1,
+                data: serde_json::json!({ "session_lifetime_hours": 12 }),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            }]])
+            .into_connection();
+        assert_eq!(session_lifetime_on(&configured).await, Duration::hours(12));
+    }
 
     #[tokio::test]
     async fn failed_oidc_mfa_provider_check_never_inserts_a_session() {

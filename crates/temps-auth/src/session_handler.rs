@@ -502,7 +502,7 @@ mod tests {
 
     /// Issuing a session reads the lifetime through its own transaction, so
     /// a one-connection pool neither waits for a second connection nor falls
-    /// back to the default lifetime.
+    /// back to the lifetime issued when the setting cannot be read.
     #[tokio::test]
     async fn a_one_connection_pool_issues_sessions_with_the_configured_lifetime() {
         let Some(fx) = fixture().await else {

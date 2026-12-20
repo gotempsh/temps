@@ -99,7 +99,11 @@ role, and D2 applies. Confirming removes every other role the user holds,
 including roles outside the standard set (the seeded `demo` role; no code
 assigns one), where a sign-in's role sync removes only standard roles. That is
 deliberate: the administrator confirms one role, so the account must not keep
-a role the confirmation did not show. The column defaults to **false**, so
+a role the confirmation did not show. A confirmation that grants a role the
+user did not hold also ends their sessions: those were issued through the
+sign-in requirements for a user without the role (an unenrolled user gets no
+second-factor gate before it), so the next sign-in must meet the ones for it,
+`require_mfa_for_admins` included. The column defaults to **false**, so
 every existing provider grants what its claims say and links as it did; a provider created afterwards defaults
 to true in the API and the console. The Cloud-managed provider is exempt: it
 admits administrators only, so holding the role would lock everyone out.

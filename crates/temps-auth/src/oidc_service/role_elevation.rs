@@ -79,6 +79,9 @@ pub struct ResolvedElevation {
     pub user: users::Model,
     pub provider_id: i32,
     pub requested_role: String,
+    /// Sessions ended because the decision granted a role the user did not
+    /// hold (always 0 for a dismissal).
+    pub sessions_revoked: u64,
 }
 
 impl OidcService {
@@ -320,11 +323,25 @@ impl OidcService {
             .exec(&txn)
             .await?
             .rows_affected;
-        if removed > 0 {
-            // As `remove_role_from_user`: a role taken away can take the
-            // permission an ingress login grant was minted on with it.
-            crate::ingress_grants::revoke_for_user(&txn, user_id).await?;
-        }
+        // A privileged role newly granted ends the user's sessions (and with
+        // them their ingress login grants). Their sessions were issued
+        // without it, through sign-in requirements for a user without it:
+        // with `require_mfa_for_admins` on, an unenrolled user signs in
+        // without a second factor, and without this that same session would
+        // carry the new role. The next sign-in is held to the requirements
+        // for the role.
+        let sessions_revoked = if held == 0 {
+            crate::user_service::revoke_sessions_except(&txn, user_id, None)
+                .await?
+                .sessions
+        } else {
+            if removed > 0 {
+                // As `remove_role_from_user`: a role taken away can take the
+                // permission an ingress login grant was minted on with it.
+                crate::ingress_grants::revoke_for_user(&txn, user_id).await?;
+            }
+            0
+        };
         sso_role_elevations::Entity::delete_by_id(user_id)
             .exec(&txn)
             .await?;
@@ -334,12 +351,14 @@ impl OidcService {
             user_id,
             provider_id = request.provider_id,
             role = %request.requested_role,
+            sessions_revoked,
             "SSO role elevation confirmed"
         );
         Ok(ResolvedElevation {
             user,
             provider_id: request.provider_id,
             requested_role: request.requested_role,
+            sessions_revoked,
         })
     }
 
@@ -374,6 +393,7 @@ impl OidcService {
             user,
             provider_id: request.provider_id,
             requested_role: request.requested_role,
+            sessions_revoked: 0,
         })
     }
 }
