@@ -14620,7 +14620,8 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
 /// #2410: `deployment_tokens.auto_injected` marks, per project and
 /// environment, only the newest token the deploy pipeline minted (no
 /// creator, no sandbox, not a workflow run's, a CI build's or a workspace
-/// session's; renamed or not), so the pipeline stops reusing or replacing
+/// session's; renamed or not, and an environment's even when it was also
+/// given an expiry or narrowed), so the pipeline stops reusing or replacing
 /// anyone else's and older superseded tokens are not shown as injected. A
 /// unique index then refuses a second injected token in a scope; `down`
 /// drops both.
@@ -14673,7 +14674,11 @@ async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::
          created_at,updated_at) VALUES (9701,'Inject test','repo','owner','/','main','nodejs',\
          'inject-test',now(),now()),(9702,'Inject other','repo','owner','/','main','nodejs',\
          'inject-other',now(),now()),(9703,'Inject renamed','repo','owner','/','main','nodejs',\
-         'inject-renamed',now(),now());
+         'inject-renamed',now(),now()),(9704,'Inject narrowed','repo','owner','/','main','nodejs',\
+         'inject-narrowed',now(),now());
+         INSERT INTO environments (id,name,slug,subdomain,host,upstreams,created_at,updated_at,\
+         project_id) VALUES (9704,'production','production','inject-narrowed-production','',\
+         '[]',now(),now(),9704);
          INSERT INTO sandboxes (id,public_id,name,project_id,status) VALUES \
          (9701,'sbx_inject_one','one',9701,'running');
          INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\
@@ -14691,7 +14696,13 @@ async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::
          (9710,9701,'ci-build-7','h10','tbr_','[\"build:execute\"]',true,NULL,NULL,\
           now() + interval '1 hour',now() + interval '1 minute',now()),\
          (9711,9701,'workspace-session-3','h11','dt_k','[\"*\"]',false,NULL,NULL,\
-          now() - interval '1 hour',now() + interval '2 minute',now());",
+          now() - interval '1 hour',now() + interval '2 minute',now());
+         INSERT INTO deployment_tokens (id,project_id,environment_id,name,token_hash,token_prefix,\
+         permissions,is_active,created_by,sandbox_id,expires_at,created_at,updated_at) VALUES \
+         (9712,9704,9704,'Production app','h12','dt_l','[\"emails:send\"]',true,NULL,NULL,\
+          now() + interval '30 day',now() - interval '1 day',now()),\
+         (9713,9704,9704,'Production app (mine)','h13','dt_m','[\"emails:send\"]',true,9701,\
+          NULL,now() + interval '30 day',now(),now());",
     )
     .await?;
 
@@ -14708,11 +14719,29 @@ async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(
         marked,
-        vec![9701, 9702, 9708],
+        vec![9701, 9702, 9708, 9712],
         "only the newest of the pipeline's own tokens per scope is marked, whatever its \
-         state or name; the ones it superseded, a user's, a sandbox's, a workflow run's and a \
-         newer CI build's or workspace session's are not"
+         state or name, and an environment's whatever its name, expiry or permissions; the \
+         ones it superseded, a user's (even a newer one of the same shape), a sandbox's, a \
+         workflow run's and a newer CI build's or workspace session's are not"
     );
+    // The narrowed one keeps its expiry and permissions: marking it is all
+    // the backfill does.
+    let narrowed = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT name, permissions::text AS permissions, expires_at > now() AS expires_later \
+             FROM deployment_tokens WHERE id = 9712"
+                .to_string(),
+        ))
+        .await?
+        .expect("row");
+    assert_eq!(narrowed.try_get::<String>("", "name")?, "Production app");
+    assert_eq!(
+        narrowed.try_get::<String>("", "permissions")?,
+        "[\"emails:send\"]"
+    );
+    assert!(narrowed.try_get::<bool>("", "expires_later")?);
     let second = db
         .execute_unprepared(
             "INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\

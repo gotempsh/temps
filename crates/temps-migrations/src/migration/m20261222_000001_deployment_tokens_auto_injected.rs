@@ -13,16 +13,23 @@
 //!
 //! Existing rows default to `false`. The backfill marks, per project and
 //! environment (the project-wide scope included), the newest token the
-//! pipeline minted: a `dt_` token with no creator and no sandbox that either
-//! still has the name the pipeline gave it (`Auto-generated project token`,
-//! `Auto-generated for environment <id>`, optionally ` (n)`), whatever its
-//! state, or was renamed but is still permanent (no expiry). Every other
-//! creator-less kind was minted with an expiry and a name of its own: an
-//! agent workflow run's (`workflow-run-*`), a CI build's (`ci-build-*`, with
-//! a `tbr_` prefix too) and, in older releases, a workspace session's
-//! (`workspace-session-*`); those names are excluded as well. A renamed
-//! token that was also revoked is not recognised, and the next deploy mints
-//! a new one. Older releases
+//! pipeline minted: a `dt_` token with no creator and no sandbox that is
+//! bound to an environment, whatever its name, expiry, permissions or state.
+//! The pipeline is the only thing that mints such a token: every other
+//! creator-less kind is project-wide (an agent workflow run's
+//! `workflow-run-*` and, in older releases, a workspace session's
+//! `workspace-session-*`) or is not a `dt_` token (a CI build's carries the
+//! `tbr_` prefix), and a token created through the API records who created
+//! it. An environment, a creator and a prefix cannot be edited, so renaming
+//! the token, giving it an expiry or narrowing it does not hide it.
+//!
+//! A project-wide token carries no such marker, so one is recognised by the
+//! name the pipeline gave it (`Auto-generated project token`, optionally
+//! ` (n)`), whatever its state, or, renamed, by still being permanent (no
+//! expiry) and not having one of the names above. A renamed project-wide
+//! token that was also given an expiry is not recognised and is left as it
+//! is; deploys use, or mint, their environment's own token, which current
+//! releases always bind to the environment. Older releases
 //! minted a replacement only when the previous one had become unusable, so
 //! the newest is the one deploys were using; the superseded ones, and every
 //! user-created or sandbox token, keep `false`. Marking only one lets
@@ -62,7 +69,8 @@ impl MigrationTrait for Migration {
                WHERE created_by IS NULL \
                  AND sandbox_id IS NULL \
                  AND left(token_prefix, 3) = 'dt_' \
-                 AND (name LIKE 'Auto-generated project token%' \
+                 AND (environment_id IS NOT NULL \
+                      OR name LIKE 'Auto-generated project token%' \
                       OR name LIKE 'Auto-generated for environment %' \
                       OR (expires_at IS NULL \
                           AND name NOT LIKE 'workflow-run-%' \
