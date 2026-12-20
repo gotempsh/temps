@@ -674,7 +674,8 @@ fn speed_traffic_attributes<'a>(
         (status = 204, description = "Metrics recorded successfully"),
         (status = 400, description = "Bad request", body = ErrorResponse),
         (status = 404, description = "Host not found in route table", body = ErrorResponse),
-        (status = 500, description = "Internal server error", body = ErrorResponse)
+        (status = 500, description = "Internal server error", body = ErrorResponse),
+        (status = 503, description = "The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried", body = ErrorResponse)
     )
 )]
 pub async fn record_speed_metrics(
@@ -929,7 +930,8 @@ pub async fn record_speed_metrics(
         (status = 204, description = "Metrics updated successfully"),
         (status = 400, description = "Bad request", body = ErrorResponse),
         (status = 404, description = "Host not found or metrics not found", body = ErrorResponse),
-        (status = 500, description = "Internal server error", body = ErrorResponse)
+        (status = 500, description = "Internal server error", body = ErrorResponse),
+        (status = 503, description = "The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried", body = ErrorResponse)
     )
 )]
 pub async fn update_speed_metrics(
@@ -3242,5 +3244,30 @@ mod query_tests {
             .unwrap();
         let Query(q) = Query::<PerformanceMetricsQuery>::try_from_uri(&uri).unwrap();
         assert_eq!(q.segment.filter_path.as_deref(), Some("/pricing"));
+    }
+
+    /// A cookieless project whose visitor cannot be derived answers 503
+    /// (`identity_unavailable`); the contract, and the clients generated
+    /// from it, must list it for both Speed ingest endpoints.
+    #[test]
+    fn speed_ingest_endpoints_declare_the_identity_unavailable_503() {
+        use utoipa::OpenApi;
+
+        let doc = PerformanceApiDoc::openapi();
+        for path in ["/_temps/speed", "/_temps/speed/update"] {
+            let item = doc
+                .paths
+                .paths
+                .get(path)
+                .unwrap_or_else(|| panic!("{path} is documented"));
+            let post = item
+                .post
+                .as_ref()
+                .unwrap_or_else(|| panic!("{path} documents POST"));
+            assert!(
+                post.responses.responses.contains_key("503"),
+                "{path} lists the 503 it returns when the visitor cannot be derived"
+            );
+        }
     }
 }
