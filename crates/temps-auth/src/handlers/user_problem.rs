@@ -155,6 +155,9 @@ impl From<UserServiceError> for Problem {
                     "User {} has no multi-factor authentication enrolled, so there is nothing to reset.",
                     user_id
                 )),
+            UserServiceError::SessionNotFound { .. } => problem_new(StatusCode::NOT_FOUND)
+                .with_title("Session Not Found")
+                .with_detail(err.to_string()),
         }
     }
 }

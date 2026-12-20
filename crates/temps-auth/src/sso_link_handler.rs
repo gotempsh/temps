@@ -1,0 +1,715 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The link between an account and the identity it signs in with through
+//! single sign-on: reading your own, allowing your next sign-in to link one,
+//! and an administrator resetting another user's.
+//!
+//! A sign-in links an identity to an account once and never replaces it, and
+//! never links one to an account that holds a privileged role by itself (see
+//! `crate::oidc_service`). These endpoints are the deliberate decisions that
+//! path asks for.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::{Extension, Json};
+use serde::Serialize;
+use temps_core::problemdetails::{new as problem_new, Problem};
+use temps_core::{AuditContext, RequestMetadata, SensitiveAction, UtcDateTime};
+use tracing::{error, info};
+use utoipa::ToSchema;
+
+use crate::context::{AuthContext, AuthSource};
+use crate::handlers::authorize_admin_target;
+use crate::sso_audit::{SsoLinkAllowedAudit, SsoLinkResetAudit};
+use crate::state::AuthState;
+use crate::RequireAuth;
+
+/// One identity the caller signs in with.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SsoLinkedIdentity {
+    pub provider_id: i32,
+    #[schema(example = "Company directory")]
+    pub provider_name: String,
+    /// When the identity was linked to the account.
+    #[schema(value_type = String, format = DateTime, example = "2026-01-15T10:30:00Z")]
+    pub linked_at: UtcDateTime,
+}
+
+/// The caller's single sign-on link.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SsoLinkStatusResponse {
+    /// The identities linked to the account, one per provider at most.
+    pub identities: Vec<SsoLinkedIdentity>,
+    /// Set while the next sign-in may link an identity to the account.
+    #[schema(value_type = Option<String>, format = DateTime, example = "2026-01-15T11:30:00Z")]
+    pub link_allowed_until: Option<UtcDateTime>,
+    /// True when the account holds a privileged role: signing in through a
+    /// provider links an identity to it only after `POST
+    /// /users/me/sso-link/allow`, or an administrator's reset.
+    pub link_requires_permission: bool,
+}
+
+/// Returned when the caller allows their next sign-in to link an identity.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AllowSsoLinkResponse {
+    /// The sign-in must complete before this instant.
+    #[schema(value_type = String, format = DateTime, example = "2026-01-15T11:30:00Z")]
+    pub link_allowed_until: UtcDateTime,
+}
+
+/// Returned when an administrator resets another user's single sign-on link.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ResetUserSsoLinkResponse {
+    /// How many identities were unlinked from the user.
+    #[schema(example = 1)]
+    pub identities_removed: u64,
+    /// How many of the user's sessions were signed out by the reset.
+    #[schema(example = 2)]
+    pub sessions_revoked: u64,
+    /// The user's next sign-in links an identity again if it completes
+    /// before this instant. A user without a privileged role can also link
+    /// after it; one with a privileged role needs another reset.
+    #[schema(value_type = String, format = DateTime, example = "2026-01-15T11:30:00Z")]
+    pub link_allowed_until: UtcDateTime,
+}
+
+/// The signed-in user behind an interactive session.
+///
+/// Changing which identity may sign in to an account is the account holder's
+/// own, interactive decision: a leaked API key, CLI token or deployment token
+/// must not be able to open the account to a new identity.
+fn require_session_user(auth: &AuthContext) -> Result<&temps_entities::users::Model, Problem> {
+    match (&auth.source, auth.user.as_ref()) {
+        (AuthSource::Session { .. }, Some(user)) => Ok(user),
+        (AuthSource::Session { .. }, None)
+        | (AuthSource::CliToken { .. }, _)
+        | (AuthSource::ApiKey { .. }, _)
+        | (AuthSource::DeploymentToken { .. }, _) => Err(problem_new(StatusCode::FORBIDDEN)
+            .with_title("Interactive Session Required")
+            .with_detail(
+                "Managing your single sign-on link requires a signed-in user session. \
+                 API keys, CLI tokens and deployment tokens cannot do it.",
+            )),
+    }
+}
+
+/// The caller's own single sign-on link.
+#[utoipa::path(
+    tag = "Users",
+    get,
+    path = "/users/me/sso-link",
+    operation_id = "get_own_sso_link",
+    responses(
+        (status = 200, description = "The identities linked to the caller's account", body = SsoLinkStatusResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Caller is not a signed-in user session"),
+        (status = 500, description = "Internal server error")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub(crate) async fn get_own_sso_link(
+    State(app_state): State<Arc<AuthState>>,
+    RequireAuth(auth): RequireAuth,
+) -> Result<Json<SsoLinkStatusResponse>, Problem> {
+    let user = require_session_user(&auth)?;
+    let status = app_state.oidc_service.sso_link_status(user.id).await?;
+    Ok(Json(SsoLinkStatusResponse {
+        identities: status
+            .identities
+            .into_iter()
+            .map(|identity| SsoLinkedIdentity {
+                provider_id: identity.provider_id,
+                provider_name: identity.provider_name,
+                linked_at: identity.linked_at,
+            })
+            .collect(),
+        link_allowed_until: status.link_allowed_until,
+        link_requires_permission: status.link_requires_permission,
+    }))
+}
+
+/// Allow the caller's next single sign-on to link an identity to their
+/// account.
+///
+/// Signing in through a provider links an identity to an account that has the
+/// same email, except when the account holds a privileged role: then the
+/// account holder decides first, here, from a session they are already signed
+/// in to. The decision stays open for an hour and is spent by the first link.
+/// It removes nothing and ends no session.
+#[utoipa::path(
+    tag = "Users",
+    post,
+    path = "/users/me/sso-link/allow",
+    operation_id = "allow_own_sso_link",
+    responses(
+        (status = 200, description = "The next sign-in may link an identity", body = AllowSsoLinkResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Caller is not a signed-in user session"),
+        (status = 428, description = "Recent identity verification (step-up) required"),
+        (status = 500, description = "Internal server error")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub(crate) async fn allow_own_sso_link(
+    State(app_state): State<Arc<AuthState>>,
+    RequireAuth(auth): RequireAuth,
+    Extension(metadata): Extension<RequestMetadata>,
+) -> Result<Json<AllowSsoLinkResponse>, Problem> {
+    let user = require_session_user(&auth)?;
+    crate::require_sensitive_action(
+        app_state.sensitive_action_authorizer.as_ref(),
+        &auth,
+        SensitiveAction::AllowOwnSsoLink,
+    )
+    .await?;
+
+    let link_allowed_until = app_state.oidc_service.allow_sso_link(user.id).await?;
+
+    let audit = SsoLinkAllowedAudit {
+        context: AuditContext {
+            user_id: user.id,
+            ip_address: Some(metadata.ip_address.to_string()),
+            user_agent: metadata.user_agent.as_str().to_string(),
+        },
+        username: user.name.clone(),
+        link_allowed_until,
+    };
+    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+        error!("Failed to create audit log: {}", e);
+    }
+
+    Ok(Json(AllowSsoLinkResponse { link_allowed_until }))
+}
+
+/// Reset another user's single sign-on link (admin only).
+///
+/// For a user whose identity at the provider was replaced: the identities
+/// linked to their account are removed, every session they have is revoked,
+/// and their next sign-in links an identity again. Their password, second
+/// factor, roles and API keys are left alone.
+///
+/// Gated exactly like `DELETE /users/{user_id}/mfa`: `users:manage`, not on
+/// yourself, and a recent step-up for an MFA-enrolled administrator.
+#[utoipa::path(
+    tag = "Users",
+    delete,
+    path = "/users/{user_id}/sso-link",
+    operation_id = "reset_user_sso_link",
+    responses(
+        (status = 200, description = "Identities unlinked and the user's sessions revoked", body = ResetUserSsoLinkResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "users:manage required, or attempted to reset your own link"),
+        (status = 404, description = "User not found"),
+        (status = 409, description = "User is deleted"),
+        (status = 428, description = "Recent identity verification (step-up) required"),
+        (status = 500, description = "Internal server error")
+    ),
+    params(("user_id" = i32, Path, description = "User ID")),
+    security(("bearer_auth" = []))
+)]
+pub(crate) async fn reset_user_sso_link(
+    State(app_state): State<Arc<AuthState>>,
+    RequireAuth(auth): RequireAuth,
+    Extension(metadata): Extension<RequestMetadata>,
+    Path(user_id): Path<i32>,
+) -> Result<Json<ResetUserSsoLinkResponse>, Problem> {
+    // `users:manage` gate (+ no self-target) lives in authorize_admin_target.
+    if let Err(denied) = authorize_admin_target(&auth, user_id) {
+        error!(
+            "Denied single sign-on link reset by user {} for target {}: {:?}",
+            auth.user_id(),
+            user_id,
+            denied
+        );
+        return Err(temps_core::error_builder::forbidden().build());
+    }
+
+    crate::require_sensitive_action(
+        app_state.sensitive_action_authorizer.as_ref(),
+        &auth,
+        SensitiveAction::ResetUserSsoLink { user_id },
+    )
+    .await?;
+
+    let reset = app_state.oidc_service.reset_user_sso_link(user_id).await?;
+
+    info!(
+        "Admin {} reset the single sign-on link of user {} ({} identity(ies) removed, {} session(s) revoked)",
+        auth.user_id(),
+        user_id,
+        reset.identities_removed,
+        reset.sessions_revoked
+    );
+
+    let audit = SsoLinkResetAudit {
+        context: AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.to_string()),
+            user_agent: metadata.user_agent.as_str().to_string(),
+        },
+        target_user_id: user_id,
+        username: reset.user.name.clone(),
+        identities_removed: reset.identities_removed,
+        sessions_revoked: reset.sessions_revoked,
+        link_allowed_until: reset.link_allowed_until,
+    };
+    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+        error!("Failed to create audit log: {}", e);
+    }
+
+    Ok(Json(ResetUserSsoLinkResponse {
+        identities_removed: reset.identities_removed,
+        sessions_revoked: reset.sessions_revoked,
+        link_allowed_until: reset.link_allowed_until,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http_test_support::{
+        insert_user, recording_auth_state, router, send, session_cookie, RecordingAudit,
+    };
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
+    use temps_entities::types::RoleType;
+    use temps_entities::{oidc_providers, user_oidc_identities, user_sso_link_permits, users};
+    use temps_test_utils::TestDatabase;
+
+    struct Fixture {
+        _test_db: TestDatabase,
+        db: Arc<sea_orm::DatabaseConnection>,
+        state: Arc<AuthState>,
+        audit: Arc<RecordingAudit>,
+        app: axum::Router,
+        provider: oidc_providers::Model,
+    }
+
+    async fn fixture() -> Option<Fixture> {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) => {
+                println!("Docker not available, skipping test: {error}");
+                return None;
+            }
+        };
+        let db = test_db.db.clone();
+        let audit = Arc::new(RecordingAudit::default());
+        let state = recording_auth_state(db.clone(), audit.clone());
+        state.user_service.initialize_roles().await.unwrap();
+        let app = router(state.clone(), db.clone());
+        let provider = oidc_providers::ActiveModel {
+            name: Set("Company directory".to_string()),
+            issuer_url: Set("https://idp.example.test".to_string()),
+            client_id: Set("console".to_string()),
+            client_secret_encrypted: Set("sealed".to_string()),
+            scopes: Set("openid email profile".to_string()),
+            jit_provisioning: Set(true),
+            enabled: Set(true),
+            template: Set("generic".to_string()),
+            group_claim: Set("groups".to_string()),
+            role_claim: Set("roles".to_string()),
+            default_role: Set("user".to_string()),
+            trust_idp_email: Set(false),
+            managed_by_cloud: Set(false),
+            admin_only_role_required: Set(false),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        Some(Fixture {
+            _test_db: test_db,
+            db,
+            state,
+            audit,
+            app,
+            provider,
+        })
+    }
+
+    impl Fixture {
+        async fn user(&self, label: &str, admin: bool) -> users::Model {
+            let user = insert_user(
+                &self.db,
+                &format!("{label}-{}@example.test", uuid::Uuid::new_v4()),
+            )
+            .await;
+            let role = if admin {
+                RoleType::Admin
+            } else {
+                RoleType::User
+            };
+            self.state
+                .user_service
+                .assign_role_by_type(user.id, role)
+                .await
+                .unwrap();
+            user
+        }
+
+        async fn link(&self, user: &users::Model, subject: &str) {
+            user_oidc_identities::ActiveModel {
+                user_id: Set(user.id),
+                provider_id: Set(self.provider.id),
+                subject: Set(subject.to_string()),
+                ..Default::default()
+            }
+            .insert(self.db.as_ref())
+            .await
+            .unwrap();
+            let mut active: users::ActiveModel = user.clone().into();
+            active.oidc_provider_id = Set(Some(self.provider.id));
+            active.oidc_subject = Set(Some(subject.to_string()));
+            active.update(self.db.as_ref()).await.unwrap();
+        }
+
+        async fn identity_subjects(&self, user_id: i32) -> Vec<String> {
+            user_oidc_identities::Entity::find()
+                .filter(user_oidc_identities::Column::UserId.eq(user_id))
+                .all(self.db.as_ref())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|identity| identity.subject)
+                .collect()
+        }
+
+        async fn permit(&self, user_id: i32) -> Option<user_sso_link_permits::Model> {
+            user_sso_link_permits::Entity::find_by_id(user_id)
+                .one(self.db.as_ref())
+                .await
+                .unwrap()
+        }
+    }
+
+    fn assert_problem(body: &serde_json::Value, status: StatusCode) {
+        assert_eq!(body["status"], status.as_u16(), "{body}");
+        assert!(body["title"].is_string(), "a Problem has a title: {body}");
+        assert!(body["detail"].is_string(), "a Problem has a detail: {body}");
+    }
+
+    #[tokio::test]
+    async fn every_route_answers_401_without_a_session() {
+        let Some(fx) = fixture().await else {
+            return;
+        };
+        let target = fx.user("target", false).await;
+        for (method, uri) in [
+            ("GET", "/users/me/sso-link".to_string()),
+            ("POST", "/users/me/sso-link/allow".to_string()),
+            ("DELETE", format!("/users/{}/sso-link", target.id)),
+        ] {
+            let (status, body) = send(&fx.app, method, &uri, None, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}: {body}");
+        }
+        assert!(fx.audit.events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_admin_resets_another_users_link_and_signs_them_out() {
+        let Some(fx) = fixture().await else {
+            return;
+        };
+        let admin = fx.user("admin", true).await;
+        let admin_cookie = session_cookie(&fx.state, admin.id).await;
+        let target = fx.user("target", false).await;
+        fx.link(&target, "subject-target").await;
+        let target_cookie = session_cookie(&fx.state, target.id).await;
+        let neighbour = fx.user("neighbour", false).await;
+        fx.link(&neighbour, "subject-neighbour").await;
+        let neighbour_cookie = session_cookie(&fx.state, neighbour.id).await;
+
+        let (status, body) = send(
+            &fx.app,
+            "DELETE",
+            &format!("/users/{}/sso-link", target.id),
+            Some(("cookie", &admin_cookie)),
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["identities_removed"], 1, "{body}");
+        assert_eq!(body["sessions_revoked"], 1, "{body}");
+        let allowed_until = body["link_allowed_until"].as_str().expect("a timestamp");
+        assert!(
+            allowed_until.ends_with('Z'),
+            "ISO 8601 with Z: {allowed_until}"
+        );
+
+        assert!(fx.identity_subjects(target.id).await.is_empty());
+        let stored = users::Entity::find_by_id(target.id)
+            .one(fx.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.oidc_subject, None);
+        assert_eq!(stored.oidc_provider_id, None);
+        assert!(fx.permit(target.id).await.is_some());
+        let (status, _) = send(
+            &fx.app,
+            "GET",
+            "/user/me",
+            Some(("cookie", &target_cookie)),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "a session from before the reset must be signed out"
+        );
+
+        // Neither the administrator nor an unrelated user is affected.
+        assert_eq!(
+            fx.identity_subjects(neighbour.id).await,
+            vec!["subject-neighbour".to_string()]
+        );
+        assert!(fx.permit(neighbour.id).await.is_none());
+        for cookie in [&admin_cookie, &neighbour_cookie] {
+            let (status, body) =
+                send(&fx.app, "GET", "/user/me", Some(("cookie", cookie)), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+
+        let events = fx.audit.events();
+        assert_eq!(events.len(), 1, "the reset is audited once: {events:?}");
+        assert_eq!(events[0].operation_type, "SSO_LINK_RESET");
+        assert_eq!(events[0].user_id, Some(admin.id));
+        assert_eq!(events[0].data["target_user_id"], target.id);
+        assert_eq!(events[0].data["identities_removed"], 1);
+        assert_eq!(events[0].data["sessions_revoked"], 1);
+    }
+
+    #[tokio::test]
+    async fn the_reset_refuses_the_wrong_caller_or_target() {
+        let Some(fx) = fixture().await else {
+            return;
+        };
+        let admin = fx.user("admin", true).await;
+        let admin_cookie = session_cookie(&fx.state, admin.id).await;
+        let plain = fx.user("plain", false).await;
+        let plain_cookie = session_cookie(&fx.state, plain.id).await;
+        let target = fx.user("target", false).await;
+        fx.link(&target, "subject-target").await;
+
+        let reset = |cookie: String, id: i32| {
+            let app = fx.app.clone();
+            async move {
+                send(
+                    &app,
+                    "DELETE",
+                    &format!("/users/{id}/sso-link"),
+                    Some(("cookie", &cookie)),
+                    None,
+                )
+                .await
+            }
+        };
+
+        let (status, body) = reset(plain_cookie.clone(), target.id).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a non-admin cannot: {body}");
+        assert_problem(&body, StatusCode::FORBIDDEN);
+
+        let (status, body) = reset(admin_cookie.clone(), admin.id).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "not on yourself: {body}");
+        assert_problem(&body, StatusCode::FORBIDDEN);
+
+        let (status, body) = reset(admin_cookie.clone(), i32::MAX).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_problem(&body, StatusCode::NOT_FOUND);
+        assert_eq!(body["title"], "User Not Found", "{body}");
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(&i32::MAX.to_string()),
+            "the detail names the user searched for: {body}"
+        );
+
+        assert_eq!(
+            fx.identity_subjects(target.id).await,
+            vec!["subject-target".to_string()],
+            "a refused reset changes nothing"
+        );
+
+        let mut deleted: users::ActiveModel = target.clone().into();
+        deleted.deleted_at = Set(Some(chrono::Utc::now()));
+        deleted.update(fx.db.as_ref()).await.unwrap();
+        let (status, body) = reset(admin_cookie.clone(), target.id).await;
+        assert_eq!(status, StatusCode::CONFLICT, "deleted user: {body}");
+        assert_problem(&body, StatusCode::CONFLICT);
+
+        assert!(
+            fx.audit.events().is_empty(),
+            "no refused reset is audited as done"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_mfa_enrolled_admin_must_step_up_before_resetting_a_link() {
+        let Some(fx) = fixture().await else {
+            return;
+        };
+        let admin = fx.user("admin", true).await;
+        let admin_cookie = session_cookie(&fx.state, admin.id).await;
+        let mut enrolled: users::ActiveModel = admin.clone().into();
+        enrolled.mfa_enabled = Set(true);
+        enrolled.update(fx.db.as_ref()).await.unwrap();
+        let target = fx.user("target", false).await;
+        fx.link(&target, "subject-target").await;
+
+        let (status, body) = send(
+            &fx.app,
+            "DELETE",
+            &format!("/users/{}/sso-link", target.id),
+            Some(("cookie", &admin_cookie)),
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{body}");
+        assert_eq!(body["action"], "reset_user_sso_link", "{body}");
+        assert_eq!(
+            fx.identity_subjects(target.id).await,
+            vec!["subject-target".to_string()],
+            "nothing changes without step-up"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_signed_in_user_reads_and_allows_their_own_link() {
+        let Some(fx) = fixture().await else {
+            return;
+        };
+        let admin = fx.user("admin", true).await;
+        fx.link(&admin, "subject-admin").await;
+        let cookie = session_cookie(&fx.state, admin.id).await;
+        let neighbour = fx.user("neighbour", true).await;
+
+        let (status, body) = send(
+            &fx.app,
+            "GET",
+            "/users/me/sso-link",
+            Some(("cookie", &cookie)),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["link_requires_permission"], true, "{body}");
+        assert!(body["link_allowed_until"].is_null(), "{body}");
+        assert_eq!(body["identities"].as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(body["identities"][0]["provider_id"], fx.provider.id);
+        assert_eq!(body["identities"][0]["provider_name"], "Company directory");
+        assert!(
+            !body.to_string().contains("subject-admin"),
+            "the subject is not returned: {body}"
+        );
+
+        let (status, body) = send(
+            &fx.app,
+            "POST",
+            "/users/me/sso-link/allow",
+            Some(("cookie", &cookie)),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let allowed_until = body["link_allowed_until"].as_str().expect("a timestamp");
+        assert!(
+            allowed_until.ends_with('Z'),
+            "ISO 8601 with Z: {allowed_until}"
+        );
+
+        assert!(fx.permit(admin.id).await.is_some());
+        assert!(
+            fx.permit(neighbour.id).await.is_none(),
+            "only the caller's own account is opened"
+        );
+        assert_eq!(
+            fx.identity_subjects(admin.id).await,
+            vec!["subject-admin".to_string()],
+            "allowing a link removes nothing"
+        );
+        let (status, body) = send(
+            &fx.app,
+            "GET",
+            "/users/me/sso-link",
+            Some(("cookie", &cookie)),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the session is kept: {body}");
+        assert_eq!(body["link_allowed_until"], allowed_until, "{body}");
+
+        let events = fx.audit.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].operation_type, "SSO_LINK_ALLOWED");
+        assert_eq!(events[0].user_id, Some(admin.id));
+    }
+
+    #[tokio::test]
+    async fn a_user_without_a_privileged_role_needs_no_permission_to_link() {
+        let Some(fx) = fixture().await else {
+            return;
+        };
+        let plain = fx.user("plain", false).await;
+        let cookie = session_cookie(&fx.state, plain.id).await;
+
+        let (status, body) = send(
+            &fx.app,
+            "GET",
+            "/users/me/sso-link",
+            Some(("cookie", &cookie)),
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["link_requires_permission"], false, "{body}");
+        assert_eq!(body["identities"].as_array().unwrap().len(), 0, "{body}");
+    }
+
+    /// Opening an account to a new identity is the account holder's own,
+    /// interactive decision: an API key cannot take it.
+    #[tokio::test]
+    async fn an_api_key_cannot_read_or_allow_the_link() {
+        let Some(fx) = fixture().await else {
+            return;
+        };
+        let admin = fx.user("admin", true).await;
+        let key = fx
+            .state
+            .api_key_service
+            .create_api_key(
+                admin.id,
+                crate::apikey_service::CreateApiKeyRequest {
+                    name: "automation".to_string(),
+                    role_type: "admin".to_string(),
+                    permissions: None,
+                    expires_at: None,
+                    project_id: None,
+                    environment_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        let bearer = format!("Bearer {}", key.api_key);
+
+        for (method, uri) in [
+            ("GET", "/users/me/sso-link"),
+            ("POST", "/users/me/sso-link/allow"),
+        ] {
+            let (status, body) =
+                send(&fx.app, method, uri, Some(("authorization", &bearer)), None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
+            assert_problem(&body, StatusCode::FORBIDDEN);
+            assert_eq!(body["title"], "Interactive Session Required", "{body}");
+        }
+        assert!(fx.permit(admin.id).await.is_none());
+        assert!(fx.audit.events().is_empty());
+    }
+}

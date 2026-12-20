@@ -1,0 +1,402 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Audit records for the link between an account and the identity it signs
+//! in with through single sign-on.
+
+use serde::Serialize;
+use temps_core::{AuditContext, AuditOperation, RequestMetadata};
+use tracing::error;
+
+use crate::oidc_errors::OidcError;
+use crate::oidc_service::{OidcResolution, OidcResolvedUser};
+use crate::state::AuthState;
+
+/// A sign-in presented an identity other than the one the account matched by
+/// email is linked to at that provider. Records both subjects, which appear
+/// nowhere else: not in the response and not in the error message.
+///
+/// The actor is unknown (whoever holds the presented identity is not the
+/// account holder as far as the instance can tell), so the account is
+/// recorded as the target, following the actor-less precedent of
+/// [`crate::audit::OidcLoginDeniedAudit`].
+#[derive(Debug, Clone, Serialize)]
+pub struct SsoIdentityMismatchAudit {
+    pub ip_address: Option<String>,
+    pub user_agent: String,
+    pub target_user_id: i32,
+    pub provider_id: i32,
+    pub provider_name: String,
+    pub linked_subject: String,
+    pub presented_subject: String,
+}
+
+impl AuditOperation for SsoIdentityMismatchAudit {
+    fn operation_type(&self) -> String {
+        "SSO_IDENTITY_MISMATCH".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        None
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// A sign-in was refused before any identity was linked: the account holds a
+/// privileged role and the link was not allowed (`"privileged_account"`), or
+/// the identity belongs to a deleted account (`"account_deleted"`).
+#[derive(Debug, Clone, Serialize)]
+pub struct SsoLinkRefusedAudit {
+    pub ip_address: Option<String>,
+    pub user_agent: String,
+    pub target_user_id: i32,
+    pub provider_id: i32,
+    pub provider_name: String,
+    pub reason: &'static str,
+}
+
+impl AuditOperation for SsoLinkRefusedAudit {
+    fn operation_type(&self) -> String {
+        "SSO_LINK_REFUSED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        None
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// A sign-in linked an identity to an existing account matched by email.
+/// `permit_used` is true when the account holds a privileged role and the
+/// link spent a decision that allowed it.
+#[derive(Debug, Clone, Serialize)]
+pub struct SsoIdentityLinkedAudit {
+    pub context: AuditContext,
+    pub provider_id: i32,
+    pub provider_name: String,
+    pub subject: String,
+    pub permit_used: bool,
+}
+
+impl AuditOperation for SsoIdentityLinkedAudit {
+    fn operation_type(&self) -> String {
+        "SSO_IDENTITY_LINKED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// An administrator removed the identities another user signs in with.
+#[derive(Debug, Clone, Serialize)]
+pub struct SsoLinkResetAudit {
+    pub context: AuditContext,
+    pub target_user_id: i32,
+    pub username: String,
+    pub identities_removed: u64,
+    pub sessions_revoked: u64,
+    pub link_allowed_until: chrono::DateTime<chrono::Utc>,
+}
+
+impl AuditOperation for SsoLinkResetAudit {
+    fn operation_type(&self) -> String {
+        "SSO_LINK_RESET".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// The account holder allowed their own next sign-in to link an identity.
+#[derive(Debug, Clone, Serialize)]
+pub struct SsoLinkAllowedAudit {
+    pub context: AuditContext,
+    pub username: String,
+    pub link_allowed_until: chrono::DateTime<chrono::Utc>,
+}
+
+impl AuditOperation for SsoLinkAllowedAudit {
+    fn operation_type(&self) -> String {
+        "SSO_LINK_ALLOWED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// Record a sign-in that was refused because of the account's link: an
+/// identity mismatch, a privileged account whose link was not allowed, or a
+/// deleted account. Any other error is not this module's and records nothing.
+///
+/// A failed audit write is logged and the refusal stands either way.
+pub(crate) async fn record_refused_sign_in(
+    state: &AuthState,
+    metadata: &RequestMetadata,
+    err: &OidcError,
+) {
+    let (target_user_id, provider_id) = match err {
+        OidcError::IdentityMismatch {
+            user_id,
+            provider_id,
+            ..
+        }
+        | OidcError::PrivilegedLinkNotAllowed {
+            user_id,
+            provider_id,
+        }
+        | OidcError::LinkedAccountDeleted {
+            user_id,
+            provider_id,
+        } => (*user_id, *provider_id),
+        _ => return,
+    };
+    let provider_name = state
+        .oidc_service
+        .get_provider(provider_id)
+        .await
+        .map(|provider| provider.name)
+        .unwrap_or_else(|_| format!("provider {provider_id}"));
+    let ip_address = Some(metadata.ip_address.to_string());
+    let user_agent = metadata.user_agent.as_str().to_string();
+
+    let written = match err {
+        OidcError::IdentityMismatch {
+            linked_subject,
+            presented_subject,
+            ..
+        } => {
+            state
+                .audit_service
+                .create_audit_log(&SsoIdentityMismatchAudit {
+                    ip_address,
+                    user_agent,
+                    target_user_id,
+                    provider_id,
+                    provider_name,
+                    linked_subject: linked_subject.clone(),
+                    presented_subject: presented_subject.clone(),
+                })
+                .await
+        }
+        _ => {
+            let reason = if matches!(err, OidcError::LinkedAccountDeleted { .. }) {
+                "account_deleted"
+            } else {
+                "privileged_account"
+            };
+            state
+                .audit_service
+                .create_audit_log(&SsoLinkRefusedAudit {
+                    ip_address,
+                    user_agent,
+                    target_user_id,
+                    provider_id,
+                    provider_name,
+                    reason,
+                })
+                .await
+        }
+    };
+    if let Err(audit_error) = written {
+        error!(
+            target_user_id,
+            provider_id,
+            %audit_error,
+            "Failed to create the audit log of a refused single sign-on"
+        );
+    }
+}
+
+/// Record that a sign-in linked an identity to an existing account. A
+/// returning or newly provisioned user records nothing here.
+pub(crate) async fn record_linked_sign_in(
+    state: &AuthState,
+    metadata: &RequestMetadata,
+    provider: &temps_entities::oidc_providers::Model,
+    resolved: &OidcResolvedUser,
+) {
+    let OidcResolution::Linked { permit_used } = resolved.resolution else {
+        return;
+    };
+    let audit = SsoIdentityLinkedAudit {
+        context: AuditContext {
+            user_id: resolved.user.id,
+            ip_address: Some(metadata.ip_address.to_string()),
+            user_agent: metadata.user_agent.as_str().to_string(),
+        },
+        provider_id: provider.id,
+        provider_name: provider.name.clone(),
+        subject: resolved.user.oidc_subject.clone().unwrap_or_default(),
+        permit_used,
+    };
+    if let Err(audit_error) = state.audit_service.create_audit_log(&audit).await {
+        error!(
+            user_id = resolved.user.id,
+            provider_id = provider.id,
+            %audit_error,
+            "Failed to create the audit log of a linked single sign-on identity"
+        );
+    }
+}
+
+macro_rules! actor_audit_operation {
+    ($ty:ty, $op:literal) => {
+        impl AuditOperation for $ty {
+            fn operation_type(&self) -> String {
+                $op.to_string()
+            }
+
+            fn user_id(&self) -> Option<i32> {
+                Some(self.context.user_id)
+            }
+
+            fn ip_address(&self) -> Option<String> {
+                self.context.ip_address.clone()
+            }
+
+            fn user_agent(&self) -> &str {
+                &self.context.user_agent
+            }
+
+            fn serialize(&self) -> temps_core::AuditResult<String> {
+                temps_core::serialize_audit_operation(self)
+            }
+        }
+    };
+}
+
+/// A sign-in's claims asked for a privileged role the provider does not
+/// grant by itself: the user got `granted_role` and the request waits for an
+/// administrator. The actor is the signed-in user.
+#[derive(Debug, Clone, Serialize)]
+pub struct SsoRoleElevationRequestedAudit {
+    pub context: AuditContext,
+    pub provider_id: i32,
+    pub provider_name: String,
+    pub requested_role: String,
+    pub granted_role: String,
+}
+actor_audit_operation!(
+    SsoRoleElevationRequestedAudit,
+    "SSO_ROLE_ELEVATION_REQUESTED"
+);
+
+/// An administrator granted the privileged role a user's sign-in asked for.
+#[derive(Debug, Clone, Serialize)]
+pub struct SsoRoleElevationConfirmedAudit {
+    pub context: AuditContext,
+    pub target_user_id: i32,
+    pub username: String,
+    pub provider_id: i32,
+    pub role: String,
+}
+actor_audit_operation!(
+    SsoRoleElevationConfirmedAudit,
+    "SSO_ROLE_ELEVATION_CONFIRMED"
+);
+
+/// An administrator dismissed the privileged role a user's sign-in asked for.
+#[derive(Debug, Clone, Serialize)]
+pub struct SsoRoleElevationDismissedAudit {
+    pub context: AuditContext,
+    pub target_user_id: i32,
+    pub username: String,
+    pub provider_id: i32,
+    pub role: String,
+}
+actor_audit_operation!(
+    SsoRoleElevationDismissedAudit,
+    "SSO_ROLE_ELEVATION_DISMISSED"
+);
+
+/// Record that a sign-in left a privileged role for an administrator.
+pub(crate) async fn record_pending_elevation(
+    state: &AuthState,
+    metadata: &RequestMetadata,
+    provider: &temps_entities::oidc_providers::Model,
+    resolved: &OidcResolvedUser,
+) {
+    let Some(pending) = &resolved.pending_elevation else {
+        return;
+    };
+    let audit = SsoRoleElevationRequestedAudit {
+        context: AuditContext {
+            user_id: resolved.user.id,
+            ip_address: Some(metadata.ip_address.to_string()),
+            user_agent: metadata.user_agent.as_str().to_string(),
+        },
+        provider_id: provider.id,
+        provider_name: provider.name.clone(),
+        requested_role: pending.requested_role.as_str().to_string(),
+        granted_role: pending.granted_role.as_str().to_string(),
+    };
+    if let Err(audit_error) = state.audit_service.create_audit_log(&audit).await {
+        error!(
+            user_id = resolved.user.id,
+            provider_id = provider.id,
+            %audit_error,
+            "Failed to create the audit log of a withheld SSO role"
+        );
+    }
+}

@@ -245,6 +245,9 @@ pub struct OidcProviderCreatedAudit {
     /// non-Okta user get an account auto-linked?" should be able to
     /// answer it from this payload alone.
     pub trust_idp_email: bool,
+    /// Whether a privileged role from this provider's claims waits for an
+    /// administrator's confirmation instead of being granted at sign-in.
+    pub confirm_privileged_roles: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

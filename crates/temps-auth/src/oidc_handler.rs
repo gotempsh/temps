@@ -517,6 +517,22 @@ async fn complete_callback(
                         error!(%audit_error, "Failed to create OIDC login-denied audit log");
                     }
                 }
+                // The identity reached a real account and was refused because
+                // of that account's link. The service logged the specifics at
+                // `warn!`; the audit record is where both subjects are kept.
+                OidcError::IdentityMismatch { .. }
+                | OidcError::PrivilegedLinkNotAllowed { .. }
+                | OidcError::LinkedAccountDeleted { .. } => {
+                    warn!(
+                        target: "temps_auth::oidc::abuse",
+                        reason_code = login_error_code_for(&err),
+                        ip = %metadata.ip_address,
+                        user_agent = %metadata.user_agent,
+                        "OIDC login denied: {}",
+                        err
+                    );
+                    crate::sso_audit::record_refused_sign_in(state, metadata, &err).await;
+                }
                 // Operator-side failures keep their actionable detail: the
                 // issuer is operator configuration and the reason comes from
                 // this instance's own HTTP client or database.
@@ -601,6 +617,24 @@ fn provider_error_code(error: &str) -> &'static str {
 /// login page can render as a friendly message. Anything the operator
 /// actually needs to debug is already in the server log via `warn!`
 /// in the callback handler; this is the public face of the failure.
+/// Where the browser goes for the second-factor step of an SSO sign-in:
+/// `enroll=1` when the user must first set a factor up, and the sanitized
+/// `return_to` when it is not the default.
+fn mfa_verify_target(enrol: bool, return_to: &str) -> String {
+    let mut query: Vec<String> = Vec::new();
+    if enrol {
+        query.push("enroll=1".to_string());
+    }
+    if return_to != "/dashboard" {
+        query.push(format!("return_to={}", urlencoding::encode(return_to)));
+    }
+    if query.is_empty() {
+        "/mfa-verify".to_string()
+    } else {
+        format!("/mfa-verify?{}", query.join("&"))
+    }
+}
+
 fn login_error_code_for(err: &OidcError) -> &'static str {
     match err {
         OidcError::StateNotFound { .. } => "state_invalid",
@@ -627,6 +661,12 @@ fn login_error_code_for(err: &OidcError) -> &'static str {
         OidcError::IssuerMatchesManagedCloudProvider { .. }
         | OidcError::ManagedIssuerAlreadyUsed { .. } => "issuer_managed_by_cloud",
         OidcError::ProviderRevokedDuringLogin { .. } => "provider_revoked",
+        OidcError::IdentityMismatch { .. } => "identity_mismatch",
+        OidcError::PrivilegedLinkNotAllowed { .. } => "link_not_allowed",
+        OidcError::LinkedAccountDeleted { .. } => "account_deleted",
+        OidcError::UserNotFound { .. }
+        | OidcError::UserDeleted { .. }
+        | OidcError::RoleElevationNotFound { .. } => "user_unavailable",
         OidcError::Database(_) => "internal_error",
     }
 }
@@ -668,6 +708,8 @@ async fn complete_oidc_login(
         .oidc_service
         .resolve_user(login_state.provider_id, &claims.claims, &claims.raw_claims)
         .await?;
+    crate::sso_audit::record_linked_sign_in(state, metadata, &provider, &resolved).await;
+    crate::sso_audit::record_pending_elevation(state, metadata, &provider, &resolved).await;
     let user = resolved.user;
 
     let return_to = OidcService::sanitize_return_to(login_state.return_to);
@@ -736,7 +778,27 @@ async fn complete_oidc_login(
         return Ok((headers, Redirect::to("/auth/change-password")).into_response());
     }
 
-    if user.mfa_enabled {
+    // `require_mfa_for_admins` covers single sign-on too: an administrator
+    // without a Temps second factor gets the pending challenge instead of a
+    // session, and enrols from it (`POST /auth/mfa-enrollment`) before
+    // `POST /auth/verify-mfa` issues the session. A pending challenge
+    // authenticates nothing, so until then the sign-in can be used for
+    // nothing else. A lookup failure refuses the sign-in rather than
+    // skipping the requirement.
+    let second_factor = state
+        .auth_service
+        .sso_second_factor_step(&user)
+        .await
+        .map_err(|e| OidcError::DiscoveryFailed {
+            issuer: provider.issuer_url.clone(),
+            reason: format!(
+                "failed to decide whether user {} must enrol a second factor: {e}",
+                user.id
+            ),
+        })?;
+    let enrolment_required = second_factor == crate::auth_service::SsoSecondFactor::Enrol;
+
+    if second_factor != crate::auth_service::SsoSecondFactor::NotRequired {
         let mfa_token = state
             .auth_service
             .create_mfa_session(user.id, &format!("oidc:{}", provider.id))
@@ -799,7 +861,11 @@ async fn complete_oidc_login(
                     user_agent: metadata.user_agent.as_str().to_string(),
                 },
                 success: true,
-                login_method: "oidc-mfa-pending".to_string(),
+                login_method: if enrolment_required {
+                    "oidc-mfa-enrollment-pending".to_string()
+                } else {
+                    "oidc-mfa-pending".to_string()
+                },
             })
             .await
         {
@@ -815,11 +881,7 @@ async fn complete_oidc_login(
         // sessionStorage doesn't survive a tab switch or a private
         // window, both of which are common when the user reaches
         // the IdP through an external link.
-        let target = if return_to == "/dashboard" {
-            "/mfa-verify".to_string()
-        } else {
-            format!("/mfa-verify?return_to={}", urlencoding::encode(&return_to))
-        };
+        let target = mfa_verify_target(enrolment_required, &return_to);
         return Ok((headers, Redirect::to(&target)).into_response());
     }
 
@@ -922,6 +984,7 @@ pub async fn create_oidc_provider(
             enabled: provider.enabled,
             jit_provisioning: provider.jit_provisioning,
             trust_idp_email: provider.trust_idp_email,
+            confirm_privileged_roles: provider.confirm_privileged_roles,
         })
         .await
     {
@@ -1056,6 +1119,9 @@ pub async fn update_oidc_provider(
     }
     if request.trust_idp_email.is_some() {
         fields_changed.push("trust_idp_email".to_string());
+    }
+    if request.confirm_privileged_roles.is_some() {
+        fields_changed.push("confirm_privileged_roles".to_string());
     }
 
     let provider = state
@@ -1746,6 +1812,7 @@ mod login_binding_http_tests {
             role_claim: "roles".to_string(),
             default_role: "user".to_string(),
             trust_idp_email: false,
+            confirm_privileged_roles: true,
         }
     }
 
@@ -2267,6 +2334,25 @@ mod login_binding_http_tests {
 #[cfg(test)]
 mod callback_schema_tests {
     use super::*;
+
+    /// An enrolment is announced to the console, and `return_to` survives
+    /// either way.
+    #[test]
+    fn the_second_factor_step_says_whether_to_enrol() {
+        assert_eq!(mfa_verify_target(false, "/dashboard"), "/mfa-verify");
+        assert_eq!(
+            mfa_verify_target(true, "/dashboard"),
+            "/mfa-verify?enroll=1"
+        );
+        assert_eq!(
+            mfa_verify_target(true, "/projects/a b"),
+            "/mfa-verify?enroll=1&return_to=%2Fprojects%2Fa%20b"
+        );
+        assert_eq!(
+            mfa_verify_target(false, "/projects"),
+            "/mfa-verify?return_to=%2Fprojects"
+        );
+    }
 
     #[test]
     fn callback_parameters_are_query_parameters() {

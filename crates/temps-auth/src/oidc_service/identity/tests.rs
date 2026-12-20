@@ -1,0 +1,947 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Sign-in resolution against a real database: which account an identity is
+//! for, and what a refusal leaves behind.
+
+use std::sync::Arc;
+
+use chrono::{Duration as ChronoDuration, Utc};
+use openidconnect::core::CoreIdTokenClaims;
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
+};
+use temps_entities::types::RoleType;
+use temps_entities::{
+    oidc_providers, sessions, sso_role_elevations, user_oidc_identities, user_sso_link_permits,
+    users,
+};
+
+use super::*;
+use crate::oidc_service::{ManagedCloudOidcConfig, PendingElevation};
+use crate::oidc_types::CreateOidcProviderRequest;
+use crate::user_service::UserService;
+
+const ISSUER: &str = "https://idp.example.test";
+
+struct Fixture {
+    db: temps_test_utils::TestDatabase,
+    service: OidcService,
+}
+
+/// Docker-dependent: skips with a message when no database can be started.
+async fn fixture() -> Option<Fixture> {
+    let db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker not available, skipping test: {error}");
+            return None;
+        }
+        Err(error) => panic!("test database setup failed: {error}"),
+    };
+    let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+        "oidc-identity-tests",
+    ));
+    let user_service = Arc::new(UserService::new(db.db.clone(), encryption.clone()));
+    user_service.initialize_roles().await.unwrap();
+    let service = OidcService::new(db.db.clone(), encryption, user_service);
+    Some(Fixture { db, service })
+}
+
+impl Fixture {
+    /// A provider as it behaved before `confirm_privileged_roles` existed:
+    /// claims grant what they say. The linking tests use it so role sync
+    /// stays what they assert about.
+    async fn provider(&self, name: &str) -> oidc_providers::Model {
+        self.provider_with(name, false, "user").await
+    }
+
+    async fn provider_with(
+        &self,
+        name: &str,
+        confirm_privileged_roles: bool,
+        default_role: &str,
+    ) -> oidc_providers::Model {
+        self.service
+            .create_provider(CreateOidcProviderRequest {
+                name: name.to_string(),
+                issuer_url: format!("{ISSUER}/{name}"),
+                client_id: "console".to_string(),
+                client_secret: "console-secret".into(),
+                scopes: "openid email profile".to_string(),
+                jit_provisioning: true,
+                enabled: true,
+                template: "generic".to_string(),
+                group_claim: "groups".to_string(),
+                role_claim: "roles".to_string(),
+                default_role: default_role.to_string(),
+                trust_idp_email: false,
+                confirm_privileged_roles,
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn user(&self, email: &str, role: RoleType) -> users::Model {
+        let created = self
+            .service
+            .user_service
+            .create_user(
+                "Existing Account".to_string(),
+                email.to_string(),
+                None,
+                vec![role],
+                false,
+            )
+            .await
+            .unwrap();
+        self.reload(created.user.id).await
+    }
+
+    async fn reload(&self, user_id: i32) -> users::Model {
+        users::Entity::find_by_id(user_id)
+            .one(self.db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn identities(&self, user_id: i32) -> Vec<(i32, String)> {
+        let mut rows: Vec<(i32, String)> = user_oidc_identities::Entity::find()
+            .filter(user_oidc_identities::Column::UserId.eq(user_id))
+            .all(self.db.db.as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|identity| (identity.provider_id, identity.subject))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    async fn role_names(&self, user_id: i32) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .service
+            .user_service
+            .get_user_with_roles(user_id)
+            .await
+            .unwrap()
+            .roles
+            .into_iter()
+            .map(|role| role.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    async fn session(&self, user_id: i32, origin: Option<&str>) -> i32 {
+        sessions::ActiveModel {
+            user_id: Set(user_id),
+            session_token: Set(uuid::Uuid::new_v4().to_string()),
+            expires_at: Set(Utc::now() + ChronoDuration::days(1)),
+            mfa_pending: Set(false),
+            mfa_pending_origin: Set(origin.map(str::to_owned)),
+            ..Default::default()
+        }
+        .insert(self.db.db.as_ref())
+        .await
+        .unwrap()
+        .id
+    }
+
+    async fn session_count(&self, user_id: i32) -> u64 {
+        sessions::Entity::find()
+            .filter(sessions::Column::UserId.eq(user_id))
+            .count(self.db.db.as_ref())
+            .await
+            .unwrap()
+    }
+
+    async fn user_count(&self) -> u64 {
+        users::Entity::find()
+            .count(self.db.db.as_ref())
+            .await
+            .unwrap()
+    }
+}
+
+fn claims(sub: &str, email: &str) -> CoreIdTokenClaims {
+    serde_json::from_value(serde_json::json!({
+        "iss": ISSUER,
+        "sub": sub,
+        "aud": "console",
+        "iat": Utc::now().timestamp(),
+        "exp": (Utc::now() + ChronoDuration::minutes(2)).timestamp(),
+        "email": email,
+        "email_verified": true,
+        "name": "Directory Person",
+    }))
+    .unwrap()
+}
+
+fn no_groups() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+fn admin_role_claim() -> serde_json::Value {
+    serde_json::json!({ "roles": "admin" })
+}
+
+#[tokio::test]
+async fn the_first_sign_in_links_an_account_matched_by_email() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider("directory").await;
+    let account = fx.user("person@example.test", RoleType::User).await;
+
+    let resolved = fx
+        .service
+        .resolve_user(
+            provider.id,
+            &claims("subject-1", "Person@Example.test"),
+            &no_groups(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resolved.user.id, account.id);
+    assert_eq!(
+        resolved.resolution,
+        OidcResolution::Linked { permit_used: false }
+    );
+    assert_eq!(
+        fx.identities(account.id).await,
+        vec![(provider.id, "subject-1".to_string())]
+    );
+    let stored = fx.reload(account.id).await;
+    assert_eq!(stored.oidc_provider_id, Some(provider.id));
+    assert_eq!(stored.oidc_subject.as_deref(), Some("subject-1"));
+    assert_eq!(fx.user_count().await, 1, "no second account is provisioned");
+}
+
+/// A second identity that carries the account's email does not take the
+/// account over, and the refusal changes nothing: not the binding, not the
+/// last-used pair, and not the roles its claims asked for.
+#[tokio::test]
+async fn a_different_subject_with_the_same_email_is_refused_and_writes_nothing() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider("directory").await;
+    let account = fx.user("person@example.test", RoleType::User).await;
+    fx.service
+        .resolve_user(
+            provider.id,
+            &claims("subject-1", "person@example.test"),
+            &no_groups(),
+        )
+        .await
+        .unwrap();
+    let before = fx.reload(account.id).await;
+
+    let refused = fx
+        .service
+        .resolve_user(
+            provider.id,
+            &claims("subject-2", "person@example.test"),
+            &admin_role_claim(),
+        )
+        .await;
+
+    match refused {
+        Err(OidcError::IdentityMismatch {
+            user_id,
+            provider_id,
+            linked_subject,
+            presented_subject,
+        }) => {
+            assert_eq!(user_id, account.id);
+            assert_eq!(provider_id, provider.id);
+            assert_eq!(linked_subject, "subject-1");
+            assert_eq!(presented_subject, "subject-2");
+        }
+        other => panic!(
+            "expected IdentityMismatch, got {:?}",
+            other.map(|r| r.user.id)
+        ),
+    }
+    assert_eq!(
+        fx.identities(account.id).await,
+        vec![(provider.id, "subject-1".to_string())]
+    );
+    assert_eq!(
+        fx.reload(account.id).await,
+        before,
+        "the user row is untouched"
+    );
+    assert_eq!(fx.role_names(account.id).await, vec!["user".to_string()]);
+    assert_eq!(fx.user_count().await, 1);
+
+    // The identity that owns the account still signs in.
+    let returning = fx
+        .service
+        .resolve_user(
+            provider.id,
+            &claims("subject-1", "person@example.test"),
+            &no_groups(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(returning.user.id, account.id);
+    assert_eq!(returning.resolution, OidcResolution::Returning);
+}
+
+/// The subject identifies a returning user; the email in the token does not.
+#[tokio::test]
+async fn a_bound_subject_signs_in_whatever_email_it_carries() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider("directory").await;
+    let account = fx.user("person@example.test", RoleType::User).await;
+    let neighbour = fx.user("neighbour@example.test", RoleType::User).await;
+    fx.service
+        .resolve_user(
+            provider.id,
+            &claims("subject-1", "person@example.test"),
+            &no_groups(),
+        )
+        .await
+        .unwrap();
+
+    // Even the address of another account: the subject decides.
+    let returning = fx
+        .service
+        .resolve_user(
+            provider.id,
+            &claims("subject-1", "neighbour@example.test"),
+            &no_groups(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(returning.user.id, account.id);
+    assert_eq!(returning.resolution, OidcResolution::Returning);
+    assert!(fx.identities(neighbour.id).await.is_empty());
+    assert_eq!(fx.reload(neighbour.id).await.oidc_subject, None);
+}
+
+#[tokio::test]
+async fn an_account_holds_one_identity_per_provider() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let first = fx.provider("directory").await;
+    let second = fx.provider("second-directory").await;
+    let account = fx.user("person@example.test", RoleType::User).await;
+
+    for (provider, subject) in [(&first, "subject-first"), (&second, "subject-second")] {
+        let resolved = fx
+            .service
+            .resolve_user(
+                provider.id,
+                &claims(subject, "person@example.test"),
+                &no_groups(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.user.id, account.id);
+        assert_eq!(
+            resolved.resolution,
+            OidcResolution::Linked { permit_used: false }
+        );
+    }
+    let mut expected = vec![
+        (first.id, "subject-first".to_string()),
+        (second.id, "subject-second".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(fx.identities(account.id).await, expected);
+
+    // Signing in through one provider does not unbind the other.
+    for (provider, subject) in [(&first, "subject-first"), (&second, "subject-second")] {
+        let resolved = fx
+            .service
+            .resolve_user(
+                provider.id,
+                &claims(subject, "person@example.test"),
+                &no_groups(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.resolution, OidcResolution::Returning);
+        let stored = fx.reload(account.id).await;
+        assert_eq!(stored.oidc_provider_id, Some(provider.id));
+        assert_eq!(stored.oidc_subject.as_deref(), Some(subject));
+    }
+
+    // A subject bound at one provider is not an identity at the other.
+    assert!(matches!(
+        fx.service
+            .resolve_user(
+                second.id,
+                &claims("subject-first", "person@example.test"),
+                &no_groups(),
+            )
+            .await,
+        Err(OidcError::IdentityMismatch { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_provisioned_account_is_bound_to_the_identity_it_was_created_for() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider("directory").await;
+
+    let created = fx
+        .service
+        .resolve_user(
+            provider.id,
+            &claims("subject-new", "new@example.test"),
+            &no_groups(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.resolution, OidcResolution::Provisioned);
+    assert!(created.user.email_verified);
+    assert_eq!(
+        fx.identities(created.user.id).await,
+        vec![(provider.id, "subject-new".to_string())]
+    );
+    assert_eq!(
+        fx.role_names(created.user.id).await,
+        vec!["user".to_string()]
+    );
+
+    assert!(matches!(
+        fx.service
+            .resolve_user(
+                provider.id,
+                &claims("subject-other", "new@example.test"),
+                &no_groups(),
+            )
+            .await,
+        Err(OidcError::IdentityMismatch { .. })
+    ));
+    assert_eq!(fx.user_count().await, 1);
+}
+
+/// Deleting an account does not free its identity for a second account.
+#[tokio::test]
+async fn the_identity_of_a_deleted_account_neither_signs_in_nor_provisions_another() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider("directory").await;
+    let created = fx
+        .service
+        .resolve_user(
+            provider.id,
+            &claims("subject-new", "new@example.test"),
+            &no_groups(),
+        )
+        .await
+        .unwrap();
+    fx.service
+        .user_service
+        .delete_user(created.user.id)
+        .await
+        .unwrap();
+
+    let refused = fx
+        .service
+        .resolve_user(
+            provider.id,
+            &claims("subject-new", "new@example.test"),
+            &no_groups(),
+        )
+        .await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(OidcError::LinkedAccountDeleted { user_id, provider_id })
+                if user_id == created.user.id && provider_id == provider.id
+        ),
+        "a deleted account's identity must be refused"
+    );
+    assert_eq!(fx.user_count().await, 1, "no second account is provisioned");
+}
+
+/// A sign-in alone never links an identity to an account that administers
+/// the instance: holding the account's email at the provider is not enough.
+#[tokio::test]
+async fn signing_in_does_not_link_an_identity_to_a_privileged_account() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider("directory").await;
+    let admin = fx.user("admin@example.test", RoleType::Admin).await;
+
+    let refused = fx
+        .service
+        .resolve_user(
+            provider.id,
+            &claims("subject-admin", "admin@example.test"),
+            &admin_role_claim(),
+        )
+        .await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(OidcError::PrivilegedLinkNotAllowed { user_id, provider_id })
+                if user_id == admin.id && provider_id == provider.id
+        ),
+        "the link must be refused"
+    );
+    assert!(fx.identities(admin.id).await.is_empty());
+    let stored = fx.reload(admin.id).await;
+    assert_eq!(stored.oidc_provider_id, None);
+    assert_eq!(stored.oidc_subject, None);
+    assert_eq!(fx.user_count().await, 1);
+}
+
+#[tokio::test]
+async fn a_privileged_account_links_once_its_holder_allows_it() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider("directory").await;
+    let admin = fx.user("admin@example.test", RoleType::Admin).await;
+
+    let allowed_until = fx.service.allow_sso_link(admin.id).await.unwrap();
+    assert!(allowed_until > Utc::now());
+    assert!(allowed_until <= Utc::now() + ChronoDuration::minutes(SSO_LINK_PERMIT_MINUTES));
+
+    let linked = fx
+        .service
+        .resolve_user(
+            provider.id,
+            &claims("subject-admin", "admin@example.test"),
+            &admin_role_claim(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(linked.user.id, admin.id);
+    assert_eq!(
+        linked.resolution,
+        OidcResolution::Linked { permit_used: true }
+    );
+    assert_eq!(
+        fx.identities(admin.id).await,
+        vec![(provider.id, "subject-admin".to_string())]
+    );
+    assert!(
+        user_sso_link_permits::Entity::find_by_id(admin.id)
+            .one(fx.db.db.as_ref())
+            .await
+            .unwrap()
+            .is_none(),
+        "the decision is spent by the link it allowed"
+    );
+
+    // Spent: it does not let a second identity in, at this or another provider.
+    assert!(matches!(
+        fx.service
+            .resolve_user(
+                provider.id,
+                &claims("subject-other", "admin@example.test"),
+                &admin_role_claim(),
+            )
+            .await,
+        Err(OidcError::IdentityMismatch { .. })
+    ));
+    let second = fx.provider("second-directory").await;
+    assert!(matches!(
+        fx.service
+            .resolve_user(
+                second.id,
+                &claims("subject-elsewhere", "admin@example.test"),
+                &admin_role_claim(),
+            )
+            .await,
+        Err(OidcError::PrivilegedLinkNotAllowed { .. })
+    ));
+}
+
+#[tokio::test]
+async fn an_expired_decision_does_not_allow_the_link() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider("directory").await;
+    let admin = fx.user("admin@example.test", RoleType::Admin).await;
+    user_sso_link_permits::ActiveModel {
+        user_id: Set(admin.id),
+        allowed_until: Set(Utc::now() - ChronoDuration::seconds(1)),
+        ..Default::default()
+    }
+    .insert(fx.db.db.as_ref())
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        fx.service
+            .resolve_user(
+                provider.id,
+                &claims("subject-admin", "admin@example.test"),
+                &admin_role_claim(),
+            )
+            .await,
+        Err(OidcError::PrivilegedLinkNotAllowed { .. })
+    ));
+    assert!(fx.identities(admin.id).await.is_empty());
+}
+
+/// The Cloud-managed provider only admits identities Temps Cloud asserts are
+/// an owner or admin of this instance, so it keeps linking by email.
+#[tokio::test]
+async fn the_cloud_managed_provider_still_links_a_privileged_account() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx
+        .service
+        .upsert_managed_cloud_provider(ManagedCloudOidcConfig {
+            issuer: ISSUER.to_string(),
+            client_id: "console".to_string(),
+            client_secret: "console-secret".to_string(),
+        })
+        .await
+        .unwrap();
+    let admin = fx.user("owner@example.test", RoleType::Admin).await;
+
+    let linked = fx
+        .service
+        .resolve_user(
+            provider.id,
+            &claims("cloud-subject", "owner@example.test"),
+            &serde_json::json!({ crate::oidc_service::CLOUD_MANAGED_OIDC_ROLE_CLAIM: "owner" }),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(linked.user.id, admin.id);
+    assert_eq!(
+        linked.resolution,
+        OidcResolution::Linked { permit_used: false }
+    );
+}
+
+/// The reset is selected by the user's primary key: it removes that user's
+/// identities and sessions and nobody else's, then lets the user link again.
+#[tokio::test]
+async fn resetting_the_link_unbinds_the_user_ends_their_sessions_and_lets_them_link_again() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider("directory").await;
+    let account = fx.user("admin@example.test", RoleType::Admin).await;
+    let neighbour = fx.user("neighbour@example.test", RoleType::User).await;
+    fx.service.allow_sso_link(account.id).await.unwrap();
+    for (subject, email) in [
+        ("subject-old", "admin@example.test"),
+        ("subject-neighbour", "neighbour@example.test"),
+    ] {
+        fx.service
+            .resolve_user(provider.id, &claims(subject, email), &no_groups())
+            .await
+            .unwrap();
+    }
+    let origin = format!("oidc:{}", provider.id);
+    fx.session(account.id, Some(&origin)).await;
+    fx.session(account.id, None).await;
+    let neighbour_session = fx.session(neighbour.id, Some(&origin)).await;
+    // The role sync of the sign-in above followed the claims; put the
+    // privileged role back so the relink below needs the reset's decision.
+    fx.service
+        .user_service
+        .assign_role_by_type(account.id, RoleType::Admin)
+        .await
+        .unwrap();
+
+    let reset = fx.service.reset_user_sso_link(account.id).await.unwrap();
+
+    assert_eq!(reset.identities_removed, 1);
+    assert_eq!(reset.sessions_revoked, 2);
+    assert!(reset.link_allowed_until > Utc::now());
+    assert_eq!(reset.user.oidc_provider_id, None);
+    assert_eq!(reset.user.oidc_subject, None);
+    assert!(fx.identities(account.id).await.is_empty());
+    assert_eq!(fx.session_count(account.id).await, 0);
+
+    assert_eq!(
+        fx.identities(neighbour.id).await,
+        vec![(provider.id, "subject-neighbour".to_string())],
+        "another user's identity survives"
+    );
+    assert!(
+        sessions::Entity::find_by_id(neighbour_session)
+            .one(fx.db.db.as_ref())
+            .await
+            .unwrap()
+            .is_some(),
+        "another user's session survives"
+    );
+    let stored_neighbour = fx.reload(neighbour.id).await;
+    assert_eq!(
+        stored_neighbour.oidc_subject.as_deref(),
+        Some("subject-neighbour")
+    );
+
+    // The replaced identity links, even onto the privileged account.
+    let relinked = fx
+        .service
+        .resolve_user(
+            provider.id,
+            &claims("subject-new", "admin@example.test"),
+            &admin_role_claim(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(relinked.user.id, account.id);
+    assert_eq!(
+        relinked.resolution,
+        OidcResolution::Linked { permit_used: true }
+    );
+    // The identity that was removed no longer signs the account in.
+    assert!(matches!(
+        fx.service
+            .resolve_user(
+                provider.id,
+                &claims("subject-old", "admin@example.test"),
+                &no_groups(),
+            )
+            .await,
+        Err(OidcError::IdentityMismatch { .. })
+    ));
+}
+
+#[tokio::test]
+async fn link_decisions_refuse_a_missing_or_deleted_user() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let account = fx.user("person@example.test", RoleType::User).await;
+    fx.service
+        .user_service
+        .delete_user(account.id)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        fx.service.reset_user_sso_link(i32::MAX).await,
+        Err(OidcError::UserNotFound { user_id }) if user_id == i32::MAX
+    ));
+    assert!(matches!(
+        fx.service.allow_sso_link(i32::MAX).await,
+        Err(OidcError::UserNotFound { user_id }) if user_id == i32::MAX
+    ));
+    assert!(matches!(
+        fx.service.reset_user_sso_link(account.id).await,
+        Err(OidcError::UserDeleted { user_id }) if user_id == account.id
+    ));
+    assert!(matches!(
+        fx.service.allow_sso_link(account.id).await,
+        Err(OidcError::UserDeleted { user_id }) if user_id == account.id
+    ));
+    assert_eq!(
+        user_sso_link_permits::Entity::find()
+            .count(fx.db.db.as_ref())
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+async fn open_elevation(fx: &Fixture, user_id: i32) -> Option<sso_role_elevations::Model> {
+    sso_role_elevations::Entity::find_by_id(user_id)
+        .one(fx.db.db.as_ref())
+        .await
+        .unwrap()
+}
+
+/// A provider that confirms privileged roles provisions an account whose
+/// claims say admin as an ordinary user, and leaves the role for an
+/// administrator.
+#[tokio::test]
+async fn a_provisioned_account_does_not_get_a_privileged_role_by_itself() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider_with("directory", true, "user").await;
+
+    let resolved = fx
+        .service
+        .resolve_user(
+            provider.id,
+            &claims("subject-new", "new@example.test"),
+            &admin_role_claim(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resolved.resolution, OidcResolution::Provisioned);
+    assert_eq!(
+        fx.role_names(resolved.user.id).await,
+        vec!["user".to_string()]
+    );
+    assert_eq!(
+        resolved.pending_elevation,
+        Some(PendingElevation {
+            requested_role: RoleType::Admin,
+            granted_role: RoleType::User,
+        })
+    );
+    let request = open_elevation(&fx, resolved.user.id)
+        .await
+        .expect("a request");
+    assert_eq!(request.provider_id, provider.id);
+    assert_eq!(request.requested_role, "admin");
+    assert_eq!(request.granted_role, "user");
+}
+
+/// A privileged `default_role` would grant what is being withheld, so the
+/// lowest role is used instead.
+#[tokio::test]
+async fn a_privileged_default_role_is_not_the_fallback() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider_with("directory", true, "admin").await;
+    let resolved = fx
+        .service
+        .resolve_user(
+            provider.id,
+            &claims("subject-new", "new@example.test"),
+            &admin_role_claim(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.role_names(resolved.user.id).await,
+        vec!["user".to_string()]
+    );
+    assert!(open_elevation(&fx, resolved.user.id).await.is_some());
+}
+
+/// An existing user whose claims would raise them keeps their role until an
+/// administrator confirms; after that the claims keep the role and no request
+/// is opened again. When the claims stop asking, a stale request closes.
+#[tokio::test]
+async fn role_sync_does_not_raise_an_existing_user_until_an_admin_confirms() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider_with("directory", true, "user").await;
+    let account = fx.user("person@example.test", RoleType::User).await;
+    let neighbour = fx.user("neighbour@example.test", RoleType::User).await;
+
+    let first = fx
+        .service
+        .resolve_user(
+            provider.id,
+            &claims("subject-1", "person@example.test"),
+            &admin_role_claim(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.user.id, account.id);
+    assert_eq!(fx.role_names(account.id).await, vec!["user".to_string()]);
+    assert!(first.pending_elevation.is_some());
+    assert!(open_elevation(&fx, account.id).await.is_some());
+
+    fx.service.confirm_role_elevation(account.id).await.unwrap();
+    assert_eq!(fx.role_names(account.id).await, vec!["admin".to_string()]);
+    assert!(open_elevation(&fx, account.id).await.is_none());
+    assert_eq!(
+        fx.role_names(neighbour.id).await,
+        vec!["user".to_string()],
+        "confirming one user's request touches nobody else"
+    );
+
+    // Once held, the claims keep it.
+    let again = fx
+        .service
+        .resolve_user(
+            provider.id,
+            &claims("subject-1", "person@example.test"),
+            &admin_role_claim(),
+        )
+        .await
+        .unwrap();
+    assert!(again.pending_elevation.is_none());
+    assert_eq!(fx.role_names(account.id).await, vec!["admin".to_string()]);
+
+    // Claims that drop the role still demote, as they always have.
+    fx.service
+        .resolve_user(
+            provider.id,
+            &claims("subject-1", "person@example.test"),
+            &no_groups(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fx.role_names(account.id).await, vec!["user".to_string()]);
+
+    // A request a later sign-in no longer makes is closed by it.
+    fx.service
+        .resolve_user(
+            provider.id,
+            &claims("subject-1", "person@example.test"),
+            &admin_role_claim(),
+        )
+        .await
+        .unwrap();
+    assert!(open_elevation(&fx, account.id).await.is_some());
+    fx.service
+        .resolve_user(
+            provider.id,
+            &claims("subject-1", "person@example.test"),
+            &no_groups(),
+        )
+        .await
+        .unwrap();
+    assert!(open_elevation(&fx, account.id).await.is_none());
+}
+
+/// A provider that existed before the column (false) grants what its
+/// claims say, as before: no request is recorded.
+#[tokio::test]
+async fn the_legacy_default_grants_claimed_roles_as_before() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider_with("directory", false, "user").await;
+    let provisioned = fx
+        .service
+        .resolve_user(
+            provider.id,
+            &claims("subject-new", "new@example.test"),
+            &admin_role_claim(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.role_names(provisioned.user.id).await,
+        vec!["admin".to_string()]
+    );
+    assert!(provisioned.pending_elevation.is_none());
+    assert!(open_elevation(&fx, provisioned.user.id).await.is_none());
+
+    let existing = fx.user("person@example.test", RoleType::User).await;
+    fx.service
+        .resolve_user(
+            provider.id,
+            &claims("subject-1", "person@example.test"),
+            &admin_role_claim(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fx.role_names(existing.id).await, vec!["admin".to_string()]);
+    assert!(open_elevation(&fx, existing.id).await.is_none());
+}

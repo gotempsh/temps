@@ -1,0 +1,600 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Which account a single sign-on is for.
+//!
+//! An account is bound to the identity it signs in with: one subject per
+//! provider, recorded in `user_oidc_identities`. [`OidcService::resolve_user`]
+//! decides, for a verified ID token, which account that is:
+//!
+//! 1. **The subject is already bound**: that account signs in.
+//! 2. **An account has the token's email and no identity at this provider**:
+//!    the identity is linked to it, once. An account that holds a privileged
+//!    role is not linked by a sign-in alone; see
+//!    [`OidcError::PrivilegedLinkNotAllowed`].
+//! 3. **An account has the token's email and another subject at this
+//!    provider**: refused with [`OidcError::IdentityMismatch`]. Matching the
+//!    email is what links an identity the first time; it never replaces one.
+//! 4. **No account**: one is provisioned when the provider allows it.
+//!
+//! `users.oidc_provider_id` / `users.oidc_subject` keep the identity the user
+//! signed in with last. Provider teardown and the Cloud session re-check read
+//! that pair; no decision here does.
+
+use chrono::{Duration as ChronoDuration, Utc};
+use openidconnect::core::CoreIdTokenClaims;
+use sea_orm::{
+    sea_query::Expr, ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+};
+use temps_entities::{oidc_providers, user_oidc_identities, user_sso_link_permits, users};
+
+use super::{
+    claim_name_or_default, enforce_admin_only_role, evaluate_role, strict_string_claim,
+    string_slice_claim, OidcService,
+};
+use crate::oidc_errors::OidcError;
+
+/// How long a decision to let the next sign-in link an identity stays open.
+/// Long enough to finish a sign-in started right after it, short enough that
+/// a forgotten one does not leave the account linkable.
+pub const SSO_LINK_PERMIT_MINUTES: i64 = 60;
+
+/// How a sign-in reached its account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OidcResolution {
+    /// The subject was already bound to the account.
+    Returning,
+    /// The identity was linked to an existing account matched by email.
+    /// `permit_used` is true when the link needed, and spent, a deliberate
+    /// decision to allow it.
+    Linked { permit_used: bool },
+    /// The account was created for this identity.
+    Provisioned,
+}
+
+pub struct OidcResolvedUser {
+    pub user: users::Model,
+    pub resolution: OidcResolution,
+    /// A privileged role the sign-in's claims asked for and did not grant,
+    /// left for an administrator to confirm.
+    pub pending_elevation: Option<super::role_elevation::PendingElevation>,
+}
+
+/// What an administrator's reset of a user's single sign-on link did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsoLinkReset {
+    pub user: users::Model,
+    /// Identities that were bound to the user and no longer are.
+    pub identities_removed: u64,
+    /// Console sessions (full or pending) that ended with them.
+    pub sessions_revoked: u64,
+    /// Until when the user's next sign-in may link an identity again.
+    pub link_allowed_until: chrono::DateTime<Utc>,
+}
+
+/// One identity a user signs in with. The subject is deliberately absent: it
+/// identifies the person at the provider and no caller of this needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedIdentity {
+    pub provider_id: i32,
+    pub provider_name: String,
+    pub linked_at: chrono::DateTime<Utc>,
+}
+
+/// A user's single sign-on link, as [`OidcService::sso_link_status`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsoLinkStatus {
+    pub identities: Vec<LinkedIdentity>,
+    /// Set while a decision to let the next sign-in link an identity is open.
+    pub link_allowed_until: Option<chrono::DateTime<Utc>>,
+    /// True when the account holds a privileged role, so a sign-in links an
+    /// identity to it only under such a decision.
+    pub link_requires_permission: bool,
+}
+
+impl OidcService {
+    pub async fn resolve_user(
+        &self,
+        provider_id: i32,
+        claims: &CoreIdTokenClaims,
+        raw_claims: &serde_json::Value,
+    ) -> Result<OidcResolvedUser, OidcError> {
+        let provider = self.get_provider(provider_id).await?;
+        // A persisted older managed row may still carry the former trust
+        // exception until reconnect. Enforce this at use, before the bound
+        // subject path, role mutation, linking or JIT provisioning.
+        if provider.managed_by_cloud && claims.email_verified() != Some(true) {
+            return Err(OidcError::EmailNotVerified {
+                email: "<redacted>".into(),
+            });
+        }
+        let mappings = self.load_role_mappings(provider_id).await?;
+        let group_claim_name = claim_name_or_default(&provider.group_claim, "groups");
+        // SECURITY (fixed post-audit): `admin_only_role_required` providers
+        // extract their group/role claim strictly -- see
+        // `strict_string_claim`'s doc comment for why an ordinary provider's
+        // multi-value `groups` semantics must not apply to Cloud's
+        // single-string `temps_cloud_instance_role` claim.
+        let groups = if provider.admin_only_role_required {
+            strict_string_claim(raw_claims, group_claim_name)
+        } else {
+            string_slice_claim(raw_claims, group_claim_name)
+        };
+        let role = evaluate_role(&provider, &mappings, &groups, raw_claims);
+        enforce_admin_only_role(provider_id, provider.admin_only_role_required, &role)?;
+
+        let sub = claims.subject().as_str();
+        let email = claims
+            .email()
+            .ok_or(OidcError::EmailClaimMissing)?
+            .as_str()
+            .trim()
+            .to_lowercase();
+
+        // The subject, not the email, is what identifies a returning user:
+        // an email can be reassigned or edited at the provider, a subject
+        // cannot.
+        if let Some((_, Some(user))) = user_oidc_identities::Entity::find()
+            .filter(user_oidc_identities::Column::ProviderId.eq(provider_id))
+            .filter(user_oidc_identities::Column::Subject.eq(sub))
+            .find_also_related(users::Entity)
+            .one(self.db.as_ref())
+            .await?
+        {
+            // Deleting an account does not free its identity: the same
+            // person signing in again must not get a second account while
+            // the first can still be restored.
+            if user.deleted_at.is_some() {
+                tracing::warn!(
+                    target: "temps_auth::oidc",
+                    provider_id,
+                    user_id = user.id,
+                    "Refusing OIDC sign-in: the account bound to this identity is deleted"
+                );
+                return Err(OidcError::LinkedAccountDeleted {
+                    user_id: user.id,
+                    provider_id,
+                });
+            }
+            let user = record_latest_identity(self.db.as_ref(), user, provider_id, sub).await?;
+            let pending_elevation = self.apply_sso_role(&provider, user.id, role).await?;
+            return Ok(OidcResolvedUser {
+                user,
+                resolution: OidcResolution::Returning,
+                pending_elevation,
+            });
+        }
+
+        if let Some(user) = users::Entity::find()
+            .filter(users::Column::Email.eq(email.clone()))
+            .filter(users::Column::DeletedAt.is_null())
+            .one(self.db.as_ref())
+            .await?
+        {
+            // SECURITY: only link an IdP identity onto an existing
+            // local account if the IdP asserts the email is verified.
+            // Without this, an attacker who can sign up at a
+            // configured IdP with `victim@example.com` (unverified)
+            // could take over the victim's pre-existing Temps account
+            // (password-based account) on first SSO login.
+            // The OIDC spec's `email_verified` claim is exactly the
+            // signal we need; if the IdP doesn't set it (or sets
+            // false), refuse to link and fall through to the
+            // not-provisioned path so the admin can resolve manually.
+            //
+            // `trust_idp_email` lets an admin opt out per-provider
+            // when the IdP is corporate (admin-controlled
+            // provisioning, no self-signup) and the gate is purely
+            // noise — e.g. Okta Org AS, which doesn't emit
+            // `email_verified` at all. We still warn-log every bypass
+            // so it's visible in operations and reviewable from logs.
+            if claims.email_verified() != Some(true) {
+                if provider.trust_idp_email {
+                    tracing::warn!(
+                        target: "temps_auth::oidc::trust_bypass",
+                        provider_id = provider_id,
+                        email = %email,
+                        sub = %sub,
+                        "Linking OIDC identity without verified email (trust_idp_email=true)"
+                    );
+                } else {
+                    tracing::warn!(
+                        target: "temps_auth::oidc::abuse",
+                        provider_id = provider_id,
+                        email = %email,
+                        sub = %sub,
+                        "Refusing to link OIDC identity to existing account: email_verified is not true"
+                    );
+                    return Err(OidcError::EmailNotVerified { email });
+                }
+            }
+
+            // Only mark the local user as email-verified when the IdP
+            // actually asserted it. Under `trust_idp_email=true` we
+            // accept the login without the claim, but we should not
+            // silently elevate the user's verification state — leave
+            // `email_verified` untouched so the DB still records the
+            // truth as we observed it from the IdP.
+            let idp_verified = claims.email_verified() == Some(true);
+            let (linked, resolution) = self
+                .link_identity(&provider, user.id, &email, sub, idp_verified)
+                .await?;
+            let pending_elevation = self.apply_sso_role(&provider, linked.id, role).await?;
+            return Ok(OidcResolvedUser {
+                user: linked,
+                resolution,
+                pending_elevation,
+            });
+        }
+
+        if !provider.jit_provisioning {
+            return Err(OidcError::UserNotProvisioned { email });
+        }
+
+        // SECURITY: JIT-provisioning also requires a verified email.
+        // The DB has a UNIQUE(email) constraint, so a JIT-created
+        // unverified account would otherwise squat on an email the
+        // real owner might later try to register or use for SSO. Same
+        // attacker scenario as the link path above.
+        //
+        // `trust_idp_email` lets an admin opt out per-provider for
+        // corporate IdPs — same rationale as the linking gate above.
+        if claims.email_verified() != Some(true) {
+            if provider.trust_idp_email {
+                tracing::warn!(
+                    target: "temps_auth::oidc::trust_bypass",
+                    provider_id = provider_id,
+                    email = %email,
+                    sub = %sub,
+                    "JIT-provisioning account without verified email (trust_idp_email=true)"
+                );
+            } else {
+                tracing::warn!(
+                    target: "temps_auth::oidc::abuse",
+                    provider_id = provider_id,
+                    email = %email,
+                    sub = %sub,
+                    "Refusing to JIT-provision account: email_verified is not true"
+                );
+                return Err(OidcError::EmailNotVerified { email });
+            }
+        }
+
+        let display_name = claims
+            .name()
+            .and_then(|n| n.get(None))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| email.split('@').next().unwrap_or("user").to_string());
+
+        // A role that needs an administrator's confirmation is not granted
+        // at creation either: the account starts with the unprivileged one
+        // and `apply_sso_role` below records the request.
+        let initial_role = if super::role_elevation::needs_confirmation(&provider, &role) {
+            super::role_elevation::unprivileged_role(&provider)
+        } else {
+            role.clone()
+        };
+        let created = self
+            .user_service
+            .create_user(display_name, email.clone(), None, vec![initial_role], false)
+            .await
+            .map_err(|e| OidcError::DiscoveryFailed {
+                issuer: provider.issuer_url.clone(),
+                reason: format!("JIT user creation failed: {e}"),
+            })?;
+
+        // Same rule as the link path above: only flip
+        // `email_verified` to true when the IdP actually asserted it.
+        // Under `trust_idp_email=true` the gate is bypassed but the
+        // local state should still reflect what the IdP said.
+        let idp_verified = claims.email_verified() == Some(true);
+        let txn = self.db.begin().await?;
+        let user = users::Entity::find_by_id(created.user.id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or(OidcError::DiscoveryFailed {
+                issuer: provider.issuer_url.clone(),
+                reason: format!("JIT user {} not found after creation", created.user.id),
+            })?;
+        user_oidc_identities::ActiveModel {
+            user_id: Set(user.id),
+            provider_id: Set(provider_id),
+            subject: Set(sub.to_string()),
+            ..Default::default()
+        }
+        .insert(&txn)
+        .await?;
+        let mut user = record_latest_identity(&txn, user, provider_id, sub).await?;
+        if idp_verified && !user.email_verified {
+            let mut active: users::ActiveModel = user.into();
+            active.email_verified = Set(true);
+            user = active.update(&txn).await?;
+        }
+        txn.commit().await?;
+        let pending_elevation = self.apply_sso_role(&provider, user.id, role).await?;
+
+        Ok(OidcResolvedUser {
+            user,
+            resolution: OidcResolution::Provisioned,
+            pending_elevation,
+        })
+    }
+
+    /// Bind `sub` at `provider` to the account `user_id`, which was matched
+    /// by `email`.
+    ///
+    /// Everything runs under the user's exclusive row lock, so two sign-ins
+    /// racing to claim the account are decided one after the other, and a
+    /// refusal writes nothing: the transaction is dropped.
+    async fn link_identity(
+        &self,
+        provider: &oidc_providers::Model,
+        user_id: i32,
+        email: &str,
+        sub: &str,
+        idp_verified: bool,
+    ) -> Result<(users::Model, OidcResolution), OidcError> {
+        let txn = self.db.begin().await?;
+        // Re-read under the lock: the account the caller matched may have
+        // been deleted or given another address since.
+        let user = users::Entity::find_by_id(user_id)
+            .filter(users::Column::DeletedAt.is_null())
+            .filter(users::Column::Email.eq(email))
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or_else(|| OidcError::UserNotProvisioned {
+                email: email.to_string(),
+            })?;
+
+        let bound = user_oidc_identities::Entity::find()
+            .filter(user_oidc_identities::Column::UserId.eq(user.id))
+            .filter(user_oidc_identities::Column::ProviderId.eq(provider.id))
+            .one(&txn)
+            .await?;
+
+        let mut permit_used = false;
+        match bound {
+            // A concurrent sign-in by the same identity linked it first.
+            Some(identity) if identity.subject == sub => {}
+            Some(identity) => {
+                tracing::warn!(
+                    target: "temps_auth::oidc::abuse",
+                    provider_id = provider.id,
+                    user_id = user.id,
+                    linked_subject = %identity.subject,
+                    presented_subject = %sub,
+                    "Refusing OIDC sign-in: the account is linked to a different identity at this provider"
+                );
+                return Err(OidcError::IdentityMismatch {
+                    user_id: user.id,
+                    provider_id: provider.id,
+                    linked_subject: identity.subject,
+                    presented_subject: sub.to_string(),
+                });
+            }
+            None => {
+                // A decision to allow the link is spent by the link it
+                // allows, whoever needed it. Read under the user lock the
+                // writers of this row also take.
+                let permit = user_sso_link_permits::Entity::find_by_id(user.id)
+                    .one(&txn)
+                    .await?;
+                let permitted = permit
+                    .as_ref()
+                    .is_some_and(|permit| permit.allowed_until > Utc::now());
+                // The Cloud-managed provider is exempt: it only admits an
+                // identity Temps Cloud itself asserts is an owner or admin
+                // of this instance, with a verified email, so the link adds
+                // nothing that identity would not get from provisioning.
+                if !provider.managed_by_cloud
+                    && crate::user_service::holds_privileged_role(&txn, user.id).await?
+                {
+                    if !permitted {
+                        tracing::warn!(
+                            target: "temps_auth::oidc::abuse",
+                            provider_id = provider.id,
+                            user_id = user.id,
+                            "Refusing to link an OIDC identity to an account that holds a privileged role: the link has not been allowed"
+                        );
+                        return Err(OidcError::PrivilegedLinkNotAllowed {
+                            user_id: user.id,
+                            provider_id: provider.id,
+                        });
+                    }
+                    permit_used = true;
+                }
+                if permit.is_some() {
+                    user_sso_link_permits::Entity::delete_by_id(user.id)
+                        .exec(&txn)
+                        .await?;
+                }
+                user_oidc_identities::ActiveModel {
+                    user_id: Set(user.id),
+                    provider_id: Set(provider.id),
+                    subject: Set(sub.to_string()),
+                    ..Default::default()
+                }
+                .insert(&txn)
+                .await?;
+            }
+        }
+
+        let mut linked = record_latest_identity(&txn, user, provider.id, sub).await?;
+        if idp_verified && !linked.email_verified {
+            let mut active: users::ActiveModel = linked.into();
+            active.email_verified = Set(true);
+            linked = active.update(&txn).await?;
+        }
+        txn.commit().await?;
+        Ok((linked, OidcResolution::Linked { permit_used }))
+    }
+
+    /// Remove every identity bound to `user_id`, end all of the user's
+    /// sessions, and let their next sign-in link an identity again.
+    ///
+    /// For an administrator to use when a user's identity at the provider was
+    /// replaced (a new directory account for the same person). The user's
+    /// sessions end with the link because each was opened by an identity that
+    /// no longer signs them in. One transaction under the user's row lock: a
+    /// sign-in in flight either linked before it and is undone here, or runs
+    /// after it and links under the decision this opens.
+    pub async fn reset_user_sso_link(&self, user_id: i32) -> Result<SsoLinkReset, OidcError> {
+        let txn = self.db.begin().await?;
+        let user = users::Entity::find_by_id(user_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or(OidcError::UserNotFound { user_id })?;
+        if user.deleted_at.is_some() {
+            return Err(OidcError::UserDeleted { user_id });
+        }
+
+        let identities_removed = user_oidc_identities::Entity::delete_many()
+            .filter(user_oidc_identities::Column::UserId.eq(user_id))
+            .exec(&txn)
+            .await?
+            .rows_affected;
+        let mut active: users::ActiveModel = user.into();
+        active.oidc_provider_id = Set(None);
+        active.oidc_subject = Set(None);
+        let user = active.update(&txn).await?;
+
+        let revoked = crate::user_service::revoke_sessions_except(&txn, user_id, None).await?;
+        let link_allowed_until = open_link_permit(&txn, user_id).await?;
+        txn.commit().await?;
+
+        tracing::info!(
+            target: "temps_auth::oidc",
+            user_id,
+            identities_removed,
+            sessions_revoked = revoked.sessions,
+            ingress_grants_revoked = revoked.ingress_grants,
+            "Single sign-on link reset; the user's sessions and ingress login grants were revoked"
+        );
+        Ok(SsoLinkReset {
+            user,
+            identities_removed,
+            sessions_revoked: revoked.sessions,
+            link_allowed_until,
+        })
+    }
+
+    /// Let `user_id`'s next sign-in link an identity to their account, until
+    /// the returned instant. The account holder's own decision, taken from a
+    /// signed-in session: nothing is removed and no session ends.
+    pub async fn allow_sso_link(&self, user_id: i32) -> Result<chrono::DateTime<Utc>, OidcError> {
+        let txn = self.db.begin().await?;
+        let user = users::Entity::find_by_id(user_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or(OidcError::UserNotFound { user_id })?;
+        if user.deleted_at.is_some() {
+            return Err(OidcError::UserDeleted { user_id });
+        }
+        let allowed_until = open_link_permit(&txn, user_id).await?;
+        txn.commit().await?;
+        tracing::info!(
+            target: "temps_auth::oidc",
+            user_id,
+            "The account holder allowed their next single sign-on to link an identity"
+        );
+        Ok(allowed_until)
+    }
+
+    /// The identities bound to `user_id`, whether a decision to link another
+    /// is open, and whether the account needs one. One joined query for the
+    /// identities and their provider names.
+    pub async fn sso_link_status(&self, user_id: i32) -> Result<SsoLinkStatus, OidcError> {
+        let db = self.db.as_ref();
+        let user = users::Entity::find_by_id(user_id)
+            .filter(users::Column::DeletedAt.is_null())
+            .one(db)
+            .await?
+            .ok_or(OidcError::UserNotFound { user_id })?;
+        let identities = user_oidc_identities::Entity::find()
+            .filter(user_oidc_identities::Column::UserId.eq(user.id))
+            .find_also_related(oidc_providers::Entity)
+            .order_by_asc(user_oidc_identities::Column::CreatedAt)
+            .order_by_asc(user_oidc_identities::Column::Id)
+            .all(db)
+            .await?
+            .into_iter()
+            .filter_map(|(identity, provider)| {
+                provider.map(|provider| LinkedIdentity {
+                    provider_id: provider.id,
+                    provider_name: provider.name,
+                    linked_at: identity.created_at,
+                })
+            })
+            .collect();
+        let link_allowed_until = user_sso_link_permits::Entity::find_by_id(user.id)
+            .one(db)
+            .await?
+            .map(|permit| permit.allowed_until)
+            .filter(|allowed_until| *allowed_until > Utc::now());
+        let link_requires_permission =
+            crate::user_service::holds_privileged_role(db, user.id).await?;
+        Ok(SsoLinkStatus {
+            identities,
+            link_allowed_until,
+            link_requires_permission,
+        })
+    }
+}
+
+/// Open (or extend) the decision that lets `user_id`'s next sign-in link an
+/// identity. The caller holds the user's row lock.
+async fn open_link_permit<C: ConnectionTrait>(
+    conn: &C,
+    user_id: i32,
+) -> Result<chrono::DateTime<Utc>, sea_orm::DbErr> {
+    let allowed_until = Utc::now() + ChronoDuration::minutes(SSO_LINK_PERMIT_MINUTES);
+    user_sso_link_permits::Entity::delete_by_id(user_id)
+        .exec(conn)
+        .await?;
+    user_sso_link_permits::ActiveModel {
+        user_id: Set(user_id),
+        allowed_until: Set(allowed_until),
+        ..Default::default()
+    }
+    .insert(conn)
+    .await?;
+    Ok(allowed_until)
+}
+
+/// Keep `users.oidc_provider_id` / `users.oidc_subject` on the identity the
+/// user signed in with last, which is what provider teardown and the Cloud
+/// session re-check read.
+///
+/// The pair is unique across users, and `user_oidc_identities` is what says
+/// whose identity this is, so a copy of the pair left on any other row is
+/// stale and is cleared first rather than allowed to fail the sign-in.
+async fn record_latest_identity<C: ConnectionTrait>(
+    conn: &C,
+    user: users::Model,
+    provider_id: i32,
+    sub: &str,
+) -> Result<users::Model, sea_orm::DbErr> {
+    if user.oidc_provider_id == Some(provider_id) && user.oidc_subject.as_deref() == Some(sub) {
+        return Ok(user);
+    }
+    users::Entity::update_many()
+        .col_expr(users::Column::OidcProviderId, Expr::value(None::<i32>))
+        .col_expr(users::Column::OidcSubject, Expr::value(None::<String>))
+        .filter(users::Column::OidcProviderId.eq(provider_id))
+        .filter(users::Column::OidcSubject.eq(sub))
+        .filter(users::Column::Id.ne(user.id))
+        .exec(conn)
+        .await?;
+    let mut active: users::ActiveModel = user.into();
+    active.oidc_provider_id = Set(Some(provider_id));
+    active.oidc_subject = Set(Some(sub.to_string()));
+    active.update(conn).await
+}
+
+#[cfg(test)]
+mod tests;

@@ -127,6 +127,52 @@ pub enum OidcError {
     )]
     ProviderRevokedDuringLogin { provider_id: i32 },
 
+    /// The account matched by email is already bound to another subject at
+    /// this provider, so the presented identity is not the one that owns it.
+    /// Both subjects are carried for the audit record and the server log
+    /// only: they are in neither the message nor the HTTP response.
+    #[error(
+        "User {user_id} is already linked to a different identity at OIDC provider {provider_id}; an administrator must reset the user's single sign-on link before another identity can sign in"
+    )]
+    IdentityMismatch {
+        user_id: i32,
+        provider_id: i32,
+        linked_subject: String,
+        presented_subject: String,
+    },
+
+    /// The account matched by email holds a privileged role and has no
+    /// identity at this provider. A sign-in does not link one by itself: the
+    /// account holder allows it from a signed-in session, or an administrator
+    /// resets the user's link.
+    #[error(
+        "User {user_id} holds a privileged role, so signing in through OIDC provider {provider_id} cannot link an identity to it; the link must be allowed first"
+    )]
+    PrivilegedLinkNotAllowed { user_id: i32, provider_id: i32 },
+
+    /// The presented identity is bound to an account that has been deleted.
+    /// It neither signs in nor provisions a second account.
+    #[error(
+        "User {user_id}, the account linked to this identity at OIDC provider {provider_id}, is deleted"
+    )]
+    LinkedAccountDeleted { user_id: i32, provider_id: i32 },
+
+    /// An administrative action on a user's single sign-on link named a
+    /// user that does not exist.
+    #[error("User {user_id} not found")]
+    UserNotFound { user_id: i32 },
+
+    /// An administrative action on a user's single sign-on link named a
+    /// deleted user. Restore the user first.
+    #[error(
+        "User {user_id} is deleted; restore the user before changing their single sign-on link"
+    )]
+    UserDeleted { user_id: i32 },
+
+    /// No privileged role a sign-in asked for is waiting for this user.
+    #[error("No single sign-on role elevation is waiting for user {user_id}")]
+    RoleElevationNotFound { user_id: i32 },
+
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
 }
@@ -254,6 +300,30 @@ impl From<OidcError> for Problem {
                     .with_title("Issuer Matches Managed Provider")
                     .with_detail(err.to_string())
             }
+            OidcError::IdentityMismatch {
+                user_id,
+                provider_id,
+                ..
+            } => problem_new(StatusCode::CONFLICT)
+                .with_title("Sign-in Identity Mismatch")
+                .with_detail(format!(
+                    "User {user_id} is already linked to a different identity at OIDC provider {provider_id}. An administrator must reset the user's single sign-on link before another identity can sign in."
+                )),
+            OidcError::PrivilegedLinkNotAllowed { .. } => problem_new(StatusCode::FORBIDDEN)
+                .with_title("Single Sign-On Link Not Allowed")
+                .with_detail(err.to_string()),
+            OidcError::LinkedAccountDeleted { .. } => problem_new(StatusCode::FORBIDDEN)
+                .with_title("Account Deleted")
+                .with_detail(err.to_string()),
+            OidcError::UserNotFound { .. } => problem_new(StatusCode::NOT_FOUND)
+                .with_title("User Not Found")
+                .with_detail(err.to_string()),
+            OidcError::RoleElevationNotFound { .. } => problem_new(StatusCode::NOT_FOUND)
+                .with_title("Role Elevation Not Found")
+                .with_detail(err.to_string()),
+            OidcError::UserDeleted { .. } => problem_new(StatusCode::CONFLICT)
+                .with_title("User Deleted")
+                .with_detail(err.to_string()),
             OidcError::Database(err) => {
                 // Don't return the raw Sea-ORM error text to the
                 // caller: it can include table names, column names,
@@ -320,6 +390,48 @@ mod tests {
         let body = serde_json::to_string(&problem.body).unwrap_or_default();
         assert!(!body.contains("404"), "{body}");
         assert!(!body.contains("Not Found"), "{body}");
+    }
+
+    /// The subjects identify people at the provider: they belong in the audit
+    /// record, never in the message or the response.
+    #[test]
+    fn identity_mismatch_maps_to_409_without_either_subject() {
+        let err = OidcError::IdentityMismatch {
+            user_id: 7,
+            provider_id: 3,
+            linked_subject: "subject-linked".into(),
+            presented_subject: "subject-presented".into(),
+        };
+        let message = err.to_string();
+        assert!(message.contains("User 7"), "{message}");
+        assert!(message.contains("provider 3"), "{message}");
+        assert!(!message.contains("subject-"), "{message}");
+        assert_eq!(err.client_message(), message);
+
+        let problem: Problem = err.into();
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let body = serde_json::to_string(&problem.body).unwrap_or_default();
+        assert!(body.contains("Sign-in Identity Mismatch"), "{body}");
+        assert!(!body.contains("subject-"), "{body}");
+    }
+
+    #[test]
+    fn privileged_link_and_deleted_account_map_to_403() {
+        let not_allowed: Problem = OidcError::PrivilegedLinkNotAllowed {
+            user_id: 7,
+            provider_id: 3,
+        }
+        .into();
+        assert_eq!(not_allowed.status_code, StatusCode::FORBIDDEN);
+        let body = serde_json::to_string(&not_allowed.body).unwrap_or_default();
+        assert!(body.contains("User 7"), "{body}");
+
+        let deleted: Problem = OidcError::LinkedAccountDeleted {
+            user_id: 9,
+            provider_id: 3,
+        }
+        .into();
+        assert_eq!(deleted.status_code, StatusCode::FORBIDDEN);
     }
 
     #[test]

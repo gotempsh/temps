@@ -184,7 +184,8 @@ pub struct ResetUserMfaResponse {
     /// True when this instance requires MFA for admins
     /// (`require_mfa_for_admins`) and the user is an admin: until they enroll
     /// again they cannot sign in with a password, so they must sign in
-    /// through SSO, or the setting must be turned off while they re-enroll.
+    /// through SSO (which has them enrol before it issues a session), or the
+    /// setting must be turned off while they re-enroll.
     pub password_sign_in_blocked: bool,
 }
 

@@ -28,6 +28,8 @@ use tokio::sync::Mutex;
 use crate::oidc_errors::OidcError;
 
 mod cloud_sessions;
+mod identity;
+mod role_elevation;
 use crate::oidc_types::{
     derive_provider_slug, role_mapping_to_response, CreateOidcProviderRequest,
     CreateOidcRoleMappingRequest, OidcProviderSummary, OidcRoleMappingResponse,
@@ -38,6 +40,11 @@ pub use cloud_sessions::{
     CloudLogoutApplied, CloudLogoutRefusal, CloudSessionCheck, CloudSessionStatus,
     CLOUD_SESSION_CHECK_INTERVAL, CLOUD_SESSION_STALE_AFTER,
 };
+pub use identity::{
+    LinkedIdentity, OidcResolution, OidcResolvedUser, SsoLinkReset, SsoLinkStatus,
+    SSO_LINK_PERMIT_MINUTES,
+};
+pub use role_elevation::{PendingElevation, ResolvedElevation, RoleElevationView};
 use temps_core::EncryptionService;
 use temps_entities::oidc_login_states;
 use temps_entities::oidc_providers;
@@ -233,10 +240,6 @@ pub struct OidcLoginState {
     pub nonce: String,
     pub pkce_verifier: String,
     pub return_to: Option<String>,
-}
-
-pub struct OidcResolvedUser {
-    pub user: users::Model,
 }
 
 pub struct OidcExchangeResult {
@@ -443,6 +446,7 @@ impl OidcService {
             role_claim: Set(normalize_claim_name(&request.role_claim, "roles")),
             default_role: Set(parse_sso_role(&request.default_role)?.as_str().to_string()),
             trust_idp_email: Set(request.trust_idp_email),
+            confirm_privileged_roles: Set(request.confirm_privileged_roles),
             ..Default::default()
         }
         .insert(self.db.as_ref())
@@ -530,6 +534,9 @@ impl OidcService {
         }
         if let Some(trust_idp_email) = request.trust_idp_email {
             active.trust_idp_email = Set(trust_idp_email);
+        }
+        if let Some(confirm_privileged_roles) = request.confirm_privileged_roles {
+            active.confirm_privileged_roles = Set(confirm_privileged_roles);
         }
 
         let updated = active.update(self.db.as_ref()).await?;
@@ -912,6 +919,7 @@ impl OidcService {
                     trust_idp_email: Set(false),
                     managed_by_cloud: Set(true),
                     admin_only_role_required: Set(true),
+                    confirm_privileged_roles: Set(false),
                     ..Default::default()
                 }
                 .insert(&txn)
@@ -1318,190 +1326,6 @@ impl OidcService {
         Ok(OidcExchangeResult { claims, raw_claims })
     }
 
-    pub async fn resolve_user(
-        &self,
-        provider_id: i32,
-        claims: &CoreIdTokenClaims,
-        raw_claims: &serde_json::Value,
-    ) -> Result<OidcResolvedUser, OidcError> {
-        let provider = self.get_provider(provider_id).await?;
-        // A persisted older managed row may still carry the former trust
-        // exception until reconnect. Enforce this at use, before the existing
-        // subject fast path, role mutation, linking or JIT provisioning.
-        if provider.managed_by_cloud && claims.email_verified() != Some(true) {
-            return Err(OidcError::EmailNotVerified {
-                email: "<redacted>".into(),
-            });
-        }
-        let mappings = self.load_role_mappings(provider_id).await?;
-        let group_claim_name = claim_name_or_default(&provider.group_claim, "groups");
-        // SECURITY (fixed post-audit): `admin_only_role_required` providers
-        // extract their group/role claim strictly -- see
-        // `strict_string_claim`'s doc comment for why an ordinary provider's
-        // multi-value `groups` semantics must not apply to Cloud's
-        // single-string `temps_cloud_instance_role` claim.
-        let groups = if provider.admin_only_role_required {
-            strict_string_claim(raw_claims, group_claim_name)
-        } else {
-            string_slice_claim(raw_claims, group_claim_name)
-        };
-        let role = evaluate_role(&provider, &mappings, &groups, raw_claims);
-        enforce_admin_only_role(provider_id, provider.admin_only_role_required, &role)?;
-
-        let sub = claims.subject().as_str();
-        let email = claims
-            .email()
-            .ok_or(OidcError::EmailClaimMissing)?
-            .as_str()
-            .trim()
-            .to_lowercase();
-
-        if let Some(user) = users::Entity::find()
-            .filter(users::Column::OidcProviderId.eq(provider_id))
-            .filter(users::Column::OidcSubject.eq(sub))
-            .filter(users::Column::DeletedAt.is_null())
-            .one(self.db.as_ref())
-            .await?
-        {
-            self.sync_user_sso_role(user.id, role).await?;
-            return Ok(OidcResolvedUser { user });
-        }
-
-        if let Some(user) = users::Entity::find()
-            .filter(users::Column::Email.eq(email.clone()))
-            .filter(users::Column::DeletedAt.is_null())
-            .one(self.db.as_ref())
-            .await?
-        {
-            // SECURITY: only link an IdP identity onto an existing
-            // local account if the IdP asserts the email is verified.
-            // Without this, an attacker who can sign up at a
-            // configured IdP with `victim@example.com` (unverified)
-            // could take over the victim's pre-existing Temps account
-            // (password-based account) on first SSO login.
-            // The OIDC spec's `email_verified` claim is exactly the
-            // signal we need; if the IdP doesn't set it (or sets
-            // false), refuse to link and fall through to the
-            // not-provisioned path so the admin can resolve manually.
-            //
-            // `trust_idp_email` lets an admin opt out per-provider
-            // when the IdP is corporate (admin-controlled
-            // provisioning, no self-signup) and the gate is purely
-            // noise — e.g. Okta Org AS, which doesn't emit
-            // `email_verified` at all. We still warn-log every bypass
-            // so it's visible in operations and reviewable from logs.
-            if claims.email_verified() != Some(true) {
-                if provider.trust_idp_email {
-                    tracing::warn!(
-                        target: "temps_auth::oidc::trust_bypass",
-                        provider_id = provider_id,
-                        email = %email,
-                        sub = %sub,
-                        "Linking OIDC identity without verified email (trust_idp_email=true)"
-                    );
-                } else {
-                    tracing::warn!(
-                        target: "temps_auth::oidc::abuse",
-                        provider_id = provider_id,
-                        email = %email,
-                        sub = %sub,
-                        "Refusing to link OIDC identity to existing account: email_verified is not true"
-                    );
-                    return Err(OidcError::EmailNotVerified { email });
-                }
-            }
-
-            // Only mark the local user as email-verified when the IdP
-            // actually asserted it. Under `trust_idp_email=true` we
-            // accept the login without the claim, but we should not
-            // silently elevate the user's verification state — leave
-            // `email_verified` untouched so the DB still records the
-            // truth as we observed it from the IdP.
-            let idp_verified = claims.email_verified() == Some(true);
-            let mut active: users::ActiveModel = user.clone().into();
-            active.oidc_provider_id = Set(Some(provider_id));
-            active.oidc_subject = Set(Some(sub.to_string()));
-            if idp_verified {
-                active.email_verified = Set(true);
-            }
-            let linked = active.update(self.db.as_ref()).await?;
-            self.sync_user_sso_role(linked.id, role).await?;
-            return Ok(OidcResolvedUser { user: linked });
-        }
-
-        if !provider.jit_provisioning {
-            return Err(OidcError::UserNotProvisioned { email });
-        }
-
-        // SECURITY: JIT-provisioning also requires a verified email.
-        // The DB has a UNIQUE(email) constraint, so a JIT-created
-        // unverified account would otherwise squat on an email the
-        // real owner might later try to register or use for SSO. Same
-        // attacker scenario as the link path above.
-        //
-        // `trust_idp_email` lets an admin opt out per-provider for
-        // corporate IdPs — same rationale as the linking gate above.
-        if claims.email_verified() != Some(true) {
-            if provider.trust_idp_email {
-                tracing::warn!(
-                    target: "temps_auth::oidc::trust_bypass",
-                    provider_id = provider_id,
-                    email = %email,
-                    sub = %sub,
-                    "JIT-provisioning account without verified email (trust_idp_email=true)"
-                );
-            } else {
-                tracing::warn!(
-                    target: "temps_auth::oidc::abuse",
-                    provider_id = provider_id,
-                    email = %email,
-                    sub = %sub,
-                    "Refusing to JIT-provision account: email_verified is not true"
-                );
-                return Err(OidcError::EmailNotVerified { email });
-            }
-        }
-
-        let display_name = claims
-            .name()
-            .and_then(|n| n.get(None))
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| email.split('@').next().unwrap_or("user").to_string());
-
-        let created = self
-            .user_service
-            .create_user(display_name, email.clone(), None, vec![role.clone()], false)
-            .await
-            .map_err(|e| OidcError::DiscoveryFailed {
-                issuer: provider.issuer_url.clone(),
-                reason: format!("JIT user creation failed: {e}"),
-            })?;
-
-        let user = users::Entity::find_by_id(created.user.id)
-            .one(self.db.as_ref())
-            .await?
-            .ok_or(OidcError::DiscoveryFailed {
-                issuer: provider.issuer_url.clone(),
-                reason: format!("JIT user {} not found after creation", created.user.id),
-            })?;
-
-        // Same rule as the link path above: only flip
-        // `email_verified` to true when the IdP actually asserted it.
-        // Under `trust_idp_email=true` the gate is bypassed but the
-        // local state should still reflect what the IdP said.
-        let idp_verified = claims.email_verified() == Some(true);
-        let mut active: users::ActiveModel = user.into();
-        active.oidc_provider_id = Set(Some(provider_id));
-        active.oidc_subject = Set(Some(sub.to_string()));
-        if idp_verified {
-            active.email_verified = Set(true);
-        }
-        let user = active.update(self.db.as_ref()).await?;
-        self.sync_user_sso_role(user.id, role).await?;
-
-        Ok(OidcResolvedUser { user })
-    }
-
     async fn load_role_mappings(
         &self,
         provider_id: i32,
@@ -1512,45 +1336,6 @@ impl OidcService {
             .order_by_asc(oidc_role_mappings::Column::Id)
             .all(self.db.as_ref())
             .await?)
-    }
-
-    async fn sync_user_sso_role(&self, user_id: i32, role: RoleType) -> Result<(), OidcError> {
-        let user = self
-            .user_service
-            .get_user_with_roles(user_id)
-            .await
-            .map_err(|e| OidcError::DiscoveryFailed {
-                issuer: "local".into(),
-                reason: format!("failed to load user roles for SSO sync: {e}"),
-            })?;
-
-        let has_role = user
-            .roles
-            .iter()
-            .any(|existing| existing.name == role.as_str());
-
-        for existing in &user.roles {
-            if let Ok(existing_role) = RoleType::from_str(&existing.name) {
-                if existing_role != role {
-                    let _ = self
-                        .user_service
-                        .remove_role_from_user(user_id, existing_role)
-                        .await;
-                }
-            }
-        }
-
-        if !has_role {
-            self.user_service
-                .assign_role_by_type(user_id, role)
-                .await
-                .map_err(|e| OidcError::DiscoveryFailed {
-                    issuer: "local".into(),
-                    reason: format!("failed to assign SSO role: {e}"),
-                })?;
-        }
-
-        Ok(())
     }
 
     pub async fn cleanup_expired_login_states(&self) -> Result<(), OidcError> {
@@ -2467,6 +2252,7 @@ mod tests {
             trust_idp_email: false,
             managed_by_cloud: false,
             admin_only_role_required: false,
+            confirm_privileged_roles: false,
             cloud_sessions_confirmed_at: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -2528,6 +2314,7 @@ mod tests {
             trust_idp_email: false,
             managed_by_cloud: false,
             admin_only_role_required: false,
+            confirm_privileged_roles: false,
             cloud_sessions_confirmed_at: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -2566,6 +2353,7 @@ mod tests {
             trust_idp_email: true,
             managed_by_cloud: true,
             admin_only_role_required: true,
+            confirm_privileged_roles: false,
             cloud_sessions_confirmed_at: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -3081,6 +2869,7 @@ mod tests {
                     role_claim: None,
                     default_role: None,
                     trust_idp_email: None,
+                    confirm_privileged_roles: None,
                 },
             )
             .await
@@ -3142,6 +2931,7 @@ mod tests {
                 role_claim: "roles".to_string(),
                 default_role: "user".to_string(),
                 trust_idp_email: false,
+                confirm_privileged_roles: true,
             })
             .await
             .expect_err(
@@ -3192,6 +2982,7 @@ mod tests {
                 role_claim: "roles".to_string(),
                 default_role: "user".to_string(),
                 trust_idp_email: false,
+                confirm_privileged_roles: true,
             })
             .await
             .expect("creating the ordinary provider must succeed");
@@ -3212,6 +3003,7 @@ mod tests {
                     role_claim: None,
                     default_role: None,
                     trust_idp_email: None,
+                    confirm_privileged_roles: None,
                 },
             )
             .await
@@ -3278,6 +3070,7 @@ mod tests {
             role_claim: "roles".to_string(),
             default_role: "user".to_string(),
             trust_idp_email: false,
+            confirm_privileged_roles: true,
         }
     }
 

@@ -708,6 +708,7 @@ pub async fn verify_step_up(
         get_current_user,
         logout,
         verify_mfa_challenge,
+        crate::sso_mfa_enrollment::start_sso_mfa_enrollment,
         verify_step_up,
         register,
         login,
@@ -809,6 +810,10 @@ pub fn configure_routes() -> Router<Arc<AuthState>> {
     let rate_limited_auth_routes = Router::new()
         .route("/auth/login", post(login))
         .route("/auth/verify-mfa", post(verify_mfa_challenge))
+        .route(
+            "/auth/mfa-enrollment",
+            post(crate::sso_mfa_enrollment::start_sso_mfa_enrollment),
+        )
         .route("/auth/step-up", post(verify_step_up))
         .route(
             "/auth/cli/device/start",
@@ -901,6 +906,46 @@ pub fn configure_routes() -> Router<Arc<AuthState>> {
         .route("/users/{user_id}/restore", post(restore_user))
         .route("/users/{user_id}/password", post(reset_user_password))
         .route("/users/{user_id}/mfa", delete(reset_user_mfa))
+        .route(
+            "/users/me/sso-link",
+            get(crate::sso_link_handler::get_own_sso_link),
+        )
+        .route(
+            "/users/me/sso-link/allow",
+            post(crate::sso_link_handler::allow_own_sso_link),
+        )
+        .route(
+            "/users/{user_id}/sso-link",
+            delete(crate::sso_link_handler::reset_user_sso_link),
+        )
+        .route(
+            "/users/me/sessions",
+            get(crate::session_handler::list_own_sessions),
+        )
+        .route(
+            "/users/me/sessions/revoke-others",
+            post(crate::session_handler::revoke_other_own_sessions),
+        )
+        .route(
+            "/users/me/sessions/{session_id}",
+            delete(crate::session_handler::revoke_own_session),
+        )
+        .route(
+            "/users/{user_id}/sessions",
+            delete(crate::session_handler::revoke_user_sessions),
+        )
+        .route(
+            "/users/sso-role-elevations",
+            get(crate::sso_role_elevation_handler::list_sso_role_elevations),
+        )
+        .route(
+            "/users/{user_id}/sso-role-elevation/confirm",
+            post(crate::sso_role_elevation_handler::confirm_sso_role_elevation),
+        )
+        .route(
+            "/users/{user_id}/sso-role-elevation",
+            delete(crate::sso_role_elevation_handler::dismiss_sso_role_elevation),
+        )
         .route("/users/{user_id}/roles", post(assign_role))
         .route("/users/{user_id}/roles/{role_type}", delete(remove_role));
 
@@ -1860,13 +1905,23 @@ pub async fn verify_email(
         restore_user,
         reset_user_password,
         reset_user_mfa,
+        crate::sso_link_handler::get_own_sso_link,
+        crate::sso_link_handler::allow_own_sso_link,
+        crate::sso_link_handler::reset_user_sso_link,
+        crate::session_handler::list_own_sessions,
+        crate::session_handler::revoke_own_session,
+        crate::session_handler::revoke_other_own_sessions,
+        crate::session_handler::revoke_user_sessions,
+        crate::sso_role_elevation_handler::list_sso_role_elevations,
+        crate::sso_role_elevation_handler::confirm_sso_role_elevation,
+        crate::sso_role_elevation_handler::dismiss_sso_role_elevation,
         update_self,
         setup_mfa,
         verify_and_enable_mfa,
         disable_mfa
     ),
     components(
-        schemas(RouteUser, RouteRole, RouteUserWithRoles, AssignRoleRequest, CreateUserRequest, UpdateUserRequest, UpdateSelfRequest, ResetUserPasswordResponse, ResetUserMfaResponse, SetupMfaRequest, VerifyMfaRequest, MfaSetupResponse, DisableMfaRequest)
+        schemas(RouteUser, RouteRole, RouteUserWithRoles, AssignRoleRequest, CreateUserRequest, UpdateUserRequest, UpdateSelfRequest, ResetUserPasswordResponse, ResetUserMfaResponse, SetupMfaRequest, VerifyMfaRequest, MfaSetupResponse, DisableMfaRequest, crate::sso_link_handler::SsoLinkStatusResponse, crate::sso_link_handler::SsoLinkedIdentity, crate::sso_link_handler::AllowSsoLinkResponse, crate::sso_link_handler::ResetUserSsoLinkResponse, crate::sso_role_elevation_handler::SsoRoleElevationResponse, crate::sso_role_elevation_handler::SsoRoleElevationListResponse, crate::sso_role_elevation_handler::SsoRoleElevationResolvedResponse, crate::session_handler::UserSessionResponse, crate::session_handler::UserSessionListResponse, crate::session_handler::SessionsRevokedResponse)
     ),
     tags(
         (name = "Users", description = "User management API")
@@ -1931,7 +1986,7 @@ enum RoleChangeDenied {
 
 /// Reason a `users:manage`-gated mutation of another user was denied.
 #[derive(Debug, PartialEq, Eq)]
-enum AdminTargetDenied {
+pub(crate) enum AdminTargetDenied {
     /// The presented credential lacks the `users:manage` permission.
     MissingPermission,
     /// The credential owner attempted to mutate their own account or roles.
@@ -1946,7 +2001,7 @@ enum AdminTargetDenied {
 /// permissions, so an admin-owned key restricted below `users:manage` (e.g. a
 /// `PlatformAdmin`-scoped or custom `UsersWrite` key) is correctly rejected
 /// without consulting the owner's database roles.
-fn authorize_admin_target(
+pub(crate) fn authorize_admin_target(
     auth: &AuthContext,
     target_user_id: i32,
 ) -> Result<(), AdminTargetDenied> {

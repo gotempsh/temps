@@ -1,0 +1,496 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The second factor an administrator enrols while signing in through single
+//! sign-on.
+//!
+//! With `AppSettings::require_mfa_for_admins` on, an administrator who signs
+//! in through a provider without a Temps second factor does not get a
+//! session: the callback opens the same pending challenge an MFA-enrolled
+//! user gets (`mfa_pending`, `oidc:<provider>` origin), which authenticates
+//! nothing. From that challenge the user starts an enrolment here, then
+//! confirms it with a code through `POST /auth/verify-mfa`, which turns the
+//! factor on (first-time enrolment) and only then issues the session.
+//!
+//! The provider's sign-in stands in for the password re-check self-service
+//! enrolment asks for: the challenge exists only because it succeeded, minutes
+//! ago, and it is bound to that provider.
+
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::IntoResponse;
+use axum::{Extension, Json};
+use temps_core::problemdetails::{new as problem_new, Problem};
+use temps_core::{AuditContext, RequestMetadata};
+use tracing::{error, info, warn};
+
+use crate::audit::MfaSetupStartedAudit;
+use crate::state::AuthState;
+use crate::types::MfaSetupResponse;
+use crate::user_service::{MfaSetupData, UserServiceError};
+
+/// What a pending challenge allows towards an enrolment.
+pub(crate) enum EnrolmentChallenge {
+    /// No live pending challenge for that token, or its user is gone.
+    Missing,
+    /// The challenge was opened by a password sign-in.
+    NotSso { user_id: i32 },
+    /// The user already has a second factor: they verify it instead.
+    AlreadyEnrolled { user_id: i32 },
+    /// An SSO challenge for a user without a second factor.
+    Ready(Box<temps_entities::users::Model>),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SsoMfaEnrollmentError {
+    #[error("No pending single sign-on challenge was presented; sign in again")]
+    ChallengeMissing,
+    #[error(
+        "The pending challenge of user {user_id} was not opened by single sign-on, so it cannot start an enrolment"
+    )]
+    NotSsoChallenge { user_id: i32 },
+    #[error("User {user_id} already has a second factor; enter a code from it instead")]
+    AlreadyEnrolled { user_id: i32 },
+    #[error(
+        "Signing in does not require user {user_id} to enrol a second factor on this instance"
+    )]
+    NotRequired { user_id: i32 },
+    #[error("Could not decide whether user {user_id} must enrol a second factor: {reason}")]
+    PolicyLookup { user_id: i32, reason: String },
+    #[error("Could not prepare a second factor for user {user_id}: {source}")]
+    Setup {
+        user_id: i32,
+        #[source]
+        source: UserServiceError,
+    },
+    #[error("Database error while reading the pending single sign-on challenge: {0}")]
+    Database(#[from] sea_orm::DbErr),
+}
+
+impl From<SsoMfaEnrollmentError> for Problem {
+    fn from(error: SsoMfaEnrollmentError) -> Self {
+        match &error {
+            SsoMfaEnrollmentError::ChallengeMissing => problem_new(StatusCode::UNAUTHORIZED)
+                .with_title("Sign-in Challenge Required")
+                .with_detail(error.to_string()),
+            SsoMfaEnrollmentError::NotSsoChallenge { .. } => problem_new(StatusCode::FORBIDDEN)
+                .with_title("Enrolment Not Available")
+                .with_detail(error.to_string()),
+            SsoMfaEnrollmentError::AlreadyEnrolled { .. }
+            | SsoMfaEnrollmentError::NotRequired { .. } => problem_new(StatusCode::CONFLICT)
+                .with_title("Enrolment Not Needed")
+                .with_detail(error.to_string()),
+            SsoMfaEnrollmentError::PolicyLookup { .. }
+            | SsoMfaEnrollmentError::Setup { .. }
+            | SsoMfaEnrollmentError::Database(_) => {
+                error!(%error, "SSO MFA enrolment failed");
+                problem_new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Enrolment Failed")
+                    .with_detail("Could not prepare a second factor. Sign in again to retry.")
+            }
+        }
+    }
+}
+
+/// Start (or restart) the enrolment the pending SSO challenge `token` is
+/// waiting for. Each call replaces the previous unconfirmed secret and
+/// recovery codes, as self-service enrolment does.
+pub(crate) async fn start_enrolment(
+    state: &AuthState,
+    token: &str,
+) -> Result<(temps_entities::users::Model, MfaSetupData), SsoMfaEnrollmentError> {
+    let user = match state
+        .auth_service
+        .sso_enrolment_challenge_user(token)
+        .await?
+    {
+        EnrolmentChallenge::Missing => return Err(SsoMfaEnrollmentError::ChallengeMissing),
+        EnrolmentChallenge::NotSso { user_id } => {
+            warn!(
+                user_id,
+                "Refused to start an MFA enrolment from a password challenge"
+            );
+            return Err(SsoMfaEnrollmentError::NotSsoChallenge { user_id });
+        }
+        EnrolmentChallenge::AlreadyEnrolled { user_id } => {
+            return Err(SsoMfaEnrollmentError::AlreadyEnrolled { user_id })
+        }
+        EnrolmentChallenge::Ready(user) => *user,
+    };
+    let required = state
+        .auth_service
+        .requires_mfa_enrollment(user.id)
+        .await
+        .map_err(|e| SsoMfaEnrollmentError::PolicyLookup {
+            user_id: user.id,
+            reason: e.to_string(),
+        })?;
+    if !required {
+        return Err(SsoMfaEnrollmentError::NotRequired { user_id: user.id });
+    }
+    let setup = state
+        .user_service
+        .setup_mfa_at_sso_sign_in(user.id)
+        .await
+        .map_err(|source| SsoMfaEnrollmentError::Setup {
+            user_id: user.id,
+            source,
+        })?;
+    info!(
+        user_id = user.id,
+        "MFA enrolment started from a single sign-on challenge"
+    );
+    Ok((user, setup))
+}
+
+/// Start the second-factor enrolment a single sign-on is waiting for.
+///
+/// Authenticated by the pending challenge cookie the SSO callback set, not by
+/// a session: an administrator who must enrol has none yet. Returns the new
+/// secret and recovery codes once; confirm with `POST /auth/verify-mfa`.
+#[utoipa::path(
+    post,
+    path = "/auth/mfa-enrollment",
+    operation_id = "start_sso_mfa_enrollment",
+    responses(
+        (status = 200, description = "Enrolment material, shown once", body = MfaSetupResponse),
+        (status = 401, description = "No live pending single sign-on challenge"),
+        (status = 403, description = "The challenge was not opened by single sign-on"),
+        (status = 409, description = "The user already has a second factor, or does not need one"),
+        (status = 500, description = "Internal server error")
+    ),
+    tag = "Authentication"
+)]
+pub(crate) async fn start_sso_mfa_enrollment(
+    State(state): State<Arc<AuthState>>,
+    Extension(metadata): Extension<RequestMetadata>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Problem> {
+    let token = crate::auth_cookies::read(
+        &headers,
+        crate::auth_cookies::MFA_SESSION,
+        metadata.is_secure,
+    )
+    .and_then(|sealed| state.cookie_crypto.decrypt(&sealed).ok())
+    .ok_or(SsoMfaEnrollmentError::ChallengeMissing)?;
+
+    let (user, setup) = start_enrolment(&state, &token).await?;
+
+    let audit = MfaSetupStartedAudit {
+        context: AuditContext {
+            user_id: user.id,
+            ip_address: Some(metadata.ip_address.to_string()),
+            user_agent: metadata.user_agent.as_str().to_string(),
+        },
+        username: user.name.clone(),
+    };
+    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+        error!(user_id = user.id, "Failed to create audit log: {e}");
+    }
+
+    // Minted by this request and never retrievable again.
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok((
+        response_headers,
+        Json(MfaSetupResponse {
+            secret_key: setup.secret_key,
+            qr_code: setup.qr_code,
+            recovery_codes: setup.recovery_codes,
+        }),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http_test_support::{
+        insert_user, recording_auth_state, router, send, send_with_headers, RecordingAudit,
+    };
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
+    use temps_entities::types::RoleType;
+    use temps_entities::users;
+    use temps_test_utils::TestDatabase;
+
+    struct Fixture {
+        _test_db: TestDatabase,
+        db: Arc<sea_orm::DatabaseConnection>,
+        state: Arc<AuthState>,
+        audit: Arc<RecordingAudit>,
+        app: axum::Router,
+        /// `oidc:<id>` of an enabled provider, the origin an SSO challenge
+        /// carries; the session issued after it checks the provider is live.
+        sso_origin: String,
+    }
+
+    async fn fixture(require_mfa_for_admins: bool) -> Option<Fixture> {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) => {
+                println!("Docker not available, skipping test: {error}");
+                return None;
+            }
+        };
+        let db = test_db.db.clone();
+        temps_entities::settings::ActiveModel {
+            id: Set(1),
+            data: Set(serde_json::json!({ "require_mfa_for_admins": require_mfa_for_admins })),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        let audit = Arc::new(RecordingAudit::default());
+        let state = recording_auth_state(db.clone(), audit.clone());
+        state.user_service.initialize_roles().await.unwrap();
+        let app = router(state.clone(), db.clone());
+        let provider = temps_entities::oidc_providers::ActiveModel {
+            name: Set("Company directory".to_string()),
+            issuer_url: Set("https://idp.example.test".to_string()),
+            client_id: Set("console".to_string()),
+            client_secret_encrypted: Set("sealed".to_string()),
+            scopes: Set("openid email profile".to_string()),
+            jit_provisioning: Set(true),
+            enabled: Set(true),
+            template: Set("generic".to_string()),
+            group_claim: Set("groups".to_string()),
+            role_claim: Set("roles".to_string()),
+            default_role: Set("user".to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        Some(Fixture {
+            _test_db: test_db,
+            db,
+            state,
+            audit,
+            app,
+            sso_origin: format!("oidc:{}", provider.id),
+        })
+    }
+
+    impl Fixture {
+        async fn admin(&self) -> users::Model {
+            let user = insert_user(
+                &self.db,
+                &format!("admin-{}@example.test", uuid::Uuid::new_v4()),
+            )
+            .await;
+            self.state
+                .user_service
+                .assign_role_by_type(user.id, RoleType::Admin)
+                .await
+                .unwrap();
+            user
+        }
+
+        async fn challenge(&self, user_id: i32, origin: &str) -> String {
+            let token = self
+                .state
+                .auth_service
+                .create_mfa_session(user_id, origin)
+                .await
+                .unwrap();
+            format!(
+                "mfa_session={}",
+                self.state.cookie_crypto.encrypt(&token).unwrap()
+            )
+        }
+
+        async fn reload(&self, user_id: i32) -> users::Model {
+            users::Entity::find_by_id(user_id)
+                .one(self.db.as_ref())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    }
+
+    fn totp_now(secret_base32: &str) -> String {
+        crate::mfa_guard::test_support::code_at(secret_base32, chrono::Utc::now())
+    }
+
+    #[tokio::test]
+    async fn without_a_challenge_cookie_the_answer_is_401() {
+        let Some(fx) = fixture(true).await else {
+            return;
+        };
+        let (status, body) = send(&fx.app, "POST", "/auth/mfa-enrollment", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["status"], 401, "{body}");
+        assert!(
+            body["title"].is_string() && body["detail"].is_string(),
+            "{body}"
+        );
+        assert!(fx.audit.events().is_empty());
+    }
+
+    /// A password sign-in never opens an enrolment: its challenge only
+    /// exists for an account that already has a second factor, and a stolen
+    /// password must not be able to claim one.
+    #[tokio::test]
+    async fn a_password_challenge_cannot_start_an_enrolment() {
+        let Some(fx) = fixture(true).await else {
+            return;
+        };
+        let admin = fx.admin().await;
+        let cookie = fx.challenge(admin.id, "password").await;
+        let (status, body) = send(
+            &fx.app,
+            "POST",
+            "/auth/mfa-enrollment",
+            Some(("cookie", &cookie)),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["status"], 403, "{body}");
+        assert!(
+            fx.reload(admin.id).await.mfa_secret.is_none(),
+            "nothing written"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_admin_not_required_to_enrol_is_told_so() {
+        let Some(fx) = fixture(false).await else {
+            return;
+        };
+        let admin = fx.admin().await;
+        let cookie = fx.challenge(admin.id, &fx.sso_origin).await;
+        let (status, body) = send(
+            &fx.app,
+            "POST",
+            "/auth/mfa-enrollment",
+            Some(("cookie", &cookie)),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(fx.reload(admin.id).await.mfa_secret.is_none());
+    }
+
+    /// The whole flow: the SSO challenge starts an enrolment, the code from
+    /// it confirms the factor, and only then is a session issued.
+    #[tokio::test]
+    async fn an_sso_challenge_enrols_and_the_code_completes_the_sign_in() {
+        let Some(fx) = fixture(true).await else {
+            return;
+        };
+        let admin = fx.admin().await;
+        let neighbour = fx.admin().await;
+        let cookie = fx.challenge(admin.id, &fx.sso_origin).await;
+
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/auth/mfa-enrollment")
+            .header("cookie", &cookie)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(fx.app.clone(), request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(CACHE_CONTROL).map(|v| v.as_bytes()),
+            Some(b"no-store".as_slice())
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let secret = body["secret_key"].as_str().expect("a secret").to_string();
+        assert!(body["qr_code"].is_string(), "{body}");
+        assert!(!body["recovery_codes"].as_array().unwrap().is_empty());
+
+        let pending = fx.reload(admin.id).await;
+        assert!(!pending.mfa_enabled, "not on until confirmed");
+        assert!(pending.mfa_secret.is_some());
+        assert!(fx.reload(neighbour.id).await.mfa_secret.is_none());
+        let events = fx.audit.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].user_id, Some(admin.id));
+
+        let (status, body) = send_with_headers(
+            &fx.app,
+            "POST",
+            "/auth/verify-mfa",
+            &[("cookie", &cookie)],
+            Some(serde_json::json!({ "code": totp_now(&secret) })),
+        )
+        .await;
+        assert!(status.is_success(), "{status}: {body}");
+        assert!(fx.reload(admin.id).await.mfa_enabled);
+    }
+
+    /// The callback's decision: with the requirement on, an administrator
+    /// without a second factor must enrol before the sign-in can be used.
+    /// Nobody else's sign-in changes.
+    #[tokio::test]
+    async fn the_requirement_sends_an_unenrolled_admin_to_enrolment() {
+        use crate::auth_service::SsoSecondFactor;
+        let Some(fx) = fixture(true).await else {
+            return;
+        };
+        let admin = fx.admin().await;
+        assert_eq!(
+            fx.state
+                .auth_service
+                .sso_second_factor_step(&admin)
+                .await
+                .unwrap(),
+            SsoSecondFactor::Enrol
+        );
+
+        let mut enrolled: users::ActiveModel = fx.admin().await.into();
+        enrolled.mfa_enabled = Set(true);
+        let enrolled = enrolled.update(fx.db.as_ref()).await.unwrap();
+        assert_eq!(
+            fx.state
+                .auth_service
+                .sso_second_factor_step(&enrolled)
+                .await
+                .unwrap(),
+            SsoSecondFactor::Verify
+        );
+
+        let member = insert_user(&fx.db, "member@example.test").await;
+        fx.state
+            .user_service
+            .assign_role_by_type(member.id, RoleType::User)
+            .await
+            .unwrap();
+        assert_eq!(
+            fx.state
+                .auth_service
+                .sso_second_factor_step(&member)
+                .await
+                .unwrap(),
+            SsoSecondFactor::NotRequired
+        );
+    }
+
+    /// The setting's default (off) leaves an administrator's SSO sign-in as
+    /// it was: no second factor unless one is enrolled.
+    #[tokio::test]
+    async fn with_the_requirement_off_an_unenrolled_admin_signs_in_as_before() {
+        use crate::auth_service::SsoSecondFactor;
+        let Some(fx) = fixture(false).await else {
+            return;
+        };
+        let admin = fx.admin().await;
+        assert_eq!(
+            fx.state
+                .auth_service
+                .sso_second_factor_step(&admin)
+                .await
+                .unwrap(),
+            SsoSecondFactor::NotRequired
+        );
+    }
+}

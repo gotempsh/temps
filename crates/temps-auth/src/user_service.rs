@@ -254,6 +254,9 @@ pub enum UserServiceError {
     #[error("User {user_id} has no MFA enrolled, so there is nothing to reset")]
     MfaNotEnrolled { user_id: i32 },
 
+    #[error("Session {session_id} of user {user_id} not found or already ended")]
+    SessionNotFound { user_id: i32, session_id: i32 },
+
     #[error(
         "Second-factor verification for user {user_id} is locked for {retry_after_seconds}s after repeated failures"
     )]
@@ -334,6 +337,41 @@ pub async fn current_session_role<C: sea_orm::ConnectionTrait>(
     } else {
         crate::permissions::Role::User
     })
+}
+
+/// Names of the stored roles that administer the instance. A single sign-on
+/// neither links an identity to an account that holds one nor grants one
+/// without a decision by someone already signed in.
+pub(crate) const PRIVILEGED_ROLE_NAMES: [&str; 2] = ["admin", "platform_admin"];
+
+/// Whether `user_id` currently holds any of [`PRIVILEGED_ROLE_NAMES`]. One
+/// joined query, read from the database on every call like
+/// [`current_session_role`].
+pub(crate) async fn holds_privileged_role<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    user_id: i32,
+) -> Result<bool, sea_orm::DbErr> {
+    use sea_orm::{JoinType, PaginatorTrait, RelationTrait};
+    let grants = temps_entities::user_roles::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            temps_entities::user_roles::Relation::Role.def(),
+        )
+        .filter(temps_entities::user_roles::Column::UserId.eq(user_id))
+        .filter(temps_entities::roles::Column::Name.is_in(PRIVILEGED_ROLE_NAMES))
+        .count(conn)
+        .await?;
+    Ok(grants > 0)
+}
+
+/// What re-authenticates the caller of an MFA enrolment.
+#[derive(Clone, Copy)]
+enum MfaSetupReauth<'a> {
+    /// The account's current password, when it has one.
+    CurrentPassword(Option<&'a str>),
+    /// A pending sign-in challenge opened by single sign-on, checked by the
+    /// caller.
+    SsoSignInChallenge,
 }
 
 // Add a new struct for MFA setup data
@@ -539,7 +577,7 @@ where
 
 /// What [`revoke_sessions_except`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RevokedAccess {
+pub struct RevokedAccess {
     /// Console sessions (full or pending) deleted.
     pub sessions: u64,
     /// Temps-login ingress grants revoked.
@@ -1455,6 +1493,27 @@ impl UserService {
         user_id: i32,
         current_password: Option<&str>,
     ) -> Result<MfaSetupData, UserServiceError> {
+        self.setup_mfa_with(user_id, MfaSetupReauth::CurrentPassword(current_password))
+            .await
+    }
+
+    /// [`Self::setup_mfa`] for a user who has just signed in through single
+    /// sign-on and must enrol before their sign-in completes: the identity
+    /// provider's sign-in, held as a pending challenge, stands in for the
+    /// password re-check. Callers verify that challenge first.
+    pub(crate) async fn setup_mfa_at_sso_sign_in(
+        &self,
+        user_id: i32,
+    ) -> Result<MfaSetupData, UserServiceError> {
+        self.setup_mfa_with(user_id, MfaSetupReauth::SsoSignInChallenge)
+            .await
+    }
+
+    async fn setup_mfa_with(
+        &self,
+        user_id: i32,
+        reauth: MfaSetupReauth<'_>,
+    ) -> Result<MfaSetupData, UserServiceError> {
         // Serialize setup per user and cap total Argon2 work across accounts.
         // This guard is acquired before any database or CPU work so repeated
         // requests cannot amplify password hashing for one account.
@@ -1474,8 +1533,15 @@ impl UserService {
 
         // Re-authenticate via current password before generating any new
         // credentials. Accounts with no password set (SSO-only) skip this
-        // check entirely — there is nothing to re-verify.
-        if let Some(hash) = &initial_user.password_hash {
+        // check entirely — there is nothing to re-verify, and so does an
+        // enrolment the caller holds a fresh SSO sign-in challenge for.
+        let current_password = match reauth {
+            MfaSetupReauth::CurrentPassword(current_password) => Some(current_password),
+            MfaSetupReauth::SsoSignInChallenge => None,
+        };
+        if let (Some(current_password), Some(hash)) =
+            (current_password, &initial_user.password_hash)
+        {
             let provided = current_password
                 .filter(|p| !p.is_empty())
                 .ok_or(UserServiceError::CurrentPasswordRequired { user_id })?;
@@ -1830,6 +1896,9 @@ async fn user_with_roles_in<C: sea_orm::ConnectionTrait>(
         roles: roles.into_iter().map(|r| r.into()).collect(),
     })
 }
+
+mod sessions;
+pub use sessions::UserSessionView;
 
 #[cfg(test)]
 mod tests {

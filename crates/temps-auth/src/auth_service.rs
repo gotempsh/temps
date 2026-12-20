@@ -89,6 +89,18 @@ pub enum AuthError {
     MfaRequired { user_id: i32 },
 }
 
+/// See [`AuthService::sso_second_factor_step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SsoSecondFactor {
+    /// The user has a second factor: the sign-in waits for a code from it.
+    Verify,
+    /// `require_mfa_for_admins` applies and the user has none: the sign-in
+    /// waits for an enrolment.
+    Enrol,
+    /// The sign-in completes without a second factor.
+    NotRequired,
+}
+
 /// Whether the caller of [`AuthService::create_session_in_transaction`] has
 /// already verified the user's second factor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,7 +320,8 @@ impl AuthService {
         }
 
         let session_token = self.generate_session_token();
-        let expires_at = Utc::now() + Duration::days(7);
+        let now = Utc::now();
+        let expires_at = now + self.session_lifetime().await;
 
         let new_session = temps_entities::sessions::ActiveModel {
             user_id: Set(user_id),
@@ -317,6 +330,7 @@ impl AuthService {
             // Fully authenticated session, not an MFA challenge.
             mfa_pending: Set(false),
             mfa_pending_origin: Set(issuer.map(str::to_owned)),
+            created_at: Set(Some(now)),
             ..Default::default()
         };
 
@@ -415,10 +429,16 @@ impl AuthService {
     /// sibling subdomain cannot plant one of the same name for the console's
     /// host; see [`crate::auth_cookies`]. The pending-challenge cookie is
     /// cleared at the same time, under both names.
+    ///
+    /// The cookie lives as long as the longest session the instance can be
+    /// configured to issue; the session row's `expires_at`, set from
+    /// `session_lifetime_hours`, is what ends the session.
     pub fn create_session_cookie(&self, session_token: &str, is_https: bool) -> HeaderMap {
         let session_cookie =
             crate::auth_cookies::builder(crate::auth_cookies::SESSION, session_token, is_https)
-                .max_age(cookie::time::Duration::days(7))
+                .max_age(cookie::time::Duration::hours(i64::from(
+                    temps_config::SESSION_LIFETIME_HOURS_MAX,
+                )))
                 .build();
 
         debug!("Setting session cookie (token redacted)");
@@ -549,6 +569,53 @@ impl AuthService {
                 origin
             }
         }))
+    }
+
+    /// The user a pending single sign-on challenge belongs to, when that
+    /// user has no second factor yet: the challenge an SSO sign-in opens for
+    /// an administrator who must enrol before it completes (see
+    /// `oidc_handler::complete_oidc_login`).
+    ///
+    /// Same filters as `verify_mfa_challenge` (token, not expired,
+    /// `mfa_pending`), plus an `oidc:` origin: a password sign-in never opens
+    /// an enrolment challenge, so its challenge cannot start one.
+    pub(crate) async fn sso_enrolment_challenge_user(
+        &self,
+        session_token: &str,
+    ) -> Result<crate::sso_mfa_enrollment::EnrolmentChallenge, sea_orm::DbErr> {
+        use crate::sso_mfa_enrollment::EnrolmentChallenge;
+        let Some(challenge) = temps_entities::sessions::Entity::find()
+            .filter(
+                temps_entities::sessions::Column::SessionToken
+                    .eq(stored_session_token(session_token)),
+            )
+            .filter(temps_entities::sessions::Column::ExpiresAt.gt(Utc::now()))
+            .filter(temps_entities::sessions::Column::MfaPending.eq(true))
+            .one(self.db.as_ref())
+            .await?
+        else {
+            return Ok(EnrolmentChallenge::Missing);
+        };
+        if !challenge
+            .mfa_pending_origin
+            .as_deref()
+            .is_some_and(|origin| origin.starts_with("oidc:"))
+        {
+            return Ok(EnrolmentChallenge::NotSso {
+                user_id: challenge.user_id,
+            });
+        }
+        let Some(user) = temps_entities::users::Entity::find_by_id(challenge.user_id)
+            .filter(temps_entities::users::Column::DeletedAt.is_null())
+            .one(self.db.as_ref())
+            .await?
+        else {
+            return Ok(EnrolmentChallenge::Missing);
+        };
+        if user.mfa_enabled {
+            return Ok(EnrolmentChallenge::AlreadyEnrolled { user_id: user.id });
+        }
+        Ok(EnrolmentChallenge::Ready(Box::new(user)))
     }
 
     // Verifies the MFA code
@@ -1083,11 +1150,10 @@ impl AuthService {
 
         // SOC2 hardening (bherila/temps#32): operators can require MFA
         // enrollment for Admin-role accounts via the `require_mfa_for_admins`
-        // setting. This check only runs in the password-login path -- SSO/OIDC
-        // logins go through `OidcService::resolve_user` +
-        // `oidc_handler::complete_oidc_login`, which never call this method,
-        // so federated logins are unaffected by design (see doc comment on
-        // `AppSettings::require_mfa_for_admins`).
+        // setting. This is the password-login half; SSO/OIDC logins enforce it
+        // in `oidc_handler::complete_oidc_login` through
+        // `sso_second_factor_step`, where the administrator enrols before a
+        // session is issued (see `AppSettings::require_mfa_for_admins`).
         //
         // A settings-lookup failure must never block login for the whole
         // instance (this runs on every successful password login, not just
@@ -1398,6 +1464,22 @@ impl AuthService {
             .map_err(Into::into)
     }
 
+    /// The second-factor step a single sign-on of `user` takes before it
+    /// gets a session: verify the factor the user has, enrol one because
+    /// `require_mfa_for_admins` applies to them, or none.
+    pub(crate) async fn sso_second_factor_step(
+        &self,
+        user: &temps_entities::users::Model,
+    ) -> Result<SsoSecondFactor, UserAuthError> {
+        if user.mfa_enabled {
+            return Ok(SsoSecondFactor::Verify);
+        }
+        if self.requires_mfa_enrollment(user.id).await? {
+            return Ok(SsoSecondFactor::Enrol);
+        }
+        Ok(SsoSecondFactor::NotRequired)
+    }
+
     pub async fn requires_mfa_enrollment(&self, user_id: i32) -> Result<bool, UserAuthError> {
         let settings = self.get_settings().await?;
         if !settings.require_mfa_for_admins {
@@ -1653,6 +1735,20 @@ impl AuthService {
     }
 
     /// Get the application settings
+    /// How long a session issued now lasts (`session_lifetime_hours`). A
+    /// settings read failure falls back to the default rather than failing
+    /// the sign-in, the same contract as the other sign-in settings reads.
+    async fn session_lifetime(&self) -> Duration {
+        let hours = match self.get_settings().await {
+            Ok(settings) => settings.effective_session_lifetime_hours(),
+            Err(error) => {
+                warn!(%error, "Could not read the session lifetime setting; using the default");
+                temps_config::AppSettings::default().effective_session_lifetime_hours()
+            }
+        };
+        Duration::hours(i64::from(hours))
+    }
+
     async fn get_settings(&self) -> Result<temps_config::AppSettings, sea_orm::DbErr> {
         let record = temps_entities::settings::Entity::find_by_id(1)
             .one(self.db.as_ref())
@@ -4004,6 +4100,7 @@ mod tests {
             step_up_expires_at: None,
             mfa_pending_origin: Some("password".to_string()),
             mfa_failed_attempts: 0,
+            created_at: None,
         };
         // Query order: pending challenge, user (locked), challenge re-read
         // under the user lock, guard row (absent). Exec order: guard upsert
