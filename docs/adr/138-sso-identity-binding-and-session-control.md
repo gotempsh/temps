@@ -45,9 +45,14 @@ account in this order:
 4. no account: provisioned when the provider allows it, as before.
 
 Both unique indexes decide a race: two sign-ins claiming the same account or
-the same subject cannot both succeed. The migration copies every existing
-link from `users.oidc_provider_id`/`oidc_subject`, so nobody who signed in
-before has to link again. That pair stays as the identity used last, which
+the same subject cannot both succeed. The migration copies the one link
+`users.oidc_provider_id`/`oidc_subject` kept per account, which is the provider
+it signed in through last: before this table, a sign-in through another
+provider overwrote that pair. An account that also used a second provider has
+no binding there after the upgrade, so its next sign-in through it links again
+by email (step 2). Every provider that existed before the upgrade has
+`confirm_privileged_roles` off (D3), so D2 does not hold that link, and an
+administrator who used both providers keeps signing in through either. That pair stays as the identity used last, which
 provider teardown and the Cloud session re-check read; no decision in D1 does.
 
 A table, not more columns on `users`, because an account can sign in through
