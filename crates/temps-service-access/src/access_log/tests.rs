@@ -87,7 +87,8 @@ fn conversion_keeps_only_named_fields_and_allowlisted_details() {
     assert_eq!(converted.project_id, Some(7));
     assert_eq!(converted.method.as_deref(), Some("POST"));
     assert_eq!(converted.host.as_deref(), Some("api.example.com:443"));
-    assert_eq!(converted.path.as_deref(), Some("/v1/messages"));
+    // Masked by default: only a rule marked `log_path` keeps segments.
+    assert_eq!(converted.path.as_deref(), Some("/*/*"));
     assert_eq!(converted.status, Some(401));
     assert_eq!(converted.duration_ms, Some(37));
     assert!(converted.is_credential_rejection());
@@ -98,7 +99,7 @@ fn a_query_string_never_survives_even_if_the_data_plane_sent_one() {
     let event = proxy_event("proxy.deny", AuditOutcome::Denied)
         .detail("path", "/v1/models?api_key=sk-live-123#frag");
     let converted = AccessEvent::from_audit(&event);
-    assert_eq!(converted.path.as_deref(), Some("/v1/models"));
+    assert_eq!(converted.path.as_deref(), Some("/*/*"));
     assert!(!format!("{converted:?}").contains("sk-live-123"));
 }
 
@@ -141,6 +142,7 @@ fn resolution() -> GrantResolution {
         session_id: Some("session_1".into()),
         vault_id: Some("vault_1".into()),
         sandbox_link: false,
+        logged_path_prefixes: None,
     }
 }
 
@@ -201,6 +203,86 @@ fn an_agent_keys_events_name_its_consumer_without_a_sandbox() {
             .detail("label.api_key_id", bad);
         assert_eq!(AccessEvent::from_audit(&event).api_key_id, None);
     }
+}
+
+#[test]
+fn session_labels_are_taken_only_from_an_agent_binding_of_their_own_consumer() {
+    let agent = |consumer: &str| {
+        AuditEvent::new("node:x", "proxy.deny", AuditOutcome::Denied)
+            .detail("label.api_key_id", "5")
+            .detail("label.consumer_id", consumer)
+            .detail("label.session_id", "session_1")
+            .detail("label.vault_id", "vault_1")
+            .detail("label.project_id", "7")
+    };
+    let trusted = AccessEvent::from_audit(&agent("consumer_api_key_5"));
+    assert_eq!(
+        (
+            trusted.session_id.as_deref(),
+            trusted.vault_id.as_deref(),
+            trusted.project_id
+        ),
+        (Some("session_1"), Some("vault_1"), Some(7))
+    );
+    // Another key's consumer, or labels on a sandbox binding: ignored.
+    let mismatched = AccessEvent::from_audit(&agent("consumer_api_key_6"));
+    assert_eq!(
+        (
+            mismatched.session_id,
+            mismatched.vault_id,
+            mismatched.project_id
+        ),
+        (None, None, None)
+    );
+    let sandbox = AccessEvent::from_audit(
+        &proxy_event("proxy.deny", AuditOutcome::Denied)
+            .detail("label.consumer_id", "consumer_sandbox_42")
+            .detail("label.vault_id", "vault_1"),
+    );
+    assert_eq!(sandbox.vault_id, None);
+    // And only in the shape Temps writes them.
+    let garbage = AccessEvent::from_audit(
+        &agent("consumer_api_key_5")
+            .detail("label.session_id", "not-a-session")
+            .detail("label.vault_id", "x".repeat(200)),
+    );
+    assert_eq!((garbage.session_id, garbage.vault_id), (None, None));
+}
+
+/// A refusal that matched no rule still counts toward its consumer's
+/// denied-requests alarm, and is stored with the vault it came through.
+#[test]
+fn an_agent_refusal_that_matched_no_rule_counts_for_its_consumer() {
+    let start = Utc::now();
+    let mut window = AlertWindow::new(start);
+    let refused = StoredEvent::resolve(
+        AccessEvent::from_audit(
+            &AuditEvent::new("node:x", "proxy.deny", AuditOutcome::Denied)
+                .detail("label.api_key_id", "5")
+                .detail("label.consumer_id", "consumer_api_key_5")
+                .detail("label.session_id", "session_1")
+                .detail("label.vault_id", "vault_1"),
+        ),
+        &HashMap::new(),
+    );
+    assert_eq!(refused.consumer_id.as_deref(), Some("consumer_api_key_5"));
+    assert_eq!(refused.vault_id.as_deref(), Some("vault_1"));
+    assert_eq!(refused.session_id.as_deref(), Some("session_1"));
+    let mut fired = Vec::new();
+    for _ in 0..DENIED_THRESHOLD {
+        fired.extend(window.observe(&refused, start));
+    }
+    assert_eq!(
+        fires(&fired),
+        [(VaultAlarm::AccessDenied, DENIED_THRESHOLD)]
+    );
+    let AlertAction::Fire(fire) = &fired[0] else {
+        panic!("expected a fire")
+    };
+    assert_eq!(
+        fire.request().metadata.unwrap()["consumer_id"],
+        "consumer_api_key_5"
+    );
 }
 
 fn stored(event: AuditEvent) -> StoredEvent {
@@ -1161,7 +1243,8 @@ async fn the_writer_stores_resolved_secret_free_rows_once_and_records_gaps() {
     assert_eq!(inject_row.grant_id, Some(grant_of_rule()));
     assert_eq!(inject_row.service_id.as_deref(), Some("svc_model"));
     assert_eq!(inject_row.vault_id.as_deref(), Some("vault_1"));
-    assert_eq!(inject_row.path.as_deref(), Some("/v1/*/messages"));
+    // The rule is not marked `log_path`: every segment is masked.
+    assert_eq!(inject_row.path.as_deref(), Some("/*/*/*"));
     assert!(
         !format!("{rows:?}").contains(secret),
         "no stored field carries the secret"
@@ -1174,7 +1257,7 @@ async fn the_writer_stores_resolved_secret_free_rows_once_and_records_gaps() {
         Some("consumer_sandbox_42")
     );
     assert_eq!(refused_row.vault_id, None);
-    assert_eq!(refused_row.detail["reason"], "no rule allows POST /admin");
+    assert_eq!(refused_row.detail["reason"], "no rule allows POST /*");
 
     // Nothing anywhere in the table carries the header, query or secret.
     let everything = db
@@ -1230,9 +1313,14 @@ async fn agent_requests_are_logged_under_the_keys_consumer() {
         .target(format!("rule:{RULE}"))
         .detail("label.api_key_id", "5")
         .detail("scope", "temps:project:7");
+    // A refusal that matched no rule names no grant: the binding's trusted
+    // labels say which session and vault it came through.
     let mut refused = AuditEvent::new("node:x", "proxy.deny", AuditOutcome::Denied)
         .detail("label.api_key_id", "5")
-        .detail("scope", "temps:project:7");
+        .detail("label.consumer_id", "consumer_api_key_5")
+        .detail("label.session_id", "session_1")
+        .detail("label.vault_id", "vault_1")
+        .detail("label.project_id", "7");
     refused.at = inject.at + Duration::milliseconds(5);
     writer
         .flush(&mut vec![
@@ -1248,6 +1336,51 @@ async fn agent_requests_are_logged_under_the_keys_consumer() {
     assert_eq!(rows[0].vault_id.as_deref(), Some("vault_1"));
     assert_eq!(rows[0].service_id.as_deref(), Some("svc_model"));
     assert_eq!(rows[1].consumer_id.as_deref(), Some("consumer_api_key_5"));
+    assert_eq!(rows[1].grant_id, None);
+    assert_eq!(rows[1].session_id.as_deref(), Some("session_1"));
+    assert_eq!(rows[1].vault_id.as_deref(), Some("vault_1"));
+    test.cleanup().await;
+}
+
+/// A rule marked `log_path` stores its own literal segments, and still
+/// masks whatever the request added past them.
+#[tokio::test]
+async fn a_rule_marked_log_path_stores_only_its_literal_segments() {
+    let Some(mut test) = database().await else {
+        return;
+    };
+    let db = test.connection_arc();
+    seed(db.as_ref()).await;
+    db.execute_unprepared(&format!(
+        "UPDATE access_grants SET policy_snapshot = '{{\"log_path\":true,\"path_prefixes\":[\"/v1\"]}}' \
+         WHERE id = '{}'",
+        grant_of_rule()
+    ))
+    .await
+    .unwrap();
+    let (mut writer, _dropped, _alarms) = writer(db.clone());
+    let secret = "abcdefghijkl";
+    let mut logged = brokered("proxy.inject").detail("path", format!("/v1/{secret}/messages"));
+    let mut outside = brokered("proxy.inject").detail("path", format!("/hooks/{secret}"));
+    outside.at = logged.at + Duration::milliseconds(5);
+    logged.at -= Duration::milliseconds(5);
+    writer
+        .flush(&mut vec![
+            AccessEvent::from_audit(&logged),
+            AccessEvent::from_audit(&outside),
+        ])
+        .await;
+    let rows = stored_rows(db.as_ref()).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].path.as_deref(), Some("/v1/*/*"));
+    assert_eq!(
+        rows[0].grant_id,
+        Some(grant_of_rule()),
+        "the rule is stored"
+    );
+    // Not under the rule's prefix: masked as any other path.
+    assert_eq!(rows[1].path.as_deref(), Some("/*/*"));
+    assert!(!format!("{rows:?}").contains(secret), "{rows:?}");
     test.cleanup().await;
 }
 

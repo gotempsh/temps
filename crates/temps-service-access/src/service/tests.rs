@@ -50,6 +50,7 @@ fn policy() -> SandboxAccessPolicy {
         path_prefixes: vec!["/v1".into()],
         methods: vec![AccessMethod::Get],
         delivery: None,
+        log_path: false,
     }
 }
 fn row() -> services::Model {

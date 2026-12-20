@@ -26,15 +26,45 @@ pub const SANDBOX_LABEL: &str = "sandbox_id";
 pub const AGENT_KEY_LABEL: &str = "api_key_id";
 pub const RUNTIME_LABEL: &str = "runtime_id";
 
-fn binding_labels(target: &BindingTarget) -> BTreeMap<String, String> {
+/// The access session an agent binding serves, read from the session row
+/// when the binding is planned, never from anything the agent sends. The
+/// data plane copies them into every event as `label.<key>`, so a refusal
+/// that matched no rule (and so names no grant) is still stored with its
+/// consumer, session, vault and project (ADR-132 §5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionLabels {
+    pub consumer_id: String,
+    pub session_id: String,
+    pub vault_id: String,
+    pub project_id: Option<i32>,
+}
+
+pub const CONSUMER_LABEL: &str = "consumer_id";
+pub const SESSION_LABEL: &str = "session_id";
+pub const VAULT_LABEL: &str = "vault_id";
+pub const PROJECT_LABEL: &str = "project_id";
+
+fn binding_labels(
+    target: &BindingTarget,
+    session: Option<&SessionLabels>,
+) -> BTreeMap<String, String> {
     let consumer = match target.consumer {
         BindingConsumer::Sandbox(id) => (SANDBOX_LABEL.to_owned(), id.to_string()),
         BindingConsumer::ApiKey(id) => (AGENT_KEY_LABEL.to_owned(), id.to_string()),
     };
-    BTreeMap::from([
+    let mut labels = BTreeMap::from([
         consumer,
         (RUNTIME_LABEL.to_owned(), target.incarnation_id.to_string()),
-    ])
+    ]);
+    if let Some(session) = session {
+        labels.insert(CONSUMER_LABEL.to_owned(), session.consumer_id.clone());
+        labels.insert(SESSION_LABEL.to_owned(), session.session_id.clone());
+        labels.insert(VAULT_LABEL.to_owned(), session.vault_id.clone());
+        if let Some(project_id) = session.project_id {
+            labels.insert(PROJECT_LABEL.to_owned(), project_id.to_string());
+        }
+    }
+    labels
 }
 
 impl PreparedBinding {
@@ -42,6 +72,17 @@ impl PreparedBinding {
         requests: Vec<PrepareSession>,
         version: u64,
         now: DateTime<Utc>,
+    ) -> Result<Self, PreparationError> {
+        Self::prepare_labelled(requests, version, now, None)
+    }
+
+    /// [`Self::prepare`] for a binding that serves one access session, whose
+    /// labels it carries.
+    pub fn prepare_labelled(
+        requests: Vec<PrepareSession>,
+        version: u64,
+        now: DateTime<Utc>,
+        session: Option<&SessionLabels>,
     ) -> Result<Self, PreparationError> {
         let invalid = |reason| PreparationError::Invalid {
             grant_id: "binding".into(),
@@ -91,7 +132,7 @@ impl PreparedBinding {
             rules,
             ttl,
             None,
-            binding_labels(&target),
+            binding_labels(&target, session),
             now,
             86400,
         )

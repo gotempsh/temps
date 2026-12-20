@@ -110,6 +110,7 @@ async fn session_route(projectless: bool, removal: &str) {
                         path_prefixes: vec!["/v1".into()],
                         methods: vec![AccessMethod::Get],
                         delivery: None,
+                        log_path: false,
                     },
                     max_ttl_seconds: 900,
                     enabled: true,

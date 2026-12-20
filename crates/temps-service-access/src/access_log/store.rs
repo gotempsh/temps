@@ -14,7 +14,10 @@ use uuid::Uuid;
 
 use super::{
     error::AccessLogError,
-    event::{api_key_consumer_id, sandbox_consumer_id, AccessEvent, DROPPED_ACTION},
+    event::{
+        api_key_consumer_id, path_with_rule_literals, sandbox_consumer_id, AccessEvent,
+        DROPPED_ACTION,
+    },
     resolve::GrantResolution,
 };
 
@@ -41,6 +44,18 @@ impl StoredEvent {
     pub fn resolve(event: AccessEvent, grants: &HashMap<String, GrantResolution>) -> Self {
         let grant = event.grant_id.as_ref().and_then(|id| grants.get(id));
         let sandbox_id = grant.map_or(event.sandbox_id, |g| g.sandbox_id);
+        let mut event = event;
+        // A rule marked `log_path` keeps its own literal segments; every
+        // other path stays fully masked. The raw path goes no further.
+        if let (Some(prefixes), Some(raw)) = (
+            grant.and_then(|g| g.logged_path_prefixes.as_deref()),
+            event.raw_path.as_ref(),
+        ) {
+            if let Some(path) = path_with_rule_literals(raw.as_str(), prefixes) {
+                event.path = Some(path);
+            }
+        }
+        event.raw_path = None;
         let consumer_id = match grant {
             Some(grant) => grant.consumer_id.clone(),
             None => event
@@ -52,10 +67,10 @@ impl StoredEvent {
             consumer_id,
             project_id: grant.map_or(event.project_id, |g| g.project_id),
             sandbox_id,
-            session_id: grant.and_then(|g| g.session_id.clone()),
+            session_id: grant.map_or_else(|| event.session_id.clone(), |g| g.session_id.clone()),
             service_id: grant.map(|g| g.service_id.clone()),
             service_name: grant.and_then(|g| g.service_name.clone()),
-            vault_id: grant.and_then(|g| g.vault_id.clone()),
+            vault_id: grant.map_or_else(|| event.vault_id.clone(), |g| g.vault_id.clone()),
             sandbox_link: grant.is_some_and(|g| g.sandbox_link),
             event,
         }

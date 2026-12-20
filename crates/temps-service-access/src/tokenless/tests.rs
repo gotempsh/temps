@@ -12,6 +12,7 @@ fn policy(prefix: &str) -> SandboxAccessPolicy {
         path_prefixes: vec![prefix.into()],
         methods: vec![AccessMethod::Get],
         delivery: None,
+        log_path: false,
     }
 }
 
@@ -356,4 +357,27 @@ fn binding_claims_name_the_sandbox_and_its_runtime_for_the_access_log() {
         labels.get(RUNTIME_LABEL),
         Some(&agent.target.incarnation_id.to_string())
     );
+
+    // A binding planned from an agent session also names the session's
+    // consumer, session, vault and project, so a refusal that matched no
+    // rule is still logged against them.
+    let session = SessionLabels {
+        consumer_id: "consumer_api_key_7".into(),
+        session_id: "session_1".into(),
+        vault_id: "vault_1".into(),
+        project_id: Some(9),
+    };
+    let plan =
+        PreparedBinding::prepare_labelled(vec![agent.clone()], 1, now, Some(&session)).unwrap();
+    let labels = &plan.claims().labels;
+    for (key, value) in [
+        (AGENT_KEY_LABEL, "7"),
+        (CONSUMER_LABEL, "consumer_api_key_7"),
+        (SESSION_LABEL, "session_1"),
+        (VAULT_LABEL, "vault_1"),
+        (PROJECT_LABEL, "9"),
+    ] {
+        assert_eq!(labels.get(key).map(String::as_str), Some(value), "{key}");
+    }
+    assert_eq!(labels.len(), 6);
 }

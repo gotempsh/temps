@@ -136,6 +136,7 @@ async fn fixture(name: &str) -> Option<Fixture> {
                         methods: vec![AccessMethod::Get],
                         github_repository: None,
                         delivery: None,
+                        log_path: false,
                     },
                     max_ttl_seconds: 900,
                     enabled: true,
@@ -743,6 +744,7 @@ async fn an_agent_key_does_not_block_a_vault_holding_a_github_service() {
             protocol: crate::types::GithubAccessProtocol::Api,
         }),
         delivery: None,
+        log_path: false,
     };
     f.db.execute(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,

@@ -60,6 +60,7 @@ fn input(node: Uuid, incarnation: Uuid, origins: &[&str]) -> AuthorizedBinding {
                     path_prefixes: vec!["/v1".into()],
                     methods: vec![AccessMethod::Get],
                     delivery: None,
+                    log_path: false,
                 }
             },
             expires_at: now + chrono::Duration::seconds(30 + index as i64),
@@ -513,6 +514,7 @@ fn issuance_accepts_basic_passwords_that_a_bearer_token_may_not_hold() {
                     format: crate::types::CredentialFormat::Basic,
                     headers: vec![],
                 }),
+                log_path: false,
             },
             expires_at: Utc::now() + chrono::Duration::seconds(30),
             max_ttl_seconds: 60,
@@ -749,6 +751,7 @@ async fn credential_formats_and_fixed_headers_are_sealed_and_stripped_from_the_s
                 path_prefixes: vec!["/v1".into()],
                 methods: vec![AccessMethod::Get],
                 delivery: Some(delivery.clone()),
+                log_path: false,
             },
             expires_at: now + chrono::Duration::seconds(30 + index as i64),
             max_ttl_seconds: 60,

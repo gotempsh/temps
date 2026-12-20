@@ -6,7 +6,8 @@
 //! fresh consent and resolve the current node/incarnation before calling it.
 mod binding;
 pub use binding::{
-    PreparedBinding, AGENT_KEY_LABEL, MAX_BINDING_GRANTS, RUNTIME_LABEL, SANDBOX_LABEL,
+    PreparedBinding, SessionLabels, AGENT_KEY_LABEL, CONSUMER_LABEL, MAX_BINDING_GRANTS,
+    PROJECT_LABEL, RUNTIME_LABEL, SANDBOX_LABEL, SESSION_LABEL, VAULT_LABEL,
 };
 mod policy;
 pub use policy::compile_policy;

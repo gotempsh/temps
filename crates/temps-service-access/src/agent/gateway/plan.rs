@@ -19,7 +19,8 @@ use zeroize::Zeroizing;
 
 use crate::authority::AuthorizedBinding;
 use crate::tokenless::{
-    BindingConsumer, BindingTarget, PrepareSession, PreparedBinding, MAX_BINDING_GRANTS,
+    BindingConsumer, BindingTarget, PrepareSession, PreparedBinding, SessionLabels,
+    MAX_BINDING_GRANTS,
 };
 use crate::types::SandboxAccessPolicy;
 
@@ -27,6 +28,8 @@ use crate::types::SandboxAccessPolicy;
 #[derive(Debug, FromQueryResult)]
 pub(super) struct AgentGrantRow {
     pub session_id: String,
+    pub vault_id: String,
+    pub consumer_id: String,
     pub project_id: Option<i32>,
     pub token_hash: String,
     pub api_key_id: i32,
@@ -46,7 +49,8 @@ pub(super) struct AgentGrantRow {
 /// current version. Sessions are taken oldest first, so a session admitted
 /// before the proxy filled up keeps its place.
 const LIVE_AGENT_GRANTS: &str = r#"
-SELECT s.id AS session_id, s.project_id, s.agent_token_hash AS token_hash, k.id AS api_key_id,
+SELECT s.id AS session_id, s.vault_id, s.access_consumer_id AS consumer_id, s.project_id,
+       s.agent_token_hash AS token_hash, k.id AS api_key_id,
        g.id AS grant_id, g.service_id, g.service_version, rev.policy, svc.max_ttl_seconds,
        g.expires_at, svc.credential_encrypted
 FROM access_sessions s
@@ -181,6 +185,12 @@ fn prepare_session(
         return Ok(None);
     };
     let token_hash = first.token_hash.clone();
+    let labels = SessionLabels {
+        consumer_id: first.consumer_id.clone(),
+        session_id: session_id.to_owned(),
+        vault_id: first.vault_id.clone(),
+        project_id: first.project_id,
+    };
     let target = BindingTarget {
         project_id: first.project_id,
         consumer: BindingConsumer::ApiKey(first.api_key_id),
@@ -217,7 +227,7 @@ fn prepare_session(
             max_ttl_seconds: grant.max_ttl_seconds,
         });
     }
-    let plan = PreparedBinding::prepare(requests, version, now)
+    let plan = PreparedBinding::prepare_labelled(requests, version, now, Some(&labels))
         .map_err(|_| "grants cannot be prepared for the data plane")?;
     Ok(Some(PlannedSession {
         session_id: session_id.to_owned(),

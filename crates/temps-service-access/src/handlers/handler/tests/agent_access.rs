@@ -276,6 +276,7 @@ async fn an_administrator_issues_a_key_that_starts_and_ends_sessions() {
                     methods: vec![AccessMethod::Post],
                     github_repository: None,
                     delivery: None,
+                    log_path: false,
                 },
                 max_ttl_seconds: 900,
                 enabled: true,

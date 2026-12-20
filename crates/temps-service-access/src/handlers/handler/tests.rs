@@ -473,6 +473,7 @@ fn policy() -> SandboxAccessPolicy {
         path_prefixes: vec!["/v1".into()],
         methods: vec![AccessMethod::Get],
         delivery: None,
+        log_path: false,
     }
 }
 fn row() -> services::Model {
@@ -1010,6 +1011,7 @@ async fn postgres_approval_route_is_fresh_scoped_idempotent_and_audited() {
                     path_prefixes: vec!["/user".into()],
                     methods: vec![AccessMethod::Get],
                     delivery: None,
+                    log_path: false,
                 },
                 max_ttl_seconds: 900,
                 enabled: true,
@@ -1508,8 +1510,15 @@ async fn general_management_http_contracts_mask_secrets_and_audit_resource_ids()
     definition.as_object_mut().unwrap().remove("vault_id");
     definition["expected_version"] = serde_json::json!(1);
     definition["name"] = serde_json::json!("Updated API");
+    // Turning path logging on is a policy change, saved and audited.
+    definition["policy"]["log_path"] = serde_json::json!(true);
     let updated = call(&state, "PUT", &service_path, definition, StatusCode::OK).await;
     assert_eq!(updated["version"], 2);
+    assert_eq!(updated["policy"]["log_path"], true);
+    assert!(
+        service["policy"].get("log_path").is_none(),
+        "off by default"
+    );
     assert_eq!(updated["project_id"], 9917);
     let detail = call(
         &state,
@@ -1598,12 +1607,16 @@ async fn general_management_http_contracts_mask_secrets_and_audit_resource_ids()
         assert!(events
             .iter()
             .all(|event| !event.contains("fixture-bearer-secret")));
-        for (operation, version) in [("CREATE_ACCESS_SERVICE", 1), ("UPDATE_ACCESS_SERVICE", 2)] {
+        for (operation, version, log_path) in [
+            ("CREATE_ACCESS_SERVICE", 1, false),
+            ("UPDATE_ACCESS_SERVICE", 2, true),
+        ] {
             assert!(events
                 .iter()
                 .map(|event| serde_json::from_str::<serde_json::Value>(event).unwrap())
                 .any(|event| event["operation"] == operation
-                    && event["service_scope_key"] == format!("{service_id}:{version}")));
+                    && event["service_scope_key"] == format!("{service_id}:{version}")
+                    && event["log_path"] == log_path));
         }
     }
     drop(state);
