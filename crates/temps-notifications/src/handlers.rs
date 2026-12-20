@@ -209,8 +209,8 @@ async fn run_to_completion<T: Send + 'static>(
         ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
             .title("Notification Channel Change Did Not Complete")
             .detail(format!(
-                "The {operation} for ID {id} did not complete: {join_error}. \
-                 Check the notification providers and routes, then retry."
+                "The {operation} for ID {id} did not complete. Check the \
+                 notification providers and routes, then retry."
             ))
             .value("id", id)
             .build()
@@ -3241,7 +3241,7 @@ mod tests {
     }
 
     /// A channel change whose task panics answers a 500 naming the change
-    /// and the record, rather than being swallowed.
+    /// and the record, rather than being swallowed, without the panic message.
     #[tokio::test]
     async fn a_channel_change_that_panics_is_a_500_naming_it() {
         let problem = run_to_completion::<()>("notification route deletion", 9, async {
@@ -3255,6 +3255,8 @@ mod tests {
             detail.contains("notification route deletion for ID 9"),
             "{detail}"
         );
+        // The panic message is logged, never sent to the client.
+        assert!(!detail.contains("boom"), "{detail}");
     }
 
     async fn test_endpoint_response(db: MockDatabase) -> (StatusCode, serde_json::Value) {
