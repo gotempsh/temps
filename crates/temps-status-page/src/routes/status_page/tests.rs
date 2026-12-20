@@ -1221,9 +1221,20 @@ async fn project_key_reads_only_its_own_projects_uptime_monitors() {
         format!("/monitors/{}", fx.monitor_id),
         format!("/incidents/{}", fx.incident_id),
         format!("/incidents/{}/updates", fx.incident_id),
+        format!("/projects/{}/incidents/bucketed", fx.project_id),
     ] {
         let (status, body) = send_as(&fx, own.clone(), "GET", uri.clone()).await;
         assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    }
+    // The monitor history reads answer for the key's own monitor.
+    for uri in [
+        format!("/monitors/{}/current-status", fx.monitor_id),
+        format!("/monitors/{}/uptime", fx.monitor_id),
+        format!("/monitors/{}/bucketed", fx.monitor_id),
+    ] {
+        let (status, body) = send_as(&fx, own.clone(), "GET", uri.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(body["monitor_id"], fx.monitor_id, "{uri}: {body}");
     }
 
     // The path names another project: the key scope refuses it.
@@ -1280,6 +1291,45 @@ async fn project_key_reads_only_its_own_projects_uptime_monitors() {
             "{method} {uri}"
         );
     }
+}
+
+/// Incident buckets answer once an incident in them is resolved: the
+/// average resolution time is a NUMERIC in Postgres and was decoded as a
+/// float, so any resolved incident turned the read into a 500.
+#[tokio::test]
+async fn incident_buckets_answer_with_a_resolved_incident() {
+    let fx = build_fixture(|_| None).await;
+    fx.app_state
+        .status_page_service
+        .incident_service()
+        .update_incident_status(
+            fx.incident_id,
+            UpdateIncidentStatusRequest {
+                status: "resolved".to_string(),
+                message: "Fixed".to_string(),
+                is_public: false,
+            },
+        )
+        .await
+        .expect("resolve the incident");
+    let (status, body) = send_as(
+        &fx,
+        reader_key_scoped_to(fx.project_id, None),
+        "GET",
+        format!("/projects/{}/incidents/bucketed", fx.project_id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let buckets = body["buckets"].as_array().expect("a list of buckets");
+    let resolved: Vec<&serde_json::Value> = buckets
+        .iter()
+        .filter(|bucket| bucket["resolved_incidents"] == 1)
+        .collect();
+    assert_eq!(resolved.len(), 1, "{body}");
+    assert!(
+        resolved[0]["avg_resolution_time_minutes"].is_f64(),
+        "{body}"
+    );
 }
 
 /// #2489: with a neighbour project in the same database, a project key's
