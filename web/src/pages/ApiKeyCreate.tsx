@@ -345,8 +345,8 @@ function ApiKeyCreateForm({
         : networks.error !== null
           ? 'Fix the allowed networks'
           : needsAcknowledgement && !isAcknowledged
-          ? 'Confirm you have reviewed the high-risk access above'
-          : undefined
+            ? 'Confirm you have reviewed the high-risk access above'
+            : undefined
 
   const handleSubmit = () => {
     if (!canCreate || isSubmittingRef.current || !access) return

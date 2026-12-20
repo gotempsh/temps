@@ -11,8 +11,7 @@
 /** The server refuses a longer list. */
 export const MAX_ALLOWED_NETWORKS = 32
 
-const IPV4 =
-  /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/
+const IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/
 
 function isIpv6(address: string): boolean {
   if (!/^[0-9a-fA-F:.]+$/.test(address) || !address.includes(':')) return false

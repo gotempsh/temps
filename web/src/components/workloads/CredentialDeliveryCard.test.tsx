@@ -123,7 +123,10 @@ test('a failed load offers a retry and no control', async () => {
   const api = mockApi({
     [`GET ${ROUTE}`]: () =>
       jsonResponse(
-        { title: 'Environment Not Found', detail: 'Environment 11 was not found in project 7' },
+        {
+          title: 'Environment Not Found',
+          detail: 'Environment 11 was not found in project 7',
+        },
         404
       ),
   })
