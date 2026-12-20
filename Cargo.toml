@@ -482,9 +482,9 @@ woothee = "0.13.0"
 testcontainers =  "0.28.0"
 
 # Centralised from per-crate pins (P1.7). Keep them here, not in member crates.
-autopack-core = { git = "https://github.com/gotempsh/autopack", tag = "v0.1.6" }
-autopack-dockerfile = { git = "https://github.com/gotempsh/autopack", tag = "v0.1.6" }
-autopack-providers = { git = "https://github.com/gotempsh/autopack", tag = "v0.1.6" }
+autopack-core = { git = "https://github.com/gotempsh/autopack", tag = "v0.1.7" }
+autopack-dockerfile = { git = "https://github.com/gotempsh/autopack", tag = "v0.1.7" }
+autopack-providers = { git = "https://github.com/gotempsh/autopack", tag = "v0.1.7" }
 aws-credential-types = "1.2"
 aws-sdk-sesv2 = { version = "1", default-features = false, features = ["sigv4a", "default-https-client", "rt-tokio"] }
 # SES v1: receipt rules and rule sets (inbound mail) exist only in the v1 API.
@@ -503,7 +503,7 @@ bson = "3.1"
 chrono-tz = "0.10"
 colored = "3.1"
 crc32fast = "1.4"
-croner = "=5.0.1"
+croner = "=5.0.2"
 crossbeam-queue = "0.3"
 csv = "1.3"
 dashmap = "6"
@@ -540,7 +540,7 @@ md5 = "0.8"
 memchr = "2.7"
 # Media-type parsing, the same crate and rules axum's `Json` uses (`json_body_guard`).
 mime = "0.3.17"
-microsandbox = { version = "=0.8.4", default-features = false, features = ["local", "net"] }
+microsandbox = { version = "=0.8.5", default-features = false, features = ["local", "net"] }
 mime_guess = "2.0"
 mockall = "0.15"
 mockito = "1.5"

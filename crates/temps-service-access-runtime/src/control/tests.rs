@@ -68,6 +68,31 @@ async fn unconfigured_worker_refuses_binding_without_starting_a_proxy() {
 }
 
 #[tokio::test]
+async fn an_audit_slot_learns_the_proxys_dropped_events_once_it_starts() {
+    let slot = Arc::new(AuditSlot::default());
+    let control = WorkerControl::with_audit_slot(Arc::clone(&slot));
+    assert_eq!(slot.upstream_dropped(), 0, "no proxy yet");
+    control.configure(authority(&control)).await.unwrap();
+    let plane = control
+        .initialized
+        .get()
+        .unwrap()
+        .proxy
+        .plane
+        .as_ref()
+        .unwrap()
+        .metrics();
+    plane
+        .audit_dropped_total
+        .fetch_add(3, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(slot.upstream_dropped(), 3);
+    assert!(
+        !slot.count_upstream_drops(Arc::new(|| 99)),
+        "the running proxy stays the source"
+    );
+}
+
+#[tokio::test]
 async fn registration_is_idempotent_but_cannot_replace_authority_or_node() {
     let control = control();
     let registration = authority(&control);

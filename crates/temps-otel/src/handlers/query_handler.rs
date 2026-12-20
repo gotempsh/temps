@@ -192,6 +192,7 @@ pub struct SpanStatsResponse {
 #[derive(Debug, Deserialize)]
 pub struct LogQueryParams {
     pub project_id: i32,
+    pub environment_id: Option<i32>,
     pub severity: Option<String>,
     pub service_name: Option<String>,
     pub search: Option<String>,
@@ -1227,6 +1228,7 @@ pub async fn get_trace(
     path = "/otel/logs",
     params(
         ("project_id" = i32, Query, description = "Project ID"),
+        ("environment_id" = Option<i32>, Query, description = "Only this environment's logs: by the log's deployment, or for a log with no deployment (an External project) by its deployment.environment resource attribute matching the environment's name or slug, ignoring case; also the outbound connections the platform records for the environment"),
         ("severity" = Option<String>, Query, description = "Filter by severity (TRACE, DEBUG, INFO, WARN, ERROR, FATAL)"),
         ("service_name" = Option<String>, Query, description = "Filter by service name"),
         ("search" = Option<String>, Query, description = "Full-text search in log body (ILIKE)"),
@@ -1320,6 +1322,7 @@ pub async fn query_logs(
         // A request never lifts the project: the store applies both.
         workload_in_any_project: false,
         project_id: params.project_id,
+        environment_id: params.environment_id,
         attribute_filter,
         severity,
         service_name: params.service_name,

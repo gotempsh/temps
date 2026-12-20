@@ -12,6 +12,7 @@ authors.workspace = true
 [dependencies]
 temps-git = { path = "../temps-git" }
 temps-core = { path = "../temps-core" }
+temps-alarms = { path = "../temps-alarms" }
 temps-authz = { path = "../temps-authz" }
 temps-entities = { path = "../temps-entities" }
 temps-sandbox-providers = { path = "../temps-sandbox-providers" }

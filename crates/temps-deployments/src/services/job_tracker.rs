@@ -318,6 +318,59 @@ impl JobTracker for DeploymentJobTracker {
     }
 }
 
+/// Deployment states in which no job of the deployment will ever run.
+/// A running deployment is not among them: its executor still runs its
+/// `Pending` rows, so closing them would cut its workflow short.
+const ENDED_DEPLOYMENT_STATES: [&str; 3] = ["cancelled", "failed", "stopped"];
+
+/// Close the job rows still `Pending` of a deployment that has ended without
+/// running them (cancelled while it was being planned, denied admission),
+/// recording `reason` on each. Nothing else will close them, and the stages
+/// view polls a `Pending` row until it ends. The deployment's state is
+/// checked in the same statement, so the rows of a deployment that is (or
+/// becomes) running are never touched. Returns how many rows were closed.
+pub(crate) async fn close_pending_jobs_of_ended_deployment(
+    db: &DbConnection,
+    deployment_id: i32,
+    reason: &str,
+) -> Result<u64, sea_orm::DbErr> {
+    use sea_orm::sea_query::{Expr, Query};
+    use temps_entities::deployments;
+
+    let ended = Query::select()
+        .column(deployments::Column::Id)
+        .from(deployments::Entity)
+        .and_where(deployments::Column::Id.eq(deployment_id))
+        .and_where(deployments::Column::State.is_in(ENDED_DEPLOYMENT_STATES))
+        .to_owned();
+    let closed = deployment_jobs::Entity::update_many()
+        .col_expr(
+            deployment_jobs::Column::Status,
+            Expr::value(EntityJobStatus::Cancelled),
+        )
+        .col_expr(
+            deployment_jobs::Column::ErrorMessage,
+            Expr::value(reason.to_string()),
+        )
+        .col_expr(
+            deployment_jobs::Column::FinishedAt,
+            Expr::value(chrono::Utc::now()),
+        )
+        .filter(deployment_jobs::Column::DeploymentId.eq(deployment_id))
+        .filter(deployment_jobs::Column::Status.eq(EntityJobStatus::Pending))
+        .filter(deployment_jobs::Column::DeploymentId.in_subquery(ended))
+        .exec(db)
+        .await?
+        .rows_affected;
+    if closed > 0 {
+        debug!(
+            deployment_id,
+            closed, reason, "Closed the pending jobs of a deployment that ended without them"
+        );
+    }
+    Ok(closed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

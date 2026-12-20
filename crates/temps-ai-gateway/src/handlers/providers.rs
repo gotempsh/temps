@@ -158,6 +158,18 @@ impl From<AiGatewayError> for Problem {
                 .with_title("AI Gateway Budget Held")
                 .with_detail(error.to_string())
                 .with_retry_after(retry_after_secs),
+            AiGatewayError::UsageUnrecorded {
+                retry_after_secs, ..
+            } => problemdetails::new(StatusCode::SERVICE_UNAVAILABLE)
+                .with_title("AI Gateway Usage Not Yet Recorded")
+                .with_detail(error.to_string())
+                .with_retry_after(retry_after_secs),
+            AiGatewayError::LimitsUnavailable {
+                retry_after_secs, ..
+            } => problemdetails::new(StatusCode::SERVICE_UNAVAILABLE)
+                .with_title("AI Gateway Limits Unavailable")
+                .with_detail(error.to_string())
+                .with_retry_after(retry_after_secs),
             AiGatewayError::ProjectNotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Project Not Found")
                 .with_detail(error.to_string()),

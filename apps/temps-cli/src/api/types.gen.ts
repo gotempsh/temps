@@ -2569,6 +2569,139 @@ export type AnswerCount = {
 export type AnswerValue = string | number | Array<string>;
 
 /**
+ * A 401 or 403 from the Messages routes, which comes in either of two
+ * shapes. Temps refusing the credential or its permission answers with RFC
+ * 7807 Problem Details (`application/problem+json`). The model policy
+ * refusing a model the request names, or Anthropic refusing a caller's own
+ * key, answers in Anthropic's error shape (`application/json`).
+ */
+export type AnthropicAccessError = AnthropicErrorResponse | ProblemDetails;
+
+/**
+ * Request body of `POST /ai/v1/messages/count_tokens`.
+ */
+export type AnthropicCountTokensRequest = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Claude model whose tokenizer counts the request.
+     */
+    model: string;
+};
+
+export type AnthropicError = {
+    message: string;
+    /**
+     * `invalid_request_error`, `authentication_error`, `permission_error`,
+     * `not_found_error`, `request_too_large`, `rate_limit_error`,
+     * `api_error`, `timeout_error` or `overloaded_error`.
+     */
+    type: string;
+};
+
+/**
+ * An error in Anthropic's shape, which Anthropic's SDKs read. Errors from
+ * Anthropic are forwarded as they came; the gateway's own (limits, routing,
+ * validation) use the same shape.
+ */
+export type AnthropicErrorResponse = {
+    error: AnthropicError;
+    /**
+     * Always `error`
+     */
+    type: string;
+};
+
+/**
+ * A message as returned by Anthropic.
+ */
+export type AnthropicMessage = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Text, `thinking`, `redacted_thinking`, `tool_use` and server tool
+     * result blocks, exactly as Anthropic returned them.
+     */
+    content: Array<{
+        [key: string]: unknown;
+    }>;
+    id: string;
+    model: string;
+    /**
+     * Always `assistant`
+     */
+    role: string;
+    /**
+     * `end_turn`, `max_tokens`, `tool_use`, `pause_turn`, `refusal`, …
+     */
+    stop_reason?: string | null;
+    /**
+     * Always `message`
+     */
+    type: string;
+    usage: AnthropicMessageUsage;
+};
+
+/**
+ * Token usage of a message, as Anthropic reports it.
+ */
+export type AnthropicMessageUsage = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Input tokens written to the prompt cache.
+     */
+    cache_creation_input_tokens?: number | null;
+    /**
+     * Input tokens read from the prompt cache.
+     */
+    cache_read_input_tokens?: number | null;
+    /**
+     * Input tokens neither read from nor written to the prompt cache.
+     */
+    input_tokens?: number;
+    output_tokens?: number;
+};
+
+/**
+ * Request body of `POST /ai/v1/messages`, Anthropic's Messages API.
+ */
+export type AnthropicMessagesRequest = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Most tokens to generate.
+     */
+    max_tokens: number;
+    /**
+     * Claude model to run, e.g. `claude-opus-5-5`. Must be served by an
+     * Anthropic provider key.
+     */
+    model: string;
+    /**
+     * Stream the reply as Anthropic's server-sent events.
+     */
+    stream?: boolean | null;
+};
+
+/**
+ * One JSON payload of the Messages SSE stream (`message_start`,
+ * `content_block_delta`, `message_delta`, `ping`, `error`, …).
+ */
+export type AnthropicStreamEvent = {
+    [key: string]: unknown;
+} & {
+    type: string;
+};
+
+/**
+ * Reply of `POST /ai/v1/messages/count_tokens`.
+ */
+export type AnthropicTokenCount = {
+    input_tokens: number;
+};
+
+/**
  * A single caller entry in the top-callers breakdown.
  */
 export type ApiCallerEntry = {
@@ -11707,12 +11840,20 @@ export type CronExecutionInfo = {
      * The last lines of the run's output, with secret values redacted.
      */
     output_tail?: string | null;
+    /**
+     * How long the `http` call took. `0` while `state` is `running`.
+     */
     response_time_ms: number;
     /**
-     * `running | succeeded | failed | skipped` for a `job` or `workflow`
-     * run; absent for an `http` call, whose outcome is `status_code`.
+     * Whether the run is still going, and how it ended: read this before
+     * `status_code`, which an `http` call only has once it is answered.
      */
-    state?: string | null;
+    state: CronRunState;
+    /**
+     * The `http` call's answer status. `0` while `state` is `running` and
+     * for a skipped occurrence; set by the gateway for `job` and `workflow`
+     * runs (200 succeeded, 500 failed).
+     */
     status_code: number;
     url: string;
     /**
@@ -11829,6 +11970,11 @@ export type CronMonitorView = {
     slug: string;
     status: string;
 };
+
+/**
+ * Where a cron run is: still going, or how it ended.
+ */
+export type CronRunState = 'running' | 'succeeded' | 'failed' | 'skipped';
 
 /**
  * A sibling project that shares the same `trace_id`, returned by the
@@ -12816,6 +12962,21 @@ export type DeployFromStaticRequest = {
      * Static bundle ID (required)
      */
     static_bundle_id: number;
+};
+
+/**
+ * Query parameters for deploying an uploaded source archive
+ */
+export type DeployFromUploadedSourceQuery = {
+    /**
+     * Client-generated ID for this upload attempt (a UUID): 1 to 128 ASCII
+     * letters, digits, `-`, `_` or `.`. It is stored on the deployment,
+     * unique per project and environment. A retry with the same ID gets the
+     * deployment the first attempt started instead of deploying again, and
+     * `GET …/deploy/source/{upload_request_id}` finds it after a lost
+     * response. Without it every call starts a new deployment.
+     */
+    upload_request_id?: string | null;
 };
 
 /**
@@ -29657,7 +29818,9 @@ export type PageBackendResponse = {
     p95_ms?: number | null;
     path: string;
     /**
-     * Why none were, when `configured` is false.
+     * Why none were, when `configured` is false; when `configured` is true,
+     * why the requests found are partial (a path key Temps Cloud could not
+     * be asked about). Null for a complete result.
      */
     reason?: string | null;
     /**
@@ -39055,6 +39218,23 @@ export type SelfUpdateAttempt = {
 export type SelfUpdateBlocker = 'disabled_by_flag' | 'disabled_by_setting' | 'not_supported' | 'binary_not_writable' | 'unsupported_platform' | 'in_progress';
 
 /**
+ * Why an update cannot hand its public listeners to a successor and has to
+ * close them instead. Exactly one is reported — the most fundamental one
+ * wins, so the operator fixes the real obstacle first.
+ */
+export type SelfUpdateHandoffBlocker = 'not_serving_public_ports' | 'unsupported_os' | 'supervisor_cannot_follow' | 'unit_not_notify' | 'socket_path_too_long' | 'insufficient_memory';
+
+/**
+ * How an update puts the new binary into service.
+ *
+ * Reported in the capability so the operator knows BEFORE the click whether
+ * the public ports stay up, go down for a restart, or do not change at all —
+ * the three are minutes apart in consequence, and only one of them is
+ * zero-downtime (ADR-130).
+ */
+export type SelfUpdatePath = 'socket_handoff' | 'restart' | 'install';
+
+/**
  * Where an in-flight update has got to. Polled by the console so a long
  * download shows progress instead of an indefinite spinner.
  */
@@ -45796,6 +45976,7 @@ export type UpdateCapabilityResponse = {
      * needs it whether or not an update exists.
      */
     current_version: string;
+    handoff_blocker?: SelfUpdateHandoffBlocker | null;
     last_attempt?: SelfUpdateAttempt | null;
     /**
      * The equivalent command to run by hand. Always present.
@@ -45832,6 +46013,17 @@ export type UpdateCapabilityResponse = {
      * What would restart the process: `systemd`, `launchd`, `container`, `none`.
      */
     supervisor: SupervisorKind;
+    /**
+     * How the new binary is put into service: `socket_handoff` (the public
+     * ports never close), `restart` (they close for the restart) or
+     * `install` (nothing changes until the operator restarts). ADR-130.
+     */
+    update_path: SelfUpdatePath;
+    /**
+     * Operator-facing explanation of `update_path`, naming the specific
+     * thing that decided it.
+     */
+    update_path_reason: string;
     /**
      * What a new worker installs to match this server: this release, or,
      * for a build made between releases (which no release contains), the
@@ -48253,6 +48445,68 @@ export type VariantWeight = {
      * to 100.
      */
     weight: number;
+};
+
+export type VaultAccessEventList = {
+    items: Array<VaultAccessEventResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+};
+
+/**
+ * One request a sandbox made through the credential proxy. Never carries
+ * headers, bodies, query strings or credentials.
+ */
+export type VaultAccessEventResponse = {
+    /**
+     * e.g. `proxy.inject`, `proxy.response`, `proxy.deny`, or
+     * `access_log.dropped` where events could not be recorded.
+     */
+    action: string;
+    at: string;
+    consumer_id?: string | null;
+    /**
+     * Why a request was refused or failed, its request and credential IDs,
+     * and rate-limit figures.
+     */
+    detail: {
+        [key: string]: string;
+    };
+    duration_ms?: number | null;
+    event_id: string;
+    grant_id?: string | null;
+    /**
+     * `host:port` of the upstream.
+     */
+    host?: string | null;
+    method?: string | null;
+    /**
+     * `success`, `denied` or `failure`.
+     */
+    outcome: string;
+    /**
+     * The request path, without its query string.
+     */
+    path?: string | null;
+    project_id?: number | null;
+    /**
+     * The sandbox's public ID, when it still exists.
+     */
+    sandbox_id?: string | null;
+    sandbox_name?: string | null;
+    service_id?: string | null;
+    service_name?: string | null;
+    /**
+     * The Temps access session the request was granted by.
+     */
+    session_id?: string | null;
+    /**
+     * The upstream's HTTP status, on `proxy.response`.
+     */
+    status?: number | null;
+    vault_id?: string | null;
+    vault_name?: string | null;
 };
 
 export type VaultLinkList = {
@@ -57422,6 +57676,10 @@ export type ChatCompletionsErrors = {
      * Internal error
      */
     500: OpenAiErrorResponse;
+    /**
+     * On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After
+     */
+    503: OpenAiErrorResponse;
 };
 
 export type ChatCompletionsError = ChatCompletionsErrors[keyof ChatCompletionsErrors];
@@ -57455,6 +57713,10 @@ export type EmbeddingsErrors = {
      * Model not found
      */
     404: OpenAiErrorResponse;
+    /**
+     * On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After
+     */
+    503: OpenAiErrorResponse;
 };
 
 export type EmbeddingsError = EmbeddingsErrors[keyof EmbeddingsErrors];
@@ -57618,6 +57880,73 @@ export type FileContentResponses = {
 };
 
 export type FileContentResponse = FileContentResponses[keyof FileContentResponses];
+
+export type CountTokensData = {
+    body: AnthropicCountTokensRequest;
+    headers?: {
+        /**
+         * Anthropic API version, forwarded. Defaults to 2023-06-01.
+         */
+        'anthropic-version'?: string | null;
+        /**
+         * Comma-separated Anthropic betas, forwarded.
+         */
+        'anthropic-beta'?: string | null;
+        /**
+         * A Temps API key or deployment token, as Anthropic's SDKs send their key. `Authorization: Bearer` works too.
+         */
+        'x-api-key'?: string | null;
+    };
+    path?: never;
+    query?: never;
+    url: '/ai/v1/messages/count_tokens';
+};
+
+export type CountTokensErrors = {
+    /**
+     * Invalid request, or the model is not served by Anthropic
+     */
+    400: AnthropicErrorResponse;
+    /**
+     * No valid Temps credential, answered as RFC 7807 Problem Details before the request is read; or Anthropic refused a caller's own key, forwarded in Anthropic's error shape
+     */
+    401: AnthropicAccessError;
+    /**
+     * Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the model policy does not allow a model the request names, or Anthropic refused a caller's own key, in Anthropic's error shape
+     */
+    403: AnthropicAccessError;
+    /**
+     * Model or provider not configured
+     */
+    404: AnthropicErrorResponse;
+    /**
+     * Request body larger than 32 MiB
+     */
+    413: unknown;
+    /**
+     * Project rate limit reached (a spent budget does not refuse a count)
+     */
+    429: AnthropicErrorResponse;
+    /**
+     * Internal error
+     */
+    500: AnthropicErrorResponse;
+    /**
+     * Anthropic refused the shared key's credentials, or could not be reached
+     */
+    502: AnthropicErrorResponse;
+};
+
+export type CountTokensError = CountTokensErrors[keyof CountTokensErrors];
+
+export type CountTokensResponses = {
+    /**
+     * Input tokens the request would use
+     */
+    200: AnthropicTokenCount;
+};
+
+export type CountTokensResponse = CountTokensResponses[keyof CountTokensResponses];
 
 export type ListModelsData = {
     body?: never;
@@ -82331,6 +82660,10 @@ export type QueryLogsData = {
          */
         project_id: number;
         /**
+         * Only this environment's logs: by the log's deployment, or for a log with no deployment (an External project) by its deployment.environment resource attribute matching the environment's name or slug, ignoring case; also the outbound connections the platform records for the environment
+         */
+        environment_id?: number;
+        /**
          * Filter by severity (TRACE, DEBUG, INFO, WARN, ERROR, FATAL)
          */
         severity?: string;
@@ -83525,6 +83858,10 @@ export type IngestLogsByPathErrors = {
      */
     401: ProblemDetails;
     /**
+     * The path's environment or deployment is outside the token's scope, or not where the path says
+     */
+    403: ProblemDetails;
+    /**
      * Storage quota exceeded
      */
     413: ProblemDetails;
@@ -83580,6 +83917,10 @@ export type IngestMetricsByPathErrors = {
      */
     401: ProblemDetails;
     /**
+     * The path's environment or deployment is outside the token's scope, or not where the path says
+     */
+    403: ProblemDetails;
+    /**
      * Storage quota exceeded
      */
     413: ProblemDetails;
@@ -83634,6 +83975,10 @@ export type IngestTracesByPathErrors = {
      * Missing or invalid API key
      */
     401: ProblemDetails;
+    /**
+     * The path's environment or deployment is outside the token's scope, or not where the path says
+     */
+    403: ProblemDetails;
     /**
      * Storage quota exceeded
      */
@@ -96991,7 +97336,7 @@ export type DeployFromImageUploadErrors = {
      */
     404: unknown;
     /**
-     * Deployment method unavailable in stateless mode
+     * Deployment method unavailable in stateless mode, or the upload_request_id belongs to a source upload
      */
     409: unknown;
     /**
@@ -97067,13 +97412,23 @@ export type DeployFromUploadedSourceData = {
         project_id: number;
         environment_id: number;
     };
-    query?: never;
+    query?: {
+        /**
+         * Client-generated ID for this upload attempt (a UUID): 1 to 128 ASCII
+         * letters, digits, `-`, `_` or `.`. It is stored on the deployment,
+         * unique per project and environment. A retry with the same ID gets the
+         * deployment the first attempt started instead of deploying again, and
+         * `GET …/deploy/source/{upload_request_id}` finds it after a lost
+         * response. Without it every call starts a new deployment.
+         */
+        upload_request_id?: string | null;
+    };
     url: '/projects/{project_id}/environments/{environment_id}/deploy/source';
 };
 
 export type DeployFromUploadedSourceErrors = {
     /**
-     * Invalid source archive
+     * Invalid source archive or upload_request_id
      */
     400: unknown;
     /**
@@ -97081,19 +97436,71 @@ export type DeployFromUploadedSourceErrors = {
      */
     404: unknown;
     /**
-     * Deployment method unavailable in stateless mode
+     * Deployment method unavailable in stateless mode, or the upload_request_id belongs to another kind of upload
      */
     409: unknown;
 };
 
 export type DeployFromUploadedSourceResponses = {
     /**
-     * Source deployment started
+     * Source deployment started, or the deployment an earlier request with the same upload_request_id started
      */
     202: RemoteDeploymentResponse;
 };
 
 export type DeployFromUploadedSourceResponse = DeployFromUploadedSourceResponses[keyof DeployFromUploadedSourceResponses];
+
+export type GetSourceDeploymentByUploadRequestIdData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+        /**
+         * The upload_request_id sent with the original source upload
+         */
+        upload_request_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/deploy/source/{upload_request_id}';
+};
+
+export type GetSourceDeploymentByUploadRequestIdErrors = {
+    /**
+     * Invalid upload_request_id
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * No source deployment for this upload request
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetSourceDeploymentByUploadRequestIdResponses = {
+    /**
+     * Deployment started by this source upload
+     */
+    200: RemoteDeploymentResponse;
+};
+
+export type GetSourceDeploymentByUploadRequestIdResponse = GetSourceDeploymentByUploadRequestIdResponses[keyof GetSourceDeploymentByUploadRequestIdResponses];
 
 export type DeployFromStaticData = {
     body: DeployFromStaticRequest;
@@ -119710,6 +120117,10 @@ export type RestoreUserErrors = {
      */
     404: unknown;
     /**
+     * The user's original email now belongs to another account, or cannot be recovered
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -120039,7 +120450,7 @@ export type CreateSandboxErrors = {
      */
     500: unknown;
     /**
-     * The project stores no clone URL and its git connection could not look up the project's repository
+     * The project's git connection could not look up the project's repository
      */
     502: ProblemDetails;
 };
@@ -121973,6 +122384,74 @@ export type CmdKillResponses = {
 };
 
 export type CmdKillResponse = CmdKillResponses[keyof CmdKillResponses];
+
+export type ListVaultAccessEventsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Only events that used this vault's credentials.
+         */
+        vault_id?: string;
+        /**
+         * Only events from this sandbox (its public ID, as in `/sandboxes/{id}`).
+         */
+        sandbox_id?: string;
+        /**
+         * Only events from this consumer (`consumer_sandbox_<id>`).
+         */
+        consumer_id?: string;
+        /**
+         * `success`, `denied` or `failure`.
+         */
+        outcome?: string;
+        /**
+         * Events at or after this time (ISO 8601).
+         */
+        since?: string;
+        /**
+         * Events before this time (ISO 8601).
+         */
+        until?: string;
+        /**
+         * Page number, from 1.
+         */
+        page?: number;
+        /**
+         * Events per page: 20 by default, at most 100.
+         */
+        page_size?: number;
+    };
+    url: '/vault-access-events';
+};
+
+export type ListVaultAccessEventsErrors = {
+    /**
+     * Invalid filter
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Requires an instance administrator
+     */
+    403: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type ListVaultAccessEventsResponses = {
+    /**
+     * Access events, newest first
+     */
+    200: VaultAccessEventList;
+};
+
+export type ListVaultAccessEventsResponse = ListVaultAccessEventsResponses[keyof ListVaultAccessEventsResponses];
 
 export type GetVisitorSessionsData = {
     body?: never;

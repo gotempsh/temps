@@ -97,8 +97,14 @@ pub const MIN_FLUSH_BYTES: usize = 64 * 1024;
 /// Hard age limit: any non-empty head buffer is sealed after this.
 pub const MAX_FLUSH_AGE_SECS: i64 = 30 * 60;
 
-/// Compactor never produces a chunk larger than this (uncompressed).
-pub const MAX_COMPACTED_BYTES: usize = 64 * 1024 * 1024;
+/// Most memory one compaction merge holds: the decoded lines of the chunks it
+/// merges, measured as they are read. It also bounds the merged chunk's
+/// uncompressed size, since the lines' text is part of what is measured.
+///
+/// Measured rather than estimated from compressed sizes: container logs
+/// compress far better than any fixed ratio assumes, and a day of them
+/// grouped by an estimate decoded to several times this per merge.
+pub const MAX_COMPACTED_BYTES: usize = 32 * 1024 * 1024;
 
 /// File extension of v2 chunk objects — a plain `.zst`, because the object
 /// is a conforming zstd stream (footer in a skippable frame).

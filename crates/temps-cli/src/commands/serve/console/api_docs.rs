@@ -25,8 +25,12 @@ use thiserror::Error;
 use utoipa::openapi::OpenApi;
 use utoipa_swagger_ui::{SwaggerUi, Url};
 
-/// Where Swagger UI reads the document from.
+/// Where the router serves the document.
 const OPENAPI_PATH: &str = "/api-docs/openapi.json";
+
+/// Where Swagger UI reads the document from, relative to `/swagger-ui/` so it
+/// keeps working when the router is nested under a prefix such as `/api`.
+const SWAGGER_DOCUMENT_URL: &str = "../api-docs/openapi.json";
 
 #[derive(Debug, Error)]
 pub(super) enum ApiDocsError {
@@ -70,8 +74,10 @@ pub(super) fn router(api_doc: &OpenApi) -> Result<Router, ApiDocsError> {
     let document = GzippedDocument::new(api_doc)?;
     // Swagger UI only has to know the URL; passing it the document would keep
     // the whole `OpenApi` value alive.
-    let swagger_ui = SwaggerUi::new("/swagger-ui")
-        .config(utoipa_swagger_ui::Config::new([Url::from(OPENAPI_PATH)]));
+    let swagger_ui =
+        SwaggerUi::new("/swagger-ui").config(utoipa_swagger_ui::Config::new([Url::from(
+            SWAGGER_DOCUMENT_URL,
+        )]));
     Ok(Router::new()
         .merge(swagger_ui)
         .route(OPENAPI_PATH, get(openapi_json))
@@ -218,7 +224,12 @@ mod tests {
         let response = fetch("/swagger-ui/swagger-initializer.js", None).await;
         assert_eq!(response.status(), StatusCode::OK);
         let script = String::from_utf8(body(response).await).unwrap();
-        assert!(script.contains(&format!("\"{OPENAPI_PATH}\"")), "{script}");
+        assert!(
+            script.contains(&format!("\"{SWAGGER_DOCUMENT_URL}\"")),
+            "{script}"
+        );
+        // Resolved against `/swagger-ui/`, the relative URL must reach the document route.
+        assert_eq!(SWAGGER_DOCUMENT_URL.strip_prefix(".."), Some(OPENAPI_PATH));
     }
 
     #[test]
