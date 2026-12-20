@@ -71,6 +71,15 @@ pub enum SourceDropError {
         environment_id: i32,
         environment_name: String,
     },
+    /// Second-person approvals are on (ADR-136), and the drop would turn a
+    /// manual project into an uploaded-source one: a change of source, which
+    /// waits for a second person, and a source drop cannot be held for one.
+    #[error(
+        "project {project_id} has no source yet and second-person approvals are on; giving it an \
+         uploaded source is a change of source that cannot be held for approval. Set its source \
+         to uploaded source in the project's settings first, then upload again"
+    )]
+    SourcePromotionNeedsApproval { project_id: i32 },
     #[error("source deployment failed ({original}); rollback also failed: {cleanup}")]
     Compensation {
         original: Box<SourceDropError>,

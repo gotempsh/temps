@@ -395,7 +395,8 @@ async fn turning_approvals_on_saves_and_audits_when_someone_else_could_approve()
         .append_query_results([Vec::<approval_settings::Model>::new()])
         .append_query_results([Vec::<approval_settings::Model>::new()])
         .append_query_results([count(1)])
-        .append_exec_results([wrote(1)])
+        // The settings lock, then the save.
+        .append_exec_results([wrote(1), wrote(1)])
         .append_query_results([count(1)]);
     let app = app(db);
 
@@ -430,7 +431,8 @@ async fn approvals_cannot_be_turned_on_when_nobody_else_could_approve() {
     let db = mock()
         .append_query_results([Vec::<approval_settings::Model>::new()])
         .append_query_results([Vec::<approval_settings::Model>::new()])
-        .append_query_results([count(0)]);
+        .append_query_results([count(0)])
+        .append_exec_results([wrote(1)]);
     let app = app(db);
 
     let (status, content_type, problem) = send(
@@ -540,11 +542,40 @@ async fn any_change_to_the_settings_while_on_waits_too() {
 }
 
 #[tokio::test]
+async fn a_save_checked_against_settings_changed_before_it_wrote_is_refused() {
+    // The handler read approvals off, so this save needed no approval. An
+    // approved change turned them on before the save took the settings lock:
+    // writing now would turn them off without a second person.
+    let db = mock()
+        .append_query_results([Vec::<approval_settings::Model>::new()])
+        .append_query_results([vec![settings_row(true)]])
+        .append_exec_results([wrote(1)]);
+    let app = app(db);
+
+    let (status, content_type, problem) = send(
+        &app,
+        Method::PUT,
+        "/approvals/settings",
+        Some(admin()),
+        Some(settings_body(false, 24, 12)),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert_problem(&content_type, &problem);
+    assert_eq!(problem["error_code"], "APPROVAL_SETTINGS_CHANGED");
+    assert!(app.audit.events().is_empty());
+    let statements = app.statements();
+    assert!(statements.contains("pg_advisory_xact_lock"), "{statements}");
+    assert!(!statements.contains("INSERT"), "{statements}");
+}
+
+#[tokio::test]
 async fn saving_the_settings_unchanged_while_on_is_not_held() {
     let db = mock()
         .append_query_results([vec![settings_row(true)]])
         .append_query_results([vec![settings_row(true)]])
-        .append_exec_results([wrote(1)])
+        .append_exec_results([wrote(1), wrote(1)])
         .append_query_results([count(1)]);
     let app = app_with(db, SensitiveActionDecision::RequireApproval);
 
@@ -566,7 +597,7 @@ async fn an_approved_settings_change_is_saved() {
     let db = mock()
         .append_query_results([vec![settings_row(true)]])
         .append_query_results([vec![settings_row(true)]])
-        .append_exec_results([wrote(1)])
+        .append_exec_results([wrote(1), wrote(1)])
         .append_query_results([count(1)]);
     let app = app_with(db, SensitiveActionDecision::RequireApproval);
     let approved = ApprovedChange::new(1, "change_approval_settings".to_string());
@@ -608,6 +639,41 @@ async fn an_approved_settings_change_over_settings_changed_since_is_refused() {
         .uri("/approvals/settings")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(settings_body(false, 1, 24).to_string()))
+        .expect("a valid request");
+    request.extensions_mut().insert(admin());
+    request.extensions_mut().insert(approved.clone());
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("the router answers");
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("the body reads");
+    let problem: serde_json::Value = serde_json::from_slice(&body).expect("a JSON problem");
+    assert_eq!(problem["error_code"], "APPROVED_CHANGE_STALE");
+    assert!(!approved.was_claimed());
+    assert!(!app.statements().contains("INSERT"));
+}
+
+#[tokio::test]
+async fn an_approved_settings_change_held_before_approvals_were_turned_off_is_refused() {
+    // Held while approvals were on, to change only the expiry. A second
+    // request turned approvals off since; saving the first one's body now
+    // would turn them back on.
+    let db = mock().append_query_results([vec![settings_row(false)]]);
+    let app = app_with(db, SensitiveActionDecision::RequireApproval);
+    let approved = ApprovedChange::new(1, "change_approval_settings".to_string())
+        .with_precondition(Some(temps_core::state_fingerprint(&(true, 24, 24))));
+    let mut request = Request::builder()
+        .method(Method::PUT)
+        .uri("/approvals/settings")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(settings_body(true, 24, 6).to_string()))
         .expect("a valid request");
     request.extensions_mut().insert(admin());
     request.extensions_mut().insert(approved.clone());

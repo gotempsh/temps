@@ -125,8 +125,36 @@ pub enum EnvironmentError {
     #[error("Invalid environment name in project {project_id}: {reason}")]
     InvalidName { project_id: i32, reason: String },
 
+    /// The environment's settings are no longer those the request was
+    /// checked against (ADR-136): another save landed first.
+    #[error(
+        "The settings of environment {environment_id} in project {project_id} changed while this \
+         save was checked; nothing was saved. Reload the environment and save again"
+    )]
+    SettingsChangedWhileSaving {
+        project_id: i32,
+        environment_id: i32,
+    },
+
     #[error("Other error: {0}")]
     Other(String),
+}
+
+/// What a settings save overwrites, as it is now: the columns
+/// [`EnvironmentService::update_environment_settings`] writes. Not the
+/// deployment or activity columns, which change on their own. The approval
+/// gate holds a save against it, and the save compares it again under its
+/// lock.
+pub fn settings_fingerprint(environment: &environments::Model) -> String {
+    temps_core::state_fingerprint(&(
+        &environment.branch,
+        &environment.deployment_config,
+        environment.protected,
+        environment.attack_mode,
+        &environment.shield_mode,
+        &environment.shield_exempt_paths,
+        environment.force_https,
+    ))
 }
 
 impl From<DbErr> for EnvironmentError {
@@ -182,6 +210,13 @@ impl From<EnvironmentError> for Problem {
                 .title("Branch Already In Use")
                 .detail(error.to_string())
                 .build(),
+            EnvironmentError::SettingsChangedWhileSaving { .. } => {
+                temps_core::error_builder::conflict()
+                    .title("Environment Changed While Saving")
+                    .detail(error.to_string())
+                    .value("error_code", "ENVIRONMENT_SETTINGS_CHANGED")
+                    .build()
+            }
             EnvironmentError::NameAlreadyExists { .. } => temps_core::error_builder::conflict()
                 .title("Environment Already Exists")
                 .detail(error.to_string())
@@ -1178,6 +1213,49 @@ impl EnvironmentService {
         settings: crate::handlers::UpdateEnvironmentSettingsRequest,
         ceiling_enforcement: temps_config::CeilingEnforcement,
     ) -> Result<environments::Model, EnvironmentError> {
+        self.save_environment_settings(
+            project_id_param,
+            env_id,
+            settings,
+            ceiling_enforcement,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::update_environment_settings`] over the environment as the
+    /// caller read it: `checked_state` is its [`settings_fingerprint`] when
+    /// the caller decided whether the save needed a second person's
+    /// approval (ADR-136). The save is refused when the environment no
+    /// longer has those settings once it holds the lock, so a save that
+    /// needed no approval against them cannot write over an approved change
+    /// that landed in between, nor an approved save over a newer edit.
+    pub async fn update_environment_settings_checked(
+        &self,
+        project_id_param: i32,
+        env_id: i32,
+        settings: crate::handlers::UpdateEnvironmentSettingsRequest,
+        ceiling_enforcement: temps_config::CeilingEnforcement,
+        checked_state: &str,
+    ) -> Result<environments::Model, EnvironmentError> {
+        self.save_environment_settings(
+            project_id_param,
+            env_id,
+            settings,
+            ceiling_enforcement,
+            Some(checked_state),
+        )
+        .await
+    }
+
+    async fn save_environment_settings(
+        &self,
+        project_id_param: i32,
+        env_id: i32,
+        settings: crate::handlers::UpdateEnvironmentSettingsRequest,
+        ceiling_enforcement: temps_config::CeilingEnforcement,
+        checked_state: Option<&str>,
+    ) -> Result<environments::Model, EnvironmentError> {
         // Everything that does not need the environment row happens before
         // the transaction below, so it never holds the placement lock (and
         // its pooled connection) while waiting on other work: the instance
@@ -1232,6 +1310,7 @@ impl EnvironmentService {
             .filter(environments::Column::ProjectId.eq(project_id_param))
             .filter(environments::Column::Id.eq(env_id))
             .filter(environments::Column::DeletedAt.is_null())
+            .lock_exclusive()
             .one(&txn)
             .await?
             .ok_or_else(|| {
@@ -1239,6 +1318,14 @@ impl EnvironmentService {
                     "Environment {env_id} not found in project {project_id_param}"
                 ))
             })?;
+        if let Some(checked) = checked_state {
+            if settings_fingerprint(&environment) != checked {
+                return Err(EnvironmentError::SettingsChangedWhileSaving {
+                    project_id: project_id_param,
+                    environment_id: env_id,
+                });
+            }
+        }
 
         // Update the environment with new settings
         let mut active_model: environments::ActiveModel = environment.clone().into();
@@ -3020,6 +3107,102 @@ mod tests {
             max_concurrent_connections: None,
             password: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_checked_save_is_refused_when_the_environment_changed_before_it_took_the_lock() {
+        // Checked while unprotected; protection was turned on before this
+        // save locked the row. Writing it would remove protection without the
+        // approval that needs.
+        let checked = environments::Model {
+            protected: false,
+            ..env_for_ceiling_test()
+        };
+        let now = environments::Model {
+            protected: true,
+            ..checked.clone()
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![now]])
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let service = service_with_ceilings(db.clone(), Default::default());
+
+        let error = service
+            .update_environment_settings_checked(
+                10,
+                1,
+                crate::handlers::UpdateEnvironmentSettingsRequest {
+                    protected: Some(false),
+                    branch: Some(Some("release".to_string())),
+                    ..empty_settings_request()
+                },
+                temps_config::CeilingEnforcement::Bypass,
+                &settings_fingerprint(&checked),
+            )
+            .await
+            .expect_err("the environment changed since it was checked");
+
+        assert!(
+            matches!(
+                error,
+                EnvironmentError::SettingsChangedWhileSaving {
+                    project_id: 10,
+                    environment_id: 1
+                }
+            ),
+            "{error:?}"
+        );
+        drop(service);
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .expect("the service held the only other handle")
+                .into_transaction_log()
+        );
+        assert!(log.contains("FOR UPDATE"), "{log}");
+        // Read under the lock, and nothing written.
+        assert!(!log.contains(" SET "), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_checked_save_over_the_environment_as_it_was_checked_is_written() {
+        let current = env_for_ceiling_test();
+        let updated = environments::Model {
+            branch: Some("release".to_string()),
+            ..current.clone()
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![current.clone()]])
+                .append_query_results([vec![updated]])
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let service = service_with_ceilings(db, Default::default());
+
+        let saved = service
+            .update_environment_settings_checked(
+                10,
+                1,
+                crate::handlers::UpdateEnvironmentSettingsRequest {
+                    branch: Some(Some("release".to_string())),
+                    ..empty_settings_request()
+                },
+                temps_config::CeilingEnforcement::Bypass,
+                &settings_fingerprint(&current),
+            )
+            .await
+            .expect("saved");
+        assert_eq!(saved.branch.as_deref(), Some("release"));
     }
 
     #[tokio::test]

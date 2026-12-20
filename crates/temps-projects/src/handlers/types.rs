@@ -1230,6 +1230,8 @@ impl From<UpdateProjectSettingsRequest> for crate::services::types::UpdateProjec
             image_retention_hours: request.image_retention_hours,
             log_ingest_lines_per_sec: request.log_ingest_lines_per_sec,
             log_ingest_kib_per_sec: request.log_ingest_kib_per_sec,
+            // Set by the handler from what its approval gate read.
+            checked_source: None,
         }
     }
 }
@@ -1503,6 +1505,13 @@ impl From<ProjectError> for Problem {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("Project Name Already Exists")
                     .with_detail(err.to_string())
+            }
+
+            err @ ProjectError::SourceChangedWhileSaving { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Project Source Changed While Saving")
+                    .with_detail(err.to_string())
+                    .with_value("error_code", "PROJECT_SOURCE_CHANGED")
             }
 
             ProjectError::SlugConflict { slug } => problemdetails::new(StatusCode::CONFLICT)

@@ -1633,6 +1633,7 @@ fn settings_change_granted_runtime(settings: &UpdateEnvironmentSettingsRequest) 
         (status = 401, description = "Missing or invalid authentication"),
         (status = 403, description = "Missing environments:write, or containers:exec when container_exec_enabled is sent; or `APPROVAL_REQUIRED`: the change of branch, or the removal of the environment's protection, now waits for a second person's approval and nothing was saved"),
         (status = 404, description = "Project or environment not found"),
+        (status = 409, description = "The environment's settings changed after this request was checked (`error_code` `ENVIRONMENT_SETTINGS_CHANGED`), or an approved save no longer matches the environment it was held against (`APPROVED_CHANGE_STALE`); nothing was saved"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1721,14 +1722,17 @@ pub async fn update_environment_settings(
         .await?;
 
     // ADR-136: changing the branch an environment deploys, or removing its
-    // protection, waits for a second person while approvals are on.
+    // protection, waits for a second person while approvals are on. Decided
+    // on the environment as read here, so the save below is refused if it
+    // changed before the save took its lock.
+    let checked_state = super::approval_gates::settings_fingerprint(&environment);
     let gate_call = super::approval_gates::BranchChange {
         gate: &state.approval_gate,
         auth: &auth,
         metadata: &metadata,
         approved: approved.as_deref(),
         held,
-        precondition: super::approval_gates::settings_fingerprint(&environment),
+        precondition: checked_state.clone(),
     };
     if super::approval_gates::removes_protection_gate(environment.protected, settings.protected) {
         super::approval_gates::environment_protection(
@@ -1762,7 +1766,7 @@ pub async fn update_environment_settings(
 
     let updated_environment = state
         .environment_service
-        .update_environment_settings(
+        .update_environment_settings_checked(
             project_id,
             env_id,
             settings.clone(),
@@ -1771,6 +1775,7 @@ pub async fn update_environment_settings(
             temps_config::CeilingEnforcement::from_has_settings_write(
                 auth.has_permission(&temps_auth::Permission::SettingsWrite),
             ),
+            &checked_state,
         )
         .await?;
 

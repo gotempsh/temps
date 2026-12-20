@@ -75,6 +75,7 @@ mod presets;
 mod production_branch;
 mod project_settings;
 mod queries;
+mod source_check;
 mod source_directory;
 mod templates;
 mod variables;
@@ -91,6 +92,7 @@ use presets::{
     resolve_preset_selection, validate_preset_config,
 };
 pub use presets::{fold_top_level_build_settings, TopLevelBuildSettings};
+pub use source_check::{project_state, settings_state, CheckedSource};
 use source_directory::{
     normalize_project_directory, normalized_stored_directory, pull_only_root_directory_value,
     SourceDirectoryTarget,

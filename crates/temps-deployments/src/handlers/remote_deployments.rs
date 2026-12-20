@@ -1426,11 +1426,10 @@ pub async fn deploy_from_image(
         let claim = Upload::LocalImageClaim;
         protected_environment::refuse_upload(&state, &auth, &environment, claim).await?;
     }
-    let gate = protected_environment::call(&state, &auth, &metadata, approved.as_deref());
-    let details = protected_environment::image_details(&req);
-    gate.deploy(&environment, details, held).await?;
-
     let saved_runtime = persisted_project_image_runtime(project.preset_config.as_ref());
+    let gate = protected_environment::call(&state, &auth, &metadata, approved.as_deref());
+    gate.deploy_image(&environment, &req, saved_runtime.as_ref(), held)
+        .await?;
 
     let effective_command = match req.command.as_ref() {
         Some(command) if command.is_empty() => None,

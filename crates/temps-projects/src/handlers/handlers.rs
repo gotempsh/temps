@@ -1678,6 +1678,7 @@ pub async fn get_project_by_slug(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden; or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"),
         (status = 404, description = "Project not found"),
+        (status = 409, description = "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Projects",
@@ -1712,7 +1713,7 @@ pub async fn update_project(
     }
     // This update rewrites the repository and the branch; when it changes
     // either, it is a change of source.
-    super::approval_gates::change_project_source(
+    let checked_source = super::approval_gates::change_project_source(
         super::approval_gates::GateCall {
             gate: &state.approval_gate,
             auth: &auth,
@@ -1769,7 +1770,7 @@ pub async fn update_project(
     };
     let updated_project = state
         .project_service
-        .update_project_with_build_settings(
+        .update_project_with_build_settings_checked(
             id,
             project_req,
             crate::services::TopLevelBuildSettings {
@@ -1780,6 +1781,7 @@ pub async fn update_project(
             temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
                 auth.is_instance_admin(),
             ),
+            checked_source.as_ref(),
         )
         .await?;
     // Create audit event
@@ -1833,6 +1835,7 @@ pub async fn update_project(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden; or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"),
         (status = 404, description = "Project not found"),
+        (status = 409, description = "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -1851,7 +1854,7 @@ pub async fn change_project_source(
     permission_guard!(auth, ProjectsWrite);
     project_scope_guard!(auth, id);
     project_access_guard!(auth, id, state.project_access_checker);
-    super::approval_gates::change_project_source(
+    let checked_source = super::approval_gates::change_project_source(
         super::approval_gates::GateCall {
             gate: &state.approval_gate,
             auth: &auth,
@@ -1870,12 +1873,13 @@ pub async fn change_project_source(
 
     let updated = state
         .project_service
-        .set_source_type(
+        .set_source_type_checked(
             id,
             req.source_type,
             temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
                 auth.is_instance_admin(),
             ),
+            checked_source.as_ref(),
         )
         .await?;
 
@@ -2310,6 +2314,7 @@ pub async fn delete_project(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden, or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045); or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"),
         (status = 404, description = "Project not found"),
+        (status = 409, description = "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"),
         (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
         (status = 500, description = "Internal server error")
     ),
@@ -2337,7 +2342,7 @@ pub async fn update_project_settings(
     project_access_guard!(auth, project_id, state.project_access_checker);
     // A settings save that names a repository, a connection or a branch
     // other than the project's is a change of source.
-    if settings.git_provider_connection_id.is_some()
+    let checked_source = if settings.git_provider_connection_id.is_some()
         || settings.main_branch.is_some()
         || settings.repo_owner.is_some()
         || settings.repo_name.is_some()
@@ -2374,8 +2379,10 @@ pub async fn update_project_settings(
                 ..current.clone()
             },
         )
-        .await?;
-    }
+        .await?
+    } else {
+        None
+    };
 
     // Capture the pre-update state only when a field that audits its previous
     // value is actually changing, so an unrelated settings save (attack mode,
@@ -2409,7 +2416,10 @@ pub async fn update_project_settings(
         .project_service
         .update_project_settings_as(
             project_id,
-            settings.clone().into(),
+            crate::services::types::UpdateProjectSettingsParams {
+                checked_source,
+                ..settings.clone().into()
+            },
             // ADR 045: renaming onto or off a granted slug is admin-only and
             // step-up verified. Every other settings change, including on an
             // already-granted project, is neither.
@@ -2543,6 +2553,7 @@ pub async fn update_automatic_deploy(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden; or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"),
         (status = 404, description = "Project not found"),
+        (status = 409, description = "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"),
         (status = 400, description = "Invalid git configuration or branch does not exist"),
         (status = 500, description = "Internal server error")
     ),
@@ -2569,7 +2580,7 @@ pub async fn update_git_settings(
     require_git_settings_permissions(&auth)?;
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
-    super::approval_gates::change_project_source(
+    let checked_source = super::approval_gates::change_project_source(
         super::approval_gates::GateCall {
             gate: &state.approval_gate,
             auth: &auth,
@@ -2606,7 +2617,7 @@ pub async fn update_git_settings(
 
     let updated_project = state
         .project_service
-        .update_git_settings(
+        .update_git_settings_checked(
             project_id,
             settings.git_provider_connection_id,
             settings.main_branch.clone(),
@@ -2624,6 +2635,7 @@ pub async fn update_git_settings(
             temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
                 auth.is_instance_admin(),
             ),
+            checked_source.as_ref(),
         )
         .await
         .map_err(|e| {

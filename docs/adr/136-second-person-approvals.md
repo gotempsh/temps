@@ -103,9 +103,12 @@ short list of details for the person deciding, the request itself (method,
 path and query, body), its status, the person who decided, an optional note,
 and the expiry.
 
-The body is encrypted at rest with `EncryptionService`. The details never
-carry values that are secret in the request; they name what changes and
-count the rest.
+The body is encrypted at rest with `EncryptionService`. The details are not:
+they are stored and listed as written, to approvers and to the assistant's
+read tools. So they never carry values that are secret in the request; they
+name what changes and count the rest. A Git URL is shown with its userinfo
+and query masked, and a command with its program and flag names but every
+argument value masked.
 
 Lifecycle: `pending` to `executing` to `executed` or `failed`; `pending` to
 `rejected`, `cancelled` or `expired`. The move from `pending` to `executing`
@@ -114,8 +117,11 @@ requests are settled when the list is read or a decision is attempted; no
 background task runs for them.
 
 Bounds: a held body is at most 256 KiB, a path 2,048 bytes, a requester has
-at most 20 pending requests, and an identical pending request returns the
-existing one.
+at most 20 pending requests, and an identical pending request from the same
+credential returns the existing one. The lookup for that request, the count
+and the insert run in one transaction under an advisory lock keyed by the
+requester, so concurrent submissions neither record a change twice nor pass
+the limit together.
 
 ### D5. What was approved is what runs
 
@@ -149,7 +155,27 @@ in its `ApprovedChange` marker, and the gate compares it with the record as
 it is now. A mismatch answers `409 APPROVED_CHANGE_STALE`, the marker is not
 claimed and nothing is written; the requester asks again against the current
 state. Requests that create something, or that carry their whole subject
-(a Compose policy, a deployment), store no precondition.
+(a Compose policy, a deployment), store no precondition. An image deploy
+that leaves its image, command or health check to the project's saved
+runtime does not carry its whole subject: it is shown that runtime, and its
+precondition is the runtime's fingerprint.
+
+The gate decides from the record as the handler read it, and the write takes
+its lock later. The writes therefore compare again under their own lock, in
+the transaction that saves: the approval settings against the snapshot the
+handler checked (`409 APPROVAL_SETTINGS_CHANGED`), an environment's settings
+against the fingerprint (`409 ENVIRONMENT_SETTINGS_CHANGED`), and each write
+of a project's source against the source the gate read (`409
+PROJECT_SOURCE_CHANGED`). This covers a save that needed no approval against
+what it read as well as an approved one: neither can write over a change
+committed in between. A replayed approval of a project's source carries the
+whole project state it was held against, and a write made in one transaction
+(the Git settings, the source type, a full project update) compares that
+state too, so an approved change never lands over a newer edit of any
+setting. A project settings save commits its parts in separate transactions:
+it compares the source and the held state on its first read, before any part
+commits, and its source parts again under their locks; its other fields are
+not gated and stay last-writer-wins, as they were.
 
 ### D6. Who can approve
 
@@ -313,7 +339,9 @@ asks through `ApprovalGate::require`.
 - Automation that creates projects or changes their source with an API key
   receives `403 APPROVAL_REQUIRED` and waits for a person, as does a CI job
   that deploys to a protected environment; uploads to a protected
-  environment are refused while approvals are on. Imports,
+  environment are refused while approvals are on, as is an upload that would
+  give a manual project its first source (a change of source that cannot
+  be held), whatever the environment. Imports,
   multi-service templates, AI application workspaces and plugin-provisioned
   services cannot create projects while approvals are on.
 - The approver's permissions are the ones that count when the change runs,

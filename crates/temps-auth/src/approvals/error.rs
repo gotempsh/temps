@@ -108,6 +108,15 @@ pub enum ApprovalError {
     )]
     NoEligibleApprover { user_id: i32 },
 
+    #[error(
+        "The approval settings changed while this save was checked (checked against {checked:?}, \
+         now {current:?}); nothing was saved"
+    )]
+    SettingsChanged {
+        checked: super::settings::ApprovalSettings,
+        current: super::settings::ApprovalSettings,
+    },
+
     #[error("Failed to {operation} the stored request of approval request {request_id}: {reason}")]
     Encryption {
         operation: &'static str,

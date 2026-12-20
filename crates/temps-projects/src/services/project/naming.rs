@@ -120,6 +120,7 @@ impl ProjectService {
         &self,
         active: projects::ActiveModel,
         inserting: bool,
+        checked_source: Option<&super::CheckedSource>,
     ) -> Result<projects::Model, ProjectError> {
         let name =
             active.name.clone().take().ok_or_else(|| {
@@ -139,6 +140,11 @@ impl ProjectService {
             .ok_or_else(|| {
                 ProjectError::NotFound("Project disappeared during update".to_string())
             })?;
+            super::source_check::ensure_source_unchanged(
+                checked_source,
+                &current,
+                super::source_check::SourceParts::All,
+            )?;
             previous_branch = Some(current.main_branch.clone());
             current.name.to_lowercase() != name.to_lowercase()
         } else {

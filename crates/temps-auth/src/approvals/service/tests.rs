@@ -331,11 +331,42 @@ fn new_request(body: &'static [u8]) -> NewChangeRequest {
 
 // -- recording ---------------------------------------------------------------
 
+/// The requester lock `record` takes before it looks anything up.
+fn locked(db: MockDatabase) -> MockDatabase {
+    db.append_exec_results([MockExecResult {
+        last_insert_id: 0,
+        rows_affected: 1,
+    }])
+}
+
+#[test]
+fn the_requester_lock_is_keyed_like_the_pending_count() {
+    let mut by_account = new_request(STORED_BODY);
+    by_account.requester.user_id = Some(7);
+    by_account.requester.credential_id = Some(3);
+    let mut same_account_other_key = by_account.clone();
+    same_account_other_key.requester.credential_id = Some(4);
+    // One account is one requester whatever credential it used: the pending
+    // limit counts the account.
+    assert_eq!(
+        requester_lock_key(&by_account),
+        requester_lock_key(&same_account_other_key)
+    );
+    let mut token = new_request(STORED_BODY);
+    token.requester.user_id = None;
+    token.requester.kind = ChangeRequesterKind::DeploymentToken;
+    token.requester.credential_id = Some(3);
+    let mut other_token = token.clone();
+    other_token.requester.credential_id = Some(4);
+    assert_ne!(requester_lock_key(&token), requester_lock_key(&other_token));
+    assert_ne!(requester_lock_key(&token), requester_lock_key(&by_account));
+}
+
 #[tokio::test]
 async fn recording_stores_a_pending_request_with_an_encrypted_body_and_the_configured_expiry() {
     let mut stored = pending(41);
     stored.expires_at = Utc::now() + Duration::hours(6);
-    let db = mock()
+    let db = locked(mock())
         .append_query_results([none::<approval_requests::Model>()])
         .append_query_results([count_row(0)])
         .append_query_results([vec![settings_row(true, 24, 6)]])
@@ -355,6 +386,17 @@ async fn recording_stores_a_pending_request_with_an_encrypted_body_and_the_confi
     let log = statements(service, db);
     assert!(log.contains(r#"INSERT INTO "approval_requests""#), "{log}");
     assert!(log.contains("pending"), "{log}");
+    // The lookup, the count and the insert run under the requester's lock,
+    // in one transaction that commits the insert.
+    let lock = log
+        .find("pg_advisory_xact_lock")
+        .expect("the requester lock is taken");
+    let lookup = log
+        .find(r#"FROM "approval_requests""#)
+        .expect("the lookup runs");
+    assert!(lock < lookup, "{log}");
+    assert!(log.contains("approval-requester:user:"), "{log}");
+    assert!(log.contains("COMMIT"), "{log}");
     // The body is stored encrypted, never as it arrived.
     assert!(!log.contains("main_branch"), "{log}");
     // Expiry comes from the configured six hours, not the default 24.
@@ -364,7 +406,7 @@ async fn recording_stores_a_pending_request_with_an_encrypted_body_and_the_confi
 
 #[tokio::test]
 async fn asking_again_for_the_same_change_returns_the_waiting_request() {
-    let db = mock().append_query_results([vec![pending(41)]]);
+    let db = locked(mock()).append_query_results([vec![pending(41)]]);
     let (service, db) = service_with(db, None);
 
     let ticket = service
@@ -373,7 +415,14 @@ async fn asking_again_for_the_same_change_returns_the_waiting_request() {
         .expect("the waiting request answers");
 
     assert_eq!(ticket.id, 41);
-    assert!(!statements(service, db).contains("INSERT"));
+    let log = statements(service, db);
+    assert!(!log.contains("INSERT"), "{log}");
+    // Matched on the credential as well as the account.
+    assert!(
+        log.contains(r#""requester_credential_id" IS NULL"#),
+        "{log}"
+    );
+    assert!(log.contains(r#""requester_kind" = "#), "{log}");
 }
 
 #[tokio::test]
@@ -385,7 +434,7 @@ async fn a_later_request_with_other_parameters_is_its_own_request() {
     let later = request_digest(&new_request(br#"{"name":"shop","main_branch":"other"}"#).request);
     assert_ne!(first, later);
 
-    let db = mock()
+    let db = locked(mock())
         .append_query_results([none::<approval_requests::Model>()])
         .append_query_results([count_row(1)])
         .append_query_results([none::<approval_settings::Model>()])
@@ -417,7 +466,7 @@ async fn the_digest_covers_the_method_the_path_and_the_body() {
 
 #[tokio::test]
 async fn a_requester_at_the_pending_limit_is_refused() {
-    let db = mock()
+    let db = locked(mock())
         .append_query_results([none::<approval_requests::Model>()])
         .append_query_results([count_row(MAX_PENDING_PER_REQUESTER as i64)]);
     let (service, db) = service_with(db, None);
@@ -459,7 +508,7 @@ async fn a_body_too_large_to_hold_is_refused_before_any_query() {
 
 #[tokio::test]
 async fn a_database_error_while_recording_is_a_storage_error_naming_the_action() {
-    let db = mock().append_query_errors([DbErr::Custom("connection lost".to_string())]);
+    let db = locked(mock()).append_query_errors([DbErr::Custom("connection lost".to_string())]);
     let (service, _db) = service_with(db, None);
 
     let error = service
@@ -1105,6 +1154,46 @@ async fn a_request_from_a_revoked_expired_or_deleted_credential_cannot_be_approv
     }
 }
 
+#[tokio::test]
+async fn a_key_revoked_after_the_checks_but_before_the_claim_stops_the_approval() {
+    // Every rule passes while the key is active; it is revoked before the
+    // claim. The claim checks the key itself, so nothing runs.
+    let recorder = Recorder::default();
+    let key_request = asked_with(ChangeRequesterKind::ApiKey, Some(REQUESTER), 5);
+    let mut revoked = api_key(5, REQUESTER, None);
+    revoked.is_active = false;
+    let db = mock()
+        .append_query_results([vec![key_request.clone()]])
+        .append_query_results([vec![api_key(5, REQUESTER, None)]])
+        .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([vec![user(APPROVER, true)]])
+        .append_query_results([vec![enrollment(APPROVER, 48)]])
+        .append_query_results([vec![settings_row(true, 24, 24)]])
+        .append_query_results([vec![verified_session()]])
+        // The claim finds nothing to move: the key is no longer active.
+        .append_exec_results([updated(0)])
+        .append_query_results([vec![key_request]])
+        .append_query_results([vec![revoked]]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service
+        .approve(41, &approver())
+        .await
+        .expect_err("the revoked key stops it");
+
+    assert!(
+        matches!(error, ApprovalError::RequesterGone { request_id: 41 }),
+        "{error:?}"
+    );
+    assert!(recorder.seen().is_empty(), "the stored request ran");
+    let log = statements(service, db);
+    assert!(
+        log.contains(r#"AND EXISTS(SELECT $7 FROM "api_keys" WHERE "api_keys"."id" = $8"#),
+        "{log}"
+    );
+    assert!(log.contains(r#""api_keys"."is_active" = $"#), "{log}");
+}
+
 #[test]
 fn whoever_stands_behind_a_request_is_not_offered_to_decide_it() {
     let viewer = ApprovalViewer {
@@ -1678,8 +1767,31 @@ async fn counts_separate_what_waits_for_me_from_what_i_asked_for() {
             my_pending: 2,
         }
     );
-    // My own requests never count as waiting for my decision.
-    assert!(statements(service, db).contains(r#""approval_requests"."requested_by" <>"#));
+    // My own requests never count as waiting for my decision, nor those
+    // asked with a key or a token I created, which I may not decide either.
+    let log = statements(service, db);
+    assert!(
+        log.contains(r#""approval_requests"."requested_by" <>"#),
+        "{log}"
+    );
+    assert!(
+        log.contains(r#"NOT ("approval_requests"."requester_kind" = $"#),
+        "{log}"
+    );
+    assert!(
+        log.contains(r#"SELECT "id" FROM "api_keys" WHERE "api_keys"."created_by_user_id" = $"#),
+        "{log}"
+    );
+    assert!(
+        log.contains(
+            r#"SELECT "id" FROM "deployment_tokens" WHERE "deployment_tokens"."created_by" = $"#
+        ),
+        "{log}"
+    );
+    assert!(
+        log.contains(r#""approval_requests"."requester_credential_id" IS NOT NULL"#),
+        "{log}"
+    );
 }
 
 #[test]
@@ -1694,5 +1806,240 @@ fn pagination_is_clamped_to_what_the_list_serves() {
     assert_eq!(
         normalize_pagination(Some(u64::MAX), None).0,
         temps_core::config::MAX_PAGE
+    );
+}
+
+// -- recording under concurrency (real database) -------------------------------
+
+async fn real_database() -> Option<temps_test_utils::TestDatabase> {
+    match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(database) => Some(database),
+        Err(error)
+            if std::env::var_os("TEMPS_TEST_DATABASE_URL").is_none()
+                && temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+        {
+            println!("Docker not available, skipping: {error}");
+            None
+        }
+        Err(error) => panic!("test database failed to start: {error}"),
+    }
+}
+
+async fn real_requester(db: &DatabaseConnection, email: &str) -> i32 {
+    users::ActiveModel {
+        name: Set(email.to_string()),
+        email: Set(email.to_string()),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("insert user")
+    .id
+}
+
+fn from_requester(requester: i32, body: Vec<u8>) -> NewChangeRequest {
+    let mut request = new_request(STORED_BODY);
+    request.requester.user_id = Some(requester);
+    request.request.body = Bytes::from(body);
+    request
+}
+
+async fn pending_rows(db: &DatabaseConnection, requester: i32) -> u64 {
+    approval_requests::Entity::find()
+        .filter(approval_requests::Column::RequestedBy.eq(requester))
+        .count(db)
+        .await
+        .expect("count requests")
+}
+
+#[tokio::test]
+async fn the_same_change_submitted_at_once_is_recorded_once() {
+    let Some(database) = real_database().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let requester = real_requester(db.as_ref(), "concurrent-same@example.test").await;
+    let service = Arc::new(ApprovalService::new(
+        db.clone(),
+        encryption(),
+        Arc::new(ApprovalReplayHandle::new()),
+    ));
+
+    let submissions: Vec<_> = (0..8)
+        .map(|_| {
+            let service = service.clone();
+            tokio::spawn(async move {
+                service
+                    .request_approval(from_requester(requester, STORED_BODY.to_vec()))
+                    .await
+            })
+        })
+        .collect();
+    let mut tickets = Vec::new();
+    for submission in submissions {
+        tickets.push(submission.await.expect("task ran").expect("recorded").id);
+    }
+
+    assert_eq!(pending_rows(db.as_ref(), requester).await, 1);
+    assert!(tickets.iter().all(|id| *id == tickets[0]), "{tickets:?}");
+}
+
+#[tokio::test]
+async fn submissions_at_once_never_pass_the_pending_limit_together() {
+    let Some(database) = real_database().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let requester = real_requester(db.as_ref(), "concurrent-limit@example.test").await;
+    let other = real_requester(db.as_ref(), "concurrent-other@example.test").await;
+    let service = Arc::new(ApprovalService::new(
+        db.clone(),
+        encryption(),
+        Arc::new(ApprovalReplayHandle::new()),
+    ));
+
+    let extra = 6;
+    let submissions: Vec<_> = (0..MAX_PENDING_PER_REQUESTER + extra)
+        .map(|n| {
+            let service = service.clone();
+            tokio::spawn(async move {
+                service
+                    .request_approval(from_requester(
+                        requester,
+                        format!(r#"{{"name":"shop-{n}"}}"#).into_bytes(),
+                    ))
+                    .await
+            })
+        })
+        .collect();
+    let mut refused = 0_u64;
+    for submission in submissions {
+        match submission.await.expect("task ran") {
+            Ok(_) => {}
+            Err(ChangeApprovalError::TooManyPending { .. }) => refused += 1,
+            Err(error) => panic!("unexpected failure: {error}"),
+        }
+    }
+
+    assert_eq!(
+        pending_rows(db.as_ref(), requester).await,
+        MAX_PENDING_PER_REQUESTER
+    );
+    assert_eq!(refused, extra);
+    // Another requester is not held up by this one's limit.
+    service
+        .request_approval(from_requester(other, STORED_BODY.to_vec()))
+        .await
+        .expect("another requester records");
+}
+
+// -- credential attribution (real database) -------------------------------------
+
+async fn real_api_key(db: &DatabaseConnection, user_id: i32, created_by: i32, tag: &str) -> i32 {
+    let mut key: temps_entities::api_keys::ActiveModel =
+        api_key(0, user_id, Some(created_by)).into();
+    key.id = sea_orm::ActiveValue::NotSet;
+    key.name = Set(format!("automation-{tag}"));
+    key.key_hash = Set(format!("hash-{tag}"));
+    key.key_prefix = Set(format!("tk_{tag}"));
+    key.insert(db).await.expect("insert api key").id
+}
+
+fn through_key(requester: i32, key_id: i32, body: &[u8]) -> NewChangeRequest {
+    let mut request = from_requester(requester, body.to_vec());
+    request.requester.kind = ChangeRequesterKind::ApiKey;
+    request.requester.credential_id = Some(key_id);
+    request
+}
+
+#[tokio::test]
+async fn the_same_change_through_another_key_is_its_own_request() {
+    // Asked through a key that was revoked since, the first request can no
+    // longer be approved; asking again through a valid key must not be
+    // answered with it.
+    let Some(database) = real_database().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let requester = real_requester(db.as_ref(), "two-keys@example.test").await;
+    let first_key = real_api_key(db.as_ref(), requester, requester, "first").await;
+    let second_key = real_api_key(db.as_ref(), requester, requester, "second").await;
+    let service = ApprovalService::new(
+        db.clone(),
+        encryption(),
+        Arc::new(ApprovalReplayHandle::new()),
+    );
+
+    let first = service
+        .request_approval(through_key(requester, first_key, STORED_BODY))
+        .await
+        .expect("recorded");
+    let second = service
+        .request_approval(through_key(requester, second_key, STORED_BODY))
+        .await
+        .expect("recorded");
+    let again = service
+        .request_approval(through_key(requester, first_key, STORED_BODY))
+        .await
+        .expect("answered");
+
+    assert_ne!(first.id, second.id);
+    assert_eq!(again.id, first.id);
+    assert_eq!(pending_rows(db.as_ref(), requester).await, 2);
+}
+
+#[tokio::test]
+async fn the_badge_leaves_out_what_was_asked_with_a_key_the_viewer_issued() {
+    let Some(database) = real_database().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let viewer = real_requester(db.as_ref(), "issuer@example.test").await;
+    let requester = real_requester(db.as_ref(), "holder@example.test").await;
+    let issued_by_viewer = real_api_key(db.as_ref(), requester, viewer, "issued").await;
+    let own_key = real_api_key(db.as_ref(), requester, requester, "own").await;
+    let service = ApprovalService::new(
+        db.clone(),
+        encryption(),
+        Arc::new(ApprovalReplayHandle::new()),
+    );
+    let deciding = ApprovalViewer {
+        user_id: Some(viewer),
+        can_decide: true,
+    };
+
+    service
+        .request_approval(through_key(requester, issued_by_viewer, br#"{"name":"a"}"#))
+        .await
+        .expect("recorded");
+    // The viewer may neither approve nor reject it, so it is not theirs to
+    // decide.
+    assert_eq!(
+        service
+            .counts(deciding)
+            .await
+            .expect("counts")
+            .awaiting_my_decision,
+        0
+    );
+
+    service
+        .request_approval(through_key(requester, own_key, br#"{"name":"b"}"#))
+        .await
+        .expect("recorded");
+    // Asked without a credential: still counted (no `NULL IN (...)` drop).
+    service
+        .request_approval(from_requester(requester, br#"{"name":"c"}"#.to_vec()))
+        .await
+        .expect("recorded");
+    assert_eq!(
+        service
+            .counts(deciding)
+            .await
+            .expect("counts")
+            .awaiting_my_decision,
+        2
     );
 }

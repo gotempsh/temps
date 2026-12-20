@@ -13,8 +13,8 @@ use axum::http::Method;
 use chrono::{Duration, Utc};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set, Statement, TransactionTrait,
 };
 use sha2::{Digest, Sha256};
 use temps_core::{
@@ -246,6 +246,20 @@ impl ApprovalService {
         let digest = request_digest(&request.request);
         let same_requester = requester_condition(&request);
 
+        // The lookup for the same request, the pending count and the insert
+        // are one step per requester: two submissions at once would
+        // otherwise both miss the other, recording the same change twice or
+        // passing the pending limit together. Requests from other requesters
+        // do not wait on each other.
+        let txn = self.db.begin().await.map_err(|error| storage(&error))?;
+        txn.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            [requester_lock_key(&request).into()],
+        ))
+        .await
+        .map_err(|error| storage(&error))?;
+
         // Asking again for the same thing while the first request waits is
         // the same request: answer with it instead of piling up copies.
         let existing = approval_requests::Entity::find()
@@ -261,10 +275,21 @@ impl ApprovalService {
                 None => approval_requests::Column::Precondition.is_null(),
             })
             .filter(same_requester.clone())
-            .one(self.db.as_ref())
+            // Through the same credential too: one that was revoked since
+            // would leave the waiting request impossible to approve, and a
+            // resubmission through a valid one would be answered with it.
+            .filter(approval_requests::Column::RequesterKind.eq(request.requester.kind.as_str()))
+            .filter(match request.requester.credential_id {
+                Some(credential_id) => {
+                    approval_requests::Column::RequesterCredentialId.eq(credential_id)
+                }
+                None => approval_requests::Column::RequesterCredentialId.is_null(),
+            })
+            .one(&txn)
             .await
             .map_err(|error| storage(&error))?;
         if let Some(existing) = existing {
+            // Dropping the transaction releases the lock.
             return Ok(ticket(&existing));
         }
 
@@ -272,7 +297,7 @@ impl ApprovalService {
             .filter(approval_requests::Column::Status.eq(ApprovalStatus::Pending.as_str()))
             .filter(approval_requests::Column::ExpiresAt.gt(now))
             .filter(same_requester)
-            .count(self.db.as_ref())
+            .count(&txn)
             .await
             .map_err(|error| storage(&error))?;
         if pending >= MAX_PENDING_PER_REQUESTER {
@@ -283,7 +308,7 @@ impl ApprovalService {
             });
         }
 
-        let settings = load_approval_settings(self.db.as_ref())
+        let settings = load_approval_settings(&txn)
             .await
             .map_err(|error| storage(&error))?;
         let body_encrypted = self
@@ -322,9 +347,10 @@ impl ApprovalService {
             created_at: Set(now),
             ..Default::default()
         }
-        .insert(self.db.as_ref())
+        .insert(&txn)
         .await
         .map_err(|error| storage(&error))?;
+        txn.commit().await.map_err(|error| storage(&error))?;
 
         tracing::info!(
             request_id = row.id,
@@ -425,6 +451,30 @@ impl ApprovalService {
                         .add(approval_requests::Column::RequestedBy.is_null())
                         .add(approval_requests::Column::RequestedBy.ne(user_id)),
                 )
+                // Nor what was asked with a credential this viewer created:
+                // they may neither approve nor reject it.
+                .filter(
+                    asked_with_credential_of(
+                        ChangeRequesterKind::ApiKey,
+                        sea_orm::sea_query::Query::select()
+                            .column(api_keys::Column::Id)
+                            .from(api_keys::Entity)
+                            .and_where(api_keys::Column::CreatedByUserId.eq(user_id))
+                            .to_owned(),
+                    )
+                    .not(),
+                )
+                .filter(
+                    asked_with_credential_of(
+                        ChangeRequesterKind::DeploymentToken,
+                        sea_orm::sea_query::Query::select()
+                            .column(deployment_tokens::Column::Id)
+                            .from(deployment_tokens::Entity)
+                            .and_where(deployment_tokens::Column::CreatedBy.eq(user_id))
+                            .to_owned(),
+                    )
+                    .not(),
+                )
                 .count(self.db.as_ref())
                 .await?
         } else {
@@ -509,12 +559,18 @@ impl ApprovalService {
             .filter(approval_requests::Column::Id.eq(request_id))
             .filter(approval_requests::Column::Status.eq(ApprovalStatus::Pending.as_str()))
             .filter(approval_requests::Column::ExpiresAt.gt(now))
+            // The credential that asked was checked above; checked again in
+            // this statement, a revocation committed since stops the claim.
+            .filter(credential_still_valid(&row, now))
             .exec(self.db.as_ref())
             .await?;
         if claimed.rows_affected == 0 {
-            // Someone else decided it, or it expired, between the read and
-            // the write; say which.
-            self.pending_request(request_id).await?;
+            // Someone else decided it, it expired, or its credential was
+            // revoked, between the read and the write; say which.
+            let current = self.pending_request(request_id).await?;
+            if self.request_credential(&current).await?.revoked {
+                return Err(ApprovalError::RequesterGone { request_id });
+            }
             return Err(ApprovalError::NotPending {
                 request_id,
                 status: ApprovalStatus::Pending.as_str().to_string(),
@@ -1055,6 +1111,73 @@ fn interactive_session(auth: &AuthContext) -> Option<(i32, i32)> {
         | AuthSource::CliToken { .. }
         | AuthSource::ApiKey { .. }
         | AuthSource::DeploymentToken { .. } => None,
+    }
+}
+
+/// The claim's condition that the credential `row` was asked with is still
+/// active and unexpired; always true for a request asked without one.
+fn credential_still_valid(row: &approval_requests::Model, now: chrono::DateTime<Utc>) -> Condition {
+    use sea_orm::sea_query::Query;
+    let Some(credential_id) = row.requester_credential_id else {
+        return Condition::all();
+    };
+    let active = if row.requester_kind == ChangeRequesterKind::ApiKey.as_str() {
+        Query::select()
+            .expr(Expr::val(1))
+            .from(api_keys::Entity)
+            .and_where(api_keys::Column::Id.eq(credential_id))
+            .and_where(api_keys::Column::IsActive.eq(true))
+            .cond_where(
+                Condition::any()
+                    .add(api_keys::Column::ExpiresAt.is_null())
+                    .add(api_keys::Column::ExpiresAt.gt(now)),
+            )
+            .to_owned()
+    } else if row.requester_kind == ChangeRequesterKind::DeploymentToken.as_str() {
+        Query::select()
+            .expr(Expr::val(1))
+            .from(deployment_tokens::Entity)
+            .and_where(deployment_tokens::Column::Id.eq(credential_id))
+            .and_where(deployment_tokens::Column::IsActive.eq(true))
+            .cond_where(
+                Condition::any()
+                    .add(deployment_tokens::Column::ExpiresAt.is_null())
+                    .add(deployment_tokens::Column::ExpiresAt.gt(now)),
+            )
+            .to_owned()
+    } else {
+        return Condition::all();
+    };
+    Condition::all().add(Expr::exists(active))
+}
+
+/// Requests asked with a credential of `kind` among `credential_ids`. The
+/// credential is required to be set, so negating this keeps the requests
+/// asked without one (an SQL `NULL IN (...)` would drop them).
+fn asked_with_credential_of(
+    kind: ChangeRequesterKind,
+    credential_ids: sea_orm::sea_query::SelectStatement,
+) -> Condition {
+    Condition::all()
+        .add(approval_requests::Column::RequesterKind.eq(kind.as_str()))
+        .add(approval_requests::Column::RequesterCredentialId.is_not_null())
+        .add(approval_requests::Column::RequesterCredentialId.in_subquery(credential_ids))
+}
+
+/// The advisory-lock key for one requester: the account behind the request,
+/// or the kind and credential when there is none. Keyed like
+/// [`requester_condition`], so the lock covers exactly the rows it counts.
+fn requester_lock_key(request: &NewChangeRequest) -> String {
+    match request.requester.user_id {
+        Some(user_id) => format!("approval-requester:user:{user_id}"),
+        None => format!(
+            "approval-requester:{}:{}",
+            request.requester.kind.as_str(),
+            request
+                .requester
+                .credential_id
+                .map_or_else(|| "none".to_string(), |id| id.to_string())
+        ),
     }
 }
 

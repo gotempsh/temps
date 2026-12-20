@@ -332,6 +332,32 @@ async fn refuse_protected_environment<C: sea_orm::ConnectionTrait>(
     Ok(())
 }
 
+/// A drop that would give a manual project an uploaded source changes its
+/// source, which waits for a second person while approvals are on; a drop
+/// cannot be held, so it is refused, whatever the environment. Unreadable
+/// settings refuse too.
+async fn refuse_source_promotion<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    project_id: i32,
+) -> Result<(), SourceDropError> {
+    let settings = temps_auth::approvals::load_approval_settings(conn)
+        .await
+        .map_err(|error| SourceDropError::Database {
+            reason: format!(
+                "could not read the approval settings before giving project {project_id} an \
+                 uploaded source: {error}"
+            ),
+        })?;
+    if settings.enabled {
+        tracing::warn!(
+            project_id,
+            "Refused a source drop that would change a manual project's source while approvals are on"
+        );
+        return Err(SourceDropError::SourcePromotionNeedsApproval { project_id });
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl SourceDropDeployer for SourceDropService {
     async fn deploy_source_drop(
@@ -395,6 +421,9 @@ impl SourceDropDeployer for SourceDropService {
                 })?,
         };
         refuse_protected_environment(self.db.as_ref(), project.id, &environment).await?;
+        if promote_manual_source {
+            refuse_source_promotion(self.db.as_ref(), project.id).await?;
+        }
         let (relative_path, absolute_path, size_bytes, checksum) =
             stage_archive(&self.data_dir, &request.archive_path).await?;
         let transaction = self
@@ -1197,6 +1226,35 @@ mod tests {
             &error,
             SourceDropError::ProtectedEnvironment { project_id: 5, environment_id: 9, environment_name }
                 if environment_name == "production"
+        ));
+    }
+
+    #[tokio::test]
+    async fn giving_a_manual_project_an_uploaded_source_is_refused_while_approvals_are_on() {
+        let on = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![approval_settings(true)]])
+            .into_connection();
+        let error = refuse_source_promotion(&on, 5)
+            .await
+            .expect_err("a change of source cannot be held");
+        assert!(matches!(
+            error,
+            SourceDropError::SourcePromotionNeedsApproval { project_id: 5 }
+        ));
+
+        let off = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![approval_settings(false)]])
+            .into_connection();
+        refuse_source_promotion(&off, 5)
+            .await
+            .expect("with approvals off nothing changes");
+
+        let unreadable = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+            .into_connection();
+        assert!(matches!(
+            refuse_source_promotion(&unreadable, 5).await,
+            Err(SourceDropError::Database { .. })
         ));
     }
 

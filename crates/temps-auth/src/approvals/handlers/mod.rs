@@ -176,6 +176,11 @@ impl From<ApprovalError> for Problem {
                 .title("Invalid Approval Settings")
                 .detail(detail)
                 .build(),
+            ApprovalError::SettingsChanged { .. } => conflict()
+                .title("Approval Settings Changed")
+                .detail(detail)
+                .value("error_code", "APPROVAL_SETTINGS_CHANGED")
+                .build(),
             ApprovalError::NoEligibleApprover { .. } => conflict()
                 .title("Nobody Could Approve")
                 .detail(detail)
@@ -312,7 +317,7 @@ pub async fn get_approval_settings(
         (status = 400, description = "A value is out of range"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions, or `APPROVAL_REQUIRED`: approvals are on, so the change was recorded and waits for a second person"),
-        (status = 409, description = "Approvals cannot be turned on: no other administrator has a second factor enrolled"),
+        (status = 409, description = "Approvals cannot be turned on: no other administrator has a second factor enrolled (`APPROVALS_NO_ELIGIBLE_APPROVER`); or the settings changed after this save was checked (`APPROVAL_SETTINGS_CHANGED`), or an approved change no longer matches them (`APPROVED_CHANGE_STALE`); nothing was saved"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -332,7 +337,11 @@ pub async fn update_approval_settings(
     wanted.validate()?;
     let current = state.settings.get().await?;
 
-    if current.enabled && wanted != current {
+    // An approved request always meets the gate, even once approvals are off
+    // or the settings already match: the gate claims the approval, and its
+    // precondition refuses a request held against other settings than these
+    // (one held while approvals were on would otherwise turn them back on).
+    if approved.is_some() || (current.enabled && wanted != current) {
         state
             .gate
             .require(
@@ -380,7 +389,10 @@ pub async fn update_approval_settings(
             .await?;
     }
 
-    let change = state.settings.update(auth.user_id(), wanted).await?;
+    let change = state
+        .settings
+        .update(auth.user_id(), current, wanted)
+        .await?;
     let audit = ApprovalSettingsUpdatedAudit {
         context: audit_context(&auth, &metadata),
         old_enabled: change.previous.enabled,

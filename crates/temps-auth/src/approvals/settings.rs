@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use sea_orm::{
-    sea_query::OnConflict, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, JoinType,
-    PaginatorTrait, QueryFilter, QuerySelect, RelationTrait, Set,
+    sea_query::OnConflict, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
+    EntityTrait, JoinType, PaginatorTrait, QueryFilter, QuerySelect, RelationTrait, Set, Statement,
+    TransactionTrait,
 };
 use temps_entities::approval_settings::{self, SETTINGS_ROW_ID};
 
@@ -125,19 +126,37 @@ impl ApprovalSettingsService {
             .await?)
     }
 
-    /// Save the settings as `actor_id`.
+    /// Save the settings as `actor_id`, over the settings `checked_against`.
     ///
     /// Turning approvals on is refused when nobody else could approve: the
     /// only way back would then be a second person who does not exist.
     /// Turning them off, or changing them while on, is a gated action; the
-    /// handler asks the authorizer before calling this.
+    /// handler asks the authorizer before calling this, deciding from
+    /// `checked_against`. The write is refused when the settings are no
+    /// longer those: a save that needed no approval against them could
+    /// otherwise undo an approved change committed in between.
     pub async fn update(
         &self,
         actor_id: i32,
+        checked_against: ApprovalSettings,
         wanted: ApprovalSettings,
     ) -> Result<ApprovalSettingsChange, ApprovalError> {
         wanted.validate()?;
-        let previous = self.get().await?;
+        let txn = self.db.begin().await?;
+        // The row may not exist yet, so a row lock could not cover the first
+        // save: every save takes this lock instead.
+        txn.execute(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock(hashtextextended('approval-settings', 0))",
+        ))
+        .await?;
+        let previous = load_approval_settings(&txn).await?;
+        if previous != checked_against {
+            return Err(ApprovalError::SettingsChanged {
+                checked: checked_against,
+                current: previous,
+            });
+        }
         if wanted.enabled
             && !previous.enabled
             && self.other_eligible_approvers(actor_id).await? == 0
@@ -167,8 +186,9 @@ impl ApprovalSettingsService {
                     ])
                     .to_owned(),
             )
-            .exec_without_returning(self.db.as_ref())
+            .exec_without_returning(&txn)
             .await?;
+        txn.commit().await?;
 
         Ok(ApprovalSettingsChange {
             previous,

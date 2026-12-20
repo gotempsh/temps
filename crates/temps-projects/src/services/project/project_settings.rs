@@ -99,6 +99,26 @@ impl ProjectService {
         build_settings: TopLevelBuildSettings,
         caller: DeployCaller,
     ) -> Result<Project, ProjectError> {
+        self.update_project_with_build_settings_checked(
+            project_id,
+            request,
+            build_settings,
+            caller,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::update_project_with_build_settings`], refused when the locked
+    /// project no longer has the source `checked_source` (ADR-136).
+    pub async fn update_project_with_build_settings_checked(
+        &self,
+        project_id: i32,
+        request: CreateProjectRequest,
+        build_settings: TopLevelBuildSettings,
+        caller: DeployCaller,
+        checked_source: Option<&super::CheckedSource>,
+    ) -> Result<Project, ProjectError> {
         refuse_storage_aliases_on_update(project_id, &request.storage_service_env_aliases)?;
         // Find the existing project
         let project = projects::Entity::find_by_id(project_id)
@@ -191,7 +211,9 @@ impl ProjectService {
         apply_resolved_preset(&mut active_project, resolved)?;
         active_project.updated_at = Set(chrono::Utc::now());
 
-        let project_found = self.persist_named_project(active_project, false).await?;
+        let project_found = self
+            .persist_named_project(active_project, false, checked_source)
+            .await?;
 
         // Emit ProjectUpdated before reading anything else. Everything after
         // the commit is a fresh await point, and a cancelled request (client
@@ -263,6 +285,7 @@ impl ProjectService {
             image_retention_hours,
             log_ingest_lines_per_sec,
             log_ingest_kib_per_sec,
+            checked_source,
         } = params;
 
         // Validate preview env on-demand timeouts before touching the DB.
@@ -316,6 +339,14 @@ impl ProjectService {
                 "Project {} not found",
                 project_id
             )))?;
+        // ADR-136: a save checked against another project is refused before
+        // any of its several writes; each step that writes the source compares
+        // it again under that step's row lock.
+        super::source_check::ensure_source_unchanged(
+            checked_source.as_ref(),
+            &project,
+            super::source_check::SourceParts::All,
+        )?;
         if project.project_type == ProjectType::Service
             && (git_provider_connection_id.is_some()
                 || main_branch.is_some()
@@ -588,6 +619,11 @@ impl ProjectService {
                     DeployCaller::from_instance_admin(caller.authority.may_claim_reserved_slug()),
                 )
                 .await?;
+            super::source_check::ensure_source_unchanged(
+                checked_source.as_ref(),
+                &project,
+                super::source_check::SourceParts::SourceOnly,
+            )?;
 
             // Verify connection exists and is active if non-zero
             if connection_id > 0 {
@@ -788,6 +824,16 @@ impl ProjectService {
                     DeployCaller::from_instance_admin(caller.authority.may_claim_reserved_slug()),
                 )
                 .await?;
+            super::source_check::ensure_source_unchanged(
+                checked_source.as_ref(),
+                &project,
+                // A connection this request set was written just above.
+                if git_provider_connection_id.is_some() {
+                    super::source_check::SourceParts::SourceButConnection
+                } else {
+                    super::source_check::SourceParts::SourceOnly
+                },
+            )?;
             let initial_public_ports = compose_public_ports(project.preset_config.as_ref());
 
             // `repo_owner`/`repo_name` and `git_url` are read by different

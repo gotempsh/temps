@@ -29,20 +29,7 @@ pub(super) struct BranchChange<'a> {
     pub precondition: String,
 }
 
-/// What a settings save overwrites, as it is now: the columns
-/// `update_environment_settings` writes. Not the deployment or activity
-/// columns, which change on their own.
-pub(super) fn settings_fingerprint(environment: &temps_entities::environments::Model) -> String {
-    temps_core::state_fingerprint(&(
-        &environment.branch,
-        &environment.deployment_config,
-        environment.protected,
-        environment.attack_mode,
-        &environment.shield_mode,
-        &environment.shield_exempt_paths,
-        environment.force_https,
-    ))
-}
+pub(super) use crate::services::environment_service::settings_fingerprint;
 
 fn describe(branch: &Option<String>) -> String {
     branch

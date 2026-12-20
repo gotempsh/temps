@@ -33,6 +33,35 @@ fn optional(value: Option<&str>) -> &str {
     value.filter(|value| !value.is_empty()).unwrap_or("(none)")
 }
 
+/// A Git URL as an approver may read it. The service refuses a URL that
+/// carries credentials, but the details are built before it runs and are
+/// stored and shown apart from the encrypted request: userinfo and a query
+/// string are masked, and something that is not a URL is not shown at all.
+fn shown_git_url(url: &str) -> String {
+    match url::Url::parse(url) {
+        // `token:secret@host:path` parses too, as a scheme and an opaque
+        // path that would be shown whole: only a URL with a host is shown.
+        Ok(mut parsed) if parsed.has_host() => {
+            if !parsed.username().is_empty() {
+                let _ = parsed.set_username("***");
+            }
+            if parsed.password().is_some() {
+                let _ = parsed.set_password(Some("***"));
+            }
+            if parsed.query().is_some() {
+                parsed.set_query(Some("***"));
+            }
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
+        Ok(_) | Err(_) => "(not a valid URL; not shown)".to_string(),
+    }
+}
+
+fn connection(id: Option<i32>) -> String {
+    id.map_or_else(|| "(none)".to_string(), |id| format!("#{id}"))
+}
+
 fn repository(owner: Option<&str>, name: Option<&str>) -> String {
     match (
         owner.filter(|value| !value.is_empty()),
@@ -105,9 +134,23 @@ pub(super) async fn create_project(
                     ApprovalDetail::new("Source", source_label(&project.source_type)),
                     ApprovalDetail::new(
                         "Repository",
-                        project.git_url.clone().unwrap_or_else(|| {
-                            repository(project.repo_owner.as_deref(), project.repo_name.as_deref())
-                        }),
+                        project
+                            .git_url
+                            .as_deref()
+                            .filter(|url| !url.is_empty())
+                            .map_or_else(
+                                || {
+                                    repository(
+                                        project.repo_owner.as_deref(),
+                                        project.repo_name.as_deref(),
+                                    )
+                                },
+                                shown_git_url,
+                            ),
+                    ),
+                    ApprovalDetail::new(
+                        "Git connection",
+                        connection(project.git_provider_connection_id),
                     ),
                     ApprovalDetail::new("Branch", optional(Some(project.main_branch.as_str()))),
                     ApprovalDetail::new("Preset", optional(Some(project.preset.as_str()))),
@@ -242,12 +285,29 @@ impl ProjectSource {
     }
 
     fn repository(&self) -> String {
-        self.git_url.clone().unwrap_or_else(|| {
-            repository(
-                Some(self.repo_owner.as_str()),
-                Some(self.repo_name.as_str()),
-            )
-        })
+        self.git_url.as_deref().map_or_else(
+            || {
+                repository(
+                    Some(self.repo_owner.as_str()),
+                    Some(self.repo_name.as_str()),
+                )
+            },
+            shown_git_url,
+        )
+    }
+}
+
+impl From<&ProjectSource> for crate::services::CheckedSource {
+    fn from(source: &ProjectSource) -> Self {
+        Self {
+            source_type: source.source_type,
+            git_provider_connection_id: source.git_provider_connection_id,
+            git_url: source.git_url.clone(),
+            repo_owner: source.repo_owner.clone(),
+            repo_name: source.repo_name.clone(),
+            main_branch: source.branch.clone(),
+            held_state: None,
+        }
     }
 }
 
@@ -267,12 +327,18 @@ fn source_label(source_type: &SourceType) -> String {
 /// reads the project's name and source, `wanted` says what the request
 /// makes of it. Neither runs while the policy lets the action through, so
 /// with approvals off the handler does exactly what it did before.
+///
+/// Returns the source the decision was made against, when one was read: the
+/// handler hands it to the write, which refuses if the project's source is no
+/// longer that once it holds the row lock. Otherwise a request let through as
+/// "no change" could write back a source an approved change replaced after
+/// this read.
 pub(super) async fn change_project_source<L, Fut, W>(
     call: GateCall<'_>,
     project_id: i32,
     load_current: L,
     wanted: W,
-) -> Result<(), Problem>
+) -> Result<Option<crate::services::CheckedSource>, Problem>
 where
     L: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<CurrentProject, Problem>>,
@@ -280,16 +346,23 @@ where
 {
     let action = SensitiveAction::ChangeProjectSource { project_id };
     if call.approved.is_none() && call.gate.allows(call.auth, &action).await {
-        return Ok(());
+        return Ok(None);
     }
     let CurrentProject {
         name: project_name,
         source: current,
         state,
     } = load_current().await?;
+    // A replayed approval also binds the write to the whole project it was
+    // held against: the gate checks that state here, the write again under
+    // its row lock.
+    let checked = crate::services::CheckedSource {
+        held_state: call.approved.is_some().then(|| state.clone()),
+        ..crate::services::CheckedSource::from(&current)
+    };
     let wanted = wanted(&current);
     if call.approved.is_none() && wanted == current {
-        return Ok(());
+        return Ok(Some(checked));
     }
     call.gate
         .require(call.auth, call.metadata, call.approved, action, || {
@@ -319,6 +392,17 @@ where
                             optional(Some(current.branch.as_str()))
                         ),
                     ),
+                    // The connection decides which Git host and credentials
+                    // fetch the code, so a change of it alone is a change of
+                    // source the approver has to see.
+                    ApprovalDetail::new(
+                        "Git connection",
+                        format!(
+                            "{} (now {})",
+                            connection(wanted.git_provider_connection_id),
+                            connection(current.git_provider_connection_id)
+                        ),
+                    ),
                 ],
                 // These requests write every setting they carry, so an
                 // approval only stands for the project as it was when the
@@ -327,7 +411,8 @@ where
                 request: call.held,
             }
         })
-        .await
+        .await?;
+    Ok(Some(checked))
 }
 
 /// `POST /projects/{id}/trigger-pipeline` to a protected environment
@@ -396,31 +481,9 @@ pub(super) struct CurrentProject {
     pub state: String,
 }
 
-/// Fingerprint of a project's settings: what the source-changing requests
-/// write. Bookkeeping that moves on its own (when it was last updated or
-/// deployed, the webhook Temps registered, the provider type resolved from
-/// the connection) is left out, so a deploy does not make an approval stale.
-pub(super) fn project_state(project: &crate::services::types::Project) -> String {
-    match serde_json::to_value(project) {
-        Ok(settings) => settings_state(settings),
-        Err(_) => temps_core::state_fingerprint(project),
-    }
-}
-
-fn settings_state(mut settings: serde_json::Value) -> String {
-    if let Some(fields) = settings.as_object_mut() {
-        for volatile in [
-            "updated_at",
-            "last_deployment",
-            "gitlab_webhook_id",
-            "github_webhook_id",
-            "git_provider_type",
-        ] {
-            fields.remove(volatile);
-        }
-    }
-    temps_core::state_fingerprint(&settings)
-}
+pub(super) use crate::services::project::project_state;
+#[cfg(test)]
+pub(super) use crate::services::project::settings_state;
 
 /// The project's name, source and settings, for [`change_project_source`].
 pub(super) async fn current_source(

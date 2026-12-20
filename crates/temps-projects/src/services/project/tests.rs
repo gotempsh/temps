@@ -5900,7 +5900,7 @@ async fn legacy_duplicate_names_allow_unrelated_updates_and_unchanged_settings()
     };
     assert_eq!(
         service
-            .persist_named_project(update, false)
+            .persist_named_project(update, false, None)
             .await
             .unwrap()
             .directory,
@@ -5955,8 +5955,8 @@ async fn concurrent_project_renames_keep_names_unique() {
     a.name = Set("Shared".to_string());
     b.name = Set("shared".to_string());
     let (a, b) = tokio::join!(
-        service.persist_named_project(a, false),
-        service.persist_named_project(b, false)
+        service.persist_named_project(a, false, None),
+        service.persist_named_project(b, false, None)
     );
     assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
     assert!(
@@ -10088,4 +10088,146 @@ async fn project_creation_refuses_environment_variable_keys_a_container_cannot_u
         .map(|variable| variable.key)
         .collect();
     assert_eq!(keys, vec!["API_URL".to_string()]);
+}
+
+// -- ADR-136: source writes compare the source the caller checked ---------------
+
+#[tokio::test]
+async fn a_source_type_change_checked_against_another_source_is_refused() {
+    if !temps_test_utils::docker_available().await {
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let queue = Arc::new(MockJobQueue::new());
+    let service = create_test_services(db.clone(), queue.clone()).await;
+    let project = service
+        .create_project(create_request("Checked source type"))
+        .await
+        .unwrap();
+    // Checked while the branch was `release`; it is `main` now.
+    let mut checked = CheckedSource::of_project(&project);
+    checked.main_branch = "release".to_string();
+
+    let error = service
+        .set_source_type_checked(
+            project.id,
+            temps_entities::source_type::SourceType::DockerImage,
+            DeployCaller::default(),
+            Some(&checked),
+        )
+        .await
+        .err()
+        .expect("a stale check refuses the write");
+
+    assert!(
+        matches!(error, ProjectError::SourceChangedWhileSaving { project_id } if project_id == project.id),
+        "{error:?}"
+    );
+    let stored = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.source_type,
+        temps_entities::source_type::SourceType::Git
+    );
+
+    // Checked against the source as it is, the same change is written.
+    service
+        .set_source_type_checked(
+            project.id,
+            temps_entities::source_type::SourceType::DockerImage,
+            DeployCaller::default(),
+            Some(&CheckedSource::of_project(&project)),
+        )
+        .await
+        .expect("an up-to-date check writes");
+}
+
+#[tokio::test]
+async fn a_settings_save_checked_against_another_source_writes_no_source() {
+    if !temps_test_utils::docker_available().await {
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let queue = Arc::new(MockJobQueue::new());
+    let service = create_test_services(db.clone(), queue.clone()).await;
+    let project = service
+        .create_project(create_request("Checked settings"))
+        .await
+        .unwrap();
+    // The save was let through as "no change" against branch `release`; an
+    // approved change has since set `main`. Writing `release` now would
+    // revert it without a second person.
+    let mut checked = CheckedSource::of_project(&project);
+    checked.main_branch = "release".to_string();
+
+    let error = service
+        .update_project_settings(
+            project.id,
+            UpdateProjectSettingsParams {
+                main_branch: Some("release".to_string()),
+                checked_source: Some(checked),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("a stale check refuses the source write");
+
+    assert!(
+        matches!(error, ProjectError::SourceChangedWhileSaving { project_id } if project_id == project.id),
+        "{error:?}"
+    );
+    let stored = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.main_branch, "main");
+}
+
+#[tokio::test]
+async fn a_source_write_compares_the_locked_row_not_the_first_read() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    let mut read = project_for_hosting_lock_test("checked-lock");
+    read.source_type = temps_entities::source_type::SourceType::Git;
+    // The first read still shows the checked branch; by the time the write
+    // holds the row lock, another change has set `release`.
+    let mut locked = read.clone();
+    locked.main_branch = "release".to_string();
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![read.clone()], vec![locked]])
+            .into_connection(),
+    );
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+
+    let error = service
+        .set_source_type_checked(
+            read.id,
+            temps_entities::source_type::SourceType::DockerImage,
+            DeployCaller::default(),
+            Some(&CheckedSource::of_row(&read)),
+        )
+        .await
+        .err()
+        .expect("the locked row decides");
+
+    assert!(
+        matches!(error, ProjectError::SourceChangedWhileSaving { project_id } if project_id == read.id),
+        "{error:?}"
+    );
+    drop(service);
+    let log = format!(
+        "{:?}",
+        Arc::try_unwrap(db)
+            .expect("the service held the only other handle")
+            .into_transaction_log()
+    );
+    assert!(log.contains("FOR UPDATE"), "{log}");
+    assert!(!log.contains(" SET "), "{log}");
 }

@@ -23,6 +23,7 @@ use temps_core::{
     ApprovalDetail, ApprovedChange, ReplayableRequest, RequestMetadata, SensitiveAction,
 };
 use temps_entities::environments;
+use temps_entities::preset::ImageRuntimeConfig;
 
 use super::remote_deployments::{
     deployment_target_problem, load_deployment_project, DeployFromImageRequest,
@@ -83,6 +84,9 @@ pub(crate) struct ProtectedTarget<'a> {
     /// What the approver is shown: the image, bundle, branch or deployment.
     /// Names and ids, never a variable's value.
     pub details: Vec<ApprovalDetail>,
+    /// State outside the request that decides what runs, as it is now; an
+    /// approval only stands for that state (ADR-136).
+    pub precondition: Option<String>,
 }
 
 /// Hold `held` for a second person when `target` is protected and the
@@ -120,8 +124,10 @@ pub(crate) async fn require(
                 details: target.details,
                 request: held,
                 // A deployment adds to the environment; it overwrites no
-                // settings, so a later change does not make it stale.
-                precondition: None,
+                // settings, so a later change does not make it stale. What
+                // it takes from outside the request (an image deploy's saved
+                // runtime) is the precondition, when it takes anything.
+                precondition: target.precondition,
             },
         )
         .await
@@ -238,6 +244,7 @@ impl HandlerCall<'_> {
             project_id,
             &environment,
             details,
+            None,
             held,
         )
         .await
@@ -266,6 +273,7 @@ impl HandlerCall<'_> {
             project_id,
             &environment,
             details,
+            None,
             held,
         )
         .await
@@ -284,6 +292,30 @@ impl HandlerCall<'_> {
             project_id,
             environment,
             details,
+            None,
+            held,
+        )
+        .await
+    }
+
+    /// An image deploy. What the request leaves out comes from the project's
+    /// saved runtime when it runs, so the approver is shown that runtime and
+    /// the approval only stands for it: a runtime saved while the request
+    /// waits makes the approved run stale instead of running something else.
+    pub(crate) async fn deploy_image(
+        self,
+        environment: &environments::Model,
+        request: &DeployFromImageRequest,
+        saved: Option<&ImageRuntimeConfig>,
+        held: ReplayableRequest,
+    ) -> Result<(), Problem> {
+        let project_id = environment.project_id;
+        self.ask(
+            ProtectedOperation::Deploy,
+            project_id,
+            environment,
+            image_details(request, saved),
+            image_precondition(request, saved),
             held,
         )
         .await
@@ -295,6 +327,7 @@ impl HandlerCall<'_> {
         project_id: i32,
         environment: &environments::Model,
         details: Vec<ApprovalDetail>,
+        precondition: Option<String>,
         held: ReplayableRequest,
     ) -> Result<(), Problem> {
         // An unprotected environment is not asked about, so its project is
@@ -308,29 +341,71 @@ impl HandlerCall<'_> {
             project_name: &project.name,
             environment,
             details,
+            precondition,
         };
         require(self.call, operation, target, held).await
     }
 }
 
 /// What the approver is shown for a deploy from an image: the image and the
-/// command it runs.
-pub(crate) fn image_details(request: &DeployFromImageRequest) -> Vec<ApprovalDetail> {
-    let image = request
-        .image_ref
-        .clone()
-        .unwrap_or_else(|| match request.external_image_id {
-            Some(id) => format!("registered image {id}"),
-            None => "(the project's saved image)".to_string(),
-        });
-    let command = request
-        .command
-        .as_ref()
-        .map_or_else(|| "(unchanged)".to_string(), |command| command.join(" "));
+/// command it runs, resolved from the project's saved runtime where the
+/// request leaves them out.
+pub(crate) fn image_details(
+    request: &DeployFromImageRequest,
+    saved: Option<&ImageRuntimeConfig>,
+) -> Vec<ApprovalDetail> {
+    let image = match (&request.image_ref, request.external_image_id, saved) {
+        (Some(image), _, _) => image.clone(),
+        (None, Some(id), _) => format!("registered image {id}"),
+        (None, None, Some(saved)) => format!("{} (the project's saved image)", saved.image_ref),
+        (None, None, None) => "(none)".to_string(),
+    };
+    let saved_command = saved
+        .and_then(|saved| saved.command.as_deref())
+        .filter(|command| !command.is_empty());
+    let command = match (request.command.as_deref(), saved_command) {
+        (Some([]), _) | (None, None) => "(the image's default command)".to_string(),
+        (Some(command), _) => shown_command(command),
+        (None, Some(saved)) => format!("{} (the project's saved command)", shown_command(saved)),
+    };
     vec![
         ApprovalDetail::new("Image", image),
-        ApprovalDetail::new("Command", command),
+        ApprovalDetail::new("Command (argument values not shown)", command),
     ]
+}
+
+/// The saved runtime an image deploy takes anything from, as it is now; none
+/// when the request names its image, command and health check itself.
+pub(crate) fn image_precondition(
+    request: &DeployFromImageRequest,
+    saved: Option<&ImageRuntimeConfig>,
+) -> Option<String> {
+    let names_its_image = request.image_ref.is_some() || request.external_image_id.is_some();
+    if names_its_image && request.command.is_some() && request.health_check_path.is_some() {
+        return None;
+    }
+    Some(temps_core::state_fingerprint(&saved.map(|saved| {
+        (&saved.image_ref, &saved.command, &saved.health_check_path)
+    })))
+}
+
+/// A command as the approval details show it. Details are stored and listed
+/// apart from the encrypted request, so they never carry a value a command
+/// line may hold (a password after a flag, a token in an argument): the
+/// program and the flag names are shown, every value is masked.
+fn shown_command(command: &[String]) -> String {
+    let mut parts = command.iter();
+    let Some(program) = parts.next() else {
+        return "(the image's default command)".to_string();
+    };
+    std::iter::once(program.clone())
+        .chain(parts.map(|part| match part.split_once('=') {
+            Some((flag, _)) if flag.starts_with('-') => format!("{flag}=***"),
+            None if part.starts_with('-') => part.clone(),
+            _ => "***".to_string(),
+        }))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -499,10 +574,103 @@ mod tests {
                 project_name: "shop",
                 environment: &environment,
                 details: vec![ApprovalDetail::new("Deployment", "41")],
+                precondition: None,
             },
             held(),
         )
         .await
+    }
+
+    fn image_request(body: serde_json::Value) -> DeployFromImageRequest {
+        serde_json::from_value(body).expect("a valid image request")
+    }
+
+    fn saved_runtime(image: &str, command: Option<&[&str]>) -> ImageRuntimeConfig {
+        ImageRuntimeConfig {
+            image_ref: image.to_string(),
+            command: command.map(|parts| parts.iter().map(|part| part.to_string()).collect()),
+            health_check_path: Some("/health".to_string()),
+        }
+    }
+
+    fn shown(details: &[ApprovalDetail]) -> Vec<(&str, &str)> {
+        details
+            .iter()
+            .map(|detail| (detail.label.as_str(), detail.value.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn an_image_deploy_shows_the_saved_runtime_it_will_run() {
+        let saved = saved_runtime(
+            "registry.example.test/app:7",
+            Some(&["server", "--port", "8080"]),
+        );
+        let details = image_details(&image_request(serde_json::json!({})), Some(&saved));
+        assert_eq!(
+            shown(&details),
+            vec![
+                (
+                    "Image",
+                    "registry.example.test/app:7 (the project's saved image)"
+                ),
+                (
+                    "Command (argument values not shown)",
+                    "server --port *** (the project's saved command)"
+                ),
+            ]
+        );
+        // What the request names wins over the saved runtime.
+        let named = image_details(
+            &image_request(serde_json::json!({
+                "image_ref": "registry.example.test/app:8",
+                "command": [],
+            })),
+            Some(&saved),
+        );
+        assert_eq!(
+            shown(&named),
+            vec![
+                ("Image", "registry.example.test/app:8"),
+                (
+                    "Command (argument values not shown)",
+                    "(the image's default command)"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_command_is_shown_without_its_values() {
+        let details = image_details(
+            &image_request(serde_json::json!({
+                "image_ref": "registry.example.test/cache:7",
+                "command": ["cache-server", "--requirepass", "example-password", "--token=tok-example", "-v"],
+            })),
+            None,
+        );
+        let command = details[1].value.as_str();
+        assert_eq!(command, "cache-server --requirepass *** --token=*** -v");
+        assert!(!command.contains("example-password") && !command.contains("tok-example"));
+    }
+
+    #[test]
+    fn an_image_deploy_that_takes_from_the_saved_runtime_holds_it_as_its_precondition() {
+        let before = saved_runtime("registry.example.test/app:7", None);
+        let after = saved_runtime("registry.example.test/app:9", None);
+        let partial = image_request(serde_json::json!({}));
+        let held = image_precondition(&partial, Some(&before));
+        assert!(held.is_some());
+        // A runtime saved while the request waited: the replay is stale.
+        assert_ne!(held, image_precondition(&partial, Some(&after)));
+        assert_eq!(held, image_precondition(&partial, Some(&before)));
+        // A request that names everything it runs takes nothing saved.
+        let complete = image_request(serde_json::json!({
+            "image_ref": "registry.example.test/app:8",
+            "command": ["server"],
+            "health_check_path": "/ready",
+        }));
+        assert_eq!(image_precondition(&complete, Some(&before)), None);
     }
 
     #[tokio::test]
@@ -674,7 +842,7 @@ mod tests {
                 remote,
                 "pub async fn deploy_from_image(",
                 "project_scope_guard!(auth, project_id);",
-                ".deploy(&environment, details, held)",
+                ".deploy_image(&environment, &req, saved_runtime.as_ref(), held)",
                 "resolve_deploy_image(",
             ),
             (
@@ -682,7 +850,7 @@ mod tests {
                 "pub async fn deploy_from_image(",
                 "authorize_local_image_claim(",
                 "Upload::LocalImageClaim",
-                ".deploy(&environment, details, held)",
+                ".deploy_image(&environment, &req, saved_runtime.as_ref(), held)",
             ),
             (
                 remote,

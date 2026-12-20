@@ -60758,7 +60758,7 @@ export type UpdateApprovalSettingsErrors = {
      */
     403: unknown;
     /**
-     * Approvals cannot be turned on: no other administrator has a second factor enrolled
+     * Approvals cannot be turned on: no other administrator has a second factor enrolled (`APPROVALS_NO_ELIGIBLE_APPROVER`); or the settings changed after this save was checked (`APPROVAL_SETTINGS_CHANGED`), or an approved change no longer matches them (`APPROVED_CHANGE_STALE`); nothing was saved
      */
     409: unknown;
     /**
@@ -86440,6 +86440,10 @@ export type UpdateProjectErrors = {
      */
     404: unknown;
     /**
+     * The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -86866,6 +86870,10 @@ export type ChangeProjectSourceErrors = {
      * Project not found
      */
     404: unknown;
+    /**
+     * The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -96848,6 +96856,10 @@ export type UpdateEnvironmentSettingsErrors = {
      */
     404: unknown;
     /**
+     * The environment's settings changed after this request was checked (`error_code` `ENVIRONMENT_SETTINGS_CHANGED`), or an approved save no longer matches the environment it was held against (`APPROVED_CHANGE_STALE`); nothing was saved
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -105193,6 +105205,10 @@ export type UpdateGitSettingsErrors = {
      */
     404: unknown;
     /**
+     * The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -110580,6 +110596,10 @@ export type UpdateProjectSettingsErrors = {
      * Project not found
      */
     404: unknown;
+    /**
+     * The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed
+     */
+    409: unknown;
     /**
      * The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)
      */

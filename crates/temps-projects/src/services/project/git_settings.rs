@@ -62,6 +62,43 @@ impl ProjectService {
         pull_only_root_directory: Option<bool>,
         caller: DeployCaller,
     ) -> Result<Project, ProjectError> {
+        self.update_git_settings_checked(
+            project_id,
+            git_provider_connection_id,
+            main_branch,
+            repo_owner,
+            repo_name,
+            preset,
+            directory,
+            preset_config,
+            git_url,
+            is_public_repo,
+            pull_only_root_directory,
+            caller,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::update_git_settings`], refused when the locked project no
+    /// longer has the source `checked_source` (ADR-136).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_git_settings_checked(
+        &self,
+        project_id: i32,
+        git_provider_connection_id: Option<i32>,
+        main_branch: String,
+        repo_owner: String,
+        repo_name: String,
+        preset: Option<String>,
+        directory: String,
+        preset_config: Option<serde_json::Value>,
+        git_url: Option<String>,
+        is_public_repo: Option<bool>,
+        pull_only_root_directory: Option<bool>,
+        caller: DeployCaller,
+        checked_source: Option<&super::CheckedSource>,
+    ) -> Result<Project, ProjectError> {
         // Get the current project (includes the old gitlab_webhook_id / signing_token)
         let project = projects::Entity::find_by_id(project_id)
             .one(self.db.as_ref())
@@ -70,6 +107,13 @@ impl ProjectService {
                 "Project {} not found",
                 project_id
             )))?;
+        // Refused before any provider call when already stale; compared again
+        // under the row lock below, which is what makes it hold.
+        super::source_check::ensure_source_unchanged(
+            checked_source,
+            &project,
+            super::source_check::SourceParts::All,
+        )?;
         // ADR 045: the other half of the source-definition gate (see
         // `update_project_settings_as`). This endpoint owns `git_url` — the
         // URL the deployment actually clones — and always rewrites the owner,
@@ -515,6 +559,11 @@ impl ProjectService {
             .await?
             .ok_or_else(|| ProjectError::NotFound(format!("Project {project_id} not found")))?;
         self.guard_granted_project_write(&locked_project.slug, "the source repository", caller)?;
+        super::source_check::ensure_source_unchanged(
+            checked_source,
+            &locked_project,
+            super::source_check::SourceParts::All,
+        )?;
         let previous_public_ports = compose_public_ports(locked_project.preset_config.as_ref());
         if locked_project.project_type == ProjectType::Service {
             return Err(ProjectError::InvalidInput(

@@ -299,7 +299,7 @@ async fn with_approvals_off_a_change_of_source_is_let_through_without_reading_th
     for stored in [None, Some(false)] {
         for (who, auth, _) in callers() {
             let (gate, recorded) = default_gate(stored, 1);
-            change_project_source(
+            let checked = change_project_source(
                 call(
                     &gate,
                     &auth,
@@ -315,6 +315,9 @@ async fn with_approvals_off_a_change_of_source_is_let_through_without_reading_th
             )
             .await
             .unwrap_or_else(|problem| panic!("{who} was stopped: {problem:?}"));
+            // Nothing was read, so the write compares nothing: with approvals
+            // off it behaves as it did.
+            assert_eq!(checked, None, "{who}");
             assert!(recorded.all().is_empty(), "{who}");
         }
     }
@@ -418,6 +421,10 @@ async fn with_approvals_on_creating_a_project_is_held_and_described_without_secr
         "{details:?}"
     );
     assert!(details.contains(&("Branch", "main")), "{details:?}");
+    assert!(
+        details.contains(&("Git connection", "(none)")),
+        "{details:?}"
+    );
     assert!(details.contains(&("Deploys on push", "Yes")), "{details:?}");
     assert!(
         details.contains(&("Environment variables", "1 (values not shown)")),
@@ -514,8 +521,149 @@ async fn with_approvals_on_a_change_of_source_is_held_showing_what_changes() {
                 "example-owner/another-repository (now example-owner/example-repository)"
             ),
             ("Branch", "release (now main)"),
+            ("Git connection", "#4 (now #4)"),
         ]
     );
+}
+
+/// The details of the request `change_project_source` records for `wanted`.
+async fn source_change_details(
+    current: ProjectSource,
+    wanted: ProjectSource,
+) -> Vec<(String, String)> {
+    let (gate, recorded) = default_gate(Some(true), 2);
+    let auth = AuthContext::new_persisted_session(user(true), Role::Admin, 11);
+    let request = held(Method::POST, "/api/projects/5/git", r#"{}"#);
+    let problem = change_project_source(
+        call(&gate, &auth, &metadata(), request),
+        PROJECT,
+        || async { Ok(project(current, "v1")) },
+        |_| wanted,
+    )
+    .await
+    .expect_err("held");
+    assert_eq!(code(&problem), Some("APPROVAL_REQUIRED"));
+    recorded.all()[0]
+        .details
+        .iter()
+        .map(|detail| (detail.label.clone(), detail.value.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_change_of_the_git_connection_alone_shows_both_connections() {
+    let details = source_change_details(
+        git_source("main"),
+        ProjectSource {
+            git_provider_connection_id: Some(9),
+            ..git_source("main")
+        },
+    )
+    .await;
+    assert!(
+        details.contains(&("Git connection".to_string(), "#9 (now #4)".to_string())),
+        "{details:?}"
+    );
+    let removed = source_change_details(
+        git_source("main"),
+        ProjectSource {
+            git_provider_connection_id: None,
+            ..git_source("main")
+        },
+    )
+    .await;
+    assert!(
+        removed.contains(&("Git connection".to_string(), "(none) (now #4)".to_string())),
+        "{removed:?}"
+    );
+}
+
+#[tokio::test]
+async fn credentials_in_a_git_url_never_reach_the_approval_details() {
+    let current = ProjectSource {
+        git_url: Some("https://old-user:old-secret@git.example.test/team/app.git".to_string()),
+        ..git_source("main")
+    };
+    let wanted = ProjectSource {
+        git_url: Some(
+            "https://ghp_exampletoken@git.example.test/team/app.git?private_token=tok-example#frag"
+                .to_string(),
+        ),
+        ..git_source("main")
+    };
+    let details = source_change_details(current, wanted).await;
+    let shown = format!("{details:?}");
+    for secret in [
+        "old-user",
+        "old-secret",
+        "ghp_exampletoken",
+        "tok-example",
+        "frag",
+    ] {
+        assert!(!shown.contains(secret), "{secret} shown in {shown}");
+    }
+    assert!(
+        details.contains(&(
+            "Repository".to_string(),
+            "https://***@git.example.test/team/app.git?*** \
+             (now https://***:***@git.example.test/team/app.git)"
+                .to_string()
+        )),
+        "{details:?}"
+    );
+
+    let not_a_url = source_change_details(
+        git_source("main"),
+        ProjectSource {
+            git_url: Some("deploy-token:s3cret@git.example.test:team/app.git".to_string()),
+            ..git_source("main")
+        },
+    )
+    .await;
+    assert!(
+        !format!("{not_a_url:?}").contains("s3cret"),
+        "{not_a_url:?}"
+    );
+}
+
+#[tokio::test]
+async fn creating_a_project_from_a_git_url_with_credentials_does_not_show_them() {
+    let (gate, recorded) = default_gate(Some(true), 1);
+    let auth = AuthContext::new_persisted_session(user(false), Role::Admin, 11);
+    let mut project = new_project();
+    project.git_url = Some("https://user:s3cret-pass@git.example.test/team/app.git".to_string());
+    project.git_provider_connection_id = Some(7);
+
+    create_project(
+        call(
+            &gate,
+            &auth,
+            &metadata(),
+            held(Method::POST, "/api/projects", "{}"),
+        ),
+        &project,
+    )
+    .await
+    .expect_err("held");
+
+    let recorded = recorded.all();
+    let details: Vec<(&str, &str)> = recorded[0]
+        .details
+        .iter()
+        .map(|detail| (detail.label.as_str(), detail.value.as_str()))
+        .collect();
+    assert!(
+        !format!("{details:?}").contains("s3cret-pass"),
+        "{details:?}"
+    );
+    assert!(
+        details.contains(&(
+            "Repository",
+            "https://***:***@git.example.test/team/app.git"
+        )),
+        "{details:?}"
+    );
+    assert!(details.contains(&("Git connection", "#7")), "{details:?}");
 }
 
 #[tokio::test]
@@ -525,7 +673,7 @@ async fn with_approvals_on_an_update_that_leaves_the_source_alone_is_not_held() 
     let (gate, recorded) = default_gate(Some(true), 1);
     let auth = AuthContext::new_persisted_session(user(true), Role::Admin, 11);
 
-    change_project_source(
+    let checked = change_project_source(
         call(
             &gate,
             &auth,
@@ -540,6 +688,20 @@ async fn with_approvals_on_an_update_that_leaves_the_source_alone_is_not_held() 
     .expect("nothing about the source changes");
 
     assert!(recorded.all().is_empty());
+    // Let through as "no change" against this source: the write refuses if
+    // the project no longer has it once it holds the row lock.
+    assert_eq!(
+        checked,
+        Some(crate::services::CheckedSource {
+            source_type: SourceType::Git,
+            git_provider_connection_id: Some(4),
+            git_url: None,
+            repo_owner: "example-owner".to_string(),
+            repo_name: "example-repository".to_string(),
+            main_branch: "main".to_string(),
+            held_state: None,
+        })
+    );
 }
 
 #[tokio::test]
@@ -729,14 +891,14 @@ fn every_gated_handler_asks_after_its_guards_and_before_it_writes() {
             "pub async fn update_project(",
             "project_scope_guard!(auth, id);",
             "approval_gates::change_project_source(",
-            ".update_project_with_build_settings(",
+            ".update_project_with_build_settings_checked(",
         ),
         (
             handlers,
             "pub async fn change_project_source(",
             "project_access_guard!(auth, id, state.project_access_checker);",
             "approval_gates::change_project_source(",
-            ".set_source_type(",
+            ".set_source_type_checked(",
         ),
         (
             handlers,
@@ -757,7 +919,7 @@ fn every_gated_handler_asks_after_its_guards_and_before_it_writes() {
             "pub async fn update_git_settings(",
             "project_access_guard!(auth, project_id, state.project_access_checker);",
             "approval_gates::change_project_source(",
-            ".update_git_settings(",
+            ".update_git_settings_checked(",
         ),
     ] {
         let start = source.find(handler).unwrap_or_else(|| panic!("{handler}"));
@@ -983,7 +1145,7 @@ async fn an_approved_change_of_source_runs_when_the_project_is_as_it_was_held() 
     let approved = ApprovedChange::new(1, "change_project_source".to_string())
         .with_precondition(Some("v1".to_string()));
 
-    change_project_source(
+    let checked = change_project_source(
         GateCall {
             gate: &gate,
             auth: &auth,
@@ -1002,6 +1164,11 @@ async fn an_approved_change_of_source_runs_when_the_project_is_as_it_was_held() 
     .expect("unchanged since it was held");
 
     assert!(approved.was_claimed());
+    // The write compares the whole held state again under its row lock, so
+    // an edit landing between this check and the write is not overwritten.
+    let checked = checked.expect("the source the replay was checked against");
+    assert_eq!(checked.held_state.as_deref(), Some("v1"));
+    assert_eq!(checked.main_branch, "main");
 }
 
 #[test]

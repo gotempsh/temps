@@ -83,6 +83,19 @@ impl ProjectService {
         source_type: temps_entities::source_type::SourceType,
         caller: DeployCaller,
     ) -> Result<Project, ProjectError> {
+        self.set_source_type_checked(project_id, source_type, caller, None)
+            .await
+    }
+
+    /// [`Self::set_source_type`], refused when the locked project no longer
+    /// has the source `checked_source` (ADR-136).
+    pub async fn set_source_type_checked(
+        &self,
+        project_id: i32,
+        source_type: temps_entities::source_type::SourceType,
+        caller: DeployCaller,
+        checked_source: Option<&super::CheckedSource>,
+    ) -> Result<Project, ProjectError> {
         use temps_entities::source_type::SourceType;
         let project = projects::Entity::find_by_id(project_id)
             .one(self.db.as_ref())
@@ -138,6 +151,11 @@ impl ProjectService {
             .await?
             .ok_or_else(|| ProjectError::NotFound(format!("Project {project_id} not found")))?;
         self.guard_granted_project_write(&locked_project.slug, "the source type", caller)?;
+        super::source_check::ensure_source_unchanged(
+            checked_source,
+            &locked_project,
+            super::source_check::SourceParts::All,
+        )?;
         let enable_hosting = locked_project.source_type == SourceType::External;
         let updated = active_project.update(&txn).await?;
         if enable_hosting {

@@ -340,6 +340,10 @@ pub struct UpdateProjectSettingsParams {
     /// project to the platform log ingestion budget; `Some(Some(0))` lifts it.
     pub log_ingest_lines_per_sec: Option<Option<i32>>,
     pub log_ingest_kib_per_sec: Option<Option<i32>>,
+    /// ADR-136: the source the caller decided approval against. Each write
+    /// of the source is refused if the locked row no longer has it; `None`
+    /// writes without comparing.
+    pub checked_source: Option<crate::services::project::CheckedSource>,
 }
 
 /// A display-name change that actually happened.
@@ -566,6 +570,14 @@ pub enum ProjectError {
 
     #[error("A project with slug '{slug}' was created concurrently. Please retry.")]
     SlugConflict { slug: String },
+
+    /// ADR-136: the source changed between the request's approval check and
+    /// its write.
+    #[error(
+        "The source of project {project_id} changed after this request was checked, so the request \
+         was refused without changing the source. Reload the project and try again"
+    )]
+    SourceChangedWhileSaving { project_id: i32 },
 
     /// Another active project already uses this display name. Names are what
     /// the console, CLI and notifications show, so two projects called the
