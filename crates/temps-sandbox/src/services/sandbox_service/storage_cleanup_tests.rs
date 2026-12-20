@@ -2451,15 +2451,26 @@ fn a_blank_base_url_generic_connection_matches_beneath_its_stored_clone_url() {
         "group/sub",
         "api"
     ));
-    // Another repository falls back to a single-segment owner, and the
-    // origin stays the connection's either way.
-    let other = provider_for_connection(provider, &connection, Some(("acme", "tools")));
-    assert_eq!(
-        other.base_url.as_deref(),
-        Some("https://git.example.test/group")
-    );
+    // Another owner's repository has no knowable root: the connection's
+    // `/group/sub/api.git` may be `/group` + `sub/api` or a nested owner at
+    // the server's root. No root is guessed, so no address is its.
+    let other = provider_for_connection(provider.clone(), &connection, Some(("acme", "tools")));
+    assert_eq!(other.base_url, None);
+    for url in [
+        "https://git.example.test/acme/tools.git",
+        "https://git.example.test/group/acme/tools.git",
+    ] {
+        assert!(
+            !clone_url_names_repository(url, &other, "acme", "tools"),
+            "{url}"
+        );
+    }
+    // The origin an explicit source is checked against stays the
+    // connection's.
+    let explicit = provider_for_connection(provider, &connection, None);
     assert!(
-        validate_connection_clone_origin("https://git.example.test/acme/tools.git", &other).is_ok()
+        validate_connection_clone_origin("https://git.example.test/acme/tools.git", &explicit)
+            .is_ok()
     );
     assert!(validate_connection_clone_origin(
         "https://elsewhere.example/group/sub/api.git",
@@ -2467,64 +2478,43 @@ fn a_blank_base_url_generic_connection_matches_beneath_its_stored_clone_url() {
     )
     .is_err());
 
-    // A sibling under the same nested owner shares the connection's root,
-    // whatever the repository's own name; it is matched only in that same
-    // directory.
-    let (provider, connection) =
-        blank_base_generic(Some(""), "https://git.example.test/group/sub/api.git");
-    let sibling =
-        provider_for_connection(provider.clone(), &connection, Some(("group/sub", "tools")));
-    assert_eq!(
-        sibling.base_url.as_deref(),
-        Some("https://git.example.test")
-    );
-    assert!(clone_url_names_repository(
-        "https://git.example.test/group/sub/tools.git",
-        &sibling,
-        "group/sub",
-        "tools"
-    ));
-    for url in [
-        "https://git.example.test/group/sub/api.git",
-        "https://git.example.test/group/other/tools.git",
-        "https://git.example.test/sub/tools.git",
-        "https://git.example.test/x/group/sub/tools.git",
-        "https://git.example.test/group/sub/tools/extra.git",
-        "https://elsewhere.example/group/sub/tools.git",
+    // Only the connection's own repository has a known root. A sibling in
+    // the same directory, under a full or a trailing owner, with or without
+    // a path prefix, has none: `/group/sub/tools` may be `sub/tools` beneath
+    // `/group` or a root-mounted `group/sub/tools`.
+    for (clone_url, owner) in [
+        ("https://git.example.test/group/sub/api.git", "group/sub"),
+        ("https://git.example.test/group/sub/api.git", "sub"),
+        (
+            "https://git.example.test/git/group/sub/api.git",
+            "group/sub",
+        ),
     ] {
+        let (provider, connection) = blank_base_generic(Some(""), clone_url);
+        let sibling = provider_for_connection(provider, &connection, Some((owner, "tools")));
+        assert_eq!(sibling.base_url, None, "{clone_url} {owner}");
+        let sibling_url = clone_url.replace("/api.git", "/tools.git");
         assert!(
-            !clone_url_names_repository(url, &sibling, "group/sub", "tools"),
-            "{url}"
+            !clone_url_names_repository(&sibling_url, &sibling, owner, "tools"),
+            "{sibling_url}"
         );
     }
-    // Under a path prefix, a sibling keeps that prefix.
-    let (prefixed, prefixed_connection) =
-        blank_base_generic(Some(""), "https://git.example.test/git/group/sub/api.git");
-    let prefixed_sibling =
-        provider_for_connection(prefixed, &prefixed_connection, Some(("group/sub", "tools")));
+    // A trailing owner naming the connection's own repository still finds
+    // its root, `/group`, and matches that clone URL. (A sibling asked for
+    // through this connection gets no root at all, as the loop above shows.)
+    let (provider, connection) =
+        blank_base_generic(Some(""), "https://git.example.test/group/sub/api.git");
+    let own = provider_for_connection(provider, &connection, Some(("sub", "api")));
     assert_eq!(
-        prefixed_sibling.base_url.as_deref(),
-        Some("https://git.example.test/git")
-    );
-    assert!(clone_url_names_repository(
-        "https://git.example.test/git/group/sub/tools.git",
-        &prefixed_sibling,
-        "group/sub",
-        "tools"
-    ));
-    assert!(!clone_url_names_repository(
-        "https://git.example.test/group/sub/tools.git",
-        &prefixed_sibling,
-        "group/sub",
-        "tools"
-    ));
-    // A trailing part of the owner is not the owner: `sub` alone is read
-    // beneath `/group`, as before.
-    let partial = provider_for_connection(provider, &connection, Some(("sub", "tools")));
-    assert_eq!(
-        partial.base_url.as_deref(),
+        own.base_url.as_deref(),
         Some("https://git.example.test/group")
     );
+    assert!(clone_url_names_repository(
+        "https://git.example.test/group/sub/api.git",
+        &own,
+        "sub",
+        "api"
+    ));
 
     // A single-segment clone URL has no `<owner>/<name>` to split: an
     // explicit source still gets the connection's origin, while a project's
@@ -2892,6 +2882,107 @@ async fn a_generic_basic_auth_connection_resolves_its_stored_username() {
     assert_eq!(username, "deploy-user");
     assert_eq!(password, "app-password");
     let _ = std::fs::remove_dir_all(&data_root);
+}
+
+#[tokio::test]
+async fn a_blank_base_generic_connection_grants_no_other_owners_repository() {
+    // The connection was set up from a nested owner's repository on a server
+    // without a base URL. A project naming any other repository cannot know
+    // the server's root, so its stored URL is cloned without the project's
+    // grant: only the connection's owner can seed it.
+    //
+    // `/group/acme/tools.git` is what the old single-segment fallback
+    // matched (root `/group`), and a sibling in the connection's own
+    // directory is matched by no derived root either.
+    for (owner, stored) in [
+        ("acme", "https://git.example.test/acme/tools.git"),
+        ("acme", "https://git.example.test/group/acme/tools.git"),
+        ("group/sub", "https://git.example.test/group/sub/tools.git"),
+    ] {
+        let data_root = unique_data_root("blank-base-other-owner");
+        let (provider, connection) =
+            blank_base_generic(Some(""), "https://git.example.test/group/sub/api.git");
+        let mut project = project_row(Some(stored));
+        project.repo_owner = owner.into();
+        project.repo_name = "tools".into();
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![project]])
+            .append_query_results([vec![connection]])
+            .append_query_results([vec![provider]])
+            .into_connection();
+
+        let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+        let seed = service
+            .source_from_project(12)
+            .await
+            .expect("the stored URL is the source")
+            .expect("a Git project has a seed source");
+        assert!(
+            seed.repository.is_none(),
+            "{stored}: no grant beneath a guessed root"
+        );
+        match seed.source {
+            SandboxSource::Git {
+                url,
+                git_connection_id,
+                ..
+            } => {
+                assert_eq!(url, stored);
+                assert_eq!(git_connection_id, Some(3));
+            }
+            other => panic!("expected a git source, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&data_root);
+    }
+}
+
+#[tokio::test]
+async fn a_basic_auth_connection_deactivated_during_a_seed_is_not_used() {
+    // The connection and provider are active when first read; one of them is
+    // deactivated before the credential is confirmed. The seed stops there
+    // instead of cloning with it.
+    for (provider_active, connection_active) in [(false, true), (true, false)] {
+        let provider = basic_generic_provider("deploy-user", "unused");
+        let mut deactivated_provider = provider.clone();
+        deactivated_provider.is_active = provider_active;
+        let connection = git_connection(Some(1), "app-password");
+        let mut deactivated_connection = connection.clone();
+        deactivated_connection.is_active = connection_active;
+        let data_root = unique_data_root(&format!(
+            "basic-auth-deactivated-{provider_active}-{connection_active}"
+        ));
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![connection.clone()]])
+            .append_query_results([vec![provider.clone()]])
+            .append_query_results([vec![connection.clone()]])
+            .append_query_results([vec![provider.clone()]])
+            .append_query_results([vec![provider.clone()]])
+            .append_query_results([vec![deactivated_provider]])
+            .append_query_results([vec![deactivated_connection]])
+            .into_connection();
+
+        let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+        let err = service
+            .resolve_connection_creds(1, 3, "https://git.example.test/acme/api.git", None)
+            .await
+            .expect_err("a connection deactivated during the seed");
+        if provider_active {
+            assert!(
+                matches!(
+                    err,
+                    SandboxError::GitConnectionInactive { connection_id: 3 }
+                ),
+                "{err:?}"
+            );
+        } else {
+            assert!(
+                err.to_string()
+                    .contains("Git provider 7 for connection 3 is inactive"),
+                "{err}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&data_root);
+    }
 }
 
 /// A generic provider using basic auth as `username`.

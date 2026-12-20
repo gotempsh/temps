@@ -350,20 +350,25 @@ fn effective_base_url(provider: &temps_entities::git_providers::Model) -> Option
 /// and the path before that repository's `<owner>/<name>`, so a server
 /// mounted under a path keeps its prefix.
 ///
-/// When the directory holding that clone URL's repository ends with the
-/// owner `repository` names (`owner` may be a nested `group/subgroup`), the
-/// prefix is what precedes that owner, whatever the repository's own name:
-/// the connection's repository and its siblings under the same owner share
-/// one root, and a repository matched beneath it is always in that same
-/// directory. Otherwise the stored URL is read as `<prefix>/<owner>/<name>`
-/// with a single-segment owner.
+/// Such a server has no base URL to say where its repositories start, so
+/// which of the clone URL's segments are a mount path and which a (possibly
+/// nested) owner cannot be known: `/group/sub/api.git` may be `/group` +
+/// `sub/api` or a root-mounted `group/sub/api`, and a root derived for any
+/// other repository would be a guess. With a `repository`, a root is
+/// therefore derived only when it is the connection's own -- the clone URL's
+/// directory ends with its owner and its last segment is its name (without
+/// `.git`) -- so the only address matched beneath it is that clone URL
+/// itself, however it is split. Any other repository, a sibling in the same
+/// directory included, yields `None`: the project's grant never rests on a
+/// guess, and such a repository is cloned under the ordinary rules for a
+/// connection. A team that shares more of the server sets the provider's
+/// base URL.
 ///
 /// Without a `repository` (an explicit source, whose clone is checked only
 /// against the connection's origin) the origin is derived even when the
-/// clone URL has no `<owner>/<name>` to split, and the prefix is then empty.
-/// With one, a clone URL too short to hold a prefix, an owner and a name
-/// yields `None`, so no repository is matched by guessing a root.
-/// `None` when the connection stores no usable clone URL.
+/// clone URL has no `<owner>/<name>` to split, with the stored URL read as
+/// `<prefix>/<owner>/<name>` and a single-segment owner. `None` when the
+/// connection stores no usable clone URL.
 fn generic_repository_root(
     connection: &temps_entities::git_provider_connections::Model,
     repository: Option<(&str, &str)>,
@@ -390,15 +395,16 @@ fn generic_repository_root(
             .map(|segment| format!("/{segment}"))
             .collect()
     };
-    // The directory the connection's repository sits in: every segment but
-    // the repository's own name.
-    let directory = segments
+    // The connection's own repository: its directory (every segment but the
+    // last) and its name (the last, without `.git`).
+    let (own_name, directory) = segments
         .split_last()
-        .map(|(_, directory)| joined(directory))
+        .map(|(last, directory)| (last.strip_suffix(".git").unwrap_or(last), joined(directory)))
         .unwrap_or_default();
     let owner_root = repository.and_then(|(owner, name)| {
         let owner = owner.trim_matches('/');
-        if owner.is_empty() || name.trim_matches('/').is_empty() {
+        let name = name.trim_matches('/');
+        if owner.is_empty() || name.is_empty() || name != own_name {
             return None;
         }
         directory.strip_suffix(&format!("/{owner}"))
@@ -410,7 +416,9 @@ fn generic_repository_root(
         .map(|prefix_len| joined(&segments[..prefix_len]));
     let prefix = match (owner_root, repository) {
         (Some(prefix), _) => prefix.to_string(),
-        (None, Some(_)) => single_owner_prefix?,
+        // Not the connection's own repository: where the server's
+        // repositories start cannot be known, so no root and no grant.
+        (None, Some(_)) => return None,
         // Only the origin is compared for an explicit source.
         (None, None) => single_owner_prefix.unwrap_or_default(),
     };
@@ -1363,6 +1371,15 @@ impl SandboxService {
                         provider.id, connection_id, error
                     ),
                 })?;
+            // Deactivated meanwhile: nothing more is cloned through it.
+            if !current.is_active {
+                return Err(SandboxError::Validation {
+                    message: format!(
+                        "Git provider {} for connection {} is inactive",
+                        current.id, connection_id
+                    ),
+                });
+            }
             if current.auth_config != provider.auth_config
                 || !current.auth_method.eq_ignore_ascii_case("basic")
             {
@@ -1382,6 +1399,7 @@ impl SandboxService {
                 .map_err(|e| SandboxError::Validation {
                     message: format!("Git connection {} not available: {}", connection_id, e),
                 })?;
+            require_active_connection(&reread)?;
             if reread.credential_generation != connection.credential_generation {
                 return Ok(ConnectionCreds::GrantReplaced);
             }
