@@ -54,7 +54,7 @@ function renderCard(body: unknown, status = 200) {
 test('with no policy anywhere the card shows how to add one', async () => {
   renderCard(unrestricted)
   expect(
-    await screen.findByText(/No machine has a host policy file/)
+    await screen.findByText(/No machine's host policy refuses anything/)
   ).toBeTruthy()
   expect(screen.getByText(/capabilities = \["container_exec"\]/)).toBeTruthy()
   expect(screen.getByText(instructions)).toBeTruthy()
@@ -85,7 +85,9 @@ test('a denial is shown with the machines that refuse it', async () => {
   expect(screen.getByText('privileged')).toBeTruthy()
   // An agent that does not report is unknown, not unrestricted.
   expect(screen.getByText('Not reported')).toBeTruthy()
-  expect(screen.queryByText(/No machine has a host policy file/)).toBeNull()
+  expect(
+    screen.queryByText(/No machine's host policy refuses anything/)
+  ).toBeNull()
 })
 
 test('a failed read says so and offers a retry', async () => {
