@@ -395,6 +395,18 @@ impl PublicBuildValues {
     }
 }
 
+/// How gathering a deployment's variables gets its deployment token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeploymentTokenAccess {
+    /// A deploy: the environment's injected token, minted when there is
+    /// none.
+    MintIfMissing,
+    /// Recomputing a running deployment's variables (a job cron's import on
+    /// a worker): only the injected token that exists. A deleted one is not
+    /// replaced and a withheld one is not injected.
+    ExistingOnly,
+}
+
 /// A deployment's resolved variables, with the record of which of their
 /// values are public.
 struct DeploymentVariables {
@@ -576,6 +588,7 @@ impl WorkflowPlanner {
         project: &projects::Model,
         environment: &environments::Model,
         deployment: &deployments::Model,
+        token_access: DeploymentTokenAccess,
     ) -> anyhow::Result<DeploymentVariables> {
         use std::collections::{BTreeMap, HashMap};
         use temps_entities::{env_var_environments, env_vars, project_services};
@@ -969,20 +982,48 @@ impl WorkflowPlanner {
                 env_vars_map.insert("TEMPS_API_URL".to_string(), format!("{}/api", base_url));
                 public_values.record_present(&env_vars_map, &["TEMPS_API_URL"]);
 
-                let outcome = self
-                    .deployment_token_service
-                    .get_or_create_deployment_token(
-                        project.id,
-                        Some(environment.id),
-                        Some(deployment.id),
-                    )
-                    .await;
-                let injected = super::env_resolver::insert_deployment_token(
-                    &mut env_vars_map,
-                    outcome,
-                    project.id,
-                    environment.id,
-                );
+                let injected = match token_access {
+                    DeploymentTokenAccess::MintIfMissing => {
+                        let outcome = self
+                            .deployment_token_service
+                            .get_or_create_deployment_token(
+                                project.id,
+                                Some(environment.id),
+                                Some(deployment.id),
+                            )
+                            .await;
+                        super::env_resolver::insert_deployment_token(
+                            &mut env_vars_map,
+                            outcome,
+                            project.id,
+                            environment.id,
+                        )
+                    }
+                    DeploymentTokenAccess::ExistingOnly => match self
+                        .deployment_token_service
+                        .find_deployment_token(project.id, Some(environment.id))
+                        .await
+                        .transpose()
+                    {
+                        Some(outcome) => super::env_resolver::insert_deployment_token(
+                            &mut env_vars_map,
+                            outcome,
+                            project.id,
+                            environment.id,
+                        ),
+                        None => {
+                            info!(
+                                project_id = project.id,
+                                environment_id = environment.id,
+                                deployment_id = deployment.id,
+                                "The environment has no usable injected deployment token, and \
+                                 none is minted outside a deploy; TEMPS_API_TOKEN is left as the \
+                                 project set it"
+                            );
+                            super::env_resolver::without_deployment_token(&env_vars_map)
+                        }
+                    },
+                };
                 otel_token = injected.otel_token;
                 token_uploads_source_maps = injected.uploads_source_maps;
             }
@@ -1612,7 +1653,9 @@ impl WorkflowPlanner {
     }
 
     /// The runtime variables `deployment`'s containers get, recomputed the
-    /// way planning computes them: the gathered variables without the
+    /// way planning computes them, except that the deployment token is only
+    /// looked up, never minted: a deleted or withheld one gives no
+    /// `TEMPS_API_TOKEN`. Otherwise: the gathered variables without the
     /// reserved BuildKit namespace, plus the deployment-owned ones, and on a
     /// worker the cross-node rewrite of linked-service addresses.
     ///
@@ -1628,7 +1671,13 @@ impl WorkflowPlanner {
         on_worker: bool,
     ) -> anyhow::Result<std::collections::HashMap<String, String>> {
         let mut env_vars = self
-            .gather_environment_variables(project, environment, deployment)
+            // Not a deploy: a scheduled job's import must never mint a token.
+            .gather_environment_variables(
+                project,
+                environment,
+                deployment,
+                DeploymentTokenAccess::ExistingOnly,
+            )
             .await?
             .values;
         env_vars.remove(BUILDKIT_CACHE_MOUNT_NAMESPACE_ARG);
@@ -1695,7 +1744,12 @@ impl WorkflowPlanner {
             public: mut public_values,
             token_uploads_source_maps,
         } = self
-            .gather_environment_variables(project, environment, deployment)
+            .gather_environment_variables(
+                project,
+                environment,
+                deployment,
+                DeploymentTokenAccess::MintIfMissing,
+            )
             .await?;
 
         // This is a platform-owned build argument, not a tenant runtime

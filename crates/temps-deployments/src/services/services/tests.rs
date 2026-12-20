@@ -5972,11 +5972,13 @@ async fn test_rollback_to_multiple_deployments_with_deleted_containers(
 
 /// A worker's `/agent/*` API clears a container's variables, so a job
 /// run beside a container on a worker must get them recomputed from its
-/// deployment, never an empty import.
+/// deployment, never an empty import. Recomputing them never mints a
+/// deployment token.
 #[tokio::test]
 async fn a_job_beside_a_worker_container_gets_its_deployments_variables(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::services::workflow_planner::WorkflowPlanner;
+    use sea_orm::{ColumnTrait, PaginatorTrait, QueryFilter};
     use temps_entities::{env_var_environments, env_vars};
 
     const SEEDED: &str = "seeded-job-import-value-5f1c";
@@ -6067,6 +6069,43 @@ async fn a_job_beside_a_worker_container_gets_its_deployments_variables(
     assert_eq!(vars.get("APP_SECRET").map(String::as_str), Some(SEEDED));
     assert_eq!(vars.get("HOST").map(String::as_str), Some("0.0.0.0"));
     assert!(vars.contains_key("TEMPS_ASSET_PREFIX"), "{:?}", vars.keys());
+
+    // #2585: a job's import is not a deploy, so it never mints a token. The
+    // API address is resolved, so the token was looked up, and with none
+    // injected the job gets no TEMPS_API_TOKEN and no token is created.
+    let token_rows = || async {
+        temps_entities::deployment_tokens::Entity::find()
+            .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project.id))
+            .count(db.as_ref())
+            .await
+    };
+    assert!(vars.contains_key("TEMPS_API_URL"), "{:?}", vars.keys());
+    assert!(!vars.contains_key("TEMPS_API_TOKEN"));
+    assert_eq!(token_rows().await?, 0);
+    // An injected token that exists is passed on; once it is deleted, the
+    // next import gets none and no replacement is minted.
+    let tokens = crate::services::deployment_token_service::DeploymentTokenService::new(
+        db.clone(),
+        create_test_encryption_service(),
+    );
+    let issued = tokens
+        .get_or_create_deployment_token(project.id, Some(environment.id), None)
+        .await?;
+    let crate::services::deployment_token_service::DeploymentTokenForDeploy::Issued(issued) =
+        issued
+    else {
+        return Err("a new token is issued".into());
+    };
+    let import = || async {
+        service
+            .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+            .await
+            .map(|vars| vars.into_iter().collect::<HashMap<String, String>>())
+    };
+    assert_eq!(import().await?.get("TEMPS_API_TOKEN"), Some(&issued.token));
+    tokens.delete_token(project.id, issued.token_id).await?;
+    assert!(!import().await?.contains_key("TEMPS_API_TOKEN"));
+    assert_eq!(token_rows().await?, 0, "the import minted no token");
 
     // An unknown container is not found, by name.
     let other = service
