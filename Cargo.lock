@@ -13596,6 +13596,7 @@ dependencies = [
  "jsonwebtoken 12.0.0",
  "mime",
  "once_cell",
+ "percent-encoding",
  "rand 0.10.5",
  "rcgen",
  "reqwest 0.12.28",

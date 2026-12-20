@@ -53,6 +53,7 @@ jsonwebtoken = { workspace = true }
 x25519-dalek = { workspace = true }
 once_cell = { workspace = true }
 url = { workspace = true }  # For URL validation and SSRF prevention
+percent-encoding = { workspace = true }
 cookie = { workspace = true }
 ipnet = { workspace = true }
 arc-swap = { workspace = true }
