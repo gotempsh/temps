@@ -300,12 +300,6 @@ export function EnvironmentDetail({
   return (
     <div className="space-y-6">
       {verificationDialog}
-      {environmentError && (
-        <p role="status" className="text-sm text-muted-foreground">
-          Couldn&apos;t refresh this environment ({environmentError.message}).
-          Showing the last copy loaded.
-        </p>
-      )}
       <EnvironmentConfigurationCard
         project={project}
         environment={environment}

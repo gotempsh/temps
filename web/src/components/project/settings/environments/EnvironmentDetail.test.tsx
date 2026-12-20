@@ -569,7 +569,6 @@ test('a failed refresh after a save keeps the settings and an unsaved edit', asy
   // The settings stay, with the edit not saved yet.
   expect(view.queryByText('Error loading environment')).toBeNull()
   expect(cpu().value).toBe('2')
-  expect(view.getByText(/Couldn.t refresh this environment/)).toBeTruthy()
   expect(
     view
       .getByRole('switch', { name: 'Allow container exec' })
