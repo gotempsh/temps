@@ -192,6 +192,31 @@ async fn channel_destinations_before(app_state: &NotificationState) -> Option<De
     }
 }
 
+/// Run a notification provider or route change (`operation` on record
+/// `id`) on a task of its own and wait for it. Axum drops a handler's future
+/// when the client disconnects; on its own task the change, the notice to the
+/// destinations it took away and its audit record (which raises the security
+/// alert) always run to the end, rather than stopping halfway with a saved
+/// change nobody was told about. Dropping the `JoinHandle` detaches the task
+/// rather than cancelling it.
+async fn run_to_completion<T: Send + 'static>(
+    operation: &'static str,
+    id: i32,
+    work: impl std::future::Future<Output = Result<T, Problem>> + Send + 'static,
+) -> Result<T, Problem> {
+    tokio::spawn(work).await.map_err(|join_error| {
+        error!(id, operation, error = %join_error, "Notification channel change did not complete");
+        ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+            .title("Notification Channel Change Did Not Complete")
+            .detail(format!(
+                "The {operation} for ID {id} did not complete: {join_error}. \
+                 Check the notification providers and routes, then retry."
+            ))
+            .value("id", id)
+            .build()
+    })?
+}
+
 /// Right after a notification provider or route change succeeded, before
 /// the handler awaits anything else: hand the channel-change lock and the
 /// snapshot to a background task that works out, still holding the lock,
@@ -1071,66 +1096,69 @@ async fn update_notification_provider(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
     info!("Updating notification provider {}", id);
-    let channel_change = app_state.notification_service.lock_channel_changes().await;
-    let departed_before = channel_destinations_before(&app_state).await;
-    match app_state
-        .notification_service
-        .update_provider(id, request.into())
-        .await
-    {
-        Ok(Some(provider)) => {
-            spawn_departed_notice(
-                &app_state,
-                channel_change,
-                departed_before,
-                &auth,
-                &metadata,
-                "NOTIFICATION_PROVIDER_UPDATED",
-                vec![
-                    ("provider_id", provider.id.to_string()),
-                    ("provider_type", provider.provider_type.clone()),
-                ],
-            );
-            let audit = NotificationProviderAudit {
-                context: make_audit_context(&auth, &metadata),
-                provider_id: provider.id,
-                provider_type: provider.provider_type.clone(),
-                action: "NOTIFICATION_PROVIDER_UPDATED".to_string(),
-            };
-            if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
-                error!("Failed to create audit log: {}", e);
-            }
+    run_to_completion("notification provider update", id, async move {
+        let channel_change = app_state.notification_service.lock_channel_changes().await;
+        let departed_before = channel_destinations_before(&app_state).await;
+        match app_state
+            .notification_service
+            .update_provider(id, request.into())
+            .await
+        {
+            Ok(Some(provider)) => {
+                spawn_departed_notice(
+                    &app_state,
+                    channel_change,
+                    departed_before,
+                    &auth,
+                    &metadata,
+                    "NOTIFICATION_PROVIDER_UPDATED",
+                    vec![
+                        ("provider_id", provider.id.to_string()),
+                        ("provider_type", provider.provider_type.clone()),
+                    ],
+                );
+                let audit = NotificationProviderAudit {
+                    context: make_audit_context(&auth, &metadata),
+                    provider_id: provider.id,
+                    provider_type: provider.provider_type.clone(),
+                    action: "NOTIFICATION_PROVIDER_UPDATED".to_string(),
+                };
+                if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+                    error!("Failed to create audit log: {}", e);
+                }
 
-            let config = app_state
-                .notification_service
-                .decrypt_provider_config(&provider.config)
-                .map_err(|e| {
-                    error!("Failed to decrypt provider config: {}", e);
-                    ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-                        .title("Failed to decrypt provider configuration")
-                        .detail(format!("Error: {}", e))
-                        .build()
-                })?;
-            let response = NotificationProviderResponse {
-                id: provider.id,
-                name: provider.name,
-                provider_type: provider.provider_type,
-                config,
-                enabled: provider.enabled,
-                created_at: provider.created_at,
-                updated_at: provider.updated_at,
-            };
-            Ok((StatusCode::OK, Json(response)))
+                let config = app_state
+                    .notification_service
+                    .decrypt_provider_config(&provider.config)
+                    .map_err(|e| {
+                        error!("Failed to decrypt provider config: {}", e);
+                        ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                            .title("Failed to decrypt provider configuration")
+                            .detail(format!("Error: {}", e))
+                            .build()
+                    })?;
+                let response = NotificationProviderResponse {
+                    id: provider.id,
+                    name: provider.name,
+                    provider_type: provider.provider_type,
+                    config,
+                    enabled: provider.enabled,
+                    created_at: provider.created_at,
+                    updated_at: provider.updated_at,
+                };
+                Ok((StatusCode::OK, Json(response)))
+            }
+            Ok(None) => Err(provider_not_found(id)),
+            Err(e) => {
+                error!("Failed to update notification provider {}: {}", id, e);
+                Err(notification_provider_write_problem(
+                    &e,
+                    "Failed to update notification provider",
+                ))
+            }
         }
-        Ok(None) => Err(provider_not_found(id)),
-        Err(e) => {
-            error!("Failed to update notification provider {}: {}", id, e);
-            Err(notification_provider_write_problem(
-                &e,
-                "Failed to update notification provider",
-            ))
-        }
-    }
+    })
+    .await
 }
 
 /// Delete a notification provider
@@ -1159,48 +1187,51 @@ async fn delete_notification_provider(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersDelete);
     info!("Deleting notification provider {}", id);
-    let channel_change = app_state.notification_service.lock_channel_changes().await;
-    let departed_before = channel_destinations_before(&app_state).await;
-    match app_state.notification_service.delete_provider(id).await {
-        Ok(true) => {
-            spawn_departed_notice(
-                &app_state,
-                channel_change,
-                departed_before,
-                &auth,
-                &metadata,
-                "NOTIFICATION_PROVIDER_DELETED",
-                vec![("provider_id", id.to_string())],
-            );
-            let audit = NotificationProviderAudit {
-                context: make_audit_context(&auth, &metadata),
-                provider_id: id,
-                provider_type: "unknown".to_string(),
-                action: "NOTIFICATION_PROVIDER_DELETED".to_string(),
-            };
-            if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
-                error!("Failed to create audit log: {}", e);
-            }
+    run_to_completion("notification provider deletion", id, async move {
+        let channel_change = app_state.notification_service.lock_channel_changes().await;
+        let departed_before = channel_destinations_before(&app_state).await;
+        match app_state.notification_service.delete_provider(id).await {
+            Ok(true) => {
+                spawn_departed_notice(
+                    &app_state,
+                    channel_change,
+                    departed_before,
+                    &auth,
+                    &metadata,
+                    "NOTIFICATION_PROVIDER_DELETED",
+                    vec![("provider_id", id.to_string())],
+                );
+                let audit = NotificationProviderAudit {
+                    context: make_audit_context(&auth, &metadata),
+                    provider_id: id,
+                    provider_type: "unknown".to_string(),
+                    action: "NOTIFICATION_PROVIDER_DELETED".to_string(),
+                };
+                if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+                    error!("Failed to create audit log: {}", e);
+                }
 
-            Ok(StatusCode::NO_CONTENT)
+                Ok(StatusCode::NO_CONTENT)
+            }
+            Ok(false) => Err(provider_not_found(id)),
+            Err(e @ NotificationError::ProviderInUse { .. }) => {
+                Err(ErrorBuilder::new(StatusCode::CONFLICT)
+                    .type_(NOTIFICATION_PROVIDER_IN_USE_PROBLEM_TYPE)
+                    .title("Notification Provider In Use")
+                    .detail(e.to_string())
+                    .value("provider_id", id)
+                    .build())
+            }
+            Err(e) => {
+                error!("Failed to delete notification provider {}: {}", id, e);
+                Err(ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .title("Failed to delete notification provider")
+                    .detail(format!("Error: {}", e))
+                    .build())
+            }
         }
-        Ok(false) => Err(provider_not_found(id)),
-        Err(e @ NotificationError::ProviderInUse { .. }) => {
-            Err(ErrorBuilder::new(StatusCode::CONFLICT)
-                .type_(NOTIFICATION_PROVIDER_IN_USE_PROBLEM_TYPE)
-                .title("Notification Provider In Use")
-                .detail(e.to_string())
-                .value("provider_id", id)
-                .build())
-        }
-        Err(e) => {
-            error!("Failed to delete notification provider {}: {}", id, e);
-            Err(ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .title("Failed to delete notification provider")
-                .detail(format!("Error: {}", e))
-                .build())
-        }
-    }
+    })
+    .await
 }
 
 /// Test a notification provider
@@ -1439,66 +1470,69 @@ async fn update_slack_provider(
         config: request.config.map(SlackConfig::into_stored_value),
         enabled: request.enabled,
     };
-    let channel_change = app_state.notification_service.lock_channel_changes().await;
-    let departed_before = channel_destinations_before(&app_state).await;
-    match app_state
-        .notification_service
-        .update_provider_of_type(id, "slack", update_request.into())
-        .await
-    {
-        Ok(Some(provider)) => {
-            spawn_departed_notice(
-                &app_state,
-                channel_change,
-                departed_before,
-                &auth,
-                &metadata,
-                "NOTIFICATION_PROVIDER_UPDATED",
-                vec![
-                    ("provider_id", provider.id.to_string()),
-                    ("provider_type", provider.provider_type.clone()),
-                ],
-            );
-            let audit = NotificationProviderAudit {
-                context: make_audit_context(&auth, &metadata),
-                provider_id: provider.id,
-                provider_type: "slack".to_string(),
-                action: "NOTIFICATION_PROVIDER_UPDATED".to_string(),
-            };
-            if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
-                error!("Failed to create audit log: {}", e);
-            }
+    run_to_completion("Slack notification provider update", id, async move {
+        let channel_change = app_state.notification_service.lock_channel_changes().await;
+        let departed_before = channel_destinations_before(&app_state).await;
+        match app_state
+            .notification_service
+            .update_provider_of_type(id, "slack", update_request.into())
+            .await
+        {
+            Ok(Some(provider)) => {
+                spawn_departed_notice(
+                    &app_state,
+                    channel_change,
+                    departed_before,
+                    &auth,
+                    &metadata,
+                    "NOTIFICATION_PROVIDER_UPDATED",
+                    vec![
+                        ("provider_id", provider.id.to_string()),
+                        ("provider_type", provider.provider_type.clone()),
+                    ],
+                );
+                let audit = NotificationProviderAudit {
+                    context: make_audit_context(&auth, &metadata),
+                    provider_id: provider.id,
+                    provider_type: "slack".to_string(),
+                    action: "NOTIFICATION_PROVIDER_UPDATED".to_string(),
+                };
+                if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+                    error!("Failed to create audit log: {}", e);
+                }
 
-            let config = app_state
-                .notification_service
-                .decrypt_provider_config(&provider.config)
-                .map_err(|e| {
-                    error!("Failed to decrypt provider config: {}", e);
-                    ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-                        .title("Failed to decrypt provider configuration")
-                        .detail(format!("Error: {}", e))
-                        .build()
-                })?;
-            let response = NotificationProviderResponse {
-                id: provider.id,
-                name: provider.name,
-                provider_type: provider.provider_type,
-                config,
-                enabled: provider.enabled,
-                created_at: provider.created_at,
-                updated_at: provider.updated_at,
-            };
-            Ok((StatusCode::OK, Json(response)))
+                let config = app_state
+                    .notification_service
+                    .decrypt_provider_config(&provider.config)
+                    .map_err(|e| {
+                        error!("Failed to decrypt provider config: {}", e);
+                        ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                            .title("Failed to decrypt provider configuration")
+                            .detail(format!("Error: {}", e))
+                            .build()
+                    })?;
+                let response = NotificationProviderResponse {
+                    id: provider.id,
+                    name: provider.name,
+                    provider_type: provider.provider_type,
+                    config,
+                    enabled: provider.enabled,
+                    created_at: provider.created_at,
+                    updated_at: provider.updated_at,
+                };
+                Ok((StatusCode::OK, Json(response)))
+            }
+            Ok(None) => Err(provider_not_found(id)),
+            Err(e) => {
+                error!("Failed to update Slack notification provider {}: {}", id, e);
+                Err(notification_provider_write_problem(
+                    &e,
+                    "Failed to update Slack notification provider",
+                ))
+            }
         }
-        Ok(None) => Err(provider_not_found(id)),
-        Err(e) => {
-            error!("Failed to update Slack notification provider {}: {}", id, e);
-            Err(notification_provider_write_problem(
-                &e,
-                "Failed to update Slack notification provider",
-            ))
-        }
-    }
+    })
+    .await
 }
 
 /// Update an Email notification provider
@@ -1535,66 +1569,69 @@ async fn update_notification_email_provider(
         config: request.config.map(EmailConfig::into_stored_value),
         enabled: request.enabled,
     };
-    let channel_change = app_state.notification_service.lock_channel_changes().await;
-    let departed_before = channel_destinations_before(&app_state).await;
-    match app_state
-        .notification_service
-        .update_provider_of_type(id, "email", update_request.into())
-        .await
-    {
-        Ok(Some(provider)) => {
-            spawn_departed_notice(
-                &app_state,
-                channel_change,
-                departed_before,
-                &auth,
-                &metadata,
-                "NOTIFICATION_PROVIDER_UPDATED",
-                vec![
-                    ("provider_id", provider.id.to_string()),
-                    ("provider_type", provider.provider_type.clone()),
-                ],
-            );
-            let audit = NotificationProviderAudit {
-                context: make_audit_context(&auth, &metadata),
-                provider_id: provider.id,
-                provider_type: "email".to_string(),
-                action: "NOTIFICATION_PROVIDER_UPDATED".to_string(),
-            };
-            if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
-                error!("Failed to create audit log: {}", e);
-            }
+    run_to_completion("Email notification provider update", id, async move {
+        let channel_change = app_state.notification_service.lock_channel_changes().await;
+        let departed_before = channel_destinations_before(&app_state).await;
+        match app_state
+            .notification_service
+            .update_provider_of_type(id, "email", update_request.into())
+            .await
+        {
+            Ok(Some(provider)) => {
+                spawn_departed_notice(
+                    &app_state,
+                    channel_change,
+                    departed_before,
+                    &auth,
+                    &metadata,
+                    "NOTIFICATION_PROVIDER_UPDATED",
+                    vec![
+                        ("provider_id", provider.id.to_string()),
+                        ("provider_type", provider.provider_type.clone()),
+                    ],
+                );
+                let audit = NotificationProviderAudit {
+                    context: make_audit_context(&auth, &metadata),
+                    provider_id: provider.id,
+                    provider_type: "email".to_string(),
+                    action: "NOTIFICATION_PROVIDER_UPDATED".to_string(),
+                };
+                if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+                    error!("Failed to create audit log: {}", e);
+                }
 
-            let config = app_state
-                .notification_service
-                .decrypt_provider_config(&provider.config)
-                .map_err(|e| {
-                    error!("Failed to decrypt provider config: {}", e);
-                    ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-                        .title("Failed to decrypt provider configuration")
-                        .detail(format!("Error: {}", e))
-                        .build()
-                })?;
-            let response = NotificationProviderResponse {
-                id: provider.id,
-                name: provider.name,
-                provider_type: provider.provider_type,
-                config,
-                enabled: provider.enabled,
-                created_at: provider.created_at,
-                updated_at: provider.updated_at,
-            };
-            Ok((StatusCode::OK, Json(response)))
+                let config = app_state
+                    .notification_service
+                    .decrypt_provider_config(&provider.config)
+                    .map_err(|e| {
+                        error!("Failed to decrypt provider config: {}", e);
+                        ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                            .title("Failed to decrypt provider configuration")
+                            .detail(format!("Error: {}", e))
+                            .build()
+                    })?;
+                let response = NotificationProviderResponse {
+                    id: provider.id,
+                    name: provider.name,
+                    provider_type: provider.provider_type,
+                    config,
+                    enabled: provider.enabled,
+                    created_at: provider.created_at,
+                    updated_at: provider.updated_at,
+                };
+                Ok((StatusCode::OK, Json(response)))
+            }
+            Ok(None) => Err(provider_not_found(id)),
+            Err(e) => {
+                error!("Failed to update Email notification provider {}: {}", id, e);
+                Err(notification_provider_write_problem(
+                    &e,
+                    "Failed to update Email notification provider",
+                ))
+            }
         }
-        Ok(None) => Err(provider_not_found(id)),
-        Err(e) => {
-            error!("Failed to update Email notification provider {}: {}", id, e);
-            Err(notification_provider_write_problem(
-                &e,
-                "Failed to update Email notification provider",
-            ))
-        }
-    }
+    })
+    .await
 }
 
 /// Create a new Webhook notification provider
@@ -1711,69 +1748,72 @@ async fn update_webhook_provider(
         config: request.config.map(WebhookConfig::into_stored_value),
         enabled: request.enabled,
     };
-    let channel_change = app_state.notification_service.lock_channel_changes().await;
-    let departed_before = channel_destinations_before(&app_state).await;
-    match app_state
-        .notification_service
-        .update_provider_of_type(id, "webhook", update_request.into())
-        .await
-    {
-        Ok(Some(provider)) => {
-            spawn_departed_notice(
-                &app_state,
-                channel_change,
-                departed_before,
-                &auth,
-                &metadata,
-                "NOTIFICATION_PROVIDER_UPDATED",
-                vec![
-                    ("provider_id", provider.id.to_string()),
-                    ("provider_type", provider.provider_type.clone()),
-                ],
-            );
-            let audit = NotificationProviderAudit {
-                context: make_audit_context(&auth, &metadata),
-                provider_id: provider.id,
-                provider_type: "webhook".to_string(),
-                action: "NOTIFICATION_PROVIDER_UPDATED".to_string(),
-            };
-            if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
-                error!("Failed to create audit log: {}", e);
-            }
+    run_to_completion("Webhook notification provider update", id, async move {
+        let channel_change = app_state.notification_service.lock_channel_changes().await;
+        let departed_before = channel_destinations_before(&app_state).await;
+        match app_state
+            .notification_service
+            .update_provider_of_type(id, "webhook", update_request.into())
+            .await
+        {
+            Ok(Some(provider)) => {
+                spawn_departed_notice(
+                    &app_state,
+                    channel_change,
+                    departed_before,
+                    &auth,
+                    &metadata,
+                    "NOTIFICATION_PROVIDER_UPDATED",
+                    vec![
+                        ("provider_id", provider.id.to_string()),
+                        ("provider_type", provider.provider_type.clone()),
+                    ],
+                );
+                let audit = NotificationProviderAudit {
+                    context: make_audit_context(&auth, &metadata),
+                    provider_id: provider.id,
+                    provider_type: "webhook".to_string(),
+                    action: "NOTIFICATION_PROVIDER_UPDATED".to_string(),
+                };
+                if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+                    error!("Failed to create audit log: {}", e);
+                }
 
-            let config = app_state
-                .notification_service
-                .decrypt_provider_config(&provider.config)
-                .map_err(|e| {
-                    error!("Failed to decrypt provider config: {}", e);
-                    ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-                        .title("Failed to decrypt provider configuration")
-                        .detail(format!("Error: {}", e))
-                        .build()
-                })?;
-            let response = NotificationProviderResponse {
-                id: provider.id,
-                name: provider.name,
-                provider_type: provider.provider_type,
-                config,
-                enabled: provider.enabled,
-                created_at: provider.created_at,
-                updated_at: provider.updated_at,
-            };
-            Ok((StatusCode::OK, Json(response)))
+                let config = app_state
+                    .notification_service
+                    .decrypt_provider_config(&provider.config)
+                    .map_err(|e| {
+                        error!("Failed to decrypt provider config: {}", e);
+                        ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                            .title("Failed to decrypt provider configuration")
+                            .detail(format!("Error: {}", e))
+                            .build()
+                    })?;
+                let response = NotificationProviderResponse {
+                    id: provider.id,
+                    name: provider.name,
+                    provider_type: provider.provider_type,
+                    config,
+                    enabled: provider.enabled,
+                    created_at: provider.created_at,
+                    updated_at: provider.updated_at,
+                };
+                Ok((StatusCode::OK, Json(response)))
+            }
+            Ok(None) => Err(provider_not_found(id)),
+            Err(e) => {
+                error!(
+                    "Failed to update Webhook notification provider {}: {}",
+                    id, e
+                );
+                Err(notification_provider_write_problem(
+                    &e,
+                    "Failed to update Webhook notification provider",
+                ))
+            }
         }
-        Ok(None) => Err(provider_not_found(id)),
-        Err(e) => {
-            error!(
-                "Failed to update Webhook notification provider {}: {}",
-                id, e
-            );
-            Err(notification_provider_write_problem(
-                &e,
-                "Failed to update Webhook notification provider",
-            ))
-        }
-    }
+    })
+    .await
 }
 
 /// Create a new Cloudflare Email Sending notification provider
@@ -1879,69 +1919,72 @@ async fn update_cloudflare_provider(
         config: request.config.map(CloudflareConfig::into_stored_value),
         enabled: request.enabled,
     };
-    let channel_change = app_state.notification_service.lock_channel_changes().await;
-    let departed_before = channel_destinations_before(&app_state).await;
-    match app_state
-        .notification_service
-        .update_provider_of_type(id, "cloudflare", update_request.into())
-        .await
-    {
-        Ok(Some(provider)) => {
-            spawn_departed_notice(
-                &app_state,
-                channel_change,
-                departed_before,
-                &auth,
-                &metadata,
-                "NOTIFICATION_PROVIDER_UPDATED",
-                vec![
-                    ("provider_id", provider.id.to_string()),
-                    ("provider_type", provider.provider_type.clone()),
-                ],
-            );
-            let audit = NotificationProviderAudit {
-                context: make_audit_context(&auth, &metadata),
-                provider_id: provider.id,
-                provider_type: "cloudflare".to_string(),
-                action: "NOTIFICATION_PROVIDER_UPDATED".to_string(),
-            };
-            if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
-                error!("Failed to create audit log: {}", e);
-            }
+    run_to_completion("Cloudflare notification provider update", id, async move {
+        let channel_change = app_state.notification_service.lock_channel_changes().await;
+        let departed_before = channel_destinations_before(&app_state).await;
+        match app_state
+            .notification_service
+            .update_provider_of_type(id, "cloudflare", update_request.into())
+            .await
+        {
+            Ok(Some(provider)) => {
+                spawn_departed_notice(
+                    &app_state,
+                    channel_change,
+                    departed_before,
+                    &auth,
+                    &metadata,
+                    "NOTIFICATION_PROVIDER_UPDATED",
+                    vec![
+                        ("provider_id", provider.id.to_string()),
+                        ("provider_type", provider.provider_type.clone()),
+                    ],
+                );
+                let audit = NotificationProviderAudit {
+                    context: make_audit_context(&auth, &metadata),
+                    provider_id: provider.id,
+                    provider_type: "cloudflare".to_string(),
+                    action: "NOTIFICATION_PROVIDER_UPDATED".to_string(),
+                };
+                if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+                    error!("Failed to create audit log: {}", e);
+                }
 
-            let config = app_state
-                .notification_service
-                .decrypt_provider_config(&provider.config)
-                .map_err(|e| {
-                    error!("Failed to decrypt provider config: {}", e);
-                    ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-                        .title("Failed to decrypt provider configuration")
-                        .detail(format!("Error: {}", e))
-                        .build()
-                })?;
-            let response = NotificationProviderResponse {
-                id: provider.id,
-                name: provider.name,
-                provider_type: provider.provider_type,
-                config,
-                enabled: provider.enabled,
-                created_at: provider.created_at,
-                updated_at: provider.updated_at,
-            };
-            Ok((StatusCode::OK, Json(response)))
+                let config = app_state
+                    .notification_service
+                    .decrypt_provider_config(&provider.config)
+                    .map_err(|e| {
+                        error!("Failed to decrypt provider config: {}", e);
+                        ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                            .title("Failed to decrypt provider configuration")
+                            .detail(format!("Error: {}", e))
+                            .build()
+                    })?;
+                let response = NotificationProviderResponse {
+                    id: provider.id,
+                    name: provider.name,
+                    provider_type: provider.provider_type,
+                    config,
+                    enabled: provider.enabled,
+                    created_at: provider.created_at,
+                    updated_at: provider.updated_at,
+                };
+                Ok((StatusCode::OK, Json(response)))
+            }
+            Ok(None) => Err(provider_not_found(id)),
+            Err(e) => {
+                error!(
+                    "Failed to update Cloudflare notification provider {}: {}",
+                    id, e
+                );
+                Err(notification_provider_write_problem(
+                    &e,
+                    "Failed to update Cloudflare notification provider",
+                ))
+            }
         }
-        Ok(None) => Err(provider_not_found(id)),
-        Err(e) => {
-            error!(
-                "Failed to update Cloudflare notification provider {}: {}",
-                id, e
-            );
-            Err(notification_provider_write_problem(
-                &e,
-                "Failed to update Cloudflare notification provider",
-            ))
-        }
-    }
+    })
+    .await
 }
 
 /// Create a new Telegram notification provider
@@ -2037,48 +2080,51 @@ async fn update_telegram_provider(
         config: request.config.map(TelegramConfig::into_stored_value),
         enabled: request.enabled,
     };
-    let channel_change = app_state.notification_service.lock_channel_changes().await;
-    let departed_before = channel_destinations_before(&app_state).await;
-    let provider = app_state
-        .notification_service
-        .update_provider_of_type(id, TELEGRAM_PROVIDER_TYPE, update_request.into())
-        .await
-        .map_err(|e| {
-            error!(
-                "Failed to update Telegram notification provider {}: {}",
-                id, e
-            );
-            notification_provider_write_problem(
-                &e,
-                "Failed to update Telegram notification provider",
-            )
-        })?
-        .ok_or_else(|| provider_not_found(id))?;
+    run_to_completion("Telegram notification provider update", id, async move {
+        let channel_change = app_state.notification_service.lock_channel_changes().await;
+        let departed_before = channel_destinations_before(&app_state).await;
+        let provider = app_state
+            .notification_service
+            .update_provider_of_type(id, TELEGRAM_PROVIDER_TYPE, update_request.into())
+            .await
+            .map_err(|e| {
+                error!(
+                    "Failed to update Telegram notification provider {}: {}",
+                    id, e
+                );
+                notification_provider_write_problem(
+                    &e,
+                    "Failed to update Telegram notification provider",
+                )
+            })?
+            .ok_or_else(|| provider_not_found(id))?;
 
-    spawn_departed_notice(
-        &app_state,
-        channel_change,
-        departed_before,
-        &auth,
-        &metadata,
-        "NOTIFICATION_PROVIDER_UPDATED",
-        vec![
-            ("provider_id", provider.id.to_string()),
-            ("provider_type", provider.provider_type.clone()),
-        ],
-    );
-    let audit = NotificationProviderAudit {
-        context: make_audit_context(&auth, &metadata),
-        provider_id: provider.id,
-        provider_type: TELEGRAM_PROVIDER_TYPE.to_string(),
-        action: "NOTIFICATION_PROVIDER_UPDATED".to_string(),
-    };
-    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log: {}", e);
-    }
+        spawn_departed_notice(
+            &app_state,
+            channel_change,
+            departed_before,
+            &auth,
+            &metadata,
+            "NOTIFICATION_PROVIDER_UPDATED",
+            vec![
+                ("provider_id", provider.id.to_string()),
+                ("provider_type", provider.provider_type.clone()),
+            ],
+        );
+        let audit = NotificationProviderAudit {
+            context: make_audit_context(&auth, &metadata),
+            provider_id: provider.id,
+            provider_type: TELEGRAM_PROVIDER_TYPE.to_string(),
+            action: "NOTIFICATION_PROVIDER_UPDATED".to_string(),
+        };
+        if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+            error!("Failed to create audit log: {}", e);
+        }
 
-    let response = provider_response(&app_state, provider)?;
-    Ok((StatusCode::OK, Json(response)))
+        let response = provider_response(&app_state, provider)?;
+        Ok((StatusCode::OK, Json(response)))
+    })
+    .await
 }
 
 /// Build the masked API response for a stored provider.
@@ -2670,40 +2716,43 @@ async fn update_notification_route(
     Json(request): Json<UpdateNotificationRouteRequest>,
 ) -> Result<Json<NotificationRoute>, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
-    let channel_change = app_state.notification_service.lock_channel_changes().await;
-    let departed_before = channel_destinations_before(&app_state).await;
-    let route = app_state
-        .notification_routing_service
-        .update(
-            id,
-            UpdateNotificationRoute {
-                name: request.name,
-                enabled: request.enabled,
-                min_severity: request.min_severity,
-                max_severity: request.max_severity,
-                provider_ids: request.provider_ids,
-            },
-        )
-        .await
-        .map_err(notification_route_problem)?;
-    spawn_departed_notice(
-        &app_state,
-        channel_change,
-        departed_before,
-        &auth,
-        &metadata,
-        "NOTIFICATION_ROUTE_UPDATED",
-        vec![("route_id", route.id.to_string())],
-    );
-    let audit = NotificationRouteAudit {
-        context: make_audit_context(&auth, &metadata),
-        route_id: route.id,
-        action: "NOTIFICATION_ROUTE_UPDATED".to_string(),
-    };
-    if let Err(error) = app_state.audit_service.create_audit_log(&audit).await {
-        tracing::error!(route_id = route.id, error = %error, "Failed to audit notification route update");
-    }
-    Ok(Json(route))
+    run_to_completion("notification route update", id, async move {
+        let channel_change = app_state.notification_service.lock_channel_changes().await;
+        let departed_before = channel_destinations_before(&app_state).await;
+        let route = app_state
+            .notification_routing_service
+            .update(
+                id,
+                UpdateNotificationRoute {
+                    name: request.name,
+                    enabled: request.enabled,
+                    min_severity: request.min_severity,
+                    max_severity: request.max_severity,
+                    provider_ids: request.provider_ids,
+                },
+            )
+            .await
+            .map_err(notification_route_problem)?;
+        spawn_departed_notice(
+            &app_state,
+            channel_change,
+            departed_before,
+            &auth,
+            &metadata,
+            "NOTIFICATION_ROUTE_UPDATED",
+            vec![("route_id", route.id.to_string())],
+        );
+        let audit = NotificationRouteAudit {
+            context: make_audit_context(&auth, &metadata),
+            route_id: route.id,
+            action: "NOTIFICATION_ROUTE_UPDATED".to_string(),
+        };
+        if let Err(error) = app_state.audit_service.create_audit_log(&audit).await {
+            tracing::error!(route_id = route.id, error = %error, "Failed to audit notification route update");
+        }
+        Ok(Json(route))
+    })
+    .await
 }
 
 #[utoipa::path(
@@ -2725,31 +2774,34 @@ async fn delete_notification_route(
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<StatusCode, Problem> {
     permission_guard!(auth, NotificationProvidersDelete);
-    let channel_change = app_state.notification_service.lock_channel_changes().await;
-    let departed_before = channel_destinations_before(&app_state).await;
-    app_state
-        .notification_routing_service
-        .delete(id)
-        .await
-        .map_err(notification_route_problem)?;
-    spawn_departed_notice(
-        &app_state,
-        channel_change,
-        departed_before,
-        &auth,
-        &metadata,
-        "NOTIFICATION_ROUTE_DELETED",
-        vec![("route_id", id.to_string())],
-    );
-    let audit = NotificationRouteAudit {
-        context: make_audit_context(&auth, &metadata),
-        route_id: id,
-        action: "NOTIFICATION_ROUTE_DELETED".to_string(),
-    };
-    if let Err(error) = app_state.audit_service.create_audit_log(&audit).await {
-        tracing::error!(route_id = id, error = %error, "Failed to audit notification route deletion");
-    }
-    Ok(StatusCode::NO_CONTENT)
+    run_to_completion("notification route deletion", id, async move {
+        let channel_change = app_state.notification_service.lock_channel_changes().await;
+        let departed_before = channel_destinations_before(&app_state).await;
+        app_state
+            .notification_routing_service
+            .delete(id)
+            .await
+            .map_err(notification_route_problem)?;
+        spawn_departed_notice(
+            &app_state,
+            channel_change,
+            departed_before,
+            &auth,
+            &metadata,
+            "NOTIFICATION_ROUTE_DELETED",
+            vec![("route_id", id.to_string())],
+        );
+        let audit = NotificationRouteAudit {
+            context: make_audit_context(&auth, &metadata),
+            route_id: id,
+            action: "NOTIFICATION_ROUTE_DELETED".to_string(),
+        };
+        if let Err(error) = app_state.audit_service.create_audit_log(&audit).await {
+            tracing::error!(route_id = id, error = %error, "Failed to audit notification route deletion");
+        }
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
@@ -3125,6 +3177,84 @@ mod tests {
         )
         .await
         .expect("the notice task releases the channel-change lock after comparing");
+    }
+
+    /// A client that disconnects while its channel change is still waiting
+    /// for the lock does not stop it: the route is still deleted and the
+    /// deletion still audited (the record that raises the security alert).
+    #[tokio::test]
+    async fn a_dropped_request_still_finishes_the_channel_change_and_its_audit() {
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([
+                Vec::<temps_entities::notification_routes::Model>::new(),
+                Vec::new(),
+            ])
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }]);
+        let db = Arc::new(db.into_connection());
+        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+            "notification-dropped-request-test",
+        ));
+        let notification_service =
+            Arc::new(NotificationService::new(db.clone(), encryption_service));
+        let audit = RecordingAuditLogger::default();
+        let audited = audit.operations.clone();
+        let state = Arc::new(NotificationState::new(
+            notification_service.clone(),
+            Arc::new(NotificationRoutingService::new(db.clone())),
+            Arc::new(NotificationPreferencesService::new(db.clone())),
+            Arc::new(DigestService::new(db, notification_service.clone())),
+            Arc::new(audit),
+        ));
+
+        let in_progress = notification_service.lock_channel_changes().await;
+        let mut request = Box::pin(delete_notification_route(
+            State(state),
+            Path(9),
+            RequireAuth(test_auth_context()),
+            Extension(test_request_metadata()),
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut request)
+                .await
+                .is_err(),
+            "the deletion waits while another channel change holds the lock"
+        );
+        // The client disconnects: axum drops the handler's future.
+        drop(request);
+        drop(in_progress);
+
+        for _ in 0..500 {
+            if audited
+                .lock()
+                .expect("recording audit mutex should not be poisoned")
+                .iter()
+                .any(|operation| operation == "NOTIFICATION_ROUTE_DELETED")
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the route deletion was cancelled with its request and never audited");
+    }
+
+    /// A channel change whose task panics answers a 500 naming the change
+    /// and the record, rather than being swallowed.
+    #[tokio::test]
+    async fn a_channel_change_that_panics_is_a_500_naming_it() {
+        let problem = run_to_completion::<()>("notification route deletion", 9, async {
+            panic!("boom");
+        })
+        .await
+        .expect_err("the task panicked");
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("notification route deletion for ID 9"),
+            "{detail}"
+        );
     }
 
     async fn test_endpoint_response(db: MockDatabase) -> (StatusCode, serde_json::Value) {
