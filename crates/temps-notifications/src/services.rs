@@ -2407,24 +2407,6 @@ async fn admin_addresses(db: &DatabaseConnection) -> Vec<String> {
     }
 }
 
-/// `administrators` without the ones an email provider of `destinations`
-/// lists among the recipients it takes away: that provider's own notice
-/// tells them, so the administrators' notice would reach them twice.
-fn administrators_not_listed<'a>(
-    administrators: Vec<String>,
-    destinations: impl IntoIterator<Item = &'a DepartedDestination>,
-) -> Vec<String> {
-    let listed: std::collections::HashSet<String> = destinations
-        .into_iter()
-        .filter(|destination| destination.provider.provider_type == "email")
-        .flat_map(|destination| recipients(&destination.config))
-        .collect();
-    administrators
-        .into_iter()
-        .filter(|administrator| !listed.contains(&mailbox_address(administrator)))
-        .collect()
-}
-
 /// The mailboxes in `config`'s `to_addresses`; see [`mailbox_address`].
 fn recipients(config: &serde_json::Value) -> Vec<String> {
     config
@@ -3880,9 +3862,9 @@ impl NotificationService {
     /// configuration it had before the change. An email provider writes
     /// only to the recipients taken away. When the change left no email
     /// provider reaching the administrators, they are told too, through an
-    /// email provider the change removed, each once: an administrator a
-    /// removed provider lists is told by that provider's notice, and as an
-    /// administrator only if that notice failed. Failures are logged per
+    /// email provider the change removed, each once (an administrator a
+    /// removed provider also lists is told as an administrator, not by that
+    /// provider's own notice). Failures are logged per
     /// destination. Returns how many destinations accepted it.
     pub async fn tell_departed(
         &self,
@@ -3908,40 +3890,30 @@ impl NotificationService {
         } else {
             admin_addresses(&self.db).await
         };
-        // Administrators a removed provider lists are left to its own notice.
-        let unlisted = administrators_not_listed(administrators.clone(), &destinations);
+        // Administrators are told once, by the administrators' notice, which
+        // retries each one on the next carrier; a removed provider listing
+        // one leaves them out of its own.
+        let told_as_administrators: std::collections::HashSet<String> = administrators
+            .iter()
+            .map(|address| mailbox_address(address))
+            .collect();
         let (told, _) = futures::future::join(
-            futures::future::join_all(
-                destinations
-                    .iter()
-                    .map(|destination| self.tell_one_departed(destination, notification)),
-            ),
-            self.tell_administrators_departed(&carriers, unlisted.clone(), notification),
+            futures::future::join_all(destinations.iter().map(|destination| {
+                self.tell_one_departed(destination, &told_as_administrators, notification)
+            })),
+            self.tell_administrators_departed(&carriers, administrators, notification),
         )
         .await;
-        // When that notice failed, they are told as administrators after all.
-        let delivered = destinations
-            .iter()
-            .zip(&told)
-            .filter(|(_, told)| **told)
-            .map(|(destination, _)| destination);
-        let missed: Vec<String> = administrators_not_listed(administrators, delivered)
-            .into_iter()
-            .filter(|administrator| !unlisted.contains(administrator))
-            .collect();
-        if !missed.is_empty() {
-            self.tell_administrators_departed(&carriers, missed, notification)
-                .await;
-        }
         told.into_iter().filter(|told| *told).count()
     }
 
-    /// Tell one departed destination. `false` when it was not told: it
-    /// failed (logged), or an email provider listed nobody but the
-    /// administrators.
+    /// Tell one departed destination; an email provider leaves out the
+    /// mailboxes in `told_as_administrators`. `false` when it was not told:
+    /// it failed (logged), or an email provider listed nobody else.
     async fn tell_one_departed(
         &self,
         destination: &DepartedDestination,
+        told_as_administrators: &std::collections::HashSet<String>,
         notification: &Notification,
     ) -> bool {
         let provider = &destination.provider;
@@ -3950,9 +3922,18 @@ impl NotificationService {
                 .email_from_config(provider.id, &destination.config)
                 .await
             {
-                Ok(email) if email.to_addresses.is_empty() => return false,
                 Ok(email) => {
-                    let recipients = email.to_addresses.clone();
+                    let recipients: Vec<String> = email
+                        .to_addresses
+                        .iter()
+                        .filter(|address| {
+                            !told_as_administrators.contains(&mailbox_address(address))
+                        })
+                        .cloned()
+                        .collect();
+                    if recipients.is_empty() {
+                        return false;
+                    }
                     email.send_only_to(notification, recipients).await
                 }
                 Err(error) => Err(error),
@@ -5645,48 +5626,9 @@ mod tests {
         }
     }
 
-    /// An administrator a departed email provider lists among the
-    /// recipients it takes away is told by that provider's own notice, not a
-    /// second time as an administrator; display names and case do not hide
-    /// the match, and other administrators are still told.
-    #[test]
-    fn an_administrator_a_departed_provider_lists_is_told_once() {
-        let destinations = vec![
-            departed_email(1, 25, &["Lead <LEAD@example.test>"]),
-            DepartedDestination {
-                provider: notification_providers::Model {
-                    provider_type: "webhook".to_string(),
-                    ..departed_email(2, 25, &[]).provider
-                },
-                config: serde_json::json!({
-                    "url": "https://hooks.example.test/a",
-                    "to_addresses": ["other@example.test"],
-                }),
-                gone: true,
-            },
-        ];
-
-        let administrators = administrators_not_listed(
-            vec![
-                "lead@example.test".to_string(),
-                "other@example.test".to_string(),
-                "root@example.test".to_string(),
-            ],
-            &destinations,
-        );
-
-        // Only email providers send to `to_addresses`.
-        assert_eq!(
-            administrators,
-            vec!["other@example.test", "root@example.test"]
-        );
-    }
-
-    /// An administrator a removed provider lists is left to that provider's
-    /// notice; when it fails, they are still told, as an administrator,
-    /// through another removed provider.
-    #[tokio::test]
-    async fn a_listed_administrator_whose_provider_fails_is_told_through_another() {
+    /// A service whose database has one administrator, `lead@example.test`,
+    /// and answers nothing else.
+    fn service_with_one_administrator() -> NotificationService {
         let now = Utc::now();
         let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
             .append_query_results([vec![roles::Model {
@@ -5715,12 +5657,44 @@ mod tests {
                 created_at: now,
                 updated_at: now,
             }]]);
-        let service = NotificationService::new(
+        NotificationService::new(
             Arc::new(db.into_connection()),
             Arc::new(temps_core::EncryptionService::new_from_password(
                 "departed-listed-administrator-test",
             )),
-        );
+        )
+    }
+
+    /// An administrator a removed email provider also lists is told once,
+    /// as an administrator; the provider's other recipients are told by its
+    /// own notice.
+    #[tokio::test]
+    async fn a_listed_administrator_is_told_once() {
+        let service = service_with_one_administrator();
+        let (port, delivered) = start_recording_smtp_server().await;
+        let departures = Departures {
+            destinations: vec![departed_email(
+                1,
+                port,
+                &["Lead <LEAD@example.test>", "ops@example.test"],
+            )],
+            tell_administrators: true,
+        };
+        let notice = Notification::new("Notification channel changed or removed", "Notice");
+
+        let told = service.tell_departed(departures, &notice).await;
+
+        assert_eq!(told, 1);
+        let mut recipients = delivered.lock().unwrap().clone();
+        recipients.sort();
+        assert_eq!(recipients, vec!["lead@example.test", "ops@example.test"]);
+    }
+
+    /// An administrator a removed provider lists, whose server cannot reach
+    /// them, is still told through another removed provider.
+    #[tokio::test]
+    async fn a_listed_administrator_whose_provider_fails_is_told_through_another() {
+        let service = service_with_one_administrator();
         let (port, delivered) = start_recording_smtp_server().await;
         let departures = Departures {
             destinations: vec![
@@ -5896,9 +5870,9 @@ mod tests {
 
         // No email provider reaches the administrators any more, so they
         // are told too, once; while one still did (the steps above) they
-        // were not. The administrator the removed provider lists is told by
-        // it alone.
-        assert_eq!(told, 2);
+        // were not. The administrator the "Kept" provider lists is told as
+        // an administrator, which leaves that provider nobody of its own.
+        assert_eq!(told, 1);
         let mut recipients = delivered.lock().unwrap().clone();
         recipients.sort();
         assert_eq!(
