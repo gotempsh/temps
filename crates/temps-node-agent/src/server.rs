@@ -60,6 +60,36 @@ pub struct SharedNetwork {
     pub node_endpoint: temps_network::primary_endpoint::NodeEndpointSlot,
 }
 
+/// Every route that runs a command inside a container, behind this worker's
+/// own `container_exec` decision (ADR-133), whatever the control plane asks.
+///
+/// The deployment probe route is one of them: it runs whatever command it is
+/// sent, so a worker that denies exec refuses exec health checks too, and a
+/// deployment on it needs an HTTP, TCP or process check instead. Grouping the
+/// routes under one `route_layer` keeps a new exec route from being added
+/// without the gate.
+fn container_exec_routes(
+    exec_gate: crate::host_policy_gate::HostPolicyGate,
+) -> Router<Arc<AgentState>> {
+    Router::new()
+        .route(
+            "/agent/containers/{id}/exec",
+            post(handlers::exec_container),
+        )
+        .route(
+            "/agent/containers/{id}/health-exec",
+            post(handlers::exec_health_probe),
+        )
+        .route(
+            "/agent/containers/{id}/terminal",
+            get(handlers::terminal_container),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            exec_gate,
+            crate::host_policy_gate::refuse_when_denied,
+        ))
+}
+
 /// Build the agent Axum router with authentication middleware.
 #[allow(
     clippy::too_many_arguments,
@@ -161,26 +191,7 @@ pub fn build_router(
             "/agent/containers/{id}/start",
             post(handlers::start_container),
         )
-        // ADR-133: this worker's own host policy decides exec and terminal
-        // here, whatever the control plane asks.
-        .route(
-            "/agent/containers/{id}/exec",
-            post(handlers::exec_container).layer(axum::middleware::from_fn_with_state(
-                exec_gate.clone(),
-                crate::host_policy_gate::refuse_when_denied,
-            )),
-        )
-        .route(
-            "/agent/containers/{id}/health-exec",
-            post(handlers::exec_health_probe),
-        )
-        .route(
-            "/agent/containers/{id}/terminal",
-            get(handlers::terminal_container).layer(axum::middleware::from_fn_with_state(
-                exec_gate,
-                crate::host_policy_gate::refuse_when_denied,
-            )),
-        )
+        .merge(container_exec_routes(exec_gate))
         .route("/agent/containers/{id}", delete(handlers::remove_container))
         .route(
             "/agent/containers/{id}/logs",
@@ -2893,6 +2904,95 @@ pub(crate) mod tests {
             }
             assert!(AgentApiDoc::openapi().paths.paths.contains_key(route));
         }
+    }
+
+    /// Every agent route that runs a command in a container is refused while
+    /// this worker's host policy denies `container_exec`, the deployment
+    /// probe route included: it runs whatever command it is sent.
+    #[tokio::test]
+    async fn every_exec_route_is_refused_while_the_worker_denies_container_exec() {
+        use tower::ServiceExt;
+        let app = |policy: temps_host_policy::LocalHostPolicy| {
+            let remote = Arc::new(
+                temps_deployer::remote::RemoteNodeDeployer::new(
+                    "http://127.0.0.1:9".into(),
+                    "unused".into(),
+                    "no-io".into(),
+                )
+                .unwrap(),
+            );
+            build_router(
+                remote.clone(),
+                remote,
+                None,
+                &test_agent_config(false),
+                SharedNetwork {
+                    overlay_bridge_address: Default::default(),
+                    overlay_peers: Default::default(),
+                    host_bind_address: Arc::new(std::sync::RwLock::new("127.0.0.1".into())),
+                    dns_policy: temps_node_dns::open_dns_policy_slot(),
+                    node_endpoint: Default::default(),
+                },
+                Default::default(),
+                AgentEngines {
+                    service_runtime: crate::test_engines::service_runtime(),
+                    plugin_builder: crate::test_engines::plugin_builder(),
+                },
+                policy,
+            )
+        };
+        let denying = app(temps_host_policy::LocalHostPolicy::new(
+            Arc::new(temps_host_policy::HostPolicy::from_denials(
+                [temps_host_policy::HostCapability::ContainerExec],
+                temps_host_policy::ComposePins::default(),
+            )),
+            "worker-1",
+        ));
+        let command = br#"{"command":["sh","-c","true"]}"#.to_vec();
+        let terminal = || {
+            axum::http::Request::get("/agent/containers/abc/terminal")
+                .header(axum::http::header::AUTHORIZATION, "Bearer secret")
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        let requests = [
+            post_json(
+                "/agent/containers/abc/exec",
+                Some("secret"),
+                command.clone(),
+            ),
+            post_json(
+                "/agent/containers/abc/health-exec",
+                Some("secret"),
+                command.clone(),
+            ),
+            terminal(),
+        ];
+        for request in requests {
+            let path = request.uri().path().to_string();
+            let response = denying.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status().as_u16(), 403, "{path}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body["host_policy_denied"]["capability"], "container_exec",
+                "{path}: {body}"
+            );
+        }
+
+        // Without the denial the probe route reaches its handler: whatever it
+        // answers without a container runtime, it is not the policy's 403.
+        let response = app(temps_host_policy::LocalHostPolicy::unrestricted())
+            .oneshot(post_json(
+                "/agent/containers/abc/health-exec",
+                Some("secret"),
+                command,
+            ))
+            .await
+            .unwrap();
+        assert_ne!(response.status().as_u16(), 403);
     }
 
     /// The image removal route exists, is documented, refuses callers

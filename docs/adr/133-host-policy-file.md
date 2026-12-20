@@ -192,6 +192,15 @@ agent's exec and terminal endpoints. The agent answers with the capability and
 its node name, and the control plane returns that as the same typed `403`, so
 the caller learns which machine refused.
 
+The worker refuses every agent route that runs a command in a container, not
+only the two a person opens: the deployment probe route runs whatever command
+it is sent, so it is behind the same check. A worker that denies
+`container_exec` therefore fails an exec health check with the same refusal; a
+deployment placed on it uses an HTTP, TCP or process check instead. The control
+plane's own exec health checks are not governed by its `container_exec`: they
+run the command the deployment declared, in that deployment's own candidate
+container, never a command or a container a caller names.
+
 ### 6. Per host, and placement only ever narrows
 
 A worker advertises its effective denials in its heartbeat `capacity`, the
@@ -376,7 +385,7 @@ and step 5 (`GET /host-policy`, the console states and both audit events).
 | Capability | Enforced | Where |
 |---|---|---|
 | `compose_exceptions` | yes | Compose validation on the control plane and in each worker's agent; `PUT /projects/{id}/compose-security` |
-| `container_exec` | yes | `ContainerOperations` in `temps-deployments` (control plane), and the agent's `/agent/containers/{id}/exec` and `/terminal` (worker), see §5 |
+| `container_exec` | yes | `ContainerOperations` in `temps-deployments` (control plane), and the agent's `/agent/containers/{id}/exec`, `/health-exec` and `/terminal` (worker), see §5 |
 | `node_ssh_enrollment` | yes | `POST /nodes/ssh/host-key` and `POST /nodes/ssh/enrollments`, and `NodeSshEnrollmentService` (creation and the run) |
 | `self_update` | yes | `POST /settings/update` and `BinarySelfUpdater`, reported as the `disabled_by_host_policy` blocker |
 | `sandboxes` | no | |
