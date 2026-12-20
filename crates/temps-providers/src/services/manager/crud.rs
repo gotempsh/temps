@@ -55,6 +55,57 @@ fn non_standalone_upgrade_refusal(service: &external_services::Model) -> Option<
     })
 }
 
+/// What an update may do with a saved edit ([`update_preflight`]).
+#[derive(Debug, PartialEq, Eq)]
+enum UpdatePreflight {
+    /// Save it and recreate the container from it.
+    Apply,
+    /// It changes only the image: apply it as an upgrade.
+    Upgrade,
+    /// Refuse it, before anything is saved, for this reason.
+    Refuse(String),
+}
+
+/// Whether an update of `service` that changes its image (`image_changed`)
+/// and/or anything else (`other_change`) can be applied by this request.
+/// Every saved edit recreates one standalone container, which a cluster is
+/// not, so a cluster refuses any. A new image goes through the upgrade, on
+/// its own (#2555 review).
+fn update_preflight(
+    service: &external_services::Model,
+    image_changed: bool,
+    other_change: bool,
+) -> UpdatePreflight {
+    if service.topology != "standalone" && (image_changed || other_change) {
+        return UpdatePreflight::Refuse(format!(
+            "service '{}' is a {} service: saving an edit here recreates a single standalone \
+             container from it, which would start an empty server beside its members. Change a \
+             cluster through its own actions (members, upgrade)",
+            service.name, service.topology
+        ));
+    }
+    match (image_changed, other_change) {
+        (true, true) => UpdatePreflight::Refuse(format!(
+            "a new image for service '{}' is applied by the upgrade action, which checks that the \
+             data carries over and records the image only once the container runs it; change the \
+             image on its own (or through the upgrade action), then the other settings",
+            service.name
+        )),
+        (true, false) => UpdatePreflight::Upgrade,
+        (false, _) => UpdatePreflight::Apply,
+    }
+}
+
+/// Whether an upgrade that failed with `error` still saved the new image:
+/// it ran, and only stopping the replacement of a stopped service failed.
+fn upgrade_was_saved(error: &ExternalServiceError) -> bool {
+    matches!(
+        error,
+        ExternalServiceError::Engine { source, .. }
+            if matches!(source.as_ref(), EngineError::UpgradedButNotStopped { .. })
+    )
+}
+
 /// Why an image change of a service on a worker node is refused: the
 /// engines replace containers on this server's Docker only.
 fn worker_image_change_refusal(service_name: &str, node_id: i32) -> String {
@@ -1022,6 +1073,12 @@ impl ExternalServiceManager {
             "docker_image".to_string(),
             serde_json::Value::String(new_docker_image.clone()),
         );
+        // Checked (an image the engine allows) and pulled before the
+        // container is stopped: an image that cannot be used must not leave
+        // the service down, whether the upgrade was asked for directly or
+        // through an image edit (#2555 review).
+        self.ensure_new_image_available(&service, &new_parameters)
+            .await?;
 
         let new_config = ServiceConfig {
             name: service.name.clone(),
@@ -1122,6 +1179,7 @@ impl ExternalServiceManager {
         // stopped: one that is still running (or cannot be shown not to be)
         // is recorded as the running service it is, so it is never serving
         // while reported stopped (#2555 review).
+        let mut not_stopped = false;
         let was_stopped = if was_stopped {
             if let Err(error) = service_instance.stop().await {
                 warn!(
@@ -1139,6 +1197,7 @@ impl ExternalServiceManager {
                     "The upgraded container of a stopped service is still running; \
                      recording the service as running"
                 );
+                not_stopped = true;
             }
             !still_running
         } else {
@@ -1180,6 +1239,19 @@ impl ExternalServiceManager {
                 error = %e,
                 "Failed to refresh internal DNS record after upgrading service container"
             );
+        }
+
+        // Saved and recorded as it is, but not what was asked for: a stopped
+        // service that is now serving. Reported as a failure, never as a
+        // success, so it is audited and shown as such (#2555 review).
+        if not_stopped {
+            return Err(ExternalServiceError::Engine {
+                service_id: Some(service_id),
+                source: Box::new(EngineError::UpgradedButNotStopped {
+                    service: service.name.clone(),
+                    container: container_name,
+                }),
+            });
         }
 
         Ok(())
@@ -1412,30 +1484,63 @@ impl ExternalServiceManager {
                 &env_update,
             )?;
         }
-        // A new image means a new container. Refuse before saving anything
-        // or stopping the service when that container would not see the
-        // current one's data (#1415).
-        if existing_params.get("docker_image") != previous_image.as_ref() {
-            // A cluster's image is not one container's: the standalone
-            // engine below would find none under the service's name and
-            // start an empty server beside its members. Refused as the
-            // upgrade endpoint refuses it, before anything is saved (#2555
-            // review).
-            if let Some(reason) = non_standalone_upgrade_refusal(&service) {
-                return Err(ExternalServiceError::UpgradeRejected {
+        // Decided before anything is saved: whether this request may apply
+        // the edit at all, for this topology and kind (#2555 review).
+        let renamed = request
+            .name
+            .as_deref()
+            .is_some_and(|new_name| new_name != service.name);
+        let image_changed = existing_params.get("docker_image") != previous_image.as_ref();
+        let other_change = renamed || {
+            let mut edited = existing_params.clone();
+            let mut stored = stored_params.clone();
+            edited.remove("docker_image");
+            stored.remove("docker_image");
+            edited != stored
+        };
+        match update_preflight(&service, image_changed, other_change) {
+            UpdatePreflight::Refuse(reason) => {
+                return Err(ExternalServiceError::UpdateRefused {
                     id: service_id,
                     reason,
                 }
                 .into());
             }
-            // Checked (a string, an image the engine allows) and pulled
-            // before saving or stopping anything: an image that cannot be
-            // used must not leave the service stopped (#2555 review).
-            self.ensure_new_image_available(&service, &existing_params)
+            // A new image goes through the guarded upgrade, never through
+            // the stop/init/start below: that path recreated a worker's
+            // container on this server and restarted a MongoDB on its old
+            // image while answering 200. The upgrade refuses a worker and a
+            // cluster, checks the data carries over, and records the image
+            // only once the container runs it.
+            UpdatePreflight::Upgrade => {
+                let image = existing_params
+                    .get("docker_image")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                return self
+                    .upgrade_service_holding(service_id, image, held)
+                    .await
+                    .map_err(|error| {
+                        if upgrade_was_saved(&error) {
+                            ServiceUpdateFailure::after_commit(error)
+                        } else {
+                            error.into()
+                        }
+                    });
+            }
+            UpdatePreflight::Apply => {}
+        }
+        // An imported service's container is the operator's: its port is
+        // the one that container publishes, never one Temps would have to
+        // recreate it on (#2555 review).
+        if let Some(port) =
+            parameter_strategies::changed_port_parameter(&stored_params, &existing_params)
+        {
+            self.ensure_imported_port_is_live(&service, &existing_params, port)
                 .await?;
-            self.ensure_recreate_keeps_data(&service, &existing_params, "changing its image")
-                .await?;
-        } else if let Some(port) =
+        }
+        if let Some(port) =
             parameter_strategies::changed_port_parameter(&stored_params, &existing_params)
         {
             // So does an edited host port (#2454). Refused here, before it is
@@ -1544,7 +1649,7 @@ impl ExternalServiceManager {
         // Saved: from here a failure leaves the new configuration stored,
         // except an edited host port that was not applied, which is set back.
         match self
-            .apply_saved_update(service_id, pre_rename_instance, held)
+            .apply_saved_update(service_id, pre_rename_instance, &stored_params, held)
             .await
         {
             Ok(info) => Ok(info),
@@ -1555,15 +1660,116 @@ impl ExternalServiceManager {
         }
     }
 
+    /// Refuse an edit of host port parameter `parameter` of `service` to a
+    /// value its container does not publish, when the service is imported:
+    /// its container (the recorded `container_name`) is the operator's, so
+    /// Temps never recreates it on another port, and a port it does not
+    /// publish is one something else may answer on. The port can only be
+    /// set to the one that container publishes now. A service Temps created
+    /// is not checked here (#2555 review).
+    async fn ensure_imported_port_is_live(
+        &self,
+        service: &external_services::Model,
+        parameters: &HashMap<String, serde_json::Value>,
+        parameter: &str,
+    ) -> Result<(), ExternalServiceError> {
+        let Some(container) = parameters
+            .get("container_name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && service.node_id.is_none())
+        else {
+            return Ok(());
+        };
+        let refused = |reason: String| ExternalServiceError::UpdateRefused {
+            id: service.id,
+            reason,
+        };
+        let requested = parameters
+            .get(parameter)
+            .and_then(|value| match value {
+                serde_json::Value::String(port) => port.trim().parse::<u16>().ok(),
+                serde_json::Value::Number(port) => {
+                    port.as_u64().and_then(|port| u16::try_from(port).ok())
+                }
+                _ => None,
+            })
+            .ok_or_else(|| {
+                refused(format!(
+                    "'{parameter}' of imported service '{}' is not a port number",
+                    service.name
+                ))
+            })?;
+        let service_type = ServiceType::from_str(&service.service_type).map_err(|_| {
+            ExternalServiceError::InvalidServiceType {
+                id: service.id,
+                service_type: service.service_type.clone(),
+            }
+        })?;
+        let instance = self.create_service_instance_for_parameters(
+            service.name.clone(),
+            service_type,
+            parameters,
+        )?;
+        let Some((container_port, _)) = instance
+            .credentialed_ports()
+            .into_iter()
+            .find(|(_, stored_as)| *stored_as == parameter)
+        else {
+            return Err(refused(format!(
+                "'{parameter}' is not a port imported service '{}' publishes",
+                service.name
+            )));
+        };
+        let docker = self.require_docker()?;
+        let info = docker
+            .inspect_container(
+                container,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+            .map_err(|error| {
+                refused(format!(
+                    "its container '{container}' could not be inspected to confirm the port it \
+                     publishes: {error}"
+                ))
+            })?;
+        let published = crate::externalsvc::published_host_ports(&info, &container_port);
+        if published.contains(&requested) {
+            return Ok(());
+        }
+        let live = if published.is_empty() {
+            "publishes nothing for it".to_string()
+        } else {
+            format!(
+                "publishes it on host port {}",
+                published
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        Err(refused(format!(
+            "service '{}' is imported, and its container '{container}' is the operator's: Temps \
+             does not recreate it on another port. For {container_port}/tcp it {live}; '{parameter}' \
+             can only be set to the port it publishes",
+            service.name
+        )))
+    }
+
     /// After an update failed with `error`: when it is an edited host port
     /// that was not applied (the container was kept, or left, on its previous
-    /// port), store the previous port (`stored_params`, as read before the
-    /// update) again, still under the service's lock, and say so in the
-    /// error. Otherwise the service would stay stored with a port its
+    /// port; a worker reports it so), store the previous ports
+    /// (`stored_params`, as read before the update) again, still under the
+    /// service's lock, and report [`EngineError::PortChangeRolledBack`]
+    /// naming them. Otherwise the service would stay stored with a port its
     /// container is not bound to, and everything that connects with its
     /// credentials, or hands them to a deployment, would go to whatever
     /// listens there (#2555 review). Any other change of the update stays
-    /// saved. A later update or start can try the port again.
+    /// saved. A later update can try the port again. A local service's
+    /// failure was already rolled back by
+    /// [`Self::initialize_service_reverting`], whatever it was.
     pub(super) async fn set_unapplied_ports_back(
         &self,
         service_id: i32,
@@ -1573,26 +1779,40 @@ impl ExternalServiceManager {
         let ExternalServiceError::Engine { source, .. } = &mut error else {
             return error;
         };
-        let EngineError::HostPortNotApplied { reason, .. } = source.as_mut() else {
+        let EngineError::HostPortNotApplied {
+            service,
+            container,
+            ports,
+            reason,
+        } = source.as_mut()
+        else {
             return error;
         };
-        let outcome = match self.store_ports_again(service_id, stored_params).await {
-            Ok(()) => crate::externalsvc::NOT_APPLIED_PORT_SET_BACK,
-            Err(store_error) => {
-                tracing::error!(
-                    service_id,
-                    error = %store_error,
-                    "Could not store the previous host port again after an edited port was not applied"
-                );
-                crate::externalsvc::NOT_APPLIED_PORT_NOT_SET_BACK
+        match self
+            .put_previous_ports_back(service_id, stored_params)
+            .await
+        {
+            super::apply_rollback::PortsPutBack::Restored(restored) => {
+                ExternalServiceError::Engine {
+                    service_id: Some(service_id),
+                    source: Box::new(EngineError::PortChangeRolledBack {
+                        service: std::mem::take(service),
+                        container: std::mem::take(container),
+                        restored,
+                        reason: format!("the edited port was not applied ({ports}): {reason}"),
+                    }),
+                }
             }
-        };
-        reason.push_str("; ");
-        reason.push_str(outcome);
-        error
+            super::apply_rollback::PortsPutBack::NotEdited => error,
+            super::apply_rollback::PortsPutBack::Failed => {
+                reason.push_str("; ");
+                reason.push_str(crate::externalsvc::NOT_APPLIED_PORT_NOT_SET_BACK);
+                error
+            }
+        }
     }
 
-    async fn store_ports_again(
+    pub(super) async fn store_ports_again(
         &self,
         service_id: i32,
         stored_params: &HashMap<String, serde_json::Value>,
@@ -1620,6 +1840,7 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
         pre_rename_instance: Option<Box<dyn ExternalService>>,
+        stored_params: &HashMap<String, serde_json::Value>,
         held: &TlsLockHeld<'_>,
     ) -> Result<ExternalServiceInfo, ExternalServiceError> {
         let renamed = pre_rename_instance.is_some();
@@ -1640,7 +1861,10 @@ impl ExternalServiceManager {
         }
 
         // Reinitialize the service (this will stop, remove, and recreate the container with new image)
-        self.initialize_service_holding(service_id, held).await?;
+        // A failure after the container is stopped puts the previous host
+        // ports and the service's state back (#2555 review).
+        self.initialize_service_reverting(service_id, held, Some(stored_params))
+            .await?;
 
         self.get_service_info(service_id).await
     }

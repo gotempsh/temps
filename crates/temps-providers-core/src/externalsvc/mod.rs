@@ -389,9 +389,75 @@ pub enum EndpointContainer<'a> {
     /// name Temps would have derived for it is not the imported one, so it
     /// is never tried instead (#2555 review).
     Imported(&'a str),
-    /// A service Temps created: the first of these names (in order of
-    /// preference) that exists.
-    Managed(&'a [String]),
+    /// A service Temps created: the first of `names` (in order of
+    /// preference) that exists, and only when it carries Temps's ownership
+    /// label for this service ([`OWNER_LABELS`] naming `owner`). A container
+    /// that merely has one of those names, created by anyone else or
+    /// labelled for another service, is not this service's (#2555 review).
+    Managed { names: &'a [String], owner: &'a str },
+}
+
+/// The labels Temps has put on every container it created for a service
+/// since its first release, holding the service's name: `temps.service_name`
+/// (MongoDB: `temps.name`). The recreate guard reads the same two.
+pub const OWNER_LABELS: [&str; 2] = ["temps.service_name", "temps.name"];
+
+/// Whether `info`'s container carries Temps's ownership label for `owner`.
+fn labelled_for(info: &bollard::models::ContainerInspectResponse, owner: &str) -> bool {
+    info.config
+        .as_ref()
+        .and_then(|config| config.labels.as_ref())
+        .is_some_and(|labels| {
+            OWNER_LABELS
+                .iter()
+                .any(|key| labels.get(*key).is_some_and(|value| value == owner))
+        })
+}
+
+/// The address a connection to a service stored with `host` is made to on
+/// this node: an IP literal (bracketed or not) is itself, and `localhost`
+/// (or no host) is the IPv4 loopback, where Temps publishes every managed
+/// service ([`crate::utils::local_port_binding`]). A wildcard is dialled as
+/// its family's loopback. Any other name is `None`: nothing here can tell
+/// which address it resolves to, so a binding cannot be checked against it.
+pub fn dial_address(host: &str) -> Option<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let host = host.trim();
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.is_empty() || bare.eq_ignore_ascii_case("localhost") {
+        return Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+    match bare.parse::<IpAddr>().ok()? {
+        IpAddr::V4(ip) if ip.is_unspecified() => Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        IpAddr::V6(ip) if ip.is_unspecified() => Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+        ip => Some(ip),
+    }
+}
+
+/// Whether a binding published on `host_ip` (Docker's `HostIp`) receives a
+/// connection made to `dial`: no address or `::` is every interface of both
+/// families, `0.0.0.0` every IPv4 interface, and anything else only that
+/// address. A binding on another interface, or on the other family, does
+/// not: something else may listen on the dialled address and port.
+pub fn binding_covers(host_ip: Option<&str>, dial: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    let host_ip = host_ip.map(str::trim).unwrap_or_default();
+    if host_ip.is_empty() {
+        return true;
+    }
+    let bare = host_ip
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host_ip);
+    match bare.parse::<IpAddr>() {
+        Ok(IpAddr::V6(ip)) if ip.is_unspecified() => true,
+        Ok(IpAddr::V4(ip)) if ip.is_unspecified() => dial.is_ipv4(),
+        Ok(ip) => ip == dial,
+        Err(_) => false,
+    }
 }
 
 /// The container [`verified_endpoint`] confirmed: its name and id, and the
@@ -417,15 +483,22 @@ pub struct VerifiedEndpoint {
 /// (`HostConfig.PortBindings`), which a stopped container keeps while
 /// publishing nothing.
 ///
+/// A service Temps created is accepted only in a container labelled as its
+/// own ([`OWNER_LABELS`]), and every binding must receive a connection made
+/// to `dial`, the address the caller connects to ([`dial_address`],
+/// [`binding_covers`]).
+///
 /// Anything it cannot confirm fails closed with
 /// [`EngineError::EndpointNotVerified`], and the caller connects to nothing:
-/// a container that is missing, stopped or cannot be inspected, and a
-/// binding that is missing or on another port (an edited port that was not
-/// applied, #2555 review), where something else may be listening.
+/// a container that is missing, stopped, cannot be inspected or is not
+/// labelled as the service's, and a binding that is missing, on another port
+/// (an edited port that was not applied, #2555 review) or on another
+/// address, where something else may be listening.
 pub async fn verified_endpoint(
     docker: &bollard::Docker,
     service_name: &str,
     container: EndpointContainer<'_>,
+    dial: std::net::IpAddr,
     ports: &[(String, u16)],
 ) -> Result<VerifiedEndpoint, EngineError> {
     let refused = |container: &str, reason: String| EngineError::EndpointNotVerified {
@@ -439,7 +512,7 @@ pub async fn verified_endpoint(
             imported = [name.to_string()];
             &imported[..]
         }
-        EndpointContainer::Managed(names) => names,
+        EndpointContainer::Managed { names, .. } => names,
     };
     if ports.is_empty() {
         return Err(refused(
@@ -471,16 +544,28 @@ pub async fn verified_endpoint(
             }
         }
     }
-    let Some((container, info)) = found else {
+    let Some((container_name, info)) = found else {
         let first = candidates.first().map(String::as_str).unwrap_or_default();
         let reason = match container {
             EndpointContainer::Imported(_) => {
                 "the container it was imported from does not exist on this host".to_string()
             }
-            EndpointContainer::Managed(_) => "it has no container on this host".to_string(),
+            EndpointContainer::Managed { .. } => "it has no container on this host".to_string(),
         };
         return Err(refused(first, reason));
     };
+    if let EndpointContainer::Managed { owner, .. } = container {
+        if !labelled_for(&info, owner) {
+            return Err(refused(
+                container_name,
+                format!(
+                    "the container named '{container_name}' is not labelled as service \
+                     '{owner}''s (no {} label naming it), so it is not the one Temps created",
+                    OWNER_LABELS.join(" or ")
+                ),
+            ));
+        }
+    }
     if !info
         .state
         .as_ref()
@@ -488,39 +573,75 @@ pub async fn verified_endpoint(
         .unwrap_or(false)
     {
         return Err(refused(
-            container,
+            container_name,
             "its container is not running".to_string(),
         ));
     }
     for (container_port, host_port) in ports {
-        let published = published_host_ports(&info, container_port);
-        if !published.contains(host_port) {
+        let published = published_bindings(&info, container_port);
+        let on_port: Vec<&(Option<String>, u16)> = published
+            .iter()
+            .filter(|(_, port)| port == host_port)
+            .collect();
+        if on_port.is_empty() {
             let live = if published.is_empty() {
                 "publishes nothing for it".to_string()
             } else {
-                let ports: Vec<String> = published.iter().map(u16::to_string).collect();
+                let ports: Vec<String> =
+                    published.iter().map(|(_, port)| port.to_string()).collect();
                 format!("publishes it on host port {}", ports.join(", "))
             };
             return Err(refused(
-                container,
+                container_name,
                 format!(
                     "the service is stored with host port {host_port} for {container_port}/tcp, but its container {live}"
                 ),
             ));
         }
+        if !on_port
+            .iter()
+            .any(|(host_ip, _)| binding_covers(host_ip.as_deref(), dial))
+        {
+            let addresses: Vec<String> = on_port
+                .iter()
+                .map(|(host_ip, _)| host_ip.clone().unwrap_or_default())
+                .collect();
+            return Err(refused(
+                container_name,
+                format!(
+                    "its container publishes host port {host_port} for {container_port}/tcp on \
+                     {}, not on {dial}, the address a connection is made to; something else \
+                     may be listening there",
+                    addresses.join(", ")
+                ),
+            ));
+        }
     }
     Ok(VerifiedEndpoint {
-        container: container.to_string(),
+        container: container_name.to_string(),
         container_id: info.id.clone().unwrap_or_default(),
         ports: ports.to_vec(),
     })
 }
 
-/// The host ports `info`'s container publishes `container_port`/tcp on now.
-fn published_host_ports(
+/// The host ports `info`'s container publishes `container_port`/tcp on now
+/// (on any address).
+pub fn published_host_ports(
     info: &bollard::models::ContainerInspectResponse,
     container_port: &str,
 ) -> Vec<u16> {
+    published_bindings(info, container_port)
+        .into_iter()
+        .map(|(_, port)| port)
+        .collect()
+}
+
+/// The `(HostIp, host port)` bindings `info`'s container publishes
+/// `container_port`/tcp on now.
+fn published_bindings(
+    info: &bollard::models::ContainerInspectResponse,
+    container_port: &str,
+) -> Vec<(Option<String>, u16)> {
     let key = format!("{container_port}/tcp");
     info.network_settings
         .as_ref()
@@ -530,8 +651,10 @@ fn published_host_ports(
         .map(|bindings| {
             bindings
                 .iter()
-                .filter_map(|binding| binding.host_port.as_deref())
-                .filter_map(|port| port.parse::<u16>().ok())
+                .filter_map(|binding| {
+                    let port = binding.host_port.as_deref()?.parse::<u16>().ok()?;
+                    Some((binding.host_ip.clone(), port))
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -1660,6 +1783,7 @@ mod left_as_found_tests {
             serde_json::json!({
                 "Id": "cache",
                 "Name": "/redis-cache",
+                "Config": { "Labels": { "temps.service_name": "cache" } },
                 "HostConfig": {
                     "PortBindings": {
                         "6379/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "6460" }]
@@ -1712,7 +1836,11 @@ mod left_as_found_tests {
         let refused = verified_endpoint(
             &docker,
             "cache",
-            EndpointContainer::Managed(&names),
+            EndpointContainer::Managed {
+                names: &names,
+                owner: "cache",
+            },
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             &[("6379".to_string(), 6460)],
         )
         .await
@@ -1871,16 +1999,28 @@ mod left_as_found_tests {
         assert!(matches!(error, EngineError::RecreateGuard(_)), "{error:#}");
     }
 
-    fn running_redis(
+    const LOOPBACK: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+    /// A Redis container `name`, labelled as `owner`'s when given, that
+    /// publishes 6379/tcp on each of `published` (`HostIp`, `HostPort`).
+    fn redis_container(
         fake: &temps_docker_capture::FakeDocker,
         name: &str,
         running: bool,
-        published: &[&str],
+        owner: Option<&str>,
+        published: &[(&str, &str)],
     ) {
         let bindings: Vec<_> = published
             .iter()
-            .map(|port| serde_json::json!({ "HostIp": "127.0.0.1", "HostPort": port }))
+            .map(|(ip, port)| serde_json::json!({ "HostIp": ip, "HostPort": port }))
             .collect();
+        let labels = match owner {
+            Some(owner) => serde_json::json!({
+                "temps.service_type": "redis",
+                "temps.service_name": owner,
+            }),
+            None => serde_json::json!({}),
+        };
         fake.respond(
             temps_docker_capture::Method::GET,
             &format!("/containers/{name}/json"),
@@ -1888,6 +2028,7 @@ mod left_as_found_tests {
             serde_json::json!({
                 "Id": name,
                 "Name": format!("/{name}"),
+                "Config": { "Labels": labels },
                 "State": { "Running": running, "Status": if running { "running" } else { "exited" } },
                 "HostConfig": {
                     "PortBindings": {
@@ -1897,6 +2038,36 @@ mod left_as_found_tests {
                 "NetworkSettings": { "Ports": { "6379/tcp": bindings } },
             }),
         );
+    }
+
+    fn running_redis(
+        fake: &temps_docker_capture::FakeDocker,
+        name: &str,
+        running: bool,
+        published: &[&str],
+    ) {
+        let published: Vec<(&str, &str)> =
+            published.iter().map(|port| ("127.0.0.1", *port)).collect();
+        redis_container(fake, name, running, Some("cache"), &published);
+    }
+
+    async fn check_redis(
+        docker: &bollard::Docker,
+        candidates: &[&str],
+        dial: std::net::IpAddr,
+    ) -> Result<VerifiedEndpoint, EngineError> {
+        let candidates: Vec<String> = candidates.iter().map(|c| c.to_string()).collect();
+        verified_endpoint(
+            docker,
+            "cache",
+            EndpointContainer::Managed {
+                names: &candidates,
+                owner: "cache",
+            },
+            dial,
+            &[("6379".to_string(), 6460)],
+        )
+        .await
     }
 
     /// A credentialed connection is made only to the service's own running
@@ -1916,21 +2087,8 @@ mod left_as_found_tests {
             serde_json::json!({ "message": "daemon is busy" }),
         );
         let docker = fake.docker();
-        let check = |candidates: &[&str]| {
-            let candidates: Vec<String> = candidates.iter().map(|c| c.to_string()).collect();
-            let docker = docker.clone();
-            async move {
-                verified_endpoint(
-                    &docker,
-                    "cache",
-                    EndpointContainer::Managed(&candidates),
-                    &[("6379".to_string(), 6460)],
-                )
-                .await
-            }
-        };
 
-        let live = check(&["redis-gone", "redis-live"])
+        let live = check_redis(&docker, &["redis-gone", "redis-live"], LOOPBACK)
             .await
             .expect("its own running container");
         assert_eq!(
@@ -1945,7 +2103,9 @@ mod left_as_found_tests {
             (vec!["redis-broken", "redis-live"], "could not be inspected"),
             (vec!["redis-gone"], "no container"),
         ] {
-            let error = check(&candidates).await.expect_err("nothing to connect to");
+            let error = check_redis(&docker, &candidates, LOOPBACK)
+                .await
+                .expect_err("nothing to connect to");
             let EngineError::EndpointNotVerified {
                 service, reason, ..
             } = &error
@@ -1963,6 +2123,7 @@ mod left_as_found_tests {
             &docker,
             "cache",
             EndpointContainer::Imported("redis-gone"),
+            LOOPBACK,
             &[("6379".to_string(), 6460)],
         )
         .await
@@ -1975,10 +2136,130 @@ mod left_as_found_tests {
             &docker,
             "cache",
             EndpointContainer::Imported("redis-live"),
+            LOOPBACK,
             &[("6379".to_string(), 6460)],
         )
         .await
         .expect("the imported container itself");
+    }
+
+    /// A container that only has one of a service's names is not the
+    /// service's: an unlabelled one (anyone can name a container
+    /// `redis-cache`, or `cache`) and one Temps labelled for another service
+    /// are refused, even running on the stored port; the first name that
+    /// exists decides, so a later name is not tried instead (#2555 review).
+    #[tokio::test]
+    async fn a_container_not_labelled_as_the_services_own_is_refused() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        redis_container(&fake, "cache", true, None, &[("127.0.0.1", "6460")]);
+        redis_container(
+            &fake,
+            "redis-billing",
+            true,
+            Some("billing"),
+            &[("127.0.0.1", "6460")],
+        );
+        running_redis(&fake, "redis-live", true, &["6460"]);
+        let docker = fake.docker();
+
+        for (candidates, expected) in [
+            // The legacy bare name, created by someone else.
+            (vec!["redis-gone", "cache"], "'cache' is not labelled"),
+            // Labelled, but as another service's.
+            (vec!["redis-billing"], "'redis-billing' is not labelled"),
+            // The first that exists decides: the labelled one after it is
+            // not tried instead.
+            (vec!["cache", "redis-live"], "'cache' is not labelled"),
+        ] {
+            let error = check_redis(&docker, &candidates, LOOPBACK)
+                .await
+                .expect_err("not the service's own container");
+            assert!(
+                matches!(&error, EngineError::EndpointNotVerified { reason, .. } if reason.contains(expected)),
+                "{candidates:?}: {error:#}"
+            );
+        }
+    }
+
+    /// The published binding must receive the connection the control plane
+    /// makes: a port published on another interface, or only on the other
+    /// address family, leaves the dialled address free for something else
+    /// to listen on (#2555 review).
+    #[tokio::test]
+    async fn the_binding_must_cover_the_address_that_is_dialled() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        redis_container(
+            &fake,
+            "redis-elsewhere",
+            true,
+            Some("cache"),
+            &[("192.0.2.10", "6460")],
+        );
+        redis_container(&fake, "redis-v6", true, Some("cache"), &[("::1", "6460")]);
+        redis_container(
+            &fake,
+            "redis-v4-wild",
+            true,
+            Some("cache"),
+            &[("0.0.0.0", "6460")],
+        );
+        redis_container(
+            &fake,
+            "redis-v6-wild",
+            true,
+            Some("cache"),
+            &[("::", "6460")],
+        );
+        redis_container(&fake, "redis-any", true, Some("cache"), &[("", "6460")]);
+        let docker = fake.docker();
+        let localhost = dial_address("localhost").expect("localhost is dialled");
+        let v6 = dial_address("[::1]").expect("an IPv6 literal");
+        let worker: std::net::IpAddr = "192.0.2.10".parse().expect("an address");
+
+        for (container, dial) in [
+            ("redis-elsewhere", localhost),
+            ("redis-v6", localhost),
+            ("redis-v4-wild", v6),
+            ("redis-elsewhere", "192.0.2.11".parse().expect("an address")),
+        ] {
+            let error = check_redis(&docker, &[container], dial)
+                .await
+                .expect_err("the dialled address is not where it is published");
+            assert!(
+                matches!(&error, EngineError::EndpointNotVerified { reason, .. }
+                    if reason.contains(&format!("not on {dial}"))),
+                "{container} dialled at {dial}: {error:#}"
+            );
+        }
+        for (container, dial) in [
+            ("redis-v4-wild", localhost),
+            ("redis-v6-wild", localhost),
+            ("redis-v6-wild", v6),
+            ("redis-any", v6),
+            ("redis-v6", v6),
+            ("redis-elsewhere", worker),
+        ] {
+            check_redis(&docker, &[container], dial)
+                .await
+                .unwrap_or_else(|error| panic!("{container} dialled at {dial}: {error:#}"));
+        }
+    }
+
+    #[test]
+    fn the_dialled_address_of_a_stored_host() {
+        use std::net::IpAddr;
+        let ip = |s: &str| s.parse::<IpAddr>().expect("an address");
+        assert_eq!(dial_address("localhost"), Some(ip("127.0.0.1")));
+        assert_eq!(dial_address(""), Some(ip("127.0.0.1")));
+        assert_eq!(dial_address("0.0.0.0"), Some(ip("127.0.0.1")));
+        assert_eq!(dial_address("[::]"), Some(ip("::1")));
+        assert_eq!(dial_address("[fd00::7]"), Some(ip("fd00::7")));
+        assert_eq!(dial_address("10.100.0.7"), Some(ip("10.100.0.7")));
+        assert_eq!(dial_address("db.example.internal"), None);
     }
 
     /// A credential sent to two ports (an S3 API and its admin API) is sent
@@ -1994,6 +2275,7 @@ mod left_as_found_tests {
             200,
             serde_json::json!({
                 "Id": "garage-id",
+                "Config": { "Labels": { "temps.service_name": "store" } },
                 "State": { "Running": true },
                 "NetworkSettings": { "Ports": {
                     "3900/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "3900" }],
@@ -2006,7 +2288,11 @@ mod left_as_found_tests {
         let error = verified_endpoint(
             &docker,
             "store",
-            EndpointContainer::Managed(&names),
+            EndpointContainer::Managed {
+                names: &names,
+                owner: "store",
+            },
+            LOOPBACK,
             &[("3900".to_string(), 3900), ("3903".to_string(), 3903)],
         )
         .await
@@ -2020,7 +2306,11 @@ mod left_as_found_tests {
         let verified = verified_endpoint(
             &docker,
             "store",
-            EndpointContainer::Managed(&names),
+            EndpointContainer::Managed {
+                names: &names,
+                owner: "store",
+            },
+            LOOPBACK,
             &[("3900".to_string(), 3900), ("3903".to_string(), 3913)],
         )
         .await

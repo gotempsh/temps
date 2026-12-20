@@ -675,6 +675,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::NodeNotFound { .. }
         | ExternalServiceError::InitializationFailed { .. }
         | ExternalServiceError::UpgradeRejected { .. }
+        | ExternalServiceError::UpdateRefused { .. }
         | ExternalServiceError::EncryptionFailed { .. }
         | ExternalServiceError::DecryptionFailed { .. }
         | ExternalServiceError::InvalidServiceType { .. }

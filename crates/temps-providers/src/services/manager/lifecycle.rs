@@ -68,7 +68,22 @@ impl ExternalServiceManager {
     pub(super) async fn initialize_service_holding(
         &self,
         service_id: i32,
+        held: &TlsLockHeld<'_>,
+    ) -> Result<(), ExternalServiceError> {
+        self.initialize_service_reverting(service_id, held, None)
+            .await
+    }
+
+    /// [`Self::initialize_service_holding`] after an update saved new
+    /// parameters over `previous` (as read before the update). A failure
+    /// after the container was stopped is rolled back
+    /// ([`Self::roll_back_failed_apply`]): the host ports go back to
+    /// `previous`, and the service back to the state it was in.
+    pub(super) async fn initialize_service_reverting(
+        &self,
+        service_id: i32,
         _held: &TlsLockHeld<'_>,
+        previous: Option<&HashMap<String, serde_json::Value>>,
     ) -> Result<(), ExternalServiceError> {
         info!("Initializing service: {}", service_id);
         self.ensure_no_active_upgrade(service_id).await?;
@@ -139,6 +154,13 @@ impl ExternalServiceManager {
         // engine is told through the scope `init` and `start` run in.
         let was_stopped = service.status == "stopped";
 
+        // What runs now, read before it is stopped: a failure below puts the
+        // service back as it was, which for a running service means this
+        // container answering again (#2555 review).
+        let original = self
+            .original_before_apply(&config, service_instance.as_ref())
+            .await;
+
         // Stop existing container if running (important for upgrades)
         info!("Stopping existing container for service {}", service_id);
         if let Err(e) = service_instance.stop().await {
@@ -146,56 +168,21 @@ impl ExternalServiceManager {
             info!("Could not stop container (may not exist): {}", e);
         }
 
-        // Initialize the service
-        let inferred_params = match crate::externalsvc::with_service_was_stopped(
-            was_stopped,
-            service_instance.init(config),
-        )
-        .await
+        if let Err(failure) = self
+            .apply_after_stop(service_id, was_stopped, service_instance.as_ref(), config)
+            .await
         {
-            Ok(inferred) => inferred,
-            Err(error) => {
-                let error = self
-                    .keep_stopped_after_unapplied_port(
-                        service_id,
-                        was_stopped,
-                        error,
-                        service_instance.as_ref(),
-                    )
-                    .await;
-                return Err(Self::initialization_failure(
-                    service_id,
-                    &service.name,
-                    error,
-                    "",
-                ));
-            }
-        };
-
-        // Store inferred parameters
-        self.store_inferred_parameters(service_id, service_instance.as_ref(), inferred_params)
-            .await?;
-
-        // Start the service (create and start container). An engine that
-        // applies drift on start (MongoDB) reports an unapplied port here.
-        if let Err(error) =
-            crate::externalsvc::with_service_was_stopped(was_stopped, service_instance.start())
-                .await
-        {
-            let error = self
-                .keep_stopped_after_unapplied_port(
-                    service_id,
+            return Err(self
+                .roll_back_failed_apply(
+                    &service,
+                    service_type_enum,
                     was_stopped,
-                    error,
+                    original,
+                    previous,
                     service_instance.as_ref(),
+                    failure,
                 )
-                .await;
-            return Err(Self::initialization_failure(
-                service_id,
-                &service.name,
-                error,
-                "Failed to start service: ",
-            ));
+                .await);
         }
 
         // `running`, or `starting` until the engine's readiness gate
@@ -818,7 +805,7 @@ impl ExternalServiceManager {
     /// re-initialize over it ([`Self::guard_failure_for_start`]): a refusal
     /// is [`ExternalServiceError::DataSafetyRefusal`], a failed replacement
     /// an [`ExternalServiceError::Engine`] holding the guard's error.
-    fn initialization_failure(
+    pub(super) fn initialization_failure(
         service_id: i32,
         name: &str,
         error: EngineError,
@@ -865,7 +852,7 @@ impl ExternalServiceManager {
     /// failed, `error` naming the failure. The service is then marked
     /// `failed` rather than left `stopped`: its container may be serving, and
     /// the health monitor skips a stopped service.
-    async fn keep_stopped_after_unapplied_port(
+    pub(super) async fn keep_stopped_after_unapplied_port(
         &self,
         service_id: i32,
         was_stopped: bool,

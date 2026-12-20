@@ -184,6 +184,7 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::NodeNotFound { .. }
         | E::InitializationFailed { .. }
         | E::UpgradeRejected { .. }
+        | E::UpdateRefused { .. }
         | E::EncryptionFailed { .. }
         | E::DecryptionFailed { .. }
         | E::InvalidServiceType { .. }
@@ -262,6 +263,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::NodeNotFound { .. }
         | E::InitializationFailed { .. }
         | E::UpgradeRejected { .. }
+        | E::UpdateRefused { .. }
         | E::EncryptionFailed { .. }
         | E::DecryptionFailed { .. }
         | E::InvalidServiceType { .. }
@@ -383,6 +385,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::NodeNotFound { .. }
         | E::InitializationFailed { .. }
         | E::UpgradeRejected { .. }
+        | E::UpdateRefused { .. }
         | E::EncryptionFailed { .. }
         | E::DecryptionFailed { .. }
         | E::InvalidServiceType { .. }
@@ -1796,12 +1799,79 @@ pub(crate) fn upgrade_error_problem(e: &crate::services::ExternalServiceError) -
     match e {
         E::Engine { .. } => engine_problem(e),
         E::UpgradeRejected { .. } => Some(bad_request().detail(e.to_string()).build()),
+        // Refused before anything was saved, with what to do instead: a
+        // conflict with the service as it is, not a malformed request.
+        E::UpdateRefused { id, .. } => Some(
+            conflict()
+                .title("Update Refused")
+                .detail(e.to_string())
+                .value("error_code", "UPDATE_REFUSED")
+                .value("service_id", *id)
+                .build(),
+        ),
         E::ServiceNotFound { .. } => Some(not_found().detail(e.to_string()).build()),
         E::UpgradeInProgress { .. } => Some(conflict().detail(e.to_string()).build()),
         // Both "no daemon" variants go through the single shared mapping, so
         // the wording, the `error_code` and the `setup_path` are identical to
         // what create/start/stop/delete return for the same condition.
         E::LocalWorkloadsDisabled { .. } | E::DockerUnavailable(_) => worker_node_required(e),
+        _ => None,
+    }
+}
+
+/// Audit an upgrade of service `id` that failed with `e`, when the image was
+/// applied and saved all the same ([`upgraded_but_not_stopped`]). Any other
+/// failure changed nothing and is not audited.
+async fn audit_upgraded_but_not_stopped(
+    app_state: &AppState,
+    auth: &temps_auth::AuthContext,
+    metadata: &RequestMetadata,
+    id: i32,
+    e: &crate::services::ExternalServiceError,
+) {
+    let Some((name, not_applied)) = upgraded_but_not_stopped(e) else {
+        return;
+    };
+    let service_type = app_state
+        .external_service_manager
+        .get_service(id)
+        .await
+        .map(|service| service.service_type)
+        .unwrap_or_default();
+    let audit = ExternalServiceUpdatedAudit {
+        context: AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.clone()),
+            user_agent: metadata.user_agent.clone(),
+        },
+        service_id: id,
+        name,
+        service_type,
+        updated_parameter_names: vec!["docker_image".to_string()],
+        env_override_names: Vec::new(),
+        env_overrides_cleared: false,
+        not_applied: Some(not_applied),
+    };
+    if let Err(audit_error) = app_state.audit_service.create_audit_log(&audit).await {
+        error!("Failed to create audit log: {}", audit_error);
+    }
+}
+
+/// The service name and what the audit records when an upgrade was applied
+/// but its stopped service could not be stopped again; `None` for any other
+/// failure, which changed nothing.
+fn upgraded_but_not_stopped(e: &crate::services::ExternalServiceError) -> Option<(String, String)> {
+    let crate::services::ExternalServiceError::Engine { source, .. } = e else {
+        return None;
+    };
+    match source.as_ref() {
+        crate::externalsvc::EngineError::UpgradedButNotStopped { service, container } => Some((
+            service.clone(),
+            format!(
+                "upgrade applied, but the service could not be stopped again: its container \
+                 '{container}' is running and the service is recorded running"
+            ),
+        )),
         _ => None,
     }
 }
@@ -1902,6 +1972,10 @@ async fn upgrade_and_audit(
         Err(e) => {
             // Logged here: a client that left never sees the answer.
             warn!(service_id = id, error = %e, "Upgrading service {} failed", id);
+            // The image was upgraded and saved, but the stopped service could
+            // not be stopped again: a write that happened, audited as such
+            // (#2555 review).
+            audit_upgraded_but_not_stopped(&app_state, &auth, &metadata, id, &e).await;
             if let Some(problem) = upgrade_error_problem(&e) {
                 return Err(problem);
             }
@@ -5504,6 +5578,91 @@ mod tests {
         };
         let unapplied = crate::services::ServiceUpdateFailure::after_commit(unapplied);
         audit_saved_but_not_applied(&state, &auth, &metadata, 17, &parameters, &unapplied).await;
+        assert_eq!(recorded(), vec!["EXTERNAL_SERVICE_UPDATED".to_string()]);
+    }
+
+    /// Review of #2555: an upgrade of a stopped service whose replacement
+    /// could not be stopped again reported success. It fails now, and since
+    /// the image was applied and saved, the failure is audited as the update
+    /// it was; a failure that changed nothing is not.
+    #[tokio::test]
+    async fn an_upgrade_applied_to_a_service_that_could_not_be_stopped_is_audited() {
+        let db = Arc::new(
+            MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![
+                    crate::services::test_support::encrypted_service_model(
+                        17,
+                        serde_json::json!({ "port": "5432" }),
+                    ),
+                ]])
+                .into_connection(),
+        );
+        let manager = Arc::new(crate::services::ExternalServiceManager::new(
+            db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "upgrade-not-stopped-audit-test",
+            )),
+            Arc::new(
+                bollard::Docker::connect_with_http(
+                    "http://127.0.0.1:1",
+                    1,
+                    bollard::API_DEFAULT_VERSION,
+                )
+                .expect("an HTTP Docker client is built without connecting"),
+            ),
+            Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+        ));
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let state = AppState {
+            external_service_manager: manager.clone(),
+            data_import_service: crate::handlers::types::test_support::data_import_service(
+                manager.clone(),
+                db.clone(),
+            ),
+            sensitive_action_authorizer:
+                crate::handlers::types::test_support::allow_sensitive_actions(),
+            audit_service: audit.clone(),
+            query_service: Arc::new(crate::QueryService::new(manager)),
+            health_monitor: None,
+            metrics_store: None,
+            worker_metrics_status: None,
+            db: db.clone(),
+            api_key_service: Arc::new(temps_auth::ApiKeyService::new(db)),
+            config_service: None,
+            telemetry: Arc::new(temps_core::NoopTelemetryReporter),
+            project_access_checker: None,
+            application_network_reconciler: None,
+            notification_service: Arc::new(crate::handlers::types::StaticNotificationService {
+                destinations: Some(0),
+            }),
+        };
+        let auth = test_auth_context_with_role(temps_auth::Role::Admin);
+        let metadata = test_request_metadata();
+        let recorded = || {
+            audit
+                .operations
+                .lock()
+                .expect("recording audit mutex should not be poisoned")
+                .clone()
+        };
+
+        let rejected = crate::services::ExternalServiceError::UpgradeRejected {
+            id: 17,
+            reason: "same image".to_string(),
+        };
+        audit_upgraded_but_not_stopped(&state, &auth, &metadata, 17, &rejected).await;
+        assert!(recorded().is_empty(), "{:?}", recorded());
+
+        let not_stopped = crate::services::ExternalServiceError::Engine {
+            service_id: Some(17),
+            source: Box::new(crate::externalsvc::EngineError::UpgradedButNotStopped {
+                service: "postgres-test".to_string(),
+                container: "postgres-postgres-test".to_string(),
+            }),
+        };
+        let problem = upgrade_error_problem(&not_stopped).expect("a typed problem");
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        audit_upgraded_but_not_stopped(&state, &auth, &metadata, 17, &not_stopped).await;
         assert_eq!(recorded(), vec!["EXTERNAL_SERVICE_UPDATED".to_string()]);
     }
 

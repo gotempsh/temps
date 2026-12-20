@@ -3579,16 +3579,27 @@ async fn an_unapplied_port_edit_stores_the_previous_port_again() {
     let error = manager
         .set_unapplied_ports_back(7, &stored, port_not_applied())
         .await;
-    let reason = reason_of(&error);
-    assert!(
-        reason.contains(crate::externalsvc::NOT_APPLIED_PORT_SET_BACK),
-        "{reason}"
+    // Told apart from a saved edit (#2555 review): the port that is stored
+    // again is named, so a client keeps its edit unsaved.
+    let ExternalServiceError::Engine { source, .. } = &error else {
+        panic!("expected an engine error, got {error:?}");
+    };
+    let EngineError::PortChangeRolledBack {
+        restored, reason, ..
+    } = source.as_ref()
+    else {
+        panic!("expected PortChangeRolledBack, got {source:?}");
+    };
+    assert_eq!(
+        restored,
+        &std::collections::BTreeMap::from([("port".to_string(), "5432".to_string())])
     );
+    assert!(reason.contains("5599"), "{reason}");
     let summary = error
         .saved_but_not_applied_summary()
         .expect("audited as not applied");
     assert!(
-        summary.contains("previous port is stored again"),
+        summary.contains("rolled back") && summary.contains("port 5432"),
         "{summary}"
     );
 
@@ -3651,23 +3662,91 @@ async fn an_upgrade_of_a_cluster_is_refused_before_any_engine_runs() {
     assert_eq!(non_standalone_upgrade_refusal(&standalone), None);
 }
 
-/// Review of #2555: the upgrade endpoint refused a cluster, but an image
-/// edit through `PUT /external-services/{id}` still went to the standalone
-/// engine. It is refused the same way, before anything is saved.
-#[tokio::test]
-async fn an_image_edit_of_a_cluster_is_refused_before_anything_is_saved() {
-    let mut cluster = encrypted_service_model(7, serde_json::json!({ "port": "5432" }));
-    cluster.topology = "cluster".to_string();
-    let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+fn cluster_db(cluster: &external_services::Model) -> sea_orm::DatabaseConnection {
+    sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
         .append_query_results([Vec::<temps_entities::postgres_major_upgrades::Model>::new()])
         .append_query_results([
             vec![cluster.clone()],
             Vec::new(),
             vec![cluster.clone()],
             vec![cluster.clone()],
-        ]);
-    let manager = control_plane_manager_with_db(Arc::new(db.into_connection()));
+        ])
+        .into_connection()
+}
 
+/// Review of #2555: the upgrade endpoint refused a cluster, but an edit
+/// through `PUT /external-services/{id}` still went to the standalone engine,
+/// which recreates one container under the service's name: an empty server
+/// beside the members. Any edit that would be applied is refused, the image
+/// and a port alike, before anything is saved.
+#[tokio::test]
+async fn an_edit_of_a_cluster_is_refused_before_anything_is_saved() {
+    let mut cluster = encrypted_service_model(7, serde_json::json!({ "port": "5432" }));
+    cluster.topology = "cluster".to_string();
+    for (parameters, docker_image) in [
+        (
+            HashMap::new(),
+            Some("gotempsh/postgres-walg:18-bookworm".to_string()),
+        ),
+        (
+            HashMap::from([("port".to_string(), serde_json::json!("5433"))]),
+            None,
+        ),
+    ] {
+        let manager = control_plane_manager_with_db(Arc::new(cluster_db(&cluster)));
+        let error = manager
+            .update_service(
+                7,
+                UpdateExternalServiceRequest {
+                    name: None,
+                    parameters: parameters.clone(),
+                    docker_image: docker_image.clone(),
+                },
+            )
+            .await
+            .expect_err("a cluster is not one container to recreate");
+        match error {
+            ExternalServiceError::UpdateRefused { id, reason } => {
+                assert_eq!(id, 7);
+                assert!(reason.contains("cluster"), "{reason}");
+            }
+            other => panic!("expected UpdateRefused for {parameters:?}, got {other:?}"),
+        }
+    }
+}
+
+/// Review of #2555: an image edit through `PUT` went through the generic
+/// stop/init/start, which recreated a worker's container on this server and
+/// restarted a MongoDB on its old image while answering 200. A new image on
+/// its own is applied as an upgrade (whose guards refuse a worker); with
+/// other changes it is refused, before anything is saved.
+#[tokio::test]
+async fn an_image_edit_goes_through_the_upgrade_or_is_refused() {
+    let service = encrypted_service_model(7, serde_json::json!({ "port": "5432" }));
+    assert_eq!(
+        update_preflight(&service, true, false),
+        UpdatePreflight::Upgrade
+    );
+    assert!(matches!(
+        update_preflight(&service, true, true),
+        UpdatePreflight::Refuse(reason) if reason.contains("upgrade action")
+    ));
+    assert_eq!(
+        update_preflight(&service, false, true),
+        UpdatePreflight::Apply
+    );
+
+    // On a worker: the upgrade's own refusal, nothing saved.
+    let mut worker = service.clone();
+    worker.node_id = Some(3);
+    let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+        .append_query_results([Vec::<temps_entities::postgres_major_upgrades::Model>::new()])
+        .append_query_results([vec![worker.clone()], Vec::new(), vec![worker.clone()]])
+        .append_query_results([Vec::<temps_entities::postgres_major_upgrades::Model>::new()])
+        .append_query_results([vec![worker.clone()]])
+        .into_connection();
+    let db = Arc::new(db);
+    let manager = control_plane_manager_with_db(db.clone());
     let error = manager
         .update_service(
             7,
@@ -3678,15 +3757,90 @@ async fn an_image_edit_of_a_cluster_is_refused_before_anything_is_saved() {
             },
         )
         .await
-        .expect_err("a cluster's image is not one container's");
+        .expect_err("a worker's container is not on this server");
     match error {
         ExternalServiceError::UpgradeRejected { id, reason } => {
             assert_eq!(id, 7);
-            assert!(reason.contains("cluster"), "{reason}");
-            assert!(reason.contains("Nothing was changed"), "{reason}");
+            assert!(reason.contains("worker node 3"), "{reason}");
         }
         other => panic!("expected UpgradeRejected, got {other:?}"),
     }
+    drop(manager);
+    let log = format!(
+        "{:?}",
+        Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("the connection is still shared"))
+            .into_transaction_log()
+    );
+    assert!(!log.contains("UPDATE"), "nothing is saved: {log}");
+}
+
+/// Review of #2555: an imported service's port could be edited to anything,
+/// and the operator's container is never recreated on it, so the service
+/// was stored with a port something else may answer on. It can only be set
+/// to the port its recorded container publishes.
+#[tokio::test]
+async fn an_imported_services_port_is_only_the_one_its_container_publishes() {
+    let fake = temps_docker_capture::FakeDocker::start()
+        .await
+        .expect("start the fake Docker API");
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/containers/operator-db/json",
+        200,
+        serde_json::json!({
+            "Id": "operator-db",
+            "State": { "Running": true },
+            "NetworkSettings": { "Ports": {
+                "5432/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "15432" }]
+            } },
+        }),
+    );
+    let db =
+        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection());
+    let manager = ExternalServiceManager::new(
+        db.clone(),
+        Arc::new(temps_core::EncryptionService::new_from_password("x")),
+        Arc::new(fake.docker()),
+        Arc::new(temps_dns::DnsRegistry::new(db)),
+    );
+    let service = encrypted_service_model(7, serde_json::json!({ "port": "15432" }));
+    let parameters = |port: &str| -> HashMap<String, JsonValue> {
+        serde_json::from_value(serde_json::json!({
+            "host": "localhost",
+            "port": port,
+            "container_name": "operator-db",
+        }))
+        .unwrap()
+    };
+
+    let error = manager
+        .ensure_imported_port_is_live(&service, &parameters("15433"), "port")
+        .await
+        .expect_err("the operator's container does not publish it");
+    match error {
+        ExternalServiceError::UpdateRefused { id, reason } => {
+            assert_eq!(id, 7);
+            assert!(
+                reason.contains("imported") && reason.contains("host port 15432"),
+                "{reason}"
+            );
+        }
+        other => panic!("expected UpdateRefused, got {other:?}"),
+    }
+    manager
+        .ensure_imported_port_is_live(&service, &parameters("15432"), "port")
+        .await
+        .expect("the port its container publishes");
+
+    // A service Temps created is not checked here (its container is
+    // recreated on the edited port, or the edit is rolled back).
+    let mut created: HashMap<String, JsonValue> = parameters("15433");
+    created.remove("container_name");
+    manager
+        .ensure_imported_port_is_live(&service, &created, "port")
+        .await
+        .expect("not imported");
 }
 
 /// Review of #2555: an upgrade replaced the container and saved the image,
@@ -3828,7 +3982,7 @@ async fn an_upgraded_container_that_keeps_running_is_not_reported_stopped() {
     }))
     .unwrap();
 
-    manager
+    let error = manager
         .finish_image_upgrade(
             &service,
             &instance,
@@ -3837,7 +3991,30 @@ async fn an_upgraded_container_that_keeps_running_is_not_reported_stopped() {
             true,
         )
         .await
-        .expect("the container runs the new image");
+        .expect_err("a stopped service that is now serving is not what was asked for");
+    // A typed failure naming the service and its container: never a success.
+    match &error {
+        ExternalServiceError::Engine { service_id, source } => {
+            assert_eq!(*service_id, Some(7));
+            match source.as_ref() {
+                EngineError::UpgradedButNotStopped { service, container } => {
+                    assert_eq!(service, "postgres-test");
+                    assert_eq!(container, "postgres-postgres-test");
+                }
+                other => panic!("expected UpgradedButNotStopped, got {other:?}"),
+            }
+        }
+        other => panic!("expected an engine error, got {other:?}"),
+    }
+    assert!(
+        !temps_core::problemdetails::Problem::from(match &error {
+            ExternalServiceError::Engine { source, .. } => source.as_ref(),
+            _ => unreachable!("matched above"),
+        })
+        .status_code
+        .is_success(),
+        "answered as a failure"
+    );
     drop(manager);
 
     let log = Arc::try_unwrap(db)

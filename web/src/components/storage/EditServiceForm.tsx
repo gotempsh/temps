@@ -47,6 +47,7 @@ import {
   formatParameterValue,
   refreshParameterInputs,
   isSavedButNotApplied,
+  rolledBackPorts,
 } from './edit-service-payload'
 
 const CUSTOM_IMAGE_VALUE = '__custom__'
@@ -320,20 +321,34 @@ export function EditServiceForm({
   // overrides alike, and the page refetches. A field edited after the save
   // stays an unsaved edit. The failure itself is announced by the default
   // mutation error handler (`meta.errorTitle` and the server's detail).
-  const rebaselineOnSavedNotApplied = (submitted: FormValues) => {
+  //
+  // A port the server rolled back (409 "Port Change Rolled Back") is stored
+  // as it was (`restored`): it is the baseline for that field, so the port
+  // the user asked for stays an unsaved edit and a retry sends it again.
+  const rebaselineOnSavedNotApplied = (
+    submitted: FormValues,
+    restored: Record<string, string> = {}
+  ) => {
+    const stored = {
+      ...Object.fromEntries(
+        Object.entries(submitted.parameters ?? {}).map(([name, value]) => [
+          name,
+          value ?? '',
+        ])
+      ),
+      ...restored,
+    }
     setSavedNotApplied({
       against: loadedParameters,
-      values: {
-        ...baselineParameters,
-        ...Object.fromEntries(
-          Object.entries(submitted.parameters ?? {}).map(([name, value]) => [
-            name,
-            value ?? '',
-          ])
-        ),
-      },
+      values: { ...baselineParameters, ...stored },
     })
-    form.reset(submitted, { keepValues: true })
+    form.reset(
+      {
+        ...submitted,
+        parameters: { ...(submitted.parameters ?? {}), ...restored },
+      },
+      { keepValues: true }
+    )
     onSavedNotApplied?.()
   }
 
@@ -364,7 +379,9 @@ export function EditServiceForm({
       })
     } catch (error) {
       // Already announced by the default mutation error handler.
-      if (isSavedButNotApplied(error)) rebaselineOnSavedNotApplied(values)
+      if (isSavedButNotApplied(error)) {
+        rebaselineOnSavedNotApplied(values, rolledBackPorts(error) ?? {})
+      }
     }
   }
 

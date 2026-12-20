@@ -2578,6 +2578,7 @@ mod tests {
             200,
             serde_json::json!({
                 "Id": container,
+                "Config": { "Labels": { "temps.service_name": service.name.clone() } },
                 "State": { "Running": false },
                 "NetworkSettings": { "Ports": {} },
             }),

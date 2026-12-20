@@ -417,6 +417,27 @@ pub fn ports_set_back(
     changed.then_some(restored)
 }
 
+/// The host ports [`ports_set_back`] puts back: each host port parameter
+/// that differs between `before` and `current`, with its value in `before`
+/// as text (empty when it had none). What a client is told is stored again.
+pub fn ports_put_back(
+    before: &HashMap<String, JsonValue>,
+    current: &HashMap<String, JsonValue>,
+) -> std::collections::BTreeMap<String, String> {
+    PORT_PARAMETERS
+        .iter()
+        .filter(|key| before.get(**key) != current.get(**key))
+        .map(|key| {
+            let value = match before.get(*key) {
+                Some(JsonValue::String(port)) => port.clone(),
+                Some(JsonValue::Null) | None => String::new(),
+                Some(other) => other.to_string(),
+            };
+            (key.to_string(), value)
+        })
+        .collect()
+}
+
 /// Every host port in `params` is a port number a container can be published
 /// on, checked before Docker is asked to bind it (#2455).
 ///

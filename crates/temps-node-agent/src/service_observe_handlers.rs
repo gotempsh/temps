@@ -254,7 +254,11 @@ pub async fn verify_endpoint(
     };
     match state
         .service_runtime
-        .verify_service_endpoint(request.service_config, Arc::new(docker.clone()))
+        .verify_service_endpoint(
+            request.service_config,
+            request.dial_address,
+            Arc::new(docker.clone()),
+        )
         .await
     {
         Ok(verified) => AgentResponse::ok(verified).into_response(),
@@ -436,7 +440,8 @@ mod tests {
                 "service_type": "postgres",
                 "version": null,
                 "parameters": {"host": "localhost", "port": "5561"}
-            }
+            },
+            "dial_address": "10.100.0.7"
         });
         let response = app()
             .oneshot(

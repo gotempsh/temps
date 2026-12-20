@@ -183,6 +183,39 @@ pub enum EngineError {
         reason: String,
     },
 
+    /// An update that edited a service's host port failed after its
+    /// container was stopped, and the edit was rolled back: the service is
+    /// stored with `restored` (each host port parameter and the value it has
+    /// again) and its original container answers there, or the reason says
+    /// why it does not. `reason` is what failed. Unlike
+    /// [`Self::HostPortNotApplied`], the edited port is not stored: a client
+    /// keeps it as an unsaved edit and sends it again to retry (#2555
+    /// review).
+    #[error(
+        "The edited host port of service '{service}' was rolled back: it is stored with {} \
+         again, where its container '{container}' was. What failed: {reason}. Save the port \
+         again to retry",
+        restored_ports_text(restored)
+    )]
+    PortChangeRolledBack {
+        service: String,
+        container: String,
+        restored: std::collections::BTreeMap<String, String>,
+        reason: String,
+    },
+
+    /// The image of a stopped service was upgraded (its replacement runs the
+    /// new image, which is saved), but the replacement the engine started
+    /// could not be stopped again, or not shown to be. The service is
+    /// recorded `running`, as it is serving; the request fails so nobody
+    /// reads it as the stopped service they had (#2555 review).
+    #[error(
+        "The image of service '{service}' was upgraded, but the service could not be stopped \
+         again: its container '{container}' is running (or cannot be shown not to be) and the \
+         service is recorded running. Stop the service to have it stopped"
+    )]
+    UpgradedButNotStopped { service: String, container: String },
+
     /// The control plane was about to connect to a managed service with its
     /// credentials, at the host port the service is stored with, and could
     /// not confirm that its own container answers there: the container is
@@ -342,6 +375,13 @@ impl From<&EngineError> for Problem {
             EngineError::HostPortNotApplied { .. } => {
                 (StatusCode::CONFLICT, "Host Port Not Applied")
             }
+            EngineError::UpgradedButNotStopped { .. } => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Upgrade Applied, Service Not Stopped",
+            ),
+            EngineError::PortChangeRolledBack { .. } => {
+                (StatusCode::CONFLICT, PORT_CHANGE_ROLLED_BACK_TITLE)
+            }
             EngineError::EndpointNotVerified { .. } => {
                 (StatusCode::CONFLICT, "Service Endpoint Not Verified")
             }
@@ -401,10 +441,34 @@ impl From<&EngineError> for Problem {
                 "Credential Operation Failed",
             ),
         };
-        problemdetails::new(status)
+        let problem = problemdetails::new(status)
             .with_title(title)
-            .with_detail(redact_secrets(&error.to_string()))
+            .with_detail(redact_secrets(&error.to_string()));
+        // Which ports are stored again, as structured data: a client keeps
+        // its edit of them unsaved, and never reads the detail.
+        let EngineError::PortChangeRolledBack { restored, .. } = error else {
+            return problem;
+        };
+        let restored: serde_json::Map<String, serde_json::Value> = restored
+            .iter()
+            .map(|(parameter, port)| (parameter.clone(), serde_json::Value::String(port.clone())))
+            .collect();
+        problem.with_value("restored_ports", serde_json::Value::Object(restored))
     }
+}
+
+/// The Problem title of [`EngineError::PortChangeRolledBack`]: a client tells
+/// a rolled-back port (stored as before) from a saved edit by it.
+pub const PORT_CHANGE_ROLLED_BACK_TITLE: &str = "Port Change Rolled Back";
+
+/// `port 5432, admin_port 3903`: each restored host port parameter and its
+/// value.
+fn restored_ports_text(restored: &std::collections::BTreeMap<String, String>) -> String {
+    restored
+        .iter()
+        .map(|(parameter, port)| format!("{parameter} {port}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 impl From<EngineError> for Problem {
@@ -421,6 +485,31 @@ mod tests {
 
     fn status(error: EngineError) -> StatusCode {
         Problem::from(error).status_code
+    }
+
+    /// Review of #2555: a rolled-back port is told apart from a saved edit
+    /// by its title, and the ports stored again are structured data.
+    #[test]
+    fn a_rolled_back_port_is_its_own_conflict_naming_the_restored_ports() {
+        let problem = Problem::from(EngineError::PortChangeRolledBack {
+            service: "media".to_string(),
+            container: "garage-media".to_string(),
+            restored: std::collections::BTreeMap::from([
+                ("admin_port".to_string(), "3903".to_string()),
+                ("port".to_string(), "3900".to_string()),
+            ]),
+            reason: "inspecting its container failed".to_string(),
+        });
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let body = serde_json::to_value(&problem.body).expect("a problem body");
+        assert_eq!(body["title"], PORT_CHANGE_ROLLED_BACK_TITLE, "{body}");
+        assert_eq!(
+            body["restored_ports"],
+            serde_json::json!({ "admin_port": "3903", "port": "3900" }),
+            "{body}"
+        );
+        let detail = body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("admin_port 3903, port 3900"), "{detail}");
     }
 
     #[test]

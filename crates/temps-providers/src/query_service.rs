@@ -1464,6 +1464,7 @@ mod tests {
             200,
             serde_json::json!({
                 "Id": "container-now",
+                "Config": { "Labels": { "temps.service_name": "postgres-test" } },
                 "State": { "Running": running },
                 "NetworkSettings": { "Ports": { "5432/tcp": if running {
                     serde_json::json!([{ "HostIp": "127.0.0.1", "HostPort": port.to_string() }])

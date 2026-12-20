@@ -2872,6 +2872,17 @@ impl ExternalService for MongodbService {
                     container_name,
                     config.replica_set.as_deref().unwrap_or("")
                 );
+                // An edited host port goes with the promotion: the
+                // replacement is created on it. Read before the recreate, and
+                // a container that cannot be inspected is not one without
+                // drift (#2555 review).
+                let port_drift = super::checked_host_port_drift(
+                    &self.docker,
+                    &self.name,
+                    &container_name,
+                    &[(MONGODB_CONTAINER_PORT, &config.port)],
+                )
+                .await?;
                 // The shared guard refuses unless the new container mounts
                 // the data the old one uses, keeps the old one until the new
                 // one shows the same databases, and restores it otherwise.
@@ -2908,37 +2919,51 @@ impl ExternalService for MongodbService {
                             )
                         })
                 };
+                let was_stopped = super::original_after_unapplied_port()
+                    == super::OriginalAfterUnappliedPort::KeepStopped;
                 match recreated {
                     Ok(_) => {}
-                    // The layout cannot carry the data over. Nothing was
-                    // changed; the data matters more than replica-set mode,
-                    // so the standalone server starts as it is, and no
-                    // replica-set connection strings are handed out for it.
-                    // (Changing the setting is refused before it is saved,
-                    // so this is only reached for a setting saved earlier.)
-                    Err(e) if e.is_refusal() => {
-                        warn!(
-                            service = %self.name,
-                            container = %container_name,
-                            error = %e,
-                            "Not enabling the replica set; starting the existing standalone container unchanged"
-                        );
-                        config.replica_set = None;
-                        start_original().await?;
-                    }
-                    // A replacement was attempted and rolled back, verified:
-                    // the standalone original is back. Keep it running, but
-                    // report that the replica set was not enabled.
+                    // The original is in place as it was. What follows is
+                    // the drift branch's rule (#2555 review): an edited port
+                    // is reported not applied (so the manager stores the
+                    // previous one again), and a service that was stopped
+                    // stays stopped.
                     Err(e) if e.original_in_place() => {
-                        start_original().await?;
-                        return Err(EngineError::failed(
+                        match promotion_not_applied(
                             &self.name,
-                            format!(
-                                "The replica set of MongoDB service '{}' was not enabled; the \
-                             standalone server was restored and is running: {}",
-                                self.name, e
-                            ),
-                        ));
+                            &container_name,
+                            port_drift.as_deref(),
+                            &e,
+                            was_stopped,
+                        ) {
+                            // The layout cannot carry the data over and
+                            // nothing else was edited: the data matters more
+                            // than replica-set mode, so the standalone
+                            // server starts as it is, and no replica-set
+                            // connection strings are handed out for it.
+                            // (Changing the setting is refused before it is
+                            // saved, so this is only reached for a setting
+                            // saved earlier.)
+                            PromotionNotApplied::StartStandalone => {
+                                warn!(
+                                    service = %self.name,
+                                    container = %container_name,
+                                    error = %e,
+                                    "Not enabling the replica set; starting the existing standalone container unchanged"
+                                );
+                                config.replica_set = None;
+                                start_original().await?;
+                            }
+                            PromotionNotApplied::Fail {
+                                error,
+                                start_original: start,
+                            } => {
+                                if start {
+                                    start_original().await?;
+                                }
+                                return Err(error);
+                            }
+                        }
                     }
                     // The rollback did not complete: never start anything
                     // that may share the data with another server.
@@ -4022,6 +4047,58 @@ fn drift_not_applied(
     }
 }
 
+/// What `start()` does when enabling the replica set left the standalone
+/// original in place ([`promotion_not_applied`]).
+#[derive(Debug)]
+enum PromotionNotApplied {
+    /// Run the standalone original as it is: the guard refused and nothing
+    /// else was edited.
+    StartStandalone,
+    /// Report `error`, starting the original first when `start_original`.
+    Fail {
+        error: EngineError,
+        start_original: bool,
+    },
+}
+
+/// The outcome of a replica-set promotion that `guard` refused or rolled
+/// back, with the original in place. An edited host port that went with it
+/// (`port_drift`) is not applied: [`EngineError::HostPortNotApplied`], so
+/// the manager stores the previous port again, and the original is started
+/// again only for a service that was running (`was_stopped` false), exactly
+/// as for any other drift (#2555 review). Without one, a refusal runs the
+/// standalone original, and a verified rollback runs it and reports that the
+/// replica set was not enabled.
+fn promotion_not_applied(
+    service_name: &str,
+    container_name: &str,
+    port_drift: Option<&str>,
+    guard: &super::recreate_guard::RecreateGuardError,
+    was_stopped: bool,
+) -> PromotionNotApplied {
+    if port_drift.is_some() {
+        let mut error = drift_not_applied(service_name, container_name, port_drift, guard);
+        let start_original = !leaves_original_stopped(&mut error, was_stopped);
+        return PromotionNotApplied::Fail {
+            error,
+            start_original,
+        };
+    }
+    if guard.is_refusal() {
+        return PromotionNotApplied::StartStandalone;
+    }
+    PromotionNotApplied::Fail {
+        error: EngineError::failed(
+            service_name,
+            format!(
+                "The replica set of MongoDB service '{service_name}' was not enabled; the \
+                 standalone server was restored and is running: {guard}"
+            ),
+        ),
+        start_original: true,
+    }
+}
+
 /// Whether the original container of a service whose drift was not
 /// applied (`error`, from [`drift_not_applied`]) stays stopped: the edited
 /// host port was not applied to a service that was stopped before the edit
@@ -4094,6 +4171,71 @@ mod drift_not_applied_tests {
         assert!(!leaves_original_stopped(&mut running, false));
         let mut overrides = drift_not_applied("orders", "mongodb-orders", None, &refused());
         assert!(!leaves_original_stopped(&mut overrides, true));
+    }
+
+    /// Review of #2555: enabling the replica set together with an edited
+    /// host port, refused or rolled back, started the original whatever the
+    /// service's state and reported a generic failure, so the edited port
+    /// stayed stored while the original answered on the previous one. It is
+    /// now the drift branch's outcome.
+    #[test]
+    fn a_promotion_with_an_edited_port_is_the_port_not_applied() {
+        let ports = "host port for 27017/tcp is 27018, not 27100";
+        let rolled_back = || RecreateGuardError::ReplacementFailed {
+            engine: ManagedEngine::MongoDb,
+            service: "orders".to_string(),
+            container: "mongodb-orders".to_string(),
+            operation: "enabling its replica set".to_string(),
+            cause: super::super::recreate_guard::ReplacementCause::DidNotStart,
+            rollback: "The original was restored.".to_string(),
+            original_in_place: true,
+        };
+        for guard in [refused(), rolled_back()] {
+            let PromotionNotApplied::Fail {
+                error,
+                start_original,
+            } = promotion_not_applied("orders", "mongodb-orders", Some(ports), &guard, true)
+            else {
+                panic!("an edited port is never applied by starting the standalone");
+            };
+            assert!(!start_original, "a stopped service is not started");
+            let EngineError::HostPortNotApplied { reason, .. } = &error else {
+                panic!("expected HostPortNotApplied, got {error:?}");
+            };
+            assert!(
+                reason.contains(super::super::NOT_APPLIED_LEFT_STOPPED),
+                "{reason}"
+            );
+
+            let PromotionNotApplied::Fail {
+                error,
+                start_original,
+            } = promotion_not_applied("orders", "mongodb-orders", Some(ports), &guard, false)
+            else {
+                panic!("an edited port is never applied by starting the standalone");
+            };
+            assert!(start_original, "a running service keeps running");
+            assert!(
+                matches!(error, EngineError::HostPortNotApplied { .. }),
+                "{error:?}"
+            );
+        }
+
+        // Without an edited port: a refusal runs the standalone as it is,
+        // a verified rollback runs it and reports the replica set.
+        assert!(matches!(
+            promotion_not_applied("orders", "mongodb-orders", None, &refused(), false),
+            PromotionNotApplied::StartStandalone
+        ));
+        let PromotionNotApplied::Fail {
+            error,
+            start_original,
+        } = promotion_not_applied("orders", "mongodb-orders", None, &rolled_back(), false)
+        else {
+            panic!("a rollback is reported");
+        };
+        assert!(start_original);
+        assert!(error.to_string().contains("replica set"), "{error}");
     }
 
     /// Without an edited port, the overrides are what was not applied.

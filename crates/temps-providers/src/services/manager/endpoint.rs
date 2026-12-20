@@ -103,9 +103,24 @@ impl ExternalServiceManager {
                 )
             })?;
             let node = client.node_name().to_string();
+            // The control plane dials the worker's service at the node's data
+            // address: the worker must publish it there, not on another
+            // interface (#2555 review).
+            let data_address = self.worker_data_address(service).await?.unwrap_or_default();
+            let dial_address =
+                crate::externalsvc::dial_address(&data_address).ok_or_else(|| {
+                    refused(
+                        service.name.clone(),
+                        format!(
+                        "node '{node}' that runs it has data address '{data_address}', which is \
+                         not an address its published binding can be checked against"
+                    ),
+                    )
+                })?;
             let verified = client
                 .verify_endpoint(crate::remote_service_client::RemoteEndpointVerifyRequest {
                     service_config: config,
+                    dial_address,
                 })
                 .await
                 .map_err(|error| {
@@ -213,6 +228,7 @@ mod tests {
             serde_json::json!({
                 "Id": "orders",
                 "Name": "/postgres-postgres-test",
+                "Config": { "Labels": { "temps.service_name": "postgres-test" } },
                 "State": { "Running": true, "Status": "running" },
                 "NetworkSettings": { "Ports": { "5432/tcp": [
                     { "HostIp": "127.0.0.1", "HostPort": "5433" }

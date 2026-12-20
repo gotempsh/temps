@@ -248,3 +248,64 @@ test('an edit made while a save was pending is kept after a 409', async () => {
   await waitFor(() => expect(sent).toHaveLength(2))
   expect(sent[1]).toEqual({ port: '6391' })
 })
+
+// Review of #2555: a port the server rolled back (the replacement failed and
+// the previous port is stored again) was taken for a saved edit, so a retry
+// before the refetch landed sent nothing, and after it the refetch reset the
+// field to the old port. The port asked for stays an unsaved edit.
+test('a rolled-back port is sent again on retry, before and after the refetch', async () => {
+  const sent: Array<Record<string, unknown>> = []
+  mockApi({
+    'GET /external-services/types/redis/parameters': () =>
+      jsonResponse([{ name: 'port', type: 'string', required: false }]),
+    'PUT /external-services/7': async (request) => {
+      const body = (await request.json()) as {
+        parameters: Record<string, unknown>
+      }
+      sent.push(body.parameters)
+      return sent.length === 1
+        ? jsonResponse(
+            {
+              type: 'about:blank',
+              title: 'Port Change Rolled Back',
+              status: 409,
+              detail: 'The edited host port of service cache was rolled back',
+              restored_ports: { port: '6379' },
+            },
+            409
+          )
+        : jsonResponse({ ...service(7, 'cache'), service_type: 'redis' })
+    },
+  })
+  const client = createAppQueryClient()
+  let refetched = 0
+  const view = render(
+    redisDialog(client, '6379', () => {
+      refetched += 1
+    })
+  )
+  const port = (await screen.findByLabelText('port')) as HTMLInputElement
+  await waitFor(() => expect(port.value).toBe('6379'))
+  fireEvent.change(port, { target: { value: '6390' } })
+  fireEvent.click(await screen.findByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(sent).toHaveLength(1))
+  expect(sent[0]).toEqual({ port: '6390' })
+  expect(await screen.findByText('Failed to update service')).toBeTruthy()
+  await waitFor(() => expect(refetched).toBe(1))
+
+  // Retried while the refetch is still pending: the port is still the edit.
+  expect(port.value).toBe('6390')
+  await waitFor(() =>
+    expect(
+      (screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement)
+        .disabled
+    ).toBe(false)
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(sent).toHaveLength(2))
+  expect(sent[1]).toEqual({ port: '6390' })
+
+  // The refetch brings the restored port; the edit is not overwritten.
+  view.rerender(redisDialog(client, '6379'))
+  await waitFor(() => expect(port.value).toBe('6390'))
+})

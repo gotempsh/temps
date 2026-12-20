@@ -151,9 +151,10 @@ impl NodeServiceRuntime for ProvidersNodeRuntime {
     async fn verify_service_endpoint(
         &self,
         config: ServiceConfig,
+        dial: IpAddr,
         docker: Arc<Docker>,
     ) -> Result<RemoteEndpointVerifyResponse, NodeServiceError> {
-        let verified = externalsvc::verify_service_endpoint_on_node(config, docker)
+        let verified = externalsvc::verify_service_endpoint_on_node(config, dial, docker)
             .await
             .map_err(engine_error)?;
         Ok(RemoteEndpointVerifyResponse {

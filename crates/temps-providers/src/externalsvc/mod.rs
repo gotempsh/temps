@@ -431,6 +431,14 @@ impl OwnedContainerTargetError {
     pub(crate) fn into_engine_error(self, service: &str) -> EngineError {
         match self {
             Self::InvalidPort { .. } => EngineError::failed(service, self.to_string()),
+            Self::UnresolvedDialAddress { host } => EngineError::EndpointNotVerified {
+                service: service.to_string(),
+                container: service.to_string(),
+                reason: format!(
+                    "it is stored with host '{host}', which is not an address this node can \
+                     check a published binding against"
+                ),
+            },
             Self::Endpoint(error) => error,
         }
     }
@@ -440,6 +448,11 @@ impl OwnedContainerTargetError {
 pub(crate) enum OwnedContainerTargetError {
     #[error("managed service parameter '{parameter}' is missing or is not a valid TCP port")]
     InvalidPort { parameter: &'static str },
+    /// The stored host is a name, not an address: which address a
+    /// connection to it reaches cannot be told here, so no binding can be
+    /// checked against it.
+    #[error("managed service host '{host}' is not an address a published binding can be checked against")]
+    UnresolvedDialAddress { host: String },
     /// The service's own container is not running, or does not publish the
     /// stored port right now ([`verified_endpoint`]).
     #[error(transparent)]
@@ -936,12 +949,14 @@ pub async fn preview_runtime_environment(
 /// Confirm, on the node that runs it, that the service `config` describes is
 /// its own container there: running, and publishing every port its
 /// credentials are sent to on the host port `config` stores
-/// ([`verified_service_endpoint`]). Connects to nothing. The control plane
-/// asks this before it connects to a service on a worker directly (the data
-/// browser, `pg_stat_statements`), so a worker service is held to the same
-/// check as a local one (#2555 review).
+/// ([`verified_service_endpoint`]), on a binding that receives a connection
+/// made to `dial`, the address the control plane connects to it at.
+/// Connects to nothing. The control plane asks this before it connects to a
+/// service on a worker directly (the data browser, `pg_stat_statements`), so
+/// a worker service is held to the same check as a local one (#2555 review).
 pub async fn verify_service_endpoint_on_node(
     config: ServiceConfig,
+    dial: IpAddr,
     docker: Arc<bollard::Docker>,
 ) -> std::result::Result<VerifiedEndpoint, RuntimeProvisioningError> {
     validate_runtime_target(&config)?;
@@ -951,7 +966,7 @@ pub async fn verify_service_endpoint_on_node(
         &config.parameters,
         docker.clone(),
     )?;
-    verified_service_endpoint(&config, instance.as_ref(), &docker)
+    verified_service_endpoint_at(&config, instance.as_ref(), &docker, dial)
         .await
         .map_err(|error| RuntimeProvisioningError::Provider(error.into_engine_error(&config.name)))
 }
@@ -1212,6 +1227,28 @@ pub(crate) async fn verified_service_endpoint(
     instance: &dyn ExternalService,
     docker: &bollard::Docker,
 ) -> std::result::Result<VerifiedEndpoint, OwnedContainerTargetError> {
+    let host = config
+        .parameters
+        .get("host")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let dial = temps_providers_core::externalsvc::dial_address(host).ok_or_else(|| {
+        OwnedContainerTargetError::UnresolvedDialAddress {
+            host: host.to_string(),
+        }
+    })?;
+    verified_service_endpoint_at(config, instance, docker, dial).await
+}
+
+/// [`verified_service_endpoint`] for a connection made to `dial` rather than
+/// to the host `config` stores: the control plane dials a worker's service at
+/// the node's data address.
+pub(crate) async fn verified_service_endpoint_at(
+    config: &ServiceConfig,
+    instance: &dyn ExternalService,
+    docker: &bollard::Docker,
+    dial: IpAddr,
+) -> std::result::Result<VerifiedEndpoint, OwnedContainerTargetError> {
     let mut ports = Vec::new();
     for (container_port, parameter) in instance.credentialed_ports() {
         let host_port = stored_host_port(config, parameter)
@@ -1221,6 +1258,7 @@ pub(crate) async fn verified_service_endpoint(
 
     let imported = recorded_container_name(config);
     let mut managed = Vec::new();
+    let owner = instance.get_name();
     let container = match imported {
         Some(name) => EndpointContainer::Imported(name),
         None => {
@@ -1229,11 +1267,14 @@ pub(crate) async fn verified_service_endpoint(
                     managed.push(candidate);
                 }
             }
-            EndpointContainer::Managed(&managed)
+            EndpointContainer::Managed {
+                names: &managed,
+                owner: &owner,
+            }
         }
     };
 
-    verified_endpoint(docker, &config.name, container, &ports)
+    verified_endpoint(docker, &config.name, container, dial, &ports)
         .await
         .map_err(OwnedContainerTargetError::Endpoint)
 }
@@ -1362,6 +1403,11 @@ mod verified_endpoint_tests {
             serde_json::json!({
                 "Id": name,
                 "Name": format!("/{name}"),
+                // Labelled as the service's, as Temps creates it.
+                "Config": { "Labels": {
+                    "temps.service_type": "postgres",
+                    "temps.service_name": name.strip_prefix("postgres-").unwrap_or(name),
+                } },
                 "State": { "Running": running, "Status": if running { "running" } else { "exited" } },
                 "HostConfig": {
                     "PortBindings": {
@@ -1538,6 +1584,18 @@ mod verified_endpoint_tests {
         s3_port: u16,
         admin_port: u16,
     ) {
+        garage_container_on(fake, name, "127.0.0.1", s3_port, admin_port);
+    }
+
+    /// A Garage container labelled as service `media`'s, publishing both its
+    /// ports on `host_ip`.
+    fn garage_container_on(
+        fake: &temps_docker_capture::FakeDocker,
+        name: &str,
+        host_ip: &str,
+        s3_port: u16,
+        admin_port: u16,
+    ) {
         fake.respond(
             temps_docker_capture::Method::GET,
             &format!("/containers/{name}/json"),
@@ -1545,10 +1603,14 @@ mod verified_endpoint_tests {
             serde_json::json!({
                 "Id": "garage-container-id",
                 "Name": format!("/{name}"),
+                "Config": { "Labels": {
+                    "temps.service_type": "s3",
+                    "temps.service_name": "media",
+                } },
                 "State": { "Running": true, "Status": "running" },
                 "NetworkSettings": { "Ports": {
-                    "3900/tcp": [{ "HostIp": "127.0.0.1", "HostPort": s3_port.to_string() }],
-                    "3903/tcp": [{ "HostIp": "127.0.0.1", "HostPort": admin_port.to_string() }]
+                    "3900/tcp": [{ "HostIp": host_ip, "HostPort": s3_port.to_string() }],
+                    "3903/tcp": [{ "HostIp": host_ip, "HostPort": admin_port.to_string() }]
                 } },
             }),
         );
@@ -1603,9 +1665,11 @@ mod verified_endpoint_tests {
             .await
             .expect("start the fake Docker API");
         garage_container(&fake, &name, 39000, admin_port);
-        let verified = verify_service_endpoint_on_node(config, Arc::new(fake.docker()))
-            .await
-            .expect("its own container on both ports");
+        let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let verified =
+            verify_service_endpoint_on_node(config.clone(), loopback, Arc::new(fake.docker()))
+                .await
+                .expect("its own container on both ports");
         assert_eq!(verified.container_id, "garage-container-id");
         assert_eq!(
             verified.ports,
@@ -1614,5 +1678,41 @@ mod verified_endpoint_tests {
                 ("3903".to_string(), admin_port)
             ]
         );
+    }
+
+    /// Review of #2555: a worker confirmed a service published on its
+    /// stored ports without asking on which address. The control plane dials
+    /// the node's data address, and only a binding there (or on every
+    /// interface) receives that connection.
+    #[tokio::test]
+    async fn a_worker_confirms_only_a_binding_on_the_address_it_is_dialled_at() {
+        let config = garage_config(39000, 39030);
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let name = runtime_instance(
+            "media",
+            ServiceType::S3,
+            &config.parameters,
+            Arc::new(fake.docker()),
+        )
+        .expect("a Garage engine")
+        .get_docker_container_name();
+        garage_container_on(&fake, &name, "10.100.0.8", 39000, 39030);
+        let data_address: IpAddr = "10.100.0.7".parse().expect("an address");
+
+        let error =
+            verify_service_endpoint_on_node(config.clone(), data_address, Arc::new(fake.docker()))
+                .await
+                .expect_err("published on another interface");
+        assert!(error.to_string().contains("not on 10.100.0.7"), "{error}");
+
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        garage_container_on(&fake, &name, "10.100.0.7", 39000, 39030);
+        verify_service_endpoint_on_node(config, data_address, Arc::new(fake.docker()))
+            .await
+            .expect("published on the address it is dialled at");
     }
 }

@@ -5,6 +5,7 @@ import { expect, test } from 'bun:test'
 
 import {
   isSavedButNotApplied,
+  rolledBackPorts,
   buildUpdateParameters,
   envOverridesUnavailableReason,
   formatParameterValue,
@@ -152,4 +153,27 @@ test('a 409 that stored the edit is told apart from one that did not', () => {
   )
   expect(isSavedButNotApplied(undefined)).toBe(false)
   expect(isSavedButNotApplied('Host Port Not Applied')).toBe(false)
+})
+
+// Review of #2555: a port the server put back after a failed apply was
+// answered like a saved edit, so the form took the port it sent for the
+// stored one and a retry sent nothing.
+test('a rolled-back port is told apart from a saved one, with its stored value', () => {
+  const rolledBack = {
+    type: 'about:blank',
+    title: 'Port Change Rolled Back',
+    status: 409,
+    detail: 'synthetic',
+    restored_ports: { port: '5432', admin_port: 3903 },
+  }
+  expect(isSavedButNotApplied(rolledBack)).toBe(true)
+  expect(rolledBackPorts(rolledBack)).toEqual({
+    port: '5432',
+    admin_port: '3903',
+  })
+  expect(
+    rolledBackPorts({ ...rolledBack, title: 'Host Port Not Applied' })
+  ).toBeNull()
+  expect(rolledBackPorts({ ...rolledBack, status: 500 })).toBeNull()
+  expect(rolledBackPorts(undefined)).toBeNull()
 })

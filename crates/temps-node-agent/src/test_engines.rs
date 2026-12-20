@@ -196,6 +196,7 @@ impl NodeServiceRuntime for StubRuntime {
     async fn verify_service_endpoint(
         &self,
         _config: ServiceConfig,
+        _dial: std::net::IpAddr,
         _docker: Arc<Docker>,
     ) -> Result<temps_service_protocol::RemoteEndpointVerifyResponse, NodeServiceError> {
         Err(not_available("verify endpoint"))

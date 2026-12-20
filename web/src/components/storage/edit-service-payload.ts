@@ -122,7 +122,44 @@ export function buildUpdateParameters({
 const SAVED_BUT_NOT_APPLIED_TITLES = new Set([
   'Host Port Not Applied',
   'Environment Overrides Not Applied',
+  'Port Change Rolled Back',
 ])
+
+/**
+ * The title of the 409 the server answers when applying an edit failed and
+ * the edited host ports were stored as they were before: the rest of the
+ * edit is saved, the ports in `restored_ports` are not.
+ */
+export const PORT_CHANGE_ROLLED_BACK_TITLE = 'Port Change Rolled Back'
+
+/**
+ * The host ports a failed save stored again as they were (`{ port: "5432" }`),
+ * or `null` when the failure was not a rolled-back port change. The form
+ * keeps those fields as unsaved edits, so a retry sends them again.
+ */
+export function rolledBackPorts(error: unknown): Record<string, string> | null {
+  if (!error || typeof error !== 'object') return null
+  const problem = error as {
+    status?: unknown
+    title?: unknown
+    restored_ports?: unknown
+  }
+  if (
+    problem.status !== 409 ||
+    problem.title !== PORT_CHANGE_ROLLED_BACK_TITLE ||
+    !problem.restored_ports ||
+    typeof problem.restored_ports !== 'object'
+  ) {
+    return null
+  }
+  const restored: Record<string, string> = {}
+  for (const [name, value] of Object.entries(problem.restored_ports)) {
+    if (typeof value === 'string' || typeof value === 'number') {
+      restored[name] = String(value)
+    }
+  }
+  return restored
+}
 
 /**
  * Whether a failed save still stored the edit: the server answers 409 with

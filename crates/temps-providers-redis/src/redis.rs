@@ -1072,6 +1072,90 @@ impl RedisService {
         format!("_temps:redis_db_mapping:{}", resource_name)
     }
 
+    /// What the preview shows for a project's database before its first
+    /// deploy: the preview never allocates one.
+    const DATABASE_NOT_ASSIGNED: &'static str = "assigned at first deploy";
+
+    /// The logical database recorded for `resource_name`, read with a plain
+    /// `GET`: no claim is made, none is removed.
+    async fn assigned_database(&self, resource_name: &str) -> Result<Option<u8>> {
+        let mut conn = self.get_connection().await?;
+        redis::cmd("SELECT")
+            .arg(0)
+            .query_async::<()>(&mut conn)
+            .await
+            .map_err(|e| {
+                EngineError::failed(
+                    self.instance_name(),
+                    format!("Failed to select Redis metadata DB 0: {}", e),
+                )
+            })?;
+        conn.get(Self::resource_mapping_key(resource_name))
+            .await
+            .map_err(|e| {
+                EngineError::failed(
+                    self.instance_name(),
+                    format!(
+                        "Failed to read Redis DB mapping for resource '{}': {}",
+                        resource_name, e
+                    ),
+                )
+            })
+    }
+
+    /// The variables a project is given, for logical database `database`.
+    fn runtime_env_vars_with_database(
+        &self,
+        config: &ServiceConfig,
+        database: &str,
+    ) -> HashMap<String, String> {
+        let mut env_vars = HashMap::new();
+
+        // Always use container name and internal port for container-to-container
+        // communication. An imported service's real container name wins over
+        // the derived one.
+        let effective_host = config
+            .parameters
+            .get("container_name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| self.get_container_name());
+        let effective_port = REDIS_INTERNAL_PORT.to_string();
+
+        // Database number (specific to this project/environment)
+        env_vars.insert("REDIS_DATABASE".to_string(), database.to_string());
+
+        // Get password from service config if available (filter out empty strings)
+        let password = config
+            .parameters
+            .get("password")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+
+        // Connection URL with database number
+        let url = if let Some(pass) = password {
+            format!(
+                "redis://:{}@{}:{}/{}",
+                urlencoding::encode(pass),
+                effective_host,
+                effective_port,
+                database
+            )
+        } else {
+            format!("redis://{}:{}/{}", effective_host, effective_port, database)
+        };
+        env_vars.insert("REDIS_URL".to_string(), url);
+
+        // Individual connection parameters
+        env_vars.insert("REDIS_HOST".to_string(), effective_host);
+        env_vars.insert("REDIS_PORT".to_string(), effective_port);
+        if let Some(pass) = password {
+            env_vars.insert("REDIS_PASSWORD".to_string(), pass.to_string());
+        }
+
+        env_vars
+    }
+
     fn database_owner_key(db_number: u8) -> String {
         format!("{}{}", Self::DATABASE_OWNER_KEY_PREFIX, db_number)
     }
@@ -2458,8 +2542,17 @@ impl ExternalService for RedisService {
             let stored = self.get_redis_config(config.clone())?;
             *self.config.write().await = Some(stored);
         }
-        self.get_runtime_env_vars(config, project_id, environment)
-            .await
+        // Read-only: the database a deploy was given, if any. Allocating
+        // here claimed a logical database for a project that never deploys,
+        // and adopting removed a data import's claim, so a failed import
+        // could no longer release what it created (#2555 review).
+        let resource_name = format!("{}_{}", project_id, environment);
+        let database = self
+            .assigned_database(&resource_name)
+            .await?
+            .map(|db_number| db_number.to_string())
+            .unwrap_or_else(|| Self::DATABASE_NOT_ASSIGNED.to_string());
+        Ok(self.runtime_env_vars_with_database(&config, &database))
     }
 
     fn get_local_address(&self, service_config: ServiceConfig) -> Result<String> {
@@ -2626,55 +2719,7 @@ impl ExternalService for RedisService {
         let resource_name = format!("{}_{}", project_id, environment);
 
         let db_number = self.allocate_database(&resource_name).await?;
-
-        let mut env_vars = HashMap::new();
-
-        // Always use container name and internal port for container-to-container
-        // communication. An imported service's real container name wins over
-        // the derived one.
-        let effective_host = config
-            .parameters
-            .get("container_name")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| self.get_container_name());
-        let effective_port = REDIS_INTERNAL_PORT.to_string();
-
-        // Database number (specific to this project/environment)
-        env_vars.insert("REDIS_DATABASE".to_string(), db_number.to_string());
-
-        // Get password from service config if available (filter out empty strings)
-        let password = config
-            .parameters
-            .get("password")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
-
-        // Connection URL with database number
-        let url = if let Some(pass) = password {
-            format!(
-                "redis://:{}@{}:{}/{}",
-                urlencoding::encode(pass),
-                effective_host,
-                effective_port,
-                db_number
-            )
-        } else {
-            format!(
-                "redis://{}:{}/{}",
-                effective_host, effective_port, db_number
-            )
-        };
-        env_vars.insert("REDIS_URL".to_string(), url);
-
-        // Individual connection parameters
-        env_vars.insert("REDIS_HOST".to_string(), effective_host);
-        env_vars.insert("REDIS_PORT".to_string(), effective_port);
-        if let Some(pass) = password {
-            env_vars.insert("REDIS_PASSWORD".to_string(), pass.to_string());
-        }
-
-        Ok(env_vars)
+        Ok(self.runtime_env_vars_with_database(&config, &db_number.to_string()))
     }
     async fn start_with_config(&self, service_config: ServiceConfig) -> Result<()> {
         self.load_stored_config(&service_config).await?;
@@ -3923,6 +3968,172 @@ mod tests {
         )
         .expect("connect to the fake daemon");
         (docker, creates)
+    }
+
+    /// A Redis that answers from an in-memory key space and records every
+    /// command it is sent, for tests that must show what was (not) written.
+    async fn recording_redis(
+        keys: HashMap<String, String>,
+    ) -> (
+        u16,
+        Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+        Arc<std::sync::Mutex<HashMap<String, String>>>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store = Arc::new(std::sync::Mutex::new(keys));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the fake Redis");
+        let port = listener.local_addr().expect("its address").port();
+        let (recorded, shared) = (commands.clone(), store.clone());
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let (recorded, shared) = (recorded.clone(), shared.clone());
+                tokio::spawn(async move {
+                    let (read, mut write) = socket.into_split();
+                    let mut read = BufReader::new(read);
+                    loop {
+                        let mut line = String::new();
+                        if read.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let count: usize = line.trim_start_matches('*').trim().parse().unwrap_or(0);
+                        let mut command = Vec::new();
+                        for _ in 0..count {
+                            let mut header = String::new();
+                            read.read_line(&mut header).await.unwrap_or(0);
+                            let len: usize =
+                                header.trim_start_matches('$').trim().parse().unwrap_or(0);
+                            let mut bytes = vec![0; len + 2];
+                            if read.read_exact(&mut bytes).await.is_err() {
+                                return;
+                            }
+                            bytes.truncate(len);
+                            command.push(String::from_utf8_lossy(&bytes).into_owned());
+                        }
+                        let name = command
+                            .first()
+                            .map(|c| c.to_uppercase())
+                            .unwrap_or_default();
+                        let reply = {
+                            let mut keys = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            match name.as_str() {
+                                "GET" => match keys.get(&command[1]) {
+                                    Some(value) => format!("${}\r\n{value}\r\n", value.len()),
+                                    None => "$-1\r\n".to_string(),
+                                },
+                                "SET" => {
+                                    keys.insert(command[1].clone(), command[2].clone());
+                                    "+OK\r\n".to_string()
+                                }
+                                "DEL" => {
+                                    let removed = command[1..]
+                                        .iter()
+                                        .filter(|key| keys.remove(*key).is_some())
+                                        .count();
+                                    format!(":{removed}\r\n")
+                                }
+                                "PING" => "+PONG\r\n".to_string(),
+                                "SETNX" | "EVAL" | "EVALSHA" => {
+                                    "-ERR not supported by the fake\r\n".to_string()
+                                }
+                                _ => "+OK\r\n".to_string(),
+                            }
+                        };
+                        recorded
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(command);
+                        if write.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (port, commands, store)
+    }
+
+    fn preview_service(port: u16) -> (RedisService, super::ServiceConfig) {
+        let docker = Arc::new(
+            Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION)
+                .expect("a Docker client that is never used"),
+        );
+        let service = RedisService::new("cache".to_string(), docker);
+        let config = super::ServiceConfig {
+            name: "cache".to_string(),
+            service_type: super::ServiceType::Redis,
+            version: None,
+            parameters: serde_json::json!({
+                "host": "127.0.0.1",
+                "port": port.to_string(),
+                "password": "pw",
+            }),
+        };
+        (service, config)
+    }
+
+    /// Review of #2555: the preview of a project's variables allocated a
+    /// logical database (`SETNX` on an owner key, `SET` of the mapping) for
+    /// a project that may never deploy, and adopted the resource, deleting a
+    /// data import's claim so the import could no longer release what it
+    /// created. It reads the mapping and writes nothing.
+    #[tokio::test]
+    async fn the_preview_reads_the_database_and_writes_nothing() {
+        let claim = RedisService::import_claim_key("shop_production");
+        let (port, commands, store) =
+            recording_redis(HashMap::from([(claim.clone(), "41:pending".to_string())])).await;
+        let (service, config) = preview_service(port);
+
+        let vars = service
+            .preview_runtime_env_vars(config.clone(), "shop", "production")
+            .await
+            .expect("a preview");
+        assert_eq!(
+            vars.get("REDIS_DATABASE").map(String::as_str),
+            Some("assigned at first deploy")
+        );
+        assert_eq!(
+            vars.get("REDIS_URL").map(String::as_str),
+            Some("redis://:pw@redis-cache:6379/assigned at first deploy")
+        );
+
+        // A project that has deployed: its database is shown.
+        store.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            RedisService::resource_mapping_key("shop_production"),
+            "4".to_string(),
+        );
+        let vars = service
+            .preview_runtime_env_vars(config, "shop", "production")
+            .await
+            .expect("a preview");
+        assert_eq!(vars.get("REDIS_DATABASE").map(String::as_str), Some("4"));
+
+        let commands = commands.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let writes: Vec<_> = commands
+            .iter()
+            .filter(|command| {
+                matches!(
+                    command[0].to_uppercase().as_str(),
+                    "SET" | "SETNX" | "DEL" | "EVAL" | "EVALSHA" | "FLUSHDB"
+                )
+            })
+            .collect();
+        assert!(writes.is_empty(), "the preview wrote: {writes:?}");
+        let store = store.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(
+            store.get(&claim).map(String::as_str),
+            Some("41:pending"),
+            "the import's claim is kept"
+        );
+        assert!(
+            !store
+                .keys()
+                .any(|key| key.starts_with(RedisService::DATABASE_OWNER_KEY_PREFIX)),
+            "no database was claimed: {store:?}"
+        );
     }
 
     /// The reported bug (#2454): editing a managed service's `port` was

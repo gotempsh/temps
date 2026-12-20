@@ -4,6 +4,7 @@
 //! `ExternalServiceManager` methods, grouped by concern. Each submodule adds
 //! an `impl ExternalServiceManager` block.
 
+mod apply_rollback;
 mod archive_target;
 mod backup_support;
 mod cluster_auth;

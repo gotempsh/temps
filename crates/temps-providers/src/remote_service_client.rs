@@ -1650,6 +1650,7 @@ mod tests {
         let verified = client_at(url, test_sealing())
             .verify_endpoint(RemoteEndpointVerifyRequest {
                 service_config: config.clone(),
+                dial_address: "10.100.0.7".parse().expect("an address"),
             })
             .await
             .expect("the agent confirmed it");
@@ -1672,6 +1673,7 @@ mod tests {
         let error = client_at(url, test_sealing())
             .verify_endpoint(RemoteEndpointVerifyRequest {
                 service_config: config,
+                dial_address: "10.100.0.7".parse().expect("an address"),
             })
             .await
             .expect_err("a refusal is never a confirmation");

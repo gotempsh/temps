@@ -95,6 +95,16 @@ pub enum ExternalServiceError {
     #[error("Upgrade rejected for service {id}: {reason}")]
     UpgradeRejected { id: i32, reason: String },
 
+    /// An update (`PUT /external-services/{id}`) this request may not apply,
+    /// refused before anything is saved: the change replaces the container
+    /// in a way only another action does safely (an image change, which the
+    /// upgrade action makes), or the service is not one container to
+    /// recreate (a cluster), or its container is the operator's (an imported
+    /// service's port). `reason` says which and what to do instead (#2555
+    /// review).
+    #[error("Update refused for service {id}: {reason}. Nothing was changed")]
+    UpdateRefused { id: i32, reason: String },
+
     #[error("Failed to encrypt parameter '{param_name}' for service {service_id}: {reason}")]
     EncryptionFailed {
         service_id: i32,
@@ -693,6 +703,7 @@ impl ExternalServiceError {
                 if matches!(
                     source.as_ref(),
                     EngineError::HostPortNotApplied { .. }
+                        | EngineError::PortChangeRolledBack { .. }
                         | EngineError::EnvOverridesNotApplied { .. }
                 )
         )
@@ -733,6 +744,16 @@ impl ExternalServiceError {
             EngineError::EnvOverridesNotApplied { reason, .. } => Some(format!(
                 "environment overrides not applied: {}",
                 outcome(reason)
+            )),
+            // What failed is not kept: it can be any engine error, quoting a
+            // container's output.
+            EngineError::PortChangeRolledBack { restored, .. } => Some(format!(
+                "edited host port rolled back after the update failed; stored again: {}",
+                restored
+                    .iter()
+                    .map(|(parameter, port)| format!("{parameter} {port}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )),
             _ => None,
         }
@@ -791,6 +812,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::NodeNotFound { .. }
         | E::InitializationFailed { .. }
         | E::UpgradeRejected { .. }
+        | E::UpdateRefused { .. }
         | E::EncryptionFailed { .. }
         | E::DecryptionFailed { .. }
         | E::InvalidServiceType { .. }

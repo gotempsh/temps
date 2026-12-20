@@ -247,6 +247,11 @@ pub struct RemoteHealthProbeResponse {
 #[serde(deny_unknown_fields)]
 pub struct RemoteEndpointVerifyRequest {
     pub service_config: ServiceConfig,
+    /// The address the control plane connects to the service at (the
+    /// node's data address). The published binding must receive a
+    /// connection made there, not only one made to another interface.
+    #[schema(value_type = String)]
+    pub dial_address: IpAddr,
 }
 
 /// One port the node confirmed: the port inside the container and the host
@@ -1536,11 +1541,12 @@ pub trait NodeServiceRuntime: Send + Sync {
     /// Confirm that the service `config` describes is its own container on
     /// this node, running and publishing every port its credentials are sent
     /// to on the host port `config` stores, before the control plane
-    /// connects to it with them. Connects to nothing; refuses anything it
-    /// cannot confirm.
+    /// connects to it with them at `dial`: a binding on another address does
+    /// not count. Connects to nothing; refuses anything it cannot confirm.
     async fn verify_service_endpoint(
         &self,
         config: ServiceConfig,
+        dial: IpAddr,
         docker: Arc<Docker>,
     ) -> Result<RemoteEndpointVerifyResponse, NodeServiceError>;
 
