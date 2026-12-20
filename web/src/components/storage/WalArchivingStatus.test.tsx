@@ -30,6 +30,8 @@ const snapshot: PostgresWalHealth = {
 function render(props: {
   snapshot?: PostgresWalHealth
   coverage?: NotificationDeliveryCoverageResponse
+  coverageProject?: string
+  coverageUncertain?: boolean
   result?: ArchiveTargetTestResponse
   testError?: { message: string; setupPath?: string }
 }): string {
@@ -38,6 +40,8 @@ function render(props: {
       <WalArchivingStatusView
         snapshot={props.snapshot ?? snapshot}
         coverage={props.coverage}
+        coverageProject={props.coverageProject}
+        coverageUncertain={props.coverageUncertain}
         returnTo="/storage/7"
         testing={false}
         result={props.result}
@@ -234,6 +238,24 @@ describe('WalArchivingStatusView', () => {
     expect(html).toContain('No notification provider is configured')
     expect(html).toContain('Add a notification provider')
     expect(html).toContain('/settings/notifications/new')
+  })
+
+  test('without a known project it says the alarms may not reach anyone', () => {
+    const uncovered = {
+      configured: false,
+      reason: 'No enabled notification route sends critical notifications',
+      setup_path: '/settings/notifications?tab=routes',
+      severity: 'critical',
+      provider_ids: [],
+      route_ids: [],
+      cloud_delivery: false,
+    }
+    let html = render({ coverage: uncovered, coverageUncertain: true })
+    expect(html).toContain('Archiving alarms may not notify anyone')
+    expect(html).not.toContain('won&#x27;t notify')
+    html = render({ coverage: uncovered, coverageProject: 'shop' })
+    expect(html).toContain('Archiving alarms may not notify anyone')
+    expect(html).toContain('for project shop')
   })
 
   test('with notifications configured there is no onboarding notice', () => {

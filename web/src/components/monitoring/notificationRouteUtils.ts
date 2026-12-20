@@ -213,70 +213,65 @@ export const applyProviderToggles = (
   return [...kept, ...added]
 }
 
-// The user's own project changes on a route: rows ticked (true) or unticked (false), keyed like
-// `routeProjectKey`, and whether they chose "All projects", which drops every saved row.
+// The user's own project changes on a route, per project: for each project they changed, the
+// rows they chose for it (none: removed), and whether they chose "All projects", which drops every
+// saved row. A project they did not touch keeps whatever the saved route has for it.
 export type RouteProjectEdits = {
   cleared: boolean
-  toggles: Record<string, boolean>
+  overrides: Record<number, NotificationRouteProject[]>
 }
 
 export const noRouteProjectEdits = (): RouteProjectEdits => ({
   cleared: false,
-  toggles: {},
+  overrides: {},
 })
 
-const routeProjectFromKey = (key: string): NotificationRouteProject => {
-  const [projectId, environmentId] = key.split(':')
-  return {
-    project_id: Number(projectId),
-    environment_id: environmentId === '*' ? null : Number(environmentId),
-  }
-}
-
-// The projects a form shows: the saved ones (none after "All projects") with the user's own ticks
-// and unticks applied, so a refetch that adds or removes another operator's project still shows
-// through, and a save does not put back a project another operator removed meanwhile.
+// The projects a form shows: the saved ones (none after "All projects"), with each project the
+// user changed replaced by their choice for it. A refetch that adds or removes another operator's
+// project still shows through, a save does not put back one another operator removed meanwhile,
+// and a project is never forwarded both whole and by environment: the user's choice for a project
+// replaces the saved rows of that project entirely.
 export const applyRouteProjectEdits = (
   saved: readonly NotificationRouteProject[],
   edits: RouteProjectEdits
 ): NotificationRouteProject[] => {
   const base = edits.cleared ? [] : saved
-  const kept = base.filter(
-    (row) => edits.toggles[routeProjectKey(row)] !== false
-  )
-  const keptKeys = new Set(kept.map(routeProjectKey))
-  const added = Object.entries(edits.toggles)
-    .filter(([key, checked]) => checked && !keptKeys.has(key))
-    .map(([key]) => routeProjectFromKey(key))
-  return [...kept, ...added]
+  const overridden = new Set(Object.keys(edits.overrides).map(Number))
+  return [
+    ...base.filter((row) => !overridden.has(row.project_id)),
+    ...Object.values(edits.overrides).flat(),
+  ]
 }
 
-// Records a change of the shown projects from `current` to `next` as ticks and unticks against
-// the saved rows. A tick that puts a row back as it is saved is forgotten, so ticking a project
-// and unticking it again changes nothing. An empty `next` is "All projects".
+const rowsOf = (rows: readonly NotificationRouteProject[], projectId: number) =>
+  rows.filter((row) => row.project_id === projectId)
+
+// Records a change of the shown projects from `current` to `next`: each project whose rows changed
+// takes the rows `next` has for it. A choice that puts a project back as it is saved is forgotten,
+// so ticking a project and unticking it again changes nothing. An empty `next` is "All projects".
 export const recordRouteProjectChange = (
   saved: readonly NotificationRouteProject[],
   edits: RouteProjectEdits,
   current: readonly NotificationRouteProject[],
   next: readonly NotificationRouteProject[]
 ): RouteProjectEdits => {
-  if (next.length === 0) return { cleared: true, toggles: {} }
-  const savedKeys = new Set(edits.cleared ? [] : saved.map(routeProjectKey))
-  const currentKeys = new Set(current.map(routeProjectKey))
-  const nextKeys = new Set(next.map(routeProjectKey))
-  const toggles = { ...edits.toggles }
-  const set = (key: string, checked: boolean) => {
-    if (checked === savedKeys.has(key)) delete toggles[key]
-    else toggles[key] = checked
+  if (next.length === 0) return { cleared: true, overrides: {} }
+  const base = edits.cleared ? [] : saved
+  const overrides = { ...edits.overrides }
+  const projectIds = new Set([...current, ...next].map((row) => row.project_id))
+  for (const projectId of projectIds) {
+    const chosen = rowsOf(next, projectId)
+    if (sameRouteProjects(rowsOf(current, projectId), chosen)) continue
+    if (sameRouteProjects(rowsOf(base, projectId), chosen))
+      delete overrides[projectId]
+    else overrides[projectId] = chosen
   }
-  for (const key of currentKeys) if (!nextKeys.has(key)) set(key, false)
-  for (const key of nextKeys) if (!currentKeys.has(key)) set(key, true)
-  return { cleared: edits.cleared, toggles }
+  return { cleared: edits.cleared, overrides }
 }
 
 // Whether the user changed the projects at all, so the saved filter state stands otherwise.
 export const routeProjectsEdited = (edits: RouteProjectEdits) =>
-  edits.cleared || Object.keys(edits.toggles).length > 0
+  edits.cleared || Object.keys(edits.overrides).length > 0
 
 // Applies a form edit and keeps only the fields it actually changed. The form shows
 // `{ ...saved, ...changes }`, so a refetch of the saved route (another operator narrowed it
@@ -363,9 +358,44 @@ export const cronAlarmCoverageQuery = (projectId: number) =>
     source: 'cron_monitor',
   })
 
-// What a database's WAL archiving alarm carries: a critical metric alert. Its project is the
-// service's, which this page does not know, so routes filtered by project still count.
+// What a database's WAL archiving alarm carries when its project is unknown: a critical metric
+// alert. Routes filtered by project still count, so a notice built on it can only say the alarm
+// may not reach anyone.
 export const WAL_ALARM_COVERAGE_QUERY = coverageQuery({
   severity: 'critical',
   source: 'metric_alert',
 })
+
+// The coverage questions for a database's WAL archiving alarm. The alarm carries one of the
+// projects the database is linked to and no environment, so each linked project is asked about;
+// with no link known the alarm's project is unknown and only the source and severity are asked.
+export function walAlarmCoverageTargets(
+  links: readonly { project: { id: number; slug: string } }[] | undefined
+): {
+  projectKnown: boolean
+  targets: {
+    projectSlug?: string
+    query: ReturnType<typeof coverageQuery>
+  }[]
+} {
+  const projects = new Map<number, string>()
+  for (const link of links ?? [])
+    projects.set(link.project.id, link.project.slug)
+  if (projects.size === 0)
+    return {
+      projectKnown: false,
+      targets: [{ query: WAL_ALARM_COVERAGE_QUERY }],
+    }
+  return {
+    projectKnown: true,
+    targets: [...projects].map(([projectId, projectSlug]) => ({
+      projectSlug,
+      query: coverageQuery({
+        severity: 'critical',
+        projectId,
+        environment: 'none',
+        source: 'metric_alert',
+      }),
+    })),
+  }
+}

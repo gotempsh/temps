@@ -9,6 +9,7 @@ import {
   applyProviderToggles,
   applyRouteProjectEdits,
   cronAlarmCoverageQuery,
+  walAlarmCoverageTargets,
   noRouteProjectEdits,
   recordRouteProjectChange,
   routeProjectsEdited,
@@ -363,6 +364,34 @@ describe('route project edits', () => {
     expect(applyRouteProjectEdits([p(1), p(2)], narrowed)).toEqual([p(3)])
   })
 
+  it('never forwards a project both whole and by environment after a refetch', () => {
+    // The user added environment 11 to project 5 (saved with environment 10);
+    // another operator then made project 5 whole. The user's choice for
+    // project 5 (environments 10 and 11) wins.
+    const saved = [p(5, 10)]
+    const edits = recordRouteProjectChange(
+      saved,
+      noRouteProjectEdits(),
+      saved,
+      [p(5, 10), p(5, 11)]
+    )
+    expect(applyRouteProjectEdits([p(5)], edits)).toEqual([p(5, 10), p(5, 11)])
+    // A project the user did not touch keeps the server's whole-project row.
+    expect(applyRouteProjectEdits([p(5), p(6)], edits)).toEqual([
+      p(6),
+      p(5, 10),
+      p(5, 11),
+    ])
+    // The user made project 5 whole; another operator added environment 12.
+    const whole = recordRouteProjectChange(
+      saved,
+      noRouteProjectEdits(),
+      saved,
+      [p(5)]
+    )
+    expect(applyRouteProjectEdits([p(5, 10), p(5, 12)], whole)).toEqual([p(5)])
+  })
+
   it('names the projects the user cannot see', () => {
     expect(
       routeProjectsLabel(true, [p(1)], (id) => `project ${id}`, true)
@@ -379,6 +408,43 @@ describe('alarm coverage queries', () => {
       severity: 'warning',
       project_id: 4,
       source: 'cron_monitor',
+    })
+  })
+
+  it('asks about a WAL archiving alarm for each project the database is linked to', () => {
+    const link = (id: number, slug: string) => ({ project: { id, slug } })
+    expect(
+      walAlarmCoverageTargets([
+        link(3, 'shop'),
+        link(4, 'blog'),
+        link(3, 'shop'),
+      ])
+    ).toEqual({
+      projectKnown: true,
+      targets: [
+        {
+          projectSlug: 'shop',
+          query: {
+            severity: 'critical',
+            project_id: 3,
+            without_environment: true,
+            source: 'metric_alert',
+          },
+        },
+        {
+          projectSlug: 'blog',
+          query: {
+            severity: 'critical',
+            project_id: 4,
+            without_environment: true,
+            source: 'metric_alert',
+          },
+        },
+      ],
+    })
+    expect(walAlarmCoverageTargets([])).toEqual({
+      projectKnown: false,
+      targets: [{ query: WAL_ALARM_COVERAGE_QUERY }],
     })
   })
 
