@@ -2986,6 +2986,20 @@ pub(crate) mod tests {
             );
         }
 
+        // The managed-service exec route stays outside the gate (ADR-133 "Not
+        // implemented"): refusing it would turn backup tool detection into a
+        // silent fallback to logical dumps. Pinned so it is not regrouped.
+        let response = denying
+            .clone()
+            .oneshot(post_json(
+                "/agent/services/exec",
+                Some("secret"),
+                br#"{"container_name":"abc","command":["sh","-c","true"]}"#.to_vec(),
+            ))
+            .await
+            .unwrap();
+        assert_ne!(response.status().as_u16(), 403);
+
         // Without the denial the probe route reaches its handler: whatever it
         // answers without a container runtime, it is not the policy's 403.
         let response = app(temps_host_policy::LocalHostPolicy::unrestricted())
