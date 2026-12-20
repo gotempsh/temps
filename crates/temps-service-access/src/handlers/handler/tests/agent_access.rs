@@ -203,6 +203,20 @@ async fn agent_errors_map_to_problem_details_without_storage_internals() {
             StatusCode::UNAUTHORIZED,
         ),
         (
+            AgentAccessError::SessionNotServed {
+                session_id: "session_x".into(),
+                reason: "timed out".into(),
+            },
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            AgentAccessError::SessionNotCut {
+                session_id: "session_x".into(),
+                reason: "timed out".into(),
+            },
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
             AgentAccessError::SessionEnded {
                 session_id: "session_x".into(),
             },
