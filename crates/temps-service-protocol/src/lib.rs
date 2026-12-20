@@ -239,6 +239,32 @@ pub struct RemoteHealthProbeResponse {
     pub result: HealthProbeResult,
 }
 
+/// Ask the node that runs a service to confirm, without connecting to it,
+/// that the service's own container is running and publishes every port its
+/// credentials are sent to on the host port `service_config` stores, before
+/// the control plane connects to it there with those credentials.
+#[derive(Debug, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteEndpointVerifyRequest {
+    pub service_config: ServiceConfig,
+}
+
+/// One port the node confirmed: the port inside the container and the host
+/// port it is published on now.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct VerifiedPort {
+    pub container_port: String,
+    pub host_port: u16,
+}
+
+/// The container a node confirmed for [`RemoteEndpointVerifyRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct RemoteEndpointVerifyResponse {
+    pub container: String,
+    pub container_id: String,
+    pub ports: Vec<VerifiedPort>,
+}
+
 /// A database container as Docker reports it, and its image's defaults
 /// (which Docker merged into the container's environment and command).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1506,6 +1532,17 @@ pub trait NodeServiceRuntime: Send + Sync {
         docker: Arc<Docker>,
         published_address: Option<IpAddr>,
     ) -> Result<HealthProbeResult, NodeServiceError>;
+
+    /// Confirm that the service `config` describes is its own container on
+    /// this node, running and publishing every port its credentials are sent
+    /// to on the host port `config` stores, before the control plane
+    /// connects to it with them. Connects to nothing; refuses anything it
+    /// cannot confirm.
+    async fn verify_service_endpoint(
+        &self,
+        config: ServiceConfig,
+        docker: Arc<Docker>,
+    ) -> Result<RemoteEndpointVerifyResponse, NodeServiceError>;
 
     /// Run the Postgres WAL and archive probe for `config`, against the
     /// container this node runs for it. `published_address` is as for

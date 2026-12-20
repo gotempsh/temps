@@ -282,6 +282,10 @@ pub fn build_router(
         .route(
             "/agent/services/health-probe",
             post(service_handlers::health_probe),
+        )
+        .route(
+            "/agent/services/verify-endpoint",
+            post(crate::service_observe_handlers::verify_endpoint),
         );
     let api_routes = service_data_routes(api_routes)
         .route(

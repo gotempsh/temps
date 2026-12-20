@@ -1253,8 +1253,75 @@ mod recreate_guard_docker {
             &container,
             &[(POSTGRES_CONTAINER_PORT, &port.to_string())],
         )
-        .await;
+        .await
+        .expect("inspect the original");
         assert_eq!(bound, None, "still bound to its previous port {port}");
+        scope.cleanup().await;
+    }
+
+    /// Review of #2555: an edit that changed the image and the host port
+    /// together returned the guard's refusal as is, so the original was left
+    /// stopped (the update had stopped it first) and the edited port stayed
+    /// stored. It is the port not applied, like a port-only edit: the
+    /// original of a service that was running is started again, untouched.
+    #[tokio::test]
+    async fn a_refused_image_and_port_change_starts_the_original_again() {
+        let Some(docker) = docker_or_skip("refused_image_port_change").await else {
+            return;
+        };
+        let scope = RunScope::new(&docker, "imgport");
+        let service = scope.name("svc");
+        let container = postgres_container_name(&service);
+        scope.track_volume(postgres_volume_names(&service)[0].clone());
+        let foreign = scope.name("stack_pgdata");
+        scope.track_volume(&foreign);
+        let port = find_available_port_async(&docker, 25632)
+            .await
+            .expect("free port");
+        let id = run_container(
+            &docker,
+            &container,
+            WALG_18,
+            &env(&[]),
+            None,
+            vec![volume_mount(&foreign, "/var/lib/postgresql")],
+            Some(("5432/tcp", port)),
+        )
+        .await;
+        seed(&docker, &container).await;
+        let edited = find_available_port_async(&docker, port + 1)
+            .await
+            .expect("another free port");
+        // The update stops the running service before `init` applies it.
+        docker
+            .stop_container(
+                &container,
+                None::<bollard::query_parameters::StopContainerOptions>,
+            )
+            .await
+            .expect("stop the original");
+
+        let provider = PostgresService::new(service.clone(), Arc::new(docker.clone()));
+        let err = crate::with_service_was_stopped(
+            false,
+            provider.init(ServiceConfig {
+                name: service.clone(),
+                service_type: ServiceType::Postgres,
+                version: None,
+                parameters: serde_json::to_value(config(edited, WALG_17)).expect("config"),
+            }),
+        )
+        .await
+        .expect_err("an image and port change the guard refused is not applied");
+
+        let EngineError::HostPortNotApplied { ports, .. } = &err else {
+            panic!("expected HostPortNotApplied, got: {err:#}");
+        };
+        assert!(
+            ports.contains(&port.to_string()) && ports.contains(&edited.to_string()),
+            "{ports}"
+        );
+        assert_untouched(&docker, &container, &id).await;
         scope.cleanup().await;
     }
 

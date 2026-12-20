@@ -503,23 +503,22 @@ impl PgStatStatementsService {
                     .worker_data_address(&service)
                     .await
                     .map_err(resolve_failed)?;
-                // A service on this host: only at its own running
-                // container's published port (#2555 review).
-                if worker_host.is_none() {
-                    self.external_service_manager
-                        .verify_local_endpoint(
-                            &service,
-                            service_config.service_type,
-                            &service_config.parameters,
-                        )
-                        .await
-                        .map_err(|e| PgStatStatementsError::ConnectionFailed {
-                            service_id,
-                            host: config.host.clone(),
-                            port,
-                            reason: e.to_string(),
-                        })?;
-                }
+                // Only at its own running container's published port, on
+                // this host or (confirmed by its agent) on the worker that
+                // runs it (#2555 review).
+                self.external_service_manager
+                    .verify_endpoint(
+                        &service,
+                        service_config.service_type,
+                        &service_config.parameters,
+                    )
+                    .await
+                    .map_err(|e| PgStatStatementsError::ConnectionFailed {
+                        service_id,
+                        host: config.host.clone(),
+                        port,
+                        reason: e.to_string(),
+                    })?;
                 match worker_host {
                     Some(worker)
                         if temps_core::node_address::is_local_service_host(&config.host) =>

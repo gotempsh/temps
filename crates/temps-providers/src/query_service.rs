@@ -24,6 +24,7 @@ use crate::externalsvc::postgres::PostgresInputConfig;
 use crate::externalsvc::redis::RedisInputConfig;
 use crate::externalsvc::rustfs::RustfsConfig;
 use crate::externalsvc::s3::S3InputConfig;
+use crate::services::EndpointCheck;
 use crate::ExternalServiceManager;
 use temps_providers_mariadb::query::MariaDbSource;
 
@@ -48,8 +49,11 @@ fn derive_explorer_password(
     Ok(format!("te_{}", hex::encode(mac.finalize().into_bytes())))
 }
 
-/// Cache of active connections by (service_id, database_name)
-type ConnectionCache = HashMap<(i32, String), Arc<dyn DataSource>>;
+/// Cache of active connections by (service_id, database_name), each with the
+/// endpoint check it was opened after. A connection is reused only when a
+/// fresh check, made on every checkout, finds the same container bound the
+/// same way (#2555 review).
+type ConnectionCache = HashMap<(i32, String), (EndpointCheck, Arc<dyn DataSource>)>;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum PostgresConnectionPolicy {
@@ -395,15 +399,56 @@ impl QueryService {
     ) -> Result<Arc<dyn DataSource>> {
         let cache_key = (service_id, database.to_string());
 
-        // Check if we already have a connection (unless force_new)
+        // Get service configuration
+        let mut service = self
+            .external_service_manager
+            .get_service_config(service_id)
+            .await
+            .map_err(|e| DataError::ConnectionFailed(format!("Service not found: {}", e)))?;
+        let placement = self
+            .external_service_manager
+            .get_service(service_id)
+            .await
+            .map_err(|e| DataError::ConnectionFailed(format!("Service not found: {}", e)))?;
+
+        // The browser connects with the service's credentials (or ones
+        // derived from them): only to its own running container, at the
+        // ports it publishes now, on this host or (confirmed by its agent) on
+        // the worker that runs it. Checked on every checkout, a cached
+        // connection included: one opened before the container was stopped,
+        // replaced or moved to another port is not reused, and a client that
+        // reconnects on its own (Redis) is never handed an address that was
+        // not confirmed just now (#2555 review).
+        let check = self
+            .external_service_manager
+            .verify_endpoint(&placement, service.service_type, &service.parameters)
+            .await
+            .map_err(|e| DataError::ConnectionFailed(e.to_string()))?;
+
         if !force_new {
-            let connections = self.connections.read().await;
-            if let Some(conn) = connections.get(&cache_key) {
-                debug!(
-                    "Reusing existing connection for service {} database {}",
-                    service_id, database
-                );
-                return Ok(conn.clone());
+            let stale = {
+                let connections = self.connections.read().await;
+                match connections.get(&cache_key) {
+                    Some((seen, conn)) if *seen == check => {
+                        debug!(
+                            "Reusing existing connection for service {} database {}",
+                            service_id, database
+                        );
+                        return Ok(conn.clone());
+                    }
+                    Some(_) => true,
+                    None => false,
+                }
+            };
+            if stale {
+                let removed = self.connections.write().await.remove(&cache_key);
+                if let Some((_, conn)) = removed {
+                    info!(
+                        service_id,
+                        database, "The service's container or ports changed: reconnecting"
+                    );
+                    let _ = conn.close().await;
+                }
             }
         }
 
@@ -412,21 +457,9 @@ impl QueryService {
             service_id, database
         );
 
-        // Get service configuration
-        let mut service = self
-            .external_service_manager
-            .get_service_config(service_id)
-            .await
-            .map_err(|e| DataError::ConnectionFailed(format!("Service not found: {}", e)))?;
-
         // A standalone service on a worker node is stored with a loopback
         // host, which is the wrong machine from here: dial the worker's data
         // address instead. Cluster services resolve their primary below.
-        let placement = self
-            .external_service_manager
-            .get_service(service_id)
-            .await
-            .map_err(|e| DataError::ConnectionFailed(format!("Service not found: {}", e)))?;
         let mut host_from_node = false;
         if placement.topology != "cluster" {
             let worker_address = self
@@ -443,16 +476,6 @@ impl QueryService {
                 host_from_node =
                     use_worker_host(&mut service.parameters, &service.service_type, &address);
             }
-        }
-
-        // The browser connects with the service's credentials (or ones
-        // derived from them): only to its own running container, at the port
-        // it publishes now (#2555 review).
-        if !host_from_node {
-            self.external_service_manager
-                .verify_local_endpoint(&placement, service.service_type, &service.parameters)
-                .await
-                .map_err(|e| DataError::ConnectionFailed(e.to_string()))?;
         }
 
         // Create connection based on service type
@@ -839,7 +862,7 @@ impl QueryService {
         if force_new {
             connections.remove(&cache_key);
         }
-        connections.insert(cache_key, connection.clone());
+        connections.insert(cache_key, (check, connection.clone()));
 
         Ok(connection)
     }
@@ -1333,7 +1356,7 @@ impl QueryService {
     pub async fn close_connection(&self, service_id: i32, database: &str) -> Result<()> {
         let cache_key = (service_id, database.to_string());
         let mut connections = self.connections.write().await;
-        if let Some(conn) = connections.remove(&cache_key) {
+        if let Some((_, conn)) = connections.remove(&cache_key) {
             conn.close().await?;
         }
         Ok(())
@@ -1342,7 +1365,7 @@ impl QueryService {
     /// Close all cached connections
     pub async fn close_all_connections(&self) -> Result<()> {
         let mut connections = self.connections.write().await;
-        for (_, conn) in connections.drain() {
+        for (_, (_, conn)) in connections.drain() {
             let _ = conn.close().await;
         }
         Ok(())
@@ -1394,6 +1417,159 @@ impl QueryService {
 mod tests {
     use super::*;
     use crate::externalsvc::ServiceType;
+
+    /// A connection that is never used to reach anything: it stands in for
+    /// one opened earlier, and records being closed.
+    struct OpenedEarlier {
+        closed: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl DataSource for OpenedEarlier {
+        fn source_type(&self) -> &'static str {
+            "opened-earlier"
+        }
+        fn capabilities(&self) -> Vec<temps_providers_core::query::Capability> {
+            Vec::new()
+        }
+        async fn list_containers(&self, _: &ContainerPath) -> Result<Vec<ContainerInfo>> {
+            Ok(Vec::new())
+        }
+        async fn get_container_info(&self, _: &ContainerPath) -> Result<ContainerInfo> {
+            Err(DataError::OperationNotSupported("test source".to_string()))
+        }
+        async fn list_entities(&self, _: &ContainerPath) -> Result<Vec<EntityInfo>> {
+            Ok(Vec::new())
+        }
+        async fn get_entity_info(&self, _: &ContainerPath, _: &str) -> Result<EntityInfo> {
+            Err(DataError::OperationNotSupported("test source".to_string()))
+        }
+        async fn get_schema(
+            &self,
+            _: &ContainerPath,
+            _: &str,
+        ) -> Result<temps_providers_core::query::DatasetSchema> {
+            Err(DataError::OperationNotSupported("test source".to_string()))
+        }
+        async fn close(&self) -> Result<()> {
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn postgres_container(fake: &temps_docker_capture::FakeDocker, running: bool, port: u16) {
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/postgres-postgres-test/json",
+            200,
+            serde_json::json!({
+                "Id": "container-now",
+                "State": { "Running": running },
+                "NetworkSettings": { "Ports": { "5432/tcp": if running {
+                    serde_json::json!([{ "HostIp": "127.0.0.1", "HostPort": port.to_string() }])
+                } else {
+                    serde_json::Value::Null
+                } } },
+            }),
+        );
+    }
+
+    /// Review of #2555: a cached data-browser connection was reused without
+    /// checking the endpoint again, so a client opened before the container
+    /// was stopped or replaced (and Redis's, which reconnects on its own)
+    /// kept sending the service's credentials to whatever answered at the
+    /// address. A cached connection is handed out only when a check made
+    /// now sees the container it was opened against, bound the same way.
+    #[tokio::test]
+    async fn a_cached_connection_is_reused_only_for_the_container_it_was_opened_against() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind a loopback port");
+        let port = listener.local_addr().expect("local address").port();
+        let service = crate::services::test_support::encrypted_service_model(
+            7,
+            serde_json::json!({
+                "host": "localhost",
+                "port": port.to_string(),
+                "database": "postgres",
+                "username": "postgres",
+                "password": "service-admin-password",
+            }),
+        );
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        postgres_container(&fake, true, port);
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results((0..12).map(|_| vec![service.clone()]))
+                .into_connection(),
+        );
+        let manager = Arc::new(ExternalServiceManager::new(
+            db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "service-parameter-reveal-test",
+            )),
+            Arc::new(fake.docker()),
+            Arc::new(temps_dns::DnsRegistry::new(db)),
+        ));
+        let query = QueryService::new(manager);
+        let opened = |container: &str| {
+            (
+                EndpointCheck::Verified {
+                    node_id: None,
+                    container_id: container.to_string(),
+                    ports: vec![("5432".to_string(), port)],
+                },
+                Arc::new(OpenedEarlier {
+                    closed: Default::default(),
+                }),
+            )
+        };
+
+        // Opened against the container that is there now: reused.
+        let (check, source) = opened("container-now");
+        query
+            .connections
+            .write()
+            .await
+            .insert((7, "postgres".to_string()), (check, source.clone()));
+        let reused = query
+            .get_connection_for_database_internal(7, "postgres", false)
+            .await
+            .unwrap_or_else(|error| panic!("the same container: {error}"));
+        assert_eq!(reused.source_type(), "opened-earlier");
+
+        // The container is stopped now: refused, and the cached connection
+        // is not handed out.
+        postgres_container(&fake, false, port);
+        let refused = query
+            .get_connection_for_database_internal(7, "postgres", false)
+            .await;
+        let Err(error) = refused else {
+            panic!("a stopped container's connection was handed out");
+        };
+        assert!(error.to_string().contains("not running"), "{error}");
+
+        // Replaced by another container since: the old connection is closed
+        // and dropped rather than reused.
+        let (check, earlier) = opened("container-before");
+        query
+            .connections
+            .write()
+            .await
+            .insert((7, "postgres".to_string()), (check, earlier.clone()));
+        postgres_container(&fake, true, port);
+        // Nothing answers there now, so the new connection fails fast.
+        drop(listener);
+        let _ = query
+            .get_connection_for_database_internal(7, "postgres", false)
+            .await;
+        assert!(
+            earlier.closed.load(std::sync::atomic::Ordering::SeqCst),
+            "the connection opened against another container was reused"
+        );
+    }
 
     /// Pinned: this value is what a provisioned role holds, and a stable hash
     /// is the point of moving off `DefaultHasher`, whose output may change

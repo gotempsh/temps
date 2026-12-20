@@ -390,7 +390,10 @@ return {1, estimated, has_more, values}
     ///
     /// * `url` - Redis connection URL (e.g., "redis://localhost:6379")
     pub async fn new(url: &str) -> Result<Self> {
-        debug!("Creating Redis source for URL: {}", url);
+        debug!(
+            "Creating Redis source for URL: {}",
+            temps_providers_core::query::redact_url_credentials(url)
+        );
 
         let client = redis::Client::open(url).map_err(|e| {
             error!("Failed to create Redis client: {}", e);

@@ -318,6 +318,16 @@ impl ExternalServiceManager {
             })
             .collect();
 
+        // Revocation authenticates with the service's admin credentials
+        // (Garage's admin token, RustFS's root key): only at its own running
+        // container, publishing every port they are sent to, here or (as its
+        // agent confirms) on its worker. A key that cannot be reached is not
+        // reported revoked, and the caller keeps the link (#2555 review).
+        if !scopes.is_empty() {
+            self.verify_endpoint(service, service_type, &config.parameters)
+                .await?;
+        }
+
         for (project_scope, environment_scope) in scopes {
             match (&backend, remote_node) {
                 (Some(backend), _) => backend

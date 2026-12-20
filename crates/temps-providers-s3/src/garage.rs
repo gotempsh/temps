@@ -53,6 +53,22 @@ use super::{
     ExternalService, HealthProbeResult, ServiceConfig, ServiceResourceLimits, ServiceType,
 };
 
+/// The `code` of the admin API's error for an access key that does not
+/// exist.
+const GARAGE_NO_SUCH_ACCESS_KEY: &str = "NoSuchAccessKey";
+
+/// The `code` of a Garage admin API error body (`{"code": "...",
+/// "message": "...", ...}`), if `body` is one.
+fn garage_error_code(body: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct GarageError {
+        code: String,
+    }
+    serde_json::from_str::<GarageError>(body)
+        .ok()
+        .map(|error| error.code)
+}
+
 /// Pinned Garage image. Tag-only on purpose (see `DEFAULT_RUSTFS_IMAGE`): the
 /// version shown for a service is the part after `:`. Existing services keep
 /// the image they were created with.
@@ -669,7 +685,22 @@ impl GarageAdmin {
             )
             .await?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
+            // Only Garage saying the key does not exist is "absent": a 404
+            // from anything else (a proxy, a different API on that port)
+            // proves nothing, and reading it as absent would report a key
+            // that may still be valid as revoked (#2555 review).
+            let body = response.text().await.unwrap_or_default();
+            if garage_error_code(&body).as_deref() == Some(GARAGE_NO_SUCH_ACCESS_KEY) {
+                return Ok(None);
+            }
+            let excerpt: String = body.chars().take(ADMIN_BODY_EXCERPT_CHARS).collect();
+            return Err(self.error(
+                &operation,
+                format!(
+                    "HTTP 404 that is not Garage's {GARAGE_NO_SUCH_ACCESS_KEY} error, so the key \
+                     is not known to be absent: {excerpt}"
+                ),
+            ));
         }
         let response = self.expect_success(&operation, response).await?;
         self.decode(&operation, response).await.map(Some)
@@ -1047,6 +1078,9 @@ impl GarageService {
                     &config.env_overrides,
                 )
                 .await,
+                // A container that cannot be inspected is not one with no
+                // drift: an edited host port must not read as applied (#2555
+                // review).
                 super::port_util::container_host_port_drift(
                     docker,
                     &container_name,
@@ -1055,7 +1089,13 @@ impl GarageService {
                         (&format!("{GARAGE_ADMIN_PORT}/tcp"), &admin_port.to_string()),
                     ],
                 )
-                .await,
+                .await
+                .map_err(|error| {
+                    self.docker_error(
+                        "inspecting the existing container to confirm where it is bound",
+                        error,
+                    )
+                })?,
             ]);
             if is_running
                 && container.image.as_deref() == Some(config.docker_image.as_str())
@@ -1826,6 +1866,15 @@ impl ExternalService for GarageService {
         GARAGE_S3_PORT.to_string()
     }
 
+    /// The admin API is called with the admin token (key creation and
+    /// revocation), so its published port is checked as well as the S3 one.
+    fn credentialed_ports(&self) -> Vec<(String, &'static str)> {
+        vec![
+            (GARAGE_S3_PORT.to_string(), "port"),
+            (GARAGE_ADMIN_PORT.to_string(), "admin_port"),
+        ]
+    }
+
     fn get_default_docker_image(&self) -> (String, String) {
         (
             "dxflrs/garage".to_string(),
@@ -2228,6 +2277,64 @@ mod tests {
             "docker_image": DEFAULT_GARAGE_IMAGE,
             "buckets": ["uploads", "private-files"],
         })
+    }
+
+    /// An admin API stand-in on a loopback port that answers every request
+    /// with `status` and `body`.
+    async fn answering(status: &'static str, body: &'static str) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind a loopback port");
+        let port = listener.local_addr().expect("local address").port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        port
+    }
+
+    /// Review of #2555: any 404 from the admin port read as "the key is
+    /// absent", so a revocation answered by something other than Garage
+    /// reported a key that may still be valid as revoked, and the link was
+    /// deleted. Only Garage's own `NoSuchAccessKey` is absent.
+    #[tokio::test]
+    async fn only_garages_own_no_such_key_is_an_absent_key() {
+        let lookup = |port: u16| async move {
+            let mut parameters = stored_parameters();
+            parameters["admin_port"] = serde_json::json!(port.to_string());
+            let stored = GarageConfig::from_stored("media", &parameters).expect("stored config");
+            GarageAdmin::new("media", &stored)
+                .expect("admin client")
+                .key_info("GK0123456789abcdef01234567")
+                .await
+        };
+
+        let garage = answering(
+            "404 Not Found",
+            r#"{"code":"NoSuchAccessKey","message":"Access key not found","region":"garage","path":"/v2/GetKeyInfo"}"#,
+        )
+        .await;
+        assert!(
+            lookup(garage).await.expect("Garage says absent").is_none(),
+            "Garage's own error is an absent key"
+        );
+
+        let stranger = answering("404 Not Found", "<html>not found</html>").await;
+        let error = lookup(stranger)
+            .await
+            .expect_err("a 404 that is not Garage's proves nothing");
+        assert!(
+            error.to_string().contains("not known to be absent"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2894,6 +3001,12 @@ mod docker_tests {
             assert!(get(&prod_client, &staging_uploads, "hello.txt")
                 .await
                 .is_none());
+
+            // A scope that never had a key is absent, as Garage itself says.
+            handle
+                .revoke_access_key(&config, "shop", "never-provisioned")
+                .await
+                .expect("Garage's NoSuchAccessKey is an absent key");
 
             // Revoking an environment cuts it off and leaves the others.
             handle

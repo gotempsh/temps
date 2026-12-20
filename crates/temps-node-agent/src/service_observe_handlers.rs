@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Read-only observation of the managed services a worker runs: container
-//! runtime state, resource usage samples and the Postgres WAL probe.
+//! runtime state, resource usage samples, the Postgres WAL probe, and the
+//! check that a service's own container publishes its stored ports before
+//! the control plane connects to it there.
 //!
 //! The control plane has no Docker handle on a worker (and none at all on a
 //! `--profile control-plane` server), so the service page's runtime, stats
@@ -21,8 +23,9 @@ use axum::{
 use bollard::query_parameters::InspectContainerOptions;
 use serde::Deserialize;
 use temps_service_protocol::{
-    sample_container_stats, RemoteWalHealthRequest, RemoteWalHealthResponse,
-    ServiceContainerRuntime, ServiceType, MAX_SERVICE_STATS_SAMPLES,
+    sample_container_stats, RemoteEndpointVerifyRequest, RemoteEndpointVerifyResponse,
+    RemoteWalHealthRequest, RemoteWalHealthResponse, ServiceContainerRuntime, ServiceType,
+    MAX_SERVICE_STATS_SAMPLES,
 };
 
 use crate::handlers::{error_response, AgentResponse, AgentState};
@@ -224,6 +227,55 @@ pub async fn wal_health(
     }
 }
 
+/// Confirm that a service this node runs is its own running container,
+/// publishing every port its credentials are sent to on the host port the
+/// control plane stores, before the control plane connects to it there.
+/// Connects to nothing; anything it cannot confirm is refused (409).
+#[utoipa::path(
+    tag = "Services",
+    post,
+    path = "/agent/services/verify-endpoint",
+    request_body = RemoteEndpointVerifyRequest,
+    responses(
+        (status = 200, description = "The service's own container publishes its stored ports", body = AgentResponse<RemoteEndpointVerifyResponse>),
+        (status = 401, description = "Unauthorized"),
+        (status = 409, description = "The endpoint could not be confirmed"),
+        (status = 503, description = "Docker is not available on this agent")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn verify_endpoint(
+    State(state): State<Arc<AgentState>>,
+    Json(request): Json<RemoteEndpointVerifyRequest>,
+) -> axum::response::Response {
+    let service_name = request.service_config.name.clone();
+    let Some(docker) = state.docker.as_ref() else {
+        return docker_missing("verify the endpoint of", &service_name);
+    };
+    match state
+        .service_runtime
+        .verify_service_endpoint(request.service_config, Arc::new(docker.clone()))
+        .await
+    {
+        Ok(verified) => AgentResponse::ok(verified).into_response(),
+        Err(error) => {
+            tracing::info!(
+                service = %service_name,
+                error = %error,
+                "Refused to confirm a service endpoint"
+            );
+            error_response(
+                StatusCode::CONFLICT,
+                format!(
+                    "The endpoint of service '{}' on this node could not be confirmed: {}",
+                    service_name, error
+                ),
+            )
+            .into_response()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +293,7 @@ mod tests {
             .route("/agent/services/{name}/runtime", get(service_runtime))
             .route("/agent/services/{name}/stats", get(service_stats))
             .route("/agent/services/wal-health", post(wal_health))
+            .route("/agent/services/verify-endpoint", post(verify_endpoint))
             .with_state(agent_state(stub_service_runtime(), plugin_builder()))
     }
 
@@ -363,6 +416,40 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let json = body_json(response).await;
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("orders"),
+            "{json}"
+        );
+    }
+
+    /// Review of #2555: what this node cannot confirm is refused, never
+    /// passed, so the control plane connects to nothing; the refusal is a
+    /// conflict that names the service.
+    #[tokio::test]
+    async fn an_endpoint_this_node_cannot_confirm_is_refused() {
+        let body = serde_json::json!({
+            "service_config": {
+                "name": "orders",
+                "service_type": "postgres",
+                "version": null,
+                "parameters": {"host": "localhost", "port": "5561"}
+            }
+        });
+        let response = app()
+            .oneshot(
+                Request::post("/agent/services/verify-endpoint")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let json = body_json(response).await;
+        assert_eq!(json["success"], serde_json::json!(false), "{json}");
         assert!(
             json["error"]
                 .as_str()

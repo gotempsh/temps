@@ -29,12 +29,12 @@ pub use temps_service_protocol::{
     PostgresWalgBackupResult, PostgresWalgCredentialsRequest, PostgresWalgCredentialsResult,
     PostgresWalgRestoreRequest, PostgresWalgRestoreResult, RecoveryTarget, RedisRdbBackupRequest,
     RedisRdbBackupResult, RedisRestoreRequest, RedisRestoreResult, RedisWalgBackupRequest,
-    RedisWalgBackupResult, RemoteHealthProbeRequest, RemoteHealthProbeResponse,
-    RemoteRuntimeEnvRequest, RemoteRuntimeEnvResponse, RemoteServiceBackupRequest,
-    RemoteServiceBackupResponse, RemoteServiceRestoreRequest, RemoteServiceRestoreResponse,
-    RemoteWalHealthRequest, RemoteWalHealthResponse, ServiceContainerRuntime,
-    ServiceContainerStats, WorkerRestoreEngine, WorkerRestoreOutcomeRequest, WorkerRestoreProgress,
-    WorkerRestoreResult, WorkerS3Destination,
+    RedisWalgBackupResult, RemoteEndpointVerifyRequest, RemoteEndpointVerifyResponse,
+    RemoteHealthProbeRequest, RemoteHealthProbeResponse, RemoteRuntimeEnvRequest,
+    RemoteRuntimeEnvResponse, RemoteServiceBackupRequest, RemoteServiceBackupResponse,
+    RemoteServiceRestoreRequest, RemoteServiceRestoreResponse, RemoteWalHealthRequest,
+    RemoteWalHealthResponse, ServiceContainerRuntime, ServiceContainerStats, WorkerRestoreEngine,
+    WorkerRestoreOutcomeRequest, WorkerRestoreProgress, WorkerRestoreResult, WorkerS3Destination,
 };
 
 /// Whether a node's agent has a route this release added. An agent that
@@ -965,6 +965,24 @@ impl RemoteServiceClient {
         Ok(response)
     }
 
+    /// Ask the agent to confirm that the service `request` describes is its
+    /// own running container on that node, publishing every port its
+    /// credentials are sent to where they are stored, before this process
+    /// connects to it there. Connects to nothing. An agent that refuses, or
+    /// that predates the route, is an error: the caller then connects to
+    /// nothing either.
+    pub async fn verify_endpoint(
+        &self,
+        request: RemoteEndpointVerifyRequest,
+    ) -> Result<RemoteEndpointVerifyResponse, ExternalServiceError> {
+        self.agent_post_with_timeout(
+            "/agent/services/verify-endpoint",
+            &request,
+            HEALTH_PROBE_TIMEOUT,
+        )
+        .await
+    }
+
     /// Inspect a database container and its image on the remote node, for
     /// the shadow pass and the pending changes of a recreate (ADR-055
     /// Phase 4). An agent from before Phase 4 answers
@@ -1599,6 +1617,65 @@ mod tests {
 
     fn password_env() -> HashMap<String, String> {
         HashMap::from([("POSTGRES_PASSWORD".to_string(), "db-password".to_string())])
+    }
+
+    /// Review of #2555: the control plane dialled a worker's service with
+    /// its credentials and nothing confirmed the binding there. The agent is
+    /// asked first, with the configuration sealed; its confirmation names
+    /// the container and ports, and a refusal is an error.
+    #[tokio::test]
+    async fn a_worker_confirms_a_service_endpoint_before_it_is_dialled() {
+        let config = ServiceConfig {
+            name: "orders".to_string(),
+            service_type: temps_providers_core::externalsvc::ServiceType::Postgres,
+            version: None,
+            parameters: serde_json::json!({
+                "host": "localhost",
+                "port": "5432",
+                "password": "service-admin-password",
+            }),
+        };
+        let (url, seen) = recording_agent(
+            axum::http::StatusCode::OK,
+            serde_json::json!({
+                "success": true,
+                "data": {
+                    "container": "postgres-orders",
+                    "container_id": "abc123",
+                    "ports": [{ "container_port": "5432", "host_port": 5432 }]
+                }
+            }),
+        )
+        .await;
+        let verified = client_at(url, test_sealing())
+            .verify_endpoint(RemoteEndpointVerifyRequest {
+                service_config: config.clone(),
+            })
+            .await
+            .expect("the agent confirmed it");
+        assert_eq!(verified.container_id, "abc123");
+        let (content_type, body) = seen.lock().unwrap().clone().expect("a request");
+        assert_eq!(content_type, SEALED_REQUEST_CONTENT_TYPE);
+        assert!(
+            !String::from_utf8_lossy(&body).contains("service-admin-password"),
+            "the password crossed the wire in clear"
+        );
+
+        let (url, _) = recording_agent(
+            axum::http::StatusCode::CONFLICT,
+            serde_json::json!({
+                "success": false,
+                "error": "its container is not running"
+            }),
+        )
+        .await;
+        let error = client_at(url, test_sealing())
+            .verify_endpoint(RemoteEndpointVerifyRequest {
+                service_config: config,
+            })
+            .await
+            .expect_err("a refusal is never a confirmation");
+        assert!(error.to_string().contains("not running"), "{error}");
     }
 
     #[tokio::test]

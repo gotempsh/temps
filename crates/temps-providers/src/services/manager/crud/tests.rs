@@ -3651,6 +3651,44 @@ async fn an_upgrade_of_a_cluster_is_refused_before_any_engine_runs() {
     assert_eq!(non_standalone_upgrade_refusal(&standalone), None);
 }
 
+/// Review of #2555: the upgrade endpoint refused a cluster, but an image
+/// edit through `PUT /external-services/{id}` still went to the standalone
+/// engine. It is refused the same way, before anything is saved.
+#[tokio::test]
+async fn an_image_edit_of_a_cluster_is_refused_before_anything_is_saved() {
+    let mut cluster = encrypted_service_model(7, serde_json::json!({ "port": "5432" }));
+    cluster.topology = "cluster".to_string();
+    let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+        .append_query_results([Vec::<temps_entities::postgres_major_upgrades::Model>::new()])
+        .append_query_results([
+            vec![cluster.clone()],
+            Vec::new(),
+            vec![cluster.clone()],
+            vec![cluster.clone()],
+        ]);
+    let manager = control_plane_manager_with_db(Arc::new(db.into_connection()));
+
+    let error = manager
+        .update_service(
+            7,
+            UpdateExternalServiceRequest {
+                name: None,
+                parameters: HashMap::new(),
+                docker_image: Some("gotempsh/postgres-walg:18-bookworm".to_string()),
+            },
+        )
+        .await
+        .expect_err("a cluster's image is not one container's");
+    match error {
+        ExternalServiceError::UpgradeRejected { id, reason } => {
+            assert_eq!(id, 7);
+            assert!(reason.contains("cluster"), "{reason}");
+            assert!(reason.contains("Nothing was changed"), "{reason}");
+        }
+        other => panic!("expected UpgradeRejected, got {other:?}"),
+    }
+}
+
 /// Review of #2555: an upgrade replaced the container and saved the image,
 /// but never attached the replacement to the overlay or published its new
 /// address, and it published a stopped service as running. A stopped
@@ -3660,7 +3698,7 @@ async fn an_upgraded_container_is_published_again_and_a_stopped_one_stays_stoppe
     let fake = temps_docker_capture::FakeDocker::start()
         .await
         .expect("start the fake Docker API");
-    // The engine's replacement, which it started.
+    // The engine's replacement, stopped again by the time it is inspected.
     fake.respond(
         temps_docker_capture::Method::GET,
         "/containers/postgres-postgres-test/json",
@@ -3669,7 +3707,7 @@ async fn an_upgraded_container_is_published_again_and_a_stopped_one_stays_stoppe
             "Id": "replacement",
             "Name": "/postgres-postgres-test",
             "Config": { "Image": "gotempsh/postgres-walg:18-bookworm" },
-            "State": { "Running": true, "Status": "running" }
+            "State": { "Running": false, "Status": "exited" }
         }),
     );
     fake.respond(
@@ -3730,5 +3768,116 @@ async fn an_upgraded_container_is_published_again_and_a_stopped_one_stays_stoppe
     assert!(
         calls.iter().any(|call| call.starts_with("GET /networks/")),
         "the replacement is attached to the overlay and published: {calls:?}"
+    );
+    let stopped = stopped.unwrap_or_default();
+    assert!(
+        calls[stopped..]
+            .iter()
+            .any(|call| call.starts_with("GET /containers/postgres-postgres-test/json")),
+        "whether it really stopped is checked after the stop: {calls:?}"
+    );
+}
+
+/// Review of #2555: an upgrade of a stopped service whose replacement could
+/// not be stopped again still reported the service stopped, while it ran.
+/// A replacement that is still running is recorded as running.
+#[tokio::test]
+async fn an_upgraded_container_that_keeps_running_is_not_reported_stopped() {
+    let fake = temps_docker_capture::FakeDocker::start()
+        .await
+        .expect("start the fake Docker API");
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/containers/postgres-postgres-test/json",
+        200,
+        serde_json::json!({
+            "Id": "replacement",
+            "Name": "/postgres-postgres-test",
+            "Config": { "Image": "gotempsh/postgres-walg:18-bookworm" },
+            "State": { "Running": true, "Status": "running" }
+        }),
+    );
+    // Its stop fails.
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/containers/json",
+        500,
+        serde_json::json!({ "message": "daemon is busy" }),
+    );
+    let mut service = encrypted_service_model(7, serde_json::json!({ "port": "5432" }));
+    service.status = "stopped".to_string();
+    // No readiness gate (it is not on this host's local gate), so the
+    // recorded status is exactly what was saved.
+    service.node_id = Some(3);
+    let db = Arc::new(config_save_db(&service).into_connection());
+    let manager = ExternalServiceManager::new(
+        db.clone(),
+        Arc::new(temps_core::EncryptionService::new_from_password(
+            "service-parameter-reveal-test",
+        )),
+        Arc::new(fake.docker()),
+        Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+    );
+    let instance = crate::externalsvc::postgres::PostgresService::new(
+        service.name.clone(),
+        Arc::new(fake.docker()),
+    );
+    let parameters: HashMap<String, JsonValue> = serde_json::from_value(serde_json::json!({
+        "port": "5432",
+        "docker_image": "gotempsh/postgres-walg:18-bookworm",
+    }))
+    .unwrap();
+
+    manager
+        .finish_image_upgrade(
+            &service,
+            &instance,
+            "gotempsh/postgres-walg:18-bookworm",
+            &parameters,
+            true,
+        )
+        .await
+        .expect("the container runs the new image");
+    drop(manager);
+
+    let log = Arc::try_unwrap(db)
+        .unwrap_or_else(|_| panic!("the connection is still shared"))
+        .into_transaction_log();
+    let saved = format!("{log:?}");
+    assert!(
+        saved.contains("UPDATE") && saved.contains("\"running\""),
+        "the running replacement was not recorded as running: {saved}"
+    );
+
+    // What counts as running: only Docker showing it stopped or gone is not.
+    let fake = temps_docker_capture::FakeDocker::start()
+        .await
+        .expect("start the fake Docker API");
+    for (name, status, state) in [
+        ("up", 200, serde_json::json!({ "Running": true })),
+        ("down", 200, serde_json::json!({ "Running": false })),
+        ("broken", 500, serde_json::json!({})),
+    ] {
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            &format!("/containers/{name}/json"),
+            status,
+            serde_json::json!({ "Id": name, "State": state, "message": "x" }),
+        );
+    }
+    let db =
+        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection());
+    let manager = ExternalServiceManager::new(
+        db.clone(),
+        Arc::new(temps_core::EncryptionService::new_from_password("x")),
+        Arc::new(fake.docker()),
+        Arc::new(temps_dns::DnsRegistry::new(db)),
+    );
+    assert!(manager.container_may_be_running("up").await);
+    assert!(!manager.container_may_be_running("down").await);
+    assert!(!manager.container_may_be_running("gone").await);
+    assert!(
+        manager.container_may_be_running("broken").await,
+        "a failed inspection proves nothing"
     );
 }

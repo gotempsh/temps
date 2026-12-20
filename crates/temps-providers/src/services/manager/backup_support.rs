@@ -582,11 +582,34 @@ impl ExternalServiceManager {
         active.health_metadata = Set(cleared);
         active.update(self.db.as_ref()).await?;
 
+        // A database on a worker publishes its port on that worker, behind a
+        // host stored as `localhost`: this process must not dial it (the
+        // loopback here is not the worker, and something else may listen
+        // there). Its agent runs the probe against the container it owns, as
+        // the health monitor does, and the outcome is recorded either way
+        // (#2555 review).
+        if let ServiceExecutionRoute::Remote(node_id) = service_execution_route(service.node_id) {
+            let outcome = self.probe_worker_postgres_wal(&service, node_id).await;
+            let service = self.get_service(service_id).await?;
+            let recorded = super::record_wal_outcome(
+                service.health_metadata.as_ref(),
+                &outcome,
+                chrono::Utc::now(),
+            )
+            .map_err(|error| ExternalServiceError::InternalError {
+                reason: format!("Failed to record the WAL health of service {service_id}: {error}"),
+            })?;
+            let mut active: external_services::ActiveModel = service.into();
+            active.health_metadata = Set(Some(recorded));
+            active.update(self.db.as_ref()).await?;
+            return Ok(());
+        }
+
         // Probe fresh against the new container. Best-effort, and only at
         // its own running container's published port (#2555 review).
         let service_config = self.get_service_config(service_id).await?;
         if let Err(error) = self
-            .verify_local_endpoint(
+            .verify_endpoint(
                 &service,
                 service_config.service_type,
                 &service_config.parameters,
@@ -651,6 +674,52 @@ mod tests {
     use chrono::Utc;
     use std::sync::Arc;
     use temps_entities::external_services;
+
+    /// Review of #2555: the WAL refresh after a worker service started
+    /// dialled the stored `localhost` port from this server with the
+    /// database's credentials, where something else may listen. A worker's
+    /// database is probed by its agent, as the health monitor does, and the
+    /// outcome is recorded either way.
+    #[tokio::test]
+    async fn a_worker_databases_wal_refresh_never_dials_this_hosts_port() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind a loopback port");
+        let port = listener.local_addr().expect("local address").port();
+        let mut service = encrypted_service_model(
+            7,
+            serde_json::json!({
+                "host": "localhost",
+                "port": port.to_string(),
+                "database": "postgres",
+                "username": "postgres",
+                "password": "service-admin-password",
+            }),
+        );
+        service.node_id = Some(3);
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([
+                // The row, then the snapshot cleared.
+                vec![service.clone()],
+                vec![service.clone()],
+                // The configuration the agent would be sent.
+                vec![service.clone()],
+                vec![service.clone()],
+            ])
+            // Node 3 is gone: the agent cannot be asked.
+            .append_query_results([Vec::<temps_entities::nodes::Model>::new()])
+            // The row again, and the outcome recorded.
+            .append_query_results([vec![service.clone()], vec![service]]);
+        let manager = control_plane_manager_with_db(Arc::new(db.into_connection()));
+
+        manager
+            .refresh_postgres_wal_health(7)
+            .await
+            .expect("the outcome is recorded");
+        let contacted =
+            tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept()).await;
+        assert!(contacted.is_err(), "this host's port was dialled");
+    }
 
     /// Minimal external_services model suitable for repoint tests. No config
     /// encryption needed: the fields read by `repoint_continuous_archive_source`

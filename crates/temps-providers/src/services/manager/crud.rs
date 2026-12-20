@@ -1118,8 +1118,11 @@ impl ExternalServiceManager {
         )
         .await?;
         // A stopped service stays stopped: a replacement the engine started
-        // is stopped again, and its status is not touched.
-        if was_stopped {
+        // is stopped again, and its status is not touched. Unless it really
+        // stopped: one that is still running (or cannot be shown not to be)
+        // is recorded as the running service it is, so it is never serving
+        // while reported stopped (#2555 review).
+        let was_stopped = if was_stopped {
             if let Err(error) = service_instance.stop().await {
                 warn!(
                     service_id,
@@ -1128,7 +1131,19 @@ impl ExternalServiceManager {
                     "Could not stop the upgraded container of a stopped service"
                 );
             }
-        }
+            let still_running = self.container_may_be_running(&container_name).await;
+            if still_running {
+                warn!(
+                    service_id,
+                    container = %container_name,
+                    "The upgraded container of a stopped service is still running; \
+                     recording the service as running"
+                );
+            }
+            !still_running
+        } else {
+            false
+        };
 
         // Update the service configuration in the database with the new Docker image
         let encrypted_config = self.encrypt_parameters(new_parameters)?;
@@ -1168,6 +1183,32 @@ impl ExternalServiceManager {
         }
 
         Ok(())
+    }
+
+    /// Whether container `container_name` may be running now: `false` only
+    /// when Docker shows it stopped or gone. A failed inspection proves
+    /// nothing, so it counts as running.
+    pub(super) async fn container_may_be_running(&self, container_name: &str) -> bool {
+        let Ok(docker) = self.require_docker() else {
+            return true;
+        };
+        match docker
+            .inspect_container(
+                container_name,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+        {
+            Ok(info) => info
+                .state
+                .as_ref()
+                .and_then(|state| state.running)
+                .unwrap_or(true),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => false,
+            Err(_) => true,
+        }
     }
 
     /// Refuse to record an image change of service `service_id` that its
@@ -1375,6 +1416,18 @@ impl ExternalServiceManager {
         // or stopping the service when that container would not see the
         // current one's data (#1415).
         if existing_params.get("docker_image") != previous_image.as_ref() {
+            // A cluster's image is not one container's: the standalone
+            // engine below would find none under the service's name and
+            // start an empty server beside its members. Refused as the
+            // upgrade endpoint refuses it, before anything is saved (#2555
+            // review).
+            if let Some(reason) = non_standalone_upgrade_refusal(&service) {
+                return Err(ExternalServiceError::UpgradeRejected {
+                    id: service_id,
+                    reason,
+                }
+                .into());
+            }
             // Checked (a string, an image the engine allows) and pulled
             // before saving or stopping anything: an image that cannot be
             // used must not leave the service stopped (#2555 review).

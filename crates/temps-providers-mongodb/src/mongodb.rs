@@ -547,23 +547,26 @@ impl MongodbService {
         &self,
         container_name: &str,
         config: &MongodbRuntimeConfig,
-    ) -> (Option<String>, Option<String>) {
-        let port_drift = super::port_util::container_host_port_drift(
+    ) -> Result<(Option<String>, Option<String>)> {
+        // A container that cannot be inspected is not one with no drift: an
+        // edited host port must not read as applied (#2555 review).
+        let port_drift = super::checked_host_port_drift(
             &self.docker,
+            &self.name,
             container_name,
             &[(MONGODB_CONTAINER_PORT, &config.port)],
         )
-        .await;
+        .await?;
         let env_drift = crate::env_overrides::container_drift(
             &self.docker,
             container_name,
             &config.env_overrides,
         )
         .await;
-        (
+        Ok((
             super::drift_reasons([env_drift, port_drift.clone()]),
             port_drift,
-        )
+        ))
     }
 
     /// Start an existing container; already running is fine.
@@ -2943,7 +2946,7 @@ impl ExternalService for MongodbService {
                 }
                 *self.config.write().await = Some(config);
             } else if let (Some(drift), port_drift) =
-                self.configuration_drift(&container_name, &config).await
+                self.configuration_drift(&container_name, &config).await?
             {
                 info!(
                     "MongoDB container {} has configuration drift ({}); recreating it (data volume preserved)",
@@ -3265,12 +3268,18 @@ impl ExternalService for MongodbService {
 
     async fn preview_runtime_env_vars(
         &self,
-        _config: ServiceConfig,
+        config: ServiceConfig,
         project_id: &str,
         environment: &str,
     ) -> Result<HashMap<String, String>> {
         let db_name = super::scoped_resource_name(project_id, environment);
-        // Preview: skip create_database so the UI doesn't provision DBs.
+        // Preview: skip create_database so the UI doesn't provision DBs, and
+        // read the stored configuration rather than an `init` that may touch
+        // the container (#2555 review).
+        if self.config.read().await.is_none() {
+            let stored = self.get_mongodb_config(config)?;
+            *self.config.write().await = Some(stored);
+        }
         self.build_runtime_env_vars(&db_name).await
     }
 

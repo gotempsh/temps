@@ -1174,23 +1174,31 @@ impl MariaDbService {
             let same_image = existing_image == config.docker_image;
             // Same image: changed environment overrides and an edited host
             // port call for a new container. Never for an imported,
-            // operator-owned one.
-            let (env_drift, port_drift) = match (same_image, &config.container_name) {
-                (true, None) => (
+            // operator-owned one. An edited port is looked for with a new
+            // image too: a recreate that left the original in place is that
+            // port not applied (#2555 review).
+            let port_drift = match &config.container_name {
+                None => {
+                    super::checked_host_port_drift(
+                        docker,
+                        &self.name,
+                        &container_name,
+                        &[(MARIADB_CONTAINER_PORT, &config.port)],
+                    )
+                    .await?
+                }
+                Some(_) => None,
+            };
+            let env_drift = match (same_image, &config.container_name) {
+                (true, None) => {
                     crate::env_overrides::container_drift(
                         docker,
                         &container_name,
                         &config.env_overrides,
                     )
-                    .await,
-                    super::port_util::container_host_port_drift(
-                        docker,
-                        &container_name,
-                        &[(MARIADB_CONTAINER_PORT, &config.port)],
-                    )
-                    .await,
-                ),
-                _ => (None, None),
+                    .await
+                }
+                _ => None,
             };
             if same_image {
                 let Some(drift) = super::drift_reasons([env_drift, port_drift.clone()]) else {
@@ -1263,7 +1271,14 @@ impl MariaDbService {
                 )
                 .await
             } else {
-                result
+                super::finish_image_recreate(
+                    docker,
+                    result,
+                    &self.name,
+                    &container_name,
+                    port_drift.as_deref(),
+                )
+                .await
             };
         }
 

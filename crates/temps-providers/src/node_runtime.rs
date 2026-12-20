@@ -21,9 +21,9 @@ use temps_service_protocol::{
     PostgresWalgCredentialsRequest, PostgresWalgCredentialsResult, PostgresWalgRestoreRequest,
     PostgresWalgRestoreResult, RecreateHook, RedisRdbBackupRequest, RedisRdbBackupResult,
     RedisRestoreRequest, RedisRestoreResult, RedisWalgBackupRequest, RedisWalgBackupResult,
-    RemoteServiceBackupRequest, RemoteServiceBackupResponse, RemoteServiceRestoreRequest,
-    RemoteServiceRestoreResponse, RemoteWalHealthResponse, ServiceConfig, ServiceType,
-    TargetWriteBoundary,
+    RemoteEndpointVerifyResponse, RemoteServiceBackupRequest, RemoteServiceBackupResponse,
+    RemoteServiceRestoreRequest, RemoteServiceRestoreResponse, RemoteWalHealthResponse,
+    ServiceConfig, ServiceType, TargetWriteBoundary, VerifiedPort,
 };
 
 use crate::externalsvc;
@@ -146,6 +146,28 @@ impl NodeServiceRuntime for ProvidersNodeRuntime {
         externalsvc::probe_service_health(config, docker, published_address)
             .await
             .map_err(engine_error)
+    }
+
+    async fn verify_service_endpoint(
+        &self,
+        config: ServiceConfig,
+        docker: Arc<Docker>,
+    ) -> Result<RemoteEndpointVerifyResponse, NodeServiceError> {
+        let verified = externalsvc::verify_service_endpoint_on_node(config, docker)
+            .await
+            .map_err(engine_error)?;
+        Ok(RemoteEndpointVerifyResponse {
+            container: verified.container,
+            container_id: verified.container_id,
+            ports: verified
+                .ports
+                .into_iter()
+                .map(|(container_port, host_port)| VerifiedPort {
+                    container_port,
+                    host_port,
+                })
+                .collect(),
+        })
     }
 
     async fn probe_postgres_wal(

@@ -237,12 +237,13 @@ impl PostgresService {
                 let drift = match config.container_name {
                     Some(_) => None,
                     None => {
-                        crate::externalsvc::port_util::container_host_port_drift(
+                        crate::externalsvc::checked_host_port_drift(
                             docker,
+                            &self.name,
                             &container_name,
                             &[(POSTGRES_CONTAINER_PORT, &config.port)],
                         )
-                        .await
+                        .await?
                     }
                 };
                 let Some(drift) = drift else {
@@ -304,15 +305,38 @@ impl PostgresService {
                 "Container {} exists with different image ({}), recreating it with {}",
                 container_name, existing_image, config.docker_image
             );
-            self.recreate_container_guarded(
+            // An edited host port in the same edit: a recreate that left the
+            // original in place is that port not applied (#2555 review).
+            let port_drift = match config.container_name {
+                Some(_) => None,
+                None => {
+                    crate::externalsvc::checked_host_port_drift(
+                        docker,
+                        &self.name,
+                        &container_name,
+                        &[(POSTGRES_CONTAINER_PORT, &config.port)],
+                    )
+                    .await?
+                }
+            };
+            let result = self
+                .recreate_container_guarded(
+                    docker,
+                    config,
+                    resource_limits,
+                    enable_archiving,
+                    "changing its image",
+                )
+                .await
+                .map(|_| ());
+            return crate::externalsvc::finish_image_recreate(
                 docker,
-                config,
-                resource_limits,
-                enable_archiving,
-                "changing its image",
+                result,
+                &self.name,
+                &container_name,
+                port_drift.as_deref(),
             )
-            .await?;
-            return Ok(());
+            .await;
         }
 
         info!("Pulling PostgreSQL image {}", config.docker_image);

@@ -492,7 +492,7 @@ impl ExternalServiceManager {
         // own running container, at the port it publishes now. A stopped
         // service, or one whose edited port was not applied, is refused
         // before anything is sent (#2555 review).
-        self.verify_local_endpoint(&service, service_type, &service_config.parameters)
+        self.verify_endpoint(&service, service_type, &service_config.parameters)
             .await?;
 
         if let Some((login, adopt_existing)) = project_login {
@@ -634,8 +634,7 @@ impl ExternalServiceManager {
                     ),
                 }
             })?;
-            self.verify_local_endpoint(&service, service_type, &value)
-                .await?;
+            self.verify_endpoint(&service, service_type, &value).await?;
         }
         engine
             .issue(
@@ -953,7 +952,7 @@ impl ExternalServiceManager {
         let service_config = ServiceConfig {
             name: service.name.clone(),
             service_type,
-            version: service.version,
+            version: service.version.clone(),
             parameters: serde_json::to_value(&parameters).map_err(|e| {
                 ExternalServiceError::InternalError {
                     reason: format!("Failed to serialize parameters: {}", e),
@@ -982,21 +981,19 @@ impl ExternalServiceManager {
                 });
         }
 
+        // A preview is configuration only: the engine is never `init`ed, so
+        // nothing creates, starts or replaces a container to show what a
+        // deployment would receive (#2555 review). An engine that reads the
+        // running service for it does so only at its own running container.
         let service_instance = self.create_service_instance_for_parameters(
             service.name.clone(),
             service_type,
             &parameters,
         )?;
-        service_instance
-            .init(service_config.clone())
-            .await
-            .map_err(|error| {
-                ExternalServiceError::from_engine(service_id_val, error, |e| {
-                    ExternalServiceError::InternalError {
-                        reason: format!("Failed to initialize service: {}", e),
-                    }
-                })
-            })?;
+        if service_instance.preview_reads_the_service() {
+            self.verify_endpoint(&service, service_type, &service_config.parameters)
+                .await?;
+        }
 
         service_instance
             .preview_runtime_env_vars(service_config, &project_scope, &environment_scope)
@@ -2478,6 +2475,134 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("plain http://"), "{message}");
+    }
+
+    fn preview_manager(
+        fake: &temps_docker_capture::FakeDocker,
+        db: sea_orm::MockDatabase,
+    ) -> ExternalServiceManager {
+        let db = Arc::new(db.into_connection());
+        ExternalServiceManager::new(
+            db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "service-parameter-reveal-test",
+            )),
+            Arc::new(fake.docker()),
+            Arc::new(temps_dns::DnsRegistry::new(db)),
+        )
+    }
+
+    fn preview_link(service_id: i32) -> project_services::Model {
+        project_services::Model {
+            id: 9,
+            project_id: 10,
+            service_id,
+            database_provisioning_mode: "project_environment".to_string(),
+            custom_database_name: None,
+            env_aliases: serde_json::json!({}),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// Review of #2555: previewing a project's environment ran the engine's
+    /// `init`, which created the service's container when it was missing.
+    /// A preview is configuration only: it shows the stored values and
+    /// touches no container.
+    #[tokio::test]
+    async fn a_preview_never_creates_or_starts_a_container() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let service = encrypted_service_model(
+            11,
+            serde_json::json!({
+                "host": "localhost",
+                "port": "5561",
+                "username": "app",
+                "password": "s3cret",
+                "database": "orders",
+            }),
+        );
+        let manager = preview_manager(
+            &fake,
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![service.clone()], vec![service]])
+                .append_query_results([Vec::<
+                    temps_entities::project_postgres_login_settings::Model,
+                >::new()]),
+        );
+
+        let environment = manager
+            .preview_service_environment_variables(11, &preview_link(11), "shop", "production")
+            .await
+            .expect("the stored configuration is enough");
+        assert_eq!(
+            environment.get("POSTGRES_PASSWORD").map(String::as_str),
+            Some("s3cret")
+        );
+        assert!(
+            fake.calls().is_empty(),
+            "a preview reached Docker: {:?}",
+            fake.calls()
+        );
+    }
+
+    /// A preview that reads the running service (Redis's database number)
+    /// is refused for a service that is not running where it is stored,
+    /// and sends its password nowhere.
+    #[tokio::test]
+    async fn a_preview_that_reads_the_service_only_reads_its_own_running_container() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind a loopback port");
+        let port = listener.local_addr().expect("local address").port();
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let mut service = encrypted_service_model(
+            12,
+            serde_json::json!({
+                "host": "localhost",
+                "port": port.to_string(),
+                "password": "redis-password",
+            }),
+        );
+        service.service_type = "redis".to_string();
+        let container =
+            crate::externalsvc::RedisService::new(service.name.clone(), Arc::new(fake.docker()))
+                .get_docker_container_name();
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            &format!("/containers/{container}/json"),
+            200,
+            serde_json::json!({
+                "Id": container,
+                "State": { "Running": false },
+                "NetworkSettings": { "Ports": {} },
+            }),
+        );
+        let manager = preview_manager(
+            &fake,
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![service.clone()], vec![service]]),
+        );
+
+        let error = manager
+            .preview_service_environment_variables(12, &preview_link(12), "shop", "production")
+            .await
+            .expect_err("a stopped service is not read");
+        assert!(error.to_string().contains("not running"), "{error}");
+        assert!(
+            fake.calls()
+                .iter()
+                .all(|call| call.to_string().starts_with("GET ")),
+            "a preview changed a container: {:?}",
+            fake.calls()
+        );
+        let contacted =
+            tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept()).await;
+        assert!(contacted.is_err(), "the stored port was connected to");
     }
 
     #[tokio::test]

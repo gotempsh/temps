@@ -203,31 +203,22 @@ pub fn host_port_drift(
 }
 
 /// Inspect `container_name` and report its [`host_port_drift`] against
-/// `desired`. `None` when the container cannot be inspected: an unknown state
-/// must not trigger a recreate.
+/// `desired`. An inspection that failed is an error, never "no drift": an
+/// unknown state must neither trigger a recreate nor pass for a container
+/// bound where the service is stored (#2555 review); see
+/// [`super::checked_host_port_drift`].
 pub async fn container_host_port_drift(
     docker: &Docker,
     container_name: &str,
     desired: &[(&str, &str)],
-) -> Option<String> {
-    let info = match docker
+) -> Result<Option<String>, bollard::errors::Error> {
+    let info = docker
         .inspect_container(
             container_name,
             None::<bollard::query_parameters::InspectContainerOptions>,
         )
-        .await
-    {
-        Ok(info) => info,
-        Err(error) => {
-            tracing::warn!(
-                "Could not inspect container {} for host port drift, keeping it as is: {}",
-                container_name,
-                error
-            );
-            return None;
-        }
-    };
-    host_port_drift(info.host_config.as_ref(), desired)
+        .await?;
+    Ok(host_port_drift(info.host_config.as_ref(), desired))
 }
 
 #[cfg(test)]

@@ -430,7 +430,7 @@ pub enum ServiceHealthProbeError {
 impl OwnedContainerTargetError {
     pub(crate) fn into_engine_error(self, service: &str) -> EngineError {
         match self {
-            Self::InvalidPort => EngineError::failed(service, self.to_string()),
+            Self::InvalidPort { .. } => EngineError::failed(service, self.to_string()),
             Self::Endpoint(error) => error,
         }
     }
@@ -438,8 +438,8 @@ impl OwnedContainerTargetError {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum OwnedContainerTargetError {
-    #[error("managed service port is missing or is not a valid TCP port")]
-    InvalidPort,
+    #[error("managed service parameter '{parameter}' is missing or is not a valid TCP port")]
+    InvalidPort { parameter: &'static str },
     /// The service's own container is not running, or does not publish the
     /// stored port right now ([`verified_endpoint`]).
     #[error(transparent)]
@@ -813,10 +813,14 @@ pub async fn provision_runtime_environment(
     resolve_runtime_target(&mut config, published_address)?;
     let instance = runtime_instance(&name, service_type, &config.parameters, docker.clone())?;
 
+    // An imported service is the container it was imported from, and no
+    // other: nothing is adopted or renamed for it, and its recorded name is
+    // kept (#2555 review).
+    let imported = recorded_container_name(&config).is_some();
     let legacy_name = instance.get_name();
     let canonical_name = instance.get_docker_container_name();
-    let canonical_exists = runtime_container_exists(&docker, &canonical_name).await?;
-    let legacy_exists = if legacy_name == canonical_name {
+    let canonical_exists = !imported && runtime_container_exists(&docker, &canonical_name).await?;
+    let legacy_exists = if imported || legacy_name == canonical_name {
         false
     } else {
         runtime_container_exists(&docker, &legacy_name).await?
@@ -907,7 +911,9 @@ pub async fn preview_runtime_environment(
 ) -> std::result::Result<HashMap<String, String>, RuntimeProvisioningError> {
     resolve_runtime_target(&mut config, published_address)?;
     let instance = runtime_instance(&name, service_type, &config.parameters, docker.clone())?;
-    let container = instance.get_docker_container_name();
+    let container = recorded_container_name(&config)
+        .map(str::to_string)
+        .unwrap_or_else(|| instance.get_docker_container_name());
     if !runtime_container_exists(&docker, &container).await? {
         return Err(RuntimeProvisioningError::NoContainer {
             service: name,
@@ -920,14 +926,34 @@ pub async fn preview_runtime_environment(
         .map_err(|error| {
             RuntimeProvisioningError::Provider(error.into_engine_error(&config.name))
         })?;
-    instance
-        .init(config.clone())
-        .await
-        .map_err(RuntimeProvisioningError::Provider)?;
+    // Configuration only: no `init`, so nothing touches the container.
     instance
         .preview_runtime_env_vars(config, project_slug, environment_slug)
         .await
         .map_err(RuntimeProvisioningError::Provider)
+}
+
+/// Confirm, on the node that runs it, that the service `config` describes is
+/// its own container there: running, and publishing every port its
+/// credentials are sent to on the host port `config` stores
+/// ([`verified_service_endpoint`]). Connects to nothing. The control plane
+/// asks this before it connects to a service on a worker directly (the data
+/// browser, `pg_stat_statements`), so a worker service is held to the same
+/// check as a local one (#2555 review).
+pub async fn verify_service_endpoint_on_node(
+    config: ServiceConfig,
+    docker: Arc<bollard::Docker>,
+) -> std::result::Result<VerifiedEndpoint, RuntimeProvisioningError> {
+    validate_runtime_target(&config)?;
+    let instance = runtime_instance(
+        &config.name,
+        config.service_type,
+        &config.parameters,
+        docker.clone(),
+    )?;
+    verified_service_endpoint(&config, instance.as_ref(), &docker)
+        .await
+        .map_err(|error| RuntimeProvisioningError::Provider(error.into_engine_error(&config.name)))
 }
 
 /// Revoke the credentials [`provision_runtime_environment`] minted for one
@@ -969,11 +995,11 @@ pub async fn revoke_runtime_environment(
                 .map_err(|e| RuntimeProvisioningError::Provider(e.into()))?;
             match selection.backend {
                 ManagedS3BackendKind::Rustfs => {
-                    Box::new(RustfsService::new(name.clone(), docker, encryption))
+                    Box::new(RustfsService::new(name.clone(), docker.clone(), encryption))
                 }
                 ManagedS3BackendKind::Garage => Box::new(GarageService::new(
                     name.clone(),
-                    docker,
+                    docker.clone(),
                     encryption,
                     service_type,
                 )),
@@ -982,7 +1008,9 @@ pub async fn revoke_runtime_environment(
                 }
             }
         }
-        ServiceType::Rustfs => Box::new(RustfsService::new(name.clone(), docker, encryption)),
+        ServiceType::Rustfs => {
+            Box::new(RustfsService::new(name.clone(), docker.clone(), encryption))
+        }
         ServiceType::Mariadb
         | ServiceType::Mongodb
         | ServiceType::Postgres
@@ -992,6 +1020,13 @@ pub async fn revoke_runtime_environment(
             return Err(unsupported("the service is not managed S3 storage"));
         }
     };
+    // Revocation authenticates with the service's admin credentials: only
+    // at its own running container, at every port they are sent to (#2555
+    // review). A key that cannot be reached is not reported revoked.
+    let instance = runtime_instance(&name, service_type, &config.parameters, docker.clone())?;
+    validate_owned_container_port(&config, instance.as_ref(), &docker)
+        .await
+        .map_err(|error| RuntimeProvisioningError::Provider(error.into_engine_error(&name)))?;
     backend
         .revoke_access_key(&config, project_slug, environment_slug)
         .await
@@ -1129,57 +1164,78 @@ async fn validate_owned_container_port(
     instance: &dyn ExternalService,
     docker: &bollard::Docker,
 ) -> std::result::Result<(), OwnedContainerTargetError> {
-    verified_service_endpoint(config, instance, docker).await
+    verified_service_endpoint(config, instance, docker)
+        .await
+        .map(|_| ())
 }
 
-/// The check every credentialed connection to a managed service makes first,
-/// on a worker and on the control plane alike: the service's own container
-/// (the recorded `container_name`, else the engine's names for it) is
-/// running and publishes the engine's port on the host port `config` is
-/// stored with, right now ([`verified_endpoint`]). Anything it cannot
-/// confirm is an error, and nothing is connected to (#2555 review).
-pub(crate) async fn verified_service_endpoint(
-    config: &ServiceConfig,
-    instance: &dyn ExternalService,
-    docker: &bollard::Docker,
-) -> std::result::Result<(), OwnedContainerTargetError> {
-    let stored_port = config
+/// The container an imported service was imported from, as recorded in its
+/// `container_name`; `None` for a service Temps created.
+fn recorded_container_name(config: &ServiceConfig) -> Option<&str> {
+    config
         .parameters
-        .get("port")
+        .get("container_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+/// The host port `config` stores under `parameter`, as a number or numeric
+/// text; `None` when it is missing, zero or not a TCP port.
+fn stored_host_port(config: &ServiceConfig, parameter: &str) -> Option<u16> {
+    config
+        .parameters
+        .get(parameter)
         .and_then(|value| {
             value
                 .as_u64()
                 .and_then(|port| u16::try_from(port).ok())
-                .or_else(|| value.as_str().and_then(|port| port.parse::<u16>().ok()))
+                .or_else(|| {
+                    value
+                        .as_str()
+                        .and_then(|port| port.trim().parse::<u16>().ok())
+                })
         })
         .filter(|port| *port > 0)
-        .ok_or(OwnedContainerTargetError::InvalidPort)?;
+}
 
-    let mut candidates = Vec::new();
-    if let Some(container_name) = config
-        .parameters
-        .get("container_name")
-        .and_then(serde_json::Value::as_str)
-        .filter(|name| !name.is_empty())
-    {
-        candidates.push(container_name.to_string());
+/// The check every credentialed connection to a managed service makes first,
+/// on a worker and on the control plane alike: the service's own container
+/// is running and publishes every port its credentials are sent to
+/// ([`ExternalService::credentialed_ports`]) on the host port `config` stores
+/// for it, right now ([`verified_endpoint`]). An imported service's own
+/// container is the recorded `container_name` and no other; a service Temps
+/// created is the engine's names for it. Anything it cannot confirm is an
+/// error, and nothing is connected to (#2555 review).
+pub(crate) async fn verified_service_endpoint(
+    config: &ServiceConfig,
+    instance: &dyn ExternalService,
+    docker: &bollard::Docker,
+) -> std::result::Result<VerifiedEndpoint, OwnedContainerTargetError> {
+    let mut ports = Vec::new();
+    for (container_port, parameter) in instance.credentialed_ports() {
+        let host_port = stored_host_port(config, parameter)
+            .ok_or(OwnedContainerTargetError::InvalidPort { parameter })?;
+        ports.push((container_port, host_port));
     }
-    for candidate in [instance.get_docker_container_name(), instance.get_name()] {
-        if !candidates.contains(&candidate) {
-            candidates.push(candidate);
+
+    let imported = recorded_container_name(config);
+    let mut managed = Vec::new();
+    let container = match imported {
+        Some(name) => EndpointContainer::Imported(name),
+        None => {
+            for candidate in [instance.get_docker_container_name(), instance.get_name()] {
+                if !managed.contains(&candidate) {
+                    managed.push(candidate);
+                }
+            }
+            EndpointContainer::Managed(&managed)
         }
-    }
+    };
 
-    verified_endpoint(
-        docker,
-        &config.name,
-        &candidates,
-        &instance.get_docker_internal_port(),
-        stored_port,
-    )
-    .await
-    .map(|_| ())
-    .map_err(OwnedContainerTargetError::Endpoint)
+    verified_endpoint(docker, &config.name, container, &ports)
+        .await
+        .map_err(OwnedContainerTargetError::Endpoint)
 }
 
 #[cfg(test)]
@@ -1399,5 +1455,164 @@ mod verified_endpoint_tests {
             "{result:?}"
         );
         assert_never_contacted(&listener).await;
+    }
+
+    /// Review of #2555: an imported service's recorded container was
+    /// missing, and the check fell back to a container with the name Temps
+    /// would have derived, which published the stored port. The imported
+    /// container is the only one its credentials go to.
+    #[tokio::test]
+    async fn an_imported_service_is_only_its_recorded_container() {
+        let (listener, port) = stranger().await;
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        container(&fake, "postgres-orders", true, port, Some(port));
+        let mut config = postgres_config(port);
+        config.parameters["container_name"] = serde_json::json!("imported-orders-db");
+
+        let result = provision_runtime_environment(
+            "orders".to_string(),
+            ServiceType::Postgres,
+            config,
+            "shop",
+            "production",
+            Arc::new(fake.docker()),
+            None,
+            None,
+        )
+        .await;
+        let Err(RuntimeProvisioningError::Provider(EngineError::EndpointNotVerified {
+            reason,
+            ..
+        })) = &result
+        else {
+            panic!("expected EndpointNotVerified, got {result:?}");
+        };
+        assert!(reason.contains("imported from does not exist"), "{reason}");
+        assert!(
+            !fake
+                .calls()
+                .iter()
+                .any(|call| call.to_string().contains("/rename")),
+            "nothing is adopted for an imported service: {:?}",
+            fake.calls()
+        );
+
+        let instance = PostgresService::new("orders".to_string(), Arc::new(fake.docker()));
+        let mut config = postgres_config(port);
+        config.parameters["container_name"] = serde_json::json!("imported-orders-db");
+        let refused = verified_service_endpoint(&config, &instance, &fake.docker())
+            .await
+            .expect_err("the derived container is not the imported one");
+        assert!(
+            refused.to_string().contains("imported from does not exist"),
+            "{refused}"
+        );
+        assert_never_contacted(&listener).await;
+    }
+
+    fn garage_config(s3_port: u16, admin_port: u16) -> ServiceConfig {
+        ServiceConfig {
+            name: "media".to_string(),
+            service_type: ServiceType::S3,
+            version: None,
+            parameters: serde_json::json!({
+                "backend": "garage",
+                "host": "localhost",
+                "port": s3_port.to_string(),
+                "admin_port": admin_port.to_string(),
+                "access_key": "GK0123456789abcdef01234567",
+                "secret_key": "s".repeat(64),
+                "admin_token": "admin-token-value",
+                "rpc_secret": "r".repeat(64),
+                "region": "us-east-1",
+                "buckets": ["uploads"],
+            }),
+        }
+    }
+
+    fn garage_container(
+        fake: &temps_docker_capture::FakeDocker,
+        name: &str,
+        s3_port: u16,
+        admin_port: u16,
+    ) {
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            &format!("/containers/{name}/json"),
+            200,
+            serde_json::json!({
+                "Id": "garage-container-id",
+                "Name": format!("/{name}"),
+                "State": { "Running": true, "Status": "running" },
+                "NetworkSettings": { "Ports": {
+                    "3900/tcp": [{ "HostIp": "127.0.0.1", "HostPort": s3_port.to_string() }],
+                    "3903/tcp": [{ "HostIp": "127.0.0.1", "HostPort": admin_port.to_string() }]
+                } },
+            }),
+        );
+    }
+
+    /// Review of #2555: a Garage key was revoked with the admin token at the
+    /// stored admin port, which nothing checked: only the S3 port was. Every
+    /// port the token is sent to must be the container's own.
+    #[tokio::test]
+    async fn a_garage_key_is_never_revoked_at_an_admin_port_the_container_does_not_publish() {
+        let (listener, admin_port) = stranger().await;
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let config = garage_config(39000, admin_port);
+        let name = runtime_instance(
+            "media",
+            ServiceType::S3,
+            &config.parameters,
+            Arc::new(fake.docker()),
+        )
+        .expect("a Garage engine")
+        .get_docker_container_name();
+        // The S3 port is its own; the admin port is published elsewhere.
+        garage_container(&fake, &name, 39000, admin_port.wrapping_add(1));
+
+        let result = revoke_runtime_environment(
+            "media".to_string(),
+            ServiceType::S3,
+            config.clone(),
+            "shop",
+            "production",
+            Arc::new(fake.docker()),
+        )
+        .await;
+        let Err(RuntimeProvisioningError::Provider(EngineError::EndpointNotVerified {
+            reason,
+            ..
+        })) = &result
+        else {
+            panic!("expected EndpointNotVerified, got {result:?}");
+        };
+        assert!(
+            reason.contains(&format!("host port {admin_port} for 3903/tcp")),
+            "{reason}"
+        );
+        assert_never_contacted(&listener).await;
+
+        // Both ports where they are stored: the node confirms the endpoint,
+        // naming the container it saw.
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        garage_container(&fake, &name, 39000, admin_port);
+        let verified = verify_service_endpoint_on_node(config, Arc::new(fake.docker()))
+            .await
+            .expect("its own container on both ports");
+        assert_eq!(verified.container_id, "garage-container-id");
+        assert_eq!(
+            verified.ports,
+            vec![
+                ("3900".to_string(), 39000),
+                ("3903".to_string(), admin_port)
+            ]
+        );
     }
 }

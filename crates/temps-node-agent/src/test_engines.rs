@@ -193,6 +193,14 @@ impl NodeServiceRuntime for StubRuntime {
         Err(not_available("probe"))
     }
 
+    async fn verify_service_endpoint(
+        &self,
+        _config: ServiceConfig,
+        _docker: Arc<Docker>,
+    ) -> Result<temps_service_protocol::RemoteEndpointVerifyResponse, NodeServiceError> {
+        Err(not_available("verify endpoint"))
+    }
+
     async fn probe_postgres_wal(
         &self,
         _config: ServiceConfig,

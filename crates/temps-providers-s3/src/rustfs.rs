@@ -261,26 +261,26 @@ fn rustfs_drift_reason(
 /// trigger a recreate.
 async fn rustfs_container_drift(
     docker: &Docker,
+    service_name: &str,
     container_name: &str,
     config: &RustfsConfig,
-) -> Option<String> {
-    let info = match docker
+) -> Result<Option<String>> {
+    // A container that cannot be inspected is not one with no drift: an
+    // edited host port must not read as applied (#2555 review).
+    let info = docker
         .inspect_container(
             container_name,
             None::<bollard::query_parameters::InspectContainerOptions>,
         )
         .await
-    {
-        Ok(info) => info,
-        Err(error) => {
-            tracing::warn!(
-                "Could not inspect RustFS container {} for config drift, keeping it as is: {}",
+        .map_err(|error| {
+            super::host_port_unconfirmed(
+                service_name,
                 container_name,
-                error
-            );
-            return None;
-        }
-    };
+                &rustfs_desired_ports(config),
+                &error,
+            )
+        })?;
     let actual_env = info
         .config
         .as_ref()
@@ -293,14 +293,14 @@ async fn rustfs_container_drift(
             .and_then(|labels| labels.get(&crate::env_overrides::label_key()))
             .map(String::as_str),
     );
-    rustfs_drift_reason(
+    Ok(rustfs_drift_reason(
         info.host_config.as_ref(),
         &actual_env,
         &rustfs_container_env(config),
         &applied_override_names,
         &config.env_overrides,
         &rustfs_desired_ports(config),
-    )
+    ))
 }
 
 /// Each container port RustFS publishes, with the host port `config` now
@@ -913,7 +913,9 @@ impl RustfsService {
             // Check if container is running with same image and the creation-time
             // settings Temps now requires - if so, we're good
             if existing_image == config.docker_image && is_running {
-                let drift = rustfs_container_drift(docker, &container_name, config).await;
+                let drift =
+                    rustfs_container_drift(docker, &self.instance_name(), &container_name, config)
+                        .await?;
                 if drift.is_none() {
                     info!(
                         "Container {} already exists and is running with same image",
@@ -964,18 +966,17 @@ impl RustfsService {
             };
             // An edited host port is not optional: the service is stored
             // with it, so a recreate that leaves the container on the old
-            // one is an error, never success (#2454). Observed before the
-            // recreate, as the other engines do.
-            let port_drift = if same_image {
-                super::port_util::container_host_port_drift(
-                    docker,
-                    &container_name,
-                    &rustfs_desired_ports(config),
-                )
-                .await
-            } else {
-                None
-            };
+            // one is an error, never success (#2454), with a new image too
+            // (#2555 review). Observed before the recreate, as the other
+            // engines do; a container that cannot be inspected is not
+            // replaced.
+            let port_drift = super::checked_host_port_drift(
+                docker,
+                &self.instance_name(),
+                &container_name,
+                &rustfs_desired_ports(config),
+            )
+            .await?;
             let result = self
                 .recreate_container_guarded(docker, config, resource_limits, operation)
                 .await;
@@ -4163,7 +4164,8 @@ mod tests {
                 &container,
                 &[(RUSTFS_API_CONTAINER_PORT, &port.to_string())],
             )
-            .await,
+            .await
+            .expect("inspect the original"),
             None,
             "still bound to its previous port {port}"
         );

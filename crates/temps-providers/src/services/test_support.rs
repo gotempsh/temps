@@ -290,7 +290,7 @@ pub(super) fn cluster_member(ordinal: i32, role: &str, status: &str) -> service_
     }
 }
 
-pub(super) fn encrypted_service_model(
+pub(crate) fn encrypted_service_model(
     id: i32,
     parameters: serde_json::Value,
 ) -> external_services::Model {

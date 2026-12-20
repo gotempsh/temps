@@ -782,12 +782,13 @@ echo '[restore] complete'"#;
                 // Same image: an edited host port still calls for a new
                 // container, so the service answers on the port it reports
                 // (#2454).
-                let drift = super::port_util::container_host_port_drift(
+                let drift = super::checked_host_port_drift(
                     docker,
+                    &self.name,
                     &container_name,
                     &[(MINIO_API_CONTAINER_PORT, &config.port)],
                 )
-                .await;
+                .await?;
                 let Some(drift) = drift else {
                     info!(
                         "Container {} already exists with same image",
@@ -841,9 +842,26 @@ echo '[restore] complete'"#;
                 "Container {} already exists with different image (current: {}, requested: {}), recreating it",
                 container_name, existing_image, config.docker_image
             );
-            self.recreate_container_guarded(docker, config, resource_limits, kind)
-                .await?;
-            return Ok(());
+            // An edited host port in the same edit: a recreate that left the
+            // original in place is that port not applied (#2555 review).
+            let port_drift = super::checked_host_port_drift(
+                docker,
+                &self.name,
+                &container_name,
+                &[(MINIO_API_CONTAINER_PORT, &config.port)],
+            )
+            .await?;
+            let result = self
+                .recreate_container_guarded(docker, config, resource_limits, kind)
+                .await;
+            return super::finish_image_recreate(
+                docker,
+                result,
+                &self.name,
+                &container_name,
+                port_drift.as_deref(),
+            )
+            .await;
         }
 
         self.create_fresh_container(docker, config, resource_limits, kind)

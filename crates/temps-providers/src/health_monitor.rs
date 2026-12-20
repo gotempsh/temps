@@ -1451,7 +1451,7 @@ impl ExternalServiceHealthMonitor {
         // Only at its own running container's published port (#2555 review).
         if let Err(e) = self
             .manager
-            .verify_local_endpoint(
+            .verify_endpoint(
                 service,
                 service_config.service_type,
                 &service_config.parameters,

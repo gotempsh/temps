@@ -16,6 +16,7 @@ mod cluster_restore;
 mod cluster_superuser;
 mod crud;
 mod endpoint;
+pub(crate) use endpoint::EndpointCheck;
 mod env_overrides;
 mod env_vars;
 mod health;

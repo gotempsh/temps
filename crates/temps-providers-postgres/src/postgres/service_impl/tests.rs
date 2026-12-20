@@ -147,7 +147,10 @@ async fn test_port_change_after_creation() {
     };
 
     let docker = Arc::new(Docker::connect_with_local_defaults().unwrap());
-    let service = PostgresService::new("test-port-change".to_string(), docker);
+    // A name of its own per run: a container an interrupted run left behind
+    // publishes another port, and starting it again on the edited one is
+    // refused, which is not what this test is about.
+    let service = PostgresService::new(format!("test-port-change-{initial_port}"), docker);
 
     let config1 = ServiceConfig {
         name: "test-postgres".to_string(),
@@ -167,7 +170,10 @@ async fn test_port_change_after_creation() {
 
     // Initialize service
     let result = service.init(config1.clone()).await;
-    assert!(result.is_ok(), "Service initialization failed");
+    if result.is_err() {
+        let _ = service.remove().await;
+    }
+    assert!(result.is_ok(), "Service initialization failed: {result:?}");
 
     // Verify initial port is set
     let local_addr = service.get_local_address(config1.clone()).unwrap();
@@ -201,8 +207,8 @@ async fn test_port_change_after_creation() {
         "New port should be {new_port_str}, got '{new_local_addr}'"
     );
 
-    // Cleanup
-    let _ = service.cleanup().await;
+    // Remove the container and volume it created.
+    let _ = service.remove().await;
 }
 
 #[test]

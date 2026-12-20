@@ -1229,7 +1229,7 @@ impl ExternalServiceManager {
 
         // The probe authenticates with the service's credentials: only at
         // its own running container's published port (#2555 review).
-        self.verify_local_endpoint(service, service_type, &service_config.parameters)
+        self.verify_endpoint(service, service_type, &service_config.parameters)
             .await?;
         let service_instance = self.create_service_instance_for_parameter_value(
             service.name.clone(),

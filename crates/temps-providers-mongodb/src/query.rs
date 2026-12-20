@@ -227,7 +227,10 @@ impl MongoDBSource {
     /// a source is pinned, instead of depending on how a string was formatted
     /// three modules away.
     pub async fn new_scoped(url: &str, database: Option<&str>) -> Result<Self> {
-        debug!("Creating MongoDB source for URL: {}", url);
+        debug!(
+            "Creating MongoDB source for URL: {}",
+            temps_providers_core::query::redact_url_credentials(url)
+        );
 
         let mut client_options = ClientOptions::parse(url).await.map_err(|e| {
             error!("Failed to parse MongoDB URL: {}", e);

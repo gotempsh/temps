@@ -39,31 +39,93 @@ pub(crate) fn dials_this_host(parameters: &serde_json::Value) -> bool {
             .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
 }
 
+/// What [`ExternalServiceManager::verify_endpoint`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EndpointCheck {
+    /// The service's own container (on this host, or on `node_id`'s worker
+    /// as its agent confirmed) is running and publishes these ports. Two
+    /// checks that return the same value saw the same container bound the
+    /// same way.
+    Verified {
+        node_id: Option<i32>,
+        container_id: String,
+        ports: Vec<(String, u16)>,
+    },
+    /// Not a container Temps runs: a cluster (reached through its own
+    /// topology) or a service stored with a host other than the node's
+    /// loopback.
+    NotAContainer,
+}
+
 impl ExternalServiceManager {
     /// Confirm that `service`, stored with `parameters`, is its own running
-    /// container publishing the stored host port, before connecting to it
-    /// with its credentials. Fails with
+    /// container publishing every port its credentials are sent to on the
+    /// host port stored for it, before connecting to it with those
+    /// credentials. Fails with
     /// [`crate::externalsvc::EngineError::EndpointNotVerified`] otherwise,
     /// and the caller connects to nothing.
     ///
-    /// A service on a worker is checked by that worker's agent (the probe and
-    /// provisioning run there); a cluster's members are reached through its
-    /// own topology; a service stored with a host other than this one is not
-    /// a container here. None of those is checked here.
-    pub(crate) async fn verify_local_endpoint(
+    /// A service on this host is inspected here. A service on a worker is
+    /// confirmed by that worker's agent (`/agent/services/verify-endpoint`),
+    /// which runs the same check against its own Docker; an agent that
+    /// cannot be reached, refuses, or predates the check is a refusal, never
+    /// a pass. A cluster's members are reached through its own topology, and
+    /// a service stored with a host other than the node's loopback is not a
+    /// container Temps runs; neither is checked.
+    pub(crate) async fn verify_endpoint(
         &self,
         service: &external_services::Model,
         service_type: ServiceType,
         parameters: &serde_json::Value,
-    ) -> Result<(), ExternalServiceError> {
-        if service.topology == "cluster"
-            || matches!(
-                service_execution_route(service.node_id),
-                ServiceExecutionRoute::Remote(_)
-            )
-            || !dials_this_host(parameters)
-        {
-            return Ok(());
+    ) -> Result<EndpointCheck, ExternalServiceError> {
+        if service.topology == "cluster" || !dials_this_host(parameters) {
+            return Ok(EndpointCheck::NotAContainer);
+        }
+        let config = ServiceConfig {
+            name: service.name.clone(),
+            service_type,
+            version: service.version.clone(),
+            parameters: parameters.clone(),
+        };
+        let refused = |container: String, reason: String| ExternalServiceError::Engine {
+            service_id: Some(service.id),
+            source: Box::new(crate::externalsvc::EngineError::EndpointNotVerified {
+                service: service.name.clone(),
+                container,
+                reason,
+            }),
+        };
+        if let ServiceExecutionRoute::Remote(node_id) = service_execution_route(service.node_id) {
+            let client = self.get_remote_client(node_id).await.map_err(|error| {
+                refused(
+                    service.name.clone(),
+                    format!("the agent of node {node_id} that runs it cannot be reached: {error}"),
+                )
+            })?;
+            let node = client.node_name().to_string();
+            let verified = client
+                .verify_endpoint(crate::remote_service_client::RemoteEndpointVerifyRequest {
+                    service_config: config,
+                })
+                .await
+                .map_err(|error| {
+                    refused(
+                        service.name.clone(),
+                        format!(
+                            "the agent of node '{node}' that runs it did not confirm its \
+                             container and ports: {error}"
+                        ),
+                    )
+                })?;
+            return Ok(EndpointCheck::Verified {
+                node_id: Some(node_id),
+                container_id: verified.container_id,
+                ports: verified
+                    .ports
+                    .into_iter()
+                    .map(|port| (port.container_port, port.host_port))
+                    .collect(),
+            });
         }
         let docker = self.require_docker()?;
         let instance = self.create_service_instance_for_parameter_value(
@@ -71,18 +133,18 @@ impl ExternalServiceManager {
             service_type,
             parameters,
         )?;
-        let config = ServiceConfig {
-            name: service.name.clone(),
-            service_type,
-            version: service.version.clone(),
-            parameters: parameters.clone(),
-        };
-        crate::externalsvc::verified_service_endpoint(&config, instance.as_ref(), &docker)
-            .await
-            .map_err(|error| ExternalServiceError::Engine {
-                service_id: Some(service.id),
-                source: Box::new(error.into_engine_error(&service.name)),
-            })
+        let verified =
+            crate::externalsvc::verified_service_endpoint(&config, instance.as_ref(), &docker)
+                .await
+                .map_err(|error| ExternalServiceError::Engine {
+                    service_id: Some(service.id),
+                    source: Box::new(error.into_engine_error(&service.name)),
+                })?;
+        Ok(EndpointCheck::Verified {
+            node_id: None,
+            container_id: verified.container_id,
+            ports: verified.ports,
+        })
     }
 }
 
@@ -183,40 +245,59 @@ mod tests {
         assert_never_contacted(&listener).await;
     }
 
-    /// What this host cannot check is left to whoever can: a worker's
-    /// agent, a cluster's topology, a host that is not this one.
+    /// A cluster is reached through its own topology and a service stored
+    /// with another host is no container of ours: neither is checked. A
+    /// service on a worker is confirmed by its agent, and one whose agent
+    /// cannot be asked is refused, never passed (#2555 review).
     #[tokio::test]
-    async fn only_a_standalone_service_on_this_host_is_checked_here() {
+    async fn a_service_is_checked_where_it_runs_and_refused_when_it_cannot_be() {
         let fake = temps_docker_capture::FakeDocker::start()
             .await
             .expect("start the fake Docker API");
         let manager = manager_over(
             &fake,
-            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres),
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([Vec::<temps_entities::nodes::Model>::new()]),
         );
         let local = serde_json::json!({ "host": "localhost", "port": "5432" });
-        let mut on_worker = postgres_on(5432);
-        on_worker.node_id = Some(3);
         let mut cluster = postgres_on(5432);
         cluster.topology = "cluster".to_string();
         for (service, parameters) in [
-            (&on_worker, &local),
             (&cluster, &local),
             (
                 &postgres_on(5432),
                 &serde_json::json!({ "host": "db.example.com", "port": "5432" }),
             ),
         ] {
-            manager
-                .verify_local_endpoint(service, ServiceType::Postgres, parameters)
-                .await
-                .expect("not checked on this host");
+            assert_eq!(
+                manager
+                    .verify_endpoint(service, ServiceType::Postgres, parameters)
+                    .await
+                    .expect("not a container to check"),
+                EndpointCheck::NotAContainer
+            );
         }
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+
+        // On a worker whose agent cannot be asked: refused, and nothing on
+        // this host is inspected in its place.
+        let mut on_worker = postgres_on(5432);
+        on_worker.node_id = Some(3);
+        let error = manager
+            .verify_endpoint(&on_worker, ServiceType::Postgres, &local)
+            .await
+            .expect_err("unconfirmed on its worker");
+        assert!(
+            matches!(&error, ExternalServiceError::Engine { source, .. }
+                if matches!(source.as_ref(), crate::externalsvc::EngineError::EndpointNotVerified { reason, .. }
+                    if reason.contains("agent of node 3"))),
+            "{error:?}"
+        );
         assert!(fake.calls().is_empty(), "{:?}", fake.calls());
 
         // A standalone service here with no container is refused.
         let error = manager
-            .verify_local_endpoint(&postgres_on(5432), ServiceType::Postgres, &local)
+            .verify_endpoint(&postgres_on(5432), ServiceType::Postgres, &local)
             .await
             .expect_err("no container to connect to");
         assert!(error.to_string().contains("no container"), "{error}");

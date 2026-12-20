@@ -648,12 +648,13 @@ impl RedisService {
                             &config.env_overrides,
                         )
                         .await,
-                        super::port_util::container_host_port_drift(
+                        super::checked_host_port_drift(
                             docker,
+                            &self.instance_name(),
                             &container_name,
                             &[(REDIS_CONTAINER_PORT, &config.port)],
                         )
-                        .await,
+                        .await?,
                     ),
                 };
                 let Some(drift) = super::drift_reasons([env_drift, port_drift.clone()]) else {
@@ -715,15 +716,37 @@ impl RedisService {
                 "Container {} already exists with different image (current: {}, requested: {}), recreating it",
                 container_name, existing_image, config.docker_image
             );
-            self.recreate_container_guarded(
+            // An edited host port in the same edit: a recreate that left the
+            // original in place is that port not applied (#2555 review).
+            let port_drift = match config.container_name {
+                Some(_) => None,
+                None => {
+                    super::checked_host_port_drift(
+                        docker,
+                        &self.instance_name(),
+                        &container_name,
+                        &[(REDIS_CONTAINER_PORT, &config.port)],
+                    )
+                    .await?
+                }
+            };
+            let result = self
+                .recreate_container_guarded(
+                    docker,
+                    config,
+                    password,
+                    resource_limits,
+                    "changing its image",
+                )
+                .await;
+            return super::finish_image_recreate(
                 docker,
-                config,
-                password,
-                resource_limits,
-                "changing its image",
+                result,
+                &self.instance_name(),
+                &container_name,
+                port_drift.as_deref(),
             )
-            .await?;
-            return Ok(());
+            .await;
         }
 
         self.create_fresh_container(docker, config, password, resource_limits)
@@ -2414,6 +2437,29 @@ impl ExternalService for RedisService {
         }
 
         Ok(inferred_params)
+    }
+
+    /// Which database a project was given lives in the server, so the
+    /// preview reads it there: only from the service's own running
+    /// container ([`ExternalService::preview_reads_the_service`]).
+    fn preview_reads_the_service(&self) -> bool {
+        true
+    }
+
+    async fn preview_runtime_env_vars(
+        &self,
+        config: ServiceConfig,
+        project_id: &str,
+        environment: &str,
+    ) -> Result<HashMap<String, String>> {
+        // The stored configuration, never an `init` that may create or
+        // replace the container (#2555 review).
+        if self.config.read().await.is_none() {
+            let stored = self.get_redis_config(config.clone())?;
+            *self.config.write().await = Some(stored);
+        }
+        self.get_runtime_env_vars(config, project_id, environment)
+            .await
     }
 
     fn get_local_address(&self, service_config: ServiceConfig) -> Result<String> {
