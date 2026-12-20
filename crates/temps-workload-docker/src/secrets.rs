@@ -961,8 +961,10 @@ mod tests {
             )
             .await;
         let image = format!("{repo}:latest");
+        // Kept as a result until the source container and the image are
+        // removed: a panic here would leave them behind.
         let owner = match committed {
-            Ok(_) => Some(image_owner(&docker, &image).await.expect("resolved owner")),
+            Ok(_) => Some(image_owner(&docker, &image).await),
             Err(e) => {
                 println!("commit failed: {e}");
                 None
@@ -985,6 +987,10 @@ mod tests {
                 None,
             )
             .await;
+        let owner = owner.map(|resolved| match resolved {
+            Ok(owner) => owner,
+            Err(e) => panic!("resolve the image's owner: {e}"),
+        });
         // busybox: nobody:x:65534:65534
         assert_eq!(owner, Some((65534, 65534)));
         // The helper container is gone.
@@ -1154,59 +1160,79 @@ mod tests {
             )
             .await
             .expect("create image builder");
-        docker
-            .start_container(
-                &source,
-                None::<bollard::query_parameters::StartContainerOptions>,
-            )
-            .await
-            .expect("start image builder");
-        let built = match docker
-            .wait_container(
-                &source,
-                None::<bollard::query_parameters::WaitContainerOptions>,
-            )
-            .next()
-            .await
-        {
-            Some(Ok(done)) => done.status_code,
-            Some(Err(bollard::errors::Error::DockerContainerWaitError { code, .. })) => code,
-            other => panic!("waiting for the image builder failed: {other:?}"),
-        };
-        if built != 0 {
-            let _ = docker
-                .remove_container(&source, Some(helper_remove_options()))
-                .await;
-            println!("could not add a user with uid {uid} to {base} (exit {built}), skipping");
-            return;
+        // From here every failure is kept as an error until the builder
+        // container, and later the committed image, are removed: a panic
+        // before then would leave them behind.
+        let built: Result<i64, String> = async {
+            docker
+                .start_container(
+                    &source,
+                    None::<bollard::query_parameters::StartContainerOptions>,
+                )
+                .await
+                .map_err(|e| format!("start image builder: {e}"))?;
+            match docker
+                .wait_container(
+                    &source,
+                    None::<bollard::query_parameters::WaitContainerOptions>,
+                )
+                .next()
+                .await
+            {
+                Some(Ok(done)) => Ok(done.status_code),
+                Some(Err(bollard::errors::Error::DockerContainerWaitError { code, .. })) => {
+                    Ok(code)
+                }
+                other => Err(format!("waiting for the image builder failed: {other:?}")),
+            }
         }
-        let committed = docker
-            .commit_container(
-                bollard::query_parameters::CommitContainerOptionsBuilder::default()
-                    .container(&source)
-                    .repo(&repo)
-                    .tag("latest")
-                    .changes("USER app")
-                    .build(),
-                bollard::models::ContainerConfig::default(),
-            )
-            .await;
+        .await;
+        let committed = match built {
+            Ok(0) => Some(
+                docker
+                    .commit_container(
+                        bollard::query_parameters::CommitContainerOptionsBuilder::default()
+                            .container(&source)
+                            .repo(&repo)
+                            .tag("latest")
+                            .changes("USER app")
+                            .build(),
+                        bollard::models::ContainerConfig::default(),
+                    )
+                    .await,
+            ),
+            _ => None,
+        };
         let _ = docker
             .remove_container(&source, Some(helper_remove_options()))
             .await;
-        committed.expect("commit the image with a named user");
+        match built {
+            Ok(0) => {}
+            Ok(code) => {
+                println!("could not add a user with uid {uid} to {base} (exit {code}), skipping");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        }
+        if let Some(Err(e)) = committed {
+            panic!("commit the image with a named user: {e}");
+        }
 
-        let outcome = async {
-            let owner = image_owner(&docker, &image).await.expect("resolved owner");
+        let outcome: Result<_, String> = async {
+            let owner = image_owner(&docker, &image)
+                .await
+                .map_err(|e| format!("resolve the image's owner: {e}"))?;
             let dir = root.path().join("app-production-1");
             let files = HashMap::from([("API_TOKEN".to_string(), "tok-7f3a9c".to_string())]);
-            write_secrets_to_host_dir(&dir, &files, Some(owner)).expect("write secrets");
-            let dir_mode = fs::metadata(&dir).expect("dir").permissions().mode() & 0o777;
-            let file_mode = fs::metadata(dir.join("API_TOKEN"))
-                .expect("file")
-                .permissions()
-                .mode()
-                & 0o777;
+            write_secrets_to_host_dir(&dir, &files, Some(owner))
+                .map_err(|e| format!("write secrets: {e}"))?;
+            let mode = |path: &std::path::Path| {
+                fs::metadata(path)
+                    .map(|meta| meta.permissions().mode() & 0o777)
+                    .map_err(|e| format!("metadata of {}: {e}", path.display()))
+            };
+            let dir_mode = mode(&dir)?;
+            let file_mode = mode(&dir.join("API_TOKEN"))?;
             let read = run_to_exit(
                 &docker,
                 &format!("temps-secret-read-{suffix}"),
@@ -1215,8 +1241,8 @@ mod tests {
                 vec![secrets_bind(&dir)],
             )
             .await
-            .expect("run the reader");
-            (owner, dir_mode, file_mode, read)
+            .map_err(|e| format!("run the reader: {e}"))?;
+            Ok((owner, dir_mode, file_mode, read))
         }
         .await;
         let _ = docker
@@ -1227,7 +1253,10 @@ mod tests {
             )
             .await;
 
-        let (owner, dir_mode, file_mode, (code, output)) = outcome;
+        let (owner, dir_mode, file_mode, (code, output)) = match outcome {
+            Ok(outcome) => outcome,
+            Err(e) => panic!("{e}"),
+        };
         assert_eq!(owner, (uid, gid), "the named user's uid and gid");
         assert_eq!(dir_mode, 0o700, "owner-only directory, not the fallback");
         assert_eq!(file_mode, 0o400, "owner-only file, not the fallback");
