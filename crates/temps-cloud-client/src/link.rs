@@ -212,6 +212,35 @@ enum StatePersistence {
 )]
 pub struct SubmissionScopeBusy;
 
+/// Why [`CloudLink::submission_scope_for_credential`] would not open a scope.
+#[derive(Debug, thiserror::Error)]
+pub enum CredentialScopeRefused {
+    #[error(transparent)]
+    Busy(#[from] SubmissionScopeBusy),
+    /// Not linked, or a disconnect is under way.
+    #[error(
+        "this instance is not linked to Temps Cloud (or is disconnecting), so no \
+         submission scope was opened for the credential issued at {expected}"
+    )]
+    NotLinked { expected: String },
+    /// The link holds another credential than the one the work was approved
+    /// for: it was disconnected and enrolled again in the meantime.
+    #[error(
+        "the Temps Cloud link now holds the credential issued at {current}, not the one \
+         issued at {expected} this work was approved for, so no submission scope was \
+         opened"
+    )]
+    CredentialChanged { expected: String, current: String },
+}
+
+/// A credential as an error message names it: when it was issued, never the
+/// secret.
+fn describe_issued_at(issued_at: Option<chrono::DateTime<chrono::Utc>>) -> String {
+    issued_at
+        .map(|at| at.to_rfc3339())
+        .unwrap_or_else(|| "an unrecorded time".to_string())
+}
+
 /// What a successful [`CloudLink::enroll`] actually did to this instance's link.
 ///
 /// # Why this exists
@@ -1970,6 +1999,51 @@ impl CloudLink {
     /// [`SubmissionScopeBusy`] rather than silently sharing one. Closing it is
     /// `drop`.
     pub fn submission_scope(&self) -> Result<SubmissionScope<'_>, SubmissionScopeBusy> {
+        self.open_scope_at(self.generation.load(Ordering::SeqCst))
+    }
+
+    /// [`Self::submission_scope`] for work approved for one credential (a bulk
+    /// activation job): opened only while the link still holds the credential
+    /// issued at `approved_issued_at`.
+    ///
+    /// The credential and the generation the scope is bound to are read under
+    /// one hold of the state lock. Every enrollment and disconnect replaces the
+    /// credential and bumps the generation while holding that lock for
+    /// writing, so the pair is consistent: a scope opened here belongs to the
+    /// approved credential, and any later change refuses its flush with
+    /// [`FlushOutcome::LinkChanged`]. Without the binding, a scope opened
+    /// after a disconnect and an enrollment for another organization would
+    /// capture the new generation and send the old job's batches there.
+    pub fn submission_scope_for_credential(
+        &self,
+        approved_issued_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<SubmissionScope<'_>, CredentialScopeRefused> {
+        let state = self.state.read().unwrap_or_else(|p| p.into_inner());
+        let Some(current) = state.as_ref().filter(|state| state.is_linked()) else {
+            return Err(CredentialScopeRefused::NotLinked {
+                expected: describe_issued_at(approved_issued_at),
+            });
+        };
+        if self.is_disconnecting() {
+            return Err(CredentialScopeRefused::NotLinked {
+                expected: describe_issued_at(approved_issued_at),
+            });
+        }
+        let current_issued_at = current
+            .credential_issued_at
+            .map(|issued_at| chrono::SubsecRound::trunc_subsecs(issued_at, 6));
+        if current_issued_at != approved_issued_at {
+            return Err(CredentialScopeRefused::CredentialChanged {
+                expected: describe_issued_at(approved_issued_at),
+                current: describe_issued_at(current_issued_at),
+            });
+        }
+        // Lock order is state -> scoped submission, as in enroll and
+        // disconnect, which clear an open scope while holding the state lock.
+        Ok(self.open_scope_at(self.generation.load(Ordering::SeqCst))?)
+    }
+
+    fn open_scope_at(&self, generation: u64) -> Result<SubmissionScope<'_>, SubmissionScopeBusy> {
         let mut guard = self
             .scoped_submission
             .lock()
@@ -1977,9 +2051,7 @@ impl CloudLink {
         if guard.is_some() {
             return Err(SubmissionScopeBusy);
         }
-        *guard = Some(ScopedSubmission::new(
-            self.generation.load(Ordering::SeqCst),
-        ));
+        *guard = Some(ScopedSubmission::new(generation));
         Ok(SubmissionScope { link: self })
     }
 
@@ -4881,6 +4953,63 @@ mod consent_reprojection_tests {
                 FlushOutcome::LinkChanged { .. } | FlushOutcome::NotLinked
             ),
             "{outcome:?}"
+        );
+        assert!(stub.accepted().is_empty());
+        assert!(other.accepted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_scope_for_an_approved_credential_is_refused_once_the_link_moved_to_another() {
+        // A bulk activation job checks its credential, then awaits (the
+        // cancellation flag, the policy read) before its backfill opens a
+        // scope. A disconnect and an enrollment for another organization in
+        // between must not hand the job a scope under the new credential.
+        let stub = Stub::default();
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        let approved = link.credential_issued_at();
+        assert!(
+            approved.is_some(),
+            "an enrolled link records its credential"
+        );
+        drop(
+            link.submission_scope_for_credential(approved)
+                .expect("the approved credential opens a scope"),
+        );
+
+        link.disconnect().expect("disconnect");
+        assert!(matches!(
+            link.submission_scope_for_credential(approved),
+            Err(CredentialScopeRefused::NotLinked { .. })
+        ));
+
+        let other = Stub::default();
+        let Some(other_backend) = serve(other.clone()).await else {
+            return;
+        };
+        link.configure(
+            crate::BackendUrl::loopback_development(&other_backend)
+                .expect("other stub backend URL must be accepted"),
+        )
+        .expect("an unlinked instance may change backend");
+        link.enroll("other-org-code")
+            .await
+            .expect("enroll at the other backend");
+
+        let refused = link.submission_scope_for_credential(approved);
+        assert!(
+            matches!(
+                refused,
+                Err(CredentialScopeRefused::CredentialChanged { .. })
+            ),
+            "{:?}",
+            refused.err()
+        );
+        // The new credential opens one; nothing was offered to either backend.
+        drop(
+            link.submission_scope_for_credential(link.credential_issued_at())
+                .expect("the current credential opens a scope"),
         );
         assert!(stub.accepted().is_empty());
         assert!(other.accepted().is_empty());

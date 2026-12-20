@@ -45,8 +45,8 @@ use temps_core::{AuditLogger, DBDateTime};
 use temps_geo::{GeoIpService, IpAddressService, MockGeoIpService};
 use temps_otel::services::cloud_backfill::{
     backfill_cloud_telemetry_window, estimate_backfill, AppliedBackfillPolicies,
-    CloudBackfillCursor, CloudBackfillReport, CloudBackfillSource, CloudBackfillWindowFailure,
-    DEFAULT_BATCH_SIZE,
+    BackfillDestination, CloudBackfillCursor, CloudBackfillReport, CloudBackfillSource,
+    CloudBackfillWindowFailure, DEFAULT_BATCH_SIZE,
 };
 use temps_otel::services::cloud_backfill_audit::{
     record_backfill_audit, CloudTelemetryBackfillAudit,
@@ -151,6 +151,21 @@ pub fn run(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
     rt.block_on(run_async(args))
 }
 
+/// The server's own data directory with the server's database: its key
+/// decrypts the Cloud link.
+fn backfill_data_dir(
+    args: &CloudTelemetryBackfillArgs,
+    database: &crate::database_url_source::ResolvedDatabaseUrl,
+) -> anyhow::Result<std::path::PathBuf> {
+    Ok(match args.data_dir.clone() {
+        Some(dir) => dir,
+        None => match crate::server_secrets::service_data_dir(database)? {
+            Some(dir) => dir,
+            None => resolve_data_dir(None)?,
+        },
+    })
+}
+
 async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
     print_header();
 
@@ -160,15 +175,7 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
         crate::database_url_source::UrlDiscovery::InstalledService,
     )?;
     database.announce_discovery();
-    // The server's own data directory with the server's database: its key
-    // decrypts the Cloud link.
-    let data_dir = match args.data_dir.clone() {
-        Some(dir) => dir,
-        None => match crate::server_secrets::service_data_dir(&database)? {
-            Some(dir) => dir,
-            None => resolve_data_dir(None)?,
-        },
-    };
+    let data_dir = backfill_data_dir(&args, &database)?;
     let database_url = database.url();
 
     let bootstrap_stateless = temps_config::bootstrap_stateless_requested()?;
@@ -337,6 +344,7 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
         let report = match backfill_cloud_telemetry_window(
             &source,
             &link,
+            BackfillDestination::CurrentLink,
             // Re-read before every batch, so a consent change made while the
             // backfill runs applies from the next batch.
             &policies,

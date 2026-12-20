@@ -656,25 +656,28 @@ impl CloudBulkActivationService {
                 ),
             );
         }
-        let earlier = earlier
+        // Only the most recent qualifying run of each project matters, so the
+        // database returns exactly that one (`DISTINCT ON`): the read is
+        // bounded by the number of projects asked about, not by how many
+        // activation attempts they have ever had.
+        let latest: std::collections::HashMap<i32, BulkJobProject> = earlier
             .filter(
                 sea_orm::Condition::any()
                     .add(job_projects::Column::Status.eq(BulkJobProjectStatus::Done))
                     .add(job_projects::Column::ResumeStartTime.is_not_null()),
             )
+            .distinct_on([job_projects::Column::ProjectId])
+            .order_by_asc(job_projects::Column::ProjectId)
             .order_by_desc(job_projects::Column::Id)
             .all(self.db.as_ref())
             .await
             .map_err(|source| CloudBulkActivationError::Store {
                 operation: "read the resume cursors of earlier runs",
                 source,
-            })?;
-
-        let mut latest: std::collections::HashMap<i32, &BulkJobProject> =
-            std::collections::HashMap::new();
-        for row in &earlier {
-            latest.entry(row.project_id).or_insert(row);
-        }
+            })?
+            .into_iter()
+            .map(|row| (row.project_id, row))
+            .collect();
         Ok(wanted
             .iter()
             .filter_map(|(project_id, window_from)| {
@@ -1365,7 +1368,6 @@ fn clamp_to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-/// A resume point as an operator reads it in an error message.
 /// Whether `job` was approved for the credential issued at `current`.
 ///
 /// Jobs record the credential they were approved for. Older rows, from before
@@ -1388,6 +1390,7 @@ fn describe_credential(issued_at: Option<DBDateTime>) -> String {
     }
 }
 
+/// A resume point as an operator reads it in an error message.
 fn describe_resume_point(cursor: &CloudBackfillCursor) -> String {
     match cursor.last_start_time {
         Some(start_time) => format!("the span after {}", start_time.to_rfc3339()),
@@ -1454,6 +1457,44 @@ mod tests {
             cancel_requested_at: None,
             abort_reason: None,
         }
+    }
+
+    #[tokio::test]
+    async fn resume_points_read_one_row_per_project_not_every_earlier_run() {
+        // The estimate and the enqueue both ask for resume points. Reading
+        // every earlier run and keeping the newest in memory made that cost
+        // grow with a project's whole activation history; the database now
+        // returns only the newest qualifying run of each project.
+        use sea_orm::MockDatabase;
+        let mut unfinished = project_row(BulkJobProjectStatus::Failed);
+        unfinished.resume_start_time = Some(unfinished.window_from + chrono::Duration::hours(1));
+        unfinished.resume_row_id = Some(41);
+        let window_from = unfinished.window_from;
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![unfinished]])
+                .into_connection(),
+        );
+        let service = CloudBulkActivationService::new(db.clone(), None);
+
+        let points = service
+            .resume_points(&[(7, window_from), (8, window_from)])
+            .await
+            .expect("resume points");
+        assert_eq!(points.len(), 1, "only project 7 has an unfinished run");
+        assert_eq!(points[&7].last_row_id, Some(41));
+
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("sole test database owner")
+            .into_transaction_log();
+        let sql = format!("{log:?}");
+        assert_eq!(log.len(), 1, "{sql}");
+        assert!(sql.contains("DISTINCT ON"), "one row per project: {sql}");
+        assert!(
+            sql.contains(r#"ORDER BY \"cloud_telemetry_bulk_job_projects\".\"project_id\" ASC, \"cloud_telemetry_bulk_job_projects\".\"id\" DESC"#),
+            "the newest run of each project is the one kept: {sql}"
+        );
     }
 
     #[test]

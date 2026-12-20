@@ -39,7 +39,9 @@ use std::time::Duration;
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, FromQueryResult, Statement, Value,
 };
-use temps_cloud_client::{CloudLink, FlushOutcome, ScopedOfferCheck, SubmissionScope};
+use temps_cloud_client::{
+    CloudLink, CredentialScopeRefused, FlushOutcome, ScopedOfferCheck, SubmissionScope,
+};
 use temps_core::DBDateTime;
 use temps_entities::cloud_telemetry_fidelity::CloudTelemetryFidelity;
 use tracing::debug;
@@ -169,6 +171,18 @@ pub enum CloudBackfillError {
         spans: usize,
         resume_from: String,
     },
+}
+
+/// Which Temps Cloud credential a backfill's batches may leave under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackfillDestination {
+    /// Whatever the link holds when the window starts: the operator's own
+    /// offline backfill, run against the link it was configured with.
+    CurrentLink,
+    /// Only the credential issued at this time: work approved for one
+    /// destination (a bulk activation job). A window started after the link
+    /// was disconnected and enrolled again sends nothing.
+    ApprovedCredential(Option<DBDateTime>),
 }
 
 /// Where a backfill reads a project's Cloud telemetry policy from.
@@ -600,6 +614,7 @@ pub async fn project_example_span(
 pub async fn backfill_cloud_telemetry_window(
     source: &CloudBackfillSource,
     link: &CloudLink,
+    destination: BackfillDestination,
     policies: &dyn BackfillPolicySource,
     project_id: i32,
     from: DBDateTime,
@@ -639,12 +654,40 @@ pub async fn backfill_cloud_telemetry_window(
     // traffic it never read, and its drain-complete test could never settle on
     // a busy instance. The scope is held for the whole window and released when
     // this function returns, however it returns.
-    let scope = or_stop!(link.submission_scope().map_err(|error| {
-        CloudBackfillError::SubmissionScopeBusy {
-            project_id,
-            reason: error.to_string(),
+    //
+    // A job's scope is bound to the credential the job was approved for, read
+    // together with the link generation it captures: the job's own check of
+    // the link happens before awaits (the cancellation flag, the policy read
+    // above) during which the instance could be disconnected and enrolled for
+    // another organization.
+    let scope = match destination {
+        BackfillDestination::CurrentLink => or_stop!(link.submission_scope().map_err(|error| {
+            CloudBackfillError::SubmissionScopeBusy {
+                project_id,
+                reason: error.to_string(),
+            }
+        })),
+        BackfillDestination::ApprovedCredential(issued_at) => {
+            or_stop!(link
+                .submission_scope_for_credential(issued_at)
+                .map_err(|error| match error {
+                    CredentialScopeRefused::Busy(busy) => {
+                        CloudBackfillError::SubmissionScopeBusy {
+                            project_id,
+                            reason: busy.to_string(),
+                        }
+                    }
+                    CredentialScopeRefused::NotLinked { .. }
+                    | CredentialScopeRefused::CredentialChanged { .. } => {
+                        CloudBackfillError::LinkChanged {
+                            project_id,
+                            spans: 0,
+                            resume_from: resume_point(&report.final_cursor),
+                        }
+                    }
+                }))
         }
-    }));
+    };
 
     let batch_size = batch_size.clamp(1, MAX_BATCH_SIZE);
 
@@ -1297,9 +1340,16 @@ mod tests {
     /// A link with a persisted, enrolled credential and telemetry export on —
     /// the only state in which a backfill is meaningful.
     fn linked_cloud() -> (tempfile::TempDir, Arc<CloudLink>) {
+        linked_cloud_with_credential_issued_at(None)
+    }
+
+    fn linked_cloud_with_credential_issued_at(
+        credential_issued_at: Option<DBDateTime>,
+    ) -> (tempfile::TempDir, Arc<CloudLink>) {
         let directory = tempfile::tempdir().expect("temp dir");
         let state_path = directory.path().join("cloud-link/state.json");
         let mut state = temps_cloud_client::EnrollmentState::new("https://cloud.test/");
+        state.credential_issued_at = credential_issued_at;
         state.token = Some("instance-token".to_string());
         state.tenant_id = Some(uuid::Uuid::new_v4());
         state.account_email = Some("owner@example.com".to_string());
@@ -1638,6 +1688,7 @@ mod tests {
         let error = backfill_cloud_telemetry_window(
             &source,
             &link,
+            BackfillDestination::CurrentLink,
             &CloudTelemetryPolicy::metered(),
             7,
             now - chrono::Duration::days(1),
@@ -2018,6 +2069,7 @@ mod tests {
         let failure = backfill_cloud_telemetry_window(
             &source,
             &link,
+            BackfillDestination::CurrentLink,
             &policies,
             7,
             start - chrono::Duration::minutes(1),
@@ -2095,6 +2147,7 @@ mod tests {
         let report = backfill_cloud_telemetry_window(
             &source,
             &link,
+            BackfillDestination::CurrentLink,
             &policies,
             7,
             start - chrono::Duration::minutes(1),
@@ -2150,6 +2203,7 @@ mod tests {
         let failure = backfill_cloud_telemetry_window(
             &source,
             &link,
+            BackfillDestination::CurrentLink,
             &policies,
             7,
             start - chrono::Duration::minutes(1),
@@ -2196,6 +2250,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_window_approved_for_another_credential_opens_no_scope_and_sends_nothing() {
+        // A bulk activation job approved for one credential, whose window
+        // starts after the instance was disconnected and enrolled again: the
+        // scope is refused, the error is `LinkChanged` (which aborts the whole
+        // job), and the cursor it reports is where the window started.
+        let issued_at = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 6);
+        let (_directory, link) = linked_cloud_with_credential_issued_at(Some(issued_at));
+        let approved_earlier = issued_at - chrono::Duration::hours(1);
+
+        let source =
+            CloudBackfillSource::Timescale(Arc::new(sea_orm::DatabaseConnection::Disconnected));
+        let now = chrono::Utc::now();
+        let start = CloudBackfillCursor {
+            last_start_time: Some(now - chrono::Duration::hours(3)),
+            last_row_id: Some(11),
+            last_span_id: None,
+        };
+        let failure = backfill_cloud_telemetry_window(
+            &source,
+            &link,
+            BackfillDestination::ApprovedCredential(Some(approved_earlier)),
+            &CloudTelemetryPolicy::queryable(std::iter::empty()),
+            7,
+            now - chrono::Duration::days(1),
+            now,
+            DEFAULT_BATCH_SIZE,
+            start.clone(),
+            None,
+            |_| {},
+        )
+        .await
+        .expect_err("the link holds another credential");
+
+        assert!(
+            matches!(
+                failure.error,
+                CloudBackfillError::LinkChanged {
+                    project_id: 7,
+                    spans: 0,
+                    ..
+                }
+            ),
+            "{}",
+            failure.error
+        );
+        assert_eq!(failure.progress.final_cursor, start);
+        assert_eq!(failure.progress.batches, 0);
+        // Nothing is left holding the scope either.
+        drop(link.submission_scope().expect("no scope was left open"));
+
+        // The credential it was approved for still opens one.
+        let held = link
+            .submission_scope_for_credential(Some(issued_at))
+            .expect("the approved credential opens a scope");
+        drop(held);
+    }
+
+    #[tokio::test]
     async fn a_second_backfill_is_refused_while_one_holds_the_submission_scope() {
         // Submission concurrency is 1 globally (ADR-041 §3b), so the second
         // caller is told what is in the way rather than silently sharing a
@@ -2209,6 +2321,7 @@ mod tests {
         let error = backfill_cloud_telemetry_window(
             &source,
             &link,
+            BackfillDestination::CurrentLink,
             &CloudTelemetryPolicy::queryable(std::iter::empty()),
             7,
             now - chrono::Duration::days(1),

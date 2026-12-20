@@ -64,7 +64,8 @@ use temps_entities::cloud_telemetry_write_mode::CloudTelemetryWriteMode;
 use uuid::Uuid;
 
 use crate::services::cloud_backfill::{
-    backfill_cloud_telemetry_window, CloudBackfillError, CloudBackfillSource, DEFAULT_BATCH_SIZE,
+    backfill_cloud_telemetry_window, BackfillDestination, CloudBackfillError, CloudBackfillSource,
+    DEFAULT_BATCH_SIZE,
 };
 use crate::services::cloud_backfill_progress::CloudBackfillProgressService;
 use crate::services::cloud_bulk_activation::{
@@ -766,6 +767,13 @@ impl CloudBulkActivationWorker {
             if *shutdown.borrow() {
                 return ProjectOutcome::Interrupted;
             }
+            // Read before the check below and carried into the window, which
+            // opens its submission scope only while the link still holds this
+            // credential: the awaits between here and the scope (the
+            // cancellation flag, the window's policy read) are long enough for
+            // a disconnect and an enrollment for another organization.
+            let destination =
+                BackfillDestination::ApprovedCredential(approved_credential(approved, &self.link));
             if let Some(reason) = no_longer_approved(&self.link, approved) {
                 return ProjectOutcome::Abort(reason);
             }
@@ -784,6 +792,7 @@ impl CloudBulkActivationWorker {
             let report = match backfill_cloud_telemetry_window(
                 self.source.as_ref(),
                 self.link.as_ref(),
+                destination,
                 // Re-read before every batch: a consent change made while this
                 // job runs applies from the next batch.
                 self.policies.as_ref(),

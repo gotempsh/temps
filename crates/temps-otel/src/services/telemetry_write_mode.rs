@@ -813,9 +813,12 @@ impl TelemetryWriteModeService {
     /// write modes) so that a refusal leaves nothing written.
     ///
     /// Every gate a later step would apply is checked first, against the
-    /// fidelity the request leaves the project at. Before, the fidelity and
-    /// allowlist were committed and only then could the write-mode gate
-    /// refuse, so a `409` still changed what may leave the instance.
+    /// fidelity the request leaves the project at, including the live link a
+    /// switch to Cloud-primary needs (checked while the write-mode barrier is
+    /// held, so a disconnect cannot start reverting in between). The writes
+    /// then commit in one transaction. Before, the fidelity and allowlist were
+    /// committed first, and a live link found disconnecting by the write-mode
+    /// step refused the request with them already changed.
     pub async fn update_settings(
         &self,
         project_id: i32,
@@ -846,20 +849,86 @@ impl TelemetryWriteModeService {
             )?;
         }
 
-        // Fidelity first. Raising it is what makes a Cloud-primary write mode
-        // reachable in the same request; lowering it while the mode is already
-        // `cloud` is refused by `set_fidelity` before it writes.
-        if update.fidelity.is_some() || update.attribute_allowlist.is_some() {
-            self.set_fidelity_locked(project_id, fidelity_after, update.attribute_allowlist)
-                .await?;
+        // The fidelity step's own refusals, before anything is written.
+        // Raising fidelity is what makes a Cloud-primary write mode reachable
+        // in the same request; lowering it while the mode is already `cloud`
+        // is refused.
+        let fidelity_change = update.fidelity.is_some() || update.attribute_allowlist.is_some();
+        if fidelity_change {
+            self.check_fidelity_change(&row, fidelity_after).await?;
         }
-        if let Some(write_mode) = update.write_mode {
-            self.set_write_mode_locked(project_id, write_mode, link, CredentialPin::Current)
+
+        // Held from the live-link check to the commit; see
+        // `set_write_mode_locked`.
+        let barrier = match update.write_mode {
+            Some(write_mode) if write_mode.is_cloud_primary() => {
+                let guard = self.cloud_primary_barrier.read().await;
+                self.check_live_link(
+                    project_id,
+                    &row.slug,
+                    fidelity_after,
+                    CredentialPin::Current,
+                )?;
+                Some(guard)
+            }
+            _ => None,
+        };
+
+        let span_mode_change = update
+            .write_mode
+            .filter(|mode| *mode != row.cloud_telemetry_write_mode);
+        let analytics_mode_change = update
+            .analytics_write_mode
+            .filter(|mode| *mode != row.cloud_analytics_write_mode);
+        if fidelity_change || span_mode_change.is_some() || analytics_mode_change.is_some() {
+            let txn = self
+                .db
+                .begin()
+                .await
+                .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
+            if fidelity_change {
+                let mut active: projects::ActiveModel = projects::ActiveModel {
+                    id: Set(project_id),
+                    ..Default::default()
+                };
+                active.cloud_telemetry_fidelity = Set(fidelity_after);
+                if let Some(allowlist) = update.attribute_allowlist {
+                    active.cloud_telemetry_attribute_allowlist = Set(allowlist);
+                }
+                active
+                    .update(&txn)
+                    .await
+                    .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
+            }
+            if let Some(mode) = span_mode_change {
+                write_mode_and_interval(
+                    &txn,
+                    project_id,
+                    mode,
+                    TelemetryWriteIntervalReason::Operator,
+                )
                 .await?;
+            }
+            if let Some(mode) = analytics_mode_change {
+                write_analytics_mode_and_interval(
+                    &txn,
+                    project_id,
+                    mode,
+                    TelemetryWriteIntervalReason::Operator,
+                )
+                .await?;
+            }
+            txn.commit()
+                .await
+                .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
+            self.invalidate(project_id);
         }
-        if let Some(analytics_write_mode) = update.analytics_write_mode {
-            self.set_analytics_write_mode_locked(project_id, analytics_write_mode, link)
-                .await?;
+        drop(barrier);
+
+        // As in `set_write_mode_locked`: leaving Cloud-primary reaches what is
+        // already queued, after the flip so the drain terminates.
+        if span_mode_change.is_some_and(|mode| !mode.is_cloud_primary()) {
+            self.spill_project(project_id).await;
         }
         self.settings(project_id).await
     }
@@ -1124,13 +1193,41 @@ impl TelemetryWriteModeService {
         attribute_allowlist: Option<Vec<String>>,
     ) -> Result<ProjectTelemetryWriteSettings, TelemetryWriteModeError> {
         let row = self.project_row(project_id).await?;
+        self.check_fidelity_change(&row, requested).await?;
+
+        let mut active: projects::ActiveModel = projects::ActiveModel {
+            id: Set(project_id),
+            ..Default::default()
+        };
+        active.cloud_telemetry_fidelity = Set(requested);
+        if let Some(allowlist) = attribute_allowlist {
+            active.cloud_telemetry_attribute_allowlist = Set(allowlist);
+        }
+        active
+            .update(self.db.as_ref())
+            .await
+            .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
+
+        self.invalidate(project_id);
+        self.settings(project_id).await
+    }
+
+    /// Refuse a fidelity change the project cannot take, before it is
+    /// written: a downgrade while Cloud-primary, or a downgrade with spans
+    /// still queued for Cloud that could not be written back locally first.
+    async fn check_fidelity_change(
+        &self,
+        row: &ProjectModeRow,
+        requested: CloudTelemetryFidelity,
+    ) -> Result<(), TelemetryWriteModeError> {
+        let project_id = row.id;
         let downgrading = !requested.is_queryable() && row.cloud_telemetry_fidelity.is_queryable();
 
         if !requested.is_queryable() && row.cloud_telemetry_write_mode.is_cloud_primary() {
             return Err(
                 TelemetryWriteModeError::FidelityDowngradeBlockedByWriteMode {
                     project_id,
-                    project_slug: row.slug,
+                    project_slug: row.slug.clone(),
                     requested,
                 },
             );
@@ -1154,22 +1251,7 @@ impl TelemetryWriteModeService {
                 );
             }
         }
-
-        let mut active: projects::ActiveModel = projects::ActiveModel {
-            id: Set(project_id),
-            ..Default::default()
-        };
-        active.cloud_telemetry_fidelity = Set(requested);
-        if let Some(allowlist) = attribute_allowlist {
-            active.cloud_telemetry_attribute_allowlist = Set(allowlist);
-        }
-        active
-            .update(self.db.as_ref())
-            .await
-            .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
-
-        self.invalidate(project_id);
-        self.settings(project_id).await
+        Ok(())
     }
 
     // ── Disconnect and fallback (ADR-041 §7c) ────────────────────────────
@@ -1682,17 +1764,7 @@ impl TelemetryWriteModeService {
             .begin()
             .await
             .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
-
-        txn.execute(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "UPDATE projects SET cloud_telemetry_write_mode = $2 WHERE id = $1",
-            vec![project_id.into(), mode.to_string().into()],
-        ))
-        .await
-        .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
-
-        close_and_open_intervals(&txn, &[project_id], mode, reason).await?;
-
+        write_mode_and_interval(&txn, project_id, mode, reason).await?;
         txn.commit()
             .await
             .map_err(|source| TelemetryWriteModeError::Write { project_id, source })
@@ -1709,25 +1781,7 @@ impl TelemetryWriteModeService {
             .begin()
             .await
             .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
-
-        txn.execute(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "UPDATE projects SET cloud_analytics_write_mode = $2 WHERE id = $1",
-            vec![project_id.into(), mode.to_string().into()],
-        ))
-        .await
-        .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
-
-        // Map CloudAnalyticsWriteMode → CloudTelemetryWriteMode for the shared
-        // interval ledger. The ledger table uses CloudTelemetryWriteMode for
-        // both signal groups because the binary local/cloud split is the same.
-        let ledger_mode = if mode.is_cloud_primary() {
-            CloudTelemetryWriteMode::Cloud
-        } else {
-            CloudTelemetryWriteMode::Local
-        };
-        close_and_open_analytics_intervals(&txn, &[project_id], ledger_mode, reason).await?;
-
+        write_analytics_mode_and_interval(&txn, project_id, mode, reason).await?;
         txn.commit()
             .await
             .map_err(|source| TelemetryWriteModeError::Write { project_id, source })
@@ -1747,6 +1801,50 @@ impl TelemetryWriteModeService {
 /// repeated call is a no-op rather than a zero-length interval — the ledger is
 /// read as "where did spans go between these two instants", and a run of empty
 /// intervals makes that unreadable.
+/// A project's span write mode and its ledger interval, on the caller's
+/// transaction.
+async fn write_mode_and_interval<C: ConnectionTrait>(
+    txn: &C,
+    project_id: i32,
+    mode: CloudTelemetryWriteMode,
+    reason: TelemetryWriteIntervalReason,
+) -> Result<(), TelemetryWriteModeError> {
+    txn.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE projects SET cloud_telemetry_write_mode = $2 WHERE id = $1",
+        vec![project_id.into(), mode.to_string().into()],
+    ))
+    .await
+    .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
+    close_and_open_intervals(txn, &[project_id], mode, reason).await
+}
+
+/// A project's analytics write mode and its ledger interval, on the caller's
+/// transaction.
+async fn write_analytics_mode_and_interval<C: ConnectionTrait>(
+    txn: &C,
+    project_id: i32,
+    mode: CloudAnalyticsWriteMode,
+    reason: TelemetryWriteIntervalReason,
+) -> Result<(), TelemetryWriteModeError> {
+    txn.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE projects SET cloud_analytics_write_mode = $2 WHERE id = $1",
+        vec![project_id.into(), mode.to_string().into()],
+    ))
+    .await
+    .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
+    // Map CloudAnalyticsWriteMode → CloudTelemetryWriteMode for the shared
+    // interval ledger. The ledger table uses CloudTelemetryWriteMode for
+    // both signal groups because the binary local/cloud split is the same.
+    let ledger_mode = if mode.is_cloud_primary() {
+        CloudTelemetryWriteMode::Cloud
+    } else {
+        CloudTelemetryWriteMode::Local
+    };
+    close_and_open_analytics_intervals(txn, &[project_id], ledger_mode, reason).await
+}
+
 async fn close_and_open_intervals<C: ConnectionTrait>(
     txn: &C,
     project_ids: &[i32],
@@ -2218,6 +2316,44 @@ mod tests {
                 error,
                 TelemetryWriteModeError::CredentialChanged { project_id: 7, .. }
             ),
+            "{error}"
+        );
+        drop(service);
+        assert_only_the_project_read(db);
+    }
+
+    #[tokio::test]
+    async fn a_settings_request_refused_by_a_disconnecting_link_writes_nothing() {
+        // The caller's snapshot says linked; the live link has started
+        // disconnecting. One request removes an allowlist key and asks for
+        // Cloud-primary. The live-link check refuses it, and it must do so
+        // before the allowlist is written: before, the allowlist was committed
+        // first and the refusal came from the write-mode step after it.
+        use sea_orm::MockDatabase;
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![local_queryable_row()]])
+                .into_connection(),
+        );
+        let live = FakeLiveLink::linked_since(chrono::Utc::now() - chrono::Duration::hours(1));
+        live.linked
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let service = TelemetryWriteModeService::new(db.clone()).with_live_link(live);
+
+        let error = service
+            .update_settings(
+                7,
+                ProjectTelemetrySettingsUpdate {
+                    attribute_allowlist: Some(Vec::new()),
+                    write_mode: Some(CloudTelemetryWriteMode::Cloud),
+                    ..Default::default()
+                },
+                LINKED,
+            )
+            .await
+            .expect_err("the link is disconnecting");
+        assert!(
+            matches!(error, TelemetryWriteModeError::NotLinked { .. }),
             "{error}"
         );
         drop(service);

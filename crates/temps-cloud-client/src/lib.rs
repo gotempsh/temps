@@ -49,9 +49,9 @@ pub use console_proxy::{
 };
 pub use heartbeat::{ConsoleLogoutOutcome, ConsoleLogoutSink};
 pub use link::{
-    CloudFallbackReason, CloudLink, CloudTelemetryFallback, Enrollment, EnrollmentKind,
-    FirstLinkEnrollment, FlushOutcome, OutboxShipOutcome, ScopedOfferCheck, SubmissionScope,
-    SubmissionScopeBusy,
+    CloudFallbackReason, CloudLink, CloudTelemetryFallback, CredentialScopeRefused, Enrollment,
+    EnrollmentKind, FirstLinkEnrollment, FlushOutcome, OutboxShipOutcome, ScopedOfferCheck,
+    SubmissionScope, SubmissionScopeBusy,
 };
 pub use outbox::{
     ClaimedSpan, ClaimedTelemetryRow, DeadLetterSummary, DeliveryFailureSummary, DeliveryGap,

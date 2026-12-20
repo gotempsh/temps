@@ -811,6 +811,50 @@ async fn cloud_write_mode_is_refused_at_metered_fidelity() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_settings_request_raises_fidelity_sets_the_allowlist_and_goes_cloud_primary_together() {
+    // The request's writes now commit in one transaction: all of them land,
+    // and the ledger opens its Cloud interval with them.
+    let Some(harness) = Harness::start().await else {
+        return;
+    };
+    let project = harness
+        .project(
+            "settings-together",
+            CloudTelemetryFidelity::Metered,
+            CloudTelemetryWriteMode::Local,
+        )
+        .await;
+    let service = harness.write_modes();
+
+    let settings = service
+        .update_settings(
+            project,
+            temps_otel::services::telemetry_write_mode::ProjectTelemetrySettingsUpdate {
+                fidelity: Some(CloudTelemetryFidelity::Queryable),
+                attribute_allowlist: Some(vec!["http.route".to_string()]),
+                write_mode: Some(CloudTelemetryWriteMode::Cloud),
+                ..Default::default()
+            },
+            linked(),
+        )
+        .await
+        .expect("a linked instance takes the whole request");
+
+    assert_eq!(settings.fidelity, CloudTelemetryFidelity::Queryable);
+    assert_eq!(settings.attribute_allowlist, vec!["http.route".to_string()]);
+    assert_eq!(settings.write_mode, CloudTelemetryWriteMode::Cloud);
+    assert_eq!(settings.effective_mode, CloudTelemetryWriteMode::Cloud);
+    assert_eq!(harness.write_mode_of(project).await, "cloud");
+    let intervals = harness.intervals(project).await;
+    let open: Vec<_> = intervals
+        .iter()
+        .filter(|i| i.effective_to.is_none())
+        .collect();
+    assert_eq!(open.len(), 1, "one open interval: {intervals:?}");
+    assert_eq!(open[0].mode, "cloud");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cloud_write_mode_is_refused_while_the_instance_is_unlinked() {
     let Some(harness) = Harness::start().await else {
         return;
