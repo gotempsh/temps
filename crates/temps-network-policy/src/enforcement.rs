@@ -48,8 +48,10 @@ pub struct Enforcement {
     pub reason: Option<String>,
     /// Where to fix it; `None` when `configured`.
     pub setup_path: Option<String>,
-    /// Whether `nodes` is where the workload runs (`true`) or, because it
-    /// runs nowhere yet, every node it could be placed on (`false`).
+    /// Whether `nodes` is where the workload runs (`true`) or every node it
+    /// could be on (`false`): because it runs nowhere yet, or because a
+    /// deployment in progress can start it on nodes that do not enforce
+    /// (see [`assess_deploying`]).
     pub placed: bool,
     pub nodes: Vec<EnforcementNode>,
 }
@@ -164,6 +166,58 @@ pub fn assess(subject: WorkloadRef, placed_on: &[i32], nodes: &[NodeModeEntry]) 
         setup_path: Some(NODE_MODE_SETUP_PATH.to_string()),
         placed,
         nodes: listed,
+    }
+}
+
+/// Assesses an environment that runs on nodes that all enforce (`here`,
+/// from [`assess`]) while one of its deployments is in progress. That
+/// deployment's containers are recorded only when it completes, but they
+/// start, and reach the network, before that, on any of `candidates` (see
+/// [`placement_candidates`]). If one of those does not enforce, the
+/// environment is not protected for as long as the deployment runs, so it
+/// reads as not configured, listing where it runs and where it can land.
+/// When every candidate enforces, or none can take it (the deployment then
+/// fails), `here` stands.
+pub fn assess_deploying(
+    subject: WorkloadRef,
+    here: Enforcement,
+    candidates: &[NodeModeEntry],
+) -> Enforcement {
+    if !here.configured {
+        return here;
+    }
+    let landing: Vec<EnforcementNode> = candidates
+        .iter()
+        .filter(|n| !retired(n))
+        .map(EnforcementNode::from_entry)
+        .collect();
+    let open: Vec<String> = landing
+        .iter()
+        .filter(|n| !n.enforcing)
+        .map(EnforcementNode::describe)
+        .collect();
+    if open.is_empty() {
+        return here;
+    }
+    let mut nodes = here.nodes;
+    for node in landing {
+        if !nodes.iter().any(|n| n.node_id == node.node_id) {
+            nodes.push(node);
+        }
+    }
+    nodes.sort_by_key(|n| n.node_id);
+    Enforcement {
+        configured: false,
+        reason: Some(format!(
+            "A deployment of this {} is in progress and can start its new containers on {}, \
+             where network policy is not enforced: until it finishes, its profile and rules \
+             filter nothing there. Set every node's mode to Enforce.",
+            subject_noun(subject.kind),
+            open.join(", ")
+        )),
+        setup_path: Some(NODE_MODE_SETUP_PATH.to_string()),
+        placed: false,
+        nodes,
     }
 }
 
@@ -282,6 +336,27 @@ const ENVIRONMENT_PLACEMENT_SQL: &str = "\
     WHERE d.environment_id = $1 AND dc.deleted_at IS NULL \
       AND (dc.status IS NULL OR dc.status = 'running')";
 
+/// Whether an environment has a deployment that may have started containers
+/// not recorded yet: they are recorded when it completes. The states are
+/// `IN_FLIGHT_DEPLOYMENT_STATES` in temps-deployments.
+const DEPLOYMENT_IN_FLIGHT_SQL: &str = "\
+    SELECT 1 FROM deployments \
+    WHERE environment_id = $1 \
+      AND state IN ('pending', 'running', 'deploying', 'built', 'ready') \
+    LIMIT 1";
+
+/// What [`NetworkPolicyService::assess_placement`] judges a workload by.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PlacementInputs {
+    /// Where it runs (see [`NetworkPolicyService::placement`]).
+    pub placed_on: Vec<i32>,
+    /// Where it lands next (see [`next_home`]), when that matters: it runs
+    /// nowhere yet, or a deployment is in progress.
+    pub pinned: Option<Vec<i32>>,
+    /// A deployment of this environment is in progress.
+    pub deploying: bool,
+}
+
 const SANDBOX_PLACEMENT_SQL: &str = "\
     SELECT COALESCE(node_id, 0) AS node_id \
     FROM sandboxes WHERE id = $1 AND status <> 'destroyed'";
@@ -332,10 +407,51 @@ impl NetworkPolicyService {
         &self,
         subject: WorkloadRef,
     ) -> Result<Enforcement, NetworkPolicyError> {
-        let placed_on = self.placement(subject).await?;
-        let pinned = self.pinned_nodes(subject, &placed_on).await?;
+        let inputs = self.placement_inputs(subject).await?;
         let nodes = self.node_modes().await?;
-        Ok(self.assess_placement(subject, &placed_on, &nodes, pinned.as_deref()))
+        Ok(self.assess_placement(subject, &inputs, &nodes))
+    }
+
+    /// Reads what [`Self::assess_placement`] needs. Callers read the node
+    /// modes after this, so a node that joins in between is assessed with
+    /// its current mode rather than missed.
+    pub(crate) async fn placement_inputs(
+        &self,
+        subject: WorkloadRef,
+    ) -> Result<PlacementInputs, NetworkPolicyError> {
+        let placed_on = self.placement(subject).await?;
+        let deploying = !placed_on.is_empty() && self.deployment_in_flight(subject).await?;
+        // Where a deployment in progress lands is where an unplaced one would.
+        let pinned = self
+            .pinned_nodes(subject, if deploying { &[] } else { &placed_on })
+            .await?;
+        Ok(PlacementInputs {
+            placed_on,
+            pinned,
+            deploying,
+        })
+    }
+
+    /// Whether `subject` is an environment with a deployment in progress.
+    async fn deployment_in_flight(&self, subject: WorkloadRef) -> Result<bool, NetworkPolicyError> {
+        if subject.kind != WorkloadKind::Deployment {
+            return Ok(false);
+        }
+        let Ok(id) = i32::try_from(subject.id) else {
+            return Ok(false);
+        };
+        Ok(self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                DEPLOYMENT_IN_FLIGHT_SQL,
+                [id.into()],
+            ))
+            .await
+            .map_err(NetworkPolicyError::db(
+                "check whether an environment has a deployment in progress",
+            ))?
+            .is_some())
     }
 
     /// The nodes an environment that runs nowhere yet will run on next: see
@@ -388,20 +504,29 @@ impl NetworkPolicyService {
 
     /// [`assess`] for a workload that runs nowhere yet against the nodes it
     /// could land on (see [`placement_candidates`]); a placed workload
-    /// against where it runs.
+    /// against where it runs, and while a deployment is in progress also
+    /// where that deployment can land (see [`assess_deploying`]).
     pub(crate) fn assess_placement(
         &self,
         subject: WorkloadRef,
-        placed_on: &[i32],
+        inputs: &PlacementInputs,
         nodes: &[NodeModeEntry],
-        pinned: Option<&[i32]>,
     ) -> Enforcement {
-        if placed_on.is_empty() {
-            let candidates =
-                placement_candidates(nodes, self.control_plane_hosts_workloads, pinned);
-            assess(subject, placed_on, &candidates)
+        let candidates = || {
+            placement_candidates(
+                nodes,
+                self.control_plane_hosts_workloads,
+                inputs.pinned.as_deref(),
+            )
+        };
+        if inputs.placed_on.is_empty() {
+            return assess(subject, &[], &candidates());
+        }
+        let here = assess(subject, &inputs.placed_on, nodes);
+        if inputs.deploying {
+            assess_deploying(subject, here, &candidates())
         } else {
-            assess(subject, placed_on, nodes)
+            here
         }
     }
 
@@ -622,12 +747,89 @@ mod tests {
         ];
         assert!(
             service
-                .assess_placement(environment(1), &[], &nodes, None)
+                .assess_placement(environment(1), &PlacementInputs::default(), &nodes)
                 .configured
         );
-        let placed = service.assess_placement(environment(1), &[0], &nodes, None);
+        let on_control_plane = PlacementInputs {
+            placed_on: vec![0],
+            ..Default::default()
+        };
+        let placed = service.assess_placement(environment(1), &on_control_plane, &nodes);
         assert!(!placed.configured);
         assert_eq!(placed.nodes[0].node_id, 0);
+    }
+
+    /// A deployment in progress starts containers before they are recorded,
+    /// on any node it can land on: one there that does not enforce is a gap
+    /// for as long as it runs, even though where it runs now enforces.
+    #[test]
+    fn a_deployment_in_progress_is_judged_where_it_can_land() {
+        let service = NetworkPolicyService::new(std::sync::Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        ));
+        let nodes = [
+            node(0, "control-plane", NodeMode::Enforce, true),
+            node(4, "worker-1", NodeMode::Off, true),
+            node(5, "worker-2", NodeMode::Enforce, true),
+        ];
+        let running = PlacementInputs {
+            placed_on: vec![5],
+            ..Default::default()
+        };
+        assert!(
+            service
+                .assess_placement(environment(1), &running, &nodes)
+                .configured
+        );
+
+        let deploying = PlacementInputs {
+            deploying: true,
+            ..running.clone()
+        };
+        let result = service.assess_placement(environment(1), &deploying, &nodes);
+        assert!(!result.configured, "{result:?}");
+        assert!(!result.placed);
+        assert_eq!(
+            result.nodes.iter().map(|n| n.node_id).collect::<Vec<_>>(),
+            vec![0, 4, 5]
+        );
+        let reason = result.reason.unwrap_or_default();
+        assert!(
+            reason.contains("deployment of this environment is in progress"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("worker-1 (off)") && !reason.contains("worker-2"),
+            "{reason}"
+        );
+
+        // Pinned to nodes that enforce, it cannot land on worker-1.
+        let pinned = PlacementInputs {
+            pinned: Some(vec![5]),
+            ..deploying.clone()
+        };
+        assert!(
+            service
+                .assess_placement(environment(1), &pinned, &nodes)
+                .configured
+        );
+
+        // Where it runs already does not enforce: that is the answer.
+        let on_off = PlacementInputs {
+            placed_on: vec![4],
+            deploying: true,
+            pinned: Some(vec![5]),
+        };
+        let result = service.assess_placement(environment(1), &on_off, &nodes);
+        assert!(!result.configured);
+        assert!(result.placed);
+        assert!(result
+            .reason
+            .is_some_and(|r| r.contains("This environment runs on worker-1 (off)")));
+
+        // Nowhere it can land: the deployment fails, and where it runs stands.
+        let here = assess(environment(1), &[5], &nodes);
+        assert_eq!(assess_deploying(environment(1), here.clone(), &[]), here);
     }
 
     /// An environment pinned to nodes is judged only against them: a node

@@ -567,6 +567,46 @@ async fn a_restricted_environment_on_a_node_that_is_not_enforcing_says_so() {
     let (_, policy) = send(state.clone(), admin(), "GET", &subject, None).await;
     assert_eq!(policy["enforcement"]["placed"], true, "{policy}");
 
+    // Moved to the control plane, which enforces, it is protected where it
+    // runs. A deployment in progress can start its new containers on
+    // worker-1 before they are recorded, so until it finishes it is not.
+    c.execute_unprepared("UPDATE deployment_containers SET node_id = NULL")
+        .await
+        .expect("move to the control plane");
+    let (_, policy) = send(state.clone(), admin(), "GET", &subject, None).await;
+    assert_eq!(policy["enforcement"]["configured"], true, "{policy}");
+    let in_flight = id(
+        c,
+        &format!(
+            "INSERT INTO deployments (project_id, environment_id, slug, state, metadata, \
+                 created_at, updated_at) \
+             VALUES ({project}, {environment}, 'shop-2', 'deploying', '{{}}'::json, NOW(), \
+                 NOW()) RETURNING id"
+        ),
+    )
+    .await;
+    let (_, policy) = send(state.clone(), admin(), "GET", &subject, None).await;
+    assert_eq!(policy["enforcement"]["configured"], false, "{policy}");
+    assert_eq!(policy["enforcement"]["placed"], false, "{policy}");
+    assert!(
+        policy["enforcement"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("in progress") && r.contains("worker-1 (off)")),
+        "{policy}"
+    );
+    c.execute_unprepared(&format!(
+        "UPDATE deployments SET state = 'completed' WHERE id = {in_flight}"
+    ))
+    .await
+    .expect("finish the deployment");
+    let (_, policy) = send(state.clone(), admin(), "GET", &subject, None).await;
+    assert_eq!(policy["enforcement"]["configured"], true, "{policy}");
+    c.execute_unprepared(&format!(
+        "UPDATE deployment_containers SET node_id = {worker}"
+    ))
+    .await
+    .expect("back on worker-1");
+
     // A removed container no longer counts as a placement.
     c.execute_unprepared("UPDATE deployment_containers SET deleted_at = NOW()")
         .await

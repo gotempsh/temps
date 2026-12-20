@@ -34553,7 +34553,7 @@
             "type": "array"
           },
           "placed": {
-            "description": "True when `nodes` is where the workload runs; false when it runs\nnowhere yet (or the answer is instance-wide) and `nodes` is every\nnode it could be placed on.",
+            "description": "True when `nodes` is where the workload runs; false when it runs\nnowhere yet, a deployment in progress can start it on nodes that do\nnot enforce, or the answer is instance-wide, and `nodes` is every\nnode it could be on.",
             "type": "boolean"
           },
           "reason": {

@@ -16553,8 +16553,9 @@ export type EnforcementResponse = {
     nodes: Array<EnforcementNodeResponse>;
     /**
      * True when `nodes` is where the workload runs; false when it runs
-     * nowhere yet (or the answer is instance-wide) and `nodes` is every
-     * node it could be placed on.
+     * nowhere yet, a deployment in progress can start it on nodes that do
+     * not enforce, or the answer is instance-wide, and `nodes` is every
+     * node it could be on.
      */
     placed: boolean;
     /**
