@@ -67,6 +67,7 @@ import { registerPreviewGatewayCommands } from './commands/preview-gateway/index
 import { registerEdgeRulesCommands } from './commands/edge-rules/index.js'
 import { registerNetworkPolicyCommands } from './commands/network-policy/index.js'
 import { registerAuditCommands } from './commands/audit/index.js'
+import { registerApprovalsCommands } from './commands/approvals/index.js'
 import { registerProxyLogsCommands } from './commands/proxy-logs/index.js'
 import { registerGlobalLogsCommands } from './commands/global-logs/index.js'
 import { registerEmailDomainsCommands } from './commands/email-domains/index.js'
@@ -237,6 +238,7 @@ export function createProgram(): Command {
   registerEdgeRulesCommands(program)
   registerNetworkPolicyCommands(program)
   registerAuditCommands(program)
+  registerApprovalsCommands(program)
   registerProxyLogsCommands(program)
   registerGlobalLogsCommands(program)
   registerEmailDomainsCommands(program)

@@ -63,6 +63,7 @@ syntax may have changed.
 - [`edge-rules`](edge-rules.md)
 - [`network-policy`](network-policy.md)
 - [`audit`](audit.md)
+- [`approvals`](approvals.md)
 - [`proxy-logs`](proxy-logs.md)
 - [`logs`](logs.md)
 - [`email-domains`](email-domains.md)

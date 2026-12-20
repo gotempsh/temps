@@ -1,0 +1,79 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { describe, expect, test } from 'bun:test'
+import type { ApprovalSettingsResponse } from '../../api/types.gen.js'
+import {
+  formatPerson,
+  parseBool,
+  parseListStatus,
+  parsePositiveInt,
+  settingsUpdate,
+} from './index.js'
+
+const stored: ApprovalSettingsResponse = {
+  enabled: false,
+  approver_mfa_min_age_hours: 24,
+  request_ttl_hours: 24,
+  can_edit: true,
+  other_eligible_approvers: 1,
+}
+
+describe('settingsUpdate', () => {
+  test('changes only the flags given and keeps the stored rest', () => {
+    expect(settingsUpdate(stored, { enabled: 'true' })).toEqual({
+      enabled: true,
+      approver_mfa_min_age_hours: 24,
+      request_ttl_hours: 24,
+    })
+    expect(settingsUpdate(stored, { requestTtlHours: '6' })).toEqual({
+      enabled: false,
+      approver_mfa_min_age_hours: 24,
+      request_ttl_hours: 6,
+    })
+    expect(settingsUpdate(stored, { approverMfaMinAgeHours: '48' })).toEqual({
+      enabled: false,
+      approver_mfa_min_age_hours: 48,
+      request_ttl_hours: 24,
+    })
+  })
+
+  test('refuses to send a change with nothing in it', () => {
+    expect(() => settingsUpdate(stored, {})).toThrow('Nothing to change')
+  })
+
+  test('refuses a malformed flag and names it', () => {
+    expect(() => settingsUpdate(stored, { enabled: 'yes' })).toThrow('--enabled')
+    expect(() => settingsUpdate(stored, { requestTtlHours: '0' })).toThrow('--request-ttl-hours')
+  })
+})
+
+describe('flag parsing', () => {
+  test('accepts the three list filters only', () => {
+    expect(parseListStatus('pending')).toBe('pending')
+    expect(parseListStatus('decided')).toBe('decided')
+    expect(parseListStatus('all')).toBe('all')
+    expect(() => parseListStatus('approved')).toThrow('pending, decided, all')
+  })
+
+  test('accepts positive whole numbers only', () => {
+    expect(parsePositiveInt('12', '--id')).toBe(12)
+    expect(() => parsePositiveInt('0', '--id')).toThrow('--id')
+    expect(() => parsePositiveInt('1.5', '--id')).toThrow('--id')
+    expect(() => parsePositiveInt('abc', '--id')).toThrow('--id')
+  })
+
+  test('accepts true and false only', () => {
+    expect(parseBool('true', '--enabled')).toBe(true)
+    expect(parseBool('false', '--enabled')).toBe(false)
+    expect(() => parseBool('1', '--enabled')).toThrow('--enabled')
+  })
+})
+
+describe('formatPerson', () => {
+  test('prefers the name, then the email, then a dash', () => {
+    expect(formatPerson({ id: 1, name: 'Ada', email: 'ada@example.com' })).toBe('Ada')
+    expect(formatPerson({ id: 1, name: '', email: 'ada@example.com' })).toBe('ada@example.com')
+    expect(formatPerson(null)).toBe('-')
+  })
+})

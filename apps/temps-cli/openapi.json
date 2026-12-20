@@ -8023,6 +8023,331 @@
         ],
         "type": "object"
       },
+      "ApprovalDetailResponse": {
+        "description": "One line of what a change will do.",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "value"
+        ],
+        "type": "object"
+      },
+      "ApprovalListStatus": {
+        "description": "Which requests to list.",
+        "enum": [
+          "pending",
+          "decided",
+          "all"
+        ],
+        "type": "string"
+      },
+      "ApprovalPersonResponse": {
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "email"
+        ],
+        "type": "object"
+      },
+      "ApprovalRequestListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ApprovalRequestResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_pages": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "page",
+          "page_size",
+          "total_pages"
+        ],
+        "type": "object"
+      },
+      "ApprovalRequestResponse": {
+        "description": "An approval request. The stored request's body is never returned.",
+        "properties": {
+          "action": {
+            "description": "Stable name of the gated action, e.g. `create_project`.",
+            "type": "string"
+          },
+          "can_cancel": {
+            "description": "Whether the caller asked for it and can still withdraw it.",
+            "type": "boolean"
+          },
+          "can_decide": {
+            "description": "Whether the caller may approve or reject it: it is pending, they hold\n`approvals:write` and they did not ask for it. Approving also needs a\nsecond factor, which is checked when they try.",
+            "type": "boolean"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "decided_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_by": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalPersonResponse",
+                "description": "Who approved or rejected it."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "decision_note": {
+            "description": "The approver's note on a rejection.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "details": {
+            "description": "What the change will do.",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalDetailResponse"
+            },
+            "type": "array"
+          },
+          "environment_id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "error": {
+            "description": "Why the run failed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "request_method": {
+            "description": "HTTP method of the request that runs on approval.",
+            "type": "string"
+          },
+          "request_path": {
+            "description": "Path of the request that runs on approval.",
+            "type": "string"
+          },
+          "requested_by": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalPersonResponse",
+                "description": "Who asked. Absent for a credential with no account."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "requester_kind": {
+            "description": "How the requester authenticated: `user_session`, `api_key`,\n`cli_token`, `deployment_token` or `unattended`.",
+            "type": "string"
+          },
+          "required_permission": {
+            "description": "Permission an approver needs besides `approvals:write`.",
+            "type": "string"
+          },
+          "result_status": {
+            "description": "HTTP status the request answered with when it ran.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/ApprovalRequestStatus"
+          },
+          "summary": {
+            "description": "One sentence naming the change.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "action",
+          "status",
+          "summary",
+          "details",
+          "requester_kind",
+          "required_permission",
+          "request_method",
+          "request_path",
+          "expires_at",
+          "created_at",
+          "can_decide",
+          "can_cancel"
+        ],
+        "type": "object"
+      },
+      "ApprovalRequestStatus": {
+        "description": "Lifecycle status of an approval request.",
+        "enum": [
+          "pending",
+          "executing",
+          "executed",
+          "failed",
+          "rejected",
+          "cancelled",
+          "expired"
+        ],
+        "type": "string"
+      },
+      "ApprovalSettingsResponse": {
+        "properties": {
+          "approver_mfa_min_age_hours": {
+            "description": "Hours an approver's second factor must have been enrolled.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "can_edit": {
+            "description": "Whether the caller may change these settings.",
+            "type": "boolean"
+          },
+          "enabled": {
+            "description": "Whether the gated actions wait for a second person.",
+            "type": "boolean"
+          },
+          "other_eligible_approvers": {
+            "description": "Administrators other than the caller with a second factor enrolled.\nTurning approvals on needs at least one.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "request_ttl_hours": {
+            "description": "Hours a request waits before it expires.",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "enabled",
+          "approver_mfa_min_age_hours",
+          "request_ttl_hours",
+          "can_edit",
+          "other_eligible_approvers"
+        ],
+        "type": "object"
+      },
+      "ApprovalsStatusResponse": {
+        "description": "Whether approvals are on, and what waits for the caller.",
+        "properties": {
+          "awaiting_my_decision": {
+            "description": "Pending requests from other people the caller could decide.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "can_decide": {
+            "description": "Whether the caller holds `approvals:write`.",
+            "type": "boolean"
+          },
+          "configured": {
+            "description": "Whether second-person approvals are turned on.",
+            "type": "boolean"
+          },
+          "my_pending": {
+            "description": "The caller's own pending requests.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "Why not, when they are off.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "setup_path": {
+            "description": "Console path of the setting that turns them on.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "configured",
+          "can_decide",
+          "awaiting_my_decision",
+          "my_pending"
+        ],
+        "type": "object"
+      },
       "ApproveNodeLabelsRequest": {
         "properties": {
           "labels": {
@@ -75534,6 +75859,19 @@
         ],
         "type": "object"
       },
+      "RejectApprovalRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "note": {
+            "description": "Why, for the requester. Optional, at most 500 characters.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "ReleaseCheckResult": {
         "description": "Outcome of an operator-triggered release check.",
         "properties": {
@@ -97624,6 +97962,30 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "UpdateApprovalSettingsRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "approver_mfa_min_age_hours": {
+            "description": "0 to 8760. 0 lets a newly enrolled second factor approve at once.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "request_ttl_hours": {
+            "description": "1 to 720.",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "enabled",
+          "approver_mfa_min_age_hours",
+          "request_ttl_hours"
+        ],
         "type": "object"
       },
       "UpdateAutoResolveRequest": {
@@ -125507,6 +125869,450 @@
         ]
       }
     },
+    "/approvals/requests": {
+      "get": {
+        "description": "Someone who can decide requests sees all of them; everyone else sees\ntheir own.",
+        "operationId": "list_approval_requests",
+        "parameters": [
+          {
+            "description": "`pending` (default), `decided` or `all`.",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/ApprovalListStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "description": "Only the requests about this project.",
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Page number, starting at 1.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Requests per page: 20 by default, 100 at most.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalRequestListResponse"
+                }
+              }
+            },
+            "description": "A page of approval requests, newest first"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List approval requests",
+        "tags": [
+          "Approvals"
+        ]
+      }
+    },
+    "/approvals/requests/{id}": {
+      "get": {
+        "operationId": "get_approval_request",
+        "parameters": [
+          {
+            "description": "Approval request ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalRequestResponse"
+                }
+              }
+            },
+            "description": "The approval request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "No such request, or not one the caller may see"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Get an approval request",
+        "tags": [
+          "Approvals"
+        ]
+      }
+    },
+    "/approvals/requests/{id}/approve": {
+      "post": {
+        "description": "The approver is never the requester, signs in with a browser session,\nholds the permission the change itself needs, and has verified a second\nfactor that was enrolled in Temps long enough ago. The stored request then\nruns unchanged; the answer carries its outcome (`executed` or `failed`).",
+        "operationId": "approve_approval_request",
+        "parameters": [
+          {
+            "description": "Approval request ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalRequestResponse"
+                }
+              }
+            },
+            "description": "Approved; `status` is `executed`, or `failed` with `error`"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "The caller cannot approve this request: they asked for it, are not on a browser session, lack a permission, or their second factor is missing or too recent"
+          },
+          "404": {
+            "description": "Approval request not found"
+          },
+          "409": {
+            "description": "The request was already decided, expired, or its requester no longer exists"
+          },
+          "428": {
+            "description": "Verify the second factor in this session, then retry"
+          },
+          "500": {
+            "description": "Internal server error"
+          },
+          "503": {
+            "description": "The server is still starting; retry shortly"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Approve a request and run it",
+        "tags": [
+          "Approvals"
+        ]
+      }
+    },
+    "/approvals/requests/{id}/cancel": {
+      "post": {
+        "operationId": "cancel_approval_request",
+        "parameters": [
+          {
+            "description": "Approval request ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalRequestResponse"
+                }
+              }
+            },
+            "description": "Cancelled; nothing ran"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Only the account that asked can cancel"
+          },
+          "404": {
+            "description": "Approval request not found"
+          },
+          "409": {
+            "description": "The request was already decided"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Withdraw your own request",
+        "tags": [
+          "Approvals"
+        ]
+      }
+    },
+    "/approvals/requests/{id}/reject": {
+      "post": {
+        "operationId": "reject_approval_request",
+        "parameters": [
+          {
+            "description": "Approval request ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RejectApprovalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalRequestResponse"
+                }
+              }
+            },
+            "description": "Rejected; nothing ran"
+          },
+          "400": {
+            "description": "The note is too long"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "The caller asked for this request, or is not on a browser session"
+          },
+          "404": {
+            "description": "Approval request not found"
+          },
+          "409": {
+            "description": "The request was already decided or expired"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Reject a request",
+        "tags": [
+          "Approvals"
+        ]
+      }
+    },
+    "/approvals/settings": {
+      "get": {
+        "operationId": "get_approval_settings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalSettingsResponse"
+                }
+              }
+            },
+            "description": "The approval settings"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Get the approval settings",
+        "tags": [
+          "Approvals"
+        ]
+      },
+      "put": {
+        "description": "Turning approvals on needs another administrator with a second factor\nenrolled. While approvals are on, any change here, turning them off\nincluded, is itself held for a second person's approval.",
+        "operationId": "update_approval_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateApprovalSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalSettingsResponse"
+                }
+              }
+            },
+            "description": "Settings saved"
+          },
+          "400": {
+            "description": "A value is out of range"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions, or `APPROVAL_REQUIRED`: approvals are on, so the change was recorded and waits for a second person"
+          },
+          "409": {
+            "description": "Approvals cannot be turned on: no other administrator has a second factor enrolled"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change the approval settings",
+        "tags": [
+          "Approvals"
+        ]
+      }
+    },
+    "/approvals/status": {
+      "get": {
+        "operationId": "get_approvals_status",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalsStatusResponse"
+                }
+              }
+            },
+            "description": "Whether approvals are on and what is waiting"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Whether approvals are on, and what waits for the caller",
+        "tags": [
+          "Approvals"
+        ]
+      }
+    },
     "/audit/logs": {
       "get": {
         "operationId": "list_audit_logs",
@@ -146904,7 +147710,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: second-person approvals are on and an import cannot be held for approval"
           }
         },
         "security": [
@@ -166737,7 +167543,7 @@
             "description": "Invalid input, including an invalid managed service or variable; nothing was created"
           },
           "403": {
-            "description": "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)"
+            "description": "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created"
           },
           "409": {
             "description": "Expected project slug, or a managed service name, is already in use"
@@ -166904,7 +167710,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions, or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)"
+            "description": "Insufficient permissions, or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created"
           },
           "404": {
             "description": "Template not found"
@@ -167084,7 +167890,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden; or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"
           },
           "404": {
             "description": "Project not found"
@@ -167238,7 +168044,7 @@
             "description": "Invalid settings or missing acknowledgement"
           },
           "403": {
-            "description": "Instance administrator required"
+            "description": "Instance administrator required, or the change now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`)"
           },
           "404": {
             "description": "Project not found"
@@ -167682,7 +168488,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden; or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"
           },
           "404": {
             "description": "Project not found"
@@ -167745,7 +168551,7 @@
             "description": "Authentication required"
           },
           "403": {
-            "description": "Deployment permission or scope denied"
+            "description": "Deployment permission or scope denied, or `APPROVAL_REQUIRED`: the environment is protected and the deployment now waits for a second person's approval"
           },
           "404": {
             "description": "Project not found"
@@ -180534,6 +181340,12 @@
           "400": {
             "description": "Invalid deployment state for promotion"
           },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access, or `APPROVAL_REQUIRED`: the target environment is protected and the promotion now waits for a second person's approval"
+          },
           "404": {
             "description": "Project, deployment, or target environment not found"
           },
@@ -180642,7 +181454,7 @@
             "description": "Not authenticated"
           },
           "403": {
-            "description": "Missing permission or project access"
+            "description": "Missing permission or project access, or `APPROVAL_REQUIRED`: the environment is protected and the rollback now waits for a second person's approval"
           },
           "404": {
             "description": "Project or deployment not found"
@@ -183930,7 +184742,7 @@
             "description": "Missing or invalid authentication"
           },
           "403": {
-            "description": "Missing environments:write, or containers:exec when container_exec_enabled is sent"
+            "description": "Missing environments:write, or containers:exec when container_exec_enabled is sent; or `APPROVAL_REQUIRED`: the change of branch, or the removal of the environment's protection, now waits for a second person's approval and nothing was saved"
           },
           "404": {
             "description": "Project or environment not found"
@@ -185422,7 +186234,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or `APPROVAL_REQUIRED`: the environment is protected and the deployment now waits for a second person's approval"
           },
           "404": {
             "description": "Project or environment not found"
@@ -185523,7 +186335,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: the environment is protected, approvals are on, and an upload cannot be held for approval"
           },
           "404": {
             "description": "Project or environment not found"
@@ -185678,6 +186490,9 @@
           "400": {
             "description": "Invalid source archive or upload_request_id"
           },
+          "403": {
+            "description": "Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: the environment is protected, approvals are on, and an upload cannot be held for approval"
+          },
           "404": {
             "description": "Project or environment not found"
           },
@@ -185821,7 +186636,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or `APPROVAL_REQUIRED`: the environment is protected and the deployment now waits for a second person's approval"
           },
           "404": {
             "description": "Project, environment, or bundle not found"
@@ -197003,7 +197818,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden; or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"
           },
           "404": {
             "description": "Project not found"
@@ -205850,7 +206665,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Forbidden, or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)"
+            "description": "Forbidden, or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045); or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"
           },
           "404": {
             "description": "Project not found"
@@ -227351,6 +228166,10 @@
     {
       "description": "User management endpoints",
       "name": "Users"
+    },
+    {
+      "description": "Second-person approval of sensitive changes",
+      "name": "Approvals"
     },
     {
       "description": "Backup management endpoints",
