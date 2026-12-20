@@ -632,31 +632,27 @@ impl<'a> TailscaleRun<'a> {
         else {
             return ProviderUndo::Engine;
         };
-        let report = |label: String| {
-            ProviderUndo::Settled(Some(Box::new(UndoResult {
-                label,
-                resource: resource.clone(),
-                ok: true,
-                error: None,
-                kept: None,
-            })))
-        };
+        let report = |result: UndoResult| ProviderUndo::Settled(Some(Box::new(result)));
         if entry.deleting && entry.undo_decision == Some(Decision::Keep) {
-            let outcome = self.ops.forget_serve_entry(*entry_id).await;
-            if outcome.is_ok() {
-                entry.state = JournalState::Absent;
-                entry.at = now;
-            }
-            return ProviderUndo::Settled(Some(Box::new(UndoResult {
-                label: format!(
-                    "Left {node_name}'s Serve config as it is and forgot Temps' entry for \
-                     {hostname}"
+            return report(match self.ops.forget_serve_entry(*entry_id).await {
+                Ok(()) => {
+                    entry.state = JournalState::Absent;
+                    entry.at = now;
+                    UndoResult::kept(
+                        resource.clone(),
+                        format!(
+                            "Left {node_name}'s Serve config as it is and forgot Temps' entry \
+                             for {hostname}"
+                        ),
+                        "you chose to keep it as it is",
+                    )
+                }
+                Err(error) => UndoResult::failed(
+                    resource.clone(),
+                    format!("Forget Temps' Serve entry for {hostname} on {node_name}"),
+                    error,
                 ),
-                resource: resource.clone(),
-                ok: outcome.is_ok(),
-                error: outcome.err(),
-                kept: None,
-            })));
+            });
         }
         if entry.deleting {
             // Still waiting on the agent (resolved above when pending).
@@ -678,14 +674,21 @@ impl<'a> TailscaleRun<'a> {
             Ok(ServeRelease::Kept(why)) => {
                 entry.state = JournalState::Absent;
                 entry.at = now;
-                report(format!("Kept {hostname} on {node_name}: {why}"))
+                report(UndoResult::kept(
+                    resource.clone(),
+                    format!("Kept {hostname} on {node_name}: {why}"),
+                    why,
+                ))
             }
             Ok(ServeRelease::Deleted) => {
                 entry.state = JournalState::Absent;
                 entry.at = now;
-                report(format!(
-                    "Removed Temps' Serve entry for {hostname} ({node_name} had written nothing \
-                     for it)"
+                report(UndoResult::done(
+                    resource.clone(),
+                    format!(
+                        "Removed Temps' Serve entry for {hostname} ({node_name} had written \
+                         nothing for it)"
+                    ),
                 ))
             }
             Ok(ServeRelease::Removing) => {
@@ -721,21 +724,21 @@ impl<'a> TailscaleRun<'a> {
             return ProviderUndo::Engine;
         };
         let outcome = self.ops.release_tailscale_credential(*id).await;
-        let label = match &outcome {
-            Ok(Some(why)) => format!("Kept Tailscale OAuth client {name}: {why}"),
-            _ => format!("Removed Tailscale OAuth client {name}"),
-        };
         if outcome.is_ok() {
             entry.state = JournalState::Absent;
             entry.at = now;
         }
-        ProviderUndo::Settled(Some(Box::new(UndoResult {
-            label,
-            resource: resource.clone(),
-            ok: outcome.is_ok(),
-            error: outcome.err(),
-            kept: None,
-        })))
+        let removed = format!("Removed Tailscale OAuth client {name}");
+        let result = match outcome {
+            Ok(Some(why)) => UndoResult::kept(
+                resource.clone(),
+                format!("Kept Tailscale OAuth client {name}: {why}"),
+                why,
+            ),
+            Ok(None) => UndoResult::done(resource.clone(), removed),
+            Err(error) => UndoResult::failed(resource.clone(), removed, error),
+        };
+        ProviderUndo::Settled(Some(Box::new(result)))
     }
 
     /// Undo a Tailscale Service (ADR 065 D4): keep it while any Serve entry
@@ -761,13 +764,11 @@ impl<'a> TailscaleRun<'a> {
         let kept = |entry: &mut JournalEntry, why: String| {
             entry.state = JournalState::Absent;
             entry.at = now;
-            ProviderUndo::Settled(Some(Box::new(UndoResult {
-                label: format!("Kept `{name}`: {why}"),
-                resource: resource.clone(),
-                ok: true,
-                error: None,
-                kept: Some(why),
-            })))
+            ProviderUndo::Settled(Some(Box::new(UndoResult::kept(
+                resource.clone(),
+                format!("Kept `{name}`: {why}"),
+                why,
+            ))))
         };
         let failed = |what: &str, error: String| {
             ProviderUndo::Stop(Stop::Failed(format!(
@@ -788,13 +789,10 @@ impl<'a> TailscaleRun<'a> {
                 Ok(ServiceDeletion::Deleted) => {
                     entry.state = JournalState::Absent;
                     entry.at = now;
-                    ProviderUndo::Settled(Some(Box::new(UndoResult {
-                        label: format!("Deleted `{name}` from {tailnet}"),
-                        resource: resource.clone(),
-                        ok: true,
-                        error: None,
-                        kept: None,
-                    })))
+                    ProviderUndo::Settled(Some(Box::new(UndoResult::done(
+                        resource.clone(),
+                        format!("Deleted `{name}` from {tailnet}"),
+                    ))))
                 }
                 Ok(ServiceDeletion::Gone) => {
                     entry.state = JournalState::Absent;

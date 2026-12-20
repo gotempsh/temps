@@ -36,10 +36,10 @@ use super::model::{
     FindingLevel, Intent, JournalEntry, JournalState, PlanBlocked, PlanOption, PlanOptionKind,
     PlanRequest, PlanStep, PlannedRecord, PreviousChoice, PrivateDns, ReachAction, ReachFinding,
     ReachState, ReachabilityChoices, ReachabilityPlan, ResumeRequest, RunResource, RunState,
-    RunStep, RunStepStatus, RunView, StepKind, UndoResult, WayInChoice,
+    RunStep, RunStepStatus, RunView, ServiceDefinition, StepKind, UndoResult, WayInChoice,
 };
 use super::plan::permissions_for;
-use super::service::ReachabilityService;
+use super::service::{Decided, ReachabilityService};
 use super::token_check::{
     PermissionCheck, PermissionState, TokenCheckRequest, TokenCheckResult, TokenPermission,
     ZoneScope,
@@ -628,7 +628,7 @@ async fn undo_reachability_run(
         &auth,
         &metadata,
         &attempt.run,
-        undo_audit_details(&attempt.results, attempt.run.state),
+        undo_audit_details(&attempt.results, &attempt.run),
     )
     .await;
     Ok(Json(attempt.run))
@@ -647,6 +647,9 @@ struct UndoAuditDetails {
     /// Not removed: undo again to retry.
     failed: Vec<UndoAuditNote>,
     state: &'static str,
+    /// Why undo stopped or what it could not finish, as the run shows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -655,12 +658,13 @@ struct UndoAuditNote {
     reason: String,
 }
 
-fn undo_audit_details(results: &[UndoResult], state: RunState) -> serde_json::Value {
+fn undo_audit_details(results: &[UndoResult], run: &RunView) -> serde_json::Value {
     let mut details = UndoAuditDetails {
         removed: Vec::new(),
         kept: Vec::new(),
         failed: Vec::new(),
-        state: state.as_str(),
+        state: run.state.as_str(),
+        error: run.error.clone(),
     };
     for result in results {
         let resource = result.resource.describe();
@@ -772,31 +776,41 @@ async fn decide_reachability_conflict(
     }
     let key = request.key.clone();
     let decision = request.decision;
-    let run = state
+    let decided = state
         .service
         .decide(project_id, environment_id, run_id, request)
         .await?;
-    if let Some((tailnet, name, definition)) = shown {
-        audit(
-            &state,
-            "TAILSCALE_SERVICE_DELETE_CONFIRMED",
-            &auth,
-            &metadata,
-            &run,
-            serde_json::json!({ "tailnet": tailnet, "service": name, "shown": definition }),
-        )
-        .await;
+    for (action, details) in decide_audit_records(&decided, &key, decision, shown) {
+        audit(&state, action, &auth, &metadata, &decided.run, details).await;
     }
-    audit(
-        &state,
+    Ok(Json(decided.run))
+}
+
+/// The audit records of a decision, in order: the confirmed Tailscale
+/// Service delete, the decision, and, when it carried undo on, what that
+/// undo removed, kept and could not remove, as an undo request logs it.
+fn decide_audit_records(
+    decided: &Decided,
+    key: &str,
+    decision: Decision,
+    shown: Option<(String, String, ServiceDefinition)>,
+) -> Vec<(&'static str, serde_json::Value)> {
+    let run = &decided.run;
+    let mut records = Vec::new();
+    if let Some((tailnet, name, definition)) = shown {
+        records.push((
+            "TAILSCALE_SERVICE_DELETE_CONFIRMED",
+            serde_json::json!({ "tailnet": tailnet, "service": name, "shown": definition }),
+        ));
+    }
+    records.push((
         "REACHABILITY_CONFLICT_DECIDED",
-        &auth,
-        &metadata,
-        &run,
         serde_json::json!({ "key": key, "decision": decision, "state": run.state.as_str() }),
-    )
-    .await;
-    Ok(Json(run))
+    ));
+    if let Some(results) = &decided.undo {
+        records.push(("REACHABILITY_RUN_UNDONE", undo_audit_details(results, run)));
+    }
+    records
 }
 
 /// The step-up an apply needs when its option changes an existing
@@ -1010,30 +1024,16 @@ mod tests {
             content: Some("203.0.113.5".into()),
         };
         let results = vec![
-            UndoResult {
-                resource: certificate.clone(),
-                label: "Kept the certificate record for myapp.example.com".into(),
-                ok: true,
-                error: None,
-                kept: Some("recorded before ids were kept".into()),
-            },
-            UndoResult {
-                resource: record.clone(),
-                label: "Removed the record".into(),
-                ok: false,
-                error: Some("the provider is down".into()),
-                kept: None,
-            },
-            UndoResult {
-                resource: attached.clone(),
-                label: "Detached myapp.example.com".into(),
-                ok: true,
-                error: None,
-                kept: None,
-            },
+            UndoResult::kept(
+                certificate.clone(),
+                "Kept the certificate record for myapp.example.com",
+                "recorded before ids were kept",
+            ),
+            UndoResult::failed(record.clone(), "Removed the record", "the provider is down"),
+            UndoResult::done(attached.clone(), "Detached myapp.example.com"),
         ];
         assert_eq!(
-            undo_audit_details(&results, RunState::Failed),
+            undo_audit_details(&results, &run_in(RunState::Failed, None)),
             serde_json::json!({
                 "removed": [attached.describe()],
                 "kept": [{
@@ -1047,6 +1047,102 @@ mod tests {
                 "state": "failed",
             })
         );
+    }
+
+    /// A run in `state`, showing `error`.
+    fn run_in(state: RunState, error: Option<&str>) -> RunView {
+        let now = chrono::Utc::now();
+        super::super::service::run_view(&temps_entities::reachability_runs::Model {
+            id: 7,
+            project_id: Some(1),
+            environment_id: Some(2),
+            kind: "apply".into(),
+            audience: "public".into(),
+            address: Some("myapp.example.com".into()),
+            option: "direct".into(),
+            plan_id: None,
+            state: state.as_str().to_string(),
+            steps: serde_json::json!([]),
+            journal: serde_json::json!([]),
+            context: serde_json::json!({}),
+            undo: None,
+            error: error.map(str::to_string),
+            live_url: None,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+            finished_at: Some(now),
+        })
+    }
+
+    /// An undo that stopped is audited with why, and with the resource it
+    /// stopped at among what it could not remove.
+    #[test]
+    fn the_undo_audit_says_why_undo_stopped() {
+        let record = RunResource::DnsRecord {
+            hostname: "myapp.example.com".into(),
+            label: "myapp".into(),
+            record_type: "A".into(),
+            content: Some("203.0.113.5".into()),
+        };
+        let why = "Temps could not read the A record for myapp.example.com.";
+        let results = vec![UndoResult::failed(
+            record.clone(),
+            "Could not undo the record",
+            why,
+        )];
+        let error = format!("Undo stopped: {why}");
+        assert_eq!(
+            undo_audit_details(&results, &run_in(RunState::Succeeded, Some(&error))),
+            serde_json::json!({
+                "removed": [],
+                "kept": [],
+                "failed": [{ "resource": record.describe(), "reason": why }],
+                "state": "succeeded",
+                "error": error,
+            })
+        );
+    }
+
+    /// A decision that carries undo on is audited as the decision and as
+    /// the undo it carried on, with what that removed, kept and could not
+    /// remove; one that only answers the conflict is audited as a decision.
+    #[test]
+    fn a_decision_that_carries_undo_on_is_audited_as_an_undo() {
+        let attached = RunResource::CustomDomain {
+            id: 50,
+            domain: "myapp.example.com".into(),
+        };
+        let decided = Decided {
+            run: run_in(RunState::Undone, None),
+            undo: Some(vec![UndoResult::done(
+                attached.clone(),
+                "Removed custom domain myapp.example.com",
+            )]),
+        };
+        let records = decide_audit_records(&decided, "run7/dns/myapp", Decision::Keep, None);
+        let actions: Vec<&str> = records.iter().map(|(action, _)| *action).collect();
+        assert_eq!(
+            actions,
+            vec!["REACHABILITY_CONFLICT_DECIDED", "REACHABILITY_RUN_UNDONE"]
+        );
+        assert_eq!(
+            records[1].1,
+            serde_json::json!({
+                "removed": [attached.describe()],
+                "kept": [],
+                "failed": [],
+                "state": "undone",
+            })
+        );
+
+        let answered = Decided {
+            run: run_in(RunState::Interrupted, None),
+            undo: None,
+        };
+        let records = decide_audit_records(&answered, "run7/dns/myapp", Decision::Keep, None);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, "REACHABILITY_CONFLICT_DECIDED");
     }
 
     fn edge_rule(purpose: EdgeRulePurpose) -> RunResource {
