@@ -2346,6 +2346,85 @@ impl NotificationProvider for WebhookProvider {
     }
 }
 
+/// The configuration fields that decide where a provider's messages go, by
+/// provider type. Credentials, sender names and transport options are left
+/// out: changing them does not move the destination. A type not listed here
+/// is compared on its whole configuration.
+fn destination_keys(provider_type: &str) -> Option<&'static [&'static str]> {
+    match provider_type {
+        "email" => Some(&["smtp_host", "smtp_port"]),
+        "cloudflare" => Some(&["account_id"]),
+        "slack" => Some(&["webhook_url", "channel"]),
+        "webhook" => Some(&["url"]),
+        TELEGRAM_PROVIDER_TYPE => Some(&["chat_id", "message_thread_id"]),
+        _ => None,
+    }
+}
+
+/// Whether a provider type lists its recipients in `to_addresses`.
+fn has_recipient_list(provider_type: &str) -> bool {
+    matches!(provider_type, "email" | "cloudflare")
+}
+
+/// The recipients in `config`'s `to_addresses`, trimmed and lowercased.
+fn recipients(config: &serde_json::Value) -> Vec<String> {
+    config
+        .get("to_addresses")
+        .and_then(serde_json::Value::as_array)
+        .map(|addresses| {
+            addresses
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(|address| address.trim().to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Which part of a provider a change took away, as the configuration to tell
+/// it with: `before` itself when the provider is no longer reached
+/// (`after` is `None`) or now goes somewhere else; `before` narrowed to the
+/// removed recipients when only some recipients were removed from a list;
+/// `None` when every destination it had is still reached.
+fn departed_destination(
+    provider_type: &str,
+    before: &serde_json::Value,
+    after: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let Some(after) = after else {
+        return Some(before.clone());
+    };
+    let same_place = match destination_keys(provider_type) {
+        Some(keys) => keys.iter().all(|key| before.get(key) == after.get(key)),
+        None => before == after,
+    };
+    if !same_place {
+        return Some(before.clone());
+    }
+    if !has_recipient_list(provider_type) {
+        return None;
+    }
+    let kept = recipients(after);
+    let removed: Vec<serde_json::Value> = before
+        .get("to_addresses")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|address| {
+            address
+                .as_str()
+                .is_some_and(|address| !kept.contains(&address.trim().to_ascii_lowercase()))
+        })
+        .cloned()
+        .collect();
+    if removed.is_empty() {
+        return None;
+    }
+    let mut narrowed = before.clone();
+    narrowed["to_addresses"] = serde_json::Value::Array(removed);
+    Some(narrowed)
+}
+
 /// The destinations a notification of one severity reached at one moment,
 /// with the configuration each had; see
 /// [`NotificationService::snapshot_destinations`]. Short-lived: it holds
@@ -3632,13 +3711,17 @@ impl NotificationService {
     /// Send `notification` to every destination of `before` that a change
     /// since took away: a provider no longer reached at the snapshot's
     /// severity (deleted, disabled, or no longer on a route covering it), or
-    /// reached with a different configuration (a new address, channel or
-    /// URL). Each goes out with the configuration it had when the snapshot
-    /// was taken, so the old destination hears that it was replaced.
+    /// reached somewhere else (see [`departed_destination`]: a new URL,
+    /// channel, chat or mail server, or recipients removed from its list).
+    /// Each goes out with the configuration it had when the snapshot was
+    /// taken, narrowed to the removed recipients when only some were, so
+    /// the old destination hears that it was replaced.
     ///
-    /// A destination still reached as before is skipped: the change's own
-    /// notification reaches it. Failures are logged per destination and do
-    /// not stop the others. Returns how many destinations accepted it.
+    /// A destination still reached as before is skipped, whatever else
+    /// changed (a rotated password or token, a new sender name): the
+    /// change's own notification reaches it. Failures are logged per
+    /// destination and do not stop the others. Returns how many
+    /// destinations accepted it.
     pub async fn notify_departed(
         &self,
         before: DestinationSnapshot,
@@ -3653,12 +3736,35 @@ impl NotificationService {
             .collect();
         let mut accepted = 0;
         for (provider, config) in before.providers {
-            if now.get(&provider.id) == Some(&config) && config.is_some() {
+            let Some(config) = config else {
+                warn!(
+                    provider_id = provider.id,
+                    provider_type = %provider.provider_type,
+                    "a notification destination's configuration could not be read before a channel change; it cannot be told"
+                );
                 continue;
-            }
-            let delivered = match self.load_provider(&provider).await {
-                Ok(loaded) => loaded.send(notification).await,
-                Err(error) => Err(error),
+            };
+            let current = now.get(&provider.id).and_then(Option::as_ref);
+            let Some(departed) = departed_destination(&provider.provider_type, &config, current)
+            else {
+                continue;
+            };
+            let delivered = match self
+                .encryption_service
+                .encrypt_string(&departed.to_string())
+            {
+                Ok(encrypted) => {
+                    let mut model = provider.clone();
+                    model.config = encrypted;
+                    match self.load_provider(&model).await {
+                        Ok(loaded) => loaded.send(notification).await,
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(error) => Err(NotificationError::ConfigDecryption {
+                    provider_id: Some(provider.id),
+                    reason: error.to_string(),
+                }),
             };
             match delivered {
                 Ok(()) => {
@@ -5076,13 +5182,22 @@ mod tests {
     }
 
     fn stored_email_config(service: &NotificationService, port: u16, recipient: &str) -> String {
+        stored_email_config_from(service, port, recipient, None)
+    }
+
+    fn stored_email_config_from(
+        service: &NotificationService,
+        port: u16,
+        recipient: &str,
+        from_name: Option<&str>,
+    ) -> String {
         let config = serde_json::json!({
             "smtp_host": "127.0.0.1",
             "smtp_port": port,
             "username": null,
             "password": null,
             "from_address": "temps@example.com",
-            "from_name": null,
+            "from_name": from_name,
             "to_addresses": [recipient],
             "tls_mode": "None",
             "starttls_required": false,
@@ -5092,6 +5207,99 @@ mod tests {
             .encryption_service
             .encrypt_string(&config.to_string())
             .unwrap()
+    }
+
+    fn email_destination(password: &str, from_name: &str, to: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "smtp_host": "smtp.example.test",
+            "smtp_port": 587,
+            "username": "alerts",
+            "password": password,
+            "from_address": "temps@example.test",
+            "from_name": from_name,
+            "to_addresses": to,
+            "tls_mode": "Starttls",
+        })
+    }
+
+    /// Editing what does not decide where messages go (a rotated password,
+    /// a new sender name, another bot token) takes nothing away: the change's
+    /// own notification still reaches those destinations.
+    #[test]
+    fn an_edit_that_keeps_the_destination_takes_nothing_away() {
+        let before = email_destination("old-secret", "Temps", &["ops@example.test"]);
+        let rotated = email_destination("new-secret", "Temps alerts", &["OPS@example.test"]);
+        assert_eq!(departed_destination("email", &before, Some(&rotated)), None);
+
+        let telegram = serde_json::json!({"bot_token": "1:old", "chat_id": "-100"});
+        let new_bot = serde_json::json!({"bot_token": "2:new", "chat_id": "-100"});
+        assert_eq!(
+            departed_destination(TELEGRAM_PROVIDER_TYPE, &telegram, Some(&new_bot)),
+            None
+        );
+
+        let webhook =
+            serde_json::json!({"url": "https://hooks.example.test/a", "headers": {"x": "1"}});
+        let new_header =
+            serde_json::json!({"url": "https://hooks.example.test/a", "headers": {"x": "2"}});
+        assert_eq!(
+            departed_destination("webhook", &webhook, Some(&new_header)),
+            None
+        );
+
+        // Adding a recipient removes nobody.
+        let added = email_destination(
+            "old-secret",
+            "Temps",
+            &["ops@example.test", "new@example.test"],
+        );
+        assert_eq!(departed_destination("email", &before, Some(&added)), None);
+    }
+
+    /// A destination that is gone, or now somewhere else, is told with what
+    /// it had; when only some recipients were removed, only they are told.
+    #[test]
+    fn a_destination_moved_or_removed_is_told_with_what_it_had() {
+        let before = email_destination("s", "Temps", &["ops@example.test", "lead@example.test"]);
+        assert_eq!(
+            departed_destination("email", &before, None),
+            Some(before.clone())
+        );
+
+        let mut new_server = before.clone();
+        new_server["smtp_host"] = serde_json::json!("mail.elsewhere.test");
+        assert_eq!(
+            departed_destination("email", &before, Some(&new_server)),
+            Some(before.clone())
+        );
+
+        let fewer = email_destination("s", "Temps", &["ops@example.test", "new@example.test"]);
+        let told = departed_destination("email", &before, Some(&fewer)).unwrap();
+        assert_eq!(
+            told["to_addresses"],
+            serde_json::json!(["lead@example.test"])
+        );
+        assert_eq!(told["smtp_host"], before["smtp_host"]);
+
+        let slack =
+            serde_json::json!({"webhook_url": "https://hooks.example.test/s", "channel": "#ops"});
+        let other_channel =
+            serde_json::json!({"webhook_url": "https://hooks.example.test/s", "channel": "#all"});
+        assert_eq!(
+            departed_destination("slack", &slack, Some(&other_channel)),
+            Some(slack.clone())
+        );
+
+        // A type without known destination fields: any change counts.
+        let unknown = serde_json::json!({"a": 1});
+        assert_eq!(
+            departed_destination("pager", &unknown, Some(&serde_json::json!({"a": 2}))),
+            Some(unknown.clone())
+        );
+        assert_eq!(
+            departed_destination("pager", &unknown, Some(&unknown)),
+            None
+        );
     }
 
     /// A channel change is reported through the routes as they are after it.
@@ -5121,6 +5329,23 @@ mod tests {
             .await
             .unwrap();
         let notice = Notification::new("Notification channel changed or removed", "Notice");
+
+        // A provider edited without moving it (here a new sender name, as a
+        // password rotation would be) is not told.
+        let before = service
+            .snapshot_destinations(NotificationSeverity::Critical)
+            .await
+            .unwrap();
+        let mut rewritten: notification_providers::ActiveModel = kept.clone().into();
+        rewritten.config = Set(stored_email_config_from(
+            &service,
+            port,
+            "kept@example.test",
+            Some("Temps alerts"),
+        ));
+        rewritten.update(db.as_ref()).await.unwrap();
+        assert_eq!(service.notify_departed(before, &notice).await.unwrap(), 0);
+        assert!(delivered.lock().unwrap().is_empty());
 
         // A provider is given a new address.
         let before = service
