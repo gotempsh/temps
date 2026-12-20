@@ -30,6 +30,7 @@ import {
   Skeleton,
 } from '@temps-sdk/ui'
 import { CreateRuleDialog } from '@/components/network-policy/CreateRuleDialog'
+import { DefaultEnvironmentEgress } from '@/components/network-policy/DefaultEnvironmentEgress'
 import { SubjectPolicyPanel } from '@/components/network-policy/SubjectPolicyPanel'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
 import { ReadFailure } from '@/components/ui/read-failure'
@@ -428,6 +429,7 @@ export function NetworkPolicyPage() {
         actions={canEdit ? addRuleButton : undefined}
       />
       <NodeModesSummary />
+      <DefaultEnvironmentEgress canEdit={canEdit} />
       <RuleFilters
         draftKind={draftKind}
         draftId={draftId}

@@ -5,6 +5,8 @@ import { test, expect, describe } from 'bun:test'
 import {
   capabilityRemedy,
   describeCapability,
+  describeTransportCheck,
+  nodesWithoutMtls,
   describeConnection,
   describePairing,
   hubTargetFor,
@@ -401,5 +403,61 @@ describe('nodes mesh disable', () => {
     expect(disable).toBeDefined()
     expect(disable?.options.map((option) => option.long).sort()).toEqual(['--json', '--yes'])
     expect(disable?.description()).toContain('Refused, with the reason')
+  })
+})
+
+describe('describeTransportCheck', () => {
+  test('a hardened check has nothing to say', () => {
+    expect(
+      describeTransportCheck({
+        configured: true,
+        reason: null,
+        setup_path: null,
+        setting: 'multi_node.require_mtls',
+        value: true,
+        hardened_value: true,
+      }),
+    ).toEqual({ status: 'hardened', detail: null })
+  })
+
+  test('an open check names its reason, its setting and the hardened value', () => {
+    expect(
+      describeTransportCheck({
+        configured: false,
+        reason: 'The shared join token is still accepted.',
+        setup_path: '/settings/nodes',
+        setting: 'multi_node.legacy_shared_token_enabled',
+        value: true,
+        hardened_value: false,
+      }),
+    ).toEqual({
+      status: 'open',
+      detail:
+        'The shared join token is still accepted. Setting: multi_node.legacy_shared_token_enabled = true (hardened: false).',
+    })
+  })
+})
+
+describe('nodesWithoutMtls', () => {
+  test('names only the nodes reached without mutual TLS', () => {
+    const check = {
+      configured: true,
+      reason: null,
+      setup_path: null,
+      setting: 'multi_node.require_mtls',
+      value: true,
+      hardened_value: true,
+    }
+    expect(
+      nodesWithoutMtls({
+        mtls: check,
+        shared_join_token: check,
+        has_shared_join_token: false,
+        nodes: [
+          { node_id: 1, name: 'worker-a', role: 'worker', status: 'active', mtls: true },
+          { node_id: 2, name: 'worker-b', role: 'worker', status: 'active', mtls: false },
+        ],
+      }),
+    ).toEqual(['worker-b'])
   })
 })

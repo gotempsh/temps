@@ -26,6 +26,7 @@ import { useParams } from 'react-router'
 import { toast } from 'sonner'
 import { EnvironmentConfigurationCard } from './EnvironmentConfigurationCard'
 import { EnvironmentContainerExecCard } from './EnvironmentContainerExecCard'
+import { EnvironmentEgressCard } from './EnvironmentEgressCard'
 import { EnvironmentIngressCard } from './EnvironmentIngressCard'
 import { EnvironmentVolumesCard } from './EnvironmentVolumesCard'
 import { PurgeAssetCacheCard } from './PurgeAssetCacheCard'
@@ -303,6 +304,12 @@ export function EnvironmentDetail({
 
       <EnvironmentIngressCard
         key={`ingress:${environment.id}`}
+        projectId={project.id}
+        environmentId={environment.id}
+      />
+
+      <EnvironmentEgressCard
+        key={`egress-profile:${environment.id}`}
         projectId={project.id}
         environmentId={environment.id}
       />

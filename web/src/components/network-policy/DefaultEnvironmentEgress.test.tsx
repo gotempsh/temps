@@ -1,0 +1,170 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { afterEach, expect, test } from 'bun:test'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from '@testing-library/react'
+import { Toaster, toast } from 'sonner'
+import type { NetworkPolicySettings } from '@/lib/network-policy'
+import { installBrowserWindow } from '@/test/dom'
+import { jsonResponse, mockApi } from '@/test/fetch-mock'
+import {
+  DefaultEnvironmentEgress,
+  restrictedDefaultNotEnforcedReason,
+} from './DefaultEnvironmentEgress'
+
+installBrowserWindow()
+afterEach(() => {
+  cleanup()
+  toast.dismiss()
+})
+
+const READ = 'GET /network-policy/settings'
+const WRITE = 'PATCH /network-policy/settings'
+const REASON =
+  '1 of 2 nodes is not in Enforce mode: worker-1 (off). A workload placed there is not restricted.'
+
+function settings(
+  overrides: Partial<NetworkPolicySettings> = {}
+): NetworkPolicySettings {
+  return {
+    default_environment_egress: 'open',
+    updated_at: '2026-01-01T00:00:00Z',
+    updated_by: null,
+    enforcement: {
+      configured: false,
+      placed: false,
+      reason: REASON,
+      setup_path: '/settings/network-policy',
+      nodes: [],
+    },
+    ...overrides,
+  }
+}
+
+function renderSection(canEdit: boolean) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  })
+  return render(
+    <QueryClientProvider client={client}>
+      <DefaultEnvironmentEgress canEdit={canEdit} />
+      <Toaster />
+    </QueryClientProvider>
+  )
+}
+
+function pressed(view: ReturnType<typeof render>, name: RegExp) {
+  return view.getByRole('button', { name }).getAttribute('aria-pressed')
+}
+
+test('the stored default is the selected option, and open warns about nothing', async () => {
+  const api = mockApi({ [READ]: () => jsonResponse(settings()) })
+  const view = renderSection(true)
+
+  await waitFor(() => expect(pressed(view, /^Open/)).toBe('true'))
+  expect(pressed(view, /^Restricted/)).toBe('false')
+  expect(view.queryByText('Not enforced on every node')).toBeNull()
+  api.restore()
+})
+
+test('an admin makes restricted the default and is told where it will not hold', async () => {
+  let sent: unknown
+  const api = mockApi({
+    [READ]: () => jsonResponse(settings()),
+    [WRITE]: async (request) => {
+      sent = await request.json()
+      return jsonResponse(
+        settings({ default_environment_egress: 'restricted', updated_by: 1 })
+      )
+    },
+  })
+  const view = renderSection(true)
+  await waitFor(() => expect(pressed(view, /^Open/)).toBe('true'))
+
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: /^Restricted/ }))
+  })
+
+  await waitFor(() => expect(pressed(view, /^Restricted/)).toBe('true'))
+  expect(sent).toEqual({ default_environment_egress: 'restricted' })
+  expect(view.getByText('Not enforced on every node')).toBeTruthy()
+  expect(view.getAllByText(REASON).length).toBeGreaterThan(0)
+  expect(
+    await view.findByText(
+      'New environments start restricted, not enforced everywhere'
+    )
+  ).toBeTruthy()
+  api.restore()
+})
+
+test('a refused change is reported and the default stays as it was', async () => {
+  const api = mockApi({
+    [READ]: () => jsonResponse(settings()),
+    [WRITE]: () =>
+      jsonResponse(
+        {
+          title: 'Invalid Network Policy',
+          status: 400,
+          detail: "default_environment_egress must be 'open' or 'restricted'",
+        },
+        400
+      ),
+  })
+  const view = renderSection(true)
+  await waitFor(() => expect(pressed(view, /^Open/)).toBe('true'))
+
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: /^Restricted/ }))
+  })
+
+  expect(await view.findByText('Could not change the default')).toBeTruthy()
+  expect(
+    await view.findByText(
+      "default_environment_egress must be 'open' or 'restricted'"
+    )
+  ).toBeTruthy()
+  expect(pressed(view, /^Open/)).toBe('true')
+  api.restore()
+})
+
+test('without edit rights the default is shown and cannot be changed', async () => {
+  const api = mockApi({
+    [READ]: () =>
+      jsonResponse(settings({ default_environment_egress: 'restricted' })),
+  })
+  const view = renderSection(false)
+
+  await waitFor(() => expect(pressed(view, /^Restricted/)).toBe('true'))
+  expect(
+    view.getByText('Read-only: only instance admins can change the default.')
+  ).toBeTruthy()
+  const open = view.getByRole('button', { name: /^Open/ }) as HTMLButtonElement
+  expect(open.disabled).toBe(true)
+  await act(async () => {
+    fireEvent.click(open)
+  })
+  expect(api.called('PATCH', '/network-policy/settings')).toBe(false)
+  api.restore()
+})
+
+test('a restricted default that every node enforces has no warning', () => {
+  expect(
+    restrictedDefaultNotEnforcedReason({
+      default_environment_egress: 'restricted',
+      enforcement: { configured: true, placed: false, nodes: [] },
+    })
+  ).toBeNull()
+  expect(
+    restrictedDefaultNotEnforcedReason({
+      default_environment_egress: 'restricted',
+      enforcement: { configured: false, placed: false, nodes: [] },
+    })
+  ).toContain('Not every node is in Enforce mode')
+})

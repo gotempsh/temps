@@ -44,6 +44,7 @@ import { queryKeyPrefix } from '@/lib/refresh'
 import { workerIngressWay } from '@/lib/worker-ingress'
 import { ingressSetupUrl } from '@/components/nodes/ingress-setup'
 import { NodeSandboxesPanel } from '@/components/nodes/NodeSandboxesPanel'
+import { NodeTransportCard } from '@/components/nodes/NodeTransportCard'
 import { EdgeCacheCard } from '@/components/nodes/EdgeCacheCard'
 import { NodeRoleBadge } from '@/components/nodes/NodeRoleBadge'
 import { NodeLabelsCard } from '@/components/nodes/NodeLabelsCard'
@@ -2112,6 +2113,10 @@ export function NodesPage() {
             )}
           </CardContent>
         </Card>
+
+        <div id="node-transport" className="scroll-mt-20">
+          <NodeTransportCard />
+        </div>
 
         <Collapsible
           open={advancedOpen}

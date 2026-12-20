@@ -10,6 +10,7 @@ import {
   nodePairingCancel,
   nodePairingCreate,
   nodePairingList,
+  nodeTransportStatusGet,
   wireguardMeshDisable,
   wireguardMeshEnable,
   wireguardMeshHubSet,
@@ -18,6 +19,8 @@ import {
 import type {
   NodeCapabilityResponse,
   NodePairingResponse,
+  NodeTransportCheck,
+  NodeTransportStatus,
   WireguardMeshCheckStatus,
   WireguardMeshHubTarget,
   WireguardMeshLink,
@@ -61,6 +64,26 @@ export function describeCapability(capability: NodeCapabilityResponse): string {
     )
   }
   return targets.join(' + ')
+}
+
+/**
+ * One node transport check as a status word and, when it is still open, the
+ * reason and the setting that closes it. The CLI never flips the setting
+ * itself: requiring mutual TLS before every node has a certificate is what
+ * the setting warns against.
+ */
+export function describeTransportCheck(check: NodeTransportCheck): {
+  status: string
+  detail: string | null
+} {
+  if (check.configured) return { status: 'hardened', detail: null }
+  const setting = `${check.setting} = ${String(check.value)} (hardened: ${String(check.hardened_value)})`
+  return { status: 'open', detail: `${check.reason ?? 'Not hardened.'} Setting: ${setting}.` }
+}
+
+/** Node names reached without mutual TLS. */
+export function nodesWithoutMtls(status: NodeTransportStatus): string[] {
+  return status.nodes.filter((node) => !node.mtls).map((node) => node.name)
 }
 
 /**
@@ -364,6 +387,15 @@ export function registerNodesCommands(program: Command): void {
     .option('--json', 'Output in JSON format')
     .action(capabilityAction)
 
+  nodes
+    .command('transport')
+    .description(
+      'Show which nodes the control plane reaches without mutual TLS and whether the shared ' +
+        'join token is still accepted, with the setting that closes each'
+    )
+    .option('--json', 'Output in JSON format')
+    .action(transportAction)
+
   const mesh = nodes
     .command('mesh')
     .description(
@@ -509,6 +541,44 @@ async function capabilityAction(options: { json?: boolean }): Promise<void> {
     console.log(`  ${colors.muted(capabilityRemedy(result))}`)
   }
 
+  newline()
+}
+
+async function transportAction(options: { json?: boolean }): Promise<void> {
+  await requireAuth()
+  await setupClient()
+
+  const result = await withSpinner('Reading node transport...', async () => {
+    const { data, error } = await nodeTransportStatusGet()
+    if (error || !data) {
+      throw new Error(getErrorMessage(error))
+    }
+    return data
+  })
+
+  if (options.json) {
+    json(result)
+    return
+  }
+
+  newline()
+  header(`${icons.globe} Node transport`)
+  const checks: [string, NodeTransportCheck][] = [
+    ['Mutual TLS', result.mtls],
+    ['Shared join token', result.shared_join_token],
+  ]
+  for (const [title, check] of checks) {
+    const described = describeTransportCheck(check)
+    keyValue(
+      title,
+      described.status === 'hardened' ? colors.success(described.status) : colors.warning(described.status)
+    )
+    if (described.detail) {
+      console.log(`  ${colors.muted(described.detail)}`)
+    }
+  }
+  const plain = nodesWithoutMtls(result)
+  keyValue('Nodes without mutual TLS', plain.length > 0 ? plain.join(', ') : 'none')
   newline()
 }
 

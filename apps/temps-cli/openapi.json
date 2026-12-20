@@ -33195,10 +33195,15 @@
       "EffectivePolicyResponse": {
         "properties": {
           "enforced": {
+            "description": "Whether the policy is in force where this workload runs: the same\nvalue as `enforcement.configured`. It was once true as soon as any\nnode enforced, which implied protection for workloads on other nodes.",
             "type": "boolean"
           },
+          "enforcement": {
+            "$ref": "#/components/schemas/EnforcementResponse",
+            "description": "Whether the nodes this workload runs on enforce, with the reason and\nwhere to fix it when they do not."
+          },
           "enforcing_nodes": {
-            "description": "Nodes whose mode is `enforce`. Empty: the policy is shown but not\nenforced anywhere yet (every node is `off` or `shadow`).",
+            "description": "Every node whose mode is `enforce`, wherever this workload runs.\nUse `enforcement` to know whether *this* workload is covered.",
             "items": {
               "format": "int32",
               "type": "integer"
@@ -33237,7 +33242,8 @@
           "rules",
           "inbound_links",
           "enforcing_nodes",
-          "enforced"
+          "enforced",
+          "enforcement"
         ],
         "type": "object"
       },
@@ -34500,6 +34506,77 @@
           "owner_kind",
           "owner_id",
           "generation"
+        ],
+        "type": "object"
+      },
+      "EnforcementNodeResponse": {
+        "description": "One node in an [`EnforcementResponse`].",
+        "properties": {
+          "enforcing": {
+            "description": "The mode is `enforce` and the node's enforcer is running. A node that\nis not enforcing filters nothing, whatever a profile says.",
+            "type": "boolean"
+          },
+          "mode": {
+            "description": "The node's stored mode: `off`, `shadow` or `enforce`.",
+            "example": "off",
+            "type": "string"
+          },
+          "name": {
+            "example": "worker-1",
+            "type": "string"
+          },
+          "node_id": {
+            "description": "0 is the control plane.",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "node_id",
+          "name",
+          "mode",
+          "enforcing"
+        ],
+        "type": "object"
+      },
+      "EnforcementResponse": {
+        "description": "Whether network policy is in force where a workload runs. A profile and\nits rules are stored whatever the answer; they filter traffic only on a\nnode that enforces.",
+        "properties": {
+          "configured": {
+            "description": "Every node in `nodes` enforces. When false, a `restricted` or `none`\nprofile and every deny rule protect nothing on the nodes listed as\nnot enforcing.",
+            "type": "boolean"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/EnforcementNodeResponse"
+            },
+            "type": "array"
+          },
+          "placed": {
+            "description": "True when `nodes` is where the workload runs; false when it runs\nnowhere yet (or the answer is instance-wide) and `nodes` is every\nnode it could be placed on.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why enforcement is not in force, naming the nodes; absent when\n`configured`.",
+            "example": "This environment runs on worker-1 (off), where network policy is not enforced: its profile and rules are stored but filter nothing there. Set the node's mode to Enforce.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "setup_path": {
+            "description": "The console path where node modes are set; absent when `configured`.",
+            "example": "/settings/network-policy",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "configured",
+          "placed",
+          "nodes"
         ],
         "type": "object"
       },
@@ -58982,6 +59059,38 @@
         ],
         "type": "object"
       },
+      "NetworkPolicySettingsResponse": {
+        "description": "Instance-wide network policy settings.",
+        "properties": {
+          "default_environment_egress": {
+            "description": "The egress profile a newly created environment starts with: `open`\n(reaches anything) or `restricted` (reaches only what its rules and\nservice links allow). Existing environments keep their profile.",
+            "example": "open",
+            "type": "string"
+          },
+          "enforcement": {
+            "$ref": "#/components/schemas/EnforcementResponse",
+            "description": "Whether every node enforces: what a new environment gets wherever it\nis placed. When not `configured`, a restricted default is stored on\nnew environments but filters nothing on the nodes named in `reason`."
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "updated_by": {
+            "description": "The user who last changed the settings, if anyone has.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "default_environment_egress",
+          "updated_at",
+          "enforcement"
+        ],
+        "type": "object"
+      },
       "NetworkPoolEntry": {
         "description": "Cluster-wide pool which every node must use. This is intentionally sent\nalongside the local allocation so operators and agents can detect stale or\nindependently configured nodes before routes are changed.",
         "properties": {
@@ -60646,6 +60755,111 @@
           "reads",
           "full_snapshots",
           "markers_swept"
+        ],
+        "type": "object"
+      },
+      "NodeTransportCheck": {
+        "description": "One thing about node transport that is either in its hardened state or\nnot, and the setting that decides it.",
+        "properties": {
+          "configured": {
+            "description": "Whether this is in its hardened state.",
+            "type": "boolean"
+          },
+          "hardened_value": {
+            "description": "The value that hardens it.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "What is still open and what closes it, when `configured` is false.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "setting": {
+            "description": "The setting that decides it, as the settings API names it.",
+            "example": "multi_node.require_mtls",
+            "type": "string"
+          },
+          "setup_path": {
+            "description": "Console path where it is fixed, when `configured` is false.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value": {
+            "description": "The setting's current value.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "configured",
+          "setting",
+          "value",
+          "hardened_value"
+        ],
+        "type": "object"
+      },
+      "NodeTransportNode": {
+        "description": "How one node is reached.",
+        "properties": {
+          "mtls": {
+            "description": "Whether the control plane reaches this node over mutual TLS. A node\nthat is not was registered without a certificate and is reached over\nplain HTTP with a bearer token.",
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "node_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "role": {
+            "description": "`worker` or `control`.",
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "node_id",
+          "name",
+          "role",
+          "status",
+          "mtls"
+        ],
+        "type": "object"
+      },
+      "NodeTransportStatus": {
+        "description": "Node transport, for the Worker Nodes page and the API.",
+        "properties": {
+          "has_shared_join_token": {
+            "description": "Whether a shared join token is stored at all.",
+            "type": "boolean"
+          },
+          "mtls": {
+            "$ref": "#/components/schemas/NodeTransportCheck",
+            "description": "Every node is on mutual TLS and none can register without it."
+          },
+          "nodes": {
+            "description": "Every registered node, ordered by name.",
+            "items": {
+              "$ref": "#/components/schemas/NodeTransportNode"
+            },
+            "type": "array"
+          },
+          "shared_join_token": {
+            "$ref": "#/components/schemas/NodeTransportCheck",
+            "description": "The shared join token is no longer accepted."
+          }
+        },
+        "required": [
+          "mtls",
+          "shared_join_token",
+          "has_shared_join_token",
+          "nodes"
         ],
         "type": "object"
       },
@@ -68712,6 +68926,26 @@
           "title"
         ],
         "type": "object"
+      },
+      "ProfileChangeResponse": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ProfileResponse"
+          },
+          {
+            "properties": {
+              "enforcement": {
+                "$ref": "#/components/schemas/EnforcementResponse",
+                "description": "Whether the nodes this workload runs on enforce. A profile is stored\neither way; when this is not `configured` it filters nothing yet."
+              }
+            },
+            "required": [
+              "enforcement"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "The profile now in effect, and whether it is enforced where the workload\nruns."
       },
       "ProfileResponse": {
         "properties": {
@@ -99900,6 +100134,19 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "UpdateNetworkPolicySettingsRequest": {
+        "properties": {
+          "default_environment_egress": {
+            "description": "`open` or `restricted`. Applies to environments created from now on.",
+            "example": "restricted",
+            "type": "string"
+          }
+        },
+        "required": [
+          "default_environment_egress"
+        ],
         "type": "object"
       },
       "UpdateNotificationEmailProviderRequest": {
@@ -155143,6 +155390,134 @@
         ]
       }
     },
+    "/network-policy/settings": {
+      "get": {
+        "operationId": "get_network_policy_settings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkPolicySettingsResponse"
+                }
+              }
+            },
+            "description": "Instance-wide network policy settings"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Network Policy"
+        ]
+      },
+      "patch": {
+        "operationId": "update_network_policy_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateNetworkPolicySettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkPolicySettingsResponse"
+                }
+              }
+            },
+            "description": "The settings now in effect"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Not `open` or `restricted`"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Instance administrators only"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Network Policy"
+        ]
+      }
+    },
     "/network-policy/subjects/{subject_kind}/{subject_id}": {
       "get": {
         "operationId": "get_effective_policy",
@@ -155268,11 +155643,11 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ProfileResponse"
+                  "$ref": "#/components/schemas/ProfileChangeResponse"
                 }
               }
             },
-            "description": "The profile now in effect"
+            "description": "The profile now in effect, and whether it is enforced where the workload runs"
           },
           "400": {
             "content": {
@@ -155921,6 +156296,43 @@
           }
         ],
         "summary": "Read a server's SSH host key, without logging in, so the operator can\nconfirm it before adding the server.",
+        "tags": [
+          "Nodes"
+        ],
+        "x-maturity": "beta"
+      }
+    },
+    "/nodes/transport": {
+      "get": {
+        "description": "A node listed with `mtls: false` registered without a certificate. Both\nchecks report `configured: false` with the reason and the setting to\nchange until the cluster is in its hardened state, so a client can tell\n\"not hardened yet\" from \"nothing to do\".",
+        "operationId": "NodeTransportStatusGet",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeTransportStatus"
+                }
+              }
+            },
+            "description": "Node transport status"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "How each node is reached and which join credentials are still accepted.",
         "tags": [
           "Nodes"
         ],
@@ -186598,6 +187010,95 @@
           "Project IP Access"
         ],
         "x-maturity": "beta"
+      }
+    },
+    "/projects/{project_id}/environments/{environment_id}/network-policy": {
+      "get": {
+        "description": "The same answer as the subject endpoint, readable with access to the\nproject instead of `settings:read`: the egress profile, the rules and\nlinks that open it, and whether the nodes the environment runs on enforce\nany of it. Changing the profile stays with instance administrators.",
+        "operationId": "get_environment_network_policy",
+        "parameters": [
+          {
+            "description": "The project the environment belongs to",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment id",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EffectivePolicyResponse"
+                }
+              }
+            },
+            "description": "What this environment may reach, and whether that is enforced where it runs"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions on the project"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No such environment in this project"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "An environment's network policy, for the people who work on its project",
+        "tags": [
+          "Network Policy"
+        ]
       }
     },
     "/projects/{project_id}/environments/{environment_id}/reachability": {

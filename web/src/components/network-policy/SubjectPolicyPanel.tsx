@@ -16,6 +16,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { problemDetail } from '@/lib/api-problem'
 import {
+  applyProfileChange,
   describePorts,
   describeSubject,
   effectivePolicyEnforcementText,
@@ -133,9 +134,9 @@ export function SubjectPolicyPanel({
     mutationFn: (request: SetProfileRequest) =>
       setSubjectProfile(subjectKind, subjectId, request),
     meta: { errorTitle: 'Could not change the profile' },
-    onSuccess: (profile) => {
+    onSuccess: (change) => {
       queryClient.setQueryData<EffectivePolicy>(queryKey, (previous) =>
-        previous ? { ...previous, profile } : previous
+        previous ? applyProfileChange(previous, change) : previous
       )
       toast.success(
         `Profiles for ${describeSubject(subjectKind, subjectId)} updated`

@@ -1,0 +1,260 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { AlertTriangle, Loader2, Network } from 'lucide-react'
+import { Link } from 'react-router'
+import { toast } from 'sonner'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Badge } from '@/components/ui/badge'
+import { SettingsSection } from '@/components/ui/settings-section'
+import { Skeleton } from '@/components/ui/skeleton'
+import { ErrorAlert } from '@/components/utils/ErrorAlert'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
+import { problemDetail } from '@/lib/api-problem'
+import {
+  allowedEgressDestinations,
+  applyProfileChange,
+  egressProfileSummary,
+  getEnvironmentNetworkPolicy,
+  networkPolicyKeys,
+  profileUpdate,
+  setSubjectProfile,
+  unenforcedRestrictionReason,
+  type DefaultEnvironmentEgress,
+  type EffectivePolicy,
+} from '@/lib/network-policy'
+import { cn } from '@/lib/utils'
+
+const PROFILES: { value: DefaultEnvironmentEgress; title: string }[] = [
+  { value: 'open', title: 'Open' },
+  { value: 'restricted', title: 'Restricted' },
+]
+
+const SECTION_ID = 'setting-environment-outbound-access'
+const TITLE = 'Outbound access'
+const DESCRIPTION = 'What this environment may connect to.'
+
+/** The destinations a restricted environment still reaches. */
+function AllowedDestinations({ policy }: { policy: EffectivePolicy }) {
+  const destinations = allowedEgressDestinations(policy)
+  if (destinations.length === 0) {
+    return (
+      <p className="text-sm text-muted-foreground">
+        Nothing is allowed yet: link a service to this project, or add a rule,
+        to open a destination.
+      </p>
+    )
+  }
+  return (
+    <ul
+      aria-label="Allowed destinations"
+      className="divide-y rounded-lg border text-sm"
+    >
+      {destinations.map((destination) => (
+        <li
+          key={destination.id}
+          className="flex flex-wrap items-center gap-2 p-3"
+        >
+          <Badge variant="neutral-subtle">{destination.origin}</Badge>
+          <span className="[overflow-wrap:anywhere]">{destination.text}</span>
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+/**
+ * An environment's egress profile (ADR-052 §4): what it may reach, what that
+ * blocks, and whether the node it runs on applies it. Anyone who can read the
+ * environment sees it; switching it is for instance admins.
+ */
+export function EnvironmentEgressCard({
+  projectId,
+  environmentId,
+}: {
+  projectId: number
+  environmentId: number
+}) {
+  const canEdit = useIsInstanceAdmin()
+  const queryClient = useQueryClient()
+  const queryKey = networkPolicyKeys.environment(projectId, environmentId)
+  const policyQuery = useQuery({
+    queryKey,
+    queryFn: () => getEnvironmentNetworkPolicy(projectId, environmentId),
+    meta: { errorTitle: 'Could not load outbound access' },
+  })
+  const update = useMutation({
+    mutationFn: (egress: DefaultEnvironmentEgress) => {
+      const profile = policyQuery.data?.profile
+      if (!profile) {
+        return Promise.reject(new Error('Outbound access has not loaded yet.'))
+      }
+      return setSubjectProfile(
+        'deployment',
+        environmentId,
+        profileUpdate(profile, 'egress', egress)
+      )
+    },
+    meta: { errorTitle: 'Could not change outbound access' },
+    onSuccess: (change) => {
+      queryClient.setQueryData<EffectivePolicy>(queryKey, (previous) =>
+        previous ? applyProfileChange(previous, change) : previous
+      )
+      void queryClient.invalidateQueries({ queryKey: networkPolicyKeys.all })
+      const reason = unenforcedRestrictionReason({
+        profile: change,
+        enforcement: change.enforcement,
+      })
+      if (reason) {
+        toast.warning(`Outbound access set to ${change.egress}, not enforced`, {
+          description: reason,
+        })
+      } else {
+        toast.success(`Outbound access set to ${change.egress}`)
+      }
+    },
+    onError: (error) => {
+      toast.error('Could not change outbound access', {
+        description: problemDetail(error, 'The server refused the change.'),
+      })
+    },
+  })
+
+  if (policyQuery.isPending) {
+    return (
+      <SettingsSection
+        id={SECTION_ID}
+        title={TITLE}
+        description={DESCRIPTION}
+        icon={Network}
+      >
+        <div className="space-y-3" aria-busy="true">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <Skeleton className="h-24 w-full" />
+            <Skeleton className="h-24 w-full" />
+          </div>
+          <Skeleton className="h-4 w-2/3" />
+        </div>
+      </SettingsSection>
+    )
+  }
+
+  if (policyQuery.isError) {
+    return (
+      <SettingsSection
+        id={SECTION_ID}
+        title={TITLE}
+        description={DESCRIPTION}
+        icon={Network}
+      >
+        <ErrorAlert
+          title="Could not load outbound access"
+          description={problemDetail(
+            policyQuery.error,
+            'The outbound access of this environment could not be loaded.'
+          )}
+          retry={() => policyQuery.refetch()}
+          retrying={policyQuery.isFetching}
+        />
+      </SettingsSection>
+    )
+  }
+
+  const policy = policyQuery.data
+  const egress = policy.profile.egress
+  const notEnforced = unenforcedRestrictionReason(policy)
+  const setupPath = policy.enforcement.setup_path ?? '/settings/network-policy'
+
+  return (
+    <SettingsSection
+      id={SECTION_ID}
+      title={TITLE}
+      description={DESCRIPTION}
+      icon={Network}
+    >
+      <div className="space-y-5">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          {PROFILES.map((profile) => (
+            <button
+              key={profile.value}
+              type="button"
+              disabled={!canEdit || update.isPending}
+              aria-pressed={egress === profile.value}
+              onClick={() => {
+                if (egress !== profile.value) update.mutate(profile.value)
+              }}
+              className={cn(
+                'rounded-lg border p-4 text-left transition-colors enabled:hover:bg-muted/50 disabled:cursor-not-allowed',
+                egress === profile.value
+                  ? 'border-primary bg-primary/5'
+                  : 'disabled:opacity-60'
+              )}
+            >
+              <div className="flex items-center gap-2 font-medium">
+                {profile.title}
+                {update.isPending && update.variables === profile.value ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
+                ) : null}
+              </div>
+              <p className="mt-1 text-sm text-muted-foreground">
+                {egressProfileSummary(profile.value)}
+              </p>
+            </button>
+          ))}
+        </div>
+
+        <p className="text-sm" role="status">
+          <span className="font-medium">
+            Current profile: {egress}
+            {policy.profile.egress_source === 'default'
+              ? ' (the default for environments)'
+              : ''}
+            .
+          </span>{' '}
+          <span className="text-muted-foreground">
+            {egressProfileSummary(egress)}
+          </span>
+        </p>
+
+        {notEnforced ? (
+          <Alert variant="warning">
+            <AlertTriangle className="h-4 w-4" />
+            <AlertTitle>Not enforced where this environment runs</AlertTitle>
+            <AlertDescription className="space-y-2">
+              <p>{notEnforced}</p>
+              <p>
+                Until then this environment still reaches any address.{' '}
+                <Link to={setupPath} className="font-medium underline">
+                  Node modes
+                </Link>
+              </p>
+            </AlertDescription>
+          </Alert>
+        ) : null}
+
+        {egress === 'restricted' ? (
+          <div className="space-y-2">
+            <h3 className="text-sm font-medium">Still reachable</h3>
+            <AllowedDestinations policy={policy} />
+          </div>
+        ) : null}
+
+        {canEdit ? (
+          <p className="text-sm text-muted-foreground">
+            <Link
+              to={`/settings/network-policy?kind=deployment&id=${environmentId}`}
+              className="underline"
+            >
+              Rules for this environment
+            </Link>
+          </p>
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            Read-only: only instance admins can change outbound access.
+          </p>
+        )}
+      </div>
+    </SettingsSection>
+  )
+}

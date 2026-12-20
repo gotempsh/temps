@@ -6,7 +6,10 @@ import {
   buildCreateRuleRequest,
   describePorts,
   describeSubject,
+  allowedEgressDestinations,
+  applyProfileChange,
   effectivePolicyEnforcementText,
+  egressProfileSummary,
   HOST_RULES_UNAVAILABLE,
   isNodeNetworkPolicyMode,
   networkPolicyModeUnavailableReason,
@@ -16,6 +19,7 @@ import {
   ruleDeleteBlockedReason,
   ruleNotEnforcedReason,
   rulesQuery,
+  unenforcedRestrictionReason,
   type EffectivePolicy,
   type NetworkPolicyRule,
   type RuleFormValues,
@@ -225,30 +229,181 @@ describe('display helpers', () => {
     ).toBeNull()
   })
 
-  test('enforcement text names the nodes', () => {
-    const policy: EffectivePolicy = {
-      subject_kind: 'sandbox',
-      subject_id: 1,
-      profile: {
-        egress: 'restricted',
-        ingress: 'open',
-        egress_source: 'default',
-        ingress_source: 'default',
-      },
-      rules: [],
-      inbound_links: [],
-      enforcing_nodes: [0, 3],
-      enforced: true,
-    }
-    expect(effectivePolicyEnforcementText(policy)).toBe(
-      'Enforced on the control plane, node 3.'
+  test('enforcement text names the nodes the workload runs on', () => {
+    expect(effectivePolicyEnforcementText(policy())).toBe(
+      'Enforced on control-plane, worker-3.'
     )
+  })
+
+  test('enforcement text gives the reason when a node does not enforce', () => {
+    const reason =
+      'This environment runs on worker-3 (off), which is not in Enforce mode.'
     expect(
-      effectivePolicyEnforcementText({
-        ...policy,
-        enforced: false,
-        enforcing_nodes: [],
+      effectivePolicyEnforcementText(
+        policy({
+          enforced: false,
+          enforcement: {
+            configured: false,
+            placed: true,
+            reason,
+            setup_path: '/settings/network-policy',
+            nodes: [
+              { node_id: 3, name: 'worker-3', mode: 'off', enforcing: false },
+            ],
+          },
+        })
+      )
+    ).toBe(reason)
+  })
+
+  test('a workload that runs nowhere yet is enforced when every node is', () => {
+    expect(
+      effectivePolicyEnforcementText(
+        policy({
+          enforcement: { configured: true, placed: false, nodes: [] },
+        })
+      )
+    ).toBe(
+      'Enforced: every node that can run this workload is in Enforce mode.'
+    )
+  })
+})
+
+/** A restricted sandbox enforced on the two nodes it runs on. */
+function policy(overrides: Partial<EffectivePolicy> = {}): EffectivePolicy {
+  return {
+    subject_kind: 'sandbox',
+    subject_id: 1,
+    profile: {
+      egress: 'restricted',
+      ingress: 'open',
+      egress_source: 'default',
+      ingress_source: 'default',
+    },
+    rules: [],
+    inbound_links: [],
+    enforcing_nodes: [0, 3],
+    enforced: true,
+    enforcement: {
+      configured: true,
+      placed: true,
+      nodes: [
+        { node_id: 0, name: 'control-plane', mode: 'enforce', enforcing: true },
+        { node_id: 3, name: 'worker-3', mode: 'enforce', enforcing: true },
+      ],
+    },
+    ...overrides,
+  }
+}
+
+describe('applyProfileChange', () => {
+  test('takes the new profile and what the server says is enforced', () => {
+    const next = applyProfileChange(policy(), {
+      egress: 'open',
+      ingress: 'open',
+      egress_source: 'override',
+      ingress_source: 'default',
+      enforcement: {
+        configured: false,
+        placed: true,
+        reason: 'worker-3 is in Off mode.',
+        setup_path: '/settings/network-policy',
+        nodes: [],
+      },
+    })
+    expect(next.profile).toEqual({
+      egress: 'open',
+      ingress: 'open',
+      egress_source: 'override',
+      ingress_source: 'default',
+    })
+    expect(next.enforced).toBe(false)
+    expect(next.enforcement.reason).toBe('worker-3 is in Off mode.')
+    // Everything else about the policy is kept.
+    expect(next.subject_id).toBe(1)
+  })
+})
+
+describe('egressProfileSummary', () => {
+  test('says what each profile blocks', () => {
+    expect(egressProfileSummary('open')).toBe(
+      'Reaches any address, on any port.'
+    )
+    expect(egressProfileSummary('restricted')).toContain(
+      'Every other outbound connection is blocked'
+    )
+    expect(egressProfileSummary('none')).toContain('Reaches nothing')
+    expect(egressProfileSummary('sideways')).toBe('Unknown profile "sideways".')
+  })
+})
+
+describe('allowedEgressDestinations', () => {
+  test('lists egress allow rules only, with their ports and origin', () => {
+    const destinations = allowedEgressDestinations(
+      policy({
+        rules: [
+          rule({ id: 1, port_start: 5432, origin: 'link' }),
+          rule({
+            id: 2,
+            peer_kind: 'cidr',
+            peer_ref: '10.20.0.0/16',
+            port_start: null,
+            protocol: 'any',
+            origin: 'operator',
+          }),
+          rule({
+            id: 3,
+            action: 'deny',
+            peer_kind: 'cidr',
+            peer_ref: '0.0.0.0/0',
+          }),
+          rule({ id: 4, direction: 'ingress' }),
+        ],
       })
+    )
+    expect(destinations).toEqual([
+      { id: 1, origin: 'link', text: 'service 12 on 5432/tcp' },
+      { id: 2, origin: 'operator', text: 'cidr 10.20.0.0/16 on every port' },
+    ])
+  })
+})
+
+describe('unenforcedRestrictionReason', () => {
+  const unenforced = {
+    configured: false,
+    placed: true,
+    reason: 'This environment runs on worker-3 (off).',
+    setup_path: '/settings/network-policy',
+    nodes: [],
+  }
+  test('a restricted profile on a node that does not enforce says why', () => {
+    expect(
+      unenforcedRestrictionReason(policy({ enforcement: unenforced }))
+    ).toBe('This environment runs on worker-3 (off).')
+  })
+  test('an open profile has nothing to enforce', () => {
+    expect(
+      unenforcedRestrictionReason(
+        policy({
+          profile: {
+            egress: 'open',
+            ingress: 'open',
+            egress_source: 'default',
+            ingress_source: 'default',
+          },
+          enforcement: unenforced,
+        })
+      )
+    ).toBeNull()
+  })
+  test('an enforced restriction has no warning', () => {
+    expect(unenforcedRestrictionReason(policy())).toBeNull()
+  })
+  test('a missing reason still says the restriction is not applied', () => {
+    expect(
+      unenforcedRestrictionReason(
+        policy({ enforcement: { ...unenforced, reason: null } })
+      )
     ).toContain('not enforced')
   })
 })

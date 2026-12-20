@@ -15923,10 +15923,20 @@ export type EffectiveLimits = {
 };
 
 export type EffectivePolicyResponse = {
+    /**
+     * Whether the policy is in force where this workload runs: the same
+     * value as `enforcement.configured`. It was once true as soon as any
+     * node enforced, which implied protection for workloads on other nodes.
+     */
     enforced: boolean;
     /**
-     * Nodes whose mode is `enforce`. Empty: the policy is shown but not
-     * enforced anywhere yet (every node is `off` or `shadow`).
+     * Whether the nodes this workload runs on enforce, with the reason and
+     * where to fix it when they do not.
+     */
+    enforcement: EnforcementResponse;
+    /**
+     * Every node whose mode is `enforce`, wherever this workload runs.
+     * Use `enforcement` to know whether *this* workload is covered.
      */
     enforcing_nodes: Array<number>;
     /**
@@ -16506,6 +16516,56 @@ export type EndpointDto = {
     target_ip?: string | null;
     target_port?: number | null;
     ttl: number;
+};
+
+/**
+ * One node in an [`EnforcementResponse`].
+ */
+export type EnforcementNodeResponse = {
+    /**
+     * The mode is `enforce` and the node's enforcer is running. A node that
+     * is not enforcing filters nothing, whatever a profile says.
+     */
+    enforcing: boolean;
+    /**
+     * The node's stored mode: `off`, `shadow` or `enforce`.
+     */
+    mode: string;
+    name: string;
+    /**
+     * 0 is the control plane.
+     */
+    node_id: number;
+};
+
+/**
+ * Whether network policy is in force where a workload runs. A profile and
+ * its rules are stored whatever the answer; they filter traffic only on a
+ * node that enforces.
+ */
+export type EnforcementResponse = {
+    /**
+     * Every node in `nodes` enforces. When false, a `restricted` or `none`
+     * profile and every deny rule protect nothing on the nodes listed as
+     * not enforcing.
+     */
+    configured: boolean;
+    nodes: Array<EnforcementNodeResponse>;
+    /**
+     * True when `nodes` is where the workload runs; false when it runs
+     * nowhere yet (or the answer is instance-wide) and `nodes` is every
+     * node it could be placed on.
+     */
+    placed: boolean;
+    /**
+     * Why enforcement is not in force, naming the nodes; absent when
+     * `configured`.
+     */
+    reason?: string | null;
+    /**
+     * The console path where node modes are set; absent when `configured`.
+     */
+    setup_path?: string | null;
 };
 
 /**
@@ -27563,6 +27623,29 @@ export type NetworkPolicyRuleResponse = {
 };
 
 /**
+ * Instance-wide network policy settings.
+ */
+export type NetworkPolicySettingsResponse = {
+    /**
+     * The egress profile a newly created environment starts with: `open`
+     * (reaches anything) or `restricted` (reaches only what its rules and
+     * service links allow). Existing environments keep their profile.
+     */
+    default_environment_egress: string;
+    /**
+     * Whether every node enforces: what a new environment gets wherever it
+     * is placed. When not `configured`, a restricted default is stored on
+     * new environments but filters nothing on the nodes named in `reason`.
+     */
+    enforcement: EnforcementResponse;
+    updated_at: string;
+    /**
+     * The user who last changed the settings, if anyone has.
+     */
+    updated_by?: number | null;
+};
+
+/**
  * Cluster-wide pool which every node must use. This is intentionally sent
  * alongside the local allocation so operators and agents can detect stale or
  * independently configured nodes before routes are changed.
@@ -28430,6 +28513,78 @@ export type NodeStateStatusResponse = {
      * holds back, in milliseconds (an old open transaction holds it).
      */
     watermark_lag_ms: number;
+};
+
+/**
+ * One thing about node transport that is either in its hardened state or
+ * not, and the setting that decides it.
+ */
+export type NodeTransportCheck = {
+    /**
+     * Whether this is in its hardened state.
+     */
+    configured: boolean;
+    /**
+     * The value that hardens it.
+     */
+    hardened_value: boolean;
+    /**
+     * What is still open and what closes it, when `configured` is false.
+     */
+    reason?: string | null;
+    /**
+     * The setting that decides it, as the settings API names it.
+     */
+    setting: string;
+    /**
+     * Console path where it is fixed, when `configured` is false.
+     */
+    setup_path?: string | null;
+    /**
+     * The setting's current value.
+     */
+    value: boolean;
+};
+
+/**
+ * How one node is reached.
+ */
+export type NodeTransportNode = {
+    /**
+     * Whether the control plane reaches this node over mutual TLS. A node
+     * that is not was registered without a certificate and is reached over
+     * plain HTTP with a bearer token.
+     */
+    mtls: boolean;
+    name: string;
+    node_id: number;
+    /**
+     * `worker` or `control`.
+     */
+    role: string;
+    status: string;
+};
+
+/**
+ * Node transport, for the Worker Nodes page and the API.
+ */
+export type NodeTransportStatus = {
+    /**
+     * Whether a shared join token is stored at all.
+     */
+    has_shared_join_token: boolean;
+    /**
+     * Every node is on mutual TLS and none can register without it.
+     */
+    mtls: NodeTransportCheck;
+    /**
+     * Every registered node, ordered by name.
+     */
+    nodes: Array<NodeTransportNode>;
+    /**
+     * The shared join token is no longer accepted.
+     */
+    shared_join_token: NodeTransportCheck;
 };
 
 /**
@@ -32373,6 +32528,18 @@ export type ProblemDetails = {
      */
     type?: string | null;
     [key: string]: unknown;
+};
+
+/**
+ * The profile now in effect, and whether it is enforced where the workload
+ * runs.
+ */
+export type ProfileChangeResponse = ProfileResponse & {
+    /**
+     * Whether the nodes this workload runs on enforce. A profile is stored
+     * either way; when this is not `configured` it filters nothing yet.
+     */
+    enforcement: EnforcementResponse;
 };
 
 export type ProfileResponse = {
@@ -47000,6 +47167,13 @@ export type UpdateMonitorRequest = {
      * Display name; 1 to 255 characters after trimming.
      */
     name?: string | null;
+};
+
+export type UpdateNetworkPolicySettingsRequest = {
+    /**
+     * `open` or `restricted`. Applies to environments created from now on.
+     */
+    default_environment_egress: string;
 };
 
 export type UpdateNotificationEmailProviderRequest = {
@@ -78971,6 +79145,76 @@ export type GetRuleResponses = {
 
 export type GetRuleResponse = GetRuleResponses[keyof GetRuleResponses];
 
+export type GetNetworkPolicySettingsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/network-policy/settings';
+};
+
+export type GetNetworkPolicySettingsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type GetNetworkPolicySettingsError = GetNetworkPolicySettingsErrors[keyof GetNetworkPolicySettingsErrors];
+
+export type GetNetworkPolicySettingsResponses = {
+    /**
+     * Instance-wide network policy settings
+     */
+    200: NetworkPolicySettingsResponse;
+};
+
+export type GetNetworkPolicySettingsResponse = GetNetworkPolicySettingsResponses[keyof GetNetworkPolicySettingsResponses];
+
+export type UpdateNetworkPolicySettingsData = {
+    body: UpdateNetworkPolicySettingsRequest;
+    path?: never;
+    query?: never;
+    url: '/network-policy/settings';
+};
+
+export type UpdateNetworkPolicySettingsErrors = {
+    /**
+     * Not `open` or `restricted`
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Instance administrators only
+     */
+    403: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type UpdateNetworkPolicySettingsError = UpdateNetworkPolicySettingsErrors[keyof UpdateNetworkPolicySettingsErrors];
+
+export type UpdateNetworkPolicySettingsResponses = {
+    /**
+     * The settings now in effect
+     */
+    200: NetworkPolicySettingsResponse;
+};
+
+export type UpdateNetworkPolicySettingsResponse = UpdateNetworkPolicySettingsResponses[keyof UpdateNetworkPolicySettingsResponses];
+
 export type GetEffectivePolicyData = {
     body?: never;
     path: {
@@ -79056,9 +79300,9 @@ export type SetProfileError = SetProfileErrors[keyof SetProfileErrors];
 
 export type SetProfileResponses = {
     /**
-     * The profile now in effect
+     * The profile now in effect, and whether it is enforced where the workload runs
      */
-    200: ProfileResponse;
+    200: ProfileChangeResponse;
 };
 
 export type SetProfileResponse = SetProfileResponses[keyof SetProfileResponses];
@@ -79522,6 +79766,37 @@ export type NodeSshHostKeyResponses = {
 };
 
 export type NodeSshHostKeyResponse2 = NodeSshHostKeyResponses[keyof NodeSshHostKeyResponses];
+
+export type NodeTransportStatusGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/nodes/transport';
+};
+
+export type NodeTransportStatusGetErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type NodeTransportStatusGetResponses = {
+    /**
+     * Node transport status
+     */
+    200: NodeTransportStatus;
+};
+
+export type NodeTransportStatusGetResponse = NodeTransportStatusGetResponses[keyof NodeTransportStatusGetResponses];
 
 export type WireguardMeshDisableData = {
     body?: never;
@@ -97914,6 +98189,52 @@ export type TestEnvironmentIpAccessResponses = {
 };
 
 export type TestEnvironmentIpAccessResponse = TestEnvironmentIpAccessResponses[keyof TestEnvironmentIpAccessResponses];
+
+export type GetEnvironmentNetworkPolicyData = {
+    body?: never;
+    path: {
+        /**
+         * The project the environment belongs to
+         */
+        project_id: number;
+        /**
+         * Environment id
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/network-policy';
+};
+
+export type GetEnvironmentNetworkPolicyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions on the project
+     */
+    403: ProblemDetails;
+    /**
+     * No such environment in this project
+     */
+    404: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type GetEnvironmentNetworkPolicyError = GetEnvironmentNetworkPolicyErrors[keyof GetEnvironmentNetworkPolicyErrors];
+
+export type GetEnvironmentNetworkPolicyResponses = {
+    /**
+     * What this environment may reach, and whether that is enforced where it runs
+     */
+    200: EffectivePolicyResponse;
+};
+
+export type GetEnvironmentNetworkPolicyResponse = GetEnvironmentNetworkPolicyResponses[keyof GetEnvironmentNetworkPolicyResponses];
 
 export type GetEnvironmentReachabilityData = {
     body?: never;
