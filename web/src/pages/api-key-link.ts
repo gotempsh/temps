@@ -7,6 +7,7 @@
  *
  *   /settings/keys/new?name=ci-runner&expires_in=30d&scope=project:7
  *     &access=custom&permissions=projects:read,deployments:read
+ *     &networks=203.0.113.0/24,2001:db8::/32
  *
  * A link only prefills the form. It never creates a key: the user still
  * presses Create. Every value is checked against the server's permission
@@ -15,6 +16,7 @@
  */
 
 import { canGrantPermission, canGrantRole } from './api-key-ceiling'
+import { isNetwork, MAX_ALLOWED_NETWORKS } from './api-key-networks'
 
 /** How long a new key lasts. API keys always expire, so there is no "never". */
 export const API_KEY_EXPIRY_PRESETS = ['1d', '7d', '30d', '90d', '1y'] as const
@@ -86,6 +88,8 @@ export interface ApiKeyLinkPrefill {
   scope: ApiKeyLinkScope | null
   access: ApiKeyLinkAccess | null
   permissions: string[]
+  /** Source networks the key may be used from: a link can only narrow. */
+  networks: string[]
   ignored: ApiKeyLinkIgnored
 }
 
@@ -97,6 +101,7 @@ const CONFIG_PARAMS = [
   'access',
   'role',
   'permissions',
+  'networks',
 ]
 
 function emptyIgnored(): ApiKeyLinkIgnored {
@@ -120,6 +125,7 @@ export function emptyPrefill(): ApiKeyLinkPrefill {
     scope: null,
     access: null,
     permissions: [],
+    networks: [],
     ignored: emptyIgnored(),
   }
 }
@@ -285,6 +291,36 @@ export function parseApiKeyLink(
     }
   }
 
+  const rawNetworks = params.getAll('networks')
+  if (rawNetworks.length > 0) {
+    const entries = [
+      ...new Set(
+        rawNetworks
+          .join(',')
+          .split(/[\s,]+/)
+          .map((entry) => stripControl(entry).trim())
+          .filter((entry) => entry !== '')
+      ),
+    ]
+    const invalid = entries.filter((entry) => !isNetwork(entry))
+    if (invalid.length > 0) {
+      ignored.invalid.push({
+        param: 'networks',
+        reason: `not an IP address or CIDR: ${invalid
+          .slice(0, 3)
+          .map((entry) => cutText(entry, 50))
+          .join(', ')}`,
+      })
+    } else if (entries.length > MAX_ALLOWED_NETWORKS) {
+      ignored.invalid.push({
+        param: 'networks',
+        reason: `a key lists at most ${MAX_ALLOWED_NETWORKS} networks`,
+      })
+    } else {
+      prefill.networks = entries
+    }
+  }
+
   return prefill
 }
 
@@ -326,6 +362,8 @@ export interface ApiKeyLinkConfig {
   scope: ApiKeyLinkScope
   access: ApiKeyLinkAccess | null
   permissions: readonly string[]
+  /** Allowed source networks; a link that drops them would widen the key. */
+  networks: readonly string[]
 }
 
 /** Permission names are `domain:action`; keep the colon readable in links. */
@@ -361,6 +399,8 @@ export function buildApiKeyLinkQuery(config: ApiKeyLinkConfig): string {
         `permissions=${[...config.permissions].sort().map(encodeValue).join(',')}`
       )
   }
+  if (config.networks.length > 0)
+    parts.push(`networks=${config.networks.map(encodeValue).join(',')}`)
   return parts.join('&')
 }
 

@@ -164,6 +164,10 @@ function LinkHelp() {
             <code>permissions</code>: one comma-separated list, e.g.{' '}
             <code>projects:read,deployments:read</code>
           </li>
+          <li>
+            <code>networks</code>: allowed source networks, e.g.{' '}
+            <code>203.0.113.0/24,2001:db8::/32</code>
+          </li>
         </ul>
       </div>
     </HelpPopover>
@@ -245,7 +249,7 @@ function ApiKeyCreateForm({
     prefill.expiresIn ?? DEFAULT_API_KEY_EXPIRY
   )
   const [customDate, setCustomDate] = useState('')
-  const [networksText, setNetworksText] = useState('')
+  const [networksText, setNetworksText] = useState(prefill.networks.join('\n'))
   const networksErrorId = useId()
   const [projectId, setProjectId] = useState<number | null>(
     prefill.scope?.kind === 'project' ? prefill.scope.projectId : null
@@ -385,6 +389,7 @@ function ApiKeyCreateForm({
         : { kind: 'project', projectId, environmentId },
     access,
     permissions,
+    networks: networks.entries,
   })
   const shareLink = `${window.location.origin}${API_KEY_CREATE_PATH}?${linkQuery}`
 

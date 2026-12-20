@@ -240,6 +240,7 @@ describe('buildApiKeyLinkQuery', () => {
       scope: { kind: 'project', projectId: 7, environmentId: 9 },
       access: { kind: 'custom' },
       permissions: ['projects:read', 'deployments:read'],
+      networks: [],
     })
     expect(query).toBe(
       'name=ci%20runner&expires_in=90d&scope=project:7&environment=9&access=custom&permissions=deployments:read,projects:read'
@@ -260,8 +261,47 @@ describe('buildApiKeyLinkQuery', () => {
         scope: { kind: 'account' },
         access: { kind: 'role', role: 'admin' },
         permissions: ['projects:read'],
+        networks: [],
       })
     ).toBe('scope=account&access=full')
+  })
+
+  test('keeps allowed networks, so a copied link never widens the key', () => {
+    const query = buildApiKeyLinkQuery({
+      name: 'ci',
+      expiresIn: null,
+      scope: { kind: 'account' },
+      access: { kind: 'role', role: 'reader' },
+      permissions: [],
+      networks: ['203.0.113.0/24', '2001:db8::/32'],
+    })
+    expect(query).toBe(
+      'name=ci&scope=account&access=reader&networks=203.0.113.0%2F24,2001:db8::%2F32'
+    )
+    const parsed = parseApiKeyLink(`?${query}`, CATALOG, undefined)
+    expect(parsed.networks).toEqual(['203.0.113.0/24', '2001:db8::/32'])
+    expect(hasIgnored(parsed.ignored)).toBe(false)
+  })
+
+  test('a link whose networks are not all valid sets none and says so', () => {
+    const parsed = parseApiKeyLink(
+      '?networks=203.0.113.0/24,office',
+      CATALOG,
+      undefined
+    )
+    expect(parsed.fromLink).toBe(true)
+    expect(parsed.networks).toEqual([])
+    expect(parsed.ignored.invalid).toEqual([
+      { param: 'networks', reason: 'not an IP address or CIDR: office' },
+    ])
+    const many = Array.from({ length: 33 }, (_, n) => `10.0.${n}.0/24`)
+    const tooMany = parseApiKeyLink(
+      `?networks=${many.join(',')}`,
+      CATALOG,
+      undefined
+    )
+    expect(tooMany.networks).toEqual([])
+    expect(tooMany.ignored.invalid[0].reason).toContain('at most 32')
   })
 })
 

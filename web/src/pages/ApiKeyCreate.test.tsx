@@ -369,6 +369,36 @@ test('Copy link copies the current configuration, without the empty name', async
   api.restore()
 })
 
+test('Copy link keeps the allowed networks, and the link fills them back in', async () => {
+  const copied: string[] = []
+  Object.defineProperty(navigator, 'clipboard', {
+    value: { writeText: async (text: string) => void copied.push(text) },
+    configurable: true,
+  })
+  const api = mockCatalogue()
+  const view = renderPage('admin', '/settings/keys/new?access=reader')
+  await view.findByLabelText('Name')
+  fireEvent.change(view.getByLabelText('Allowed networks'), {
+    target: { value: '203.0.113.0/24' },
+  })
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: 'Copy link' }))
+  })
+  await waitFor(() => expect(copied).toHaveLength(1))
+  expect(copied[0]).toEndWith('&networks=203.0.113.0%2F24')
+  view.unmount()
+
+  const reopened = renderPage(
+    'admin',
+    copied[0].slice(copied[0].indexOf('/settings/'))
+  )
+  const field = (await reopened.findByLabelText(
+    'Allowed networks'
+  )) as HTMLTextAreaElement
+  expect(field.value).toBe('203.0.113.0/24')
+  api.restore()
+})
+
 test('Copy link is disabled with the reason while a custom date is chosen', async () => {
   const api = mockCatalogue()
   const view = renderPage('admin', '/settings/keys/new?access=reader')
