@@ -10281,3 +10281,48 @@ async fn a_settings_save_refused_in_its_source_step_leaves_its_connection_unsave
     assert_eq!(stored.git_provider_connection_id, None);
     assert_eq!(stored.repo_owner, "owner");
 }
+
+#[tokio::test]
+async fn a_missing_connection_refuses_the_settings_save_before_any_write() {
+    if !temps_test_utils::docker_available().await {
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let project = service
+        .create_project(create_request("Missing connection"))
+        .await
+        .unwrap();
+
+    let error = service
+        .update_project_settings(
+            project.id,
+            UpdateProjectSettingsParams {
+                git_provider_connection_id: Some(999_999),
+                main_branch: Some("main".to_string()),
+                enable_preview_environments: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("the connection does not exist");
+
+    assert!(
+        matches!(
+            error,
+            ProjectError::GitProviderConnectionNotFound {
+                connection_id: 999_999
+            }
+        ),
+        "{error:?}"
+    );
+    let stored = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    // The preview setting, an independent write, was not committed first.
+    assert!(!stored.enable_preview_environments);
+}

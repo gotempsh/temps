@@ -391,29 +391,15 @@ pub(crate) fn image_precondition(
 
 /// A command as the approval details show it. Details are stored and listed
 /// apart from the encrypted request, so they never carry a value a command
-/// line may hold. Nothing tells a flag name from a value without knowing the
-/// program's syntax (`--secret-value`, `-pS3cret=x`, anything after `--`),
-/// so no argument is shown, only how many there are. The program is named
-/// when the first element is an absolute path; otherwise it may itself be an
-/// argument to the image's own entrypoint (`["--password=..."]`).
+/// line may hold. Nothing tells a flag name from a value, or a program from
+/// an argument to the image's own entrypoint, without knowing the image
+/// (`--secret-value`, `-pS3cret=x`, `/a-secret`, anything after `--`), so
+/// no element is shown, only how many there are.
 fn shown_command(command: &[String]) -> String {
-    let Some(first) = command.first() else {
-        return "(the image's default command)".to_string();
-    };
-    let (program, arguments) = if first.starts_with('/') {
-        (Some(first.as_str()), command.len() - 1)
-    } else {
-        (None, command.len())
-    };
-    let counted = match arguments {
-        0 => String::new(),
-        1 => "1 argument (not shown)".to_string(),
-        n => format!("{n} arguments (not shown)"),
-    };
-    match (program, counted.is_empty()) {
-        (Some(program), true) => program.to_string(),
-        (Some(program), false) => format!("{program} with {counted}"),
-        (None, _) => counted,
+    match command.len() {
+        0 => "(the image's default command)".to_string(),
+        1 => "1 element (not shown)".to_string(),
+        n => format!("{n} elements (not shown)"),
     }
 }
 
@@ -625,7 +611,7 @@ mod tests {
                 ),
                 (
                     "Command",
-                    "3 arguments (not shown) (the project's saved command)"
+                    "3 elements (not shown) (the project's saved command)"
                 ),
             ]
         );
@@ -668,7 +654,7 @@ mod tests {
             None,
         );
         let shown = details[1].value.as_str();
-        assert_eq!(shown, "8 arguments (not shown)");
+        assert_eq!(shown, "8 elements (not shown)");
         for secret in [
             "example-password",
             "secret-value",
@@ -681,8 +667,23 @@ mod tests {
     }
 
     #[test]
-    fn a_command_names_its_program_only_from_an_absolute_path() {
-        // No program: the image's entrypoint receives these as arguments.
+    fn a_command_shows_no_element_not_even_a_path() {
+        // A leading slash proves nothing: the image's entrypoint may receive
+        // `/a-secret` as an argument, and a flag may take one as its value.
+        for command in [
+            serde_json::json!(["/run-example-secret"]),
+            serde_json::json!(["client", "--password", "/ExampleSecret"]),
+        ] {
+            let details = image_details(
+                &image_request(serde_json::json!({
+                    "image_ref": "registry.example.test/db:7",
+                    "command": command,
+                })),
+                None,
+            );
+            let shown = details[1].value.as_str();
+            assert!(!shown.contains("xample") && !shown.contains('/'), "{shown}");
+        }
         let saved = saved_runtime(
             "registry.example.test/db:7",
             Some(&["--password=example-secret", "example-token"]),
@@ -690,27 +691,8 @@ mod tests {
         let details = image_details(&image_request(serde_json::json!({})), Some(&saved));
         assert_eq!(
             details[1].value,
-            "2 arguments (not shown) (the project's saved command)"
+            "2 elements (not shown) (the project's saved command)"
         );
-        let pathed = image_details(
-            &image_request(serde_json::json!({
-                "image_ref": "registry.example.test/db:7",
-                "command": ["/usr/local/bin/db-server", "--port", "5432"],
-            })),
-            None,
-        );
-        assert_eq!(
-            pathed[1].value,
-            "/usr/local/bin/db-server with 2 arguments (not shown)"
-        );
-        let alone = image_details(
-            &image_request(serde_json::json!({
-                "image_ref": "registry.example.test/db:7",
-                "command": ["/usr/local/bin/db-server"],
-            })),
-            None,
-        );
-        assert_eq!(alone[1].value, "/usr/local/bin/db-server");
     }
 
     #[test]

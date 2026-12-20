@@ -347,6 +347,12 @@ impl ProjectService {
             &project,
             super::source_check::SourceParts::All,
         )?;
+        // A connection this request names must exist and be active before any
+        // of its independent writes commits; the source step checks it again
+        // on its own transaction.
+        if let Some(connection_id) = git_provider_connection_id {
+            Self::connection_to_set(self.db.as_ref(), connection_id).await?;
+        }
         if project.project_type == ProjectType::Service
             && (git_provider_connection_id.is_some()
                 || main_branch.is_some()
