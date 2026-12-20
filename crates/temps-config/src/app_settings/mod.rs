@@ -2976,8 +2976,26 @@ impl AppSettings {
                     serde_json::from_value::<PreviewGatewaySettings>(section.clone()).ok()
                 })
                 .unwrap_or_default();
+            // The session lifetime bounds every session issued from here on:
+            // reading the 7-day default over an unrelated bad section would
+            // hand out sessions far longer than an administrator's limit. A
+            // value that is itself unreadable reads as the shortest lifetime.
+            let session_lifetime_hours = match value.get("session_lifetime_hours") {
+                None | Some(serde_json::Value::Null) => default_session_lifetime_hours(),
+                Some(hours) => hours
+                    .as_u64()
+                    .and_then(|hours| u32::try_from(hours).ok())
+                    .unwrap_or(SESSION_LIFETIME_HOURS_MIN),
+            };
+            // Nor may an unrelated bad section switch off the admin MFA rule.
+            let require_mfa_for_admins = value
+                .get("require_mfa_for_admins")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or_default();
             Self {
                 anonymous_telemetry_enabled,
+                session_lifetime_hours,
+                require_mfa_for_admins,
                 expose_platform_identity,
                 clickhouse,
                 on_demand_tls,

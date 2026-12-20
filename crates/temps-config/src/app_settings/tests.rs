@@ -1472,3 +1472,46 @@ fn session_lifetime_is_validated_and_clamped() {
     assert!(s.validate_session_lifetime().is_err());
     assert_eq!(s.effective_session_lifetime_hours(), 90 * 24);
 }
+
+#[test]
+fn session_settings_survive_a_malformed_sibling_section() {
+    // An administrator's shorter lifetime and the admin MFA rule must not
+    // read as their defaults because an unrelated field does not parse.
+    let stored = AppSettings::from_json(serde_json::json!({
+        "session_lifetime_hours": 1,
+        "require_mfa_for_admins": true,
+        "trusted_proxy_cidrs": 42
+    }));
+    assert_eq!(stored.session_lifetime_hours, 1);
+    assert!(stored.require_mfa_for_admins);
+
+    // Absent or null is the default, as on a clean read.
+    for absent in [
+        serde_json::json!({ "trusted_proxy_cidrs": 42 }),
+        serde_json::json!({ "session_lifetime_hours": null, "trusted_proxy_cidrs": 42 }),
+    ] {
+        let settings = AppSettings::from_json(absent);
+        assert_eq!(
+            settings.session_lifetime_hours,
+            default_session_lifetime_hours()
+        );
+        assert!(!settings.require_mfa_for_admins);
+    }
+
+    // A lifetime that is itself unreadable is the shortest one, never the
+    // 7-day default.
+    for unreadable in [
+        serde_json::json!("12"),
+        serde_json::json!(-5),
+        serde_json::json!(2.5),
+        serde_json::json!(u64::from(u32::MAX) + 1),
+    ] {
+        let settings = AppSettings::from_json(serde_json::json!({
+            "session_lifetime_hours": unreadable,
+        }));
+        assert_eq!(
+            settings.session_lifetime_hours, SESSION_LIFETIME_HOURS_MIN,
+            "{unreadable}"
+        );
+    }
+}
