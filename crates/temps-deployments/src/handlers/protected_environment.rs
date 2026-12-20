@@ -391,25 +391,28 @@ pub(crate) fn image_precondition(
 
 /// A command as the approval details show it. Details are stored and listed
 /// apart from the encrypted request, so they never carry a value a command
-/// line may hold (a password after a flag, a token in an argument): the
-/// program and the flag names are shown, every value is masked. A short
-/// option longer than one letter (`-pS3cret`) may carry its value attached,
-/// so only its first letter is shown.
+/// line may hold (a password after a flag, a token in an argument): flag
+/// names and absolute paths are shown, every other argument is masked. The
+/// first element gets the same rule, since a command may be only arguments
+/// to the image's own entrypoint (`["--password=..."]`) rather than start
+/// with a program. A short option longer than one letter (`-pS3cret`) may
+/// carry its value attached, so only its first letter is shown.
 fn shown_command(command: &[String]) -> String {
-    let mut parts = command.iter();
-    let Some(program) = parts.next() else {
+    if command.is_empty() {
         return "(the image's default command)".to_string();
-    };
-    std::iter::once(program.clone())
-        .chain(parts.map(|part| match part.split_once('=') {
+    }
+    command
+        .iter()
+        .map(|part| match part.split_once('=') {
             Some((flag, _)) if flag.starts_with('-') => format!("{flag}=***"),
             None if part.starts_with("--") => part.clone(),
             None if part.starts_with('-') && part.chars().count() <= 2 => part.clone(),
             None if part.starts_with('-') => {
                 format!("{}***", part.chars().take(2).collect::<String>())
             }
+            None if part.starts_with('/') => part.clone(),
             _ => "***".to_string(),
-        }))
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -622,7 +625,7 @@ mod tests {
                 ),
                 (
                     "Command (argument values not shown)",
-                    "server --port *** (the project's saved command)"
+                    "*** --port *** (the project's saved command)"
                 ),
             ]
         );
@@ -656,15 +659,34 @@ mod tests {
             None,
         );
         let command = details[1].value.as_str();
-        assert_eq!(
-            command,
-            "cache-server --requirepass *** --token=*** -v -p***"
-        );
+        assert_eq!(command, "*** --requirepass *** --token=*** -v -p***");
         assert!(
             !command.contains("example-password")
                 && !command.contains("tok-example")
                 && !command.contains("S3cret")
         );
+    }
+
+    #[test]
+    fn a_command_of_entrypoint_arguments_alone_is_masked_from_its_first_element() {
+        // No program: the image's entrypoint receives these as arguments.
+        let saved = saved_runtime(
+            "registry.example.test/db:7",
+            Some(&["--password=example-secret", "example-token"]),
+        );
+        let details = image_details(&image_request(serde_json::json!({})), Some(&saved));
+        let command = details[1].value.as_str();
+        assert_eq!(command, "--password=*** *** (the project's saved command)");
+        assert!(!command.contains("example-secret") && !command.contains("example-token"));
+        // An absolute path names a program, not a value.
+        let pathed = image_details(
+            &image_request(serde_json::json!({
+                "image_ref": "registry.example.test/db:7",
+                "command": ["/usr/local/bin/db-server", "--port", "5432"],
+            })),
+            None,
+        );
+        assert_eq!(pathed[1].value, "/usr/local/bin/db-server --port ***");
     }
 
     #[test]

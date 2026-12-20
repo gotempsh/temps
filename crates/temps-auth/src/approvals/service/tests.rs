@@ -2043,3 +2043,73 @@ async fn the_badge_leaves_out_what_was_asked_with_a_key_the_viewer_issued() {
         2
     );
 }
+
+// -- the settings save on a one-connection pool (real database) ------------------
+
+#[tokio::test]
+async fn turning_approvals_on_needs_only_one_pooled_connection() {
+    // The save holds its transaction (and the settings lock) while it counts
+    // who else could approve: counted on a second connection, it would wait
+    // forever for the one it holds when the pool has one.
+    let Some(database) = real_database().await else {
+        return;
+    };
+    let setup = database.connection_arc();
+    let actor = real_requester(setup.as_ref(), "enabler@example.test").await;
+    let other = real_requester(setup.as_ref(), "second-admin@example.test").await;
+    let mut admin: users::ActiveModel = users::Entity::find_by_id(other)
+        .one(setup.as_ref())
+        .await
+        .expect("read user")
+        .expect("the user exists")
+        .into();
+    admin.mfa_enabled = Set(true);
+    admin.update(setup.as_ref()).await.expect("enrol a factor");
+    let role = temps_entities::roles::Entity::find()
+        .filter(
+            temps_entities::roles::Column::Name.eq(temps_entities::types::RoleType::Admin.as_str()),
+        )
+        .one(setup.as_ref())
+        .await
+        .expect("read roles")
+        .expect("the admin role is seeded");
+    temps_entities::user_roles::ActiveModel {
+        user_id: Set(other),
+        role_id: Set(role.id),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(setup.as_ref())
+    .await
+    .expect("make them an administrator");
+
+    let mut options = temps_database::connect_options(database.database_url.clone());
+    options
+        .max_connections(1)
+        .min_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(5));
+    let single = Arc::new(
+        sea_orm::Database::connect(options)
+            .await
+            .expect("connect a one-connection pool"),
+    );
+    let settings = crate::approvals::ApprovalSettingsService::new(single);
+    let current = settings.get().await.expect("read settings");
+
+    let change = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        settings.update(
+            actor,
+            current,
+            crate::approvals::ApprovalSettings {
+                enabled: true,
+                ..current
+            },
+        ),
+    )
+    .await
+    .expect("the save finished instead of waiting for a second connection")
+    .expect("approvals turned on");
+    assert!(change.current.enabled);
+}

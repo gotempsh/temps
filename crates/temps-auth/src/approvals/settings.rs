@@ -111,19 +111,7 @@ impl ApprovalSettingsService {
     /// enrolled, and so could approve that user's requests now or once their
     /// factor is old enough.
     pub async fn other_eligible_approvers(&self, user_id: i32) -> Result<u64, ApprovalError> {
-        use temps_entities::{roles, user_roles, users};
-        Ok(users::Entity::find()
-            .join(JoinType::InnerJoin, users::Relation::UserRoles.def())
-            .join(JoinType::InnerJoin, user_roles::Relation::Role.def())
-            .filter(roles::Column::Name.eq(temps_entities::types::RoleType::Admin.as_str()))
-            .filter(users::Column::Id.ne(user_id))
-            .filter(users::Column::DeletedAt.is_null())
-            .filter(users::Column::MfaEnabled.eq(true))
-            .select_only()
-            .column(users::Column::Id)
-            .distinct()
-            .count(self.db.as_ref())
-            .await?)
+        count_other_eligible_approvers(self.db.as_ref(), user_id).await
     }
 
     /// Save the settings as `actor_id`, over the settings `checked_against`.
@@ -159,7 +147,7 @@ impl ApprovalSettingsService {
         }
         if wanted.enabled
             && !previous.enabled
-            && self.other_eligible_approvers(actor_id).await? == 0
+            && count_other_eligible_approvers(&txn, actor_id).await? == 0
         {
             return Err(ApprovalError::NoEligibleApprover { user_id: actor_id });
         }
@@ -195,4 +183,27 @@ impl ApprovalSettingsService {
             current: wanted,
         })
     }
+}
+
+/// [`ApprovalSettingsService::other_eligible_approvers`] on `conn`: a save
+/// counts inside its own transaction, so it never waits for a second pooled
+/// connection while it holds the settings lock.
+async fn count_other_eligible_approvers<C: ConnectionTrait>(
+    conn: &C,
+    user_id: i32,
+) -> Result<u64, ApprovalError> {
+    use temps_entities::{roles, user_roles, users};
+
+    Ok(users::Entity::find()
+        .join(JoinType::InnerJoin, users::Relation::UserRoles.def())
+        .join(JoinType::InnerJoin, user_roles::Relation::Role.def())
+        .filter(roles::Column::Name.eq(temps_entities::types::RoleType::Admin.as_str()))
+        .filter(users::Column::Id.ne(user_id))
+        .filter(users::Column::DeletedAt.is_null())
+        .filter(users::Column::MfaEnabled.eq(true))
+        .select_only()
+        .column(users::Column::Id)
+        .distinct()
+        .count(conn)
+        .await?)
 }

@@ -107,8 +107,9 @@ The body is encrypted at rest with `EncryptionService`. The details are not:
 they are stored and listed as written, to approvers and to the assistant's
 read tools. So they never carry values that are secret in the request; they
 name what changes and count the rest. A Git URL is shown with its userinfo
-and query masked, and a command with its program and flag names but every
-argument value masked.
+and query masked, and a command with its flag names and absolute paths but
+every other argument masked, its first element included (a command may be
+only arguments to the image's entrypoint).
 
 Lifecycle: `pending` to `executing` to `executed` or `failed`; `pending` to
 `rejected`, `cancelled` or `expired`. The move from `pending` to `executing`
