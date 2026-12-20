@@ -115,10 +115,7 @@ Once created, Temps generates a connection string you can use in your applicatio
 import { Pool } from 'pg';
 
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: {
-    rejectUnauthorized: true
-  }
+  connectionString: process.env.POSTGRES_URL,
 });
 
 // Query example
@@ -126,21 +123,21 @@ const result = await pool.query('SELECT * FROM users WHERE id = $1', [userId]);
 ```
 
 ```python {{ title: 'Python' }}
+import os
 import psycopg2
 
-conn = psycopg2.connect(
-    os.environ['DATABASE_URL'],
-    sslmode='require'
-)
+conn = psycopg2.connect(os.environ['POSTGRES_URL'])
 
 cursor = conn.cursor()
 cursor.execute('SELECT * FROM users WHERE id = %s', (user_id,))
 ```
 
 <Note>
-**Connection String Format**: `postgresql://username:password@host:5432/database?sslmode=require`
+**Connection String Format**: `postgresql://username:password@host:port/database`
 
-The connection string is automatically injected as `DATABASE_URL` when you link the service to a project.
+Temps injects it as `POSTGRES_URL` when you link the service to a project, not as `DATABASE_URL`. If your app reads `DATABASE_URL`, add a variable alias when you link: `temps services link --id <service-id> --project <project> --env-alias DATABASE_URL=POSTGRES_URL`.
+
+The address has no `sslmode`, so an app encrypts the connection only if its driver asks for it.
 </Note>
 
 ### Linking to Projects
@@ -161,7 +158,7 @@ temps services env --id 12 --project my-app
 
 ```javascript {{ title: 'Access in your app' }}
 // Automatically available as environment variable
-const databaseUrl = process.env.DATABASE_URL;
+const databaseUrl = process.env.POSTGRES_URL;
 
 // Connection is injected when linked via dashboard or CLI
 const db = new Database(databaseUrl);
@@ -624,10 +621,11 @@ down together.
   | `POSTGRES_HOST`, `POSTGRES_PORT` | Always the same hosts: `temps-node.internal` and the endpoint's port while apps get the endpoint; otherwise the member hosts and one port per host (`host1,host2` and `6041,6042`), or one port when every member uses the same one | Building a connection yourself, read together as libpq reads `PGHOST` and `PGPORT`. Prefer `POSTGRES_URL` or `POSTGRES_PRIMARY_URL`: only they carry `target_session_attrs=read-write` or name the primary, so a connection built from the member list alone can land on a read-only standby. |
   | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | The credentials and the database | Building a connection yourself. |
 
-  `DATABASE_URL` is a variable alias on the service link, not a variable the
-  cluster injects. Temps adds `{"DATABASE_URL": "POSTGRES_URL"}` when the
-  repository reads `DATABASE_URL`; without that alias the app gets no
-  `DATABASE_URL`.
+  `DATABASE_URL` is not one of them, and Temps does not add it for you, even
+  when your code reads it. Have your app read `POSTGRES_URL` or
+  `POSTGRES_PRIMARY_URL`, or add a variable alias when you link the cluster:
+  `temps services link --id <service-id> --project <project> --env-alias DATABASE_URL=POSTGRES_URL`
+  (use `DATABASE_URL=POSTGRES_PRIMARY_URL` for node-postgres).
 
   `tcp_user_timeout=30000` makes libpq drop a connection whose member stopped
   answering after 30 seconds, instead of the kernel's 15 minutes, so writes

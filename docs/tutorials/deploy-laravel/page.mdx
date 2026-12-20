@@ -42,7 +42,7 @@ Key settings in your `config/database.php`:
 'connections' => [
     'pgsql' => [
         'driver' => 'pgsql',
-        'url' => env('DATABASE_URL'),
+        'url' => env('POSTGRES_URL'),
         'host' => env('DB_HOST', '127.0.0.1'),
         'port' => env('DB_PORT', '5432'),
         'database' => env('DB_DATABASE', 'laravel'),
@@ -87,8 +87,9 @@ CMD sh -c "php artisan config:cache && php artisan route:cache && php artisan vi
 ```
 
 Laravel's config cache must be built at container start, not during the Docker
-build. Temps injects `APP_KEY`, `DATABASE_URL`, and linked-service credentials
-at runtime; caching config in the image would bake in empty or build-time values.
+build. `APP_KEY`, `POSTGRES_URL` and the other linked-service variables reach the
+app when the container runs; caching config in the image would bake in empty or
+build-time values.
 
 ### Create Nginx config
 
@@ -134,7 +135,9 @@ bunx @temps-sdk/cli services list
 bunx @temps-sdk/cli services link --id <service-id> -p my-laravel-app
 ```
 
-Once linked, the `DATABASE_URL` environment variable is injected into the project.
+Once linked, Temps injects `POSTGRES_URL`, `POSTGRES_HOST`, `POSTGRES_PORT`,
+`POSTGRES_DB`, `POSTGRES_USER` and `POSTGRES_PASSWORD`. It doesn't inject
+`DATABASE_URL`, which is why `config/database.php` reads `POSTGRES_URL`.
 
 ### Using MariaDB instead
 
@@ -190,7 +193,8 @@ bunx @temps-sdk/cli projects git -p my-laravel-app --owner yourorg --repo my-lar
 | `APP_DEBUG` | `false` | Never debug in production |
 | `APP_URL` | `https://yourdomain.com` | Your domain |
 
-`DATABASE_URL` is set automatically by the managed PostgreSQL service.
+The linked PostgreSQL service provides `POSTGRES_URL`, so you don't set a
+database variable here.
 
 ---
 

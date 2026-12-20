@@ -896,22 +896,21 @@ A bulk request is audit-logged once, with the selection it was given and the gro
 
 ### Auto-Resolution
 
-Configure automatic resolution rules:
+A project can resolve issues that have stopped happening. It's off by default. Turn it on under **Errors → Settings → Automation**: in the **Auto-resolve** card, switch on **Resolve issues with no new events** and set how many hours without a new event counts as quiet, from 1 to 720 (30 days).
 
-```yaml
-# Auto-resolve errors
-auto_resolution:
-  # Resolve if no new events for X days
-  no_events_for: 30
+Temps checks every 10 minutes and resolves unresolved errors and performance issues whose last event is older than that window. A new event reopens the group as a regression. A group whose status changed within the window is left alone.
 
-  # Resolve when new release is deployed
-  on_release: true
+<CodeGroup title="Auto-resolve quiet issues">
+```bash {{ title: 'CLI (0.2.0-beta.6 or later)' }}
+# See the setting, and how many open issues a 7-day window would resolve now
+bunx @temps-sdk/cli@beta errors auto-resolve get --project 42 --preview-hours 168
 
-  # Resolve when error rate drops below threshold
-  rate_threshold:
-    errors_per_hour: 1
-    duration: 24h
+# Resolve issues after 7 days without an event
+bunx @temps-sdk/cli@beta errors auto-resolve set --project 42 --after-hours 168
 ```
+</CodeGroup>
+
+Run `set` without `--after-hours` to turn it off. In the API it's `PUT /projects/{project_id}/error-auto-resolve` with `after_hours`, where `null` turns it off. To close an issue against a release instead, use [Resolve in the next release](#resolve-next-release).
 
 ### Ignore Errors
 
