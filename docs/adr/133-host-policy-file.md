@@ -1,0 +1,403 @@
+# ADR-133: A host policy file that denies capabilities the API cannot restore
+
+**Status:** Proposed
+**Date:** 2026-12-19
+**Related:** [ADR-079](./079-host-docker-socket-grant.md) (host Docker socket grant), [ADR-020](./020-multi-node-deployment-hardening.md) (multi-node hardening), [ADR-015](./015-oidc-sso-authentication.md) (OIDC sign-in)
+
+## Context
+
+Every control that limits what Temps will do on a server can be changed
+through the API by an instance administrator. That is the right default: the
+operator configures their own install from the console. It also means the
+controls protect against non-administrators only. Someone who holds one
+administrator credential (a stolen session, a leaked API key, an account
+created in a compromised identity provider) holds every one of them.
+
+The pattern is a known one for any management console: when a setting that
+decides what runs on the host is editable through the console's own API, an
+administrator account is enough to get commands running as root on that host.
+Nothing needs to be exploited; the product does what an administrator asked.
+
+Temps has the same shape in at least one place today:
+
+- **Compose security exceptions.** A Compose project is validated against a
+  catalog of checks (`ComposeSecurityCheck` in
+  `crates/temps-entities/src/compose_security.rs`), all enforced by default.
+  An instance administrator can disable any of them per project with
+  `PUT /projects/{id}/compose-security`
+  (`crates/temps-projects/src/handlers/compose_security.rs`), including
+  `privileged` and `docker_socket`. The write needs an acknowledgement and is
+  audit-logged. It is not a sensitive action, so there is no step-up, and an
+  API key with the administrator role can make it. A privileged container, or
+  one holding the Docker socket, is root on the host.
+- **Step-up does not close it.** `DefaultSensitiveActionAuthorizer`
+  (`crates/temps-auth/src/sensitive_action.rs`) allows users with no enrolled
+  second factor and all machine credentials through without a challenge.
+  `require_mfa_for_admins` applies to password sign-in only; an administrator
+  who signs in through OIDC is not required to enrol.
+- **A worker takes the exception list from the control plane.** The Compose
+  spec sent to a worker carries the project's policy, and the agent applies it
+  as given (`crates/temps-node-agent/src/compose_handlers.rs`,
+  `with_security_policy(spec.policy.clone())`). A worker has no way to say
+  "not on this machine".
+
+Two existing controls already work the other way, and they are the model for
+this ADR:
+
+- `temps serve --disable-self-update` is, in the words of its own doc comment,
+  "a hard, API-proof off switch: unlike the settings toggle, nothing reachable
+  over HTTP can clear it". It wins over the database toggle, and the console
+  shows the reason the action is refused.
+- `TEMPS_DOCKER_SOCKET_PROJECTS` (ADR-079) is read once at startup by each
+  process that can run a deployment, because "which projects may hold root on
+  this machine is a decision for whoever has a shell on this machine".
+
+Both are single-purpose. An operator who wants a server that never runs
+sandboxes, never opens a shell in a workload, never installs a plugin and
+never accepts a privileged container has no way to say so that survives a
+stolen administrator credential.
+
+## Decision
+
+Add a **host policy file**: a file on each machine, read once at startup by
+`temps serve` and by `temps agent`, that lists capabilities this machine
+refuses. It can only deny. Nothing reachable over HTTP reads it into a
+writable form, changes it, or overrides it.
+
+### 1. It is a file on the host, not a column and not an environment variable
+
+`AGENTS.md` requires runtime configuration to be a column, so that an
+administrator can change it per record through the API. That property is
+exactly what this control must not have: a restriction the API can lift is not
+a restriction against a stolen administrator credential. The rule's stated bar
+for an exception, "this can only ever have one value per running process",
+holds here by construction, and ADR-079 sets the precedent for the reasoning.
+
+It is one file rather than one environment variable per capability because:
+
+- the list is long and grows; a variable per entry is the sprawl the
+  "configuration is a column" rule exists to prevent;
+- one file is one artefact an operator reviews, version-controls and
+  distributes with their configuration management;
+- no new variable is introduced, so `disallowed-methods` on `std::env::var`
+  needs no new `allow`.
+
+The path comes from a `--host-policy <path>` flag on `temps serve` and
+`temps agent`, defaulting to `/etc/temps/host-policy.toml`. Like
+`--license-path`, the path is bootstrap input: it is needed before any feature
+is wired.
+
+### 2. Loading fails closed
+
+| Situation | Behaviour |
+|---|---|
+| Default path, file absent | No restrictions. Identical to today. |
+| `--host-policy` given, file absent | Refuse to start, naming the path. |
+| File unreadable or not valid TOML | Refuse to start, naming the path and the parse error. |
+| Unknown key, unknown capability name, unknown Compose check | Refuse to start, naming the entry. A typo must never silently deny nothing. |
+| `version` missing, or not a whole number | Refuse to start. An empty or truncated file must not read as "deny nothing". |
+| `version` newer than this binary understands | Refuse to start. A downgrade must not drop restrictions. |
+| A capability from the catalog that this binary does not check yet | Refuse to start, naming it. Accepting a line and not enforcing it would report a door shut while it stays open. |
+| File writable by group or others | Refuse to start, naming the mode. |
+| Not a regular file, or larger than 64 KiB | Refuse to start. |
+
+The file is read once. A change takes effect at the next restart of that
+process. Temps never writes the file, and no API or remote CLI command edits
+it. A local `temps host-policy check [--host-policy <path>]` validates a file
+and prints the effective policy, so an operator can test a change before
+restarting.
+
+### 3. Format
+
+```toml
+version = 1
+
+[deny]
+# Capabilities this machine refuses outright.
+capabilities = [
+  "sandboxes",
+  "container_exec",
+  "external_plugins",
+  "node_ssh_enrollment",
+  "self_update",
+]
+
+# Compose checks that may never be disabled for a project on this machine.
+# Names are the `ComposeSecurityCheck` values. "all" pins every check.
+compose_exceptions = [
+  "privileged",
+  "docker_socket",
+  "capabilities",
+  "devices",
+  "host_network",
+  "host_pid",
+  "host_ipc",
+  "bind_mounts",
+]
+```
+
+An empty or missing list denies nothing in that group.
+
+### 4. Deny only
+
+The file removes capabilities and never grants one. Where a grant and a denial
+meet, the denial wins: a project named in `TEMPS_DOCKER_SOCKET_PROJECTS` on a
+host that pins `docker_socket` does not get the socket, and the startup log
+says so at `warn!`. ADR-079's variable is unchanged; it stays the way to grant,
+and this file is the way to refuse.
+
+The denial narrows one thing only: whether *this host* binds the socket. On
+the control plane the same variable also *declares* which slugs are
+socket-requiring, which is what reserves those slugs for instance
+administrators (ADR-079). A pin must leave that declaration in place. Emptying
+the whole grant would unreserve the slug while a worker may still grant it, so
+the implementation has to separate the bind decision from the declaration
+before the pin can apply to it.
+
+### 5. Enforced by the process that performs the action
+
+Each capability is checked in two places:
+
+- **At the handler**, so the caller gets a typed refusal instead of a late
+  failure: `403` Problem Details with `type`
+  `https://temps.sh/probs/host-policy-denied` (the form every problem type in
+  this API takes) and a stable `code` of `host_policy_denied`, plus the
+  capability name and the node that refused it.
+- **At the execution site**, in the service that creates the container, spawns
+  the plugin or opens the exec session, so a path that does not pass through
+  the handler is refused too. The loaded policy is an `Arc<HostPolicy>` passed
+  through constructors like any other required dependency; it is immutable for
+  the life of the process and needs no lock.
+
+For Compose, the executing process computes the effective policy itself: the
+project's `disabled_checks` minus every check its own host pins. On a worker
+that is the agent, at the point where it applies the policy today, so a
+control plane cannot make a worker honour an exception the worker's operator
+has pinned. On the control plane, `PUT /projects/{id}/compose-security`
+refuses to store an exception for a check the control plane's own file pins,
+with a `400` naming the check (`code` `host_policy_compose_check_pinned`, and
+the refused `checks`). The refusal covers the whole requested policy, so a
+request that keeps an already-stored exception for a pinned check is refused
+too; leaving the pinned exception out saves the rest.
+
+The control plane also removes the exceptions its own file pins from the
+policy it sends a worker. The worker then removes what its file pins on top,
+so the effective policy on a worker is the project's exceptions minus both.
+
+An exec session or terminal in a workload on a worker is opened by the control
+plane, which relays it to the worker's agent. Both processes check
+`container_exec`: a control plane whose file denies it refuses every session
+it would open, on any node, and a worker whose file denies it refuses at its
+agent's exec and terminal endpoints. The agent answers with the capability and
+its node name, and the control plane returns that as the same typed `403`, so
+the caller learns which machine refused.
+
+### 6. Per host, and placement only ever narrows
+
+A worker advertises its effective denials in its heartbeat `capacity`, the
+same channel ADR-079 uses, under the key `host_policy`
+(`denied_capabilities`, `pinned_compose_checks`). A scheduler may use them to
+exclude nodes that refuse something a deployment needs and to fail before a
+build when no node qualifies, with the per-node reason recorded.
+
+As in ADR-079, an advertisement only narrows. Enforcement is the node's own
+check, not the scheduler's belief about it: a node that advertises nothing and
+then refuses fails the deployment with the typed error from §5, and a node
+that advertises a denial it does not have only loses placements.
+
+Capabilities that execute on the control plane (plugin install, enrolling a
+node over SSH, self-update) are governed by the control plane's file alone.
+
+### 7. Existing state is reported, not changed
+
+Starting with a new denial does not stop, remove or alter anything already
+running. The file never causes a write to the database, and Temps never
+mutates workloads at startup.
+
+- A stored Compose exception for a check that is now pinned stays in the
+  database and stops applying. The next deployment of that project fails
+  validation with a message naming the check and the host policy.
+- A running container created under such an exception keeps running. The
+  project and node pages flag it: "running with an exception this server no
+  longer permits; it will be refused on the next deployment".
+- A denied capability with existing objects (running sandboxes, installed
+  plugins) refuses new use and reports what exists. Removing them stays an
+  explicit operator action.
+
+### 8. Visible, with the reason
+
+A denied feature is not hidden. Following the Feature Discoverability rules,
+it renders in place with what it would do and why it is unavailable:
+"Disabled by host policy on this server. Edit the host policy file on the
+machine and restart Temps to change it."
+
+A typed capability endpoint backs it, in the shape `SelfUpdateCapability` and
+`DockerSocketCapability` already use: for each capability, `denied: bool`,
+`reason: Option<String>` and the nodes that deny it. The Nodes page shows each
+node's effective policy read-only. The CLI surfaces the same.
+
+### 9. Changes are noticed
+
+Each process logs its effective policy at `info!` on every start. The
+control plane also compares the policy with the one it last recorded for each
+machine and, when they differ, writes an audit event carrying the
+capabilities and Compose pins added and removed. For itself, the last record
+is its latest `control_plane_host_policy_changed` event, read at startup; for
+a worker, it is the advertisement in the previous heartbeat, and the event is
+`node_host_policy_changed`. A worker that has never advertised (older than the
+file) is reported as unknown, not as unrestricted, and its first
+advertisement is not a change. The policy holds no secrets, so the event
+carries the names in full.
+
+This is a notification, not a guarantee: someone with a shell on the host and
+database access can edit both. Its purpose is that a change nobody expected is
+seen by the other administrators.
+
+### 10. Initial catalog
+
+Version 1 covers only capabilities with one clear execution site:
+
+| Name | Refuses | Execution site |
+|---|---|---|
+| `compose_exceptions` (list) | Disabling the listed Compose checks | Compose validation in `temps-deployer`, on the control plane and on each worker |
+| `sandboxes` | Creating or running sandboxes on this host | Sandbox creation in `temps-sandbox` and the worker's sandbox endpoints |
+| `container_exec` | Opening an exec session or terminal in a workload | `crates/temps-deployments/src/handlers/container_exec.rs` and the worker's exec endpoint |
+| `external_plugins` | Discovering, spawning, installing or upgrading external plugins | `temps-external-plugins` manager and install handlers |
+| `node_ssh_enrollment` | Adding a server by logging in to it over SSH | `crates/temps-nodes/src/handlers/node_ssh.rs` |
+| `self_update` | Replacing the binary from the console | `BinarySelfUpdater`; equivalent to `--disable-self-update`, which stays |
+
+Candidates for later versions, each needing its execution site identified
+first: outbound email, outbound webhooks, imports from other platforms,
+password sign-in, the AI gateway. Adding one is a new name in the catalog and
+its two checks; the file format does not change.
+
+### 11. Edition
+
+The mechanism ships in the open-source build. A control that stops a single
+stolen credential from reaching root on the host is a safe default, not an
+organisational policy feature.
+
+## Consequences
+
+### Positive
+
+- An operator can state "this server never does X" in a way that an
+  administrator account, an API key or a compromised control plane cannot
+  undo. Changing it needs a shell on that machine, a different credential from
+  the console and from the identity provider.
+- The Compose exception path to host root can be closed per host without
+  removing the feature for installs that rely on it.
+- A worker's operator gets a say independent of the control plane, which
+  matters most where the two are run by different people.
+- The refusal names its cause, so "why did this fail" has one answer.
+
+### Negative
+
+- A change needs a restart, and on a fleet the file must be distributed to
+  every node by the operator's own tooling. Temps deliberately does not
+  distribute it: a policy pushed from the control plane would be governed by
+  the credential it is meant to survive.
+- It is a third place a refusal can come from, after permissions and project
+  settings. Mitigated by the typed error and the read-only views.
+- It is coarse: per host, not per project. Per-project configuration stays in
+  columns.
+- A denied feature's code is still in the binary. The file reduces what can be
+  reached, not what could contain a defect.
+- An install that later downgrades to a binary older than its file's `version`
+  will not start until the file is adjusted. That is the intended direction of
+  failure.
+
+## Alternatives considered
+
+- **An environment variable per capability.** The existing pattern, and the
+  one the contributor reference says is "not a precedent". It does not scale
+  to a catalog and gives no single artefact to review.
+- **A database column with a "locked" flag the API refuses to clear.** Keeps
+  the rule intact on paper, but the lock is then protected by the same
+  database and process the attacker is acting through, and a restore or a
+  direct write clears it.
+- **Compile-time features or separate builds.** Strongest, since the code is
+  absent, but it multiplies release artefacts and takes the decision away from
+  the operator of each host.
+- **A signed policy distributed by the control plane.** Solves fleet
+  distribution, and moves the root of trust to a signing key that then needs
+  the same protection this file gets for free from host file permissions.
+
+## Not solved by this ADR
+
+- **Someone with a shell on the host.** They can edit the file. This is the
+  boundary the control is built on.
+- **Single-host installs where the attacker reaches the host.** The file
+  protects against the console and API; it does nothing once the machine
+  itself is held.
+- **Who may approve an allowed action.** Approvals and stricter step-up for
+  privileged changes are a separate decision; this file answers only what the
+  machine will never do.
+- **Secrets held by workloads.** Delivery outside the environment and
+  credential brokering are separate work.
+
+## Implementation
+
+1. **Policy type and loader.** `HostPolicy` with the catalog as a typed enum,
+   the TOML loader, the fail-closed rules of §2 and `temps host-policy check`.
+   Tests: every row of the §2 table, an unknown capability, an unknown Compose
+   check, a group-writable file, and an absent default file equal to an empty
+   policy.
+2. **Compose pinning.** The effective-policy computation at the executing
+   process, the `400` on storing a pinned exception, and the report of stored
+   exceptions that no longer apply. Tests: a worker with `privileged` pinned
+   refuses a spec whose policy disables it; the same spec passes on a worker
+   with no file; a pinned check is refused at the handler with the check
+   named.
+3. **Capability checks.** The handler and execution-site checks for each row
+   of §10, each with a test that the action succeeds without the file and
+   returns `host_policy_denied` with it, plus the `401` and `403` cases the
+   handlers already carry.
+4. **Advertisement and placement.** The heartbeat field, the scheduler filter
+   and the early failure. Tests mirror ADR-079's: an advertisement never
+   creates a gate, and a node that refuses without advertising fails the
+   deployment with the typed error.
+5. **Visibility and audit.** The capability endpoint, the console and CLI
+   states, and the policy-changed audit event.
+6. **Documentation.** The exception recorded in `AGENTS.md` next to the
+   bootstrap exceptions, and a section in
+   `docs/reference/environment-variables.md` stating that this file, not a new
+   variable, is where host-level denials go.
+
+Steps 1 and 2 are useful on their own and close the path described in the
+context.
+
+### Status
+
+Implemented: steps 1, 2 and 6; step 3 for `container_exec`,
+`node_ssh_enrollment` and `self_update`; the heartbeat advertisement of step 4;
+and step 5 (`GET /host-policy`, the console states and both audit events).
+
+| Capability | Enforced | Where |
+|---|---|---|
+| `compose_exceptions` | yes | Compose validation on the control plane and in each worker's agent; `PUT /projects/{id}/compose-security` |
+| `container_exec` | yes | `ContainerOperations` in `temps-deployments` (control plane), and the agent's `/agent/containers/{id}/exec` and `/terminal` (worker), see §5 |
+| `node_ssh_enrollment` | yes | `POST /nodes/ssh/host-key` and `POST /nodes/ssh/enrollments`, and `NodeSshEnrollmentService` (creation and the run) |
+| `self_update` | yes | `POST /settings/update` and `BinarySelfUpdater`, reported as the `disabled_by_host_policy` blocker |
+| `sandboxes` | no | |
+| `external_plugins` | no | |
+
+Not implemented:
+
+- **`sandboxes` and `external_plugins`.** Each has several creation and
+  execution paths (sandboxes on the control plane and on workers, plugin
+  discovery at startup as well as install and upgrade) and they are left for
+  their own change. Until then the loader refuses a file that denies either
+  (§2): accepting `"sandboxes"` and continuing to create sandboxes is the
+  silent failure this file exists to rule out.
+- **The scheduler filter of step 4.** Workers advertise their policy, and the
+  console shows it, but placement does not read it yet. Enforcement does not
+  depend on it (§6): a worker that refuses fails the deployment with the typed
+  error.
+- **The ADR-079 interaction in §4.** Pinning `docker_socket` refuses a Compose
+  exception for it; it does not yet withdraw a socket granted through
+  `TEMPS_DOCKER_SOCKET_PROJECTS`, which needs the bind decision separated from
+  the slug declaration first.
+- **The flag on a container still running under an exception that stopped
+  applying (§7).** The project's Compose settings list such exceptions; the
+  per-container flag on the project and node pages does not exist yet.
