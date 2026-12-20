@@ -133,7 +133,8 @@ pub(super) fn clean_git_environment(auth_dir: &str) -> String {
 ///
 /// The empty `credential.helper=` drops any helper configured elsewhere, so
 /// nothing can store what Git was given. With credentials, one helper is
-/// added after it: `sh` reading `credential.sh`. Git runs a `!` helper
+/// added after it: `sh` reading `credential.sh`. Git hands the helper to a
+/// shell, so its path is quoted for that shell too. Git runs a `!` helper
 /// through the shell, so the script needs no execute permission, and the
 /// directory may sit on a `noexec` tmpfs, as Docker mounts `/run/secrets`.
 /// A `GIT_ASKPASS` program, by contrast, Git executes directly, which a
@@ -145,7 +146,7 @@ pub(super) fn git_credential_options(auth_dir: &str, with_credentials: bool) -> 
             " -c {}",
             shell_escape_service(&format!(
                 "credential.helper=!sh {}",
-                git_credential_helper_path(auth_dir)
+                shell_escape_service(&git_credential_helper_path(auth_dir))
             ))
         ));
     }

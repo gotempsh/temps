@@ -3568,18 +3568,24 @@ fn git_credential_options_drop_other_helpers_and_add_only_the_file_reader() {
         git_credential_helper_path(auth_dir),
         "/run/secrets/.temps-source-auth-7/credential.sh"
     );
+    // The shell Git hands the helper to sees a path with a space as one word.
+    assert_eq!(
+        git_credential_options("/tmp/auth dir", true),
+        " -c credential.helper= -c 'credential.helper=!sh '\\''/tmp/auth dir/credential.sh'\\'''"
+    );
 }
 
 /// Git, given the options a clone runs with, takes the username and password
 /// from the root-only files through a helper that has no execute permission:
 /// `/run/secrets` is a `noexec` tmpfs, where a `GIT_ASKPASS` shim cannot run.
+/// The directory has a space in its name, which the helper command quotes.
 #[test]
 fn git_reads_clone_credentials_through_a_helper_it_never_executes() {
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
 
     let auth_dir = std::env::temp_dir().join(format!(
-        "temps-source-auth-test-{}-{}",
+        "temps source auth test-{}-{}",
         std::process::id(),
         Utc::now().timestamp_nanos_opt().unwrap_or_default()
     ));
