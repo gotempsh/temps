@@ -21,6 +21,7 @@ import {
   getNotificationRoute,
   updateNotificationRoute,
   deleteNotificationRoute,
+  getNotificationDeliveryCoverage,
 } from '../../api/sdk.gen.js'
 import type { NotificationProviderResponse, NotificationRoute } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
@@ -257,6 +258,44 @@ export function routeHasFilters(route: unknown): boolean {
 
 export const ROUTE_FILTERS_UNSUPPORTED =
   'This Temps server does not support filtering notification routes by project or source. Upgrade the server, or leave out --projects and --sources.'
+
+/** A notification source no server accepts, sent only to ask whether route filters exist. */
+export const ROUTE_FILTER_PROBE_SOURCE = 'cli-route-filter-probe'
+
+/** The problem type a server with route filters answers an unknown source with. */
+const NOTIFICATION_ROUTE_PROBLEM_TYPE = 'https://temps.sh/probs/notification-route'
+
+export type RouteFilterSupport =
+  | { kind: 'supported' }
+  | { kind: 'unsupported' }
+  | { kind: 'unknown'; reason: string }
+
+/**
+ * Asks the server, without changing anything, whether it stores route
+ * project and source filters. Coverage takes a `source` on a server with
+ * filters, which refuses an unknown one with a route problem; a server
+ * without them ignores the parameter and answers, or has no coverage
+ * endpoint at all. Anything else (no read permission, an outage) is unknown.
+ */
+export async function probeRouteFilterSupport(): Promise<RouteFilterSupport> {
+  const { error, response } = await getNotificationDeliveryCoverage({
+    client,
+    query: { severity: 'info', source: ROUTE_FILTER_PROBE_SOURCE },
+  })
+  const status = response?.status
+  if (status === undefined) {
+    return { kind: 'unknown', reason: getErrorMessage(error) }
+  }
+  if ((status >= 200 && status < 300) || status === 404) {
+    return { kind: 'unsupported' }
+  }
+  const problemType =
+    error !== null && typeof error === 'object' && 'type' in error ? (error as { type?: unknown }).type : undefined
+  if (status === 400 && problemType === NOTIFICATION_ROUTE_PROBLEM_TYPE) {
+    return { kind: 'supported' }
+  }
+  return { kind: 'unknown', reason: `${status}: ${getErrorMessage(error)}` }
+}
 
 export const KEEP_STORED_SECRET = '***'
 
@@ -1565,9 +1604,16 @@ async function createRoute(options: RouteCreateOptions): Promise<void> {
   const enabled = parsedEnabled ?? true
 
   const created = await withSpinner('Creating notification route...', async () => {
-    // One call with the final state: a server with route filters keeps a
-    // filtered route's enabled state where a binary without them never
-    // reads it, so this needs only the create permission.
+    // A server without route filters would drop them and save a route for
+    // every project, so a filtered route is never sent enabled to a server
+    // not known to store them. Known: one call with the final state. Unknown
+    // (the key may not read routes): created disabled, enabled once the
+    // server returned the filters it stored.
+    const support: RouteFilterSupport = filtered ? await probeRouteFilterSupport() : { kind: 'supported' }
+    if (support.kind === 'unsupported') {
+      throw new Error(`${ROUTE_FILTERS_UNSUPPORTED} Nothing was created.`)
+    }
+    const confirmed = support.kind === 'supported'
     const { data, error } = await createNotificationRoute({
       client,
       body: {
@@ -1577,18 +1623,37 @@ async function createRoute(options: RouteCreateOptions): Promise<void> {
         provider_ids: providerIds,
         projects,
         sources,
-        enabled,
+        enabled: confirmed ? enabled : false,
       },
     })
     if (error) {
       throw new Error(getErrorMessage(error))
     }
-    if (!filtered || !data || routeHasFilters(data)) {
+    if (!filtered || !data) {
       return data
     }
-    // A server older than route filters dropped them and saved a route for
-    // every project: take it out of service at once.
-    throw new Error(`${ROUTE_FILTERS_UNSUPPORTED} ${await withdrawUnfilteredRoute(data.id, data.enabled)}`)
+    if (!routeHasFilters(data)) {
+      // The server dropped the filters. Unconfirmed, the route it saved is
+      // disabled; confirmed, the server changed under the probe.
+      throw new Error(`${ROUTE_FILTERS_UNSUPPORTED} ${await withdrawUnfilteredRoute(data.id, data.enabled)}`)
+    }
+    if (confirmed || !enabled) {
+      return data
+    }
+    const { data: enabledRoute, error: enableError } = await updateNotificationRoute({
+      client,
+      path: { id: data.id },
+      body: { enabled: true },
+    })
+    if (enableError || !enabledRoute) {
+      throw new Error(
+        `Route ${data.id} was created with its filters but left disabled: enabling it failed (${getErrorMessage(enableError)}). Enable it with: temps notifications routes update --id ${data.id} --enabled true`
+      )
+    }
+    if (!routeHasFilters(enabledRoute)) {
+      throw new Error(`${ROUTE_FILTERS_UNSUPPORTED} ${await withdrawUnfilteredRoute(enabledRoute.id, enabledRoute.enabled)}`)
+    }
+    return enabledRoute
   })
 
   if (options.json && created) {
@@ -1617,6 +1682,20 @@ async function updateRoute(options: RouteUpdateOptions): Promise<void> {
 
   const filtersRequested = options.projects !== undefined || options.sources !== undefined
   const updated = await withSpinner('Updating notification route...', async () => {
+    // A server without route filters would drop them and apply the rest
+    // (destinations, enabled) to a route for every project: change nothing
+    // unless the server is known to store them.
+    if (filtersRequested) {
+      const support = await probeRouteFilterSupport()
+      if (support.kind === 'unsupported') {
+        throw new Error(`${ROUTE_FILTERS_UNSUPPORTED} Route ${id} was not changed.`)
+      }
+      if (support.kind === 'unknown') {
+        throw new Error(
+          `Could not confirm that this Temps server supports route filters (${support.reason}). Route ${id} was not changed; checking needs permission to read notification routes.`
+        )
+      }
+    }
     const { data, error } = await updateNotificationRoute({
       client,
       path: { id },
@@ -1636,9 +1715,10 @@ async function updateRoute(options: RouteUpdateOptions): Promise<void> {
     if (!filtersRequested || !data || routeHasFilters(data)) {
       return data
     }
-    // A server older than route filters dropped them and saved the rest: the
-    // route forwards every project, possibly to new destinations. Disable it
-    // rather than leave it delivering what it was meant to narrow.
+    // The server confirmed route filters, then dropped them (it changed
+    // under the probe) and saved the rest: the route forwards every project,
+    // possibly to new destinations. Disable it rather than leave it
+    // delivering what it was meant to narrow.
     if (!data.enabled) {
       throw new Error(`${ROUTE_FILTERS_UNSUPPORTED} Route ${data.id} is disabled; its other changes were saved.`)
     }

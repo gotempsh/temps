@@ -16,6 +16,7 @@ import {
   parseProviderIds,
   parseRouteProjects,
   parseRouteSources,
+  ROUTE_FILTER_PROBE_SOURCE,
   hasTelegramConfigChanges,
   parseTopicId,
   buildTelegramConfigUpdate,
@@ -444,59 +445,134 @@ describe('notification routes against a server without route filters', () => {
 
   const createArgs = ['notifications', 'routes', 'create', '-n', 'ops', '--min-severity', 'warning', '--max-severity', 'emergency', '--provider-ids', '2', '--projects', '3', '-y']
   const output = (run: { error?: Error; stderr: string; stdout: string }) => `${run.error?.message ?? ''}${run.stderr}${run.stdout}`
+  const COVERAGE = 'GET /notification-routes/coverage'
+  const problem = (status: number, body: Record<string, unknown>) =>
+    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/problem+json' } })
+  // How each kind of server answers the probe for an unknown source.
+  const withFilters = () =>
+    problem(400, { type: 'https://temps.sh/probs/notification-route', title: 'Invalid notification route', detail: 'Unknown notification source' })
+  const withoutFilters = { severity: 'info', configured: false, route_ids: [], provider_ids: [], cloud_delivery: false }
+  const cannotRead = () => problem(403, { type: 'https://temps.sh/probs/permission-denied', title: 'Forbidden' })
+  const sentBodies = (run: { bodies: Array<{ request: string; body: unknown }> }, request: string) =>
+    run.bodies.filter((entry) => entry.request === request).map((entry) => entry.body as { enabled?: boolean })
 
-  test('create sends the final enabled state in one call, so a create-only key needs nothing else', async () => {
+  test('the probe asks coverage about a source no server accepts', async () => {
     const run = await runWithApi(registerNotificationsCommands, createArgs, {
+      [COVERAGE]: withFilters,
+      'POST /notification-routes': { ...filteredRoute, enabled: true },
+    })
+    expect(run.requests[0]).toBe(`${COVERAGE}?severity=info&source=${ROUTE_FILTER_PROBE_SOURCE}`)
+  })
+
+  test('create on a server with filters sends the final enabled state in one call', async () => {
+    const run = await runWithApi(registerNotificationsCommands, createArgs, {
+      [COVERAGE]: withFilters,
       'POST /notification-routes': { ...filteredRoute, enabled: true },
     })
     expect(run.error).toBeUndefined()
-    const created = run.bodies.find((entry) => entry.request === 'POST /notification-routes')?.body as { enabled?: boolean }
-    expect(created.enabled).toBe(true)
-    expect(run.requests).toEqual(['POST /notification-routes'])
+    expect(sentBodies(run, 'POST /notification-routes')[0]?.enabled).toBe(true)
+    expect(run.requests.filter((request) => !request.startsWith('GET '))).toEqual(['POST /notification-routes'])
     expect(run.stdout).toContain('created successfully')
   })
 
-  test('create on a server without filters removes the unfiltered route it made', async () => {
-    const run = await runWithApi(registerNotificationsCommands, createArgs, {
-      'POST /notification-routes': { ...legacyRoute, enabled: true },
-      'DELETE /notification-routes/5': new Response(null, { status: 204 }),
+  for (const [server, answer] of [
+    ['that ignores the source', withoutFilters],
+    ['with no coverage endpoint', () => problem(404, { title: 'Not Found' })],
+  ] as const) {
+    test(`create on a server without filters (${server}) creates nothing`, async () => {
+      const run = await runWithApi(registerNotificationsCommands, createArgs, {
+        [COVERAGE]: answer,
+        'POST /notification-routes': { ...legacyRoute, enabled: true },
+      })
+      expect(run.requests).toEqual([`${COVERAGE}?severity=info&source=${ROUTE_FILTER_PROBE_SOURCE}`])
+      expect(output(run)).toContain('does not support filtering')
+      expect(output(run)).toContain('Nothing was created')
+      expect(run.stdout).not.toContain('created successfully')
     })
-    expect(run.requests).toContain('DELETE /notification-routes/5')
-    expect(output(run)).toContain('does not support filtering')
-    expect(output(run)).toContain('was removed')
+  }
+
+  test('create that cannot probe creates the route disabled and enables it once the filters are stored', async () => {
+    const run = await runWithApi(registerNotificationsCommands, createArgs, {
+      [COVERAGE]: cannotRead,
+      'POST /notification-routes': { ...filteredRoute, enabled: false },
+      'PUT /notification-routes/5': { ...filteredRoute, enabled: true },
+    })
+    expect(run.error).toBeUndefined()
+    expect(sentBodies(run, 'POST /notification-routes')).toEqual([expect.objectContaining({ enabled: false })])
+    expect(sentBodies(run, 'PUT /notification-routes/5')).toEqual([{ enabled: true }])
+    expect(run.stdout).toContain('created successfully')
+  })
+
+  test('create that cannot probe leaves the filtered route disabled when enabling it fails', async () => {
+    const run = await runWithApi(registerNotificationsCommands, createArgs, {
+      [COVERAGE]: cannotRead,
+      'POST /notification-routes': { ...filteredRoute, enabled: false },
+      'PUT /notification-routes/5': () => problem(403, { title: 'Forbidden', detail: 'notification_providers:write is required' }),
+    })
+    expect(output(run)).toContain('left disabled')
+    expect(output(run)).toContain('--enabled true')
     expect(run.stdout).not.toContain('created successfully')
   })
 
-  test('create on a server without filters disables the route when it may not remove it', async () => {
+  test('create that cannot probe never sends an enabled route to a server that drops the filters', async () => {
     const run = await runWithApi(registerNotificationsCommands, createArgs, {
-      'POST /notification-routes': { ...legacyRoute, enabled: true },
-      'DELETE /notification-routes/5': new Response(JSON.stringify({ title: 'Forbidden' }), { status: 403, headers: { 'Content-Type': 'application/json' } }),
-      'PUT /notification-routes/5': legacyRoute,
+      [COVERAGE]: cannotRead,
+      'POST /notification-routes': legacyRoute,
+      'DELETE /notification-routes/5': new Response(null, { status: 204 }),
     })
-    const disabled = run.bodies.find((entry) => entry.request === 'PUT /notification-routes/5')?.body
-    expect(disabled).toEqual({ enabled: false })
-    expect(output(run)).toContain('was disabled')
+    expect(sentBodies(run, 'POST /notification-routes')).toEqual([expect.objectContaining({ enabled: false })])
+    expect(run.requests.some((request) => request.startsWith('PUT '))).toBe(false)
+    expect(run.requests).toContain('DELETE /notification-routes/5')
+    expect(output(run)).toContain('does not support filtering')
+    expect(output(run)).toContain('was removed')
   })
 
-  test('update with --sources sends one update without reading the route first', async () => {
-    const run = await runWithApi(registerNotificationsCommands, ['notifications', 'routes', 'update', '--id', '5', '--sources', 'uptime'], {
-      'PUT /notification-routes/5': { ...filteredRoute, sources: ['uptime'] },
+  test('create without filters does not probe', async () => {
+    const run = await runWithApi(
+      registerNotificationsCommands,
+      ['notifications', 'routes', 'create', '-n', 'ops', '--min-severity', 'warning', '--max-severity', 'emergency', '--provider-ids', '2', '-y'],
+      { 'POST /notification-routes': { ...legacyRoute, enabled: true } }
+    )
+    expect(run.error).toBeUndefined()
+    expect(run.requests).toEqual(['POST /notification-routes'])
+  })
+
+  const updateArgs = ['notifications', 'routes', 'update', '--id', '5', '--sources', 'uptime', '--enabled', 'true']
+
+  test('update with --sources on a server with filters probes, then sends one update', async () => {
+    const run = await runWithApi(registerNotificationsCommands, updateArgs, {
+      [COVERAGE]: withFilters,
+      'PUT /notification-routes/5': { ...filteredRoute, enabled: true, sources: ['uptime'] },
     })
     expect(run.error).toBeUndefined()
-    expect(run.requests).toEqual(['PUT /notification-routes/5'])
+    expect(run.requests.filter((request) => !request.startsWith('GET '))).toEqual(['PUT /notification-routes/5'])
   })
 
-  test('update with --sources on a server without filters disables the widened route', async () => {
+  for (const [server, answer, message] of [
+    ['without filters', withoutFilters, 'does not support filtering'],
+    ['it cannot probe', cannotRead, 'Could not confirm'],
+  ] as const) {
+    test(`update with --sources on a server ${server} changes nothing`, async () => {
+      const run = await runWithApi(registerNotificationsCommands, updateArgs, {
+        [COVERAGE]: answer,
+        'PUT /notification-routes/5': { ...legacyRoute, enabled: true },
+      })
+      expect(run.requests.some((request) => request.startsWith('PUT '))).toBe(false)
+      expect(output(run)).toContain(message)
+      expect(output(run)).toContain('Route 5 was not changed')
+    })
+  }
+
+  test('update with --sources disables the route when the server drops the filters after the probe', async () => {
     let puts = 0
-    const run = await runWithApi(registerNotificationsCommands, ['notifications', 'routes', 'update', '--id', '5', '--sources', 'uptime', '--enabled', 'true'], {
+    const run = await runWithApi(registerNotificationsCommands, updateArgs, {
+      [COVERAGE]: withFilters,
       'PUT /notification-routes/5': () => {
         puts += 1
         return { ...legacyRoute, enabled: puts === 1 }
       },
     })
-    const bodies = run.bodies.filter((entry) => entry.request === 'PUT /notification-routes/5').map((entry) => entry.body)
-    expect(bodies[1]).toEqual({ enabled: false })
-    expect(run.requests.some((request) => request.startsWith('GET '))).toBe(false)
+    expect(sentBodies(run, 'PUT /notification-routes/5')[1]).toEqual({ enabled: false })
     expect(output(run)).toContain('does not support filtering')
     expect(output(run)).toContain('was disabled')
   })
