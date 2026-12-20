@@ -89,10 +89,10 @@ export function SsoLinkCard() {
           <div className="space-y-2">
             <p className="text-sm text-muted-foreground">
               {link.data.link_allowed_until
-                ? `Your next sign-in through a provider can link it until ${new Date(
+                ? `Your next sign-in through a provider that confirms admin access can link it until ${new Date(
                     link.data.link_allowed_until
                   ).toLocaleTimeString()}.`
-                : 'Administrator accounts are not linked to a provider by signing in alone.'}
+                : 'A provider that confirms admin access links to this account only after you allow the next link.'}
             </p>
             <Button
               variant="outline"
