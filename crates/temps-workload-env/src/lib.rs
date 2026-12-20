@@ -350,21 +350,22 @@ pub fn deliver_credentials(
     })
 }
 
-/// Whether an instance's configured environment was produced by
-/// [`CredentialDelivery::File`]: some `<NAME>_FILE` points at
-/// `SECRETS_DIR/<NAME>` and `<NAME>` itself is absent. Such an environment
-/// names its credentials without holding them, so whoever copies it (a job
-/// run beside the instance) must recompute them rather than reuse it.
+/// Whether an instance's configured environment may have been produced by
+/// [`CredentialDelivery::File`]: some `<NAME>_FILE` is set and `<NAME>`
+/// itself is absent. Such an environment names its credentials without
+/// holding them, so whoever copies it (a job run beside the instance) must
+/// recompute them rather than reuse it.
+///
+/// Deliberately broad. Under file delivery every moved variable is absent
+/// and named by a pointer, but the pointer can be the workload's own (any
+/// path, any spelling), so where it points proves nothing. A workload's own
+/// `*_FILE` convention under `env` delivery also matches; for the caller
+/// that only means recomputing, which is never wrong, where a miss would
+/// start the run without its credentials.
 pub fn holds_moved_credentials(env: &[(String, String)]) -> bool {
-    env.iter().any(|(name, value)| {
-        let Some(moved) = name.strip_suffix("_FILE") else {
-            return false;
-        };
-        value
-            .strip_prefix(SECRETS_DIR)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .is_some_and(|file| file == moved)
-            && !env.iter().any(|(other, _)| other == moved)
+    env.iter().any(|(name, _)| {
+        name.strip_suffix("_FILE")
+            .is_some_and(|moved| !moved.is_empty() && !env.iter().any(|(other, _)| other == moved))
     })
 }
 
@@ -868,20 +869,25 @@ mod tests {
         let in_env: Vec<_> = in_env.env.into_iter().collect();
         assert!(!holds_moved_credentials(&in_env));
 
-        // A workload's own pointer elsewhere, or one beside its variable,
-        // is not a moved credential.
-        assert!(!holds_moved_credentials(&vars(&[(
-            "CERT_FILE",
-            "/etc/app/cert.pem"
-        )])));
+        // Whatever path or spelling the pointer uses: a workload may set
+        // its own, and file delivery keeps it.
+        for pointer in [
+            "/run/secrets/./TOKEN",
+            "/run//secrets/TOKEN",
+            "/etc/app/token",
+        ] {
+            assert!(
+                holds_moved_credentials(&vars(&[("TOKEN_FILE", pointer), ("PORT", "3000")])),
+                "{pointer}"
+            );
+        }
+        // A pointer beside its variable moved nothing.
         assert!(!holds_moved_credentials(&vars(&[
             ("TOKEN_FILE", "/run/secrets/TOKEN"),
             ("TOKEN", "abc"),
         ])));
-        assert!(!holds_moved_credentials(&vars(&[(
-            "TOKEN_FILE",
-            "/run/secrets/OTHER"
-        )])));
+        assert!(!holds_moved_credentials(&vars(&[("_FILE", "/x")])));
+        assert!(!holds_moved_credentials(&vars(&[("PORT", "3000")])));
     }
 
     #[test]
