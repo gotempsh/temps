@@ -704,6 +704,104 @@ async fn with_approvals_on_an_update_that_leaves_the_source_alone_is_not_held() 
     );
 }
 
+fn settings_save(body: serde_json::Value) -> UpdateProjectSettingsRequest {
+    serde_json::from_value(body).expect("a valid settings request")
+}
+
+#[test]
+fn a_settings_save_is_checked_against_the_source_when_it_can_change_what_runs() {
+    use serde_json::json;
+    for (body, approved, checked) in [
+        // The preview toggle decides what a branch push runs.
+        (json!({"enable_preview_environments": true}), false, true),
+        (json!({"enable_preview_environments": false}), false, true),
+        (json!({"main_branch": "main"}), false, true),
+        (json!({"repo_owner": "example-owner"}), false, true),
+        (json!({"repo_name": "example-repository"}), false, true),
+        (json!({"git_provider_connection_id": 4}), false, true),
+        (json!({"image_retention_hours": 48}), true, true),
+        // Settings outside the source stay last-writer-wins, unread.
+        (json!({"image_retention_hours": 48}), false, false),
+        (
+            json!({"preview_envs_idle_timeout_seconds": 600, "attack_mode": true}),
+            false,
+            false,
+        ),
+        (json!({}), false, false),
+    ] {
+        assert_eq!(
+            settings_save_checks_source(&settings_save(body.clone()), approved),
+            checked,
+            "{body} (approved: {approved})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn with_approvals_on_a_preview_toggle_save_is_not_held_and_carries_the_source_it_read() {
+    // Nothing about the source changes, so nobody is asked; the save hands
+    // the source it read to the write, which refuses with
+    // `PROJECT_SOURCE_CHANGED` if another change landed before it holds the
+    // row lock, instead of turning previews on for a source nobody saw.
+    let settings = settings_save(serde_json::json!({"enable_preview_environments": true}));
+    assert!(settings_save_checks_source(&settings, false));
+    let (gate, recorded) = default_gate(Some(true), 1);
+    let auth = AuthContext::new_persisted_session(user(true), Role::Admin, 11);
+
+    let checked = change_project_source(
+        call(
+            &gate,
+            &auth,
+            &metadata(),
+            held(
+                Method::POST,
+                "/api/projects/5/settings",
+                r#"{"enable_preview_environments":true}"#,
+            ),
+        ),
+        PROJECT,
+        || async { Ok(project(git_source("main"), "v1")) },
+        |current| settings_save_source(&settings, current),
+    )
+    .await
+    .expect("a preview toggle changes no source");
+
+    assert!(recorded.all().is_empty());
+    assert_eq!(
+        checked,
+        Some(crate::services::CheckedSource::from(&git_source("main")))
+    );
+}
+
+#[test]
+fn a_settings_save_leaves_the_source_it_names_and_keeps_the_rest() {
+    let current = git_source("main");
+    assert_eq!(
+        settings_save_source(
+            &settings_save(serde_json::json!({"enable_preview_environments": true})),
+            &current
+        ),
+        current
+    );
+    assert_eq!(
+        settings_save_source(
+            &settings_save(serde_json::json!({
+                "main_branch": "release",
+                "repo_name": "other-repository",
+                // Zero or less removes the connection.
+                "git_provider_connection_id": 0,
+            })),
+            &current
+        ),
+        ProjectSource {
+            git_provider_connection_id: None,
+            repo_name: "other-repository".to_string(),
+            branch: "release".to_string(),
+            ..current.clone()
+        }
+    );
+}
+
 #[tokio::test]
 async fn each_part_of_the_source_counts_as_a_change() {
     let current = git_source("main");

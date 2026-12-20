@@ -176,11 +176,14 @@ state too, so an approved change never lands over a newer edit of any
 setting. A project settings save commits its parts in separate transactions:
 it compares the source and the held state on its first read, before any part
 commits, and its source parts again under their locks. The preview
-environments toggle decides what a branch push runs, so it is saved in the
-same transaction as the source when the save writes the source, and is
-compared under its own lock when it does not; a refused source write leaves
-it unsaved. The other fields are not gated and stay last-writer-wins, as they
-were.
+environments toggle decides what a branch push runs, so a save that sets it
+reads the source through the gate as a save naming a repository does. It is
+saved in the same transaction as the source when the save writes the source,
+and is compared with the source read under its own lock when it does not; a
+refused source write leaves it unsaved. With approvals off the gate answers
+before reading the project, and the save compares nothing, as before. The
+toggle's own value, like the other fields, is not gated and stays
+last-writer-wins.
 
 ### D6. Who can approve
 

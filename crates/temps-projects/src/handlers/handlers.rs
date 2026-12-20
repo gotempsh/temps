@@ -2341,48 +2341,26 @@ pub async fn update_project_settings(
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
     // A settings save that names a repository, a connection or a branch
-    // other than the project's is a change of source.
-    let checked_source = if settings.git_provider_connection_id.is_some()
-        || settings.main_branch.is_some()
-        || settings.repo_owner.is_some()
-        || settings.repo_name.is_some()
-        || approved.is_some()
-    {
-        super::approval_gates::change_project_source(
-            super::approval_gates::GateCall {
-                gate: &state.approval_gate,
-                auth: &auth,
-                metadata: &metadata,
-                approved: approved.as_deref(),
-                held,
-            },
-            project_id,
-            || super::approval_gates::current_source(&state.project_service, project_id),
-            |current| super::approval_gates::ProjectSource {
-                git_provider_connection_id: match settings.git_provider_connection_id {
-                    Some(connection_id) if connection_id > 0 => Some(connection_id),
-                    Some(_) => None,
-                    None => current.git_provider_connection_id,
+    // other than the project's is a change of source; one that sets the
+    // preview environments toggle is checked against the source it read.
+    let checked_source =
+        if super::approval_gates::settings_save_checks_source(&settings, approved.is_some()) {
+            super::approval_gates::change_project_source(
+                super::approval_gates::GateCall {
+                    gate: &state.approval_gate,
+                    auth: &auth,
+                    metadata: &metadata,
+                    approved: approved.as_deref(),
+                    held,
                 },
-                repo_owner: settings
-                    .repo_owner
-                    .clone()
-                    .unwrap_or_else(|| current.repo_owner.clone()),
-                repo_name: settings
-                    .repo_name
-                    .clone()
-                    .unwrap_or_else(|| current.repo_name.clone()),
-                branch: settings
-                    .main_branch
-                    .clone()
-                    .unwrap_or_else(|| current.branch.clone()),
-                ..current.clone()
-            },
-        )
-        .await?
-    } else {
-        None
-    };
+                project_id,
+                || super::approval_gates::current_source(&state.project_service, project_id),
+                |current| super::approval_gates::settings_save_source(&settings, current),
+            )
+            .await?
+        } else {
+            None
+        };
 
     // Capture the pre-update state only when a field that audits its previous
     // value is actually changing, so an unrelated settings save (attack mode,

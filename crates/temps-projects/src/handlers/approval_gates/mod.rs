@@ -18,7 +18,7 @@ use temps_core::{
 use temps_entities::compose_security::ComposeSecurityPolicy;
 use temps_entities::source_type::SourceType;
 
-use super::types::CreateProjectRequest;
+use super::types::{CreateProjectRequest, UpdateProjectSettingsRequest};
 
 /// Who is asking, and on which request: what every gate needs.
 pub(super) struct GateCall<'a> {
@@ -413,6 +413,55 @@ where
         })
         .await?;
     Ok(Some(checked))
+}
+
+/// Whether `POST /projects/{id}/settings` asks [`change_project_source`],
+/// which reads the project's source when the policy wants a second person
+/// and hands it to the write; the write refuses under its row lock if the
+/// source changed in between (ADR-136 D5). That is a save naming a
+/// repository, a connection or a branch, which may be a change of source; a
+/// save setting the preview environments toggle, which decides what a branch
+/// push runs and so must apply to the source it was read with; and a
+/// replayed approval. With approvals off the gate answers before the project is
+/// read, so such a save behaves as it did before.
+pub(super) fn settings_save_checks_source(
+    settings: &UpdateProjectSettingsRequest,
+    approved: bool,
+) -> bool {
+    settings.git_provider_connection_id.is_some()
+        || settings.main_branch.is_some()
+        || settings.repo_owner.is_some()
+        || settings.repo_name.is_some()
+        || settings.enable_preview_environments.is_some()
+        || approved
+}
+
+/// The source a settings save leaves the project with: what it names, the
+/// rest as it is. A connection of zero or less removes the connection.
+pub(super) fn settings_save_source(
+    settings: &UpdateProjectSettingsRequest,
+    current: &ProjectSource,
+) -> ProjectSource {
+    ProjectSource {
+        git_provider_connection_id: match settings.git_provider_connection_id {
+            Some(connection_id) if connection_id > 0 => Some(connection_id),
+            Some(_) => None,
+            None => current.git_provider_connection_id,
+        },
+        repo_owner: settings
+            .repo_owner
+            .clone()
+            .unwrap_or_else(|| current.repo_owner.clone()),
+        repo_name: settings
+            .repo_name
+            .clone()
+            .unwrap_or_else(|| current.repo_name.clone()),
+        branch: settings
+            .main_branch
+            .clone()
+            .unwrap_or_else(|| current.branch.clone()),
+        ..current.clone()
+    }
 }
 
 /// `POST /projects/{id}/trigger-pipeline` to a protected environment
