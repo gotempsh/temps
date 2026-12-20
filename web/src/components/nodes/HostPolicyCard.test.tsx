@@ -1,0 +1,112 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { afterEach, expect, test } from 'bun:test'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { cleanup, render, screen } from '@testing-library/react'
+import { installBrowserWindow } from '@/test/dom'
+import { jsonResponse, mockApi } from '@/test/fetch-mock'
+import { capabilityStatusText, hostPolicyIsEmpty } from '@/lib/host-policy'
+import { HostPolicyCard } from './HostPolicyCard'
+
+installBrowserWindow()
+afterEach(cleanup)
+
+const instructions =
+  'Edit the host policy file on that machine and restart Temps there.'
+
+const capability = {
+  name: 'container_exec',
+  label: 'Container terminal',
+  refuses: 'running commands in containers',
+  enforced: true,
+  denied: false,
+  reason: null,
+  nodes: [] as string[],
+}
+
+const unrestricted = {
+  control_plane: {
+    node_id: null,
+    node: 'control-plane',
+    reported: true,
+    denied_capabilities: [],
+    pinned_compose_checks: [],
+  },
+  nodes: [],
+  capabilities: [capability],
+  change_instructions: instructions,
+}
+
+function renderCard(body: unknown, status = 200) {
+  mockApi({ 'GET /host-policy': () => jsonResponse(body, status) })
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <HostPolicyCard />
+    </QueryClientProvider>
+  )
+}
+
+test('with no policy anywhere the card shows how to add one', async () => {
+  renderCard(unrestricted)
+  expect(
+    await screen.findByText(/No machine has a host policy file/)
+  ).toBeTruthy()
+  expect(screen.getByText(/capabilities = \["container_exec"\]/)).toBeTruthy()
+  expect(screen.getByText(instructions)).toBeTruthy()
+})
+
+test('a denial is shown with the machines that refuse it', async () => {
+  renderCard({
+    ...unrestricted,
+    nodes: [
+      {
+        node_id: 7,
+        node: 'worker-a',
+        reported: true,
+        denied_capabilities: ['container_exec'],
+        pinned_compose_checks: ['privileged'],
+      },
+      {
+        node_id: 8,
+        node: 'worker-b',
+        reported: false,
+        denied_capabilities: [],
+        pinned_compose_checks: [],
+      },
+    ],
+    capabilities: [{ ...capability, nodes: ['worker-a'] }],
+  })
+  expect(await screen.findByText('Denied on worker-a')).toBeTruthy()
+  expect(screen.getByText('privileged')).toBeTruthy()
+  // An agent that does not report is unknown, not unrestricted.
+  expect(screen.getByText('Not reported')).toBeTruthy()
+  expect(screen.queryByText(/No machine has a host policy file/)).toBeNull()
+})
+
+test('a failed read says so and offers a retry', async () => {
+  renderCard({ title: 'Forbidden', detail: 'Requires settings:read' }, 403)
+  expect(await screen.findByText('Could not load the host policy')).toBeTruthy()
+  expect(screen.getByRole('button', { name: /Retry/ })).toBeTruthy()
+})
+
+test('capabilityStatusText and hostPolicyIsEmpty', () => {
+  expect(capabilityStatusText(capability)).toBe('Allowed everywhere')
+  expect(capabilityStatusText({ ...capability, enforced: false })).toBe(
+    'Not enforced by this version'
+  )
+  expect(
+    capabilityStatusText({ ...capability, nodes: ['control-plane', 'w'] })
+  ).toBe('Denied on control-plane, w')
+  expect(hostPolicyIsEmpty(unrestricted)).toBe(true)
+  expect(
+    hostPolicyIsEmpty({
+      ...unrestricted,
+      nodes: [{ ...unrestricted.control_plane, node: 'w', reported: false }],
+    })
+  ).toBe(false)
+})

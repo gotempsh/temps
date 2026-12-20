@@ -12,6 +12,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`nodes ssh`](#nodes-ssh)
 - [`nodes resources`](#nodes-resources)
 - [`nodes state-status`](#nodes-state-status)
+- [`nodes host-policy`](#nodes-host-policy)
 - [`nodes list`](#nodes-list-alias-ls)
 - [`nodes show`](#nodes-show)
 - [`nodes approve-labels`](#nodes-approve-labels)
@@ -35,6 +36,7 @@ Worker nodes and workload placement
 - `ssh` - Add servers over SSH: the control plane logs in, installs temps if needed, pairs the server and starts its agent. Lists recent ones and their progress
 - `resources` - What the scheduler keeps for the OS and Temps on a node, and whether a placement that does not fit the remaining capacity is refused
 - `state-status` - Show the workload plane's desired-state stream: whether it runs here, its lag and counters
+- `host-policy` - Show what each machine's host policy file refuses whatever the API is asked. Read-only: edit the file on the machine and restart Temps there to change it
 - `list` (`ls`) - List the nodes of the cluster with the ids the other node commands take
 - `show` - Show one node: status, addresses, labels and capacity
 - `approve-labels` - Approve the scheduling labels a worker asks for (it asks with `temps agent labels`)
@@ -292,6 +294,16 @@ Change a node's resource policy or reservation. Giving only one of --reserve-cpu
 ### `nodes state-status`
 
 Show the workload plane's desired-state stream: whether it runs here, its lag and counters
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `nodes host-policy`
+
+Show what each machine's host policy file refuses whatever the API is asked. Read-only: edit the file on the machine and restart Temps there to change it
 
 **Options:**
 

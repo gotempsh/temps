@@ -51,6 +51,11 @@ import {
   type SecurityCheckStatusFilter,
 } from '@/lib/compose-security-filter'
 import { scrollToElementId } from '@/lib/scroll-to-element'
+import {
+  composeCheckHostState,
+  effectiveDisabledChecks,
+  nextDisabledChecks,
+} from '@/lib/compose-security-host-policy'
 
 export function ComposeSecuritySettings({
   projectId,
@@ -104,7 +109,10 @@ export function ComposeSecuritySettings({
       if (!result.data) {
         throw Object.assign(
           new Error('Could not save Compose security settings'),
-          { status: result.response?.status }
+          {
+            status: result.response?.status,
+            detail: (result.error as { detail?: string } | undefined)?.detail,
+          }
         )
       }
       return result.data
@@ -126,6 +134,13 @@ export function ComposeSecuritySettings({
           'Another administrator changed these settings. Review the refreshed policy and try again.'
         )
         void query.refetch()
+      } else if ((error as { status?: number })?.status === 400) {
+        // A host policy pin is the usual cause; its detail names the checks.
+        toast.error(
+          (error as { detail?: string }).detail ??
+            'Could not save Compose security settings.'
+        )
+        void query.refetch()
       } else {
         toast.error(
           'Could not save Compose security settings. Refresh and try again.'
@@ -135,10 +150,15 @@ export function ComposeSecuritySettings({
   })
   const canEdit = query.data?.can_edit ?? false
   const disabled = query.data?.policy.disabled_checks ?? []
+  // Checks this server's host policy file pins stay enforced whatever the
+  // project stores; an exception saved for one before the pin is inactive.
+  const pinned = query.data?.host_pinned_checks ?? []
+  const inactive = query.data?.inactive_exceptions ?? []
+  const effective = effectiveDisabledChecks(disabled, pinned)
   const checks = query.data?.checks ?? []
   const filtered = filterComposeSecurityChecks(
     checks,
-    disabled,
+    effective,
     search,
     statusFilter
   )
@@ -148,9 +168,7 @@ export function ComposeSecuritySettings({
     enforce: boolean
   ) => {
     if (!query.data || !query.data.can_edit) return
-    const next = enforce
-      ? disabled.filter((id) => id !== check.id)
-      : [...new Set([...disabled, check.id])]
+    const next = nextDisabledChecks(disabled, { id: check.id, enforce }, pinned)
     mutation.mutate({
       path: { id: projectId },
       body: {
@@ -184,8 +202,8 @@ export function ComposeSecuritySettings({
               access they allow.
             </span>
           </span>
-          {disabled.length > 0 && (
-            <Badge variant="destructive">{disabled.length} disabled</Badge>
+          {effective.length > 0 && (
+            <Badge variant="destructive">{effective.length} disabled</Badge>
           )}
           <ChevronDown
             className={`mt-0.5 h-4 w-4 shrink-0 transition-transform ${open ? 'rotate-180' : ''}`}
@@ -200,6 +218,20 @@ export function ComposeSecuritySettings({
           This service has legacy “Disable sandbox” settings. They no longer
           apply to new deployments. Review and acknowledge the individual
           exceptions you need here before redeploying.
+        </p>
+      )}
+      {inactive.length > 0 && (
+        <p
+          role="note"
+          className="px-4 pb-4 text-sm text-amber-700 dark:text-amber-400"
+        >
+          {inactive.length === 1
+            ? '1 saved exception no longer applies'
+            : `${inactive.length} saved exceptions no longer apply`}
+          : this server’s host policy keeps{' '}
+          {inactive.length === 1 ? 'that check' : 'those checks'} enforced, so a
+          deployment that needs {inactive.length === 1 ? 'it' : 'them'} is
+          refused.
         </p>
       )}
       <CollapsibleContent className="space-y-4 border-t p-4">
@@ -237,6 +269,11 @@ export function ComposeSecuritySettings({
             {!query.data.can_edit && (
               <p className="text-sm text-muted-foreground">
                 Only instance administrators can change these settings.
+              </p>
+            )}
+            {query.data.host_policy_notice && (
+              <p role="note" className="text-sm text-muted-foreground">
+                {query.data.host_policy_notice}
               </p>
             )}
             {query.data.legacy_migration_pending && canEdit && (
@@ -321,7 +358,13 @@ export function ComposeSecuritySettings({
                     {filtered
                       .filter((check) => check.group === group)
                       .map((check) => {
-                        const enforced = !disabled.includes(check.id)
+                        const hostState = composeCheckHostState(
+                          check.id,
+                          disabled,
+                          pinned
+                        )
+                        const locked = hostState !== 'free'
+                        const enforced = !effective.includes(check.id)
                         return (
                           <TableRow key={check.id}>
                             <TableCell className="whitespace-normal">
@@ -339,7 +382,14 @@ export function ComposeSecuritySettings({
                               <Switch
                                 id={`compose-check-${check.id}`}
                                 checked={enforced}
-                                disabled={!canEdit || mutation.isPending}
+                                disabled={
+                                  locked || !canEdit || mutation.isPending
+                                }
+                                title={
+                                  locked
+                                    ? 'Pinned by this server’s host policy'
+                                    : undefined
+                                }
                                 onCheckedChange={(checked) => {
                                   if (checked) saveCheck(check, true)
                                   else {
@@ -351,7 +401,7 @@ export function ComposeSecuritySettings({
                               <span
                                 className={`mt-1 block text-xs ${enforced ? 'text-muted-foreground' : 'text-destructive'}`}
                               >
-                                {enforced ? 'Enabled' : 'Disabled'}
+                                {checkStatusLabel(hostState, enforced)}
                               </span>
                             </TableCell>
                           </TableRow>
@@ -412,4 +462,13 @@ export function ComposeSecuritySettings({
       </AlertDialog>
     </Collapsible>
   )
+}
+
+function checkStatusLabel(
+  hostState: ReturnType<typeof composeCheckHostState>,
+  enforced: boolean
+): string {
+  if (hostState === 'pinned') return 'Pinned by host'
+  if (hostState === 'inactive_exception') return 'Pinned · exception inactive'
+  return enforced ? 'Enabled' : 'Disabled'
 }

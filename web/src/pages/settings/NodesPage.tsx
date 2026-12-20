@@ -45,6 +45,7 @@ import { workerIngressWay } from '@/lib/worker-ingress'
 import { ingressSetupUrl } from '@/components/nodes/ingress-setup'
 import { NodeSandboxesPanel } from '@/components/nodes/NodeSandboxesPanel'
 import { EdgeCacheCard } from '@/components/nodes/EdgeCacheCard'
+import { HostPolicyCard } from '@/components/nodes/HostPolicyCard'
 import { NodeRoleBadge } from '@/components/nodes/NodeRoleBadge'
 import { NodeLabelsCard } from '@/components/nodes/NodeLabelsCard'
 import { LabelRequestBadge } from '@/components/nodes/NodeLabelRequest'
@@ -2112,6 +2113,8 @@ export function NodesPage() {
             )}
           </CardContent>
         </Card>
+
+        <HostPolicyCard />
 
         <Collapsible
           open={advancedOpen}

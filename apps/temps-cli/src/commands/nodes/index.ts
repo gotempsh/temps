@@ -28,6 +28,7 @@ import type {
 import { withSpinner } from '../../ui/spinner.js'
 import { registerNodesSshCommands } from './ssh.js'
 import { registerNodesResourcesCommands } from './resources.js'
+import { registerNodesHostPolicyCommand } from './host-policy.js'
 import { parseId, parsePortOption, validPort } from './options.js'
 import { printTable } from '../../ui/table.js'
 import { promptConfirm } from '../../ui/prompts.js'
@@ -466,6 +467,7 @@ export function registerNodesCommands(program: Command): void {
 
   registerNodesSshCommands(nodes)
   registerNodesResourcesCommands(nodes)
+  registerNodesHostPolicyCommand(nodes)
   registerNodesAdminCommands(nodes)
 }
 
