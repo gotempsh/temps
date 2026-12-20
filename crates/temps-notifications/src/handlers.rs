@@ -2654,6 +2654,19 @@ async fn delete_notification_route(
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<StatusCode, Problem> {
     permission_guard!(auth, NotificationProvidersDelete);
+    // Deleting a route stops the notifications of every project it forwards,
+    // so it needs access to each of them, as editing the route does.
+    let current = app_state
+        .notification_routing_service
+        .get(id)
+        .await
+        .map_err(notification_route_problem)?;
+    authorize_route_projects(
+        &auth,
+        &app_state.project_access_checker,
+        current.projects.iter().map(|row| row.project_id),
+    )
+    .await?;
     app_state
         .notification_routing_service
         .delete(id)
@@ -4419,6 +4432,49 @@ mod tests {
         };
         assert_eq!(coverage(other_project).await.0, StatusCode::FORBIDDEN);
         assert_eq!(coverage(own_project).await.0, StatusCode::OK);
+
+        // Deleting a route silences every project it forwards: a key that may
+        // delete routes but is confined to its own project cannot delete the
+        // other project's route, and can delete its own.
+        let delete = |id: i32| {
+            let state = state.clone();
+            async move {
+                let user = test_auth_context().user.expect("a session user");
+                let key = temps_authz::AuthContext::new_api_key(
+                    user,
+                    None,
+                    Some(vec![
+                        temps_authz::Permission::NotificationProvidersRead,
+                        temps_authz::Permission::NotificationProvidersDelete,
+                    ]),
+                    "route cleanup".to_string(),
+                    1,
+                );
+                outcome(
+                    delete_notification_route(
+                        State(state),
+                        Path(id),
+                        RequireAuth(key),
+                        Extension(test_request_metadata()),
+                    )
+                    .await,
+                )
+                .await
+            }
+        };
+        let (status, problem) = delete(other_route_id).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        assert_eq!(
+            problem["type"],
+            "https://temps.sh/probs/project-access-denied"
+        );
+        state
+            .notification_routing_service
+            .get(other_route_id)
+            .await
+            .expect("the other project's route survives");
+        let (status, body) = delete(own_route_id).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 
         test_db.cleanup_all_tables().await.ok();
     }
