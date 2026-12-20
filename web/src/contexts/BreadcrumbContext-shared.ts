@@ -42,8 +42,10 @@ export function keepProjectIcons(
 }
 
 /**
- * The project crumbs to remember after showing `trail`: its own when it has
- * any, else the ones remembered before.
+ * The project crumbs to remember after a page sets `trail`: the crumbs it
+ * gave the project's details itself when it has any, else the ones
+ * remembered before. Pass the trail as the page set it, before
+ * `keepProjectIcons`, so inherited details are never remembered.
  */
 export function rememberProjectCrumbs(
   known: BreadcrumbItem[],

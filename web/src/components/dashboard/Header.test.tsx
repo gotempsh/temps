@@ -7,6 +7,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { useEffect } from 'react'
 import { Link, MemoryRouter, Route, Routes } from 'react-router'
 import type { ProjectResponse } from '@/api/client'
+import { AiAssistantProvider } from '@/components/ai/AiAssistantContext'
 import { ProjectRevenue } from '@/components/project/ProjectRevenue'
 import { ProjectStorage } from '@/components/project/ProjectStorage'
 import {
@@ -14,6 +15,7 @@ import {
   useBreadcrumbs,
 } from '@/contexts/BreadcrumbContext'
 import { DeploymentDetails } from '@/pages/DeploymentDetails'
+import LogsList from '@/pages/LogsList'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { HeaderBreadcrumbs, ProjectSwitcher } from './Header'
@@ -65,10 +67,12 @@ test('a crumb that names no project keeps to its label', () => {
   expect(api.calls).toEqual([])
 })
 
+// The name differs from the slug: Logs names the project by its name, the
+// other pages by its slug.
 const project = {
   id: 7,
   slug: 'synthetic-api',
-  name: 'synthetic-api',
+  name: 'Synthetic API',
 } as ProjectResponse
 
 /**
@@ -92,6 +96,7 @@ function ProjectLayout() {
       <nav>
         <Link to="/projects/synthetic-api/revenue">Open revenue</Link>
         <Link to="/projects/synthetic-api/databases">Open databases</Link>
+        <Link to="/projects/synthetic-api/logs">Open logs</Link>
         <Link to="/projects/synthetic-api/deployments/12">Open deployment</Link>
       </nav>
       <Routes>
@@ -101,6 +106,7 @@ function ProjectLayout() {
           path="databases"
           element={<ProjectStorage project={project} />}
         />
+        <Route path="logs" element={<LogsList project={project} />} />
         <Route
           path="deployments/:deploymentId"
           element={<DeploymentDetails project={project} />}
@@ -118,12 +124,14 @@ function renderProject() {
       }
     >
       <MemoryRouter initialEntries={['/projects/synthetic-api']}>
-        <BreadcrumbProvider>
-          <HeaderBreadcrumbs />
-          <Routes>
-            <Route path="/projects/:slug/*" element={<ProjectLayout />} />
-          </Routes>
-        </BreadcrumbProvider>
+        <AiAssistantProvider>
+          <BreadcrumbProvider>
+            <HeaderBreadcrumbs />
+            <Routes>
+              <Route path="/projects/:slug/*" element={<ProjectLayout />} />
+            </Routes>
+          </BreadcrumbProvider>
+        </AiAssistantProvider>
       </MemoryRouter>
     </QueryClientProvider>
   )
@@ -137,11 +145,14 @@ async function expectLastCrumb(view: ReturnType<typeof render>, label: string) {
   )
 }
 
-async function expectCrumbLogo(view: ReturnType<typeof render>) {
+async function expectCrumbLogo(
+  view: ReturnType<typeof render>,
+  label = 'synthetic-api'
+) {
   await waitFor(() =>
     expect(
       view
-        .getByRole('button', { name: 'synthetic-api: switch service' })
+        .getByRole('button', { name: `${label}: switch service` })
         .querySelector('img')
         ?.getAttribute('src')
     ).toBe('https://app.example.com/favicon.ico')
@@ -185,6 +196,26 @@ test('the logo comes back on Revenue after a project page whose trail names no p
   expect(
     view.queryByRole('button', { name: 'synthetic-api: switch service' })
   ).toBeNull()
+
+  fireEvent.click(view.getByRole('link', { name: 'Open revenue' }))
+  await expectLastCrumb(view, 'Revenue')
+  await expectCrumbLogo(view)
+})
+
+test('a project whose name is not its slug keeps its logo from Logs through Databases to Revenue', async () => {
+  mockApi({
+    'GET /deployments/latest-media': () =>
+      jsonResponse({ projects: { 7: { url: 'https://app.example.com/' } } }),
+  })
+  const view = renderProject()
+  await expectCrumbLogo(view)
+
+  fireEvent.click(view.getByRole('link', { name: 'Open logs' }))
+  await expectLastCrumb(view, 'Logs')
+  await expectCrumbLogo(view, 'Synthetic API')
+
+  fireEvent.click(view.getByRole('link', { name: 'Open databases' }))
+  await expectLastCrumb(view, 'Databases')
 
   fireEvent.click(view.getByRole('link', { name: 'Open revenue' }))
   await expectLastCrumb(view, 'Revenue')
