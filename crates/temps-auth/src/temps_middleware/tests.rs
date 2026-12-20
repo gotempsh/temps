@@ -1264,17 +1264,61 @@ mod api_key_source {
         (router(state, connection), created.api_key)
     }
 
+    /// `GET /user/me` over a connection from loopback, as the built-in proxy
+    /// makes it. The middleware reads the peer from the `ConnectInfo`
+    /// extension a real listener records; the router's `MockConnectInfo`
+    /// only answers the `ConnectInfo` extractor, so it is not enough here.
     async fn get_me_from(
         router: &axum::Router,
         api_key: &str,
         forwarded_for: Option<&str>,
     ) -> (StatusCode, serde_json::Value) {
-        let bearer = format!("Bearer {api_key}");
-        let mut headers = vec![("authorization", bearer.as_str())];
+        use tower::ServiceExt;
+        let mut request = axum::http::Request::builder()
+            .method("GET")
+            .uri("/user/me")
+            .header("authorization", format!("Bearer {api_key}"));
         if let Some(forwarded_for) = forwarded_for {
-            headers.push(("x-forwarded-for", forwarded_for));
+            request = request.header("x-forwarded-for", forwarded_for);
         }
-        send_with_headers(router, "GET", "/user/me", &headers, None).await
+        let mut request = request
+            .body(axum::body::Body::empty())
+            .expect("build request");
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                40000,
+            ))));
+        let response = router.clone().oneshot(request).await.expect("route");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("read body");
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn without_a_recorded_peer_a_restricted_key_is_refused() {
+        let Some(db) = test_db().await else { return };
+        let (router, api_key) =
+            key_allowed_from(&db, Some(vec!["203.0.113.0/24".to_string()])).await;
+        // A request whose connection address is unknown cannot be shown to
+        // come from an allowed network, whatever it claims.
+        let bearer = format!("Bearer {api_key}");
+        let (status, _) = send_with_headers(
+            &router,
+            "GET",
+            "/user/me",
+            &[
+                ("authorization", bearer.as_str()),
+                ("x-forwarded-for", "203.0.113.9"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
