@@ -21,6 +21,7 @@ use crate::error::NetworkPolicyError;
 use crate::service::{NetworkPolicyService, NodeModeEntry, CONTROL_PLANE_NODE_ID};
 use sea_orm::EntityTrait;
 use temps_entities::deployment_config::DeploymentConfig;
+use temps_entities::preset::Preset;
 use temps_entities::{compose_placements, environments, projects};
 
 /// Where an operator sets a node's mode.
@@ -166,12 +167,13 @@ pub fn assess(subject: WorkloadRef, placed_on: &[i32], nodes: &[NodeModeEntry]) 
     }
 }
 
-/// The nodes a new workload can be placed on. With `pinned` (an
-/// environment's `target_nodes`, environment over project, as the scheduler
-/// reads them) only those nodes; otherwise every node, except the control
+/// The nodes a new workload can be placed on: every node, or with `pinned`
+/// (see [`next_home`]) only those, and in both cases without the control
 /// plane (node 0) when it runs no workloads (the control-plane serve
-/// profile). Telling the operator to enforce on a node the workload can
-/// never use would be a false alarm. A workload actually placed somewhere is
+/// profile), where the scheduler refuses even an explicit target of node 0.
+/// Telling the operator to enforce on a node the workload can never use
+/// would be a false alarm, and counting an enforcing node it can never use
+/// would be a false "protected". A workload actually placed somewhere is
 /// still assessed there: [`assess`] reports every node it is placed on.
 ///
 /// Label selectors are not applied: they can only narrow the set further,
@@ -183,18 +185,17 @@ pub fn placement_candidates(
 ) -> Vec<NodeModeEntry> {
     nodes
         .iter()
-        .filter(|n| match pinned {
-            Some(pinned) => pinned.contains(&n.node_id),
-            None => control_plane_hosts_workloads || n.node_id != CONTROL_PLANE_NODE_ID,
-        })
+        .filter(|n| control_plane_hosts_workloads || n.node_id != CONTROL_PLANE_NODE_ID)
+        .filter(|n| pinned.is_none_or(|pinned| pinned.contains(&n.node_id)))
         .cloned()
         .collect()
 }
 
 /// Where an environment that runs nowhere yet starts on its next deployment.
 ///
-/// A Compose stack with a stored home (`compose_placements`, `Some(None)`
-/// being the control plane) goes back to that home whatever Target Nodes
+/// A Compose stack with a stored home (`compose_placements`, read only while
+/// the project's preset is Docker Compose; `Some(None)` being the control
+/// plane) goes back to that home whatever Target Nodes
 /// now say, because its volumes live there; a requested move has already
 /// rewritten the home to the destination. Otherwise the environment's
 /// non-empty `target_nodes`, else its project's, as the scheduler resolves
@@ -351,13 +352,23 @@ impl NetworkPolicyService {
         else {
             return Ok(None);
         };
-        let compose_home = compose_placements::Entity::find_by_id(id)
-            .one(self.db.as_ref())
-            .await
-            .map_err(NetworkPolicyError::db(
-                "read the stored home of a Compose environment",
-            ))?
-            .map(|placement| placement.node_id);
+        // Only a Compose deployment goes back to its stored home. The row
+        // outlives a switch to another preset (so switching back returns to
+        // the volumes), but the other deploy paths place by Target Nodes.
+        let is_compose = project
+            .as_ref()
+            .is_some_and(|p| p.preset == Preset::DockerCompose);
+        let compose_home = if is_compose {
+            compose_placements::Entity::find_by_id(id)
+                .one(self.db.as_ref())
+                .await
+                .map_err(NetworkPolicyError::db(
+                    "read the stored home of a Compose environment",
+                ))?
+                .map(|placement| placement.node_id)
+        } else {
+            None
+        };
         Ok(next_home(
             compose_home,
             environment.deployment_config.as_ref(),
@@ -631,6 +642,28 @@ mod tests {
         );
         assert!(!result.configured);
         assert!(result.reason.is_some_and(|r| r.contains("worker-2 (off)")));
+
+        // Pinned to the control plane in a profile where it runs no
+        // workloads: the scheduler refuses that target, so its enforcing
+        // does not protect this environment.
+        let nodes_cp_enforces = [
+            node(0, "control-plane", NodeMode::Enforce, true),
+            node(5, "worker-2", NodeMode::Off, true),
+        ];
+        assert!(placement_candidates(&nodes_cp_enforces, false, Some(&[0])).is_empty());
+        let result = assess(
+            environment(1),
+            &[],
+            &placement_candidates(&nodes_cp_enforces, false, Some(&[0])),
+        );
+        assert!(!result.configured, "{result:?}");
+        // When it does run workloads, the pin is honoured.
+        let result = assess(
+            environment(1),
+            &[],
+            &placement_candidates(&nodes_cp_enforces, true, Some(&[0])),
+        );
+        assert!(result.configured, "{result:?}");
 
         // Pinned to a node that no longer exists: nothing can enforce.
         let result = assess(
