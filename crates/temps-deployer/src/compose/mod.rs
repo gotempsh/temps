@@ -666,28 +666,45 @@ impl ComposeExecutor {
                 service,
                 field,
                 reason,
-            } if self.host_policy.compose_pins().pins(check)
-                && !self.requested_policy.enforced(check)
-                // Entry points nest (a check runs the preflight), so the
-                // sentence is added once.
-                && !reason.contains(HOST_POLICY_EXPLANATION_MARKER) =>
-            {
-                ComposeError::SecurityPolicyViolation {
-                    check: Some(check),
-                    service,
-                    field,
-                    reason: format!(
-                        "{reason}. This project has an exception for `{}`, but \
-                         {HOST_POLICY_EXPLANATION_MARKER} {} pins that check, so the exception \
-                         does not apply there. {}",
-                        check.as_str(),
-                        self.host_name,
-                        temps_host_policy::HOST_POLICY_CHANGE_INSTRUCTIONS.trim_end_matches('.'),
-                    ),
-                }
-            }
+            } if self.host_policy_caused(check, &reason) => ComposeError::SecurityPolicyViolation {
+                check: Some(check),
+                service,
+                field,
+                reason: self.with_host_policy_explanation(check, &reason),
+            },
+            // Inline override checks report through their own variant; a
+            // pinned one needs the same explanation.
+            ComposeError::InvalidOverride {
+                check: Some(check),
+                project,
+                reason,
+            } if self.host_policy_caused(check, &reason) => ComposeError::InvalidOverride {
+                check: Some(check),
+                project,
+                reason: self.with_host_policy_explanation(check, &reason),
+            },
             other => other,
         }
+    }
+
+    /// Whether this host's pin, not the project's own policy, enforced
+    /// `check`. Entry points nest (a check runs the preflight), so a reason
+    /// already explained is left alone.
+    fn host_policy_caused(&self, check: PolicyCheck, reason: &str) -> bool {
+        self.host_policy.compose_pins().pins(check)
+            && !self.requested_policy.enforced(check)
+            && !reason.contains(HOST_POLICY_EXPLANATION_MARKER)
+    }
+
+    fn with_host_policy_explanation(&self, check: PolicyCheck, reason: &str) -> String {
+        format!(
+            "{reason}. This project has an exception for `{}`, but \
+             {HOST_POLICY_EXPLANATION_MARKER} {} pins that check, so the exception \
+             does not apply there. {}",
+            check.as_str(),
+            self.host_name,
+            temps_host_policy::HOST_POLICY_CHANGE_INSTRUCTIONS.trim_end_matches('.'),
+        )
     }
 
     fn enforced(&self, check: PolicyCheck) -> bool {

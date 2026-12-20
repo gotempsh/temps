@@ -102,6 +102,39 @@ fn pinning_all_refuses_every_exception() {
     assert_eq!(executor.pinned_exceptions().len(), 2);
 }
 
+/// An inline override check rejects through `InvalidOverride`, not
+/// `SecurityPolicyViolation`; a pinned one is explained all the same.
+#[test]
+fn a_pinned_inline_override_check_says_the_host_policy_refused_it() {
+    let base = "services:\n  web:\n    image: nginx\n";
+    let inline = "volumes:\n  data: {}\n";
+    let allowed = executor()
+        .with_security_policy(exceptions(&[PolicyCheck::InlineSections]))
+        .preflight_validate(base, Some(inline));
+    assert!(allowed.is_ok(), "{allowed:?}");
+
+    let error = executor()
+        .with_host_policy(pinning(&[PolicyCheck::InlineSections]), "worker-1")
+        .with_security_policy(exceptions(&[PolicyCheck::InlineSections]))
+        .preflight_validate(base, Some(inline))
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ComposeError::InvalidOverride {
+                check: Some(PolicyCheck::InlineSections),
+                ..
+            }
+        ),
+        "{error}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("the host policy on worker-1 pins that check"),
+        "{message}"
+    );
+}
+
 #[test]
 fn a_rejection_the_host_policy_did_not_cause_is_left_as_it_was() {
     // No exception was asked for, so the ordinary message is the right one:
