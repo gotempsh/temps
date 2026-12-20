@@ -2164,11 +2164,11 @@ async fn test_upgrade_postgres_image_parameter_update() {
 async fn test_create_service_with_invalid_params_rolls_back() {
     let (manager, _test_db) = setup_test_manager_or_skip!();
 
-    // Create a Redis service with invalid port (email address)
+    // A port that is not a number is refused before anything is written.
     let mut params = HashMap::new();
     params.insert(
         "port".to_string(),
-        JsonValue::String("dviejo@kfs.es".to_string()), // Invalid port
+        JsonValue::String("not-a-port@example.com".to_string()),
     );
     params.insert(
         "host".to_string(),
@@ -2185,48 +2185,21 @@ async fn test_create_service_with_invalid_params_rolls_back() {
         members: Vec::new(),
     };
 
-    // Attempt to create the service - should fail
-    let result = manager.create_service(request).await;
-    assert!(
-        result.is_err(),
-        "Expected service creation to fail with invalid port"
-    );
-
-    // Verify the error is an initialization failure
-    match result.unwrap_err() {
-        ExternalServiceError::InitializationFailed { id, reason } => {
-            // Verify the error message contains information about the invalid port
+    match manager.create_service(request).await {
+        Err(ExternalServiceError::ParameterValidationFailed { reason, .. }) => {
             assert!(
-                reason.contains("invalid port") || reason.contains("port specification"),
-                "Expected error about invalid port, got: {}",
+                reason.contains("'port'") && reason.contains("not-a-port@example.com"),
+                "Expected the error to name the port and the rejected value, got: {}",
                 reason
             );
-
-            // Most importantly: verify the service record was NOT left in the database
-            let service_check = manager.get_service(id).await;
-            assert!(
-                service_check.is_err(),
-                "Service record should not exist after failed initialization"
-            );
-
-            // Verify it's specifically a "not found" error
-            match service_check.unwrap_err() {
-                ExternalServiceError::ServiceNotFound { .. } => {
-                    // This is what we expect - service was properly cleaned up
-                }
-                other => panic!(
-                    "Expected ServiceNotFound error, got different error: {:?}",
-                    other
-                ),
-            }
         }
         other => panic!(
-            "Expected InitializationFailed error, got different error: {:?}",
+            "Expected ParameterValidationFailed for the invalid port, got: {:?}",
             other
         ),
     }
 
-    // Double-check: list all services and verify our failed service is not there
+    // No service record was left behind.
     let all_services = manager.list_services().await.unwrap();
     assert!(
         !all_services.iter().any(|s| s.name == "invalid-redis"),

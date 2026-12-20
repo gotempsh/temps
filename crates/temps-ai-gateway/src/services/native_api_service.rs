@@ -532,6 +532,7 @@ impl NativeApiService {
         } else {
             Err(AiGatewayError::UnsupportedEndpoint {
                 endpoint: endpoint.to_string(),
+                family: "OpenAI",
                 model: model.to_string(),
                 provider: credentials.provider_id.to_string(),
             })
@@ -1786,6 +1787,7 @@ mod tests {
             project_id: None,
             token_id: None,
             price_known: None,
+            write_id: None,
         };
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)

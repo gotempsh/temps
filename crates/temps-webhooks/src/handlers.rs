@@ -15,7 +15,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_authz::{
-    permission_check, permission_guard, project_access_guard, Permission, RequireAuth,
+    permission_check, permission_guard, project_access_guard, AuthContext, Permission, RequireAuth,
 };
 use temps_core::error_builder::ErrorBuilder;
 use temps_core::problemdetails::Problem;
@@ -281,6 +281,10 @@ fn webhook_error_problem(error: WebhookError, title: &str) -> Problem {
             .detail(error.to_string())
             .value("field", field)
             .build(),
+        WebhookError::ChangedConcurrently { .. } => ErrorBuilder::new(StatusCode::CONFLICT)
+            .title("Webhook Changed")
+            .detail(error.to_string())
+            .build(),
         WebhookError::Database(_)
         | WebhookError::NotFound(_)
         | WebhookError::DeliveryNotInScope { .. }
@@ -383,12 +387,6 @@ async fn get_webhook(
     }
 }
 
-/// Backup webhook payloads carry the same metadata (S3 locations, sizes, raw
-/// engine failure text) as the `BackupsRead`-gated local backup API. Without
-/// this, `WebhooksCreate` alone -- a much broader, commonly-granted
-/// permission -- would let a principal without any backup access route that
-/// data to a URL of their choosing and read it back via the webhook's
-/// delivery log.
 /// A webhook's requested events, refusing any name Temps doesn't know. Dropping
 /// one would leave a webhook that quietly never fires for it, or, with every name
 /// dropped, never fires at all.
@@ -429,15 +427,65 @@ fn parse_event_types(names: &[String]) -> Result<Vec<WebhookEventType>, Problem>
     Ok(events)
 }
 
-fn subscribes_to_backup_events(events: &[WebhookEventType]) -> bool {
-    events.iter().any(|event| {
-        matches!(
-            event,
-            WebhookEventType::BackupStarted
-                | WebhookEventType::BackupCompleted
-                | WebhookEventType::BackupFailed
-        )
-    })
+/// The read permission an event's payload is gated on elsewhere in the API, if
+/// any. A webhook delivers that payload to a URL of the caller's choosing and
+/// keeps it in its delivery log, so subscribing to the event, repointing a
+/// subscribed webhook, or reading or retrying one of its deliveries needs the
+/// same permission as reading the data directly. Without it, `WebhooksCreate`
+/// alone -- a much broader, commonly-granted permission -- would be a way
+/// around the gate.
+///
+/// - Backup payloads carry the same metadata (S3 locations, sizes, raw engine
+///   failure text) as the `BackupsRead`-gated backup API.
+/// - `email.received` carries the sender, recipients, subject and attachment
+///   names of received mail, which the inbound mail API gates on `EmailsRead`.
+fn event_read_permission(event: &WebhookEventType) -> Option<Permission> {
+    match event {
+        WebhookEventType::BackupStarted
+        | WebhookEventType::BackupCompleted
+        | WebhookEventType::BackupFailed => Some(Permission::BackupsRead),
+        WebhookEventType::EmailReceived => Some(Permission::EmailsRead),
+        WebhookEventType::DeploymentCreated
+        | WebhookEventType::DeploymentSucceeded
+        | WebhookEventType::DeploymentFailed
+        | WebhookEventType::DeploymentCancelled
+        | WebhookEventType::DeploymentReady
+        | WebhookEventType::ProjectCreated
+        | WebhookEventType::ProjectDeleted
+        | WebhookEventType::DomainCreated
+        | WebhookEventType::DomainProvisioned
+        | WebhookEventType::EmailDelivered
+        | WebhookEventType::EmailBounced
+        | WebhookEventType::EmailComplained => None,
+    }
+}
+
+/// Refuses with a 403 naming the first missing permission when `auth` lacks
+/// the read permission of any of `events` ([`event_read_permission`]).
+fn require_event_read_permissions(
+    auth: &AuthContext,
+    events: &[WebhookEventType],
+) -> Result<(), Problem> {
+    for permission in events.iter().filter_map(event_read_permission) {
+        permission_check!(auth, permission);
+    }
+    Ok(())
+}
+
+/// Whether `auth` may see a stored delivery of `event_type`. A name Temps no
+/// longer knows gates on nothing, like the events that need no permission.
+fn may_read_delivery(auth: &AuthContext, event_type: &str) -> bool {
+    WebhookEventType::from_str(event_type)
+        .and_then(|event| event_read_permission(&event))
+        .is_none_or(|permission| auth.has_permission(&permission))
+}
+
+/// Refuses with a 403 when `auth` may not see a delivery of `event_type`.
+fn require_delivery_read_permission(auth: &AuthContext, event_type: &str) -> Result<(), Problem> {
+    match WebhookEventType::from_str(event_type) {
+        Some(event) => require_event_read_permissions(auth, &[event]),
+        None => Ok(()),
+    }
 }
 
 /// Create a new webhook
@@ -471,9 +519,7 @@ async fn create_webhook(
 
     // Parse event types
     let events = parse_event_types(&body.events)?;
-    if subscribes_to_backup_events(&events) {
-        permission_check!(auth, Permission::BackupsRead);
-    }
+    require_event_read_permissions(&auth, &events)?;
 
     let request = CreateWebhookRequest {
         project_id,
@@ -517,6 +563,7 @@ async fn create_webhook(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Webhook not found"),
+        (status = 409, description = "The webhook's subscription changed while this update was checked; nothing was changed"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -536,32 +583,32 @@ async fn update_webhook(
     permission_guard!(auth, WebhooksWrite);
     project_access_guard!(auth, project_id, state.project_access_checker);
 
-    // Verify webhook belongs to project
-    let mut existing_subscribes_to_backup_events = false;
-    if let Ok(Some(existing)) = state.webhook_service.get_webhook(webhook_id).await {
-        if existing.project_id != project_id {
-            return Err(webhook_not_found(project_id, webhook_id));
-        }
-        let existing_events: Vec<String> =
-            serde_json::from_str(&existing.events).unwrap_or_default();
-        let existing_events: Vec<WebhookEventType> = existing_events
-            .iter()
-            .filter_map(|s| WebhookEventType::from_str(s))
-            .collect();
-        existing_subscribes_to_backup_events = subscribes_to_backup_events(&existing_events);
-    }
+    // The webhook must belong to the project, and a failed lookup refuses
+    // the update: without the stored events the permission check below
+    // could not see what the webhook already sends.
+    let existing = state
+        .webhook_service
+        .get_webhook(webhook_id)
+        .await
+        .map_err(|e| webhook_error_problem(e, "Failed to load webhook"))?
+        .filter(|existing| existing.project_id == project_id)
+        .ok_or_else(|| webhook_not_found(project_id, webhook_id))?;
+    let names: Vec<String> = serde_json::from_str(&existing.events).unwrap_or_default();
+    let existing_events: Vec<WebhookEventType> = names
+        .iter()
+        .filter_map(|s| WebhookEventType::from_str(s))
+        .collect();
 
     // Parse event types if provided
     let events = body.events.as_deref().map(parse_event_types).transpose()?;
     // Gated on the webhook's events before *and* after this update, not just
     // whether this call happens to touch `events`: a caller who omits
     // `events` (e.g. only changing `url`) would otherwise be able to
-    // repoint an already backup-subscribed webhook at a URL of their
-    // choosing without ever holding `BackupsRead`.
-    let new_subscribes_to_backup_events =
-        events.as_deref().is_some_and(subscribes_to_backup_events);
-    if existing_subscribes_to_backup_events || new_subscribes_to_backup_events {
-        permission_check!(auth, Permission::BackupsRead);
+    // repoint an already backup- or mail-subscribed webhook at a URL of their
+    // choosing without ever holding `BackupsRead` or `EmailsRead`.
+    require_event_read_permissions(&auth, &existing_events)?;
+    if let Some(events) = events.as_deref() {
+        require_event_read_permissions(&auth, events)?;
     }
 
     let request = UpdateWebhookRequest {
@@ -571,6 +618,9 @@ async fn update_webhook(
             .map(|secret| secret.map(SecretString::into_exposed)),
         events,
         enabled: body.enabled,
+        // The service refuses the update if the subscription changed after
+        // the check above.
+        authorized_events: Some(existing.events),
     };
 
     match state
@@ -707,8 +757,13 @@ async fn list_deliveries(
         .await
     {
         Ok(deliveries) => {
-            let responses: Vec<WebhookDeliveryResponse> =
-                deliveries.into_iter().map(Into::into).collect();
+            // Deliveries of an event the caller may not read are left out,
+            // not refused: the rest of the log stays useful to them.
+            let responses: Vec<WebhookDeliveryResponse> = deliveries
+                .into_iter()
+                .filter(|delivery| may_read_delivery(&auth, &delivery.event_type))
+                .map(Into::into)
+                .collect();
             Ok(Json(responses))
         }
         Err(e) => {
@@ -765,6 +820,7 @@ async fn get_delivery(
                     .detail("Delivery does not belong to this webhook")
                     .build());
             }
+            require_delivery_read_permission(&auth, &delivery.event_type)?;
             Ok(Json(WebhookDeliveryResponse::from(delivery)))
         }
         Ok(None) => Err(ErrorBuilder::new(StatusCode::NOT_FOUND)
@@ -813,6 +869,44 @@ async fn retry_delivery(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, WebhooksWrite);
     project_access_guard!(auth, project_id, state.project_access_checker);
+
+    // A retry re-sends the stored payload to the webhook's current URL, which
+    // may have been repointed since the webhook stopped subscribing to the
+    // event. Only a delivery in scope is checked, so a 403 never tells the
+    // caller about another project's delivery; the service answers the rest
+    // with its non-enumerating 404.
+    // A failed lookup refuses the retry rather than skipping the check.
+    let webhook = state
+        .webhook_service
+        .get_webhook(webhook_id)
+        .await
+        .map_err(|e| webhook_error_problem(e, "Failed to retry delivery"))?;
+    let delivery = state
+        .webhook_service
+        .get_delivery(delivery_id)
+        .await
+        .map_err(|e| webhook_error_problem(e, "Failed to retry delivery"))?;
+    // The permission is checked on the delivery read here, so the retry goes
+    // ahead only for a delivery this read found in scope. Anything else gets
+    // the service's own non-enumerating 404 and never reaches the service,
+    // which would otherwise re-read the id and could find a protected
+    // delivery created since, without this check.
+    match (webhook, delivery) {
+        (Some(webhook), Some(delivery))
+            if webhook.project_id == project_id && delivery.webhook_id == webhook_id =>
+        {
+            require_delivery_read_permission(&auth, &delivery.event_type)?;
+        }
+        _ => {
+            return Err(retry_delivery_problem(
+                crate::service::WebhookError::DeliveryNotInScope {
+                    project_id,
+                    webhook_id,
+                    delivery_id,
+                },
+            ))
+        }
+    }
 
     match state
         .webhook_service
@@ -911,7 +1005,14 @@ fn retry_delivery_problem(error: crate::service::WebhookError) -> Problem {
     tag = "Webhooks",
 )]
 async fn list_event_types() -> impl IntoResponse {
-    let event_types = vec![
+    Json(event_catalog())
+}
+
+/// The events the console offers when creating or editing a webhook. An event
+/// missing here can still be subscribed through the API, but nobody using the
+/// console can find it.
+fn event_catalog() -> Vec<EventTypeResponse> {
+    vec![
         EventTypeResponse {
             event_type: "deployment.created".to_string(),
             description: "Triggered when a new deployment is initiated".to_string(),
@@ -957,9 +1058,30 @@ async fn list_event_types() -> impl IntoResponse {
             description: "Triggered when SSL is provisioned for a domain".to_string(),
             category: "Domain".to_string(),
         },
-    ];
-
-    Json(event_types)
+        EventTypeResponse {
+            event_type: "backup.started".to_string(),
+            description: "Triggered when a backup starts (needs permission to read backups)"
+                .to_string(),
+            category: "Backup".to_string(),
+        },
+        EventTypeResponse {
+            event_type: "backup.completed".to_string(),
+            description: "Triggered when a backup finishes (needs permission to read backups)"
+                .to_string(),
+            category: "Backup".to_string(),
+        },
+        EventTypeResponse {
+            event_type: "backup.failed".to_string(),
+            description: "Triggered when a backup fails (needs permission to read backups)"
+                .to_string(),
+            category: "Backup".to_string(),
+        },
+        EventTypeResponse {
+            event_type: "email.received".to_string(),
+            description: "Triggered when mail arrives at one of the project's receiving addresses, with its sender, recipients, subject and attachment names (needs permission to read email)".to_string(),
+            category: "Email".to_string(),
+        },
+    ]
 }
 
 /// Configure webhook routes
@@ -991,23 +1113,21 @@ pub fn configure_routes() -> Router<Arc<WebhookState>> {
         )
 }
 
-/// Tests for `subscribes_to_backup_events` and the permission gate that wraps
-/// it in `create_webhook` / `update_webhook`.
+#[cfg(test)]
+mod route_tests;
+
+/// Tests for `event_read_permission` and the gate built on it, which
+/// `create_webhook`, `update_webhook` and the delivery handlers call.
 ///
-/// Handler-level integration tests (calling the full handler function with a
-/// constructed `WebhookState` + `AuditLogger` + `RequestMetadata`) are not
-/// included here because this crate has no existing harness for that pattern —
-/// building one from scratch would be disproportionate relative to what is
-/// already established. Instead, `backup_subscription_gate` below reproduces
-/// the verbatim two-line gate from both handlers, which is sufficient to assert
-/// the 403-vs-proceed branching behaviour.
+/// The handlers themselves are exercised through the router in
+/// `handlers/route_tests.rs`.
 #[cfg(test)]
 mod backup_permission_tests {
-    use super::subscribes_to_backup_events;
+    use super::{event_read_permission, may_read_delivery, require_event_read_permissions};
     use crate::events::WebhookEventType;
     use axum::http::StatusCode;
     use chrono::Utc;
-    use temps_authz::{permission_check, AuthContext, Permission};
+    use temps_authz::{AuthContext, Permission};
     use temps_core::problemdetails::Problem;
     use temps_entities::users;
 
@@ -1048,21 +1168,104 @@ mod backup_permission_tests {
         )
     }
 
-    /// Mirrors the exact security gate from `create_webhook` and `update_webhook`:
-    ///
-    /// ```text
-    /// if subscribes_to_backup_events(&events) {
-    ///     permission_check!(auth, Permission::BackupsRead);
-    /// }
-    /// ```
     fn backup_subscription_gate(
         auth: &AuthContext,
         events: &[WebhookEventType],
     ) -> Result<(), Problem> {
-        if subscribes_to_backup_events(events) {
-            permission_check!(auth, Permission::BackupsRead);
+        require_event_read_permissions(auth, events)
+    }
+
+    fn subscribes_to_backup_events(events: &[WebhookEventType]) -> bool {
+        events
+            .iter()
+            .any(|event| event_read_permission(event) == Some(Permission::BackupsRead))
+    }
+
+    #[test]
+    fn every_event_with_a_gated_payload_names_its_read_permission() {
+        for event in WebhookEventType::all() {
+            let expected = match event {
+                WebhookEventType::BackupStarted
+                | WebhookEventType::BackupCompleted
+                | WebhookEventType::BackupFailed => Some(Permission::BackupsRead),
+                WebhookEventType::EmailReceived => Some(Permission::EmailsRead),
+                _ => None,
+            };
+            assert_eq!(event_read_permission(&event), expected, "{event}");
         }
-        Ok(())
+    }
+
+    #[test]
+    fn a_subscription_changed_during_an_update_is_a_409() {
+        let problem = super::webhook_error_problem(
+            crate::service::WebhookError::ChangedConcurrently { webhook_id: 5 },
+            "Failed to update webhook",
+        );
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn console_event_list_offers_received_mail_and_backups_and_only_known_names() {
+        let names: Vec<String> = super::event_catalog()
+            .into_iter()
+            .map(|event| event.event_type)
+            .collect();
+        for wanted in [
+            "email.received",
+            "backup.started",
+            "backup.completed",
+            "backup.failed",
+        ] {
+            assert!(names.iter().any(|name| name == wanted), "{wanted} missing");
+        }
+        for name in &names {
+            assert!(WebhookEventType::from_str(name).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn subscribing_to_received_mail_needs_emails_read() {
+        let auth = auth_with_permissions(vec![Permission::WebhooksCreate]);
+        let err = require_event_read_permissions(
+            &auth,
+            &[
+                WebhookEventType::DeploymentSucceeded,
+                WebhookEventType::EmailReceived,
+            ],
+        )
+        .expect_err("WebhooksCreate alone must not subscribe to email.received");
+        assert_eq!(err.status_code, StatusCode::FORBIDDEN);
+        let body = serde_json::to_string(&err.body).unwrap();
+        assert!(body.contains("emails:read"), "{body}");
+
+        let auth = auth_with_permissions(vec![Permission::WebhooksCreate, Permission::EmailsRead]);
+        assert!(require_event_read_permissions(&auth, &[WebhookEventType::EmailReceived]).is_ok());
+    }
+
+    #[test]
+    fn a_received_mail_webhook_also_needing_backups_read_checks_both() {
+        let auth = auth_with_permissions(vec![Permission::WebhooksCreate, Permission::EmailsRead]);
+        let events = [
+            WebhookEventType::EmailReceived,
+            WebhookEventType::BackupFailed,
+        ];
+        assert!(require_event_read_permissions(&auth, &events).is_err());
+    }
+
+    #[test]
+    fn delivery_log_hides_received_mail_from_a_caller_without_emails_read() {
+        let reader = auth_with_permissions(vec![Permission::WebhooksRead]);
+        assert!(!may_read_delivery(&reader, "email.received"));
+        assert!(!may_read_delivery(&reader, "backup.completed"));
+        assert!(may_read_delivery(&reader, "deployment.succeeded"));
+        assert!(may_read_delivery(&reader, "email.bounced"));
+        // A name this build doesn't know carries no gated payload.
+        assert!(may_read_delivery(&reader, "something.retired"));
+
+        let mail_reader =
+            auth_with_permissions(vec![Permission::WebhooksRead, Permission::EmailsRead]);
+        assert!(may_read_delivery(&mail_reader, "email.received"));
+        assert!(!may_read_delivery(&mail_reader, "backup.completed"));
     }
 
     // -------------------------------------------------------------------------

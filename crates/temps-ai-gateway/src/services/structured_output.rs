@@ -1122,6 +1122,7 @@ mod tests {
             project_id: Some(7),
             token_id: Some(5),
             price_known: None,
+            write_id: None,
         }
     }
 

@@ -2569,6 +2569,139 @@ export type AnswerCount = {
 export type AnswerValue = string | number | Array<string>;
 
 /**
+ * A 401 or 403 from the Messages routes, which comes in either of two
+ * shapes. Temps refusing the credential or its permission answers with RFC
+ * 7807 Problem Details (`application/problem+json`). The model policy
+ * refusing a model the request names, or Anthropic refusing a caller's own
+ * key, answers in Anthropic's error shape (`application/json`).
+ */
+export type AnthropicAccessError = AnthropicErrorResponse | ProblemDetails;
+
+/**
+ * Request body of `POST /ai/v1/messages/count_tokens`.
+ */
+export type AnthropicCountTokensRequest = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Claude model whose tokenizer counts the request.
+     */
+    model: string;
+};
+
+export type AnthropicError = {
+    message: string;
+    /**
+     * `invalid_request_error`, `authentication_error`, `permission_error`,
+     * `not_found_error`, `request_too_large`, `rate_limit_error`,
+     * `api_error`, `timeout_error` or `overloaded_error`.
+     */
+    type: string;
+};
+
+/**
+ * An error in Anthropic's shape, which Anthropic's SDKs read. Errors from
+ * Anthropic are forwarded as they came; the gateway's own (limits, routing,
+ * validation) use the same shape.
+ */
+export type AnthropicErrorResponse = {
+    error: AnthropicError;
+    /**
+     * Always `error`
+     */
+    type: string;
+};
+
+/**
+ * A message as returned by Anthropic.
+ */
+export type AnthropicMessage = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Text, `thinking`, `redacted_thinking`, `tool_use` and server tool
+     * result blocks, exactly as Anthropic returned them.
+     */
+    content: Array<{
+        [key: string]: unknown;
+    }>;
+    id: string;
+    model: string;
+    /**
+     * Always `assistant`
+     */
+    role: string;
+    /**
+     * `end_turn`, `max_tokens`, `tool_use`, `pause_turn`, `refusal`, …
+     */
+    stop_reason?: string | null;
+    /**
+     * Always `message`
+     */
+    type: string;
+    usage: AnthropicMessageUsage;
+};
+
+/**
+ * Token usage of a message, as Anthropic reports it.
+ */
+export type AnthropicMessageUsage = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Input tokens written to the prompt cache.
+     */
+    cache_creation_input_tokens?: number | null;
+    /**
+     * Input tokens read from the prompt cache.
+     */
+    cache_read_input_tokens?: number | null;
+    /**
+     * Input tokens neither read from nor written to the prompt cache.
+     */
+    input_tokens?: number;
+    output_tokens?: number;
+};
+
+/**
+ * Request body of `POST /ai/v1/messages`, Anthropic's Messages API.
+ */
+export type AnthropicMessagesRequest = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Most tokens to generate.
+     */
+    max_tokens: number;
+    /**
+     * Claude model to run, e.g. `claude-opus-5-5`. Must be served by an
+     * Anthropic provider key.
+     */
+    model: string;
+    /**
+     * Stream the reply as Anthropic's server-sent events.
+     */
+    stream?: boolean | null;
+};
+
+/**
+ * One JSON payload of the Messages SSE stream (`message_start`,
+ * `content_block_delta`, `message_delta`, `ping`, `error`, …).
+ */
+export type AnthropicStreamEvent = {
+    [key: string]: unknown;
+} & {
+    type: string;
+};
+
+/**
+ * Reply of `POST /ai/v1/messages/count_tokens`.
+ */
+export type AnthropicTokenCount = {
+    input_tokens: number;
+};
+
+/**
  * A single caller entry in the top-callers breakdown.
  */
 export type ApiCallerEntry = {
@@ -10203,6 +10336,24 @@ export type CreateGroupRouteRequest = {
     target_project_id: number;
 };
 
+export type CreateInboundAddressRequest = {
+    /**
+     * Announce spam and DMARC failures with `email.received` too. Default
+     * false. Mail failing the virus scan is never announced.
+     */
+    deliver_suspicious?: boolean;
+    /**
+     * Part before `@`: letters, digits, `.`, `_`, `-`. Senders may add
+     * `+tag`, which routes here and is kept on the message.
+     */
+    local_part: string;
+    name?: string | null;
+    /**
+     * Project that owns the address's mail.
+     */
+    project_id: number;
+};
+
 export type CreateInboundFilterRequest = {
     /**
      * Defaults to true.
@@ -11689,12 +11840,20 @@ export type CronExecutionInfo = {
      * The last lines of the run's output, with secret values redacted.
      */
     output_tail?: string | null;
+    /**
+     * How long the `http` call took. `0` while `state` is `running`.
+     */
     response_time_ms: number;
     /**
-     * `running | succeeded | failed | skipped` for a `job` or `workflow`
-     * run; absent for an `http` call, whose outcome is `status_code`.
+     * Whether the run is still going, and how it ended: read this before
+     * `status_code`, which an `http` call only has once it is answered.
      */
-    state?: string | null;
+    state: CronRunState;
+    /**
+     * The `http` call's answer status. `0` while `state` is `running` and
+     * for a skipped occurrence; set by the gateway for `job` and `workflow`
+     * runs (200 succeeded, 500 failed).
+     */
     status_code: number;
     url: string;
     /**
@@ -11811,6 +11970,11 @@ export type CronMonitorView = {
     slug: string;
     status: string;
 };
+
+/**
+ * Where a cron run is: still going, or how it ended.
+ */
+export type CronRunState = 'running' | 'succeeded' | 'failed' | 'skipped';
 
 /**
  * A sibling project that shares the same `trace_id`, returned by the
@@ -12608,6 +12772,13 @@ export type DeleteBlobResponse = {
     deleted: number;
 };
 
+export type DeleteInboundDomainResponse = {
+    /**
+     * AWS resources Temps left in place, for the user to remove if wanted.
+     */
+    left_in_aws: Array<string>;
+};
+
 export type DeleteResponse = {
     deleted: number;
 };
@@ -12791,6 +12962,21 @@ export type DeployFromStaticRequest = {
      * Static bundle ID (required)
      */
     static_bundle_id: number;
+};
+
+/**
+ * Query parameters for deploying an uploaded source archive
+ */
+export type DeployFromUploadedSourceQuery = {
+    /**
+     * Client-generated ID for this upload attempt (a UUID): 1 to 128 ASCII
+     * letters, digits, `-`, `_` or `.`. It is stored on the deployment,
+     * unique per project and environment. A retry with the same ID gets the
+     * deployment the first attempt started instead of deploying again, and
+     * `GET …/deploy/source/{upload_request_id}` finds it after a lost
+     * response. Without it every call starts a new deployment.
+     */
+    upload_request_id?: string | null;
 };
 
 /**
@@ -21430,8 +21616,22 @@ export type HealthCheckEntryResponse = {
     status: string;
 };
 
+export type HealthCheckResponse = {
+    fix?: string | null;
+    key: string;
+    reason: string;
+    status: HealthStatus;
+    title: string;
+};
+
 export type HealthResponse = {
     summaries: Array<HealthSummary>;
+};
+
+export type HealthSectionResponse = {
+    checks: Array<HealthCheckResponse>;
+    key: string;
+    title: string;
 };
 
 /**
@@ -22962,6 +23162,59 @@ export type ImportedHostVerdict = {
     success: boolean;
 };
 
+export type InboundAddressListResponse = {
+    data: Array<InboundAddressResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+    total_pages: number;
+};
+
+export type InboundAddressResponse = {
+    /**
+     * `local_part@domain`, when the domain is known.
+     */
+    address?: string | null;
+    created_at: string;
+    deliver_suspicious: boolean;
+    id: number;
+    inbound_domain_id: number;
+    local_part: string;
+    name?: string | null;
+    project_id: number;
+    updated_at: string;
+};
+
+export type InboundAttachmentResponse = {
+    content_id?: string | null;
+    content_type: string;
+    /**
+     * API path that downloads it.
+     */
+    download_path: string;
+    filename?: string | null;
+    id: number;
+    size_bytes: number;
+};
+
+/**
+ * Whether receiving is set up, so the console can onboard instead of
+ * hiding the feature.
+ */
+export type InboundCapabilityResponse = {
+    active_domains: number;
+    configured: boolean;
+    /**
+     * What is missing, when not configured.
+     */
+    reason?: string | null;
+    receiving_domains: number;
+    /**
+     * Console path that fixes it.
+     */
+    setup_path?: string | null;
+};
+
 export type InboundCheck = {
     /**
      * Whether ports 80 and 443 were checked from outside the box.
@@ -22975,6 +23228,60 @@ export type InboundCheck = {
      * The answer, when checked.
      */
     reachable?: boolean | null;
+};
+
+export type InboundDailyCountResponse = {
+    /**
+     * Start of the UTC day.
+     */
+    day: string;
+    received: number;
+    suspicious: number;
+};
+
+export type InboundDomainListResponse = {
+    data: Array<InboundDomainResponse>;
+};
+
+export type InboundDomainResponse = {
+    bucket?: string | null;
+    created_at: string;
+    domain: string;
+    email_domain_id: number;
+    id: number;
+    /**
+     * Why the last setup step failed.
+     */
+    last_error?: string | null;
+    last_received_at?: string | null;
+    manual_rule?: ManualRuleResponse | null;
+    /**
+     * The MX record the domain needs.
+     */
+    mx_record: MxRecordResponse;
+    provider_id: number;
+    region: string;
+    retention_days: number;
+    rule_name: string;
+    /**
+     * What in the active rule set keeps mail from Temps' rule and how to fix
+     * it: the rule that stops evaluation (`rule_blocked`), the rule already
+     * holding Temps' rule name (`awaiting_rule`), or, while `active`, the
+     * addresses an earlier rule stops. Kept when a later setup step fails.
+     */
+    rule_problem?: string | null;
+    rule_set_name?: string | null;
+    rule_set_owned_by_temps: boolean;
+    /**
+     * `pending`, `awaiting_rule` (add the rule to your rule set),
+     * `rule_blocked` (the rule exists but an earlier rule stops evaluation
+     * before it; `rule_problem` says which rule and how to fix it) or
+     * `active`.
+     */
+    status: string;
+    subscription_confirmed_at?: string | null;
+    topic_arn?: string | null;
+    updated_at: string;
 };
 
 /**
@@ -23018,6 +23325,180 @@ export type InboundFiltersResponse = {
      */
     max_pattern_chars: number;
 };
+
+export type InboundHealthResponse = {
+    checked_at: string;
+    domain: string;
+    inbound_domain_id: number;
+    overall: HealthStatus;
+    sections: Array<HealthSectionResponse>;
+};
+
+export type InboundMessageListResponse = {
+    data: Array<InboundMessageSummaryResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+    total_pages: number;
+};
+
+export type InboundMessageResponse = {
+    address_id?: number | null;
+    attachments: Array<InboundAttachmentResponse>;
+    /**
+     * A body was cut at 256 KB; the full message stays in S3.
+     */
+    body_truncated: boolean;
+    cc: Array<string>;
+    dkim_verdict?: string | null;
+    dmarc_verdict?: string | null;
+    from_address: string;
+    from_name?: string | null;
+    /**
+     * The sender's HTML, unsanitised: render it only in a sandboxed frame.
+     */
+    html_body?: string | null;
+    id: string;
+    in_reply_to?: string | null;
+    inbound_domain_id: number;
+    message_id_header?: string | null;
+    plus_tag?: string | null;
+    project_id: number;
+    received_at: string;
+    recipient: string;
+    reply_to?: string | null;
+    size_bytes: number;
+    spam_verdict?: string | null;
+    spf_verdict?: string | null;
+    subject?: string | null;
+    text_body?: string | null;
+    to: Array<string>;
+    virus_verdict?: string | null;
+};
+
+export type InboundMessageSummaryResponse = {
+    address_id?: number | null;
+    dkim_verdict?: string | null;
+    dmarc_verdict?: string | null;
+    from_address: string;
+    from_name?: string | null;
+    id: string;
+    inbound_domain_id: number;
+    plus_tag?: string | null;
+    project_id: number;
+    received_at: string;
+    recipient: string;
+    size_bytes: number;
+    spam_verdict?: string | null;
+    spf_verdict?: string | null;
+    subject?: string | null;
+    virus_verdict?: string | null;
+};
+
+export type InboundSenderCountResponse = {
+    dkim_fail: number;
+    dmarc_fail: number;
+    /**
+     * The sender address' domain, lowercase.
+     */
+    domain: string;
+    received: number;
+    spf_fail: number;
+    suspicious: number;
+};
+
+export type InboundSetupApplyRequest = {
+    email_domain_id: number;
+    /**
+     * Days to keep received mail, 1-365. Default 30.
+     */
+    retention_days?: number | null;
+};
+
+export type InboundSetupPlanRequest = {
+    /**
+     * The verified email domain that should also receive.
+     */
+    email_domain_id: number;
+};
+
+/**
+ * Everything setup would change, and what blocks it. Nothing changes until
+ * the user applies it.
+ */
+export type InboundSetupPlanResponse = {
+    /**
+     * Problems that stop setup, each with its fix. Empty means it can run.
+     */
+    blockers: Array<string>;
+    bucket?: string | null;
+    changes: Array<PlannedChangeResponse>;
+    /**
+     * The domain's MX hosts today, most preferred first.
+     */
+    current_mx: Array<string>;
+    domain: string;
+    email_domain_id: number;
+    existing?: InboundDomainResponse | null;
+    /**
+     * IAM permissions the provider's credentials need for receiving.
+     */
+    iam_policy: string;
+    /**
+     * The MX record the domain needs.
+     */
+    mx_record: MxRecordResponse;
+    provider_id: number;
+    region: string;
+    rule_name: string;
+    rule_set: RuleSetPlanResponse;
+    topic_name: string;
+    warnings: Array<string>;
+    webhook_url: string;
+};
+
+export type InboundStatsResponse = {
+    /**
+     * One entry per day, oldest first, zero on days without mail.
+     */
+    daily: Array<InboundDailyCountResponse>;
+    days: number;
+    /**
+     * The ten busiest sender domains, most mail first.
+     */
+    senders: Array<InboundSenderCountResponse>;
+    /**
+     * Start of the window: midnight UTC, `days - 1` days before today.
+     */
+    since: string;
+    totals: InboundVerdictCountsResponse;
+    /**
+     * Mail to addresses nobody created, within the window and the 7 days
+     * the unrouted log keeps. `null` when the request filters by project or
+     * address, or the caller may not read receiving domains.
+     */
+    unrouted?: number | null;
+};
+
+/**
+ * Received mail by SES verdict. `suspicious` is mail that failed the spam,
+ * virus or DMARC check.
+ */
+export type InboundVerdictCountsResponse = {
+    dkim_fail: number;
+    dmarc_fail: number;
+    received: number;
+    spam: number;
+    spf_fail: number;
+    suspicious: number;
+    virus: number;
+};
+
+/**
+ * Filter received mail by SES' checks. A check that did not run or was
+ * not reported never counts as failed.
+ */
+export type InboundVerdictFilter = 'suspicious' | 'clean' | 'spam' | 'virus' | 'dmarc_fail' | 'spf_fail' | 'dkim_fail';
 
 export type IncidentBucket = {
     active_incidents: number;
@@ -25509,6 +25990,19 @@ export type ManualAction = {
  */
 export type ManualActionTiming = 'before-migration' | 'after-migration' | 'within-hours';
 
+/**
+ * The rule for the user to add to their own active rule set.
+ */
+export type ManualRuleResponse = {
+    bucket: string;
+    cli_command: string;
+    object_key_prefix: string;
+    recipient: string;
+    rule_name: string;
+    rule_set_name: string;
+    topic_arn: string;
+};
+
 export type Maturity = 'stable' | 'beta' | 'experimental';
 
 export type McpDefinitionResponse = {
@@ -26925,6 +27419,13 @@ export type MultiNodeSettingsMasked = {
      * Whether control-plane↔agent mutual TLS is enforced.
      */
     require_mtls: boolean;
+};
+
+export type MxRecordResponse = {
+    name: string;
+    priority: number;
+    record_type: string;
+    value: string;
 };
 
 /**
@@ -29327,7 +29828,9 @@ export type PageBackendResponse = {
     p95_ms?: number | null;
     path: string;
     /**
-     * Why none were, when `configured` is false.
+     * Why none were, when `configured` is false; when `configured` is true,
+     * why the requests found are partial (a path key Temps Cloud could not
+     * be asked about). Null for a complete result.
      */
     reason?: string | null;
     /**
@@ -31021,6 +31524,12 @@ export type PlaneIdentityResponse = {
      * secret: it is in every overlay packet. `None` from an older plane.
      */
     vxlan_vni?: number | null;
+};
+
+export type PlannedChangeResponse = {
+    action: string;
+    name: string;
+    resource: string;
 };
 
 /**
@@ -34021,11 +34530,22 @@ export type PublicIngressStatusResponse = {
      */
     effective_url: string;
     /**
+     * Set when the stored public ingress hostname sits inside the stored
+     * preview domain, with what to change: the hostname can collide with one
+     * Temps generates for an environment or a workspace preview. Settings
+     * saves are not blocked by it; changing either field so they no longer
+     * collide clears it. It does not change `configured`: reachability is
+     * checked separately, so an ingress host that is also unreachable sets
+     * `reason` and `configured: false` as well.
+     */
+    preview_domain_conflict?: string | null;
+    /**
      * Why callbacks will not arrive, when `configured` is false.
      */
     reason?: string | null;
     /**
-     * Console path that fixes it, when `configured` is false.
+     * Console path that fixes it, when `configured` is false or
+     * `preview_domain_conflict` is set.
      */
     setup_path?: string | null;
     /**
@@ -34756,6 +35276,13 @@ export type ReassignCustomDomainRequest = {
 
 export type ReauthorizationResponse = {
     authorization_url: string;
+};
+
+export type ReceiptRuleResponse = {
+    actions: Array<string>;
+    enabled: boolean;
+    name: string;
+    recipients: Array<string>;
 };
 
 /**
@@ -36611,6 +37138,22 @@ export type RotateClusterCaResponse = {
     revoked_enrollment_tokens: number;
 };
 
+export type RoundTripResponse = {
+    /**
+     * What happened; for a failure, where it stopped and what to check.
+     */
+    detail: string;
+    id: string;
+    inbound_domain_id: number;
+    latency_ms?: number | null;
+    received_at?: string | null;
+    recipient: string;
+    sent_at?: string | null;
+    state: RoundTripState;
+};
+
+export type RoundTripState = 'waiting' | 'received' | 'failed' | 'timed_out';
+
 export type RouteRefreshResponse = {
     /**
      * Human-readable message
@@ -36705,6 +37248,21 @@ export type RuleServe = {
 } | {
     kind: 'split';
     split: Array<VariantWeight>;
+};
+
+export type RuleSetPlanKind = 'create_and_activate' | 'add_to_temps_set' | 'user_owned' | 'unknown';
+
+export type RuleSetPlanResponse = {
+    /**
+     * Rules already in a user-owned set.
+     */
+    existing_rules: Array<ReceiptRuleResponse>;
+    kind: RuleSetPlanKind;
+    name?: string | null;
+    /**
+     * Whether Temps' rule is already in a user-owned set.
+     */
+    rule_present: boolean;
 };
 
 export type RunBackupRequest = {
@@ -38669,6 +39227,23 @@ export type SelfUpdateAttempt = {
  * rather than clearing one only to hit the next.
  */
 export type SelfUpdateBlocker = 'disabled_by_flag' | 'disabled_by_setting' | 'not_supported' | 'binary_not_writable' | 'unsupported_platform' | 'in_progress';
+
+/**
+ * Why an update cannot hand its public listeners to a successor and has to
+ * close them instead. Exactly one is reported — the most fundamental one
+ * wins, so the operator fixes the real obstacle first.
+ */
+export type SelfUpdateHandoffBlocker = 'not_serving_public_ports' | 'unsupported_os' | 'supervisor_cannot_follow' | 'unit_not_notify' | 'socket_path_too_long' | 'insufficient_memory';
+
+/**
+ * How an update puts the new binary into service.
+ *
+ * Reported in the capability so the operator knows BEFORE the click whether
+ * the public ports stay up, go down for a restart, or do not change at all —
+ * the three are minutes apart in consequence, and only one of them is
+ * zero-downtime (ADR-130).
+ */
+export type SelfUpdatePath = 'socket_handoff' | 'restart' | 'install';
 
 /**
  * Where an in-flight update has got to. Polled by the console so a long
@@ -45038,6 +45613,24 @@ export type UnroutedHostSettings = {
     block?: boolean;
 };
 
+export type UnroutedMailListResponse = {
+    data: Array<UnroutedMailResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+    total_pages: number;
+};
+
+export type UnroutedMailResponse = {
+    from_address: string;
+    id: number;
+    received_at: string;
+    recipient: string;
+    spam_verdict?: string | null;
+    subject?: string | null;
+    virus_verdict?: string | null;
+};
+
 /**
  * A feature from the source platform that cannot be migrated
  */
@@ -45394,6 +45987,7 @@ export type UpdateCapabilityResponse = {
      * needs it whether or not an update exists.
      */
     current_version: string;
+    handoff_blocker?: SelfUpdateHandoffBlocker | null;
     last_attempt?: SelfUpdateAttempt | null;
     /**
      * The equivalent command to run by hand. Always present.
@@ -45430,6 +46024,17 @@ export type UpdateCapabilityResponse = {
      * What would restart the process: `systemd`, `launchd`, `container`, `none`.
      */
     supervisor: SupervisorKind;
+    /**
+     * How the new binary is put into service: `socket_handoff` (the public
+     * ports never close), `restart` (they close for the restart) or
+     * `install` (nothing changes until the operator restarts). ADR-130.
+     */
+    update_path: SelfUpdatePath;
+    /**
+     * Operator-facing explanation of `update_path`, naming the specific
+     * thing that decided it.
+     */
+    update_path_reason: string;
     /**
      * What a new worker installs to match this server: this release, or,
      * for a build made between releases (which no release contains), the
@@ -46134,6 +46739,21 @@ export type UpdateIdenticalBuildsRequest = {
      * Defaults to `source` (same repository and path).
      */
     scope?: IdenticalBuildScope;
+};
+
+export type UpdateInboundAddressRequest = {
+    deliver_suspicious?: boolean | null;
+    /**
+     * New display name; an empty string clears it, absent keeps it.
+     */
+    name?: string | null;
+};
+
+export type UpdateInboundDomainRequest = {
+    /**
+     * Days to keep received mail, 1-365.
+     */
+    retention_days: number;
 };
 
 export type UpdateInboundFilterRequest = {
@@ -47836,6 +48456,68 @@ export type VariantWeight = {
      * to 100.
      */
     weight: number;
+};
+
+export type VaultAccessEventList = {
+    items: Array<VaultAccessEventResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+};
+
+/**
+ * One request a sandbox made through the credential proxy. Never carries
+ * headers, bodies, query strings or credentials.
+ */
+export type VaultAccessEventResponse = {
+    /**
+     * e.g. `proxy.inject`, `proxy.response`, `proxy.deny`, or
+     * `access_log.dropped` where events could not be recorded.
+     */
+    action: string;
+    at: string;
+    consumer_id?: string | null;
+    /**
+     * Why a request was refused or failed, its request and credential IDs,
+     * and rate-limit figures.
+     */
+    detail: {
+        [key: string]: string;
+    };
+    duration_ms?: number | null;
+    event_id: string;
+    grant_id?: string | null;
+    /**
+     * `host:port` of the upstream.
+     */
+    host?: string | null;
+    method?: string | null;
+    /**
+     * `success`, `denied` or `failure`.
+     */
+    outcome: string;
+    /**
+     * The request path, without its query string.
+     */
+    path?: string | null;
+    project_id?: number | null;
+    /**
+     * The sandbox's public ID, when it still exists.
+     */
+    sandbox_id?: string | null;
+    sandbox_name?: string | null;
+    service_id?: string | null;
+    service_name?: string | null;
+    /**
+     * The Temps access session the request was granted by.
+     */
+    session_id?: string | null;
+    /**
+     * The upstream's HTTP status, on `proxy.response`.
+     */
+    status?: number | null;
+    vault_id?: string | null;
+    vault_name?: string | null;
 };
 
 export type VaultLinkList = {
@@ -57005,6 +57687,10 @@ export type ChatCompletionsErrors = {
      * Internal error
      */
     500: OpenAiErrorResponse;
+    /**
+     * On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After
+     */
+    503: OpenAiErrorResponse;
 };
 
 export type ChatCompletionsError = ChatCompletionsErrors[keyof ChatCompletionsErrors];
@@ -57038,6 +57724,10 @@ export type EmbeddingsErrors = {
      * Model not found
      */
     404: OpenAiErrorResponse;
+    /**
+     * On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After
+     */
+    503: OpenAiErrorResponse;
 };
 
 export type EmbeddingsError = EmbeddingsErrors[keyof EmbeddingsErrors];
@@ -57201,6 +57891,73 @@ export type FileContentResponses = {
 };
 
 export type FileContentResponse = FileContentResponses[keyof FileContentResponses];
+
+export type CountTokensData = {
+    body: AnthropicCountTokensRequest;
+    headers?: {
+        /**
+         * Anthropic API version, forwarded. Defaults to 2023-06-01.
+         */
+        'anthropic-version'?: string | null;
+        /**
+         * Comma-separated Anthropic betas, forwarded.
+         */
+        'anthropic-beta'?: string | null;
+        /**
+         * A Temps API key or deployment token, as Anthropic's SDKs send their key. `Authorization: Bearer` works too.
+         */
+        'x-api-key'?: string | null;
+    };
+    path?: never;
+    query?: never;
+    url: '/ai/v1/messages/count_tokens';
+};
+
+export type CountTokensErrors = {
+    /**
+     * Invalid request, or the model is not served by Anthropic
+     */
+    400: AnthropicErrorResponse;
+    /**
+     * No valid Temps credential, answered as RFC 7807 Problem Details before the request is read; or Anthropic refused a caller's own key, forwarded in Anthropic's error shape
+     */
+    401: AnthropicAccessError;
+    /**
+     * Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the model policy does not allow a model the request names, or Anthropic refused a caller's own key, in Anthropic's error shape
+     */
+    403: AnthropicAccessError;
+    /**
+     * Model or provider not configured
+     */
+    404: AnthropicErrorResponse;
+    /**
+     * Request body larger than 32 MiB
+     */
+    413: unknown;
+    /**
+     * Project rate limit reached (a spent budget does not refuse a count)
+     */
+    429: AnthropicErrorResponse;
+    /**
+     * Internal error
+     */
+    500: AnthropicErrorResponse;
+    /**
+     * Anthropic refused the shared key's credentials, or could not be reached
+     */
+    502: AnthropicErrorResponse;
+};
+
+export type CountTokensError = CountTokensErrors[keyof CountTokensErrors];
+
+export type CountTokensResponses = {
+    /**
+     * Input tokens the request would use
+     */
+    200: AnthropicTokenCount;
+};
+
+export type CountTokensResponse = CountTokensResponses[keyof CountTokensResponses];
 
 export type ListModelsData = {
     body?: never;
@@ -65051,6 +65808,10 @@ export type DeleteEmailDomainErrors = {
      */
     404: unknown;
     /**
+     * The domain still receives mail; remove receiving for it first
+     */
+    409: unknown;
+    /**
      * Internal server error (includes provider-side cleanup failure; the local record is still deleted)
      */
     500: unknown;
@@ -65357,6 +66118,780 @@ export type VerifyDomainResponses = {
 
 export type VerifyDomainResponse = VerifyDomainResponses[keyof VerifyDomainResponses];
 
+export type ListInboundAddressesData = {
+    body?: never;
+    path?: never;
+    query?: {
+        inbound_domain_id?: number | null;
+        project_id?: number | null;
+        /**
+         * Page number, from 1. Default 1.
+         */
+        page?: number | null;
+        /**
+         * Items per page. Default 20, max 100.
+         */
+        page_size?: number | null;
+    };
+    url: '/email-inbound/addresses';
+};
+
+export type ListInboundAddressesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or no access to the project
+     */
+    403: unknown;
+};
+
+export type ListInboundAddressesResponses = {
+    /**
+     * Addresses, newest first
+     */
+    200: InboundAddressListResponse;
+};
+
+export type ListInboundAddressesResponse = ListInboundAddressesResponses[keyof ListInboundAddressesResponses];
+
+export type DeleteInboundAddressData = {
+    body?: never;
+    path: {
+        /**
+         * Address ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/email-inbound/addresses/{id}';
+};
+
+export type DeleteInboundAddressErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or no access to the project
+     */
+    403: unknown;
+    /**
+     * Address not found
+     */
+    404: unknown;
+};
+
+export type DeleteInboundAddressResponses = {
+    /**
+     * Deleted
+     */
+    204: void;
+};
+
+export type DeleteInboundAddressResponse = DeleteInboundAddressResponses[keyof DeleteInboundAddressResponses];
+
+export type UpdateInboundAddressData = {
+    body: UpdateInboundAddressRequest;
+    path: {
+        /**
+         * Address ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/email-inbound/addresses/{id}';
+};
+
+export type UpdateInboundAddressErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or no access to the project
+     */
+    403: unknown;
+    /**
+     * Address not found
+     */
+    404: unknown;
+};
+
+export type UpdateInboundAddressResponses = {
+    /**
+     * Updated
+     */
+    200: InboundAddressResponse;
+};
+
+export type UpdateInboundAddressResponse = UpdateInboundAddressResponses[keyof UpdateInboundAddressResponses];
+
+export type GetInboundCapabilityData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/email-inbound/capability';
+};
+
+export type GetInboundCapabilityErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+};
+
+export type GetInboundCapabilityResponses = {
+    /**
+     * Receiving capability
+     */
+    200: InboundCapabilityResponse;
+};
+
+export type GetInboundCapabilityResponse = GetInboundCapabilityResponses[keyof GetInboundCapabilityResponses];
+
+export type ListInboundDomainsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/email-inbound/domains';
+};
+
+export type ListInboundDomainsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+};
+
+export type ListInboundDomainsResponses = {
+    /**
+     * Receiving domains
+     */
+    200: InboundDomainListResponse;
+};
+
+export type ListInboundDomainsResponse = ListInboundDomainsResponses[keyof ListInboundDomainsResponses];
+
+export type ApplyInboundSetupData = {
+    body: InboundSetupApplyRequest;
+    path?: never;
+    query?: never;
+    url: '/email-inbound/domains';
+};
+
+export type ApplyInboundSetupErrors = {
+    /**
+     * Blocked: the detail lists each blocker and its fix
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token; running setup again on a domain that already has a receiving record, including one left by a failed first setup, needs `email_domains:write`
+     */
+    403: unknown;
+    /**
+     * Email domain or provider not found
+     */
+    404: unknown;
+    /**
+     * Another receiving domain has this name
+     */
+    409: unknown;
+    /**
+     * An AWS step failed; the detail names it
+     */
+    502: unknown;
+};
+
+export type ApplyInboundSetupResponses = {
+    /**
+     * Setup ran; see status
+     */
+    200: InboundDomainResponse;
+};
+
+export type ApplyInboundSetupResponse = ApplyInboundSetupResponses[keyof ApplyInboundSetupResponses];
+
+export type DeleteInboundDomainData = {
+    body?: never;
+    path: {
+        /**
+         * Receiving domain ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/email-inbound/domains/{id}';
+};
+
+export type DeleteInboundDomainErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+    /**
+     * Receiving domain not found
+     */
+    404: unknown;
+};
+
+export type DeleteInboundDomainResponses = {
+    /**
+     * Deleted
+     */
+    200: DeleteInboundDomainResponse;
+};
+
+export type DeleteInboundDomainResponse2 = DeleteInboundDomainResponses[keyof DeleteInboundDomainResponses];
+
+export type GetInboundDomainData = {
+    body?: never;
+    path: {
+        /**
+         * Receiving domain ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/email-inbound/domains/{id}';
+};
+
+export type GetInboundDomainErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+    /**
+     * Receiving domain not found
+     */
+    404: unknown;
+};
+
+export type GetInboundDomainResponses = {
+    /**
+     * Receiving domain
+     */
+    200: InboundDomainResponse;
+};
+
+export type GetInboundDomainResponse = GetInboundDomainResponses[keyof GetInboundDomainResponses];
+
+export type UpdateInboundDomainData = {
+    body: UpdateInboundDomainRequest;
+    path: {
+        /**
+         * Receiving domain ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/email-inbound/domains/{id}';
+};
+
+export type UpdateInboundDomainErrors = {
+    /**
+     * retention_days outside 1-365
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+    /**
+     * Receiving domain not found
+     */
+    404: unknown;
+    /**
+     * The bucket's expiration rule could not be changed
+     */
+    502: unknown;
+};
+
+export type UpdateInboundDomainResponses = {
+    /**
+     * Updated
+     */
+    200: InboundDomainResponse;
+};
+
+export type UpdateInboundDomainResponse = UpdateInboundDomainResponses[keyof UpdateInboundDomainResponses];
+
+export type CreateInboundAddressData = {
+    body: CreateInboundAddressRequest;
+    path: {
+        /**
+         * Receiving domain ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/email-inbound/domains/{id}/addresses';
+};
+
+export type CreateInboundAddressErrors = {
+    /**
+     * Invalid local part
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or no access to the project
+     */
+    403: unknown;
+    /**
+     * Receiving domain or project not found
+     */
+    404: unknown;
+    /**
+     * The address already exists
+     */
+    409: unknown;
+};
+
+export type CreateInboundAddressResponses = {
+    /**
+     * Created
+     */
+    201: InboundAddressResponse;
+};
+
+export type CreateInboundAddressResponse = CreateInboundAddressResponses[keyof CreateInboundAddressResponses];
+
+export type GetInboundHealthData = {
+    body?: never;
+    path: {
+        /**
+         * Receiving domain ID
+         */
+        id: number;
+    };
+    query?: {
+        /**
+         * Skip the 60-second cache.
+         */
+        refresh?: boolean;
+    };
+    url: '/email-inbound/domains/{id}/health';
+};
+
+export type GetInboundHealthErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+    /**
+     * Receiving domain not found
+     */
+    404: unknown;
+};
+
+export type GetInboundHealthResponses = {
+    /**
+     * Health report
+     */
+    200: InboundHealthResponse;
+};
+
+export type GetInboundHealthResponse = GetInboundHealthResponses[keyof GetInboundHealthResponses];
+
+export type RecheckInboundDomainData = {
+    body?: never;
+    path: {
+        /**
+         * Receiving domain ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/email-inbound/domains/{id}/recheck';
+};
+
+export type RecheckInboundDomainErrors = {
+    /**
+     * Blocked: the detail lists each blocker and its fix
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+    /**
+     * Receiving domain not found
+     */
+    404: unknown;
+    /**
+     * An AWS step failed; the detail names it
+     */
+    502: unknown;
+};
+
+export type RecheckInboundDomainResponses = {
+    /**
+     * Setup ran; see status
+     */
+    200: InboundDomainResponse;
+};
+
+export type RecheckInboundDomainResponse = RecheckInboundDomainResponses[keyof RecheckInboundDomainResponses];
+
+export type StartRoundTripData = {
+    body?: never;
+    path: {
+        /**
+         * Receiving domain ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/email-inbound/domains/{id}/round-trip';
+};
+
+export type StartRoundTripErrors = {
+    /**
+     * Receiving is not set up yet
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+    /**
+     * Receiving domain not found
+     */
+    404: unknown;
+};
+
+export type StartRoundTripResponses = {
+    /**
+     * Probe sent (or refused by SES; see state)
+     */
+    202: RoundTripResponse;
+};
+
+export type StartRoundTripResponse = StartRoundTripResponses[keyof StartRoundTripResponses];
+
+export type GetRoundTripData = {
+    body?: never;
+    path: {
+        /**
+         * Receiving domain ID
+         */
+        id: number;
+        /**
+         * Round-trip test ID
+         */
+        probe_id: string;
+    };
+    query?: never;
+    url: '/email-inbound/domains/{id}/round-trip/{probe_id}';
+};
+
+export type GetRoundTripErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+    /**
+     * Receiving domain or test not found
+     */
+    404: unknown;
+};
+
+export type GetRoundTripResponses = {
+    /**
+     * Test status
+     */
+    200: RoundTripResponse;
+};
+
+export type GetRoundTripResponse = GetRoundTripResponses[keyof GetRoundTripResponses];
+
+export type ListUnroutedMailData = {
+    body?: never;
+    path: {
+        /**
+         * Receiving domain ID
+         */
+        id: number;
+    };
+    query?: {
+        page?: number | null;
+        page_size?: number | null;
+    };
+    url: '/email-inbound/domains/{id}/unrouted';
+};
+
+export type ListUnroutedMailErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+    /**
+     * Receiving domain not found
+     */
+    404: unknown;
+};
+
+export type ListUnroutedMailResponses = {
+    /**
+     * Unrouted mail, newest first
+     */
+    200: UnroutedMailListResponse;
+};
+
+export type ListUnroutedMailResponse = ListUnroutedMailResponses[keyof ListUnroutedMailResponses];
+
+export type ListInboundMessagesData = {
+    body?: never;
+    path?: never;
+    query?: {
+        project_id?: number | null;
+        inbound_domain_id?: number | null;
+        address_id?: number | null;
+        /**
+         * Substring of the sender address.
+         */
+        from?: string | null;
+        /**
+         * Catch up from a message: only messages stored after this one, oldest
+         * first. Pass the last message you handled; `page` is ignored. For an
+         * agent that polls, or that missed `email.received` events while down.
+         */
+        after?: string | null;
+        /**
+         * Only messages with these SES verdicts.
+         */
+        verdict?: InboundVerdictFilter | null;
+        /**
+         * Page number, from 1. Default 1.
+         */
+        page?: number | null;
+        /**
+         * Items per page. Default 20, max 100.
+         */
+        page_size?: number | null;
+    };
+    url: '/email-inbound/messages';
+};
+
+export type ListInboundMessagesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or no access to the project
+     */
+    403: unknown;
+};
+
+export type ListInboundMessagesResponses = {
+    /**
+     * Received mail without bodies
+     */
+    200: InboundMessageListResponse;
+};
+
+export type ListInboundMessagesResponse = ListInboundMessagesResponses[keyof ListInboundMessagesResponses];
+
+export type GetInboundMessageData = {
+    body?: never;
+    path: {
+        /**
+         * Message ID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/email-inbound/messages/{id}';
+};
+
+export type GetInboundMessageErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Message not found
+     */
+    404: unknown;
+};
+
+export type GetInboundMessageResponses = {
+    /**
+     * The message
+     */
+    200: InboundMessageResponse;
+};
+
+export type GetInboundMessageResponse = GetInboundMessageResponses[keyof GetInboundMessageResponses];
+
+export type DownloadInboundAttachmentData = {
+    body?: never;
+    path: {
+        /**
+         * Message ID
+         */
+        id: string;
+        /**
+         * Attachment ID
+         */
+        attachment_id: number;
+    };
+    query?: never;
+    url: '/email-inbound/messages/{id}/attachments/{attachment_id}';
+};
+
+export type DownloadInboundAttachmentErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Message or attachment not found
+     */
+    404: unknown;
+    /**
+     * The raw message could not be read from S3
+     */
+    502: unknown;
+};
+
+export type DownloadInboundAttachmentResponses = {
+    /**
+     * The attachment's bytes
+     */
+    200: Blob | File;
+};
+
+export type DownloadInboundAttachmentResponse = DownloadInboundAttachmentResponses[keyof DownloadInboundAttachmentResponses];
+
+export type PlanInboundSetupData = {
+    body: InboundSetupPlanRequest;
+    path?: never;
+    query?: never;
+    url: '/email-inbound/setup/plan';
+};
+
+export type PlanInboundSetupErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+    /**
+     * Email domain or provider not found
+     */
+    404: unknown;
+    /**
+     * The provider's credentials could not be used
+     */
+    502: unknown;
+};
+
+export type PlanInboundSetupResponses = {
+    /**
+     * What setup would do
+     */
+    200: InboundSetupPlanResponse;
+};
+
+export type PlanInboundSetupResponse = PlanInboundSetupResponses[keyof PlanInboundSetupResponses];
+
+export type GetInboundStatsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        project_id?: number;
+        inbound_domain_id?: number;
+        address_id?: number;
+        /**
+         * Days to cover, ending today (UTC). Default 30, max 90.
+         */
+        days?: number;
+    };
+    url: '/email-inbound/stats';
+};
+
+export type GetInboundStatsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or no access to the project
+     */
+    403: unknown;
+};
+
+export type GetInboundStatsResponses = {
+    /**
+     * Received-mail counts
+     */
+    200: InboundStatsResponse;
+};
+
+export type GetInboundStatsResponse = GetInboundStatsResponses[keyof GetInboundStatsResponses];
+
 export type ListEmailProvidersData = {
     body?: never;
     path?: never;
@@ -65456,6 +66991,10 @@ export type DeleteEmailProviderErrors = {
      * Provider not found
      */
     404: unknown;
+    /**
+     * A domain of this provider still receives mail; remove receiving for it first
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -81136,6 +82675,10 @@ export type QueryLogsData = {
          */
         project_id: number;
         /**
+         * Only this environment's logs: by the log's deployment, or for a log with no deployment (an External project) by its deployment.environment resource attribute matching the environment's name or slug, ignoring case; also the outbound connections the platform records for the environment
+         */
+        environment_id?: number;
+        /**
          * Filter by severity (TRACE, DEBUG, INFO, WARN, ERROR, FATAL)
          */
         severity?: string;
@@ -82330,6 +83873,10 @@ export type IngestLogsByPathErrors = {
      */
     401: ProblemDetails;
     /**
+     * The path's environment or deployment is outside the token's scope, or not where the path says
+     */
+    403: ProblemDetails;
+    /**
      * Storage quota exceeded
      */
     413: ProblemDetails;
@@ -82385,6 +83932,10 @@ export type IngestMetricsByPathErrors = {
      */
     401: ProblemDetails;
     /**
+     * The path's environment or deployment is outside the token's scope, or not where the path says
+     */
+    403: ProblemDetails;
+    /**
      * Storage quota exceeded
      */
     413: ProblemDetails;
@@ -82439,6 +83990,10 @@ export type IngestTracesByPathErrors = {
      * Missing or invalid API key
      */
     401: ProblemDetails;
+    /**
+     * The path's environment or deployment is outside the token's scope, or not where the path says
+     */
+    403: ProblemDetails;
     /**
      * Storage quota exceeded
      */
@@ -95796,7 +97351,7 @@ export type DeployFromImageUploadErrors = {
      */
     404: unknown;
     /**
-     * Deployment method unavailable in stateless mode
+     * Deployment method unavailable in stateless mode, or the upload_request_id belongs to a source upload
      */
     409: unknown;
     /**
@@ -95872,13 +97427,23 @@ export type DeployFromUploadedSourceData = {
         project_id: number;
         environment_id: number;
     };
-    query?: never;
+    query?: {
+        /**
+         * Client-generated ID for this upload attempt (a UUID): 1 to 128 ASCII
+         * letters, digits, `-`, `_` or `.`. It is stored on the deployment,
+         * unique per project and environment. A retry with the same ID gets the
+         * deployment the first attempt started instead of deploying again, and
+         * `GET …/deploy/source/{upload_request_id}` finds it after a lost
+         * response. Without it every call starts a new deployment.
+         */
+        upload_request_id?: string | null;
+    };
     url: '/projects/{project_id}/environments/{environment_id}/deploy/source';
 };
 
 export type DeployFromUploadedSourceErrors = {
     /**
-     * Invalid source archive
+     * Invalid source archive or upload_request_id
      */
     400: unknown;
     /**
@@ -95886,19 +97451,71 @@ export type DeployFromUploadedSourceErrors = {
      */
     404: unknown;
     /**
-     * Deployment method unavailable in stateless mode
+     * Deployment method unavailable in stateless mode, or the upload_request_id belongs to another kind of upload
      */
     409: unknown;
 };
 
 export type DeployFromUploadedSourceResponses = {
     /**
-     * Source deployment started
+     * Source deployment started, or the deployment an earlier request with the same upload_request_id started
      */
     202: RemoteDeploymentResponse;
 };
 
 export type DeployFromUploadedSourceResponse = DeployFromUploadedSourceResponses[keyof DeployFromUploadedSourceResponses];
+
+export type GetSourceDeploymentByUploadRequestIdData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+        /**
+         * The upload_request_id sent with the original source upload
+         */
+        upload_request_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/deploy/source/{upload_request_id}';
+};
+
+export type GetSourceDeploymentByUploadRequestIdErrors = {
+    /**
+     * Invalid upload_request_id
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * No source deployment for this upload request
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetSourceDeploymentByUploadRequestIdResponses = {
+    /**
+     * Deployment started by this source upload
+     */
+    200: RemoteDeploymentResponse;
+};
+
+export type GetSourceDeploymentByUploadRequestIdResponse = GetSourceDeploymentByUploadRequestIdResponses[keyof GetSourceDeploymentByUploadRequestIdResponses];
 
 export type DeployFromStaticData = {
     body: DeployFromStaticRequest;
@@ -110113,6 +111730,10 @@ export type UpdateWebhookErrors = {
      */
     404: unknown;
     /**
+     * The webhook's subscription changed while this update was checked; nothing was changed
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -117173,6 +118794,38 @@ export type GetControlPlaneReachResponses = {
 
 export type GetControlPlaneReachResponse = GetControlPlaneReachResponses[keyof GetControlPlaneReachResponses];
 
+export type SesInboundWebhookData = {
+    /**
+     * SNS envelope
+     */
+    body: string;
+    path?: never;
+    query?: never;
+    url: '/t/webhook/ses-inbound';
+};
+
+export type SesInboundWebhookErrors = {
+    /**
+     * Not an SNS envelope
+     */
+    400: unknown;
+    /**
+     * Unknown topic or invalid signature
+     */
+    403: unknown;
+    /**
+     * Not stored, or the signing certificate is unavailable; SNS retries
+     */
+    503: unknown;
+};
+
+export type SesInboundWebhookResponses = {
+    /**
+     * Accepted
+     */
+    200: unknown;
+};
+
 export type ListTeamsData = {
     body?: never;
     path?: never;
@@ -118479,6 +120132,10 @@ export type RestoreUserErrors = {
      */
     404: unknown;
     /**
+     * The user's original email now belongs to another account, or cannot be recovered
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -118808,7 +120465,7 @@ export type CreateSandboxErrors = {
      */
     500: unknown;
     /**
-     * The project stores no clone URL and its git connection could not look up the project's repository
+     * The project's git connection could not look up the project's repository
      */
     502: ProblemDetails;
 };
@@ -120742,6 +122399,74 @@ export type CmdKillResponses = {
 };
 
 export type CmdKillResponse = CmdKillResponses[keyof CmdKillResponses];
+
+export type ListVaultAccessEventsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Only events that used this vault's credentials.
+         */
+        vault_id?: string;
+        /**
+         * Only events from this sandbox (its public ID, as in `/sandboxes/{id}`).
+         */
+        sandbox_id?: string;
+        /**
+         * Only events from this consumer (`consumer_sandbox_<id>`).
+         */
+        consumer_id?: string;
+        /**
+         * `success`, `denied` or `failure`.
+         */
+        outcome?: string;
+        /**
+         * Events at or after this time (ISO 8601).
+         */
+        since?: string;
+        /**
+         * Events before this time (ISO 8601).
+         */
+        until?: string;
+        /**
+         * Page number, from 1.
+         */
+        page?: number;
+        /**
+         * Events per page: 20 by default, at most 100.
+         */
+        page_size?: number;
+    };
+    url: '/vault-access-events';
+};
+
+export type ListVaultAccessEventsErrors = {
+    /**
+     * Invalid filter
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Requires an instance administrator
+     */
+    403: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type ListVaultAccessEventsResponses = {
+    /**
+     * Access events, newest first
+     */
+    200: VaultAccessEventList;
+};
+
+export type ListVaultAccessEventsResponse = ListVaultAccessEventsResponses[keyof ListVaultAccessEventsResponses];
 
 export type GetVisitorSessionsData = {
     body?: never;

@@ -66,6 +66,7 @@ syntax may have changed.
 - [`proxy-logs`](proxy-logs.md)
 - [`logs`](logs.md)
 - [`email-domains`](email-domains.md)
+- [`email-inbound`](email-inbound.md)
 - [`email-providers`](email-providers.md)
 - [`incidents`](incidents.md)
 - [`status-pages`](status-pages.md)

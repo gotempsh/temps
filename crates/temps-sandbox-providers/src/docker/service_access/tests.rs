@@ -23,7 +23,10 @@ fn inspect(pending: &PendingMount) -> bollard::models::ContainerInspectResponse 
 #[tokio::test]
 async fn mount_is_read_only_and_recovers_with_a_new_incarnation() {
     let root = root();
-    let mounts = AccessMounts::new(root.path().join("mounts"));
+    let mounts = AccessMounts::new(
+        root.path().join("mounts"),
+        Arc::new(temps_service_access_runtime::HostAudit),
+    );
     let fake = FakeDocker::start().await.unwrap();
     let mut pending = mounts.reserve().unwrap();
     let path = pending.attachment.directory().to_owned();
@@ -60,7 +63,10 @@ async fn mount_is_read_only_and_recovers_with_a_new_incarnation() {
 #[tokio::test]
 async fn wrong_container_mount_or_start_identity_is_rejected() {
     let root = root();
-    let mounts = AccessMounts::new(root.path().join("mounts"));
+    let mounts = AccessMounts::new(
+        root.path().join("mounts"),
+        Arc::new(temps_service_access_runtime::HostAudit),
+    );
     let mut pending = mounts.reserve().unwrap();
     pending.attachment.retain_mount();
     let info = inspect(&pending);
@@ -92,7 +98,10 @@ async fn wrong_container_mount_or_start_identity_is_rejected() {
 #[tokio::test]
 async fn pending_mount_is_removed_without_docker_before_configuration() {
     let root = root();
-    let mounts = AccessMounts::new(root.path().join("mounts"));
+    let mounts = AccessMounts::new(
+        root.path().join("mounts"),
+        Arc::new(temps_service_access_runtime::HostAudit),
+    );
     let pending = mounts.reserve().unwrap();
     let path = pending.attachment.directory().to_owned();
     drop(pending);
@@ -104,7 +113,10 @@ async fn pending_mount_is_removed_without_docker_before_configuration() {
 async fn cancelled_configured_mount_removes_only_its_owned_container() {
     for replacement in [false, true] {
         let root = root();
-        let mounts = AccessMounts::new(root.path().join("mounts"));
+        let mounts = AccessMounts::new(
+            root.path().join("mounts"),
+            Arc::new(temps_service_access_runtime::HostAudit),
+        );
         let fake = FakeDocker::start().await.unwrap();
         let mut pending = mounts.reserve().unwrap();
         let path = pending.attachment.directory().to_owned();
@@ -156,7 +168,10 @@ async fn cancelled_configured_mount_removes_only_its_owned_container() {
 #[tokio::test]
 async fn failed_cleanup_preserves_mount_until_container_removal_is_confirmed() {
     let root = root();
-    let mounts = AccessMounts::new(root.path().join("mounts"));
+    let mounts = AccessMounts::new(
+        root.path().join("mounts"),
+        Arc::new(temps_service_access_runtime::HostAudit),
+    );
     let fake = FakeDocker::start().await.unwrap();
     let mut pending = mounts.reserve().unwrap();
     let path = pending.attachment.directory().to_owned();
@@ -191,7 +206,10 @@ async fn failed_cleanup_preserves_mount_until_container_removal_is_confirmed() {
 #[test]
 fn lifecycle_operations_exclude_recovery_until_stop_finishes() {
     let root = root();
-    let mounts = AccessMounts::new(root.path().join("mounts"));
+    let mounts = AccessMounts::new(
+        root.path().join("mounts"),
+        Arc::new(temps_service_access_runtime::HostAudit),
+    );
     let operation = mounts.operation("first").unwrap();
     assert!(mounts.operation("first").is_err());
     let other = mounts.operation("second").unwrap();
@@ -262,7 +280,10 @@ async fn retirement_is_fenced_and_stop_failure_still_closes_access() {
 #[tokio::test]
 async fn reaper_preserves_mounted_or_leased_directories_and_removes_abandoned_ones() {
     let root = root();
-    let mounts = AccessMounts::new(root.path().join("mounts"));
+    let mounts = AccessMounts::new(
+        root.path().join("mounts"),
+        Arc::new(temps_service_access_runtime::HostAudit),
+    );
     let live = mounts.reserve().unwrap();
     let mut stopped = mounts.reserve().unwrap();
     let stopped_id = stopped.attachment.mount_id().unwrap().to_owned();
@@ -287,7 +308,10 @@ async fn unavailable_optional_mount_does_not_block_ordinary_sandbox_creation() {
     let root = root();
     let not_a_directory = root.path().join("file");
     std::fs::write(&not_a_directory, b"preserve").unwrap();
-    let mounts = AccessMounts::new(not_a_directory.clone());
+    let mounts = AccessMounts::new(
+        not_a_directory.clone(),
+        Arc::new(temps_service_access_runtime::HostAudit),
+    );
     let fake = FakeDocker::start().await.unwrap();
     assert!(mounts
         .reserve_for_image(Arc::new(fake.docker()), "alpine:3.20")

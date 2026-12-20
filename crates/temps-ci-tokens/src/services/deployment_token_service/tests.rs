@@ -2281,3 +2281,85 @@ async fn a_workspace_token_holds_only_the_permissions_it_was_given() {
     }
     assert_eq!(token_count(&db).await, 1);
 }
+
+/// A new name with a line break, an escape or a bidi override is refused on
+/// create and rename, named by code point, never echoed. A token saved with
+/// one before the check still saves when its name is sent back unchanged.
+#[tokio::test]
+async fn names_with_control_characters_are_refused_but_an_old_one_still_saves() {
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    for (name, codepoint) in [
+        ("ci\ndeploy", "U+000A"),
+        ("ci\u{1b}[31m", "U+001B"),
+        ("ci \u{202E}yolped", "U+202E"),
+    ] {
+        let error = service
+            .create_token(project.id, None, named(name))
+            .await
+            .expect_err("a control character in a new name");
+        assert!(
+            matches!(&error, DeploymentTokenServiceError::InvalidName { .. }),
+            "{name:?}: {error:?}"
+        );
+        assert_eq!(error.to_problem().status_code, StatusCode::BAD_REQUEST);
+        let message = error.to_string();
+        assert!(message.contains(codepoint), "{message}");
+        assert!(!message.contains(name), "echoed raw: {message}");
+    }
+
+    let created = service
+        .create_token(project.id, None, named("ci"))
+        .await
+        .unwrap();
+    let error = service
+        .update_token(
+            project.id,
+            created.id,
+            UpdateDeploymentTokenRequest {
+                name: Some("ci\u{7}".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("a control character in a new name on rename");
+    assert!(error.to_string().contains("U+0007"), "{error}");
+
+    // A name stored before the check, as an older release allowed.
+    let legacy = "ci\u{1b}[31m";
+    let mut stored: DeploymentTokenActiveModel = DeploymentTokenEntity::find_by_id(created.id)
+        .one(db.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    stored.name = Set(legacy.to_string());
+    stored.update(db.db.as_ref()).await.unwrap();
+
+    let updated = service
+        .update_token(
+            project.id,
+            created.id,
+            UpdateDeploymentTokenRequest {
+                name: Some(legacy.to_string()),
+                permissions: Some(vec!["analytics:read".to_string()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("an unchanged old name still saves");
+    assert_eq!(updated.name, legacy);
+    let renamed = service
+        .update_token(
+            project.id,
+            created.id,
+            UpdateDeploymentTokenRequest {
+                name: Some("ci".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("an old name can be renamed to a clean one");
+    assert_eq!(renamed.name, "ci");
+}

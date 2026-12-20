@@ -111,6 +111,14 @@ pub mod email_domain_projects;
 pub mod email_domains;
 pub mod email_events;
 pub mod email_idempotency_keys;
+pub mod email_inbound_addresses;
+pub mod email_inbound_attachments;
+pub mod email_inbound_domains;
+pub mod email_inbound_messages;
+pub mod email_inbound_probes;
+pub mod email_inbound_receipts;
+pub mod email_inbound_rule_sets;
+pub mod email_inbound_unrouted;
 pub mod email_links;
 pub mod email_providers;
 pub mod emails;
@@ -243,6 +251,7 @@ pub mod session_replay_ingest_batches;
 pub mod session_replay_sessions;
 pub mod settings;
 pub mod telemetry_gap_windows;
+pub mod vault_access_events;
 pub mod visitor;
 pub mod visitor_identity_source;
 
@@ -291,6 +300,8 @@ pub mod otel_span_facets;
 
 // Webhook entities
 pub mod webhook_deliveries;
+pub mod webhook_outbox;
+pub mod webhook_outbox_targets;
 pub mod webhooks;
 
 // Revenue tracking entities
@@ -314,12 +325,10 @@ pub mod sandbox_access_authorities;
 pub mod sandbox_access_authorizations;
 pub mod sandbox_access_delivery;
 pub mod sandbox_access_runtimes;
-pub mod sandbox_access_services;
 pub mod sandbox_events;
 pub mod sandbox_image_preparations;
 pub mod sandbox_retention_clock;
 pub mod sandbox_service_assignments;
-pub mod sandbox_service_grants;
 pub mod sandbox_services;
 pub mod sandbox_snapshots;
 pub mod sandboxes;
@@ -381,11 +390,18 @@ pub mod functions;
 // ADR-055 Phase 10: Firecracker for deployments
 pub mod environment_workload_isolation;
 
+pub mod access_bundle_revision_services;
+pub mod access_bundle_revisions;
 pub mod access_bundles;
+pub mod access_consumers;
+pub mod access_grants;
 pub mod access_service_audit_scopes;
+pub mod access_service_revisions;
+pub mod access_services;
 pub mod access_sessions;
 pub mod access_vault_links;
 pub mod access_vault_service_history;
+pub mod access_vault_services;
 pub mod access_vaults;
 pub mod external_plugin_actors;
 pub mod plugin_chat_watches;

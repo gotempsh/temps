@@ -6,9 +6,9 @@ use temps_core::AuditLogger;
 
 use super::provider_status::AiProviderStatusCache;
 use crate::services::{
-    AiLimitsService, CodingAgentService, GatewayService, ModelCatalogService, NativeApiService,
-    ProviderKeyService, ProviderModelService, ProviderPreferenceService, StructuredOutputService,
-    UsageService,
+    AiLimitsService, AnthropicMessagesService, CodingAgentService, GatewayService,
+    ModelCatalogService, NativeApiService, ProviderKeyService, ProviderModelService,
+    ProviderPreferenceService, StructuredOutputService, UsageService,
 };
 
 pub struct AiGatewayAppState {
@@ -26,6 +26,7 @@ pub struct AiGatewayAppState {
     pub provider_status_cache: Arc<AiProviderStatusCache>,
     pub structured_output_service: Arc<StructuredOutputService>,
     pub native_api_service: Arc<NativeApiService>,
+    pub anthropic_messages_service: Arc<AnthropicMessagesService>,
     pub project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
 }
 
@@ -52,7 +53,17 @@ pub async fn create_ai_gateway_app_state(
         usage_service.clone(),
     ));
     NativeApiService::start_reconciler(&native_api_service);
+    let anthropic_messages_service =
+        Arc::new(AnthropicMessagesService::new(gateway_service.clone()));
     let limits_service = Arc::new(AiLimitsService::new(db.clone(), usage_service.clone()));
+    let resumed = limits_service.resume_unwritten_usage();
+    if resumed > 0 {
+        tracing::warn!(
+            rows = resumed,
+            "Resumed writing AI usage rows the database refused before the restart; paid \
+             requests of the projects they belong to wait until they are written"
+        );
+    }
     Arc::new(AiGatewayAppState {
         db,
         gateway_service,
@@ -68,6 +79,7 @@ pub async fn create_ai_gateway_app_state(
         provider_status_cache: Arc::new(AiProviderStatusCache::default()),
         structured_output_service,
         native_api_service,
+        anthropic_messages_service,
         project_access_checker,
     })
 }
@@ -78,6 +90,16 @@ pub async fn create_ai_gateway_app_state(
 pub(crate) fn test_app_state(
     db: Arc<sea_orm::DatabaseConnection>,
     audit: Arc<dyn AuditLogger>,
+) -> Arc<AiGatewayAppState> {
+    test_app_state_with_usage(db.clone(), audit, UsageService::new(db))
+}
+
+/// [`test_app_state`] recording usage through `usage_service`.
+#[cfg(test)]
+pub(crate) fn test_app_state_with_usage(
+    db: Arc<sea_orm::DatabaseConnection>,
+    audit: Arc<dyn AuditLogger>,
+    usage_service: UsageService,
 ) -> Arc<AiGatewayAppState> {
     let encryption = Arc::new(
         temps_core::EncryptionService::new(
@@ -97,7 +119,7 @@ pub(crate) fn test_app_state(
         provider_key_service.clone(),
         provider_model_service.clone(),
     ));
-    let usage_service = Arc::new(UsageService::new(db.clone()));
+    let usage_service = Arc::new(usage_service);
     let ai: Arc<dyn temps_ai::AiService> = Arc::new(crate::services::GatewayAiService::new(
         gateway_service.clone(),
         db.clone(),
@@ -124,7 +146,12 @@ pub(crate) fn test_app_state(
             ai,
             usage_service.clone(),
         )),
-        native_api_service: Arc::new(NativeApiService::new(db, gateway_service, usage_service)),
+        native_api_service: Arc::new(NativeApiService::new(
+            db,
+            gateway_service.clone(),
+            usage_service,
+        )),
+        anthropic_messages_service: Arc::new(AnthropicMessagesService::for_test(gateway_service)),
         project_access_checker: None,
     })
 }

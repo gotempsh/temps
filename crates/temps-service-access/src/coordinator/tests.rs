@@ -434,7 +434,7 @@ async fn postgres_last_revoked_grant_requires_a_cut_ack_before_retirement_comple
         coordinator.dispatch_one().await.unwrap(),
         Some(DispatchOutcome::Applied)
     );
-    let renewed = temps_entities::sandbox_service_grants::Entity::find_by_id(&grant.grant_id)
+    let renewed = temps_entities::access_grants::Entity::find_by_id(&grant.grant_id)
         .one(db.as_ref())
         .await
         .unwrap()
