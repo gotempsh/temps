@@ -3068,6 +3068,11 @@ pub fn scoped_resource_name(project_scope: &str, environment_scope: &str) -> Str
     }
 }
 
+/// Why a preview reports a variable as pending
+/// ([`ExternalService::variables_assigned_at_deploy`]).
+pub const ASSIGNED_AT_FIRST_DEPLOY: &str = "Assigned at first deploy: a deployment of this \
+     environment is given its own value, which a preview never claims";
+
 #[async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait ExternalService: Send + Sync {
@@ -3326,6 +3331,15 @@ pub trait ExternalService: Send + Sync {
     /// the preview of a service that is not running where it is stored.
     fn preview_reads_the_service(&self) -> bool {
         false
+    }
+
+    /// The runtime variables whose value a deployment is given when it is
+    /// first provisioned (Redis's logical database, and the URL that names
+    /// it). [`Self::preview_runtime_env_vars`] leaves out the ones not
+    /// assigned yet instead of returning a value no client can use, and the
+    /// caller reports them as pending ([`ASSIGNED_AT_FIRST_DEPLOY`]).
+    fn variables_assigned_at_deploy(&self) -> &'static [&'static str] {
+        &[]
     }
 
     fn get_local_address(&self, service_config: ServiceConfig) -> Result<String>;

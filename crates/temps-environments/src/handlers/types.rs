@@ -349,6 +349,18 @@ pub struct ResolvedEnvVarResponse {
     /// Whether the var would be auto-applied to preview environments.
     /// Integration vars always surface in preview; manual vars follow the flag.
     pub include_in_preview: bool,
+    /// Set when the integration gives this variable its value only at a
+    /// deployment's first provisioning (a Redis database): there is no value
+    /// yet, `value_preview` is empty and nothing can be revealed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<EnvVarPendingAssignment>,
+}
+
+/// Why a resolved integration variable has no value yet.
+#[derive(Serialize, Deserialize, ToSchema, Clone, Debug, PartialEq, Eq)]
+pub struct EnvVarPendingAssignment {
+    /// What gives it a value, for the console to show in its place.
+    pub reason: String,
 }
 
 /// Deserializer for `Option<Option<i32>>` that distinguishes an absent field

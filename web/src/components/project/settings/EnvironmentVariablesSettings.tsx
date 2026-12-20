@@ -1164,8 +1164,12 @@ function IntegrationEnvVarRow({
     return () => guard.invalidate()
   }, [revealScope])
 
+  // No value yet (a Redis database is assigned at the first deploy):
+  // nothing to reveal, the reason is shown instead.
+  const pendingReason = resolved.pending?.reason
+
   const revealValue = async () => {
-    if (!isIntegration) return
+    if (!isIntegration || pendingReason !== undefined) return
     const guard = revealGuard.current
     const request = guard.begin('value')
     setIsFetching(true)
@@ -1217,7 +1221,14 @@ function IntegrationEnvVarRow({
   }
 
   const valueContent =
-    isVisible && currentValue !== undefined ? (
+    pendingReason !== undefined ? (
+      <p
+        className="text-xs text-muted-foreground [overflow-wrap:anywhere]"
+        data-testid={`pending-${resolved.key}`}
+      >
+        {pendingReason}
+      </p>
+    ) : isVisible && currentValue !== undefined ? (
       <div className="flex min-w-0 items-center gap-1">
         <EnvironmentVariableValue name={resolved.key} value={currentValue} />
         <Button

@@ -37,18 +37,27 @@ impl ProjectEnvVarsProvider for ExternalServicesEnvProvider {
         project_id: i32,
         environment_id: Option<i32>,
     ) -> Result<Vec<ProjectIntegrationEnvVars>, Box<dyn std::error::Error + Send + Sync>> {
-        let per_service = match environment_id {
-            Some(env_id) => self
-                .manager
-                .preview_project_service_environment_variables(project_id, env_id)
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?,
-            None => self
-                .manager
-                .get_project_service_environment_variables(project_id)
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?,
-        };
+        let per_service: std::collections::HashMap<i32, crate::services::ServiceEnvPreview> =
+            match environment_id {
+                Some(env_id) => self
+                    .manager
+                    .preview_project_service_environment_variables(project_id, env_id)
+                    .await
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?,
+                None => self
+                    .manager
+                    .get_project_service_environment_variables(project_id)
+                    .await
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                    .into_iter()
+                    .map(|(service_id, variables)| {
+                        (
+                            service_id,
+                            crate::services::ServiceEnvPreview::complete(variables),
+                        )
+                    })
+                    .collect(),
+            };
 
         if per_service.is_empty() {
             // Still return the empty shells for any linked service so the UI
@@ -77,6 +86,7 @@ impl ProjectEnvVarsProvider for ExternalServicesEnvProvider {
                         service_updated_at: s.updated_at.to_rfc3339(),
                     },
                     variables: Vec::new(),
+                    pending: Vec::new(),
                 })
                 .collect());
         }
@@ -90,8 +100,9 @@ impl ProjectEnvVarsProvider for ExternalServicesEnvProvider {
 
         let mut out = Vec::with_capacity(services.len());
         for svc in services {
-            let vars = per_service.get(&svc.id).cloned().unwrap_or_default();
-            let variables = vars
+            let preview = per_service.get(&svc.id).cloned().unwrap_or_default();
+            let variables = preview
+                .variables
                 .into_iter()
                 .map(|(k, v)| IntegrationEnvVar { key: k, value: v })
                 .collect();
@@ -104,6 +115,7 @@ impl ProjectEnvVarsProvider for ExternalServicesEnvProvider {
                     service_updated_at: svc.updated_at.to_rfc3339(),
                 },
                 variables,
+                pending: preview.pending,
             });
         }
 

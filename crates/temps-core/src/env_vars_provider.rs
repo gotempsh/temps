@@ -29,11 +29,23 @@ pub struct IntegrationServiceInfo {
     pub service_updated_at: String,
 }
 
+/// An integration env var whose value is not known yet: a preview names it,
+/// with why, instead of giving it a value no client can use (a Redis
+/// database is assigned at a deployment's first provisioning).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingIntegrationEnvVar {
+    pub key: String,
+    pub reason: String,
+}
+
 /// One linked integration and the env vars it produces for a given project.
 #[derive(Debug, Clone)]
 pub struct ProjectIntegrationEnvVars {
     pub service: IntegrationServiceInfo,
     pub variables: Vec<IntegrationEnvVar>,
+    /// Variables the integration gives a deployment that a preview cannot
+    /// show yet. Never also in `variables`.
+    pub pending: Vec<PendingIntegrationEnvVar>,
 }
 
 /// Resolves integration-sourced environment variables for a project.

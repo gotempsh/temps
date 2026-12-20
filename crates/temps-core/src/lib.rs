@@ -182,7 +182,7 @@ pub use dns_automation::{
 };
 pub use env_vars_provider::{
     flatten_integration_env_vars, IntegrationEnvVar, IntegrationServiceInfo,
-    ProjectEnvVarsProvider, ProjectIntegrationEnvVars,
+    PendingIntegrationEnvVar, ProjectEnvVarsProvider, ProjectIntegrationEnvVars,
 };
 pub use error::*;
 pub use error_builder::*;

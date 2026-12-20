@@ -29,12 +29,13 @@ use utoipa::OpenApi;
 
 use super::types::{
     AddEnvironmentDomainRequest, CreateEnvironmentRequest, CreateEnvironmentVariableRequest,
-    CreateProjectSecretRequest, EnvVarIntegrationInfo, EnvironmentDomainResponse, EnvironmentInfo,
-    EnvironmentResponse, EnvironmentVariableResponse, EnvironmentVariableValueResponse,
-    GetEnvironmentVariablesQuery, GetProjectSecretsQuery, ProjectSecretEnvironmentInfo,
-    ProjectSecretList, ProjectSecretResponse, ResolvedEnvVarResponse, ResolvedEnvVarSource,
-    SecretSuggestionResponse, UpdateEnvironmentSettingsRequest, UpdateEnvironmentSubdomainRequest,
-    UpdateEnvironmentVariableRequest, UpdateProjectSecretRequest,
+    CreateProjectSecretRequest, EnvVarIntegrationInfo, EnvVarPendingAssignment,
+    EnvironmentDomainResponse, EnvironmentInfo, EnvironmentResponse, EnvironmentVariableResponse,
+    EnvironmentVariableValueResponse, GetEnvironmentVariablesQuery, GetProjectSecretsQuery,
+    ProjectSecretEnvironmentInfo, ProjectSecretList, ProjectSecretResponse, ResolvedEnvVarResponse,
+    ResolvedEnvVarSource, SecretSuggestionResponse, UpdateEnvironmentSettingsRequest,
+    UpdateEnvironmentSubdomainRequest, UpdateEnvironmentVariableRequest,
+    UpdateProjectSecretRequest,
 };
 use crate::services::EnvironmentTeardownError;
 use temps_core::problemdetails::Problem;
@@ -830,24 +831,40 @@ pub async fn get_resolved_environment_variables(
         None => Vec::new(),
     };
 
+    Ok(Json(resolved_env_var_rows(
+        project_id,
+        manual,
+        integrations,
+        &env_infos,
+    )))
+}
+
+/// The resolved view: manual variables first (in their order), then every
+/// integration variable no manual one shadows, then the integration
+/// variables that have no value yet, marked pending (#2555 review).
+fn resolved_env_var_rows(
+    project_id: i32,
+    manual: Vec<crate::services::EnvVarWithEnvironments>,
+    integrations: Vec<temps_core::ProjectIntegrationEnvVars>,
+    env_infos: &[EnvironmentInfo],
+) -> Vec<ResolvedEnvVarResponse> {
     // Flatten integrations into a lookup keyed by env var name. Last writer
     // wins on collisions between two integrations — rare in practice (Postgres
     // + Redis don't share keys) but worth a log line when it happens.
     let mut integration_by_key: std::collections::HashMap<String, EnvVarIntegrationInfo> =
         std::collections::HashMap::new();
     for svc in &integrations {
-        let info = EnvVarIntegrationInfo {
-            service_id: svc.service.service_id,
-            service_name: svc.service.service_name.clone(),
-            service_type: svc.service.service_type.clone(),
-            service_slug: svc.service.service_slug.clone(),
-            service_updated_at: svc.service.service_updated_at.clone(),
-        };
-        for var in &svc.variables {
-            if let Some(prev) = integration_by_key.insert(var.key.clone(), info.clone()) {
+        let info = integration_info(&svc.service);
+        let keys = svc
+            .variables
+            .iter()
+            .map(|var| &var.key)
+            .chain(svc.pending.iter().map(|pending| &pending.key));
+        for key in keys {
+            if let Some(prev) = integration_by_key.insert(key.clone(), info.clone()) {
                 info!(
                     project_id,
-                    key = %var.key,
+                    key = %key,
                     previous_service_id = prev.service_id,
                     new_service_id = info.service_id,
                     "resolved_env_vars: two integrations produced the same key; later one wins"
@@ -881,18 +898,14 @@ pub async fn get_resolved_environment_variables(
                 })
                 .collect(),
             include_in_preview: v.include_in_preview,
+            pending: None,
         });
     }
 
     // Integration vars that are not shadowed by a manual entry.
+    let mut pending_rows = Vec::new();
     for svc in integrations {
-        let info = EnvVarIntegrationInfo {
-            service_id: svc.service.service_id,
-            service_name: svc.service.service_name,
-            service_type: svc.service.service_type,
-            service_slug: svc.service.service_slug,
-            service_updated_at: svc.service.service_updated_at,
-        };
+        let info = integration_info(&svc.service);
         for var in svc.variables {
             if manual_keys.contains(&var.key) {
                 continue;
@@ -903,13 +916,42 @@ pub async fn get_resolved_environment_variables(
                 source: ResolvedEnvVarSource::Integration {
                     service: info.clone(),
                 },
-                environments: env_infos.clone(),
+                environments: env_infos.to_vec(),
                 include_in_preview: true,
+                pending: None,
+            });
+        }
+        // No value yet: listed with why, never with a value to reveal.
+        for pending in svc.pending {
+            if manual_keys.contains(&pending.key) {
+                continue;
+            }
+            pending_rows.push(ResolvedEnvVarResponse {
+                key: pending.key,
+                value_preview: String::new(),
+                source: ResolvedEnvVarSource::Integration {
+                    service: info.clone(),
+                },
+                environments: env_infos.to_vec(),
+                include_in_preview: true,
+                pending: Some(EnvVarPendingAssignment {
+                    reason: pending.reason,
+                }),
             });
         }
     }
+    response.extend(pending_rows);
+    response
+}
 
-    Ok(Json(response))
+fn integration_info(service: &temps_core::IntegrationServiceInfo) -> EnvVarIntegrationInfo {
+    EnvVarIntegrationInfo {
+        service_id: service.service_id,
+        service_name: service.service_name.clone(),
+        service_type: service.service_type.clone(),
+        service_slug: service.service_slug.clone(),
+        service_updated_at: service.service_updated_at.clone(),
+    }
 }
 
 /// Reveal the plaintext value of a resolved environment variable.
@@ -933,7 +975,7 @@ pub async fn get_resolved_environment_variables(
         (status = 200, description = "Regular manual or integration variable value", body = EnvironmentVariableValueResponse),
         (status = 403, description = "Marked secret values are write-only"),
         (status = 404, description = "Project, key, or integration not found"),
-        (status = 409, description = "Environment variable key is ambiguous"),
+        (status = 409, description = "Environment variable key is ambiguous, or its value is assigned at a deployment's first provisioning (error_code ENV_VAR_PENDING_ASSIGNMENT)"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1030,7 +1072,7 @@ pub async fn get_resolved_environment_variable_value(
                 .build()
         })?;
 
-    let resolved_value = resolve_integration_environment_variable(
+    let lookup = resolve_integration_environment_variable(
         &services,
         &key,
         params.service_id,
@@ -1045,8 +1087,8 @@ pub async fn get_resolved_environment_variable_value(
             .build()
     })?;
 
-    match resolved_value {
-        Some(value) => {
+    match lookup {
+        IntegrationLookup::Value(value) => {
             audit_environment_variable_reveal(
                 state.audit_service.as_ref(),
                 reveal_audit_context(&auth, &metadata),
@@ -1062,7 +1104,12 @@ pub async fn get_resolved_environment_variable_value(
             .await?;
             Ok(environment_variable_value_response(value))
         }
-        None => Err(temps_core::error_builder::not_found()
+        // No value yet: a typed 409 saying why, never a placeholder that
+        // reads as a value (#2555 review).
+        IntegrationLookup::Pending { service_id, reason } => {
+            Err(pending_assignment_problem(&key, service_id, &reason))
+        }
+        IntegrationLookup::Missing => Err(temps_core::error_builder::not_found()
             .title("Environment variable not found")
             .detail(format!(
                 "Environment variable '{}' not found for project {}",
@@ -1573,24 +1620,63 @@ enum IntegrationEnvironmentVariableResolutionError {
     Ambiguous,
 }
 
+/// What an integration gives a resolved variable.
+#[derive(Debug, PartialEq, Eq)]
+enum IntegrationLookup {
+    Value(String),
+    /// Named by `service_id`, with no value until a deployment's first
+    /// provisioning.
+    Pending {
+        service_id: i32,
+        reason: String,
+    },
+    Missing,
+}
+
 fn resolve_integration_environment_variable(
     services: &[temps_core::ProjectIntegrationEnvVars],
     key: &str,
     service_id: Option<i32>,
-) -> Result<Option<String>, IntegrationEnvironmentVariableResolutionError> {
+) -> Result<IntegrationLookup, IntegrationEnvironmentVariableResolutionError> {
     let mut matches = services
         .iter()
         .filter(|service| {
             service_id.is_none_or(|requested_id| service.service.service_id == requested_id)
         })
-        .flat_map(|service| service.variables.iter())
-        .filter(|variable| variable.key == key)
-        .map(|variable| variable.value.clone());
-    let value = matches.next();
+        .flat_map(|service| {
+            let values = service
+                .variables
+                .iter()
+                .filter(|variable| variable.key == key)
+                .map(|variable| IntegrationLookup::Value(variable.value.clone()));
+            let pending = service
+                .pending
+                .iter()
+                .filter(|pending| pending.key == key)
+                .map(|pending| IntegrationLookup::Pending {
+                    service_id: service.service.service_id,
+                    reason: pending.reason.clone(),
+                });
+            values.chain(pending).collect::<Vec<_>>()
+        });
+    let found = matches.next();
     if matches.next().is_some() {
         return Err(IntegrationEnvironmentVariableResolutionError::Ambiguous);
     }
-    Ok(value)
+    Ok(found.unwrap_or(IntegrationLookup::Missing))
+}
+
+/// The 409 for revealing `key`, which service `service_id` gives a value only
+/// at a deployment's first provisioning: why, and no value.
+fn pending_assignment_problem(key: &str, service_id: i32, reason: &str) -> Problem {
+    temps_core::error_builder::conflict()
+        .title("Assigned at first deploy")
+        .detail(format!(
+            "Environment variable '{key}' of service {service_id} has no value yet: {reason}"
+        ))
+        .value("error_code", "ENV_VAR_PENDING_ASSIGNMENT")
+        .value("service_id", service_id)
+        .build()
 }
 
 fn environment_variable_value_response(
@@ -3020,6 +3106,7 @@ fn secret_routes() -> Router<Arc<AppState>> {
             ResolvedEnvVarResponse,
             ResolvedEnvVarSource,
             EnvVarIntegrationInfo,
+            EnvVarPendingAssignment,
             CreateProjectSecretRequest,
             UpdateProjectSecretRequest,
             ProjectSecretResponse,
@@ -3832,6 +3919,7 @@ mod tests {
                     key: "DATABASE_URL".to_string(),
                     value: "postgres://first-secret".to_string(),
                 }],
+                pending: Vec::new(),
             },
             temps_core::ProjectIntegrationEnvVars {
                 service: temps_core::IntegrationServiceInfo {
@@ -3845,25 +3933,115 @@ mod tests {
                     key: "DATABASE_URL".to_string(),
                     value: "postgres://second-secret".to_string(),
                 }],
+                pending: Vec::new(),
             },
         ];
 
         assert_eq!(
             resolve_integration_environment_variable(&services, "DATABASE_URL", Some(10))
-                .expect("service-specific lookup should not be ambiguous")
-                .as_deref(),
-            Some("postgres://first-secret")
+                .expect("service-specific lookup should not be ambiguous"),
+            IntegrationLookup::Value("postgres://first-secret".to_string())
         );
         assert_eq!(
             resolve_integration_environment_variable(&services, "DATABASE_URL", Some(11))
-                .expect("service-specific lookup should not be ambiguous")
-                .as_deref(),
-            Some("postgres://second-secret")
+                .expect("service-specific lookup should not be ambiguous"),
+            IntegrationLookup::Value("postgres://second-secret".to_string())
         );
         assert_eq!(
             resolve_integration_environment_variable(&services, "DATABASE_URL", None),
             Err(IntegrationEnvironmentVariableResolutionError::Ambiguous)
         );
+    }
+
+    fn redis_before_first_deploy() -> temps_core::ProjectIntegrationEnvVars {
+        temps_core::ProjectIntegrationEnvVars {
+            service: temps_core::IntegrationServiceInfo {
+                service_id: 12,
+                service_name: "cache".to_string(),
+                service_type: "redis".to_string(),
+                service_slug: Some("cache".to_string()),
+                service_updated_at: "2026-01-03T00:00:00Z".to_string(),
+            },
+            variables: vec![temps_core::IntegrationEnvVar {
+                key: "REDIS_HOST".to_string(),
+                value: "redis-cache".to_string(),
+            }],
+            pending: vec![
+                temps_core::PendingIntegrationEnvVar {
+                    key: "REDIS_DATABASE".to_string(),
+                    reason: "Assigned at first deploy".to_string(),
+                },
+                temps_core::PendingIntegrationEnvVar {
+                    key: "REDIS_URL".to_string(),
+                    reason: "Assigned at first deploy".to_string(),
+                },
+            ],
+        }
+    }
+
+    /// Review of #2555: before a Redis link's first deploy, the reveal
+    /// returned prose as `REDIS_URL` (`redis://host:6379/assigned at first
+    /// deploy`), a URL no client can use. It answers a typed 409 saying why,
+    /// with no value at all.
+    #[test]
+    fn a_reveal_before_the_first_deploy_returns_no_value() {
+        let services = vec![redis_before_first_deploy()];
+        let lookup = resolve_integration_environment_variable(&services, "REDIS_URL", Some(12))
+            .expect("one service names it");
+        let IntegrationLookup::Pending { service_id, reason } = lookup else {
+            panic!("expected Pending, got {lookup:?}");
+        };
+        assert_eq!(service_id, 12);
+        let problem = pending_assignment_problem("REDIS_URL", service_id, &reason);
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["error_code"], "ENV_VAR_PENDING_ASSIGNMENT");
+        assert_eq!(problem.body["title"], "Assigned at first deploy");
+        assert!(!problem.body.contains_key("value"), "{:?}", problem.body);
+        assert!(
+            !format!("{:?}", problem.body).contains("redis://"),
+            "{:?}",
+            problem.body
+        );
+        assert_eq!(
+            resolve_integration_environment_variable(&services, "REDIS_HOST", None)
+                .expect("one service names it"),
+            IntegrationLookup::Value("redis-cache".to_string())
+        );
+        assert_eq!(
+            resolve_integration_environment_variable(&services, "OTHER", None)
+                .expect("nobody names it"),
+            IntegrationLookup::Missing
+        );
+    }
+
+    /// The resolved list names a pending variable with why and an empty
+    /// preview, never a value; a manual variable of the same key shadows it
+    /// as it shadows any integration variable.
+    #[test]
+    fn the_resolved_list_marks_variables_with_no_value_yet_as_pending() {
+        let rows = resolved_env_var_rows(1, Vec::new(), vec![redis_before_first_deploy()], &[]);
+        let pending: Vec<_> = rows
+            .iter()
+            .filter_map(|row| row.pending.as_ref().map(|pending| (row, pending)))
+            .collect();
+        assert_eq!(
+            pending
+                .iter()
+                .map(|(row, _)| row.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["REDIS_DATABASE", "REDIS_URL"]
+        );
+        for (row, marker) in &pending {
+            assert!(row.value_preview.is_empty(), "{}", row.value_preview);
+            assert_eq!(marker.reason, "Assigned at first deploy");
+        }
+        let host = rows
+            .iter()
+            .find(|row| row.key == "REDIS_HOST")
+            .expect("the known variable");
+        assert!(host.pending.is_none());
+        let json = serde_json::to_value(host).expect("serializes");
+        assert!(json.get("pending").is_none(), "{json}");
     }
 
     /// `DELETE /projects/{project_id}/env-vars/{var_id}/secret-suggestion`

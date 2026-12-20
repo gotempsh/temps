@@ -69,25 +69,30 @@ function renderPage(
       ],
       total: 3,
     }),
-  listed = variables
+  listed = variables,
+  resolved: unknown[] = [
+    {
+      key: 'SERVICE_URL',
+      value_preview: 'postgres://***',
+      include_in_preview: true,
+      environments: [],
+      source: {
+        type: 'integration',
+        service: { id: 1, name: 'main-db', service_type: 'postgres' },
+      },
+    },
+  ],
+  calls: string[] = []
 ) {
   mockApi({
     'GET /projects/7/environments': () => jsonResponse([environment]),
     'GET /projects/7/env-vars': () => jsonResponse(listed),
     'GET /projects/7/http-checks': checks,
-    'GET /projects/7/env-vars/resolved': () =>
-      jsonResponse([
-        {
-          key: 'SERVICE_URL',
-          value_preview: 'postgres://***',
-          include_in_preview: true,
-          environments: [],
-          source: {
-            type: 'integration',
-            service: { id: 1, name: 'main-db', service_type: 'postgres' },
-          },
-        },
-      ]),
+    'GET /projects/7/env-vars/resolved': () => jsonResponse(resolved),
+    'GET /projects/7/env-vars/resolved/REDIS_URL/value': () => {
+      calls.push('reveal REDIS_URL')
+      return jsonResponse({ title: 'Assigned at first deploy' }, 409)
+    },
   })
   return render(
     <QueryClientProvider
@@ -240,4 +245,44 @@ test('without a filter to clear, the selector waits for check results', async ()
       view.getByRole('combobox', { name: 'Checks' }).hasAttribute('disabled')
     ).toBe(true)
   )
+})
+
+test('a variable assigned at the first deploy shows why instead of a value to reveal', async () => {
+  const reason =
+    'Assigned at first deploy: a deployment of this environment is given its own value, which a preview never claims'
+  const calls: string[] = []
+  const view = renderPage(
+    '',
+    undefined,
+    variables,
+    [
+      {
+        key: 'REDIS_URL',
+        value_preview: '',
+        include_in_preview: true,
+        environments: [],
+        pending: { reason },
+        source: {
+          type: 'integration',
+          service: {
+            service_id: 12,
+            service_name: 'cache',
+            service_type: 'redis',
+            service_updated_at: '2026-01-03T00:00:00Z',
+          },
+        },
+      },
+    ],
+    calls
+  )
+
+  const pending = await view.findByTestId('pending-REDIS_URL')
+  expect(pending.textContent).toBe(reason)
+  expect(view.queryByLabelText('Reveal REDIS_URL')).toBeNull()
+
+  // Showing every value still asks nothing for it.
+  const showAll = view.queryByRole('button', { name: /show all|reveal all/i })
+  if (showAll) fireEvent.click(showAll)
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(calls).toEqual([])
 })

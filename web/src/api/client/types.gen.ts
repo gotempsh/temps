@@ -16647,6 +16647,16 @@ export type EnvVarIntegrationInfo = {
 };
 
 /**
+ * Why a resolved integration variable has no value yet.
+ */
+export type EnvVarPendingAssignment = {
+    /**
+     * What gives it a value, for the console to show in its place.
+     */
+    reason: string;
+};
+
+/**
  * Environment variable with masked sensitive values
  */
 export type EnvVarResponse = {
@@ -36479,6 +36489,7 @@ export type ResolvedEnvVarResponse = {
      */
     include_in_preview: boolean;
     key: string;
+    pending?: EnvVarPendingAssignment | null;
     source: ResolvedEnvVarSource;
     /**
      * Masked or truncated preview. Never the raw value.
@@ -69484,6 +69495,10 @@ export type UpdateServiceResourcesErrors = {
      */
     404: unknown;
     /**
+     * A major upgrade is in progress
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -94705,7 +94720,7 @@ export type GetResolvedEnvironmentVariableValueErrors = {
      */
     404: unknown;
     /**
-     * Environment variable key is ambiguous
+     * Environment variable key is ambiguous, or its value is assigned at a deployment's first provisioning (error_code ENV_VAR_PENDING_ASSIGNMENT)
      */
     409: unknown;
     /**

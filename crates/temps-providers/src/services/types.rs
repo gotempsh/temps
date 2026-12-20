@@ -2159,3 +2159,111 @@ impl std::fmt::Display for ServiceUpdateFailure {
         self.error.fmt(f)
     }
 }
+
+/// What a deployment of one environment would receive from a linked
+/// service, as a side-effect-free preview shows it: the variables it can
+/// show, and those a deployment is only given at its first provisioning
+/// (#2555 review).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServiceEnvPreview {
+    pub variables: HashMap<String, String>,
+    pub pending: Vec<temps_core::PendingIntegrationEnvVar>,
+}
+
+/// What an agent that predates [`ServiceEnvPreview::pending`] puts in a
+/// variable it cannot show yet, in place of leaving it out.
+const LEGACY_PENDING_PLACEHOLDER: &str = "assigned at first deploy";
+
+impl ServiceEnvPreview {
+    /// A preview where every variable is known.
+    pub fn complete(variables: HashMap<String, String>) -> Self {
+        Self {
+            variables,
+            pending: Vec::new(),
+        }
+    }
+
+    /// An engine's preview: each of `assigned_at_deploy` it left out is
+    /// pending, and one it gave the old placeholder text is left out too.
+    pub fn from_preview(
+        mut variables: HashMap<String, String>,
+        assigned_at_deploy: &[&str],
+    ) -> Self {
+        let mut pending = Vec::new();
+        for name in assigned_at_deploy {
+            if variables
+                .get(*name)
+                .is_some_and(|value| value.contains(LEGACY_PENDING_PLACEHOLDER))
+            {
+                variables.remove(*name);
+            }
+            if !variables.contains_key(*name) {
+                pending.push(temps_core::PendingIntegrationEnvVar {
+                    key: (*name).to_string(),
+                    reason: crate::externalsvc::ASSIGNED_AT_FIRST_DEPLOY.to_string(),
+                });
+            }
+        }
+        Self { variables, pending }
+    }
+}
+
+#[cfg(test)]
+mod service_env_preview_tests {
+    use super::*;
+
+    /// Review of #2555: the preview of a Redis link before its first deploy
+    /// returned prose as `REDIS_URL` and `REDIS_DATABASE`. Those variables
+    /// are pending, with why, and never carry a value; one already assigned
+    /// is a value; an older agent's placeholder text is treated as pending.
+    #[test]
+    fn variables_a_first_deploy_assigns_are_pending_never_prose() {
+        let assigned = ["REDIS_DATABASE", "REDIS_URL"];
+        let before = ServiceEnvPreview::from_preview(
+            HashMap::from([("REDIS_HOST".to_string(), "redis-cache".to_string())]),
+            &assigned,
+        );
+        assert_eq!(before.variables.len(), 1);
+        assert_eq!(
+            before
+                .pending
+                .iter()
+                .map(|pending| pending.key.as_str())
+                .collect::<Vec<_>>(),
+            assigned
+        );
+        assert!(before
+            .pending
+            .iter()
+            .all(|pending| pending.reason == crate::externalsvc::ASSIGNED_AT_FIRST_DEPLOY));
+
+        let legacy = ServiceEnvPreview::from_preview(
+            HashMap::from([
+                (
+                    "REDIS_DATABASE".to_string(),
+                    "assigned at first deploy".to_string(),
+                ),
+                (
+                    "REDIS_URL".to_string(),
+                    "redis://redis-cache:6379/assigned at first deploy".to_string(),
+                ),
+            ]),
+            &assigned,
+        );
+        assert!(legacy.variables.is_empty(), "{:?}", legacy.variables);
+        assert_eq!(legacy.pending.len(), 2);
+
+        let deployed = ServiceEnvPreview::from_preview(
+            HashMap::from([
+                ("REDIS_DATABASE".to_string(), "4".to_string()),
+                (
+                    "REDIS_URL".to_string(),
+                    "redis://redis-cache:6379/4".to_string(),
+                ),
+            ]),
+            &assigned,
+        );
+        assert!(deployed.pending.is_empty());
+        assert_eq!(deployed.variables["REDIS_DATABASE"], "4");
+    }
+}

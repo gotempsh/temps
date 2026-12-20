@@ -1072,10 +1072,6 @@ impl RedisService {
         format!("_temps:redis_db_mapping:{}", resource_name)
     }
 
-    /// What the preview shows for a project's database before its first
-    /// deploy: the preview never allocates one.
-    const DATABASE_NOT_ASSIGNED: &'static str = "assigned at first deploy";
-
     /// The logical database recorded for `resource_name`, read with a plain
     /// `GET`: no claim is made, none is removed.
     async fn assigned_database(&self, resource_name: &str) -> Result<Option<u8>> {
@@ -2546,13 +2542,26 @@ impl ExternalService for RedisService {
         // here claimed a logical database for a project that never deploys,
         // and adopting removed a data import's claim, so a failed import
         // could no longer release what it created (#2555 review).
+        // Before the first deploy there is none: the variables that name it
+        // are left out, never given a value no client can use, and the
+        // caller reports them pending (#2555 review).
         let resource_name = format!("{}_{}", project_id, environment);
-        let database = self
-            .assigned_database(&resource_name)
-            .await?
-            .map(|db_number| db_number.to_string())
-            .unwrap_or_else(|| Self::DATABASE_NOT_ASSIGNED.to_string());
-        Ok(self.runtime_env_vars_with_database(&config, &database))
+        match self.assigned_database(&resource_name).await? {
+            Some(db_number) => {
+                Ok(self.runtime_env_vars_with_database(&config, &db_number.to_string()))
+            }
+            None => {
+                let mut env_vars = self.runtime_env_vars_with_database(&config, "");
+                for name in self.variables_assigned_at_deploy() {
+                    env_vars.remove(*name);
+                }
+                Ok(env_vars)
+            }
+        }
+    }
+
+    fn variables_assigned_at_deploy(&self) -> &'static [&'static str] {
+        &["REDIS_DATABASE", "REDIS_URL"]
     }
 
     fn get_local_address(&self, service_config: ServiceConfig) -> Result<String> {
@@ -4091,13 +4100,19 @@ mod tests {
             .preview_runtime_env_vars(config.clone(), "shop", "production")
             .await
             .expect("a preview");
-        assert_eq!(
-            vars.get("REDIS_DATABASE").map(String::as_str),
-            Some("assigned at first deploy")
+        // Not assigned yet: left out, never a value no client can use. The
+        // connection itself is shown.
+        assert!(
+            !vars.contains_key("REDIS_DATABASE") && !vars.contains_key("REDIS_URL"),
+            "{vars:?}"
         );
         assert_eq!(
-            vars.get("REDIS_URL").map(String::as_str),
-            Some("redis://:pw@redis-cache:6379/assigned at first deploy")
+            vars.get("REDIS_HOST").map(String::as_str),
+            Some("redis-cache")
+        );
+        assert_eq!(
+            service.variables_assigned_at_deploy(),
+            &["REDIS_DATABASE", "REDIS_URL"]
         );
 
         // A project that has deployed: its database is shown.
@@ -4110,6 +4125,10 @@ mod tests {
             .await
             .expect("a preview");
         assert_eq!(vars.get("REDIS_DATABASE").map(String::as_str), Some("4"));
+        assert_eq!(
+            vars.get("REDIS_URL").map(String::as_str),
+            Some("redis://:pw@redis-cache:6379/4")
+        );
 
         let commands = commands.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let writes: Vec<_> = commands

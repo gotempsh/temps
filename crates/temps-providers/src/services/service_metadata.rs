@@ -61,6 +61,12 @@ impl ServiceMetadata {
             .collect()
     }
 
+    /// The runtime variables a deployment is given at its first
+    /// provisioning ([`ExternalService::variables_assigned_at_deploy`]).
+    pub(crate) fn variables_assigned_at_deploy(&self) -> &'static [&'static str] {
+        self.engine.variables_assigned_at_deploy()
+    }
+
     /// The engine's container-to-container connection variables for
     /// `parameters`.
     pub(crate) fn docker_environment_variables(

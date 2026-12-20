@@ -34580,6 +34580,19 @@
         ],
         "type": "object"
       },
+      "EnvVarPendingAssignment": {
+        "description": "Why a resolved integration variable has no value yet.",
+        "properties": {
+          "reason": {
+            "description": "What gives it a value, for the console to show in its place.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
       "EnvVarResponse": {
         "description": "Environment variable with masked sensitive values",
         "properties": {
@@ -75506,6 +75519,17 @@
           },
           "key": {
             "type": "string"
+          },
+          "pending": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EnvVarPendingAssignment",
+                "description": "Set when the integration gives this variable its value only at a\ndeployment's first provisioning (a Redis database): there is no value\nyet, `value_preview` is empty and nothing can be revealed."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "source": {
             "$ref": "#/components/schemas/ResolvedEnvVarSource"
@@ -179249,7 +179273,7 @@
             "description": "Project, key, or integration not found"
           },
           "409": {
-            "description": "Environment variable key is ambiguous"
+            "description": "Environment variable key is ambiguous, or its value is assigned at a deployment's first provisioning (error_code ENV_VAR_PENDING_ASSIGNMENT)"
           },
           "500": {
             "description": "Internal server error"

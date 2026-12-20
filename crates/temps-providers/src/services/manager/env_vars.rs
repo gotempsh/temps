@@ -852,7 +852,7 @@ impl ExternalServiceManager {
         &self,
         project_id_val: i32,
         environment_id: i32,
-    ) -> Result<HashMap<i32, HashMap<String, String>>, ExternalServiceError> {
+    ) -> Result<HashMap<i32, ServiceEnvPreview>, ExternalServiceError> {
         let project = projects::Entity::find_by_id(project_id_val)
             .one(self.db.as_ref())
             .await?
@@ -911,7 +911,7 @@ impl ExternalServiceManager {
         link: &project_services::Model,
         project_slug: &str,
         environment_slug: &str,
-    ) -> Result<HashMap<String, String>, ExternalServiceError> {
+    ) -> Result<ServiceEnvPreview, ExternalServiceError> {
         let service = self.get_service(service_id_val).await?;
         let service_type = ServiceType::from_str(&service.service_type).map_err(|_| {
             ExternalServiceError::InvalidServiceType {
@@ -948,12 +948,15 @@ impl ExternalServiceManager {
                 )
                 .await?
             {
-                return Ok(cluster_vars);
+                return Ok(ServiceEnvPreview::complete(cluster_vars));
             }
         }
         if let Some(cluster_vars) = self.build_cluster_env_vars(&service, &parameters).await? {
-            return Ok(cluster_vars);
+            return Ok(ServiceEnvPreview::complete(cluster_vars));
         }
+        let metadata =
+            self.service_metadata(service_id_val, &service.name, service_type, &parameters)?;
+        let assigned_at_deploy = metadata.variables_assigned_at_deploy();
 
         let mut service_config = ServiceConfig {
             name: service.name.clone(),
@@ -978,7 +981,9 @@ impl ExternalServiceManager {
                     environment_slug: environment_scope,
                 })
                 .await
-                .map(|response| response.environment)
+                .map(|response| {
+                    ServiceEnvPreview::from_preview(response.environment, assigned_at_deploy)
+                })
                 .map_err(|error| ExternalServiceError::InternalError {
                     reason: format!(
                         "Failed to preview the runtime environment of service {} on node {}: {}",
@@ -1004,6 +1009,7 @@ impl ExternalServiceManager {
         service_instance
             .preview_runtime_env_vars(service_config, &project_scope, &environment_scope)
             .await
+            .map(|variables| ServiceEnvPreview::from_preview(variables, assigned_at_deploy))
             .map_err(|error| {
                 ExternalServiceError::from_engine(service_id_val, error, |e| {
                     ExternalServiceError::InternalError {
@@ -2544,7 +2550,10 @@ mod tests {
             .await
             .expect("the stored configuration is enough");
         assert_eq!(
-            environment.get("POSTGRES_PASSWORD").map(String::as_str),
+            environment
+                .variables
+                .get("POSTGRES_PASSWORD")
+                .map(String::as_str),
             Some("s3cret")
         );
         assert!(
