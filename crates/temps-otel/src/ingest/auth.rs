@@ -557,7 +557,7 @@ impl OtelAuthService {
         let cached = self
             .auth_cache
             .try_get_with(cache_key, async {
-                self.lookup_api_key(key_hash, project_id)
+                self.lookup_api_key(key_hash, project_id, source)
                     .await
                     .map(|(auth, sources)| CachedAuth::Project(auth, sources))
                     .map_err(CachedAuthError::from)
@@ -583,10 +583,17 @@ impl OtelAuthService {
         Ok(auth)
     }
 
+    /// `source` only decides how a key that is refused anyway is refused:
+    /// one presented from outside its allowed networks gets the answer an
+    /// unknown key gets, never a reason that shows the key exists. A key
+    /// that passes is cached with its networks and checked against each
+    /// request's source by the caller, so concurrent requests sharing this
+    /// lookup never refuse a valid key for another request's address.
     async fn lookup_api_key(
         &self,
         key_hash: String,
         project_id: i32,
+        source: Option<IpAddr>,
     ) -> Result<(ProjectAuth, AllowedSources), OtelError> {
         // Look up the key and confirm the target project exists. The JOIN on a
         // bound constant only proves project existence — the user→project
@@ -658,15 +665,19 @@ impl OtelAuthService {
                         .map_err(|_| OtelError::AuthFailed {
                             reason: "Could not read API key grants".into(),
                         })?;
-                if !api_key_can_ingest(&role_type, permissions.as_deref()) {
-                    return Err(OtelError::AuthFailed {
-                        reason: "OTel ingestion requires otel:write".into(),
-                    });
-                }
-                self.check_project_access(user_id, &role_type, owner_is_admin, project_id)
-                    .await?;
-
                 let sources = stored_sources(&row, key_id)?;
+                let refused = if !api_key_can_ingest(&role_type, permissions.as_deref()) {
+                    Err(OtelError::AuthFailed {
+                        reason: "OTel ingestion requires otel:write".into(),
+                    })
+                } else {
+                    self.check_project_access(user_id, &role_type, owner_is_admin, project_id)
+                        .await
+                };
+                if let Err(error) = refused {
+                    refuse_outside_sources(&sources, source, key_id, INVALID_API_KEY)?;
+                    return Err(error);
+                }
 
                 Ok((
                     ProjectAuth {
@@ -1408,6 +1419,58 @@ mod tests {
             .filter(|entry| format!("{entry:?}").contains("last_used_at"))
             .count();
         assert_eq!(writes, 1, "{log:?}");
+    }
+
+    /// A key that cannot ingest anyway, presented from outside its allowed
+    /// networks, gets the answer an unknown key gets: the reason that would
+    /// show the key exists is only given from inside them.
+    #[tokio::test]
+    async fn a_key_refused_for_its_grants_outside_its_networks_looks_unknown() {
+        use sea_orm::MockDatabase;
+        use std::collections::BTreeMap;
+
+        let row = || {
+            let mut row: BTreeMap<&str, sea_orm::Value> = BTreeMap::new();
+            row.insert("key_id", 17_i32.into());
+            row.insert("user_id", 19_i32.into());
+            row.insert("role_type", "custom".into());
+            row.insert(
+                "permissions",
+                Some(r#"["projects:read"]"#.to_string()).into(),
+            );
+            row.insert("project_name", "demo".into());
+            row.insert("owner_is_admin", false.into());
+            row.insert(
+                "allowed_cidrs",
+                Some(vec!["203.0.113.0/24".to_string()]).into(),
+            );
+            row
+        };
+        // A refusal is not cached: each call looks the key up again.
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![row()], vec![row()]])
+                .into_connection(),
+        );
+        let service = OtelAuthService::new(db);
+        let ip = |address: &str| Some(address.parse::<IpAddr>().unwrap());
+
+        match service
+            .authenticate("tk_abcdefghij", Some(23), ip("198.51.100.7"))
+            .await
+        {
+            Err(OtelError::AuthFailed { reason }) => assert_eq!(reason, INVALID_API_KEY),
+            other => panic!("not refused as unknown: {other:?}"),
+        }
+        match service
+            .authenticate("tk_abcdefghij", Some(23), ip("203.0.113.9"))
+            .await
+        {
+            Err(OtelError::AuthFailed { reason }) => {
+                assert_eq!(reason, "OTel ingestion requires otel:write")
+            }
+            other => panic!("not refused for its grants: {other:?}"),
+        }
     }
 
     /// The same for a service ingest token, which is also an `api_keys` row.
