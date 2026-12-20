@@ -488,7 +488,7 @@ fn render_value(value: &Value) -> Option<String> {
         Value::Null => return None,
         // One line: a line break inside a value (an OIDC provider name, say)
         // would otherwise read as a separate detail.
-        Value::String(text) => text.split_whitespace().collect::<Vec<_>>().join(" "),
+        Value::String(text) => one_line(text),
         Value::Bool(flag) => if *flag { "yes" } else { "no" }.to_string(),
         Value::Number(number) => number.to_string(),
         Value::Array(items) => items
@@ -499,17 +499,19 @@ fn render_value(value: &Value) -> Option<String> {
         // Sorted by key: whether a JSON object keeps insertion order depends
         // on which crates are built together, and a notification must not.
         Value::Object(fields) => {
-            let mut entries: Vec<(&String, String)> = fields
+            let mut entries: Vec<(String, String)> = fields
                 .iter()
                 .filter_map(|(name, value)| {
                     let rendered = render_value(value)?;
+                    // A key is as free-form as a value, and gets the same.
+                    let name = one_line(name);
                     Some(match value {
                         Value::Object(_) => (name, format!("{{{rendered}}}")),
                         _ => (name, rendered),
                     })
                 })
                 .collect();
-            entries.sort_by(|left, right| left.0.cmp(right.0));
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
             entries
                 .into_iter()
                 .map(|(name, value)| format!("{name}: {value}"))
@@ -521,6 +523,11 @@ fn render_value(value: &Value) -> Option<String> {
         return None;
     }
     Some(truncate(rendered))
+}
+
+/// `text` with every run of whitespace, line breaks included, as one space.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn truncate(text: String) -> String {
@@ -687,6 +694,16 @@ mod tests {
         assert!(
             rendered.contains(&"workforce Role: admin secondary"),
             "{rendered:?}"
+        );
+    }
+
+    #[test]
+    fn an_object_detail_renders_its_keys_on_one_line_too() {
+        let value: Value =
+            serde_json::from_str(r#"{"a\nb": true, "outer": {"in\r\n  ner": "x"}}"#).unwrap();
+        assert_eq!(
+            render_value(&value).as_deref(),
+            Some("a b: yes, outer: {in ner: x}")
         );
     }
 
