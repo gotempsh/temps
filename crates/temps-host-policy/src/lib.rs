@@ -18,8 +18,10 @@
 //!   host pins from a project's Compose security policy.
 //! - [`HostPolicy::ensure_allowed`] is the check a handler and an execution
 //!   site both make for a [`HostCapability`]; its error becomes a `403`
-//!   Problem. No capability has its checks yet, so the loader refuses a file
-//!   that denies one rather than accept a line it would not enforce
+//!   Problem. This version enforces `container_exec`,
+//!   `node_ssh_enrollment` and `self_update`. The loader refuses a file that
+//!   denies `sandboxes` or `external_plugins`, which are not enforced yet,
+//!   rather than accept a line it would not enforce
 //!   ([`HostCapability::is_enforced`]).
 
 mod advertisement;
