@@ -191,7 +191,7 @@ pub fn build_router(
             "/agent/containers/{id}/start",
             post(handlers::start_container),
         )
-        .merge(container_exec_routes(exec_gate))
+        .merge(container_exec_routes(exec_gate.clone()))
         .route("/agent/containers/{id}", delete(handlers::remove_container))
         .route(
             "/agent/containers/{id}/logs",
@@ -272,7 +272,18 @@ pub fn build_router(
             "/agent/services/{name}/status",
             get(service_handlers::service_status),
         )
-        .route("/agent/services/exec", post(service_handlers::service_exec))
+        // ADR-133: on a worker that denies `container_exec`, only containers
+        // created as managed services accept a command here.
+        .route("/agent/services/exec", {
+            let gate = exec_gate.clone();
+            post(
+                move |state: axum::extract::State<Arc<AgentState>>,
+                      limits: Extension<Arc<handlers::AgentResourceLimits>>,
+                      request: axum::Json<crate::ServiceExecRequest>| {
+                    service_handlers::service_exec(gate.clone(), state, limits, request)
+                },
+            )
+        })
         // ADR-055 Phase 4: databases created from their workload spec.
         .route(
             "/agent/services/workload",

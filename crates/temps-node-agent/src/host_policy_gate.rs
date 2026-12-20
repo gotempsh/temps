@@ -17,7 +17,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Serialize;
-use temps_host_policy::{HostCapability, HostPolicyDenialBody, LocalHostPolicy};
+use temps_host_policy::{HostCapability, HostPolicyDenialBody, HostPolicyDenied, LocalHostPolicy};
 
 /// The capability a group of routes performs, on this worker's policy.
 #[derive(Clone)]
@@ -30,6 +30,33 @@ impl HostPolicyGate {
     pub fn new(policy: LocalHostPolicy, capability: HostCapability) -> Self {
         Self { policy, capability }
     }
+
+    /// `Err` when this worker's policy denies the gate's capability.
+    pub fn check(&self) -> Result<(), HostPolicyDenied> {
+        self.policy.ensure_allowed(self.capability)
+    }
+}
+
+/// The refusal a route answers when this worker's policy denies what it
+/// was asked to do: a `403` in the agent's envelope, with the typed
+/// `host_policy_denied` field the control plane reads back.
+pub fn refusal(denied: &HostPolicyDenied, path: &str) -> Response {
+    tracing::warn!(
+        capability = denied.capability.as_str(),
+        node = %denied.node,
+        path = %path,
+        "Refused by this worker's host policy"
+    );
+    (
+        StatusCode::FORBIDDEN,
+        Json(DeniedResponse {
+            success: false,
+            data: None,
+            error: denied.to_string(),
+            host_policy_denied: HostPolicyDenialBody::from(denied),
+        }),
+    )
+        .into_response()
 }
 
 /// The agent's error envelope, with the refusal in a field of its own.
@@ -48,26 +75,9 @@ pub async fn refuse_when_denied(
     request: Request,
     next: Next,
 ) -> Response {
-    match gate.policy.ensure_allowed(gate.capability) {
+    match gate.check() {
         Ok(()) => next.run(request).await,
-        Err(denied) => {
-            tracing::warn!(
-                capability = denied.capability.as_str(),
-                node = %denied.node,
-                path = %request.uri().path(),
-                "Refused by this worker's host policy"
-            );
-            (
-                StatusCode::FORBIDDEN,
-                Json(DeniedResponse {
-                    success: false,
-                    data: None,
-                    error: denied.to_string(),
-                    host_policy_denied: HostPolicyDenialBody::from(&denied),
-                }),
-            )
-                .into_response()
-        }
+        Err(denied) => refusal(&denied, request.uri().path()),
     }
 }
 
