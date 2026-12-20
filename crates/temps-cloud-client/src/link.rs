@@ -546,15 +546,26 @@ pub struct CloudLink {
     /// so the error can name the settings change that already happened instead
     /// of leaving the operator to discover it in project settings later.
     telemetry_reverted_projects: AtomicUsize,
-    /// Raised when telemetry export is switched off, so the outbox worker can
-    /// run the (async) fallback that [`CloudLink::set_feature_switches`] cannot
-    /// run itself.
+    /// Counts telemetry-export switch-offs, so the outbox worker can run the
+    /// (async) fallback that [`CloudLink::set_feature_switches`] cannot run
+    /// itself. A fallback is owed while this is ahead of
+    /// `telemetry_fallback_completed`.
     ///
     /// Correctness does not depend on how quickly this is observed: the ingest
     /// path checks `telemetry_enabled()` directly, so local span writes have
-    /// already resumed by the time this flag is read. What the fallback adds is
-    /// the ledger entry and the spill of anything still queued.
-    telemetry_fallback_pending: AtomicBool,
+    /// already resumed by the time this is read. What the fallback adds is the
+    /// ledger entry and the spill of anything still queued.
+    telemetry_fallback_requested: AtomicU64,
+    /// The switch-off count the last successful fallback covered.
+    ///
+    /// Kept apart from the request count, rather than clearing a flag before
+    /// the run, so a fallback stays owed (and
+    /// [`CloudLink::telemetry_fallback_pending`] stays true) until one
+    /// succeeds. Switching a project to Cloud-primary is refused meanwhile, so
+    /// a retry that runs after export was switched back on reverts only the
+    /// projects that were Cloud-primary when it was switched off, never one an
+    /// operator chose afterwards.
+    telemetry_fallback_completed: AtomicU64,
 }
 
 impl CloudLink {
@@ -775,7 +786,8 @@ impl CloudLink {
             telemetry_fallback: RwLock::new(None),
             consent: RwLock::new(None),
             telemetry_reverted_projects: AtomicUsize::new(0),
-            telemetry_fallback_pending: AtomicBool::new(false),
+            telemetry_fallback_requested: AtomicU64::new(0),
+            telemetry_fallback_completed: AtomicU64::new(0),
         }
     }
 
@@ -860,16 +872,15 @@ impl CloudLink {
             .clone()
     }
 
-    /// Run the fallback queued by a feature-switch change, if any.
+    /// Run the fallback owed for a telemetry-export switch-off, if any.
     ///
-    /// Called by the outbox worker on each cycle. Clears the flag *before*
-    /// running so a concurrent switch-off queues another run rather than being
-    /// swallowed by this one.
+    /// Called by the outbox worker on each cycle. The fallback stays owed until
+    /// a run succeeds: a failed run is retried on the next cycle, and a
+    /// switch-off that lands while one runs is covered by a later run, because
+    /// a run only settles the switch-offs counted before it started.
     pub async fn run_pending_telemetry_fallback(&self) {
-        if !self
-            .telemetry_fallback_pending
-            .swap(false, Ordering::AcqRel)
-        {
+        let requested = self.telemetry_fallback_requested.load(Ordering::Acquire);
+        if self.telemetry_fallback_completed.load(Ordering::Acquire) >= requested {
             return;
         }
         if let Some(fallback) = self.telemetry_fallback() {
@@ -877,14 +888,15 @@ impl CloudLink {
                 .revert_to_local(CloudFallbackReason::TelemetryDisabled)
                 .await
             {
-                Ok(reverted) => self
-                    .telemetry_reverted_projects
-                    .store(reverted, Ordering::Release),
+                Ok(reverted) => {
+                    self.telemetry_reverted_projects
+                        .store(reverted, Ordering::Release);
+                    self.telemetry_fallback_completed
+                        .fetch_max(requested, Ordering::AcqRel);
+                }
                 Err(error) => {
-                    // Queued again: the next outbox cycle retries, rather than
+                    // Still owed: the next outbox cycle retries, rather than
                     // leaving project rows claiming Cloud-primary.
-                    self.telemetry_fallback_pending
-                        .store(true, Ordering::Release);
                     tracing::error!(
                         %error,
                         "Could not switch Cloud-primary projects back to local span storage \
@@ -894,6 +906,18 @@ impl CloudLink {
                 }
             }
         }
+    }
+
+    /// Whether a telemetry-export switch-off still owes its fallback: the
+    /// Cloud-primary projects of that moment have not yet all been switched
+    /// back to local span storage.
+    ///
+    /// Switching a project to Cloud-primary is refused while this is true,
+    /// even with export switched back on, so the pending fallback cannot
+    /// undo a choice made after the switch-off.
+    pub fn telemetry_fallback_pending(&self) -> bool {
+        self.telemetry_fallback_completed.load(Ordering::Acquire)
+            < self.telemetry_fallback_requested.load(Ordering::Acquire)
     }
 
     /// Projects the most recent fallback handed back to local span storage.
@@ -1123,8 +1147,8 @@ impl CloudLink {
             // above, before any lock was taken — so what is queued here is the
             // ledger entry and the spill of anything still in the outbox, both
             // of which need async work this synchronous method cannot do.
-            self.telemetry_fallback_pending
-                .store(true, Ordering::Release);
+            self.telemetry_fallback_requested
+                .fetch_add(1, Ordering::AcqRel);
         }
 
         if telemetry_was_enabled {
@@ -5106,6 +5130,77 @@ mod consent_reprojection_tests {
         assert!(!link.is_disconnecting());
         assert!(link.is_linked());
         assert_eq!(link.credential_issued_at(), credential);
+    }
+
+    /// A fallback whose outcome a test switches between runs, counting them.
+    struct ScriptedFallback {
+        fails: AtomicBool,
+        runs: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl CloudTelemetryFallback for ScriptedFallback {
+        async fn revert_to_local(
+            &self,
+            _reason: CloudFallbackReason,
+        ) -> Result<usize, CloudFallbackFailed> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            if self.fails.load(Ordering::SeqCst) {
+                return Err(CloudFallbackFailed {
+                    detail: "the database refused the transaction".to_string(),
+                });
+            }
+            Ok(1)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_switch_off_fallback_stays_owed_after_export_is_switched_back_on() {
+        // Export is switched off and its fallback fails, then export is
+        // switched back on. The fallback is still owed (the projects of the
+        // switch-off still claim Cloud-primary), so it stays pending, which
+        // refuses new Cloud-primary switches until a retry succeeds. Before,
+        // the retry ran with nothing marking it as owed by an earlier
+        // switch-off, and could undo a switch made after export came back.
+        let Some((link, _directory)) = linked_test_link(Stub::default()).await else {
+            return;
+        };
+        let fallback = Arc::new(ScriptedFallback {
+            fails: AtomicBool::new(true),
+            runs: AtomicUsize::new(0),
+        });
+        link.set_telemetry_fallback(fallback.clone());
+        let on = CloudFeatureSwitches {
+            telemetry: true,
+            ..Default::default()
+        };
+        link.set_feature_switches(on).expect("export on");
+        assert!(!link.telemetry_fallback_pending());
+
+        link.set_feature_switches(CloudFeatureSwitches::default())
+            .expect("export off");
+        assert!(link.telemetry_fallback_pending());
+        link.run_pending_telemetry_fallback().await;
+        assert_eq!(fallback.runs.load(Ordering::SeqCst), 1);
+        assert!(
+            link.telemetry_fallback_pending(),
+            "a failed run settles nothing"
+        );
+
+        link.set_feature_switches(on).expect("export back on");
+        assert!(
+            link.telemetry_fallback_pending(),
+            "switching export back on does not settle the switch-off"
+        );
+
+        fallback.fails.store(false, Ordering::SeqCst);
+        link.run_pending_telemetry_fallback().await;
+        assert_eq!(fallback.runs.load(Ordering::SeqCst), 2);
+        assert!(!link.telemetry_fallback_pending());
+
+        // Settled: later cycles do not run it again.
+        link.run_pending_telemetry_fallback().await;
+        assert_eq!(fallback.runs.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

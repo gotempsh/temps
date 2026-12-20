@@ -93,6 +93,15 @@ impl From<TelemetryWriteModeError> for Problem {
                     .value("blocked_by", "telemetry_switch")
                     .build()
             }
+            TelemetryWriteModeError::LocalFallbackPending { setup_path, .. } => {
+                ErrorBuilder::new(axum::http::StatusCode::CONFLICT)
+                    .title("Cloud-Primary Projects Are Still Being Switched Back To Local")
+                    .detail(error.to_string())
+                    .value("configured", true)
+                    .value("setup_path", setup_path)
+                    .value("blocked_by", "local_fallback_pending")
+                    .build()
+            }
             TelemetryWriteModeError::CredentialRejected { setup_path, .. } => {
                 ErrorBuilder::new(axum::http::StatusCode::CONFLICT)
                     .title("Temps Cloud Rejected This Instance's Credential")
@@ -1088,6 +1097,10 @@ mod tests {
                 setup_path: CLOUD_SETUP_PATH,
             },
             TelemetryWriteModeError::CredentialChanged {
+                project_id: 7,
+                setup_path: CLOUD_SETUP_PATH,
+            },
+            TelemetryWriteModeError::LocalFallbackPending {
                 project_id: 7,
                 setup_path: CLOUD_SETUP_PATH,
             },

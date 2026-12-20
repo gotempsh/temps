@@ -679,7 +679,10 @@ impl CloudBulkActivationWorker {
                 TelemetryWriteModeError::CredentialRejected { .. } => {
                     ProjectOutcome::Abort(BulkAbortReason::CredentialRejected)
                 }
-                TelemetryWriteModeError::TelemetryExportDisabled { .. } => {
+                // Export was switched off since the job was queued, and the
+                // projects of that moment are not yet back on local storage.
+                TelemetryWriteModeError::TelemetryExportDisabled { .. }
+                | TelemetryWriteModeError::LocalFallbackPending { .. } => {
                     ProjectOutcome::Abort(BulkAbortReason::TelemetryExportDisabled)
                 }
                 TelemetryWriteModeError::ProjectNotFound { .. } => {

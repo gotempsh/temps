@@ -136,6 +136,18 @@ pub enum TelemetryWriteModeError {
     },
 
     #[error(
+        "Project {project_id} was not switched to Cloud-primary telemetry writes: Temps Cloud \
+         telemetry export was switched off earlier, and this instance has not yet finished \
+         switching that moment's Cloud-primary projects back to local span storage. Nothing was \
+         changed. It retries on its own; try again once it completes, or check {setup_path} \
+         for the error that holds it up."
+    )]
+    LocalFallbackPending {
+        project_id: i32,
+        setup_path: &'static str,
+    },
+
+    #[error(
         "Project {project_id} cannot use Cloud-primary telemetry writes: Temps Cloud rejected \
          this instance's credential, so nothing can be shipped. Re-enroll the instance at \
          {setup_path}, then set the write mode."
@@ -237,6 +249,9 @@ pub trait LiveCloudLink: Send + Sync {
     /// Issue time of the credential the link holds now, at the precision a
     /// job row keeps.
     fn credential_issued_at(&self) -> Option<DBDateTime>;
+    /// Whether an earlier telemetry-export switch-off has not yet switched
+    /// every Cloud-primary project of that moment back to local storage.
+    fn telemetry_fallback_pending(&self) -> bool;
 }
 
 impl LiveCloudLink for temps_cloud_client::CloudLink {
@@ -253,6 +268,10 @@ impl LiveCloudLink for temps_cloud_client::CloudLink {
 
     fn credential_issued_at(&self) -> Option<DBDateTime> {
         temps_cloud_client::CloudLink::credential_issued_at(self)
+    }
+
+    fn telemetry_fallback_pending(&self) -> bool {
+        temps_cloud_client::CloudLink::telemetry_fallback_pending(self)
     }
 }
 
@@ -988,6 +1007,16 @@ impl TelemetryWriteModeService {
             return Ok(());
         };
         cloud_primary_gate(project_id, project_slug, fidelity, true, live.snapshot())?;
+        // Read under the barrier the fallback's revert takes exclusively: a
+        // switch let through here commits before that revert starts, and a
+        // revert still owed for an earlier switch-off would otherwise undo a
+        // choice made after export was switched back on.
+        if live.telemetry_fallback_pending() {
+            return Err(TelemetryWriteModeError::LocalFallbackPending {
+                project_id,
+                setup_path: CLOUD_SETUP_PATH,
+            });
+        }
         if let CredentialPin::IssuedAt(approved) = pin {
             if live.credential_issued_at() != approved {
                 return Err(TelemetryWriteModeError::CredentialChanged {
@@ -2255,6 +2284,7 @@ mod tests {
     struct FakeLiveLink {
         linked: std::sync::atomic::AtomicBool,
         issued_at: std::sync::Mutex<Option<DBDateTime>>,
+        fallback_pending: std::sync::atomic::AtomicBool,
     }
 
     impl FakeLiveLink {
@@ -2262,6 +2292,7 @@ mod tests {
             Arc::new(Self {
                 linked: std::sync::atomic::AtomicBool::new(true),
                 issued_at: std::sync::Mutex::new(Some(issued_at)),
+                fallback_pending: std::sync::atomic::AtomicBool::new(false),
             })
         }
     }
@@ -2277,6 +2308,11 @@ mod tests {
 
         fn credential_issued_at(&self) -> Option<DBDateTime> {
             *self.issued_at.lock().unwrap()
+        }
+
+        fn telemetry_fallback_pending(&self) -> bool {
+            self.fallback_pending
+                .load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -2386,6 +2422,38 @@ mod tests {
             .expect_err("the link is disconnecting");
         assert!(
             matches!(error, TelemetryWriteModeError::NotLinked { .. }),
+            "{error}"
+        );
+        drop(service);
+        assert_only_the_project_read(db);
+    }
+
+    #[tokio::test]
+    async fn a_switch_to_cloud_primary_is_refused_while_an_earlier_switch_off_still_owes_its_fallback(
+    ) {
+        // Export was switched off, then on again, before the fallback that the
+        // switch-off owes succeeded. A switch made now would be undone by that
+        // fallback's retry, so it is refused and nothing is written.
+        use sea_orm::MockDatabase;
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![local_queryable_row()]])
+                .into_connection(),
+        );
+        let live = FakeLiveLink::linked_since(chrono::Utc::now() - chrono::Duration::hours(1));
+        live.fallback_pending
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let service = TelemetryWriteModeService::new(db.clone()).with_live_link(live);
+
+        let error = service
+            .set_write_mode(7, CloudTelemetryWriteMode::Cloud, LINKED)
+            .await
+            .expect_err("a fallback is still owed");
+        assert!(
+            matches!(
+                error,
+                TelemetryWriteModeError::LocalFallbackPending { project_id: 7, .. }
+            ),
             "{error}"
         );
         drop(service);

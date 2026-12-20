@@ -534,6 +534,17 @@ pub enum MetricDrainError {
         source: temps_cloud_client::CloudError,
     },
 
+    #[error(
+        "Could not dead-letter {row_count} Temps Cloud metric outbox row(s) ({reason}); they \
+         stay queued, with the attempt this drain claimed given back: {source}"
+    )]
+    DeadLetter {
+        row_count: usize,
+        reason: &'static str,
+        #[source]
+        source: temps_cloud_client::TelemetryOutboxError,
+    },
+
     #[error("Temps Cloud rejected an insert into {target_table} ({row_count} row(s)): {source}")]
     Insert {
         target_table: String,
@@ -586,6 +597,7 @@ pub async fn drain_metric_outbox_batch(
         std::collections::BTreeMap::new();
     let mut project_of: std::collections::HashMap<i64, i32> = std::collections::HashMap::new();
     let mut dead_lettered_ids = Vec::new();
+    let claimed_ids: Vec<i64> = claimed.iter().map(|row| row.id).collect();
 
     for row in claimed {
         match serde_json::from_slice::<CloudMetricRow>(&row.row_bytes) {
@@ -608,12 +620,15 @@ pub async fn drain_metric_outbox_batch(
         }
     }
     if !dead_lettered_ids.is_empty() {
-        let _ = outbox
-            .dead_letter(
-                &dead_lettered_ids,
-                "outbox row could not be decoded as a metric point",
-            )
-            .await;
+        const UNDECODABLE: &str = "outbox row could not be decoded as a metric point";
+        if let Err(source) = outbox.dead_letter(&dead_lettered_ids, UNDECODABLE).await {
+            give_back_claim(outbox, &claimed_ids).await;
+            return Err(MetricDrainError::DeadLetter {
+                row_count: dead_lettered_ids.len(),
+                reason: UNDECODABLE,
+                source,
+            });
+        }
     }
 
     if by_table.is_empty() {
@@ -627,29 +642,39 @@ pub async fn drain_metric_outbox_batch(
     // read under one link generation: an enrollment or a disconnect between
     // the two moves it, and the batch is then left for the next attempt
     // rather than checked against one credential and sent with another.
+    //
+    // Every refusal before an insert is offered gives the claim's attempt
+    // back: nothing reached Cloud, so it is not a delivery failure, and
+    // counting it would dead-letter rows for the link's state rather than
+    // their own.
     let generation = link.mirror_generation();
-    let client = link
-        .clickhouse_insert_client()
-        .map_err(|source| MetricDrainError::Client { source })?;
-    let mut expected_refs: std::collections::HashMap<i32, String> =
-        std::collections::HashMap::new();
-    for project_id in project_of.values() {
-        if let std::collections::hash_map::Entry::Vacant(entry) = expected_refs.entry(*project_id) {
-            let project_ref = link
-                .pseudonymize_telemetry_id("project", &project_id.to_string())
-                .map_err(|source| MetricDrainError::Client { source })?;
-            entry.insert(project_ref);
+    let prepared = (|| {
+        let client = link.clickhouse_insert_client()?;
+        let mut expected_refs: std::collections::HashMap<i32, String> =
+            std::collections::HashMap::new();
+        for project_id in project_of.values() {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                expected_refs.entry(*project_id)
+            {
+                entry.insert(link.pseudonymize_telemetry_id("project", &project_id.to_string())?);
+            }
         }
-    }
-    if link.mirror_generation() != generation {
-        return Err(MetricDrainError::Client {
-            source: temps_cloud_client::CloudError::Rejected {
+        if link.mirror_generation() != generation {
+            return Err(temps_cloud_client::CloudError::Rejected {
                 detail: "the Temps Cloud link changed while a metric batch was being prepared; \
                          it is retried under the link as it is now"
                     .to_string(),
-            },
-        });
-    }
+            });
+        }
+        Ok((client, expected_refs))
+    })();
+    let (client, expected_refs) = match prepared {
+        Ok(prepared) => prepared,
+        Err(source) => {
+            give_back_claim(outbox, &claimed_ids).await;
+            return Err(MetricDrainError::Client { source });
+        }
+    };
 
     // A row's `project_ref` is the pseudonym of the credential it was queued
     // under. One from another credential was queued for a previous link (an
@@ -677,15 +702,19 @@ pub async fn drain_metric_outbox_batch(
             "Temps Cloud metric outbox rows were queued under a previous Cloud credential; \
              dead-lettering them rather than sending them under the current one"
         );
-        if let Err(error) = outbox
-            .dead_letter(
-                &stale_ids,
-                "queued under a previous Temps Cloud credential; never sent under the current one",
-            )
-            .await
-        {
-            // Left pending: the next attempt finds them stale again.
-            tracing::error!(%error, outbox_ids = ?stale_ids, "Could not dead-letter stale metric rows");
+        const STALE: &str =
+            "queued under a previous Temps Cloud credential; never sent under the current one";
+        if let Err(source) = outbox.dead_letter(&stale_ids, STALE).await {
+            // Nothing of this batch was offered yet: every row stays pending
+            // with its attempt back, and the next attempt finds the stale ones
+            // again. Reporting them settled would send the worker straight
+            // back to claim them, spending an attempt each time.
+            give_back_claim(outbox, &claimed_ids).await;
+            return Err(MetricDrainError::DeadLetter {
+                row_count: stale_ids.len(),
+                reason: STALE,
+                source,
+            });
         }
         dead_lettered_ids.extend(stale_ids);
     }
@@ -727,6 +756,25 @@ pub async fn drain_metric_outbox_batch(
         delivered_ids,
         dead_lettered_ids,
     })
+}
+
+/// Return a claim's attempt for rows this drain never offered to Cloud.
+///
+/// Only rows still pending are touched, so passing the whole claim after some
+/// rows were settled is safe. A failure is logged, not returned: the drain is
+/// already failing for the reason it reports, and the rows stay queued either
+/// way, only with the attempt spent.
+async fn give_back_claim(outbox: &temps_cloud_client::TelemetryOutbox, ids: &[i64]) {
+    if let Err(error) = outbox.release_claim(ids).await {
+        tracing::error!(
+            rows = ids.len(),
+            first_id = ids.first().copied(),
+            last_id = ids.last().copied(),
+            %error,
+            "Could not give back the attempt of Temps Cloud metric outbox rows that were never \
+             offered to Cloud; they stay queued with the attempt spent"
+        );
+    }
 }
 
 /// How long the worker sleeps after an empty claim, matching
@@ -904,6 +952,29 @@ mod tests {
         row
     }
 
+    /// What `settle`'s `UPDATE … RETURNING payload_bytes` gives back for one row.
+    fn settled_row() -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
+        std::collections::BTreeMap::from([("payload_bytes", 64_i32.into())])
+    }
+
+    /// A link enrolled under `current-token`, with telemetry export on.
+    fn linked_metric_link(directory: &tempfile::TempDir) -> temps_cloud_client::CloudLink {
+        let state_path = directory.path().join("cloud-link/state.json");
+        let mut state = temps_cloud_client::EnrollmentState::new("https://cloud.test/");
+        state.token = Some("current-token".to_string());
+        state.tenant_id = Some(uuid::Uuid::new_v4());
+        state.save(&state_path).expect("persist enrollment state");
+        let link = temps_cloud_client::CloudLink::load(directory.path().to_path_buf(), "test");
+        link.set_feature_switches(temps_cloud_client::CloudFeatureSwitches {
+            telemetry: true,
+            backups: false,
+            notifications: false,
+            console_access: false,
+        })
+        .expect("enable telemetry export");
+        link
+    }
+
     fn sample_metric_row() -> CloudMetricRow {
         CloudMetricRow {
             project_ref: "proj_ref_abc".to_string(),
@@ -929,19 +1000,9 @@ mod tests {
                     "otel_metrics",
                     b"not valid json".to_vec(),
                 )]])
-                // The `dead_letter` call issues two UPDATE statements
-                // (`settle`'s state + settled_at, matching `SpanOutbox`'s
-                // shape); MockDatabase only needs exec results for these.
-                .append_exec_results(vec![
-                    sea_orm::MockExecResult {
-                        last_insert_id: 0,
-                        rows_affected: 1,
-                    },
-                    sea_orm::MockExecResult {
-                        last_insert_id: 0,
-                        rows_affected: 1,
-                    },
-                ])
+                // `dead_letter` settles with one `UPDATE … RETURNING
+                // payload_bytes` query.
+                .append_query_results(vec![vec![settled_row()]])
                 .into_connection(),
         );
         let outbox = temps_cloud_client::TelemetryOutbox::new(
@@ -966,19 +1027,7 @@ mod tests {
         // another organization). A metric row queued before carries the old
         // credential's pseudonym; it is never inserted under the new one.
         let directory = tempfile::tempdir().expect("temp dir");
-        let state_path = directory.path().join("cloud-link/state.json");
-        let mut state = temps_cloud_client::EnrollmentState::new("https://cloud.test/");
-        state.token = Some("current-token".to_string());
-        state.tenant_id = Some(uuid::Uuid::new_v4());
-        state.save(&state_path).expect("persist enrollment state");
-        let link = temps_cloud_client::CloudLink::load(directory.path().to_path_buf(), "test");
-        link.set_feature_switches(temps_cloud_client::CloudFeatureSwitches {
-            telemetry: true,
-            backups: false,
-            notifications: false,
-            console_access: false,
-        })
-        .expect("enable telemetry export");
+        let link = linked_metric_link(&directory);
         let current_ref = link
             .pseudonymize_telemetry_id("project", "9")
             .expect("a linked link pseudonymizes");
@@ -996,16 +1045,7 @@ mod tests {
                     "otel_metrics",
                     serde_json::to_vec(&stale).expect("serialize test row"),
                 )]])
-                .append_exec_results(vec![
-                    sea_orm::MockExecResult {
-                        last_insert_id: 0,
-                        rows_affected: 1,
-                    },
-                    sea_orm::MockExecResult {
-                        last_insert_id: 0,
-                        rows_affected: 1,
-                    },
-                ])
+                .append_query_results(vec![vec![settled_row()]])
                 .into_connection(),
         );
         let outbox = temps_cloud_client::TelemetryOutbox::new(
@@ -1022,6 +1062,67 @@ mod tests {
 
         assert_eq!(outcome.dead_lettered_ids, vec![3]);
         assert!(outcome.delivered_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_rows_that_cannot_be_dead_lettered_stay_queued_with_their_attempt_given_back() {
+        // The dead-letter of a row queued under a previous credential fails.
+        // Before, the failure was logged and the row still reported as
+        // dead-lettered: the worker took that as progress, claimed it again at
+        // once, and spent every attempt until the row could no longer be
+        // claimed, though it was never offered to Cloud. Now the drain fails,
+        // the claim's attempt is given back, and nothing is inserted.
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = linked_metric_link(&directory);
+        let stale = CloudMetricRow {
+            project_ref: "pseudonym-of-a-previous-credential".to_string(),
+            ..sample_metric_row()
+        };
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![metric_outbox_claim_row(
+                    3,
+                    9,
+                    "otel_metrics",
+                    serde_json::to_vec(&stale).expect("serialize test row"),
+                )]])
+                .append_query_errors(vec![sea_orm::DbErr::Custom(
+                    "the database refused the update".to_string(),
+                )])
+                .append_exec_results(vec![sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let outbox = temps_cloud_client::TelemetryOutbox::new(
+            db.clone(),
+            temps_entities::cloud_telemetry_outbox::CloudTelemetryOutboxEntityType::Metric,
+            1_000_000,
+        );
+
+        let error = drain_metric_outbox_batch(&link, &outbox, 10)
+            .await
+            .expect_err("a dead-letter that failed is not progress");
+
+        assert!(
+            matches!(error, MetricDrainError::DeadLetter { row_count: 1, .. }),
+            "{error:?}"
+        );
+        drop(outbox);
+        let log = Arc::try_unwrap(db)
+            .expect("the only handle")
+            .into_transaction_log();
+        assert_eq!(
+            log.len(),
+            3,
+            "claim, dead-letter, give the attempt back: {log:?}"
+        );
+        let release = format!("{:?}", log[2]);
+        assert!(
+            release.contains("attempts = GREATEST(attempts - 1, 0)"),
+            "{release}"
+        );
     }
 
     #[tokio::test]
