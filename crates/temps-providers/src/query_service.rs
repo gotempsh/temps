@@ -445,6 +445,16 @@ impl QueryService {
             }
         }
 
+        // The browser connects with the service's credentials (or ones
+        // derived from them): only to its own running container, at the port
+        // it publishes now (#2555 review).
+        if !host_from_node {
+            self.external_service_manager
+                .verify_local_endpoint(&placement, service.service_type, &service.parameters)
+                .await
+                .map_err(|e| DataError::ConnectionFailed(e.to_string()))?;
+        }
+
         // Create connection based on service type
         let connection: Arc<dyn DataSource> = match service.service_type {
             crate::externalsvc::ServiceType::Mariadb => {

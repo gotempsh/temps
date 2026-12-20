@@ -428,36 +428,22 @@ pub enum ServiceHealthProbeError {
 }
 
 impl OwnedContainerTargetError {
-    fn into_engine_error(self, service: &str) -> EngineError {
+    pub(crate) fn into_engine_error(self, service: &str) -> EngineError {
         match self {
-            Self::ContainerNotFound => EngineError::not_found(service, self.to_string()),
-            Self::InvalidPort | Self::Inspection { .. } | Self::PortMismatch { .. } => {
-                EngineError::failed(service, self.to_string())
-            }
+            Self::InvalidPort => EngineError::failed(service, self.to_string()),
+            Self::Endpoint(error) => error,
         }
     }
 }
 
 #[derive(Debug, thiserror::Error)]
-enum OwnedContainerTargetError {
+pub(crate) enum OwnedContainerTargetError {
     #[error("managed service port is missing or is not a valid TCP port")]
     InvalidPort,
-    #[error("managed service container was not found on the owning node")]
-    ContainerNotFound,
-    #[error("failed to inspect managed service container '{container}': {source}")]
-    Inspection {
-        container: String,
-        #[source]
-        source: bollard::errors::Error,
-    },
-    #[error(
-        "stored port {stored_port} does not match container '{container}' published port for {internal_port}/tcp"
-    )]
-    PortMismatch {
-        container: String,
-        internal_port: String,
-        stored_port: u16,
-    },
+    /// The service's own container is not running, or does not publish the
+    /// stored port right now ([`verified_endpoint`]).
+    #[error(transparent)]
+    Endpoint(EngineError),
 }
 
 /// Run a provider-authenticated health probe against a service owned by the
@@ -1143,6 +1129,20 @@ async fn validate_owned_container_port(
     instance: &dyn ExternalService,
     docker: &bollard::Docker,
 ) -> std::result::Result<(), OwnedContainerTargetError> {
+    verified_service_endpoint(config, instance, docker).await
+}
+
+/// The check every credentialed connection to a managed service makes first,
+/// on a worker and on the control plane alike: the service's own container
+/// (the recorded `container_name`, else the engine's names for it) is
+/// running and publishes the engine's port on the host port `config` is
+/// stored with, right now ([`verified_endpoint`]). Anything it cannot
+/// confirm is an error, and nothing is connected to (#2555 review).
+pub(crate) async fn verified_service_endpoint(
+    config: &ServiceConfig,
+    instance: &dyn ExternalService,
+    docker: &bollard::Docker,
+) -> std::result::Result<(), OwnedContainerTargetError> {
     let stored_port = config
         .parameters
         .get("port")
@@ -1170,50 +1170,16 @@ async fn validate_owned_container_port(
         }
     }
 
-    let mut inspected = None;
-    for candidate in candidates {
-        match docker
-            .inspect_container(
-                &candidate,
-                None::<bollard::query_parameters::InspectContainerOptions>,
-            )
-            .await
-        {
-            Ok(container) => {
-                inspected = Some((candidate, container));
-                break;
-            }
-            Err(error) if is_container_not_found(&error) => {}
-            Err(source) => {
-                return Err(OwnedContainerTargetError::Inspection {
-                    container: candidate,
-                    source,
-                })
-            }
-        }
-    }
-    let (container_name, container) =
-        inspected.ok_or(OwnedContainerTargetError::ContainerNotFound)?;
-    let internal_port = instance.get_docker_internal_port();
-    let key = format!("{internal_port}/tcp");
-    let matches_published_port = container
-        .network_settings
-        .and_then(|settings| settings.ports)
-        .and_then(|ports| ports.get(&key).cloned())
-        .flatten()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|binding| binding.host_port.as_deref())
-        .filter_map(|port| port.parse::<u16>().ok())
-        .any(|port| port == stored_port);
-    if !matches_published_port {
-        return Err(OwnedContainerTargetError::PortMismatch {
-            container: container_name,
-            internal_port,
-            stored_port,
-        });
-    }
-    Ok(())
+    verified_endpoint(
+        docker,
+        &config.name,
+        &candidates,
+        &instance.get_docker_internal_port(),
+        stored_port,
+    )
+    .await
+    .map(|_| ())
+    .map_err(OwnedContainerTargetError::Endpoint)
 }
 
 #[cfg(test)]
@@ -1297,5 +1263,141 @@ mod revoke_runtime_environment_tests {
             error,
             RuntimeProvisioningError::UnsafeTarget { .. }
         ));
+    }
+}
+
+#[cfg(test)]
+mod verified_endpoint_tests {
+    use super::*;
+
+    /// Something else listening on the port a service is stored with: it
+    /// must never be connected to.
+    pub(crate) async fn stranger() -> (tokio::net::TcpListener, u16) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind a loopback port");
+        let port = listener.local_addr().expect("local address").port();
+        (listener, port)
+    }
+
+    pub(crate) async fn assert_never_contacted(listener: &tokio::net::TcpListener) {
+        let contacted =
+            tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept()).await;
+        assert!(contacted.is_err(), "the port was connected to");
+    }
+
+    /// The service's container `name`, created for `stored` host port 5432
+    /// but publishing `published` now (nothing when stopped).
+    pub(crate) fn container(
+        fake: &temps_docker_capture::FakeDocker,
+        name: &str,
+        running: bool,
+        configured: u16,
+        published: Option<u16>,
+    ) {
+        let published: Vec<_> = published
+            .map(|port| serde_json::json!({ "HostIp": "127.0.0.1", "HostPort": port.to_string() }))
+            .into_iter()
+            .collect();
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            &format!("/containers/{name}/json"),
+            200,
+            serde_json::json!({
+                "Id": name,
+                "Name": format!("/{name}"),
+                "State": { "Running": running, "Status": if running { "running" } else { "exited" } },
+                "HostConfig": {
+                    "PortBindings": {
+                        "5432/tcp": [{ "HostIp": "127.0.0.1", "HostPort": configured.to_string() }]
+                    }
+                },
+                "NetworkSettings": { "Ports": { "5432/tcp": published } },
+            }),
+        );
+    }
+
+    fn postgres_config(port: u16) -> ServiceConfig {
+        ServiceConfig {
+            name: "orders".to_string(),
+            service_type: ServiceType::Postgres,
+            version: None,
+            parameters: serde_json::json!({
+                "host": "localhost",
+                "port": port.to_string(),
+                "database": "postgres",
+                "username": "postgres",
+                "password": "service-admin-password",
+            }),
+        }
+    }
+
+    /// Review of #2555: a project login was provisioned by authenticating as
+    /// the service's administrator at the stored port, before anything
+    /// checked whose port that was. A stopped container still carries its
+    /// configured binding, and was taken for the owner of the port.
+    #[tokio::test]
+    async fn a_project_login_is_never_provisioned_at_a_port_the_container_does_not_publish() {
+        for (running, published) in [(false, None), (true, Some(5433))] {
+            let (listener, port) = stranger().await;
+            let fake = temps_docker_capture::FakeDocker::start()
+                .await
+                .expect("start the fake Docker API");
+            container(&fake, "postgres-orders", running, port, published);
+
+            let result = provision_runtime_environment(
+                "orders".to_string(),
+                ServiceType::Postgres,
+                postgres_config(port),
+                "shop",
+                "production",
+                Arc::new(fake.docker()),
+                None,
+                Some(temps_service_protocol::RuntimePostgresLogin {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    password: "project-password".to_string(),
+                    adopt_existing: false,
+                }),
+            )
+            .await;
+            let Err(RuntimeProvisioningError::Provider(EngineError::EndpointNotVerified {
+                reason,
+                ..
+            })) = &result
+            else {
+                panic!("expected EndpointNotVerified, got {result:?}");
+            };
+            let expected = if running {
+                "publishes it on host port 5433"
+            } else {
+                "not running"
+            };
+            assert!(reason.contains(expected), "{reason}");
+            assert_never_contacted(&listener).await;
+        }
+    }
+
+    /// The same check on a worker's health probe: a stopped container's
+    /// configured binding is no proof the port is its own.
+    #[tokio::test]
+    async fn a_health_probe_never_authenticates_at_a_stopped_containers_port() {
+        let (listener, port) = stranger().await;
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        container(&fake, "postgres-orders", false, port, None);
+
+        let result =
+            probe_service_health(postgres_config(port), Arc::new(fake.docker()), None).await;
+        assert!(
+            matches!(
+                &result,
+                Err(ServiceHealthProbeError::Configuration(
+                    EngineError::EndpointNotVerified { .. }
+                ))
+            ),
+            "{result:?}"
+        );
+        assert_never_contacted(&listener).await;
     }
 }

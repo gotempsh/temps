@@ -802,6 +802,7 @@ echo '[restore] complete'"#;
                         &container_name,
                         &drift,
                         &[(MINIO_API_CONTAINER_PORT, &config.port)],
+                        Some(&drift),
                     )
                     .await;
                 }
@@ -832,6 +833,7 @@ echo '[restore] complete'"#;
                     &container_name,
                     &format!("its image is {existing_image}, not {}", config.docker_image),
                     &[(MINIO_API_CONTAINER_PORT, &config.port)],
+                    None,
                 )
                 .await;
             }
@@ -1411,6 +1413,10 @@ pub fn minio_volume_names(name: &str) -> [String; 1] {
 impl ExternalService for S3Service {
     fn validate_config(&self, service_config: &ServiceConfig) -> Result<()> {
         self.get_s3_config(service_config.clone()).map(|_| ())
+    }
+
+    fn effective_image(&self, requested: &str) -> String {
+        normalize_minio_registry(requested.to_string())
     }
 
     fn recreate_plan(

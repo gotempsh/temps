@@ -1207,6 +1207,7 @@ impl MariaDbService {
                         &container_name,
                         &drift,
                         &mariadb_desired_ports(config),
+                        port_drift.as_deref(),
                     )
                     .await;
                 }
@@ -1222,6 +1223,7 @@ impl MariaDbService {
                         &container_name,
                         &format!("its image is {existing_image}, not {}", config.docker_image),
                         &mariadb_desired_ports(config),
+                        None,
                     )
                     .await;
                 }

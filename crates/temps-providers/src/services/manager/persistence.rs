@@ -14,6 +14,26 @@ use sea_orm::{
 use std::collections::HashMap;
 use temps_entities::{external_services, service_members};
 
+/// `value`, sent as a service's new `docker_image`, as the image it names: a
+/// non-empty string, for every engine. Anything else (`null`, a number, a
+/// blank string, an object) is a 400 before anything is saved, pulled or
+/// stopped (#2555 review).
+pub(super) fn docker_image_value(
+    service_id: i32,
+    value: &serde_json::Value,
+) -> Result<&str, ExternalServiceError> {
+    match value {
+        serde_json::Value::String(image) if !image.trim().is_empty() => Ok(image),
+        other => Err(ExternalServiceError::ParameterValidationFailed {
+            service_id,
+            reason: format!(
+                "docker_image must be a non-empty string naming an image (for example \
+                 \"redis:8\"), not {other}; nothing was saved and the service was not stopped"
+            ),
+        }),
+    }
+}
+
 impl ExternalServiceManager {
     /// A service's parameters as the encrypted JSON its `config` column
     /// stores.
@@ -54,19 +74,10 @@ impl ExternalServiceManager {
         service: &external_services::Model,
         parameters: &HashMap<String, serde_json::Value>,
     ) -> Result<(), ExternalServiceError> {
-        let image = match parameters.get("docker_image") {
-            None | Some(serde_json::Value::Null) => return Ok(()),
-            Some(serde_json::Value::String(image)) if !image.trim().is_empty() => image,
-            Some(other) => {
-                return Err(ExternalServiceError::ParameterValidationFailed {
-                    service_id: service.id,
-                    reason: format!(
-                        "docker_image must be a non-empty string naming an image (for example \
-                         \"redis:8\"), not {other}; nothing was saved and the service was not stopped"
-                    ),
-                })
-            }
+        let Some(value) = parameters.get("docker_image") else {
+            return Ok(());
         };
+        let image = docker_image_value(service.id, value)?;
         if service.node_id.is_some() || service.topology == "cluster" {
             return Ok(());
         }
@@ -897,6 +908,7 @@ mod tests {
         };
         for service in [&postgres, &remote] {
             for malformed in [
+                serde_json::json!(null),
                 serde_json::json!(8),
                 serde_json::json!(""),
                 serde_json::json!("  "),

@@ -488,6 +488,13 @@ impl ExternalServiceManager {
                 });
         }
 
+        // Provisioning connects as the service's administrator: only to its
+        // own running container, at the port it publishes now. A stopped
+        // service, or one whose edited port was not applied, is refused
+        // before anything is sent (#2555 review).
+        self.verify_local_endpoint(&service, service_type, &service_config.parameters)
+            .await?;
+
         if let Some((login, adopt_existing)) = project_login {
             let postgres = crate::externalsvc::postgres::PostgresService::new(
                 service.name.clone(),
@@ -617,6 +624,19 @@ impl ExternalServiceManager {
             }
         };
         let parameters = self.get_service_parameters(service_id_val).await?;
+        // The engine creates the sandbox's access with the service's
+        // administrator credentials (#2555 review).
+        if let Ok(service_type) = ServiceType::from_str(&service.service_type) {
+            let value = serde_json::to_value(&parameters).map_err(|e| {
+                ExternalServiceError::InternalError {
+                    reason: format!(
+                        "Failed to serialize parameters of service {service_id_val}: {e}"
+                    ),
+                }
+            })?;
+            self.verify_local_endpoint(&service, service_type, &value)
+                .await?;
+        }
         engine
             .issue(
                 self,

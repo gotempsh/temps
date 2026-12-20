@@ -259,6 +259,7 @@ impl PostgresService {
                         &container_name,
                         &drift,
                         &postgres_desired_ports(config),
+                        Some(&drift),
                     )
                     .await;
                 }
@@ -295,6 +296,7 @@ impl PostgresService {
                     &container_name,
                     &format!("its image is {existing_image}, not {}", config.docker_image),
                     &postgres_desired_ports(config),
+                    None,
                 )
                 .await;
             }

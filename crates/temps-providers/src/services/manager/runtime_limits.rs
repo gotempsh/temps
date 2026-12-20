@@ -617,8 +617,9 @@ impl ExternalServiceManager {
     /// not, the caller starts the container as usual.
     ///
     /// Nothing is done for an imported container (its mounts are not Temps'
-    /// to recreate), one on a worker or of a cluster, a size never set, or a
-    /// container that does not exist (it is created with the stored size). A
+    /// to recreate), one on a worker or of a cluster, or a container that does
+    /// not exist (it is created with the stored size). An unset size is
+    /// Docker's default. A
     /// refusal leaves the container untouched, so the start goes on with the
     /// old size and the reason is logged; any other recreate failure ends the
     /// start with the guard's account.
@@ -634,13 +635,12 @@ impl ExternalServiceManager {
         {
             return Ok(false);
         }
+        // An unset size is Docker's default: a size cleared while the service
+        // was not running is undone too.
         let desired = crate::externalsvc::ServiceResourceLimits::from_parameters(
             &serde_json::json!({ "resources": parameters.get("resources") }),
         )
         .shm_size_mb;
-        if desired.is_none() {
-            return Ok(false);
-        }
         let docker = self.docker.require()?;
         let live = match docker
             .inspect_container(
@@ -1145,15 +1145,20 @@ fn shm_saved_for_next_start(service: &external_services::Model) -> String {
     )
 }
 
+/// The /dev/shm size Docker gives a container created without one.
+const DOCKER_DEFAULT_SHM_BYTES: i64 = 64 * 1024 * 1024;
+
 /// Whether a container created with `live_bytes` of /dev/shm (Docker's
 /// `HostConfig.shm_size`, `None` or 0 when unknown) differs from the
-/// `desired_mb` the service's stored limits ask for. An unset size never
-/// differs: Docker keeps whatever it chose.
+/// `desired_mb` the service's stored limits ask for. An unset size is
+/// Docker's default, so a size that was cleared while the service was not
+/// running is undone on its next start (#2555 review). An unknown live size
+/// never differs.
 pub(super) fn shm_differs(desired_mb: Option<i64>, live_bytes: Option<i64>) -> bool {
-    match (desired_mb, live_bytes) {
-        (Some(mb), Some(live)) if live > 0 => mb.saturating_mul(1024 * 1024) != live,
-        _ => false,
-    }
+    let desired = desired_mb.map_or(DOCKER_DEFAULT_SHM_BYTES, |mb| {
+        mb.saturating_mul(1024 * 1024)
+    });
+    matches!(live_bytes, Some(live) if live > 0 && live != desired)
 }
 
 /// The error of a guarded recreate of `service`'s container (a shared-memory
@@ -1958,7 +1963,11 @@ mod tests {
         assert!(!shm_differs(Some(64), Some(mib(64))));
         assert!(
             !shm_differs(None, Some(mib(64))),
-            "an unset size never differs"
+            "an unset size is Docker's default"
+        );
+        assert!(
+            shm_differs(None, Some(mib(256))),
+            "a size cleared while stopped is undone on the next start"
         );
         assert!(
             !shm_differs(Some(256), Some(0)),
@@ -2008,7 +2017,6 @@ mod tests {
         let mut cluster = service.clone();
         cluster.topology = "cluster".to_string();
         for (service, parameters) in [
-            (&service, params(serde_json::json!({}))),
             (&service, imported),
             (&remote, sized.clone()),
             (&cluster, sized.clone()),
@@ -2030,14 +2038,25 @@ mod tests {
             assert!(!recreated, "{container}");
         }
 
-        // Another size: the recreate runs.
-        let applying = manager
-            .apply_saved_shm_before_start(&service, &sized, "redis-other", &held)
-            .await;
-        assert!(
-            matches!(applying, Err(ExternalServiceError::DatabaseError { .. })),
-            "the recreate reads the stored configuration: {applying:?}"
-        );
+        // No size stored, and the container has Docker's default.
+        let cleared = params(serde_json::json!({}));
+        let recreated = manager
+            .apply_saved_shm_before_start(&service, &cleared, "redis-other", &held)
+            .await
+            .expect("Docker's default is what an unset size asks for");
+        assert!(!recreated);
+
+        // Another size, or a size cleared while the service was stopped:
+        // the recreate runs.
+        for (parameters, container) in [(&sized, "redis-other"), (&cleared, "redis-same")] {
+            let applying = manager
+                .apply_saved_shm_before_start(&service, parameters, container, &held)
+                .await;
+            assert!(
+                matches!(applying, Err(ExternalServiceError::DatabaseError { .. })),
+                "the recreate of {container} reads the stored configuration: {applying:?}"
+            );
+        }
         assert_no_container_changed(&fake);
     }
 

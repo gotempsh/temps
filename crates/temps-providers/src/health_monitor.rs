@@ -1448,6 +1448,22 @@ impl ExternalServiceHealthMonitor {
             }
         };
 
+        // Only at its own running container's published port (#2555 review).
+        if let Err(e) = self
+            .manager
+            .verify_local_endpoint(
+                service,
+                service_config.service_type,
+                &service_config.parameters,
+            )
+            .await
+        {
+            debug!(
+                "WAL probe skipped for service {} ({}): {}",
+                service.id, service.name, e
+            );
+            return None;
+        }
         let conn_str = postgres_wal_health::build_conn_str(&service_config.parameters)?;
         postgres_wal_health::probe_wal_health(&conn_str).await
     }

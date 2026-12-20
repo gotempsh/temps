@@ -3349,7 +3349,30 @@ async fn an_image_change_the_container_does_not_run_is_not_recorded() {
         serde_json::json!({
             "Id": "orders",
             "Name": "/postgres-orders",
-            "Config": { "Image": "gotempsh/postgres-walg:18-bookworm" }
+            "Config": { "Image": "gotempsh/postgres-walg:18-bookworm" },
+            "State": { "Running": true, "Status": "running" }
+        }),
+    );
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/containers/postgres-exited/json",
+        200,
+        serde_json::json!({
+            "Id": "exited",
+            "Name": "/postgres-exited",
+            "Config": { "Image": "gotempsh/postgres-walg:18-bookworm" },
+            "State": { "Running": false, "Status": "exited" }
+        }),
+    );
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/containers/minio-files/json",
+        200,
+        serde_json::json!({
+            "Id": "files",
+            "Name": "/minio-files",
+            "Config": { "Image": "quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z" },
+            "State": { "Running": true, "Status": "running" }
         }),
     );
     fake.respond(
@@ -3375,6 +3398,7 @@ async fn an_image_change_the_container_does_not_run_is_not_recorded() {
             "orders",
             "postgres-orders",
             "gotempsh/pgvector-walg:pg18",
+            true,
         )
         .await
         .expect_err("the container still runs the previous image");
@@ -3397,9 +3421,63 @@ async fn an_image_change_the_container_does_not_run_is_not_recorded() {
             "orders",
             "postgres-orders",
             "gotempsh/postgres-walg:18-bookworm",
+            true,
         )
         .await
         .expect("the container runs the new image");
+
+    // An exited container does not run it: a service that was running is
+    // not recorded as upgraded, and never published as running. One that was
+    // stopped is upgraded as stopped (#2555 review).
+    let exited = manager
+        .ensure_container_runs_image(
+            7,
+            "orders",
+            "postgres-exited",
+            "gotempsh/postgres-walg:18-bookworm",
+            true,
+        )
+        .await
+        .expect_err("an exited container does not run the new image");
+    assert!(exited.to_string().contains("is not running"), "{exited}");
+    manager
+        .ensure_container_runs_image(
+            7,
+            "orders",
+            "postgres-exited",
+            "gotempsh/postgres-walg:18-bookworm",
+            false,
+        )
+        .await
+        .expect("a stopped service's container is replaced, not started");
+
+    // MinIO creates its container from the quay.io spelling of a former
+    // Docker Hub default: compared as the engine spells it (#2555 review).
+    let minio = crate::externalsvc::s3::S3Service::new(
+        "files".to_string(),
+        Arc::new(fake.docker()),
+        Arc::new(temps_core::EncryptionService::new_from_password(
+            "image-change-check-test",
+        )),
+    );
+    let requested = "minio/minio:RELEASE.2025-09-07T16-13-09Z";
+    manager
+        .ensure_container_runs_image(
+            7,
+            "files",
+            "minio-files",
+            &crate::externalsvc::ExternalService::effective_image(&minio, requested),
+            true,
+        )
+        .await
+        .expect("the container runs the image the engine made of the request");
+    assert!(
+        manager
+            .ensure_container_runs_image(7, "files", "minio-files", requested, true)
+            .await
+            .is_err(),
+        "the literal reference is not what the container reports"
+    );
 
     let missing = manager
         .ensure_container_runs_image(
@@ -3407,10 +3485,250 @@ async fn an_image_change_the_container_does_not_run_is_not_recorded() {
             "orders",
             "postgres-gone",
             "gotempsh/postgres-walg:18-bookworm",
+            true,
         )
         .await
         .expect_err("a container that cannot be inspected does not run it");
     assert!(missing
         .to_string()
         .contains("nothing that could be inspected"));
+}
+
+/// The rows saving a service's configuration reads: the service (its
+/// parameters, then the row to update), the row locked, and the row the
+/// update returns. One `SET LOCAL lock_timeout` statement.
+fn config_save_db(service: &external_services::Model) -> sea_orm::MockDatabase {
+    sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+        .append_query_results([
+            vec![service.clone()],
+            vec![service.clone()],
+            vec![service.clone()],
+            vec![service.clone()],
+            vec![service.clone()],
+            vec![service.clone()],
+        ])
+        .append_exec_results([sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 0,
+        }])
+}
+
+fn port_not_applied() -> ExternalServiceError {
+    ExternalServiceError::Engine {
+        service_id: Some(7),
+        source: Box::new(EngineError::HostPortNotApplied {
+            service: "postgres-test".to_string(),
+            container: "postgres-postgres-test".to_string(),
+            ports: "host port for 5432/tcp is 5432, not 5599".to_string(),
+            reason: crate::externalsvc::NOT_APPLIED_REFUSED.to_string(),
+        }),
+    }
+}
+
+fn reason_of(error: &ExternalServiceError) -> String {
+    match error {
+        ExternalServiceError::Engine { source, .. } => match source.as_ref() {
+            EngineError::HostPortNotApplied { reason, .. } => reason.clone(),
+            other => panic!("expected HostPortNotApplied, got {other:?}"),
+        },
+        other => panic!("expected an engine error, got {other:?}"),
+    }
+}
+
+/// Review of #2555: an edited host port that was not applied stayed stored,
+/// so the health monitor, deployments and project logins connected with
+/// the service's credentials to the edited port. It is set back to the
+/// previous one; the update's other changes stay saved.
+#[test]
+fn only_the_unapplied_ports_are_set_back() {
+    let before: HashMap<String, JsonValue> = serde_json::from_value(serde_json::json!({
+        "port": "5432",
+        "password": "old",
+    }))
+    .unwrap();
+    let current: HashMap<String, JsonValue> = serde_json::from_value(serde_json::json!({
+        "port": "5599",
+        "console_port": "9101",
+        "password": "new",
+    }))
+    .unwrap();
+
+    let restored =
+        crate::parameter_strategies::ports_set_back(&before, &current).expect("the ports differ");
+    assert_eq!(restored["port"], "5432");
+    assert!(
+        !restored.contains_key("console_port"),
+        "a port added by the edit is removed again"
+    );
+    assert_eq!(restored["password"], "new", "other changes stay saved");
+    assert_eq!(
+        crate::parameter_strategies::ports_set_back(&before, &before),
+        None,
+        "nothing to set back"
+    );
+}
+
+#[tokio::test]
+async fn an_unapplied_port_edit_stores_the_previous_port_again() {
+    let service = encrypted_service_model(7, serde_json::json!({ "port": "5599" }));
+    let stored: HashMap<String, JsonValue> =
+        serde_json::from_value(serde_json::json!({ "port": "5432" })).unwrap();
+
+    let manager =
+        control_plane_manager_with_db(Arc::new(config_save_db(&service).into_connection()));
+    let error = manager
+        .set_unapplied_ports_back(7, &stored, port_not_applied())
+        .await;
+    let reason = reason_of(&error);
+    assert!(
+        reason.contains(crate::externalsvc::NOT_APPLIED_PORT_SET_BACK),
+        "{reason}"
+    );
+    let summary = error
+        .saved_but_not_applied_summary()
+        .expect("audited as not applied");
+    assert!(
+        summary.contains("previous port is stored again"),
+        "{summary}"
+    );
+
+    // Storing it again failed: the error says the edited port is still
+    // stored, instead of claiming it was set back.
+    let manager = control_plane_manager_with_db(Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+    ));
+    let error = manager
+        .set_unapplied_ports_back(7, &stored, port_not_applied())
+        .await;
+    assert!(
+        reason_of(&error).contains(crate::externalsvc::NOT_APPLIED_PORT_NOT_SET_BACK),
+        "{error}"
+    );
+
+    // Any other failure is returned as is, and nothing is read or saved.
+    let error = manager
+        .set_unapplied_ports_back(
+            7,
+            &stored,
+            ExternalServiceError::InternalError {
+                reason: "the daemon went away".to_string(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(&error, ExternalServiceError::InternalError { reason } if reason == "the daemon went away"),
+        "{error:?}"
+    );
+}
+
+/// Review of #2555: an upgrade of a PostgreSQL cluster went to the
+/// standalone engine, which found no container under the service's name and
+/// created an empty server.
+#[tokio::test]
+async fn an_upgrade_of_a_cluster_is_refused_before_any_engine_runs() {
+    let mut cluster = encrypted_service_model(7, serde_json::json!({ "port": "5432" }));
+    cluster.topology = "cluster".to_string();
+    let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+        .append_query_results([Vec::<temps_entities::postgres_major_upgrades::Model>::new()])
+        .append_query_results([vec![cluster.clone()]]);
+    let manager = control_plane_manager_with_db(Arc::new(db.into_connection()));
+
+    let error = manager
+        .upgrade_service(7, "gotempsh/postgres-walg:18-bookworm".to_string())
+        .await
+        .expect_err("a cluster is not one standalone container");
+    match error {
+        ExternalServiceError::UpgradeRejected { id, reason } => {
+            assert_eq!(id, 7);
+            assert!(reason.contains("cluster"), "{reason}");
+            assert!(reason.contains("Nothing was changed"), "{reason}");
+        }
+        other => panic!("expected UpgradeRejected, got {other:?}"),
+    }
+
+    let mut standalone = cluster;
+    standalone.topology = "standalone".to_string();
+    assert_eq!(non_standalone_upgrade_refusal(&standalone), None);
+}
+
+/// Review of #2555: an upgrade replaced the container and saved the image,
+/// but never attached the replacement to the overlay or published its new
+/// address, and it published a stopped service as running. A stopped
+/// service is upgraded as stopped, and the replacement is published.
+#[tokio::test]
+async fn an_upgraded_container_is_published_again_and_a_stopped_one_stays_stopped() {
+    let fake = temps_docker_capture::FakeDocker::start()
+        .await
+        .expect("start the fake Docker API");
+    // The engine's replacement, which it started.
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/containers/postgres-postgres-test/json",
+        200,
+        serde_json::json!({
+            "Id": "replacement",
+            "Name": "/postgres-postgres-test",
+            "Config": { "Image": "gotempsh/postgres-walg:18-bookworm" },
+            "State": { "Running": true, "Status": "running" }
+        }),
+    );
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/containers/json",
+        200,
+        serde_json::json!([{
+            "Id": "replacement",
+            "Names": ["/postgres-postgres-test"],
+            "Image": "gotempsh/postgres-walg:18-bookworm",
+            "State": "running"
+        }]),
+    );
+    let mut service = encrypted_service_model(7, serde_json::json!({ "port": "5432" }));
+    service.status = "stopped".to_string();
+    let db = Arc::new(config_save_db(&service).into_connection());
+    let manager = ExternalServiceManager::new(
+        db.clone(),
+        Arc::new(temps_core::EncryptionService::new_from_password(
+            "service-parameter-reveal-test",
+        )),
+        Arc::new(fake.docker()),
+        Arc::new(temps_dns::DnsRegistry::new(db)),
+    );
+    let instance = crate::externalsvc::postgres::PostgresService::new(
+        service.name.clone(),
+        Arc::new(fake.docker()),
+    );
+    let parameters: HashMap<String, JsonValue> = serde_json::from_value(serde_json::json!({
+        "port": "5432",
+        "docker_image": "gotempsh/postgres-walg:18-bookworm",
+    }))
+    .unwrap();
+    assert_eq!(
+        crate::externalsvc::ExternalService::get_docker_container_name(&instance),
+        "postgres-postgres-test"
+    );
+
+    manager
+        .finish_image_upgrade(
+            &service,
+            &instance,
+            "gotempsh/postgres-walg:18-bookworm",
+            &parameters,
+            true,
+        )
+        .await
+        .expect("the container runs the new image");
+
+    let calls: Vec<String> = fake.calls().iter().map(|call| call.to_string()).collect();
+    let stopped = calls
+        .iter()
+        .position(|call| call.starts_with("POST /containers/") && call.contains("/stop"));
+    assert!(
+        stopped.is_some(),
+        "a stopped service stays stopped: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|call| call.starts_with("GET /networks/")),
+        "the replacement is attached to the overlay and published: {calls:?}"
+    );
 }

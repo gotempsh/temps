@@ -136,6 +136,17 @@ pub const NOT_APPLIED_REFUSED: &str = "replacing the container was refused to ke
 /// See [`NOT_APPLIED_REFUSED`].
 pub const NOT_APPLIED_ROLLED_BACK: &str = "the replacement failed and the original was restored";
 
+/// Added to the `reason` of [`EngineError::HostPortNotApplied`] once an
+/// update that could not apply its edited host port stored the previous port
+/// again (#2555 review).
+pub const NOT_APPLIED_PORT_SET_BACK: &str =
+    "the service is stored with its previous host port again, the one its container is bound to";
+
+/// Added instead of [`NOT_APPLIED_PORT_SET_BACK`] when storing the previous
+/// port again failed.
+pub const NOT_APPLIED_PORT_NOT_SET_BACK: &str =
+    "storing its previous host port again failed, so it is still stored with the edited one";
+
 /// Added to the `reason` of [`EngineError::HostPortNotApplied`] when the
 /// service was stopped before the edit
 /// ([`OriginalAfterUnappliedPort::KeepStopped`]): its original container was
@@ -291,25 +302,40 @@ pub fn left_without_lifecycle_intent(service_name: &str, container_name: &str, w
 /// empty for an imported container), that is an error, never success: the
 /// caller would go on to connect, with the service's credentials, to the
 /// edited host port, where the service does not answer and something else
-/// may (#2555 review). A failed inspection reads as no drift, as for the
-/// lifecycle paths.
+/// may (#2555 review).
+///
+/// `known_port_drift` is the host port drift the caller already read from
+/// the container, if any. It is reported as is: inspecting again could fail
+/// and would then lose a mismatch that is already known. Without one, the
+/// container is inspected, and an inspection that fails is an error.
+///
+/// Success here only means the configuration was loaded. It never stands for
+/// the container answering on the stored port: a stopped container keeps its
+/// configured bindings and publishes none. A credentialed connection checks
+/// the live, published binding of a running container first
+/// ([`verified_endpoint`]).
 pub async fn leave_as_found(
     docker: &bollard::Docker,
     service_name: &str,
     container_name: &str,
     why: &str,
     desired_ports: &[(&str, &str)],
+    known_port_drift: Option<&str>,
 ) -> Result<(), EngineError> {
     left_without_lifecycle_intent(service_name, container_name, why);
+    if let Some(ports) = known_port_drift.filter(|_| !desired_ports.is_empty()) {
+        return Err(port_left_as_found(service_name, container_name, ports));
+    }
     ensure_bound_where_stored(docker, service_name, container_name, desired_ports).await
 }
 
 /// The check [`leave_as_found`] ends with, for an engine whose `init` never
 /// touches a container (MongoDB applies drift on start): an existing
-/// container not bound where the service is stored is
-/// [`EngineError::HostPortNotApplied`], so a caller that only loaded the
-/// configuration never connects to the edited port. No container, or an
-/// empty `desired_ports` (imported), is fine.
+/// container configured for another host port than the one the service is
+/// stored with is [`EngineError::HostPortNotApplied`], so a caller that only
+/// loaded the configuration never connects to the edited port. No container,
+/// or an empty `desired_ports` (imported), is fine. A container that cannot
+/// be inspected is an error, never "no drift".
 pub async fn ensure_bound_where_stored(
     docker: &bollard::Docker,
     service_name: &str,
@@ -319,15 +345,145 @@ pub async fn ensure_bound_where_stored(
     if desired_ports.is_empty() {
         return Ok(());
     }
-    match port_util::container_host_port_drift(docker, container_name, desired_ports).await {
+    let info = match docker
+        .inspect_container(
+            container_name,
+            None::<bollard::query_parameters::InspectContainerOptions>,
+        )
+        .await
+    {
+        Ok(info) => info,
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => return Ok(()),
+        Err(error) => {
+            return Err(EngineError::failed(
+                service_name,
+                format!(
+                    "could not inspect container '{container_name}' to check which host port it is bound to: {error}"
+                ),
+            ))
+        }
+    };
+    match port_util::host_port_drift(info.host_config.as_ref(), desired_ports) {
         None => Ok(()),
-        Some(ports) => Err(EngineError::HostPortNotApplied {
-            service: service_name.to_string(),
-            container: container_name.to_string(),
-            ports,
-            reason: format!("{NOT_APPLIED_ONLY_LOADED}; {NOT_APPLIED_LEFT_AS_FOUND}"),
-        }),
+        Some(ports) => Err(port_left_as_found(service_name, container_name, &ports)),
     }
+}
+
+fn port_left_as_found(service_name: &str, container_name: &str, ports: &str) -> EngineError {
+    EngineError::HostPortNotApplied {
+        service: service_name.to_string(),
+        container: container_name.to_string(),
+        ports: ports.to_string(),
+        reason: format!("{NOT_APPLIED_ONLY_LOADED}; {NOT_APPLIED_LEFT_AS_FOUND}"),
+    }
+}
+
+/// Confirm that the control plane is about to connect, with a service's
+/// credentials, to that service's own container: the first of `candidates`
+/// (container names, in order of preference) that exists is running, and
+/// publishes `container_port`/tcp on `host_port` right now. The published
+/// binding (`NetworkSettings.Ports`), never the configured one
+/// (`HostConfig.PortBindings`), which a stopped container keeps while
+/// publishing nothing. Returns the container's name.
+///
+/// Anything it cannot confirm fails closed with
+/// [`EngineError::EndpointNotVerified`], and the caller connects to nothing:
+/// a container that is missing, stopped or cannot be inspected, and a
+/// binding that is missing or on another port (an edited port that was not
+/// applied, #2555 review), where something else may be listening.
+pub async fn verified_endpoint(
+    docker: &bollard::Docker,
+    service_name: &str,
+    candidates: &[String],
+    container_port: &str,
+    host_port: u16,
+) -> Result<String, EngineError> {
+    let refused = |container: &str, reason: String| EngineError::EndpointNotVerified {
+        service: service_name.to_string(),
+        container: container.to_string(),
+        reason,
+    };
+    let mut found = None;
+    for candidate in candidates {
+        match docker
+            .inspect_container(
+                candidate,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+        {
+            Ok(info) => {
+                found = Some((candidate.as_str(), info));
+                break;
+            }
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => {}
+            Err(error) => {
+                return Err(refused(
+                    candidate,
+                    format!("its container could not be inspected: {error}"),
+                ))
+            }
+        }
+    }
+    let Some((container, info)) = found else {
+        let first = candidates.first().map(String::as_str).unwrap_or_default();
+        return Err(refused(
+            first,
+            "it has no container on this host".to_string(),
+        ));
+    };
+    if !info
+        .state
+        .as_ref()
+        .and_then(|state| state.running)
+        .unwrap_or(false)
+    {
+        return Err(refused(
+            container,
+            "its container is not running".to_string(),
+        ));
+    }
+    let published = published_host_ports(&info, container_port);
+    if !published.contains(&host_port) {
+        let live = if published.is_empty() {
+            "publishes nothing for it".to_string()
+        } else {
+            let ports: Vec<String> = published.iter().map(u16::to_string).collect();
+            format!("publishes it on host port {}", ports.join(", "))
+        };
+        return Err(refused(
+            container,
+            format!(
+                "the service is stored with host port {host_port} for {container_port}/tcp, but its container {live}"
+            ),
+        ));
+    }
+    Ok(container.to_string())
+}
+
+/// The host ports `info`'s container publishes `container_port`/tcp on now.
+fn published_host_ports(
+    info: &bollard::models::ContainerInspectResponse,
+    container_port: &str,
+) -> Vec<u16> {
+    let key = format!("{container_port}/tcp");
+    info.network_settings
+        .as_ref()
+        .and_then(|settings| settings.ports.as_ref())
+        .and_then(|ports| ports.get(&key))
+        .and_then(|bindings| bindings.as_ref())
+        .map(|bindings| {
+            bindings
+                .iter()
+                .filter_map(|binding| binding.host_port.as_deref())
+                .filter_map(|port| port.parse::<u16>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The `reason` of [`EngineError::HostPortNotApplied`] from
@@ -1394,6 +1550,7 @@ mod left_as_found_tests {
             "redis-cache",
             "host port drift",
             &[("6379/tcp", "6390")],
+            None,
         )
         .await
         .expect_err("the edited port is not where the service answers");
@@ -1418,9 +1575,22 @@ mod left_as_found_tests {
             "redis-cache",
             "its image changed",
             &[("6379/tcp", "6460")],
+            None,
         )
         .await
-        .expect("bound where it is stored: left as found");
+        .expect("configured where it is stored: the configuration loads");
+
+        // Loading is all that succeeded: the container is stopped and
+        // publishes nothing, so nobody may connect to it with the service's
+        // credentials (#2555 review).
+        let refused =
+            verified_endpoint(&docker, "cache", &["redis-cache".to_string()], "6379", 6460)
+                .await
+                .expect_err("a stopped container is no endpoint");
+        assert!(
+            matches!(&refused, EngineError::EndpointNotVerified { reason, .. } if reason.contains("not running")),
+            "{refused:#}"
+        );
 
         // An imported container (nothing to compare) and one that does not
         // exist (nothing listens anywhere) are fine.
@@ -1436,6 +1606,130 @@ mod left_as_found_tests {
         ensure_bound_where_stored(&docker, "cache", "redis-gone", &[("6379/tcp", "6390")])
             .await
             .expect("no container");
+    }
+
+    /// Review of #2555: a mismatch the caller already read was lost when the
+    /// second inspection failed, and a failed inspection read as no drift.
+    #[tokio::test]
+    async fn a_known_mismatch_is_kept_and_a_failed_inspection_is_an_error() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/redis-cache/json",
+            500,
+            serde_json::json!({ "message": "daemon is busy" }),
+        );
+        let docker = fake.docker();
+
+        let error = leave_as_found(
+            &docker,
+            "cache",
+            "redis-cache",
+            "host port drift",
+            &[("6379/tcp", "6390")],
+            Some("host port for 6379/tcp is 6460, not 6390"),
+        )
+        .await
+        .expect_err("the known mismatch is reported");
+        assert!(
+            matches!(&error, EngineError::HostPortNotApplied { ports, .. } if ports.contains("6460")),
+            "{error:#}"
+        );
+        assert!(
+            fake.calls().is_empty(),
+            "a known mismatch is not inspected again: {:?}",
+            fake.calls()
+        );
+
+        let error = leave_as_found(
+            &docker,
+            "cache",
+            "redis-cache",
+            "its image changed",
+            &[("6379/tcp", "6390")],
+            None,
+        )
+        .await
+        .expect_err("an inspection that failed proves nothing");
+        assert!(error.to_string().contains("could not inspect"), "{error:#}");
+    }
+
+    fn running_redis(
+        fake: &temps_docker_capture::FakeDocker,
+        name: &str,
+        running: bool,
+        published: &[&str],
+    ) {
+        let bindings: Vec<_> = published
+            .iter()
+            .map(|port| serde_json::json!({ "HostIp": "127.0.0.1", "HostPort": port }))
+            .collect();
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            &format!("/containers/{name}/json"),
+            200,
+            serde_json::json!({
+                "Id": name,
+                "Name": format!("/{name}"),
+                "State": { "Running": running, "Status": if running { "running" } else { "exited" } },
+                "HostConfig": {
+                    "PortBindings": {
+                        "6379/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "6460" }]
+                    }
+                },
+                "NetworkSettings": { "Ports": { "6379/tcp": bindings } },
+            }),
+        );
+    }
+
+    /// A credentialed connection is made only to the service's own running
+    /// container, at the host port it publishes now (#2555 review).
+    #[tokio::test]
+    async fn only_a_running_container_publishing_the_stored_port_is_an_endpoint() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        running_redis(&fake, "redis-live", true, &["6460"]);
+        running_redis(&fake, "redis-moved", true, &["6461"]);
+        running_redis(&fake, "redis-stopped", false, &[]);
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/redis-broken/json",
+            500,
+            serde_json::json!({ "message": "daemon is busy" }),
+        );
+        let docker = fake.docker();
+        let check = |candidates: &[&str]| {
+            let candidates: Vec<String> = candidates.iter().map(|c| c.to_string()).collect();
+            let docker = docker.clone();
+            async move { verified_endpoint(&docker, "cache", &candidates, "6379", 6460).await }
+        };
+
+        assert_eq!(
+            check(&["redis-gone", "redis-live"])
+                .await
+                .expect("its own running container"),
+            "redis-live",
+            "the first candidate that exists is the container"
+        );
+        for (candidates, expected) in [
+            (vec!["redis-moved"], "publishes it on host port 6461"),
+            (vec!["redis-stopped"], "not running"),
+            (vec!["redis-broken", "redis-live"], "could not be inspected"),
+            (vec!["redis-gone"], "no container"),
+        ] {
+            let error = check(&candidates).await.expect_err("nothing to connect to");
+            let EngineError::EndpointNotVerified {
+                service, reason, ..
+            } = &error
+            else {
+                panic!("expected EndpointNotVerified, got {error:#}");
+            };
+            assert_eq!(service, "cache");
+            assert!(reason.contains(expected), "{candidates:?}: {reason}");
+        }
     }
 }
 
@@ -2230,6 +2524,15 @@ pub trait ExternalService: Send + Sync {
     /// default accepts everything.
     fn validate_config(&self, _service_config: &ServiceConfig) -> Result<()> {
         Ok(())
+    }
+
+    /// The image reference this engine creates its container from when the
+    /// service asks for `requested`. The same reference by default; an engine
+    /// that rewrites references (MinIO's former Docker Hub defaults) returns
+    /// the one its container then reports, so a check that the container runs
+    /// the requested image compares like with like.
+    fn effective_image(&self, requested: &str) -> String {
+        requested.to_string()
     }
 
     /// Docker container and volume names this service owns, derived from its

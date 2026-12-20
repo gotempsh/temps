@@ -390,6 +390,33 @@ pub fn changed_port_parameter(
         .find(|key| before.get(*key) != after.get(*key))
 }
 
+/// `current` with every host port set back to its value in `before`, or
+/// `None` when no host port differs. For an edited port that was not applied
+/// (#2555 review): the service goes back to being stored with the port its
+/// container is bound to, so nothing connects to the edited one.
+pub fn ports_set_back(
+    before: &HashMap<String, JsonValue>,
+    current: &HashMap<String, JsonValue>,
+) -> Option<HashMap<String, JsonValue>> {
+    let mut restored = current.clone();
+    let mut changed = false;
+    for &key in PORT_PARAMETERS {
+        if before.get(key) == current.get(key) {
+            continue;
+        }
+        changed = true;
+        match before.get(key) {
+            Some(value) => {
+                restored.insert(key.to_string(), value.clone());
+            }
+            None => {
+                restored.remove(key);
+            }
+        }
+    }
+    changed.then_some(restored)
+}
+
 /// Every host port in `params` is a port number a container can be published
 /// on, checked before Docker is asked to bind it (#2455).
 ///

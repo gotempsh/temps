@@ -948,6 +948,7 @@ impl RustfsService {
                         config.docker_image
                     ),
                     &rustfs_desired_ports(config),
+                    None,
                 )
                 .await;
             }

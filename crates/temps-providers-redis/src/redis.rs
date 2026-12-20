@@ -670,6 +670,7 @@ impl RedisService {
                         &container_name,
                         &drift,
                         &redis_desired_ports(config),
+                        port_drift.as_deref(),
                     )
                     .await;
                 }
@@ -706,6 +707,7 @@ impl RedisService {
                     &container_name,
                     &format!("its image is {existing_image}, not {}", config.docker_image),
                     &redis_desired_ports(config),
+                    None,
                 )
                 .await;
             }

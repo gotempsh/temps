@@ -717,10 +717,19 @@ impl ExternalServiceError {
             }
         };
         match source.as_ref() {
-            EngineError::HostPortNotApplied { ports, reason, .. } => Some(format!(
-                "edited host port not applied ({ports}): {}",
-                outcome(reason)
-            )),
+            EngineError::HostPortNotApplied { ports, reason, .. } => {
+                let stored = if reason.contains(crate::externalsvc::NOT_APPLIED_PORT_SET_BACK) {
+                    "; the previous port is stored again"
+                } else if reason.contains(crate::externalsvc::NOT_APPLIED_PORT_NOT_SET_BACK) {
+                    "; the edited port is still stored"
+                } else {
+                    ""
+                };
+                Some(format!(
+                    "edited host port not applied ({ports}): {}{stored}",
+                    outcome(reason)
+                ))
+            }
             EngineError::EnvOverridesNotApplied { reason, .. } => Some(format!(
                 "environment overrides not applied: {}",
                 outcome(reason)

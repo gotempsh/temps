@@ -582,8 +582,20 @@ impl ExternalServiceManager {
         active.health_metadata = Set(cleared);
         active.update(self.db.as_ref()).await?;
 
-        // Probe fresh against the new container. Best-effort.
+        // Probe fresh against the new container. Best-effort, and only at
+        // its own running container's published port (#2555 review).
         let service_config = self.get_service_config(service_id).await?;
+        if let Err(error) = self
+            .verify_local_endpoint(
+                &service,
+                service_config.service_type,
+                &service_config.parameters,
+            )
+            .await
+        {
+            tracing::debug!(service_id, error = %error, "WAL probe skipped");
+            return Ok(());
+        }
         let Some(conn_str) = postgres_wal_health::build_conn_str(&service_config.parameters) else {
             return Ok(());
         };

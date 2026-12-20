@@ -183,6 +183,22 @@ pub enum EngineError {
         reason: String,
     },
 
+    /// The control plane was about to connect to a managed service with its
+    /// credentials, at the host port the service is stored with, and could
+    /// not confirm that its own container answers there: the container is
+    /// not running, could not be inspected, or does not publish that port
+    /// (#2555 review). Nothing was connected to; whatever else may listen on
+    /// that port never sees the credentials.
+    #[error(
+        "Service '{service}' was not connected to: {reason}. Its container '{container}' must be \
+         running and publish the stored host port before Temps uses its credentials there"
+    )]
+    EndpointNotVerified {
+        service: String,
+        container: String,
+        reason: String,
+    },
+
     #[error(transparent)]
     RestoreCancelled(#[from] RestoreCancelled),
 
@@ -325,6 +341,9 @@ impl From<&EngineError> for Problem {
             }
             EngineError::HostPortNotApplied { .. } => {
                 (StatusCode::CONFLICT, "Host Port Not Applied")
+            }
+            EngineError::EndpointNotVerified { .. } => {
+                (StatusCode::CONFLICT, "Service Endpoint Not Verified")
             }
             EngineError::StagedRestoreStillRunning(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
