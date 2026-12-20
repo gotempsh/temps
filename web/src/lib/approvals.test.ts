@@ -1,0 +1,118 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { describe, expect, test } from 'bun:test'
+import {
+  APPROVAL_REQUESTS_PATH,
+  approvalActionLabel,
+  approvalsForProjectPath,
+  approvalRequestId,
+  approvalRequesterKindLabel,
+  approvalRequiredToast,
+  approvalsNavDetail,
+  approvalStatusBadge,
+  isApprovalNotAvailable,
+  isApprovalRequired,
+  isApprovalsQuery,
+  pendingApprovalsLine,
+} from './approvals'
+
+describe('a held change', () => {
+  const held = {
+    title: 'Approval Required',
+    error_code: 'APPROVAL_REQUIRED',
+    approval_request_id: 12,
+  }
+
+  test('is recognised whether the code is on the body or in extensions', () => {
+    expect(isApprovalRequired(held)).toBe(true)
+    expect(
+      isApprovalRequired({ extensions: { error_code: 'APPROVAL_REQUIRED' } })
+    ).toBe(true)
+    expect(isApprovalRequired({ error_code: 'STEP_UP_REQUIRED' })).toBe(false)
+    expect(isApprovalRequired(undefined)).toBe(false)
+    expect(isApprovalRequired('APPROVAL_REQUIRED')).toBe(false)
+  })
+
+  test('is not confused with a path that cannot be held', () => {
+    expect(isApprovalNotAvailable(held)).toBe(false)
+    expect(
+      isApprovalNotAvailable({ error_code: 'APPROVAL_NOT_AVAILABLE' })
+    ).toBe(true)
+  })
+
+  test('names its request only when the id is an integer', () => {
+    expect(approvalRequestId(held)).toBe(12)
+    expect(approvalRequestId({ approval_request_id: '12' })).toBeUndefined()
+    expect(approvalRequestId({ approval_request_id: 1.5 })).toBeUndefined()
+  })
+
+  test('tells the requester nothing changed yet and where to look', () => {
+    const toast = approvalRequiredToast(held)
+    expect(toast.description).toContain('Request #12')
+    expect(toast.description).toContain('Nothing changed yet')
+    expect(toast.actionPath).toBe(APPROVAL_REQUESTS_PATH)
+    expect(approvalRequiredToast({}).description).not.toContain('#')
+  })
+})
+
+test('every gated action has a readable label, and an unknown one is worded', () => {
+  for (const action of [
+    'create_project',
+    'change_project_source',
+    'update_compose_security_policy',
+    'change_approval_settings',
+    'deploy_to_protected_environment',
+    'promote_to_protected_environment',
+    'rollback_protected_environment',
+    'unprotect_environment',
+  ]) {
+    expect(approvalActionLabel(action)).not.toContain('_')
+  }
+  expect(approvalActionLabel('rotate_cluster_ca')).toBe('Rotate cluster ca')
+  expect(approvalActionLabel('')).toBe('Change')
+})
+
+test('requester kinds and statuses have labels, with a fallback', () => {
+  expect(approvalRequesterKindLabel('api_key')).toBe('API key')
+  expect(approvalRequesterKindLabel('new_kind')).toBe('new kind')
+  expect(approvalStatusBadge('pending')).toEqual({
+    label: 'Waiting',
+    tone: 'warning-subtle',
+  })
+  expect(approvalStatusBadge('mystery').label).toBe('mystery')
+})
+
+test('the count beside Approvals shows only what waits for this person', () => {
+  expect(approvalsNavDetail(undefined)).toBeUndefined()
+  expect(
+    approvalsNavDetail({ configured: false, awaiting_my_decision: 3 })
+  ).toBeUndefined()
+  expect(
+    approvalsNavDetail({ configured: true, awaiting_my_decision: 0 })
+  ).toBeUndefined()
+  expect(
+    approvalsNavDetail({ configured: true, awaiting_my_decision: 3 })
+  ).toBe('3')
+  expect(
+    approvalsNavDetail({ configured: true, awaiting_my_decision: 250 })
+  ).toBe('99+')
+})
+
+test('a held change refreshes only the approvals reads', () => {
+  expect(isApprovalsQuery([{ _id: 'listApprovalRequests', query: {} }])).toBe(
+    true
+  )
+  expect(isApprovalsQuery([{ _id: 'getApprovalsStatus' }])).toBe(true)
+  expect(isApprovalsQuery([{ _id: 'listProjects' }])).toBe(false)
+  expect(isApprovalsQuery(['getApprovalsStatus'])).toBe(false)
+  expect(isApprovalsQuery([])).toBe(false)
+})
+
+test('a project shows how many of its changes wait, and links to them', () => {
+  expect(pendingApprovalsLine(0)).toBeUndefined()
+  expect(pendingApprovalsLine(-1)).toBeUndefined()
+  expect(pendingApprovalsLine(1)).toContain('1 change to this service waits')
+  expect(pendingApprovalsLine(3)).toContain('3 changes to this service wait')
+  expect(approvalsForProjectPath(7)).toBe('/settings/approvals?project=7')
+})
