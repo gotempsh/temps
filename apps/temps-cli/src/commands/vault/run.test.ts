@@ -142,7 +142,8 @@ async function fakeTemps(): Promise<FakeTemps> {
 
 /**
  * The command under test: records its environment, sends one tunnel through
- * HTTPS_PROXY and checks the echo, then sleeps and exits with code 7.
+ * the lowercase https_proxy (the spelling curl and many tools prefer) and
+ * checks the echo, then sleeps and exits with code 7.
  */
 function agentScript(directory: string, sleepMs: number): string {
   const path = join(directory, `agent-${Math.random().toString(36).slice(2)}.ts`)
@@ -152,7 +153,7 @@ function agentScript(directory: string, sleepMs: number): string {
 import net from 'node:net'
 import { writeFileSync, readFileSync } from 'node:fs'
 const out = process.argv[2]
-const proxy = new URL(process.env.HTTPS_PROXY)
+const proxy = new URL(process.env.https_proxy)
 const auth = Buffer.from(decodeURIComponent(proxy.username) + ':' + decodeURIComponent(proxy.password)).toString('base64')
 const echoed = await new Promise((resolve) => {
   const socket = net.connect(Number(proxy.port), proxy.hostname, () => {
@@ -195,7 +196,17 @@ describe('temps vault run', () => {
 
   test('the command never sees the key or the session token', () => {
     const env = childEnvironment(
-      { PATH: '/bin', TEMPS_API_KEY: KEY, TEMPS_TOKEN: KEY, COPY: `prefix ${KEY}`, NO_PROXY: 'internal' },
+      {
+        PATH: '/bin',
+        TEMPS_API_KEY: KEY,
+        TEMPS_TOKEN: KEY,
+        COPY: `prefix ${KEY}`,
+        NO_PROXY: 'internal',
+        https_proxy: 'http://corp-proxy.invalid:3128',
+        Http_Proxy: 'http://corp-proxy.invalid:3128',
+        all_proxy: 'socks5://corp-proxy.invalid:1080',
+        no_proxy: '*',
+      },
       KEY,
       {
         session_id: 's',
@@ -217,8 +228,16 @@ describe('temps vault run', () => {
     expect(values).not.toContain('tvs_secret')
     expect(env.TEMPS_API_KEY).toBeUndefined()
     expect(env.ANTHROPIC_API_KEY).toBe(PLACEHOLDER)
-    expect(env.HTTPS_PROXY).toBe('http://temps:pw@127.0.0.1:1')
-    expect(env.NO_PROXY).toBe('internal,localhost,127.0.0.1,::1')
+    // Every proxy variable, in both cases, is the local proxy; only
+    // loopback bypasses it, whatever the caller had.
+    for (const name of ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY']) {
+      expect(env[name]).toBe('http://temps:pw@127.0.0.1:1')
+      expect(env[name.toLowerCase()]).toBe('http://temps:pw@127.0.0.1:1')
+    }
+    expect(env.NO_PROXY).toBe('127.0.0.1,localhost,::1')
+    expect(env.no_proxy).toBe('127.0.0.1,localhost,::1')
+    expect(env.Http_Proxy).toBeUndefined()
+    expect(values).not.toContain('corp-proxy')
     for (const name of ['SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS', 'REQUESTS_CA_BUNDLE']) {
       expect(env[name]).toBe('/tmp/ca.pem')
     }
@@ -238,7 +257,13 @@ describe('temps vault run', () => {
         apiKey: KEY,
         command: [process.execPath, agentScript(scratch, 0), out],
         env: ['EXTRA_TOKEN'],
-        parentEnv: { ...process.env, TEMPS_API_KEY: KEY },
+        // A proxy the caller already had, which no_proxy=* would bypass.
+        parentEnv: {
+          ...process.env,
+          TEMPS_API_KEY: KEY,
+          https_proxy: 'http://corp-proxy.invalid:3128',
+          no_proxy: '*',
+        },
         stdio: 'ignore',
         log: () => {},
       })
@@ -254,6 +279,7 @@ describe('temps vault run', () => {
       expect(values).not.toContain('tvs_token_')
       expect(seen.env.ANTHROPIC_API_KEY).toBe(PLACEHOLDER)
       expect(seen.env.EXTRA_TOKEN).toBe(PLACEHOLDER)
+      expect(seen.env.no_proxy).toBe('127.0.0.1,localhost,::1')
       expect(seen.ca).toContain(certificate!.cert.trim())
       expect(existsSync(seen.env.SSL_CERT_FILE ?? '')).toBe(false)
       // The tunnel reached the listener, with the token and not the password.

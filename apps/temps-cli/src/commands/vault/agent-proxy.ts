@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
- * The local proxy of `temps vault run` (ADR-130 §3).
+ * The local proxy of `temps vault run` (ADR-132 §3).
  *
  * It listens on 127.0.0.1 with a password made up for this run, accepts only
  * `CONNECT` (HTTPS) from the agent, and relays each tunnel over TLS to the

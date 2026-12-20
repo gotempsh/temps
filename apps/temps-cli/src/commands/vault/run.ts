@@ -2,14 +2,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
- * `temps vault run -- <command>` (ADR-130 §3): runs an agent whose HTTPS
+ * `temps vault run -- <command>` (ADR-132 §3): runs an agent whose HTTPS
  * requests reach a vault's services through Temps, while the agent holds
  * only placeholders.
  *
  * 1. Starts an agent session with the agent key (`TEMPS_API_KEY=tkv_...`).
  * 2. Opens a local proxy on 127.0.0.1 with a password made up for this run.
- * 3. Starts the command with HTTPS_PROXY, a CA file (system roots plus the
- *    Temps CA), the session's placeholders, and without the key.
+ * 3. Starts the command with HTTPS_PROXY, HTTP_PROXY and ALL_PROXY (in both
+ *    cases) set to it and NO_PROXY set to loopback only, replacing any the
+ *    caller had, a CA file (system roots plus the Temps CA), the session's
+ *    placeholders, and without the key.
  * 4. Renews the session at three quarters of its lifetime, and ends every
  *    session it started when the command exits or is interrupted.
  */
@@ -150,6 +152,11 @@ export function normalizeBaseUrl(url: string): string {
   return url.replace(/\/+$/, '').replace(/\/api$/, '')
 }
 
+/** Proxy variables a tool may read, in either case. All are replaced. */
+const PROXY_ENV = ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY']
+/** What bypasses the local proxy: loopback only, whatever the caller had. */
+export const NO_PROXY_HOSTS = '127.0.0.1,localhost,::1'
+
 /** The command's environment: the caller's, without Temps credentials, plus the vault's. */
 export function childEnvironment(
   base: NodeJS.ProcessEnv,
@@ -163,16 +170,18 @@ export function childEnvironment(
     if (CREDENTIAL_ENV.includes(name) || value === undefined) continue
     // The key under any other name stays out too.
     if (value.includes(apiKey)) continue
+    // An inherited proxy (a lowercase https_proxy, or no_proxy=*) would
+    // send the command's requests around the vault; every spelling goes.
+    if (PROXY_ENV.includes(name.toUpperCase())) continue
     env[name] = value
   }
-  const noProxy = [env.NO_PROXY ?? env.no_proxy, 'localhost,127.0.0.1,::1']
-    .filter(Boolean)
-    .join(',')
+  for (const name of ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY']) {
+    env[name] = proxyUrl
+    env[name.toLowerCase()] = proxyUrl
+  }
   Object.assign(env, {
-    HTTPS_PROXY: proxyUrl,
-    https_proxy: proxyUrl,
-    NO_PROXY: noProxy,
-    no_proxy: noProxy,
+    NO_PROXY: NO_PROXY_HOSTS,
+    no_proxy: NO_PROXY_HOSTS,
     // Node 24+ reads HTTPS_PROXY for fetch only with this set.
     NODE_USE_ENV_PROXY: '1',
     SSL_CERT_FILE: caFile,
