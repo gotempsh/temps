@@ -10,10 +10,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use chrono::{DateTime, SubsecRound, Utc};
+use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbErr,
     EntityTrait, QueryFilter, Set, Statement, TransactionTrait,
 };
 use std::future::Future;
@@ -26,11 +26,21 @@ use tracing::warn;
 
 use super::error::SecurityNotificationSettingsError;
 
-/// How far ahead of the change a row's provisional `updated_at` is written.
-/// The commit follows the last write by far less than this, so until the
-/// time after the commit replaces it, every event recorded while the old
-/// setting was still in force counts as recorded before the change.
-const PROVISIONAL_CHANGE_LEAD_SECS: i64 = 5;
+/// The lock every settings change holds for its whole transaction, and the
+/// stamp that dates a change after its commit takes too.
+const SETTINGS_LOCK_SQL: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended('security-notification-settings', 0))";
+
+/// The `updated_at` a change writes inside its transaction: "changed, not
+/// yet dated". Nobody sees it before the commit, so a reader that finds it
+/// knows the change is committed but not when, and counts every event as
+/// recorded before it: one recorded while the old setting was in force is
+/// never dropped, however long the transaction took. A stamp replaces it with
+/// a time after the commit (see [`SecurityNotificationSettingsService::stamp_pending`]).
+fn pending_change_at() -> DateTime<Utc> {
+    // 9999-12-31T23:59:59Z, which Postgres stores exactly.
+    DateTime::from_timestamp(253_402_300_799, 0).unwrap_or(DateTime::<Utc>::MAX_UTC)
+}
 
 /// One security notification and whether it is sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +93,11 @@ impl SecurityNotificationSettingsService {
                 .into_iter()
                 .map(|row| (row.event_key.clone(), row))
                 .collect();
+        let pending = pending_change_at();
+        let read_at = Utc::now();
+        if stored.values().any(|row| row.updated_at == pending) {
+            self.stamp_pending_or_warn().await;
+        }
         Ok(SECURITY_EVENT_RULES
             .iter()
             .map(|rule| {
@@ -90,7 +105,14 @@ impl SecurityNotificationSettingsService {
                 SecurityNotificationSetting {
                     rule,
                     enabled: effective(rule, row.map(|row| row.enabled)),
-                    updated_at: row.map(|row| row.updated_at),
+                    // A change not dated yet was committed before this read.
+                    updated_at: row.map(|row| {
+                        if row.updated_at == pending {
+                            read_at
+                        } else {
+                            row.updated_at
+                        }
+                    }),
                 }
             })
             .collect())
@@ -134,6 +156,13 @@ impl SecurityNotificationSettingsService {
             .await
             .map_err(SecurityNotificationSettingsError::database("load"))?;
         Ok(match stored {
+            // Committed but not dated yet (its stamp is running or failed):
+            // the event may predate the commit, so it is notified, and the
+            // change is dated now so later events are judged by it.
+            Some(row) if row.updated_at == pending_change_at() => {
+                self.stamp_pending_or_warn().await;
+                true
+            }
             Some(row) => effective(rule, Some(row.enabled)) || row.updated_at > recorded_at,
             None => effective(rule, None),
         })
@@ -207,7 +236,7 @@ impl SecurityNotificationSettingsService {
             ))?;
         txn.execute(Statement::from_string(
             DatabaseBackend::Postgres,
-            "SELECT pg_advisory_xact_lock(hashtextextended('security-notification-settings', 0))",
+            SETTINGS_LOCK_SQL,
         ))
         .await
         .map_err(SecurityNotificationSettingsError::database("lock"))?;
@@ -220,10 +249,7 @@ impl SecurityNotificationSettingsService {
             .collect();
 
         let now = Utc::now();
-        // Stored to the microsecond, as Postgres keeps it, so the stamp
-        // after the commit can find the rows by it.
-        let provisional =
-            (now + chrono::Duration::seconds(PROVISIONAL_CHANGE_LEAD_SECS)).trunc_subsecs(6);
+        let pending = pending_change_at();
         let mut update = SecurityNotificationUpdate::default();
         for (rule, enabled) in requested {
             if effective(rule, stored.get(rule.key).copied()) == enabled {
@@ -235,7 +261,7 @@ impl SecurityNotificationSettingsService {
                     enabled: Set(enabled),
                     updated_by: Set(updated_by),
                     created_at: Set(now),
-                    updated_at: Set(provisional),
+                    updated_at: Set(pending),
                 },
             )
             .on_conflict(
@@ -274,46 +300,49 @@ impl SecurityNotificationSettingsService {
         txn.commit()
             .await
             .map_err(SecurityNotificationSettingsError::database("commit"))?;
-        self.stamp_committed(&update, provisional).await;
+        if !update.is_empty() {
+            self.stamp_pending_or_warn().await;
+        }
         Ok((update, recorded))
     }
 
-    /// Replace the provisional `updated_at` of the rows `update` changed
-    /// with the time now, after the commit: from then on an event recorded
-    /// after the change is judged by when the change took effect. Measured
-    /// on the same clock as an event's `recorded_at`. A row another change
-    /// has written since keeps that change's time. When this fails the rows
-    /// keep the provisional time, which only notifies events recorded up to
-    /// a few seconds after the change: logged, not an error.
-    async fn stamp_committed(
-        &self,
-        update: &SecurityNotificationUpdate,
-        provisional: DateTime<Utc>,
-    ) {
-        let changed: Vec<&str> = update
-            .turned_on
-            .iter()
-            .chain(&update.turned_off)
-            .copied()
-            .collect();
-        if changed.is_empty() {
-            return;
-        }
+    /// Date every committed change still marked [`pending_change_at`] with
+    /// the time now. Holds the lock a change holds for its whole transaction,
+    /// so none is in flight: every marked row is committed, and the time read
+    /// after taking the lock is after each of those commits. An event recorded
+    /// before a change therefore stays notified, and one recorded after the
+    /// stamp is judged by it. Measured on the same clock as an event's
+    /// `recorded_at`.
+    async fn stamp_pending(&self) -> Result<u64, DbErr> {
+        let txn = self.db.begin().await?;
+        txn.execute(Statement::from_string(
+            DatabaseBackend::Postgres,
+            SETTINGS_LOCK_SQL,
+        ))
+        .await?;
         let committed = Utc::now();
-        if let Err(error) = security_notification_settings::Entity::update_many()
+        let stamped = security_notification_settings::Entity::update_many()
             .col_expr(
                 security_notification_settings::Column::UpdatedAt,
                 Expr::value(committed),
             )
-            .filter(security_notification_settings::Column::EventKey.is_in(changed.clone()))
-            .filter(security_notification_settings::Column::UpdatedAt.eq(provisional))
-            .exec(self.db.as_ref())
-            .await
-        {
+            .filter(security_notification_settings::Column::UpdatedAt.eq(pending_change_at()))
+            .exec(&txn)
+            .await?
+            .rows_affected;
+        txn.commit().await?;
+        Ok(stamped)
+    }
+
+    /// [`Self::stamp_pending`], best effort. Until a stamp succeeds a change
+    /// counts every event as recorded before it, so a notification turned off
+    /// keeps being sent rather than an event from before the change being
+    /// dropped; the next save, settings read or event check tries again.
+    async fn stamp_pending_or_warn(&self) {
+        if let Err(error) = self.stamp_pending().await {
             warn!(
-                event_keys = ?changed,
                 error = %error,
-                "could not record when a security notification change took effect; it counts from a few seconds later"
+                "could not record when a security notification change took effect; events keep being notified until it is"
             );
         }
     }
@@ -466,8 +495,9 @@ mod tests {
             .unwrap());
     }
 
-    /// Lock, read the stored rows (none), store one change, then stamp it
-    /// after the commit (and one spare result, for a record that writes).
+    /// Lock, read the stored rows (none), store one change, then lock and
+    /// stamp it after the commit (and one spare result, for a record that
+    /// writes).
     fn one_change_db() -> MockDatabase {
         let written = sea_orm::MockExecResult {
             last_insert_id: 0,
@@ -479,7 +509,7 @@ mod tests {
                 rows_affected: 0,
             }])
             .append_query_results([Vec::<security_notification_settings::Model>::new()])
-            .append_exec_results([written.clone(), written.clone(), written])
+            .append_exec_results([written.clone(), written.clone(), written.clone(), written])
     }
 
     fn statements(log: Vec<sea_orm::Transaction>) -> Vec<String> {
@@ -549,14 +579,144 @@ mod tests {
         drop(service);
         let sql = statements(Arc::try_unwrap(db).unwrap().into_transaction_log());
         let commit = sql.iter().position(|sql| sql == "COMMIT").unwrap();
-        // Then, outside the transaction, the change is stamped with the time
-        // after its commit.
+        // Then, in a transaction of its own under the settings lock, the
+        // change is dated with the time after its commit.
         let stamp = &sql[commit + 1..];
-        assert_eq!(stamp.len(), 1, "{sql:?}");
+        assert_eq!(stamp.len(), 4, "{sql:?}");
+        assert_eq!(stamp[0], "BEGIN", "{sql:?}");
+        assert!(stamp[1].contains("pg_advisory_xact_lock"), "{sql:?}");
         assert!(
-            stamp[0].starts_with(r#"UPDATE "security_notification_settings" SET "updated_at""#),
+            stamp[2].starts_with(r#"UPDATE "security_notification_settings" SET "updated_at""#)
+                && stamp[2].contains(r#"WHERE "security_notification_settings"."updated_at" = "#),
             "{sql:?}"
         );
+        assert_eq!(stamp[3], "COMMIT", "{sql:?}");
+    }
+
+    /// The `updated_at` the save wrote, read from the log.
+    fn written_updated_at(log: Vec<sea_orm::Transaction>) -> DateTime<Utc> {
+        let insert = log
+            .into_iter()
+            .flat_map(|transaction| transaction.statements().to_vec())
+            .find(|statement| {
+                statement
+                    .sql
+                    .starts_with(r#"INSERT INTO "security_notification_settings""#)
+            })
+            .expect("the change was stored");
+        // created_at, then updated_at.
+        insert
+            .values
+            .expect("the insert is bound")
+            .0
+            .into_iter()
+            .rev()
+            .find_map(|value| {
+                <DateTime<Utc> as sea_orm::sea_query::ValueType>::try_from(value).ok()
+            })
+            .expect("the insert writes updated_at")
+    }
+
+    /// However long the save's transaction takes, and even when dating the
+    /// change after its commit fails, an event recorded before the commit
+    /// is still notified: the change is "committed, not dated", never a time
+    /// an event in the transaction window could fall after.
+    #[tokio::test]
+    async fn a_turned_off_notification_whose_stamp_failed_still_notifies_earlier_events() {
+        let rule = security_event_rule("administrator_granted").unwrap();
+        let started = Utc::now();
+        // The stamp after the commit cannot take its lock.
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 0,
+                }])
+                .append_query_results([Vec::<security_notification_settings::Model>::new()])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .append_exec_errors([DbErr::Custom("connection lost".to_string())])
+                .into_connection(),
+        );
+        let service = SecurityNotificationSettingsService::new(db.clone());
+        let (update, _) = service
+            .update(&[change(rule.key, false)], Some(1), recorded)
+            .await
+            .expect("a failed stamp does not fail the committed change");
+        assert_eq!(update.turned_off, vec![rule.key]);
+        drop(service);
+        let stored = written_updated_at(Arc::try_unwrap(db).unwrap().into_transaction_log());
+
+        // A worker reads the row as the save left it. The event was recorded
+        // an hour into a slow transaction, before its commit.
+        let service = mock_service(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![stored_row(rule.key, false, stored)]]),
+        );
+        assert!(service
+            .notifies_event_recorded_at(rule, started + chrono::Duration::hours(1))
+            .await
+            .unwrap());
+    }
+
+    /// A reader that finds a change not dated yet dates it, under the
+    /// settings lock, so the events after it are judged by that time.
+    #[tokio::test]
+    async fn a_change_not_dated_yet_is_dated_by_the_next_check() {
+        let rule = security_event_rule("administrator_granted").unwrap();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![stored_row(rule.key, false, pending_change_at())]])
+                .append_exec_results([
+                    sea_orm::MockExecResult {
+                        last_insert_id: 0,
+                        rows_affected: 0,
+                    },
+                    sea_orm::MockExecResult {
+                        last_insert_id: 0,
+                        rows_affected: 1,
+                    },
+                ])
+                .into_connection(),
+        );
+        let service = SecurityNotificationSettingsService::new(db.clone());
+        assert!(service
+            .notifies_event_recorded_at(rule, Utc::now())
+            .await
+            .unwrap());
+        drop(service);
+        let sql = statements(Arc::try_unwrap(db).unwrap().into_transaction_log());
+        let lock = sql
+            .iter()
+            .position(|sql| sql.contains("pg_advisory_xact_lock"))
+            .unwrap_or_else(|| panic!("the stamp did not take the lock: {sql:?}"));
+        let stamp = sql
+            .iter()
+            .position(|sql| sql.starts_with(r#"UPDATE "security_notification_settings""#))
+            .unwrap_or_else(|| panic!("the change was not dated: {sql:?}"));
+        assert!(lock < stamp, "{sql:?}");
+    }
+
+    /// The settings list shows a change not dated yet as made by the time of
+    /// the read, never as the far-future mark.
+    #[tokio::test]
+    async fn the_list_never_shows_the_not_dated_mark() {
+        let service =
+            mock_service(
+                MockDatabase::new(DatabaseBackend::Postgres).append_query_results([vec![
+                    stored_row("administrator_granted", false, pending_change_at()),
+                ]]),
+            );
+        let listed = service.list().await.unwrap();
+        let changed = listed
+            .iter()
+            .find(|setting| setting.rule.key == "administrator_granted")
+            .unwrap()
+            .updated_at
+            .unwrap();
+        assert!(changed <= Utc::now(), "{changed}");
     }
 
     /// The record is written through the settings transaction, inside it and
@@ -646,15 +806,14 @@ mod tests {
             vec!["administrator_granted", "worker_node_enrolled"]
         );
         assert!(update.turned_on.is_empty());
-        // The change counts from after its commit, not from the provisional
-        // time written ahead of it.
+        // The change is dated after its commit, not left "not dated yet".
         let stamped = security_notification_settings::Entity::find_by_id("administrator_granted")
             .one(test.connection())
             .await
             .unwrap()
             .unwrap()
             .updated_at;
-        assert!(stamped <= Utc::now(), "{stamped} is still provisional");
+        assert!(stamped <= Utc::now(), "{stamped} was not dated");
 
         let granted = security_event_rule("administrator_granted").unwrap();
         let sign_on = security_event_rule("single_sign_on_changed").unwrap();
