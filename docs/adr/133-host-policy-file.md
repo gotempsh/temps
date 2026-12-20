@@ -113,11 +113,11 @@ restarting.
 version = 1
 
 [deny]
-# Capabilities this machine refuses outright.
+# Capabilities this machine refuses outright. `sandboxes` and
+# `external_plugins` are in the catalog but not enforced yet, and a file that
+# names them refuses to start (see Status), so they are left out here.
 capabilities = [
-  "sandboxes",
   "container_exec",
-  "external_plugins",
   "node_ssh_enrollment",
   "self_update",
 ]
@@ -201,6 +201,15 @@ plane's own exec health checks are not governed by its `container_exec`: they
 run the command the deployment declared, in that deployment's own candidate
 container, never a command or a container a caller names.
 
+Managed services are maintained through the agent's service exec route
+(dumps, restores, health probes), so a worker that denies `container_exec`
+still accepts it, but only in containers labelled as managed services, by the
+agent's own service labels or the workload label `sh.temps.kind=service`. A
+command aimed at any other container (an application replica, a sandbox, a
+Compose service) gets the same typed refusal. A control plane can therefore
+still run commands in the managed services it places on such a worker; it
+holds their credentials anyway.
+
 ### 6. Per host, and placement only ever narrows
 
 A worker advertises its effective denials in its heartbeat `capacity`, the
@@ -254,9 +263,11 @@ capabilities and Compose pins added and removed. For itself, the last record
 is its latest `control_plane_host_policy_changed` event, read at startup; for
 a worker, it is the advertisement in the previous heartbeat, and the event is
 `node_host_policy_changed`. A worker that has never advertised (older than the
-file) is reported as unknown, not as unrestricted, and its first
-advertisement is not a change. The policy holds no secrets, so the event
-carries the names in full.
+file) is reported as unknown, not as unrestricted. A first record, the control
+plane's or a worker's, is compared with "denies nothing", like an install
+without a file: one that denies or pins something writes the event, one that
+does not writes nothing. The policy holds no secrets, so the event carries the
+names in full.
 
 This is a notification, not a guarantee: someone with a shell on the host and
 database access can edit both. Its purpose is that a change nobody expected is
@@ -385,7 +396,7 @@ and step 5 (`GET /host-policy`, the console states and both audit events).
 | Capability | Enforced | Where |
 |---|---|---|
 | `compose_exceptions` | yes | Compose validation on the control plane and in each worker's agent; `PUT /projects/{id}/compose-security` |
-| `container_exec` | yes | `ContainerOperations` in `temps-deployments` (control plane), and the agent's `/agent/containers/{id}/exec`, `/health-exec` and `/terminal` (worker), see §5 |
+| `container_exec` | yes | `ContainerOperations` in `temps-deployments` (control plane), and the agent's `/agent/containers/{id}/exec`, `/health-exec` and `/terminal`, plus `/agent/services/exec` outside managed-service containers (worker), see §5 |
 | `node_ssh_enrollment` | yes | `POST /nodes/ssh/host-key` and `POST /nodes/ssh/enrollments`, and `NodeSshEnrollmentService` (creation and the run) |
 | `self_update` | yes | `POST /settings/update` and `BinarySelfUpdater`, reported as the `disabled_by_host_policy` blocker |
 | `sandboxes` | no | |
