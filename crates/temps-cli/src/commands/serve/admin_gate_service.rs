@@ -667,6 +667,26 @@ async fn persist_to_db(
     Ok(previous)
 }
 
+/// What [`clear_stored_lists`] found and did.
+#[derive(Debug)]
+pub enum ClearOutcome {
+    /// There is no settings row. None is created: a row written here would
+    /// hold only the gate, and every other setting would then read its
+    /// "predates this field" value instead of its default. A running process
+    /// that still enforces an allowlist keeps it until it restarts, when it
+    /// comes up with an open gate.
+    NoSettingsRow,
+    /// The stored lists were already empty: nothing restricted the console.
+    AlreadyEmpty,
+    /// The `admin_gate` document was missing (or `null`). A running process
+    /// treats a missing document as loss and keeps the allowlist it last
+    /// loaded, so explicit empty rules were written: that is the signal it
+    /// converges on.
+    WroteMissingDocument,
+    /// The stored rules were replaced by empty ones; this is what they were.
+    Cleared(PreviousAdminGate),
+}
+
 /// Empty the stored allowlist, for the host-side `temps admin-gate clear`:
 /// the way back in for an operator whose address the allowlist no longer
 /// includes, when no session that could change it from the console is left.
@@ -674,12 +694,9 @@ async fn persist_to_db(
 /// Both lists are emptied, which lets every source reach the console again
 /// (still behind sign-in). `trust_forwarded_for` is kept: it describes the
 /// reverse proxy in front of the console, not who may reach it, and the next
-/// allowlist saved from the console needs it unchanged.
-///
-/// Returns what was stored, or `None` when there was nothing to clear: no
-/// settings row (which is never created here), no `admin_gate` document, or
-/// one whose lists were already empty. A document this build cannot parse is
-/// replaced by empty rules and returned as [`PreviousAdminGate::Unreadable`].
+/// allowlist saved from the console needs it unchanged. A document this build
+/// cannot parse is replaced by empty rules and returned as
+/// [`PreviousAdminGate::Unreadable`]; see [`ClearOutcome`] for the rest.
 ///
 /// Like [`persist_to_db`], the row is locked for the read-modify-write, and
 /// the document is written with explicit empty lists rather than removed:
@@ -689,7 +706,7 @@ async fn persist_to_db(
 /// environment are not stored and are not touched.
 pub async fn clear_stored_lists(
     db: &DatabaseConnection,
-) -> Result<Option<PreviousAdminGate>, AdminGateServiceError> {
+) -> Result<ClearOutcome, AdminGateServiceError> {
     let is_postgres = matches!(
         db.get_database_backend(),
         sea_orm::DatabaseBackend::Postgres
@@ -702,24 +719,27 @@ pub async fn clear_stored_lists(
         row_query
     };
     let Some(existing) = row_query.one(&txn).await? else {
-        return Ok(None);
+        return Ok(ClearOutcome::NoSettingsRow);
     };
     let stored = existing
         .data
         .get("admin_gate")
         .filter(|value| !value.is_null());
-    if stored.is_none() {
-        return Ok(None);
-    }
-    let previous = previous_admin_gate(stored);
-    let trust_forwarded_for = match &previous {
-        PreviousAdminGate::Rules(rules) => {
-            if rules.allowed_ips.is_empty() && rules.allowed_hosts.is_empty() {
-                return Ok(None);
-            }
-            rules.trust_forwarded_for
+    let (outcome, trust_forwarded_for) = match stored {
+        None => (ClearOutcome::WroteMissingDocument, false),
+        Some(_) => {
+            let previous = previous_admin_gate(stored);
+            let trust_forwarded_for = match &previous {
+                PreviousAdminGate::Rules(rules) => {
+                    if rules.allowed_ips.is_empty() && rules.allowed_hosts.is_empty() {
+                        return Ok(ClearOutcome::AlreadyEmpty);
+                    }
+                    rules.trust_forwarded_for
+                }
+                PreviousAdminGate::Unreadable(_) => false,
+            };
+            (ClearOutcome::Cleared(previous), trust_forwarded_for)
         }
-        PreviousAdminGate::Unreadable(_) => false,
     };
     let cleared = serde_json::to_value(AdminGateSettings {
         allowed_ips: Vec::new(),
@@ -735,7 +755,7 @@ pub async fn clear_stored_lists(
     row.updated_at = Set(chrono::Utc::now());
     row.update(&txn).await?;
     txn.commit().await?;
-    Ok(Some(previous))
+    Ok(outcome)
 }
 
 /// Classify the stored `admin_gate` document a write is about to replace.
@@ -1324,10 +1344,9 @@ mod tests {
             .append_query_results(vec![vec![settings_row(stored)]])
             .into_connection();
 
-        let previous = clear_stored_lists(&db)
-            .await
-            .expect("clear")
-            .expect("rules were stored");
+        let ClearOutcome::Cleared(previous) = clear_stored_lists(&db).await.expect("clear") else {
+            panic!("expected stored rules to be cleared");
+        };
         let PreviousAdminGate::Rules(previous) = previous else {
             panic!("expected parsed rules, got {previous:?}");
         };
@@ -1380,33 +1399,27 @@ mod tests {
 
     #[tokio::test]
     async fn clearing_writes_nothing_when_nothing_restricts_the_console() {
-        for stored in [
-            // No document at all.
-            serde_json::json!({ "external_url": "https://console.example.test" }),
-            serde_json::json!({ "admin_gate": null }),
-            // Lists already empty; the proxy flag alone restricts nobody.
-            serde_json::json!({
-                "admin_gate": { "allowed_ips": [], "allowed_hosts": [], "trust_forwarded_for": true }
-            }),
-        ] {
-            let db = MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results(vec![vec![settings_row(stored.clone())]])
-                .into_connection();
-            assert!(
-                clear_stored_lists(&db).await.expect("clear").is_none(),
-                "{stored}"
-            );
-            assert!(
-                written_settings(&db.into_transaction_log()).is_empty(),
-                "{stored}"
-            );
-        }
+        // Lists already empty; the proxy flag alone restricts nobody.
+        let stored = serde_json::json!({
+            "admin_gate": { "allowed_ips": [], "allowed_hosts": [], "trust_forwarded_for": true }
+        });
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![settings_row(stored)]])
+            .into_connection();
+        assert!(matches!(
+            clear_stored_lists(&db).await.expect("clear"),
+            ClearOutcome::AlreadyEmpty
+        ));
+        assert!(written_settings(&db.into_transaction_log()).is_empty());
 
-        // No settings row: nothing to clear, and none is created.
+        // No settings row: reported, and none is created.
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![Vec::<temps_entities::settings::Model>::new()])
             .into_connection();
-        assert!(clear_stored_lists(&db).await.expect("clear").is_none());
+        assert!(matches!(
+            clear_stored_lists(&db).await.expect("clear"),
+            ClearOutcome::NoSettingsRow
+        ));
         let log = db.into_transaction_log();
         assert!(
             log.iter()
@@ -1415,6 +1428,41 @@ mod tests {
                     && !statement.sql.starts_with("UPDATE")),
             "{log:?}"
         );
+    }
+
+    /// A running process keeps its last allowlist when the document is gone
+    /// (`reload_from_db`), so the clear must write the explicit empty rules
+    /// it converges on, not report that nothing was stored.
+    #[tokio::test]
+    async fn clearing_a_missing_document_writes_explicit_empty_rules() {
+        for stored in [
+            serde_json::json!({ "external_url": "https://console.example.test" }),
+            serde_json::json!({ "external_url": "https://console.example.test", "admin_gate": null }),
+        ] {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![settings_row(stored.clone())]])
+                .append_query_results(vec![vec![settings_row(stored.clone())]])
+                .into_connection();
+            assert!(
+                matches!(
+                    clear_stored_lists(&db).await.expect("clear"),
+                    ClearOutcome::WroteMissingDocument
+                ),
+                "{stored}"
+            );
+            assert_eq!(
+                written_settings(&db.into_transaction_log()),
+                vec![serde_json::json!({
+                    "external_url": "https://console.example.test",
+                    "admin_gate": {
+                        "allowed_ips": [],
+                        "allowed_hosts": [],
+                        "trust_forwarded_for": false
+                    }
+                })],
+                "{stored}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1427,7 +1475,7 @@ mod tests {
             .append_query_results(vec![vec![settings_row(stored)]])
             .into_connection();
         match clear_stored_lists(&db).await.expect("clear") {
-            Some(PreviousAdminGate::Unreadable(raw)) => {
+            ClearOutcome::Cleared(PreviousAdminGate::Unreadable(raw)) => {
                 assert!(raw.contains("not-a-list"), "{raw}")
             }
             other => panic!("expected an unreadable previous document, got {other:?}"),

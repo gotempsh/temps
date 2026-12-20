@@ -25,7 +25,7 @@ use temps_geo::{GeoIpService, IpAddressService, MockGeoIpService};
 use tracing::{debug, error, info};
 
 use crate::commands::serve::admin_gate_service::{
-    clear_stored_lists, AdminGateSettings, PreviousAdminGate,
+    clear_stored_lists, AdminGateSettings, ClearOutcome, PreviousAdminGate,
 };
 
 /// Recorded as the user agent of the audit entry: the change did not come
@@ -66,6 +66,11 @@ struct AdminGateClearedAudit {
     /// `old_*` fields are then empty).
     #[serde(skip_serializing_if = "Option::is_none")]
     old_unreadable_document: Option<String>,
+    /// Set when no allowlist document was stored and explicit empty rules
+    /// were written, so running processes stop enforcing the one they last
+    /// loaded.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    old_document_missing: bool,
 }
 
 impl AuditOperation for AdminGateClearedAudit {
@@ -93,8 +98,16 @@ impl AuditOperation for AdminGateClearedAudit {
 /// What a clear removed, for the summary printed to the operator.
 #[derive(Debug, PartialEq, Eq)]
 enum Cleared {
-    /// Nothing stored restricted the console.
-    Nothing,
+    /// There is no settings row, and none is created. A running server can
+    /// only still hold an allowlist it loaded before the row went away; it
+    /// drops it when restarted.
+    NoSettingsRow,
+    /// The stored lists were already empty.
+    AlreadyEmpty,
+    /// No allowlist document was stored; explicit empty rules were written,
+    /// which a running server converges on (it keeps its last allowlist
+    /// while the document is missing).
+    MissingDocument,
     Rules {
         allowed_ips: Vec<String>,
         allowed_hosts: Vec<String>,
@@ -109,18 +122,20 @@ async fn clear(
     db: &sea_orm::DatabaseConnection,
     audit: &dyn AuditLogger,
 ) -> anyhow::Result<Cleared> {
-    let Some(previous) = clear_stored_lists(db).await? else {
-        return Ok(Cleared::Nothing);
-    };
-    let (rules, old_unreadable_document, cleared) = match previous {
-        PreviousAdminGate::Rules(rules) => {
+    let (rules, old_unreadable_document, cleared) = match clear_stored_lists(db).await? {
+        ClearOutcome::NoSettingsRow => return Ok(Cleared::NoSettingsRow),
+        ClearOutcome::AlreadyEmpty => return Ok(Cleared::AlreadyEmpty),
+        ClearOutcome::WroteMissingDocument => {
+            (AdminGateSettings::default(), None, Cleared::MissingDocument)
+        }
+        ClearOutcome::Cleared(PreviousAdminGate::Rules(rules)) => {
             let cleared = Cleared::Rules {
                 allowed_ips: rules.allowed_ips.clone(),
                 allowed_hosts: rules.allowed_hosts.clone(),
             };
             (rules, None, cleared)
         }
-        PreviousAdminGate::Unreadable(raw) => {
+        ClearOutcome::Cleared(PreviousAdminGate::Unreadable(raw)) => {
             (AdminGateSettings::default(), Some(raw), Cleared::Unreadable)
         }
     };
@@ -128,6 +143,7 @@ async fn clear(
         allowed_ips = rules.allowed_ips.len(),
         allowed_hosts = rules.allowed_hosts.len(),
         unreadable = old_unreadable_document.is_some(),
+        document_missing = cleared == Cleared::MissingDocument,
         "Cleared the stored console access allowlist from the host"
     );
     let record = AdminGateClearedAudit {
@@ -136,6 +152,7 @@ async fn clear(
         old_allowed_hosts: rules.allowed_hosts,
         trust_forwarded_for: rules.trust_forwarded_for,
         old_unreadable_document,
+        old_document_missing: cleared == Cleared::MissingDocument,
     };
     if let Err(e) = audit.create_audit_log(&record).await {
         error!("Failed to write ADMIN_GATE_CLEARED audit log: {}", e);
@@ -146,10 +163,34 @@ async fn clear(
 fn print_outcome(cleared: &Cleared) {
     println!();
     match cleared {
-        Cleared::Nothing => {
+        Cleared::NoSettingsRow => {
             println!(
                 "{}",
-                "No stored console access allowlist to clear: nothing in the database restricts who reaches the console."
+                "No settings are stored, so there is no console access allowlist to clear and nothing was written."
+                    .bright_white()
+            );
+            println!(
+                "{}",
+                "If the running server still refuses your address, it is enforcing an allowlist it loaded before its settings went away: restart it and it comes up without one."
+                    .bright_white()
+            );
+        }
+        Cleared::AlreadyEmpty => {
+            println!(
+                "{}",
+                "The stored console access allowlist is already empty: nothing in the database restricts who reaches the console."
+                    .bright_white()
+            );
+        }
+        Cleared::MissingDocument => {
+            println!(
+                "{}",
+                "✅ No console access allowlist was stored; an explicit empty one was written."
+                    .bright_green()
+            );
+            println!(
+                "{}",
+                "A running server keeps the allowlist it last loaded while none is stored; it applies the empty one within a minute, without a restart."
                     .bright_white()
             );
         }
@@ -320,16 +361,54 @@ mod tests {
         );
         assert_eq!(body["trust_forwarded_for"], true);
         assert!(body.get("old_unreadable_document").is_none(), "{body}");
+        assert!(body.get("old_document_missing").is_none(), "{body}");
     }
 
     #[tokio::test]
-    async fn nothing_stored_is_reported_and_not_audited_as_a_change() {
+    async fn empty_lists_are_reported_and_not_audited_as_a_change() {
+        let stored = serde_json::json!({
+            "admin_gate": { "allowed_ips": [], "allowed_hosts": [], "trust_forwarded_for": false }
+        });
         let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results(vec![vec![settings_row(serde_json::json!({}))]])
+            .append_query_results(vec![vec![settings_row(stored)]])
             .into_connection();
         let audit = RecordingAudit::default();
-        assert_eq!(clear(&db, &audit).await.expect("clear"), Cleared::Nothing);
+        assert_eq!(
+            clear(&db, &audit).await.expect("clear"),
+            Cleared::AlreadyEmpty
+        );
         assert!(audit.entries.lock().expect("entries").is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_settings_row_is_reported_and_not_audited_as_a_change() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![Vec::<temps_entities::settings::Model>::new()])
+            .into_connection();
+        let audit = RecordingAudit::default();
+        assert_eq!(
+            clear(&db, &audit).await.expect("clear"),
+            Cleared::NoSettingsRow
+        );
+        assert!(audit.entries.lock().expect("entries").is_empty());
+    }
+
+    /// A running server keeps its last allowlist while the document is
+    /// missing, so the clear writes explicit empty rules and records it.
+    #[tokio::test]
+    async fn a_missing_document_is_written_empty_and_audited() {
+        let audit = RecordingAudit::default();
+        assert_eq!(
+            clear(&db_with(serde_json::json!({})), &audit)
+                .await
+                .expect("clear"),
+            Cleared::MissingDocument
+        );
+        let entries = audit.entries.lock().expect("entries");
+        assert_eq!(entries.len(), 1);
+        let body: serde_json::Value = serde_json::from_str(&entries[0].3).expect("audit json");
+        assert_eq!(body["old_document_missing"], true, "{body}");
+        assert_eq!(body["old_allowed_ips"], serde_json::json!([]));
     }
 
     #[tokio::test]
