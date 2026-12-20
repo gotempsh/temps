@@ -19,12 +19,23 @@ import { NodesPage } from './NodesPage'
 installBrowserWindow()
 afterEach(cleanup)
 
-test('Refresh also reloads the mesh and cluster network shown with the nodes', async () => {
+test('Refresh also reloads the mesh, cluster network and host policy shown with the nodes', async () => {
   const api = mockApi({
     'GET /internal/nodes': () => jsonResponse([]),
     'GET /nodes/wireguard': () =>
       jsonResponse({ state: 'disabled', nodes: [] }),
     'GET /settings/cluster-network': () => jsonResponse({}),
+    'GET /host-policy': () =>
+      jsonResponse({
+        control_plane: {
+          node: 'control-plane',
+          reported: true,
+          denied_capabilities: [],
+          pinned_compose_checks: [],
+        },
+        nodes: [],
+        capabilities: [],
+      }),
   })
   const reads = (path: string) =>
     api.calls.filter((call) => call.method === 'GET' && call.path === path)
@@ -47,6 +58,7 @@ test('Refresh also reloads the mesh and cluster network shown with the nodes', a
   await waitFor(() => {
     expect(reads('/nodes/wireguard')).toBe(1)
     expect(reads('/settings/cluster-network')).toBe(1)
+    expect(reads('/host-policy')).toBe(1)
   })
 
   fireEvent.click(await screen.findByRole('button', { name: 'Refresh' }))
@@ -54,5 +66,6 @@ test('Refresh also reloads the mesh and cluster network shown with the nodes', a
   await waitFor(() => {
     expect(reads('/nodes/wireguard')).toBe(2)
     expect(reads('/settings/cluster-network')).toBe(2)
+    expect(reads('/host-policy')).toBe(2)
   })
 })

@@ -95,6 +95,7 @@ import {
   adminListNodesOptions,
   adminListNodesQueryKey,
   clusterNetworkGetQueryKey,
+  getHostPolicyQueryKey,
   wireguardMeshStatusGetQueryKey,
   adminDrainStatusOptions,
   adminGetNodeOptions,
@@ -1984,6 +1985,9 @@ export function NodesPage() {
                 // The mesh and overlay badges and network warnings in the table.
                 wireguardMeshStatusGetQueryKey(),
                 clusterNetworkGetQueryKey(),
+                // The host policy card: a worker that joins or restarts with
+                // another file changes it.
+                getHostPolicyQueryKey(),
               ]}
             />
           }

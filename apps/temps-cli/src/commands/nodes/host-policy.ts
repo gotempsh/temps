@@ -17,11 +17,17 @@ import { newline, header, icons, json, colors } from '../../ui/output.js'
 // Presentation (unit tested)
 // ============================================================================
 
-/** Where a capability is denied, or that it is not, in one line. */
-export function describeHostCapability(capability: HostCapabilityStatusResponse): string {
+/**
+ * Where a capability is denied, or that it is not, in one line. A machine
+ * that did not report may deny it, so "allowed everywhere" needs them all.
+ */
+export function describeHostCapability(
+  capability: HostCapabilityStatusResponse,
+  allReported: boolean
+): string {
   if (!capability.enforced) return 'not enforced by this version'
-  if (capability.nodes.length === 0) return 'allowed everywhere'
-  return `denied on ${capability.nodes.join(', ')}`
+  if (capability.nodes.length > 0) return `denied on ${capability.nodes.join(', ')}`
+  return allReported ? 'allowed everywhere' : 'no reported denials'
 }
 
 /** What one machine refuses, in one line. Unreported is unknown, not none. */
@@ -60,8 +66,9 @@ async function hostPolicyAction(options: { json?: boolean }): Promise<void> {
 
   newline()
   header(`${icons.info} Host policy`)
+  const allReported = [result.control_plane, ...result.nodes].every((machine) => machine.reported)
   for (const capability of result.capabilities) {
-    const line = describeHostCapability(capability)
+    const line = describeHostCapability(capability, allReported)
     const colored = capability.nodes.length > 0 ? colors.warning(line) : colors.muted(line)
     console.log(`  ${capability.name.padEnd(22)} ${colored}`)
   }

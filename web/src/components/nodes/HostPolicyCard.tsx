@@ -18,7 +18,11 @@ import {
 } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
 import { QueryErrorAlert } from '@/components/nodes/mesh-ui'
-import { capabilityStatusText, hostPolicyIsEmpty } from '@/lib/host-policy'
+import {
+  capabilityStatusText,
+  everyMachineReported,
+  hostPolicyIsEmpty,
+} from '@/lib/host-policy'
 
 const EXAMPLE = `version = 1
 
@@ -91,6 +95,7 @@ function HostPolicyOnboarding({ instructions }: { instructions: string }) {
 }
 
 function HostPolicyDetails({ policy }: { policy: HostPolicyResponse }) {
+  const allReported = everyMachineReported(policy)
   return (
     <div className="space-y-4">
       <ul className="space-y-2 text-sm">
@@ -108,7 +113,7 @@ function HostPolicyDetails({ policy }: { policy: HostPolicyResponse }) {
             <span
               className={`text-xs [overflow-wrap:anywhere] ${capability.nodes.length > 0 ? 'text-amber-700 dark:text-amber-400' : 'text-muted-foreground'}`}
             >
-              {capabilityStatusText(capability)}
+              {capabilityStatusText(capability, allReported)}
             </span>
           </li>
         ))}

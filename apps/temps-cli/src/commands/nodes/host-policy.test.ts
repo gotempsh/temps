@@ -37,11 +37,13 @@ describe('registration', () => {
 
 describe('describeHostCapability', () => {
   test('names the machines that deny it', () => {
-    expect(describeHostCapability(capability)).toBe('allowed everywhere')
-    expect(describeHostCapability({ ...capability, nodes: ['control-plane', 'worker-a'] })).toBe(
-      'denied on control-plane, worker-a'
-    )
-    expect(describeHostCapability({ ...capability, enforced: false })).toBe(
+    expect(describeHostCapability(capability, true)).toBe('allowed everywhere')
+    // A machine that did not report may deny it: no universal claim.
+    expect(describeHostCapability(capability, false)).toBe('no reported denials')
+    expect(
+      describeHostCapability({ ...capability, nodes: ['control-plane', 'worker-a'] }, false)
+    ).toBe('denied on control-plane, worker-a')
+    expect(describeHostCapability({ ...capability, enforced: false }, true)).toBe(
       'not enforced by this version'
     )
   })

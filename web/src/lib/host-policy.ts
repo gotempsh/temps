@@ -17,11 +17,23 @@ export function hostPolicyIsEmpty(policy: HostPolicyResponse): boolean {
   )
 }
 
-/** One line per capability: where it is denied, or that it is not. */
+/** Whether every machine reported its policy, so "nowhere" can be claimed. */
+export function everyMachineReported(policy: HostPolicyResponse): boolean {
+  return [policy.control_plane, ...policy.nodes].every(
+    (machine) => machine.reported
+  )
+}
+
+/**
+ * One line per capability: where it is denied, or that it is not. A machine
+ * that did not report may deny it, so "allowed everywhere" needs them all.
+ */
 export function capabilityStatusText(
-  capability: HostCapabilityStatusResponse
+  capability: HostCapabilityStatusResponse,
+  allReported: boolean
 ): string {
   if (!capability.enforced) return 'Not enforced by this version'
-  if (capability.nodes.length === 0) return 'Allowed everywhere'
-  return `Denied on ${capability.nodes.join(', ')}`
+  if (capability.nodes.length > 0)
+    return `Denied on ${capability.nodes.join(', ')}`
+  return allReported ? 'Allowed everywhere' : 'No reported denials'
 }

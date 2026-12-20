@@ -95,12 +95,17 @@ test('a failed read says so and offers a retry', async () => {
 })
 
 test('capabilityStatusText and hostPolicyIsEmpty', () => {
-  expect(capabilityStatusText(capability)).toBe('Allowed everywhere')
-  expect(capabilityStatusText({ ...capability, enforced: false })).toBe(
+  expect(capabilityStatusText(capability, true)).toBe('Allowed everywhere')
+  // A machine that did not report may deny it: no universal claim.
+  expect(capabilityStatusText(capability, false)).toBe('No reported denials')
+  expect(capabilityStatusText({ ...capability, enforced: false }, true)).toBe(
     'Not enforced by this version'
   )
   expect(
-    capabilityStatusText({ ...capability, nodes: ['control-plane', 'w'] })
+    capabilityStatusText(
+      { ...capability, nodes: ['control-plane', 'w'] },
+      false
+    )
   ).toBe('Denied on control-plane, w')
   expect(hostPolicyIsEmpty(unrestricted)).toBe(true)
   expect(
