@@ -1621,6 +1621,7 @@ fn service_exec_allowed(
     responses(
         (status = 200, description = "Command executed", body = AgentResponse<ServiceExecResponse>),
         (status = 401, description = "Unauthorized"),
+        (status = 403, description = "This worker's host policy denies container_exec and the container is not a managed service; the body carries `host_policy_denied`"),
         (status = 404, description = "Service container not found"),
         (status = 409, description = "Container identity changed before exec start"),
         (status = 429, description = "Exec or capture capacity exhausted"),
