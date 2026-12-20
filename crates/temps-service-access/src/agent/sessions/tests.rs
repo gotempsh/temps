@@ -1467,6 +1467,66 @@ async fn rotating_an_agent_key_ends_its_sessions_and_keeps_its_bundle() {
 }
 
 #[tokio::test]
+async fn ending_a_session_while_its_key_rotates_does_not_deadlock() {
+    let Some(f) = fixture("agent session end during a rotation").await else {
+        return;
+    };
+    let session = f
+        .agent
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
+        .await
+        .unwrap();
+    // A third transaction holds the session row, so the end and the
+    // rotation both reach it, the end first, before either can finish.
+    let holder = f.db.begin().await.unwrap();
+    holder
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT 1 FROM access_sessions WHERE id = $1 FOR UPDATE",
+            [session.session_id.clone().into()],
+        ))
+        .await
+        .unwrap();
+    let end = tokio::spawn({
+        let agent = Arc::clone(&f.agent);
+        let (key_id, session_id) = (f.key_id, session.session_id.clone());
+        async move { agent.end_session(key_id, &session_id).await }
+    });
+    tokio::time::sleep(StdDuration::from_millis(300)).await;
+    let rotate = tokio::spawn({
+        let keys = temps_auth::ApiKeyService::new(f.db.clone());
+        let key_id = f.key_id;
+        async move { keys.rotate_api_key(ADMIN, key_id).await.map(|_| ()) }
+    });
+    tokio::time::sleep(StdDuration::from_millis(300)).await;
+    holder.commit().await.unwrap();
+
+    let ended = tokio::time::timeout(StdDuration::from_secs(20), end)
+        .await
+        .unwrap()
+        .unwrap();
+    let rotated = tokio::time::timeout(StdDuration::from_secs(20), rotate)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ended.is_ok(), "the end is not aborted: {ended:?}");
+    assert!(rotated.is_ok(), "the rotation is not aborted: {rotated:?}");
+    let row = session_row(f.db.as_ref(), &session.session_id)
+        .await
+        .unwrap();
+    assert!(row.revoked_at.is_some());
+    assert!(session_grants(f.db.as_ref(), &row)
+        .await
+        .iter()
+        .all(|g| g.revoked_at.is_some()));
+}
+
+#[tokio::test]
 async fn moving_an_agent_key_s_expiry_earlier_cuts_its_sessions() {
     let Some(f) = fixture("agent key expiry shortened").await else {
         return;

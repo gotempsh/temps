@@ -389,6 +389,15 @@ impl AgentAccessService {
             .begin()
             .await
             .map_err(db("begin ending agent session"))?;
+        // The key row first, as starting and renewing do: rotating the key
+        // or shortening its expiry updates that row before its trigger
+        // touches the grants and then the sessions, so taking the session
+        // first would lock the two in the opposite order and deadlock.
+        api_keys::Entity::find_by_id(api_key_id)
+            .lock_shared()
+            .one(&tx)
+            .await
+            .map_err(db("lock agent key"))?;
         let session = sessions::Entity::find_by_id(session_id)
             .filter(sessions::Column::AccessConsumerId.eq(consumer.as_str()))
             .lock_exclusive()
