@@ -920,3 +920,69 @@ async fn listing_keys_past_the_last_page_is_empty_not_a_failure() {
     assert!(past.items.is_empty());
     assert_eq!(past.page_size, 1);
 }
+
+/// Two keys of the same bundle: each renews and ends only its own
+/// sessions, so one agent cannot cut, or take over, another's access.
+#[tokio::test]
+async fn a_key_cannot_renew_or_end_another_key_s_session_of_the_same_bundle() {
+    let Some(f) = fixture("agent session ownership").await else {
+        return;
+    };
+    let (other, _secret) = f
+        .agent
+        .issue_key(
+            &f.vault_id,
+            ADMIN,
+            IssueAgentKeyRequest {
+                name: "Second agent".into(),
+                bundle_id: f.bundle.id.clone(),
+                expires_at: Utc::now() + Duration::days(30),
+            },
+        )
+        .await
+        .unwrap();
+    let session = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap();
+
+    let renewed = f
+        .agent
+        .renew_session(other.id, &f.bundle.id, &session.session_id, no_env())
+        .await
+        .unwrap_err();
+    let ended = f
+        .agent
+        .end_session(other.id, &session.session_id)
+        .await
+        .unwrap_err();
+    for error in [renewed, ended] {
+        assert!(
+            matches!(
+                &error,
+                AgentAccessError::SessionNotFound { session_id, api_key_id }
+                    if session_id == &session.session_id && *api_key_id == other.id
+            ),
+            "{error}"
+        );
+    }
+    let row = sessions::Entity::find_by_id(&session.session_id)
+        .one(f.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.revoked_at.is_none(), "the owner's session is untouched");
+    assert_eq!(live_agent_sessions(f.db.as_ref()).await, 1);
+
+    // The owner still renews and ends it.
+    let renewal = f
+        .agent
+        .renew_session(f.key_id, &f.bundle.id, &session.session_id, no_env())
+        .await
+        .unwrap();
+    f.agent
+        .end_session(f.key_id, &renewal.session_id)
+        .await
+        .unwrap();
+}
