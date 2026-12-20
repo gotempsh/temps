@@ -148,8 +148,9 @@ machine:
 4. for each connection, opens a TLS connection to the Temps proxy listener,
    replaces any `Proxy-Authorization` with the session token, and relays
    bytes;
-5. renews the session at three quarters of its lifetime, and ends it when the
-   command exits or the CLI is interrupted.
+5. renews the session at three quarters of its lifetime, and ends the
+   sessions still live (the current one and the one it replaced, at most
+   two) when the command exits or the CLI is interrupted.
 
 The agent process is started with placeholders, never the key, the session
 token or a credential, in its environment or arguments. The local proxy and
@@ -489,7 +490,10 @@ Where the implementation differs from the text above, and why:
   instance settings row, not a column of their own: instance settings are one
   row whose sections are columns in all but storage. They change only through
   `PATCH /api/vault-agent/proxy` (admin, audit-logged), and a generic settings
-  save keeps them. The listener is off until an admin turns it on, because it
+  save keeps them. A save and its apply run in a task of their own, so a
+  request dropped after the save still applies it, and a save not yet in
+  force (its read of the stored settings failed) is applied from storage
+  within 10 seconds. The listener is off until an admin turns it on, because it
   opens a public port. Starting a session while it is off answers 503 with
   `setup_path`.
 - **The listener's certificate** is made when the process starts and kept in
