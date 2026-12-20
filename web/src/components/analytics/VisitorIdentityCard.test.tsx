@@ -160,3 +160,80 @@ test(
   },
   TEST_TIMEOUT
 )
+
+// A read started before the save answers after it, with the mode the
+// project left: the saved mode stays.
+test(
+  'a read in flight during a save does not bring back the old mode',
+  async () => {
+    let reads = 0
+    let answerLateRead: (response: Response) => void = () => {}
+    const api = mockApi({
+      'GET /projects/17': () => jsonResponse(project),
+      'GET /projects/17/analytics/identity': () => {
+        reads += 1
+        if (reads === 1) return jsonResponse(settings('persistent'))
+        return new Promise<Response>((resolve) => {
+          answerLateRead = resolve
+        })
+      },
+      'PUT /projects/17/analytics/identity': async (request) => {
+        const body = (await request.json()) as { mode: Mode }
+        return jsonResponse(settings(body.mode))
+      },
+    })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const queryKey = getAnalyticsIdentitySettingsOptions({
+      path: { project_id: 17 },
+    }).queryKey
+    const view = render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <VisitorIdentityCard project={project} />
+          <ObservabilitySetupGuide kind="analytics" projectId={17} />
+        </MemoryRouter>
+      </QueryClientProvider>
+    )
+    try {
+      await waitFor(
+        () => expect(guideState(view.container.textContent)).toBe('persistent'),
+        WAIT
+      )
+      await act(async () => {
+        void client.invalidateQueries({ queryKey })
+      })
+      await waitFor(() => expect(reads).toBe(2), WAIT)
+      await saveMode(view, 'cookieless')
+      await waitFor(
+        () =>
+          expect(api.called('PUT', '/projects/17/analytics/identity')).toBe(
+            true
+          ),
+        WAIT
+      )
+      await waitFor(
+        () =>
+          expect(
+            (client.getQueryData(queryKey) as { mode?: Mode } | undefined)?.mode
+          ).toBe('cookieless'),
+        WAIT
+      )
+      await act(async () => {
+        answerLateRead(jsonResponse(settings('persistent')))
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      })
+      expect(
+        (client.getQueryData(queryKey) as { mode?: Mode } | undefined)?.mode
+      ).toBe('cookieless')
+      await waitFor(
+        () => expect(guideState(view.container.textContent)).toBe('cookieless'),
+        WAIT
+      )
+    } finally {
+      api.restore()
+    }
+  },
+  TEST_TIMEOUT
+)
