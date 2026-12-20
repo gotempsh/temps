@@ -128,7 +128,8 @@ export function deploymentTokenStatus(
 /**
  * What the token list says under the token deploys inject as
  * `TEMPS_API_TOKEN`, or `null` for any other token. Deploys respect its
- * state: while it is inactive or expired they inject no token at all.
+ * state: while it is inactive or expired Temps injects no token (a
+ * `TEMPS_API_TOKEN` the project set itself is left in place).
  */
 export function injectedTokenNote(
   token: InjectedTokenState,
@@ -136,51 +137,67 @@ export function injectedTokenNote(
 ): string | null {
   if (!token.auto_injected) return null
   if (deploymentTokenExpired(token, now)) {
-    return 'Expired: deploys get no TEMPS_API_TOKEN'
+    return 'Expired: Temps injects no TEMPS_API_TOKEN into deploys'
   }
   if (!token.is_active) {
-    return 'Deploys get no TEMPS_API_TOKEN while this is inactive'
+    return 'Temps injects no TEMPS_API_TOKEN into deploys while this is inactive'
   }
   return 'Injected into deploys as TEMPS_API_TOKEN'
 }
 
 /**
  * What deploys of `token`'s scope fall back to once it is deleted: the
- * project-wide injected token for an environment's token, when there is one;
- * otherwise a newly minted one.
+ * project-wide injected token for an environment's token, when there is one
+ * (`true`); otherwise a newly minted one (`false`). `null` when `tokens` is
+ * only part of the project's list and holds no project-wide injected token,
+ * which may then be among the rest.
  */
 function hasProjectWideFallback(
   token: InjectedTokenState,
-  tokens: readonly InjectedTokenState[]
-): boolean {
-  return (
-    token.environment_id != null &&
+  tokens: readonly InjectedTokenState[],
+  listComplete: boolean
+): boolean | null {
+  if (token.environment_id == null) return false
+  if (
     tokens.some((other) => other.auto_injected && other.environment_id == null)
-  )
+  ) {
+    return true
+  }
+  return listComplete ? false : null
 }
 
 /** What deleting a token does, for its confirmation dialog. */
 export function deploymentTokenDeleteConsequences(
   token: InjectedTokenState | null,
-  tokens: readonly InjectedTokenState[] = []
+  tokens: readonly InjectedTokenState[] = [],
+  listComplete = true
 ): string {
   const revoked =
     'The token is permanently revoked. Any deployed application still using it will lose API access immediately.'
   if (!token?.auto_injected) return revoked
-  const next = hasProjectWideFallback(token, tokens)
-    ? 'Later deploys of its environment use the project-wide injected token instead'
-    : 'The next deploy mints a new full-access TEMPS_API_TOKEN'
+  const fallback = hasProjectWideFallback(token, tokens, listComplete)
+  const next =
+    fallback === null
+      ? 'Later deploys of its environment use the project-wide injected token if the project has one, and otherwise mint a new full-access TEMPS_API_TOKEN'
+      : fallback
+        ? 'Later deploys of its environment use the project-wide injected token instead'
+        : 'The next deploy mints a new full-access TEMPS_API_TOKEN'
   return `${revoked} ${next}; deactivate the token instead to stop injecting one.`
 }
 
 /** The tooltip of the injected token's note in the token list. */
 export function injectedTokenTitle(
   token: InjectedTokenState,
-  tokens: readonly InjectedTokenState[] = []
+  tokens: readonly InjectedTokenState[] = [],
+  listComplete = true
 ): string {
-  const afterDelete = hasProjectWideFallback(token, tokens)
-    ? 'once deleted, deploys of its environment use the project-wide injected token'
-    : 'delete it to have a new full-access one minted on the next deploy'
+  const fallback = hasProjectWideFallback(token, tokens, listComplete)
+  const afterDelete =
+    fallback === null
+      ? 'once deleted, deploys of its environment use the project-wide injected token if the project has one, or else a new full-access one is minted'
+      : fallback
+        ? 'once deleted, deploys of its environment use the project-wide injected token'
+        : 'delete it to have a new full-access one minted on the next deploy'
   return `Temps injects this token into the project's deployments as TEMPS_API_TOKEN. Narrowed permissions are kept. Deactivate it to stop injecting a token; ${afterDelete}.`
 }
 
@@ -202,7 +219,7 @@ export function activeToggleTitle(
 ): string {
   if (token.is_active) {
     return token.auto_injected
-      ? 'Stop the token working; later deploys get no TEMPS_API_TOKEN until it is activated again'
+      ? 'Stop the token working; Temps injects no TEMPS_API_TOKEN into later deploys until it is activated again'
       : 'Stop the token working until it is activated again'
   }
   if (deploymentTokenExpired(token, now)) {

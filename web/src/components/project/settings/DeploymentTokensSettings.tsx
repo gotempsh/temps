@@ -76,16 +76,18 @@ import {
 function InjectedTokenNote({
   token,
   tokens,
+  tokensComplete,
 }: {
   token: DeploymentTokenResponse
   tokens: readonly DeploymentTokenResponse[]
+  tokensComplete: boolean
 }) {
   const note = injectedTokenNote(token)
   if (!note) return null
   return (
     <div
       className="text-xs text-muted-foreground"
-      title={injectedTokenTitle(token, tokens)}
+      title={injectedTokenTitle(token, tokens, tokensComplete)}
     >
       {note}
     </div>
@@ -296,6 +298,8 @@ export function DeploymentTokensSettings({
   })
 
   const tokens = tokensQuery.data?.tokens ?? []
+  // Only the newest page is loaded: what is not on it is unknown.
+  const tokensComplete = tokens.length >= (tokensQuery.data?.total ?? 0)
 
   return (
     <div className="space-y-6">
@@ -380,7 +384,11 @@ export function DeploymentTokensSettings({
                       <div className="font-medium [overflow-wrap:anywhere]">
                         {token.name}
                       </div>
-                      <InjectedTokenNote token={token} tokens={tokens} />
+                      <InjectedTokenNote
+                        token={token}
+                        tokens={tokens}
+                        tokensComplete={tokensComplete}
+                      />
                     </TableCell>
                     <TableCell className="hidden md:table-cell font-mono text-xs">
                       {token.token_prefix}…
@@ -593,7 +601,11 @@ export function DeploymentTokensSettings({
         }}
         resourceType="deployment token"
         resourceName={deleteTarget?.name ?? ''}
-        consequences={deploymentTokenDeleteConsequences(deleteTarget, tokens)}
+        consequences={deploymentTokenDeleteConsequences(
+          deleteTarget,
+          tokens,
+          tokensComplete
+        )}
         isPending={deleteMutation.isPending}
         onConfirm={() => {
           if (!deleteTarget) return

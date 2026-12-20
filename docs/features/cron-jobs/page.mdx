@@ -247,7 +247,7 @@ Temps invokes your endpoints using **GET** requests by default.
 
 Temps automatically handles cron authentication for you:
 
-1. A `CRON_SECRET` environment variable is injected into your container on every deployment. It is a secret of that deployment's own, used only to authenticate its crons: it is not a Temps API token and grants no API access
+1. A `CRON_SECRET` environment variable is injected into your container on every deployment. It is a secret of that deployment's own, used only to authenticate its crons: it is not a Temps API token and grants no API access. Deployments made by older Temps versions got the deployment token as `CRON_SECRET` and keep it, so their crons keep working; redeploy to replace it with a secret of the deployment's own
 2. The cron scheduler sends an `Authorization` header when invoking your endpoints:
 
 ```

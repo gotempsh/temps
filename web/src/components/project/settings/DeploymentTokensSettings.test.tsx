@@ -84,14 +84,14 @@ test('says which token deploys inject, and that an inactive or expired one stops
   ).toBe('Injected into deploys as TEMPS_API_TOKEN')
   expect(
     injectedTokenNote({ auto_injected: true, is_active: false }, now)
-  ).toBe('Deploys get no TEMPS_API_TOKEN while this is inactive')
+  ).toBe('Temps injects no TEMPS_API_TOKEN into deploys while this is inactive')
   for (const is_active of [true, false]) {
     expect(
       injectedTokenNote(
         { auto_injected: true, is_active, expires_at: '2026-12-01T00:00:00Z' },
         now
       )
-    ).toBe('Expired: deploys get no TEMPS_API_TOKEN')
+    ).toBe('Expired: Temps injects no TEMPS_API_TOKEN into deploys')
   }
 })
 
@@ -131,12 +131,43 @@ test('says what deleting the injected token leads to on the next deploy', () => 
   )
 })
 
+test('promises neither outcome when the project-wide token may be beyond the loaded page', () => {
+  const projectWide = {
+    auto_injected: true,
+    is_active: true,
+    environment_id: null,
+  }
+  const environments = {
+    auto_injected: true,
+    is_active: true,
+    environment_id: 4,
+  }
+  const unknown = 'use the project-wide injected token if the project has one'
+  expect(
+    deploymentTokenDeleteConsequences(environments, [environments], false)
+  ).toContain(unknown)
+  expect(injectedTokenTitle(environments, [environments], false)).toContain(
+    'project-wide injected token if the project has one'
+  )
+  // One on the page settles it, and a project-wide token has no fallback.
+  expect(
+    deploymentTokenDeleteConsequences(
+      environments,
+      [environments, projectWide],
+      false
+    )
+  ).toContain('use the project-wide injected token instead')
+  expect(
+    deploymentTokenDeleteConsequences(projectWide, [projectWide], false)
+  ).toContain('The next deploy mints a new full-access TEMPS_API_TOKEN')
+})
+
 test('the activate toggle says what it does to deploys, and is not offered for an expired token', () => {
   const now = Date.parse('2026-12-17T12:00:00Z')
   const expired = '2026-12-01T00:00:00Z'
   expect(
     activeToggleTitle({ auto_injected: true, is_active: true }, now)
-  ).toContain('later deploys get no TEMPS_API_TOKEN')
+  ).toContain('Temps injects no TEMPS_API_TOKEN into later deploys')
   expect(
     activeToggleTitle({ auto_injected: true, is_active: false }, now)
   ).toContain('later deploys inject it again')
