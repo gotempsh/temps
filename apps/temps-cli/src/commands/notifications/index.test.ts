@@ -16,6 +16,7 @@ import {
   parseProviderIds,
   parseRouteProjects,
   parseRouteSources,
+  routeProjectsText,
   ROUTE_FILTER_PROBE_SOURCE,
   hasTelegramConfigChanges,
   parseTopicId,
@@ -575,5 +576,32 @@ describe('notification routes against a server without route filters', () => {
     expect(sentBodies(run, 'PUT /notification-routes/5')[1]).toEqual({ enabled: false })
     expect(output(run)).toContain('does not support filtering')
     expect(output(run)).toContain('was disabled')
+  })
+})
+
+describe('routeProjectsText', () => {
+  test('says a route also forwards projects the caller cannot access, without their IDs', () => {
+    expect(
+      routeProjectsText({
+        project_filter: true,
+        projects: [{ project_id: 3, environment_id: null }],
+        has_hidden_projects: true,
+      }),
+    ).toBe('3, and projects you cannot access')
+  })
+
+  test('lists the projects of a route the caller sees whole', () => {
+    expect(
+      routeProjectsText({
+        project_filter: true,
+        projects: [
+          { project_id: 3, environment_id: null },
+          { project_id: 4, environment_id: 9 },
+        ],
+        has_hidden_projects: false,
+      }),
+    ).toBe('3, 4:9')
+    expect(routeProjectsText({ project_filter: false, projects: [] })).toBe('all')
+    expect(routeProjectsText({ project_filter: true, projects: [] })).toBe('(deleted: forwards nothing)')
   })
 })

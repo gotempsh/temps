@@ -1484,6 +1484,24 @@ async function listRoutes(options: RouteListOptions): Promise<void> {
   newline()
 }
 
+/**
+ * The projects a route forwards, as `routes show` prints them. Projects the
+ * caller cannot access are left out by the server; when the route has any,
+ * the text says so (as the console does), without their IDs.
+ */
+export function routeProjectsText(
+  route: Pick<NotificationRoute, 'project_filter' | 'projects'> & { has_hidden_projects?: boolean },
+): string {
+  if (!route.project_filter) return 'all'
+  const shown = route.projects
+    .map((row) => (row.environment_id == null ? `${row.project_id}` : `${row.project_id}:${row.environment_id}`))
+    .join(', ')
+  if (route.has_hidden_projects) {
+    return shown ? `${shown}, and projects you cannot access` : 'projects you cannot access'
+  }
+  return shown || '(deleted: forwards nothing)'
+}
+
 async function showRoute(options: RouteShowOptions): Promise<void> {
   await requireAuth()
   await setupClient()
@@ -1516,14 +1534,7 @@ async function showRoute(options: RouteShowOptions): Promise<void> {
   keyValue('ID', route.id)
   keyValue('Severity range', `${route.min_severity} → ${route.max_severity}`)
   keyValue('Providers', (route.provider_ids ?? []).join(', ') || '(none)')
-  keyValue(
-    'Projects',
-    !route.project_filter
-      ? 'all'
-      : projects
-          .map((row) => (row.environment_id == null ? `${row.project_id}` : `${row.project_id}:${row.environment_id}`))
-          .join(', ') || '(deleted: forwards nothing)'
-  )
+  keyValue('Projects', routeProjectsText({ ...route, projects }))
   keyValue('Sources', sources.join(', ') || 'all')
   keyValue('Status', route.enabled ? colors.success('enabled') : colors.muted('disabled'))
   keyValue('Created', new Date(route.created_at).toLocaleString())
