@@ -1,0 +1,1765 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Tests of route filters, resolution and route CRUD; kept beside `routing.rs`
+//! because inline they pushed it past 3,000 lines.
+
+use super::*;
+use sea_orm::ConnectionTrait;
+use sea_orm_migration::MigratorTrait;
+use temps_migrations::Migrator;
+use temps_test_utils::TestDatabase;
+
+macro_rules! routing_test_database_or_skip {
+    () => {
+        match TestDatabase::with_migrations().await {
+            Ok(test_db) => test_db,
+            Err(error) => {
+                let message = format!("{error:#}");
+                if temps_test_utils::is_container_runtime_unavailable(&message)
+                    || message.contains("Docker Desktop is unable to start")
+                {
+                    eprintln!("Skipping Docker-dependent routing test: {message}");
+                    return;
+                }
+                panic!("Failed to create routing test database: {message}");
+            }
+        }
+    };
+}
+
+#[test]
+fn severity_range_is_inclusive() {
+    let minimum = NotificationSeverity::Warning;
+    let maximum = NotificationSeverity::Error;
+    assert!(NotificationSeverity::Warning >= minimum);
+    assert!(NotificationSeverity::Error <= maximum);
+    assert!(NotificationSeverity::Info < minimum);
+    assert!(NotificationSeverity::Critical > maximum);
+}
+
+#[test]
+fn catch_all_route_names_are_stable_and_provider_specific() {
+    assert_eq!(
+        NotificationRoutingService::catch_all_route_name(42, "Slack alerts"),
+        "All notifications - Slack alerts (provider 42)"
+    );
+    assert_ne!(
+        NotificationRoutingService::catch_all_route_name(42, "Slack alerts"),
+        NotificationRoutingService::catch_all_route_name(43, "Slack alerts")
+    );
+}
+
+#[test]
+fn catch_all_route_name_truncates_unusually_long_provider_names() {
+    let long_name = "x".repeat(500);
+    let name = NotificationRoutingService::catch_all_route_name(1, &long_name);
+    assert!(
+        name.chars().count() <= NotificationRoutingService::MAX_NAME_LENGTH,
+        "generated catch-all route name must stay within the display bound: {} chars",
+        name.chars().count()
+    );
+    assert!(name.starts_with("All notifications - "));
+    assert!(name.ends_with("(provider 1)"));
+}
+
+#[test]
+fn route_name_longer_than_the_limit_is_rejected() {
+    let long_name = "x".repeat(NotificationRoutingService::MAX_NAME_LENGTH + 1);
+    assert!(matches!(
+        NotificationRoutingService::normalize_name(long_name),
+        Err(NotificationRouteError::NameTooLong { .. })
+    ));
+}
+
+#[test]
+fn provider_ids_are_deduplicated_and_sorted() {
+    let provider_ids = NotificationRoutingService::normalize_provider_ids(vec![3, 1, 3, 2])
+        .expect("valid provider IDs should normalize");
+    assert_eq!(provider_ids, vec![1, 2, 3]);
+}
+
+#[test]
+fn route_requires_a_provider() {
+    assert!(matches!(
+        NotificationRoutingService::normalize_provider_ids(Vec::new()),
+        Err(NotificationRouteError::NoProviders)
+    ));
+}
+
+#[test]
+fn severity_alias_is_stored_canonically() {
+    assert_eq!(
+        NotificationRoutingService::normalize_min_severity("warn".to_string())
+            .expect("warn alias should be accepted"),
+        "warning"
+    );
+}
+
+#[test]
+fn reversed_severity_range_is_rejected() {
+    assert!(matches!(
+        NotificationRoutingService::validate_severity_range("critical", "warning"),
+        Err(NotificationRouteError::InvalidSeverityRange { .. })
+    ));
+}
+
+#[tokio::test]
+async fn route_crud_filters_severity_ranges_and_providers() {
+    let test_db = routing_test_database_or_skip!();
+    let now = Utc::now();
+    let primary = notification_providers::ActiveModel {
+        name: Set("Slack team alerts".to_string()),
+        provider_type: Set("slack".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(test_db.db.as_ref())
+    .await
+    .expect("primary provider should insert");
+    let disabled = notification_providers::ActiveModel {
+        name: Set("Disabled Slack".to_string()),
+        provider_type: Set("slack".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(false),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(test_db.db.as_ref())
+    .await
+    .expect("disabled provider should insert");
+    let on_call = notification_providers::ActiveModel {
+        name: Set("Slack on-call".to_string()),
+        provider_type: Set("slack".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(test_db.db.as_ref())
+    .await
+    .expect("on-call provider should insert");
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+
+    let missing_provider_error = service
+        .create(CreateNotificationRoute {
+            name: "Broken route".to_string(),
+            enabled: true,
+            min_severity: "warning".to_string(),
+            max_severity: "error".to_string(),
+            provider_ids: vec![i32::MAX],
+            ..Default::default()
+        })
+        .await
+        .expect_err("unknown provider must reject the route");
+    assert!(matches!(
+        missing_provider_error,
+        NotificationRouteError::ProviderNotFound { .. }
+    ));
+    assert_eq!(
+        service
+            .list(1, 20)
+            .await
+            .expect("failed route creation must roll back")
+            .total,
+        0
+    );
+
+    let warning_route = service
+        .create(CreateNotificationRoute {
+            name: "Team alerts".to_string(),
+            enabled: true,
+            min_severity: "warning".to_string(),
+            max_severity: "error".to_string(),
+            provider_ids: vec![primary.id, disabled.id, primary.id],
+            ..Default::default()
+        })
+        .await
+        .expect("warning route should create");
+    assert_eq!(warning_route.min_severity, "warning");
+    assert_eq!(warning_route.max_severity, "error");
+    assert_eq!(warning_route.provider_ids, vec![primary.id, disabled.id]);
+
+    let critical_route = service
+        .create(CreateNotificationRoute {
+            name: "On-call".to_string(),
+            enabled: true,
+            min_severity: "critical".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![on_call.id],
+            ..Default::default()
+        })
+        .await
+        .expect("critical route should create");
+    assert!(matches!(
+        service
+            .create(CreateNotificationRoute {
+                name: "On-call".to_string(),
+                enabled: true,
+                min_severity: "error".to_string(),
+                max_severity: "emergency".to_string(),
+                provider_ids: vec![primary.id],
+                ..Default::default()
+            })
+            .await,
+        Err(NotificationRouteError::DuplicateName { .. })
+    ));
+
+    assert!(service
+        .resolve_provider_models(NotificationSeverity::Info, &RouteQuery::any())
+        .await
+        .expect("info routing should resolve")
+        .is_empty());
+    let warning = service
+        .resolve_provider_models(NotificationSeverity::Warning, &RouteQuery::any())
+        .await
+        .expect("warning routing should resolve");
+    assert_eq!(warning.len(), 1, "disabled providers must be excluded");
+    assert_eq!(warning[0].id, primary.id);
+
+    let critical = service
+        .resolve_provider_models(NotificationSeverity::Critical, &RouteQuery::any())
+        .await
+        .expect("critical routing should resolve");
+    assert_eq!(critical.len(), 1, "bounded ranges must not overlap");
+    assert_eq!(critical[0].id, on_call.id);
+    assert!(service
+        .has_routable_provider()
+        .await
+        .expect("configured routing check should succeed"));
+
+    let updated = service
+        .update(
+            warning_route.id,
+            UpdateNotificationRoute {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("route should update");
+    assert!(!updated.enabled);
+    assert!(service
+        .resolve_provider_models(NotificationSeverity::Warning, &RouteQuery::any())
+        .await
+        .expect("disabled route should resolve")
+        .is_empty());
+
+    service
+        .delete(critical_route.id)
+        .await
+        .expect("route should delete");
+    assert!(matches!(
+        service.get(critical_route.id).await,
+        Err(NotificationRouteError::RouteNotFound { .. })
+    ));
+
+    test_db
+        .cleanup_all_tables()
+        .await
+        .expect("routing test data should clean up");
+}
+
+#[tokio::test]
+async fn coverage_reports_matching_routes_and_enabled_providers() {
+    let test_db = routing_test_database_or_skip!();
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+
+    let empty = service
+        .coverage(NotificationSeverity::Warning, &RouteQuery::any())
+        .await
+        .expect("coverage with no providers should resolve");
+    assert!(empty.route_ids.is_empty());
+    assert!(empty.provider_ids.is_empty());
+    assert!(!empty.any_provider_configured);
+
+    let now = Utc::now();
+    let insert_provider = |name: &'static str, enabled: bool| notification_providers::ActiveModel {
+        name: Set(name.to_string()),
+        provider_type: Set("slack".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(enabled),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    let on_call = insert_provider("On-call channel", true)
+        .insert(test_db.db.as_ref())
+        .await
+        .expect("on-call provider should insert");
+    let muted = insert_provider("Muted channel", false)
+        .insert(test_db.db.as_ref())
+        .await
+        .expect("muted provider should insert");
+    let critical_route = service
+        .create(CreateNotificationRoute {
+            name: "Critical only".to_string(),
+            enabled: true,
+            min_severity: "critical".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![on_call.id],
+            ..Default::default()
+        })
+        .await
+        .expect("critical route should create");
+    let warning_route = service
+        .create(CreateNotificationRoute {
+            name: "Warnings to muted".to_string(),
+            enabled: true,
+            min_severity: "warning".to_string(),
+            max_severity: "error".to_string(),
+            provider_ids: vec![muted.id],
+            ..Default::default()
+        })
+        .await
+        .expect("warning route should create");
+
+    let warning = service
+        .coverage(NotificationSeverity::Warning, &RouteQuery::any())
+        .await
+        .expect("warning coverage should resolve");
+    assert_eq!(warning.route_ids, vec![warning_route.id]);
+    assert!(
+        warning.provider_ids.is_empty(),
+        "a route whose only provider is disabled delivers nothing"
+    );
+    assert!(warning.any_provider_configured);
+
+    let critical = service
+        .coverage(NotificationSeverity::Critical, &RouteQuery::any())
+        .await
+        .expect("critical coverage should resolve");
+    assert_eq!(critical.route_ids, vec![critical_route.id]);
+    assert_eq!(critical.provider_ids, vec![on_call.id]);
+
+    let (route, providers) = service
+        .route_with_providers(warning_route.id)
+        .await
+        .expect("route providers should load");
+    assert_eq!(route.id, warning_route.id);
+    assert_eq!(
+        providers.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![muted.id],
+        "route tests must see disabled providers so they can be reported"
+    );
+    assert!(matches!(
+        service.route_with_providers(i32::MAX).await,
+        Err(NotificationRouteError::RouteNotFound { .. })
+    ));
+
+    test_db
+        .cleanup_all_tables()
+        .await
+        .expect("coverage test data should clean up");
+}
+
+#[test]
+fn coverage_severity_parsing_rejects_unknown_values() {
+    assert_eq!(
+        NotificationRoutingService::parse_severity(" Warn ").expect("alias should parse"),
+        NotificationSeverity::Warning
+    );
+    assert!(matches!(
+        NotificationRoutingService::parse_severity("loud"),
+        Err(NotificationRouteError::InvalidSeverity { value }) if value == "loud"
+    ));
+}
+
+#[tokio::test]
+async fn migration_backfills_and_reverses_provider_specific_routes() {
+    let mut test_db = routing_test_database_or_skip!();
+    let migrations = Migrator::migrations();
+    let migration_index = migrations
+        .iter()
+        .position(|migration| migration.name() == "m20260827_000001_create_notification_routes")
+        .expect("notification routes migration must be registered");
+    let migrations_to_remove = (migrations.len() - migration_index) as u32;
+
+    Migrator::down(test_db.db.as_ref(), Some(migrations_to_remove))
+        .await
+        .expect("notification routes migration should roll down before legacy data is seeded");
+
+    let now = Utc::now();
+    let slack = notification_providers::ActiveModel {
+        name: Set("Existing Slack".to_string()),
+        provider_type: Set("slack".to_string()),
+        config: Set("encrypted-slack-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(test_db.db.as_ref())
+    .await
+    .expect("legacy Slack provider should insert");
+    let email = notification_providers::ActiveModel {
+        name: Set("Existing email".to_string()),
+        provider_type: Set("email".to_string()),
+        config: Set("encrypted-email-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(test_db.db.as_ref())
+    .await
+    .expect("legacy email provider should insert");
+    let disabled_webhook = notification_providers::ActiveModel {
+        name: Set("Disabled webhook".to_string()),
+        provider_type: Set("webhook".to_string()),
+        config: Set("encrypted-webhook-config".to_string()),
+        enabled: Set(false),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(test_db.db.as_ref())
+    .await
+    .expect("disabled legacy webhook provider should insert");
+
+    // Apply every later migration too, so the route columns the service reads exist
+    Migrator::up(test_db.db.as_ref(), None)
+        .await
+        .expect("notification routes migration should apply to legacy providers");
+
+    let routing = NotificationRoutingService::new(test_db.connection_arc());
+    let routes = routing
+        .list(1, 20)
+        .await
+        .expect("backfilled routes should be readable");
+    assert_eq!(routes.total, 3);
+    let provider_assignments: HashSet<Vec<i32>> = routes
+        .items
+        .iter()
+        .map(|route| {
+            assert!(route.enabled);
+            assert_eq!(route.min_severity, "debug");
+            assert_eq!(route.max_severity, "emergency");
+            route.provider_ids.clone()
+        })
+        .collect();
+    assert_eq!(
+        provider_assignments,
+        HashSet::from([vec![slack.id], vec![email.id], vec![disabled_webhook.id],])
+    );
+    let resolved = routing
+        .resolve_provider_models(NotificationSeverity::Debug, &RouteQuery::any())
+        .await
+        .expect("backfilled routes should resolve enabled providers");
+    assert_eq!(
+        resolved
+            .into_iter()
+            .map(|provider| provider.id)
+            .collect::<HashSet<_>>(),
+        HashSet::from([slack.id, email.id]),
+        "disabled providers keep their route for later re-enabling but do not receive alerts"
+    );
+
+    let mut disabled_webhook_active: notification_providers::ActiveModel =
+        disabled_webhook.clone().into();
+    disabled_webhook_active.enabled = Set(true);
+    disabled_webhook_active
+        .update(test_db.db.as_ref())
+        .await
+        .expect("legacy disabled provider should be enableable");
+    let resolved_after_enabling = routing
+        .resolve_provider_models(NotificationSeverity::Debug, &RouteQuery::any())
+        .await
+        .expect("backfilled route should activate when its provider is enabled");
+    assert_eq!(
+        resolved_after_enabling
+            .into_iter()
+            .map(|provider| provider.id)
+            .collect::<HashSet<_>>(),
+        HashSet::from([slack.id, email.id, disabled_webhook.id])
+    );
+
+    Migrator::down(test_db.db.as_ref(), Some(migrations_to_remove))
+        .await
+        .expect("notification routes migration should reverse cleanly");
+    let down_error = notification_routes::Entity::find()
+        .one(test_db.db.as_ref())
+        .await
+        .expect_err("notification_routes table must be removed by down migration");
+    assert!(down_error.to_string().contains("notification_routes"));
+    let join_down_error = notification_route_providers::Entity::find()
+        .one(test_db.db.as_ref())
+        .await
+        .expect_err("notification_route_providers table must be removed by down migration");
+    assert!(join_down_error
+        .to_string()
+        .contains("notification_route_providers"));
+    assert_eq!(
+        notification_providers::Entity::find()
+            .count(test_db.db.as_ref())
+            .await
+            .expect("legacy providers must remain after route migration rollback"),
+        3
+    );
+
+    test_db.cleanup().await;
+}
+
+#[tokio::test]
+async fn overlapping_routes_fan_out_and_deduplicate_providers() {
+    let test_db = routing_test_database_or_skip!();
+    let now = Utc::now();
+    let general = notification_providers::ActiveModel {
+        name: Set("Slack general".to_string()),
+        provider_type: Set("slack".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(test_db.db.as_ref())
+    .await
+    .expect("general provider should insert");
+    let incidents = notification_providers::ActiveModel {
+        name: Set("Slack incidents".to_string()),
+        provider_type: Set("slack".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(test_db.db.as_ref())
+    .await
+    .expect("incidents provider should insert");
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+
+    // "Default route" matches everything and points at #general.
+    service
+        .create(CreateNotificationRoute {
+            name: "Default route".to_string(),
+            enabled: true,
+            min_severity: "debug".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![general.id],
+            ..Default::default()
+        })
+        .await
+        .expect("default route should create");
+    // "Critical incidents" overlaps Default's range for Critical/Emergency
+    // and points at #incidents — both routes must fire, once each, for a
+    // Critical event.
+    service
+        .create(CreateNotificationRoute {
+            name: "Critical incidents".to_string(),
+            enabled: true,
+            min_severity: "critical".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![incidents.id, general.id],
+            ..Default::default()
+        })
+        .await
+        .expect("critical incidents route should create");
+
+    let warning = service
+        .resolve_provider_models(NotificationSeverity::Warning, &RouteQuery::any())
+        .await
+        .expect("warning routing should resolve");
+    assert_eq!(
+        warning.iter().map(|p| p.id).collect::<HashSet<_>>(),
+        HashSet::from([general.id]),
+        "only the non-overlapping Default route matches a Warning event"
+    );
+
+    let critical = service
+        .resolve_provider_models(NotificationSeverity::Critical, &RouteQuery::any())
+        .await
+        .expect("critical routing should resolve");
+    let critical_ids: Vec<i32> = critical.iter().map(|p| p.id).collect();
+    assert_eq!(
+        critical_ids.len(),
+        2,
+        "a Critical event matched by both overlapping routes must still \
+         deliver once per distinct provider, not once per matching route: {critical_ids:?}"
+    );
+    assert_eq!(
+        critical.into_iter().map(|p| p.id).collect::<HashSet<_>>(),
+        HashSet::from([general.id, incidents.id]),
+        "fan-out must include every provider from every matching route, deduplicated"
+    );
+
+    test_db
+        .cleanup_all_tables()
+        .await
+        .expect("overlapping route test data should clean up");
+}
+
+fn row(project_id: i32, environment_id: Option<i32>) -> NotificationRouteProject {
+    NotificationRouteProject {
+        project_id,
+        environment_id,
+    }
+}
+
+fn notification_in(
+    project_id: Option<i32>,
+    environment_id: Option<i32>,
+    source: Option<NotificationSource>,
+) -> RouteQuery {
+    let mut notification = Notification::new("t", "m");
+    notification.project_id = project_id;
+    notification.environment_id = environment_id;
+    notification.source = source;
+    RouteQuery::for_notification(&notification)
+}
+
+#[test]
+fn a_route_without_filters_matches_every_notification() {
+    for query in [
+        notification_in(None, None, None),
+        notification_in(Some(1), Some(2), Some(NotificationSource::Uptime)),
+        RouteQuery::any(),
+    ] {
+        assert!(query.matches_sources(None));
+        assert!(query.matches_projects(false, &[]));
+    }
+}
+
+#[test]
+fn a_project_filter_matches_its_projects_and_environments() {
+    let rows = [row(1, None), row(2, Some(20))];
+    assert!(notification_in(Some(1), Some(10), None).matches_projects(true, &rows));
+    assert!(notification_in(Some(1), None, None).matches_projects(true, &rows));
+    assert!(notification_in(Some(2), Some(20), None).matches_projects(true, &rows));
+    assert!(
+        !notification_in(Some(2), Some(21), None).matches_projects(true, &rows),
+        "another environment of a project narrowed to one is not forwarded"
+    );
+    assert!(
+        !notification_in(Some(2), None, None).matches_projects(true, &rows),
+        "a project-wide notification is not forwarded by an environment row"
+    );
+    assert!(!notification_in(Some(3), None, None).matches_projects(true, &rows));
+    assert!(
+        !notification_in(None, None, None).matches_projects(true, &rows),
+        "a notification without a project skips project-filtered routes"
+    );
+}
+
+#[test]
+fn a_notification_known_to_have_no_environment_skips_environment_rows() {
+    let environment_rows = [row(2, Some(20))];
+    let whole_project = [row(2, None)];
+    let known = RouteQuery::partial(Some(2), None, Some(NotificationSource::MetricAlert));
+    assert!(
+        known.matches_projects(true, &environment_rows),
+        "an unknown environment may be the one the route forwards"
+    );
+    assert!(!known
+        .without_environment()
+        .matches_projects(true, &environment_rows));
+    assert!(known
+        .without_environment()
+        .matches_projects(true, &whole_project));
+    let any_project = RouteQuery::any().without_environment();
+    assert!(!any_project.matches_projects(true, &environment_rows));
+    assert!(any_project.matches_projects(true, &whole_project));
+}
+
+#[test]
+fn a_route_whose_projects_were_all_deleted_matches_nothing() {
+    for query in [
+        notification_in(Some(1), Some(10), Some(NotificationSource::Uptime)),
+        notification_in(None, None, None),
+        RouteQuery::any(),
+    ] {
+        assert!(!query.matches_projects(true, &[]));
+    }
+}
+
+#[test]
+fn a_source_filter_matches_only_its_sources() {
+    let sources = vec!["uptime".to_string(), "cron_monitor".to_string()];
+    assert!(
+        notification_in(None, None, Some(NotificationSource::Uptime))
+            .matches_sources(Some(&sources))
+    );
+    assert!(
+        !notification_in(None, None, Some(NotificationSource::ErrorTracking))
+            .matches_sources(Some(&sources))
+    );
+    assert!(
+        !notification_in(None, None, None).matches_sources(Some(&sources)),
+        "a notification without a source skips source-filtered routes"
+    );
+}
+
+/// A source this binary does not know (stored by a newer one) is never
+/// sent, so coverage must not report a route filtered only on such
+/// sources as covering anything: delivery would skip it.
+#[test]
+fn coverage_and_delivery_agree_on_a_filter_of_unknown_sources() {
+    let unknown = vec!["future_kind".to_string()];
+    assert!(!RouteQuery::any().matches_sources(Some(&unknown)));
+    assert!(!RouteQuery::partial(Some(1), None, None).matches_sources(Some(&unknown)));
+    for source in NotificationSource::ALL {
+        assert!(!notification_in(None, None, Some(source)).matches_sources(Some(&unknown)));
+    }
+    let mixed = vec!["future_kind".to_string(), "uptime".to_string()];
+    assert!(RouteQuery::any().matches_sources(Some(&mixed)));
+}
+
+#[test]
+fn a_partial_query_treats_what_it_does_not_know_as_any() {
+    let rows = [row(1, Some(10))];
+    let sources = vec!["uptime".to_string()];
+    assert!(RouteQuery::partial(None, None, None).matches_projects(true, &rows));
+    assert!(RouteQuery::partial(None, None, None).matches_sources(Some(&sources)));
+    assert!(RouteQuery::partial(Some(1), None, None).matches_projects(true, &rows));
+    assert!(!RouteQuery::partial(Some(2), None, None).matches_projects(true, &rows));
+    assert!(!RouteQuery::partial(Some(1), Some(11), None).matches_projects(true, &rows));
+    assert!(
+        !RouteQuery::partial(None, None, Some(NotificationSource::Platform))
+            .matches_sources(Some(&sources))
+    );
+}
+
+#[test]
+fn sources_are_parsed_deduplicated_and_empty_means_every_source() {
+    assert_eq!(
+        NotificationRoutingService::normalize_sources(vec![
+            "platform".to_string(),
+            " Uptime ".to_string(),
+            "uptime".to_string(),
+        ])
+        .expect("known sources should parse"),
+        Some(vec!["uptime".to_string(), "platform".to_string()])
+    );
+    assert_eq!(
+        NotificationRoutingService::normalize_sources(Vec::new()).expect("empty is valid"),
+        None
+    );
+    assert!(matches!(
+        NotificationRoutingService::normalize_sources(vec!["backup".to_string()]),
+        Err(NotificationRouteError::InvalidSource { value }) if value == "backup"
+    ));
+}
+
+#[test]
+fn project_rows_drop_environments_of_projects_forwarded_whole() {
+    assert_eq!(
+        NotificationRoutingService::normalize_projects(vec![
+            row(2, Some(20)),
+            row(1, Some(10)),
+            row(1, None),
+            row(2, Some(20)),
+        ])
+        .expect("rows should normalize"),
+        NormalizedProjects {
+            kept: vec![row(1, None), row(2, Some(20))],
+            redundant: vec![row(1, Some(10))],
+        }
+    );
+    let too_many = (0..=NotificationRoutingService::MAX_PROJECTS as i32)
+        .map(|project_id| row(project_id, None))
+        .collect();
+    assert!(matches!(
+        NotificationRoutingService::normalize_projects(too_many),
+        Err(NotificationRouteError::TooManyProjects { .. })
+    ));
+}
+
+pub(crate) async fn insert_project(db: &DatabaseConnection, slug: &str) -> (i32, i32) {
+    use temps_entities::{preset::Preset, upstream_config::UpstreamList};
+    let now = Utc::now();
+    let project = projects::ActiveModel {
+        name: Set(slug.to_string()),
+        slug: Set(slug.to_string()),
+        repo_owner: Set("owner".to_string()),
+        repo_name: Set(slug.to_string()),
+        main_branch: Set("main".to_string()),
+        preset: Set(Preset::NextJs),
+        directory: Set("/".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        is_deleted: Set(false),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("project should insert");
+    let environment = environments::ActiveModel {
+        project_id: Set(project.id),
+        name: Set("production".to_string()),
+        slug: Set(format!("{slug}-production")),
+        host: Set(format!("{slug}.example.com")),
+        subdomain: Set(format!("{slug}.example.com")),
+        upstreams: Set(UpstreamList::default()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("environment should insert");
+    (project.id, environment.id)
+}
+
+async fn provider_ids_for(
+    service: &NotificationRoutingService,
+    severity: NotificationSeverity,
+    query: RouteQuery,
+) -> HashSet<i32> {
+    service
+        .resolve_provider_models(severity, &query)
+        .await
+        .expect("routing should resolve")
+        .into_iter()
+        .map(|provider| provider.id)
+        .collect()
+}
+
+#[tokio::test]
+async fn routes_filtered_by_project_and_source_reach_only_their_channels() {
+    let test_db = routing_test_database_or_skip!();
+    let db = test_db.db.as_ref();
+    let now = Utc::now();
+    let insert_provider = |name: &'static str| notification_providers::ActiveModel {
+        name: Set(name.to_string()),
+        provider_type: Set("slack".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    let status = insert_provider("status channel")
+        .insert(db)
+        .await
+        .expect("provider");
+    let alerts = insert_provider("alerts channel")
+        .insert(db)
+        .await
+        .expect("provider");
+    let infra = insert_provider("infra channel")
+        .insert(db)
+        .await
+        .expect("provider");
+    let (shop, shop_production) = insert_project(db, "shop").await;
+    let (blog, blog_production) = insert_project(db, "blog").await;
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+
+    let status_route = service
+        .create(CreateNotificationRoute {
+            name: "Shop uptime, production".to_string(),
+            enabled: true,
+            min_severity: "debug".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![status.id],
+            projects: vec![row(shop, Some(shop_production))],
+            sources: vec!["uptime".to_string()],
+        })
+        .await
+        .expect("project and source route should create");
+    assert!(status_route.project_filter);
+    assert_eq!(
+        status_route.projects,
+        vec![row(shop, Some(shop_production))]
+    );
+    assert_eq!(status_route.sources, vec![NotificationSource::Uptime]);
+    service
+        .create(CreateNotificationRoute {
+            name: "Blog cron and errors".to_string(),
+            enabled: true,
+            min_severity: "warning".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![alerts.id],
+            projects: vec![row(blog, None)],
+            sources: vec!["cron_monitor".to_string(), "error_tracking".to_string()],
+        })
+        .await
+        .expect("project route should create");
+    service
+        .create(CreateNotificationRoute {
+            name: "Platform".to_string(),
+            enabled: true,
+            min_severity: "debug".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![infra.id],
+            sources: vec!["platform".to_string()],
+            ..Default::default()
+        })
+        .await
+        .expect("source-only route should create");
+
+    let warning = NotificationSeverity::Warning;
+    let uptime = Some(NotificationSource::Uptime);
+    assert_eq!(
+        provider_ids_for(
+            &service,
+            warning,
+            notification_in(Some(shop), Some(shop_production), uptime)
+        )
+        .await,
+        HashSet::from([status.id])
+    );
+    assert!(
+        provider_ids_for(
+            &service,
+            warning,
+            notification_in(Some(blog), Some(blog_production), uptime)
+        )
+        .await
+        .is_empty(),
+        "uptime of a project no route forwards reaches nobody"
+    );
+    assert_eq!(
+        provider_ids_for(
+            &service,
+            warning,
+            notification_in(
+                Some(blog),
+                Some(blog_production),
+                Some(NotificationSource::ErrorTracking)
+            )
+        )
+        .await,
+        HashSet::from([alerts.id])
+    );
+    assert!(
+        provider_ids_for(
+            &service,
+            NotificationSeverity::Info,
+            notification_in(Some(blog), None, Some(NotificationSource::CronMonitor))
+        )
+        .await
+        .is_empty(),
+        "the severity range still applies to a filtered route"
+    );
+    assert_eq!(
+        provider_ids_for(
+            &service,
+            warning,
+            notification_in(None, None, Some(NotificationSource::Platform))
+        )
+        .await,
+        HashSet::from([infra.id]),
+        "a notification without a project reaches only routes without a project filter"
+    );
+    assert!(
+        provider_ids_for(&service, warning, notification_in(Some(shop), None, None))
+            .await
+            .is_empty(),
+        "a notification without a source skips source-filtered routes"
+    );
+
+    let coverage = service
+        .coverage(warning, &RouteQuery::partial(Some(shop), None, uptime))
+        .await
+        .expect("coverage should resolve");
+    assert_eq!(coverage.route_ids, vec![status_route.id]);
+    assert_eq!(coverage.provider_ids, vec![status.id]);
+
+    assert!(matches!(
+        service
+            .create(CreateNotificationRoute {
+                name: "Unknown source".to_string(),
+                enabled: true,
+                min_severity: "debug".to_string(),
+                max_severity: "emergency".to_string(),
+                provider_ids: vec![status.id],
+                sources: vec!["backup".to_string()],
+                ..Default::default()
+            })
+            .await,
+        Err(NotificationRouteError::InvalidSource { .. })
+    ));
+    assert!(matches!(
+        service
+            .create(CreateNotificationRoute {
+                name: "Missing project".to_string(),
+                enabled: true,
+                min_severity: "debug".to_string(),
+                max_severity: "emergency".to_string(),
+                provider_ids: vec![status.id],
+                projects: vec![row(i32::MAX, None)],
+                ..Default::default()
+            })
+            .await,
+        Err(NotificationRouteError::ProjectNotFound { project_id }) if project_id == i32::MAX
+    ));
+    assert!(matches!(
+        service
+            .create(CreateNotificationRoute {
+                name: "Environment of another project".to_string(),
+                enabled: true,
+                min_severity: "debug".to_string(),
+                max_severity: "emergency".to_string(),
+                provider_ids: vec![status.id],
+                projects: vec![row(shop, Some(blog_production))],
+                ..Default::default()
+            })
+            .await,
+        Err(NotificationRouteError::EnvironmentNotFound { project_id, environment_id })
+            if project_id == shop && environment_id == blog_production
+    ));
+    // A whole-project row makes its environment rows redundant, but a foreign one is still refused.
+    assert!(matches!(
+        service
+            .create(CreateNotificationRoute {
+                name: "Whole project with a foreign environment".to_string(),
+                enabled: true,
+                min_severity: "debug".to_string(),
+                max_severity: "emergency".to_string(),
+                provider_ids: vec![status.id],
+                projects: vec![row(shop, None), row(shop, Some(blog_production))],
+                ..Default::default()
+            })
+            .await,
+        Err(NotificationRouteError::EnvironmentNotFound { project_id, environment_id })
+            if project_id == shop && environment_id == blog_production
+    ));
+    assert!(matches!(
+        service
+            .update(
+                status_route.id,
+                UpdateNotificationRoute {
+                    projects: Some(vec![row(shop, None), row(shop, Some(i32::MAX))]),
+                    ..Default::default()
+                },
+            )
+            .await,
+        Err(NotificationRouteError::EnvironmentNotFound { project_id, environment_id })
+            if project_id == shop && environment_id == i32::MAX
+    ));
+    let whole = service
+        .create(CreateNotificationRoute {
+            name: "Whole shop".to_string(),
+            enabled: true,
+            min_severity: "debug".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![status.id],
+            projects: vec![row(shop, None), row(shop, Some(shop_production))],
+            ..Default::default()
+        })
+        .await
+        .expect("an own redundant environment row should be accepted");
+    assert_eq!(whole.projects, vec![row(shop, None)]);
+    service
+        .delete(whole.id)
+        .await
+        .expect("the whole-project route should delete");
+
+    // Clearing both filters makes the route forward everything again.
+    let cleared = service
+        .update(
+            status_route.id,
+            UpdateNotificationRoute {
+                projects: Some(Vec::new()),
+                sources: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("filters should clear");
+    assert!(!cleared.project_filter);
+    assert!(cleared.projects.is_empty());
+    assert!(cleared.sources.is_empty());
+    assert!(
+        provider_ids_for(&service, warning, notification_in(None, None, None))
+            .await
+            .contains(&status.id)
+    );
+
+    test_db
+        .cleanup_all_tables()
+        .await
+        .expect("filter test data should clean up");
+}
+
+#[tokio::test]
+async fn a_route_update_during_resolution_is_seen_whole_or_not_at_all() {
+    let test_db = routing_test_database_or_skip!();
+    let db = test_db.db.as_ref();
+    let now = Utc::now();
+    let insert_provider = |name: &'static str| notification_providers::ActiveModel {
+        name: Set(name.to_string()),
+        provider_type: Set("webhook".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    let operations = insert_provider("operations webhook")
+        .insert(db)
+        .await
+        .expect("provider");
+    let project_b_hook = insert_provider("project B webhook")
+        .insert(db)
+        .await
+        .expect("provider");
+    let (project_a, _) = insert_project(db, "project-a").await;
+    let (project_b, _) = insert_project(db, "project-b").await;
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+    let route = service
+        .create(CreateNotificationRoute {
+            name: "Everything to operations".to_string(),
+            enabled: true,
+            min_severity: "debug".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![operations.id],
+            ..Default::default()
+        })
+        .await
+        .expect("route should create");
+
+    // While a project A alert is being resolved, an admin narrows the
+    // route to project B and points it at B's webhook in one save.
+    let editor = service.clone();
+    let (_, providers) = service
+        .routed_providers_between(
+            Some(NotificationSeverity::Critical),
+            &notification_in(Some(project_a), None, None),
+            || async move {
+                editor
+                    .update(
+                        route.id,
+                        UpdateNotificationRoute {
+                            provider_ids: Some(vec![project_b_hook.id]),
+                            projects: Some(vec![row(project_b, None)]),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("route should update");
+            },
+        )
+        .await
+        .expect("routing should resolve");
+    let reached: Vec<i32> = providers.iter().map(|provider| provider.id).collect();
+    assert_eq!(
+        reached,
+        vec![operations.id],
+        "project A's alert follows the route as it was when resolution began, \
+         never the old filter with the new destinations"
+    );
+    assert!(
+        provider_ids_for(
+            &service,
+            NotificationSeverity::Critical,
+            notification_in(Some(project_a), None, None)
+        )
+        .await
+        .is_empty(),
+        "after the update, project A's alerts reach nobody"
+    );
+
+    test_db
+        .cleanup_all_tables()
+        .await
+        .expect("snapshot test data should clean up");
+}
+
+#[tokio::test]
+async fn a_route_whose_projects_are_deleted_stops_forwarding_instead_of_widening() {
+    let test_db = routing_test_database_or_skip!();
+    let db = test_db.db.as_ref();
+    let now = Utc::now();
+    let provider = notification_providers::ActiveModel {
+        name: Set("project channel".to_string()),
+        provider_type: Set("slack".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("provider should insert");
+    let (project_id, environment_id) = insert_project(db, "gone").await;
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+    let route = service
+        .create(CreateNotificationRoute {
+            name: "Gone project".to_string(),
+            enabled: true,
+            min_severity: "debug".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![provider.id],
+            projects: vec![row(project_id, Some(environment_id))],
+            ..Default::default()
+        })
+        .await
+        .expect("route should create");
+
+    projects::Entity::delete_by_id(project_id)
+        .exec(db)
+        .await
+        .expect("project should delete");
+
+    let reloaded = service.get(route.id).await.expect("route should remain");
+    assert!(
+        reloaded.projects.is_empty(),
+        "rows cascade with the project"
+    );
+    assert!(reloaded.project_filter, "the route stays narrowed");
+    for query in [
+        notification_in(None, None, None),
+        notification_in(Some(project_id), Some(environment_id), None),
+        RouteQuery::any(),
+    ] {
+        assert!(
+            provider_ids_for(&service, NotificationSeverity::Critical, query)
+                .await
+                .is_empty(),
+            "a route whose projects are gone must not widen to every project"
+        );
+    }
+
+    test_db
+        .cleanup_all_tables()
+        .await
+        .expect("deleted project test data should clean up");
+}
+
+#[tokio::test]
+async fn a_combined_notification_reaches_each_destination_of_its_sources_once() {
+    let test_db = routing_test_database_or_skip!();
+    let db = test_db.db.as_ref();
+    let now = Utc::now();
+    let insert_provider = |name: &'static str| notification_providers::ActiveModel {
+        name: Set(name.to_string()),
+        provider_type: Set("slack".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    let shared = insert_provider("shared channel")
+        .insert(db)
+        .await
+        .expect("provider");
+    let deploys = insert_provider("deploy channel")
+        .insert(db)
+        .await
+        .expect("provider");
+    let metrics = insert_provider("metrics channel")
+        .insert(db)
+        .await
+        .expect("provider");
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+    for (name, provider_id, sources) in [
+        (
+            "Shared, both kinds",
+            shared.id,
+            vec!["deployment", "metric_alert"],
+        ),
+        ("Shared, everything", shared.id, vec![]),
+        ("Deployments", deploys.id, vec!["deployment"]),
+        ("Metric alerts", metrics.id, vec!["metric_alert"]),
+    ] {
+        service
+            .create(CreateNotificationRoute {
+                name: name.to_string(),
+                enabled: true,
+                min_severity: "debug".to_string(),
+                max_severity: "emergency".to_string(),
+                provider_ids: vec![provider_id],
+                sources: sources.into_iter().map(str::to_string).collect(),
+                ..Default::default()
+            })
+            .await
+            .expect("route should create");
+    }
+
+    for (primary, extra) in [
+        (
+            NotificationSource::Deployment,
+            NotificationSource::MetricAlert,
+        ),
+        (
+            NotificationSource::MetricAlert,
+            NotificationSource::Deployment,
+        ),
+    ] {
+        let mut recovery = Notification::new("Resolved: 2 alarms", "Both cleared");
+        recovery.source = Some(primary);
+        recovery.extra_sources = vec![extra];
+        let reached: Vec<i32> = service
+            .resolve_provider_models(
+                NotificationSeverity::Info,
+                &RouteQuery::for_notification(&recovery),
+            )
+            .await
+            .expect("routing should resolve")
+            .into_iter()
+            .map(|provider| provider.id)
+            .collect();
+        let mut sorted = reached.clone();
+        sorted.sort_unstable();
+        let mut expected = vec![shared.id, deploys.id, metrics.id];
+        expected.sort_unstable();
+        assert_eq!(
+            sorted, expected,
+            "{primary}+{extra}: each destination once, including the one per source"
+        );
+    }
+
+    let mut lifecycle_only = Notification::new("Resolved: restart", "Cleared");
+    lifecycle_only.source = Some(NotificationSource::Deployment);
+    assert_eq!(
+        provider_ids_for(
+            &service,
+            NotificationSeverity::Info,
+            RouteQuery::for_notification(&lifecycle_only)
+        )
+        .await,
+        HashSet::from([shared.id, deploys.id]),
+        "a single-source notification still skips the other source's destination"
+    );
+
+    test_db
+        .cleanup_all_tables()
+        .await
+        .expect("combined notification test data should clean up");
+}
+
+#[tokio::test]
+async fn soft_deleted_environments_and_projects_leave_the_route_editable() {
+    let test_db = routing_test_database_or_skip!();
+    let db = test_db.db.as_ref();
+    let now = Utc::now();
+    let provider = notification_providers::ActiveModel {
+        name: Set("project channel".to_string()),
+        provider_type: Set("slack".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("provider should insert");
+    let (shop, shop_production) = insert_project(db, "shop").await;
+    let (blog, blog_production) = insert_project(db, "blog").await;
+    let (gone, _) = insert_project(db, "gone").await;
+    let staging = environments::ActiveModel {
+        project_id: Set(shop),
+        name: Set("staging".to_string()),
+        slug: Set("shop-staging".to_string()),
+        host: Set("shop-staging.example.com".to_string()),
+        subdomain: Set("shop-staging.example.com".to_string()),
+        upstreams: Set(temps_entities::upstream_config::UpstreamList::default()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("environment should insert");
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+    let route = service
+        .create(CreateNotificationRoute {
+            name: "Shop and blog".to_string(),
+            enabled: true,
+            min_severity: "debug".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![provider.id],
+            projects: vec![
+                row(shop, Some(shop_production)),
+                row(shop, Some(staging.id)),
+                row(blog, Some(blog_production)),
+                row(gone, None),
+            ],
+            ..Default::default()
+        })
+        .await
+        .expect("route should create");
+
+    let mut retired: environments::ActiveModel = staging.into();
+    retired.deleted_at = Set(Some(now));
+    retired
+        .update(db)
+        .await
+        .expect("environment should soft-delete");
+    let mut deleted: projects::ActiveModel = projects::Entity::find_by_id(gone)
+        .one(db)
+        .await
+        .expect("project should load")
+        .expect("project should exist")
+        .into();
+    deleted.is_deleted = Set(true);
+    deleted
+        .update(db)
+        .await
+        .expect("project should soft-delete");
+
+    let reloaded = service.get(route.id).await.expect("route should load");
+    assert_eq!(
+        reloaded.projects,
+        vec![
+            row(shop, Some(shop_production)),
+            row(blog, Some(blog_production))
+        ],
+        "rows of a soft-deleted environment or project are not shown"
+    );
+    let listed = service
+        .list(1, 20)
+        .await
+        .expect("routes should list")
+        .items
+        .into_iter()
+        .find(|listed| listed.id == route.id)
+        .expect("the route should be listed");
+    assert_eq!(listed.projects, reloaded.projects);
+
+    // Saving back what the form shows succeeds instead of refusing the retired rows.
+    let renamed = service
+        .update(
+            route.id,
+            UpdateNotificationRoute {
+                name: Some("Shop and blog, renamed".to_string()),
+                projects: Some(reloaded.projects.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the route should save with the rows it shows");
+    assert_eq!(renamed.projects, reloaded.projects);
+    assert!(provider_ids_for(
+        &service,
+        NotificationSeverity::Critical,
+        notification_in(Some(shop), Some(shop_production), None)
+    )
+    .await
+    .contains(&provider.id));
+
+    test_db
+        .cleanup_all_tables()
+        .await
+        .expect("soft delete test data should clean up");
+}
+
+async fn stored_enabled_columns(db: &DatabaseConnection, route_id: i32) -> (bool, bool) {
+    let route = notification_routes::Entity::find_by_id(route_id)
+        .one(db)
+        .await
+        .expect("route should load")
+        .expect("route exists");
+    (route.enabled, route.filtered_enabled)
+}
+
+/// What a binary from before the route filters delivers through: it reads
+/// only `enabled` and ignores the filters.
+async fn routes_an_older_binary_delivers_through(db: &DatabaseConnection) -> Vec<i32> {
+    db.query_all(sea_orm::Statement::from_string(
+        sea_orm::DatabaseBackend::Postgres,
+        "SELECT id FROM notification_routes WHERE enabled ORDER BY id".to_string(),
+    ))
+    .await
+    .expect("routes should list")
+    .into_iter()
+    .map(|row| row.try_get::<i32>("", "id").expect("an id"))
+    .collect()
+}
+
+/// A binary-only rollback leaves this schema under a binary that ignores
+/// the filters: it must see a filtered route as disabled rather than
+/// forward every project's notifications through it.
+#[tokio::test]
+async fn an_older_binary_never_delivers_through_a_filtered_route() {
+    let mut test_db = routing_test_database_or_skip!();
+    let db = test_db.db.as_ref();
+    let now = Utc::now();
+    let provider = notification_providers::ActiveModel {
+        name: Set("Rollback Slack".to_string()),
+        provider_type: Set("slack".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("provider should insert");
+    let (project_id, _) = insert_project(db, "binary-rollback").await;
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+    let create = |name: &str, projects: Vec<NotificationRouteProject>, sources: Vec<String>| {
+        CreateNotificationRoute {
+            name: name.to_string(),
+            enabled: true,
+            min_severity: "debug".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![provider.id],
+            projects,
+            sources,
+        }
+    };
+    let by_project = service
+        .create(create("By project", vec![row(project_id, None)], vec![]))
+        .await
+        .expect("project route should create");
+    let by_source = service
+        .create(create("By source", vec![], vec!["uptime".to_string()]))
+        .await
+        .expect("source route should create");
+    let everything = service
+        .create(create("Everything", vec![], vec![]))
+        .await
+        .expect("unfiltered route should create");
+    // The catch-all route of the provider was not created here; leave it out.
+    let ours = [by_project.id, by_source.id, everything.id];
+
+    assert!(by_project.enabled && by_source.enabled && everything.enabled);
+    assert_eq!(
+        stored_enabled_columns(db, by_project.id).await,
+        (false, true)
+    );
+    assert_eq!(
+        stored_enabled_columns(db, by_source.id).await,
+        (false, true)
+    );
+    assert_eq!(
+        stored_enabled_columns(db, everything.id).await,
+        (true, false)
+    );
+    let older: Vec<i32> = routes_an_older_binary_delivers_through(db)
+        .await
+        .into_iter()
+        .filter(|id| ours.contains(id))
+        .collect();
+    assert_eq!(older, vec![everything.id], "only the unfiltered route");
+
+    // This binary still delivers through the filtered routes.
+    let reached = service
+        .coverage(
+            NotificationSeverity::Error,
+            &RouteQuery::partial(Some(project_id), None, Some(NotificationSource::Uptime)),
+        )
+        .await
+        .expect("coverage should resolve")
+        .route_ids;
+    for id in ours {
+        assert!(reached.contains(&id), "{id} in {reached:?}");
+    }
+
+    // Lifting the filter moves the state back to `enabled`; adding one moves it away.
+    let lifted = service
+        .update(
+            by_source.id,
+            UpdateNotificationRoute {
+                sources: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("filter should lift");
+    assert!(lifted.enabled);
+    assert_eq!(
+        stored_enabled_columns(db, by_source.id).await,
+        (true, false)
+    );
+    let narrowed = service
+        .update(
+            everything.id,
+            UpdateNotificationRoute {
+                projects: Some(vec![row(project_id, None)]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("filter should apply");
+    assert!(narrowed.enabled);
+    assert_eq!(
+        stored_enabled_columns(db, everything.id).await,
+        (false, true)
+    );
+
+    // Disabling a filtered route clears both columns.
+    let disabled = service
+        .update(
+            by_project.id,
+            UpdateNotificationRoute {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("route should disable");
+    assert!(!disabled.enabled);
+    assert_eq!(
+        stored_enabled_columns(db, by_project.id).await,
+        (false, false)
+    );
+
+    // An older binary re-enabled a filtered route: it stays filtered here.
+    db.execute_unprepared(&format!(
+        "UPDATE notification_routes SET enabled = TRUE WHERE id = {}",
+        by_project.id
+    ))
+    .await
+    .expect("older binary write");
+    let reenabled = service.get(by_project.id).await.expect("route loads");
+    assert!(reenabled.enabled && reenabled.project_filter);
+    let elsewhere = service
+        .coverage(
+            NotificationSeverity::Error,
+            &RouteQuery::partial(Some(project_id + 1_000), None, None),
+        )
+        .await
+        .expect("coverage should resolve");
+    assert!(!elsewhere.route_ids.contains(&by_project.id));
+
+    test_db.cleanup().await;
+}
+
+#[tokio::test]
+async fn route_filters_migration_applies_and_reverts() {
+    let mut test_db = routing_test_database_or_skip!();
+    let migrations = Migrator::migrations();
+    let migration_index = migrations
+        .iter()
+        .position(|migration| migration.name() == "m20261222_000001_notification_route_filters")
+        .expect("notification route filters migration must be registered");
+    let migrations_to_remove = (migrations.len() - migration_index) as u32;
+    let now = Utc::now();
+    let provider = notification_providers::ActiveModel {
+        name: Set("Existing Slack".to_string()),
+        provider_type: Set("slack".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(test_db.db.as_ref())
+    .await
+    .expect("provider should insert");
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+    let route = service
+        .create(CreateNotificationRoute {
+            name: "Existing route".to_string(),
+            enabled: true,
+            min_severity: "warning".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![provider.id],
+            sources: vec!["uptime".to_string()],
+            ..Default::default()
+        })
+        .await
+        .expect("route should create");
+    let (project_id, _) = insert_project(test_db.db.as_ref(), "rollback").await;
+    let project_route = service
+        .create(CreateNotificationRoute {
+            name: "One project".to_string(),
+            enabled: true,
+            min_severity: "debug".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![provider.id],
+            projects: vec![row(project_id, None)],
+            ..Default::default()
+        })
+        .await
+        .expect("project route should create");
+    let unfiltered_route = service
+        .create(CreateNotificationRoute {
+            name: "Everything".to_string(),
+            enabled: true,
+            min_severity: "debug".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![provider.id],
+            ..Default::default()
+        })
+        .await
+        .expect("unfiltered route should create");
+
+    Migrator::down(test_db.db.as_ref(), Some(migrations_to_remove))
+        .await
+        .expect("route filters migration should revert");
+    let columns: Vec<String> = test_db
+        .db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_schema = current_schema() AND table_name = 'notification_routes'"
+                .to_string(),
+        ))
+        .await
+        .expect("columns should list")
+        .into_iter()
+        .map(|row| {
+            row.try_get::<String>("", "column_name")
+                .expect("column name")
+        })
+        .collect();
+    assert!(!columns.contains(&"sources".to_string()), "{columns:?}");
+    assert!(
+        !columns.contains(&"project_filter".to_string()),
+        "{columns:?}"
+    );
+    assert!(
+        !columns.contains(&"filtered_enabled".to_string()),
+        "{columns:?}"
+    );
+    assert!(notification_route_projects::Entity::find()
+        .one(test_db.db.as_ref())
+        .await
+        .is_err());
+
+    Migrator::up(test_db.db.as_ref(), None)
+        .await
+        .expect("route filters migration should apply again");
+    let reapplied = service
+        .get(route.id)
+        .await
+        .expect("route survives the round trip");
+    assert!(
+        reapplied.sources.is_empty(),
+        "a reverted filter comes back unfiltered"
+    );
+    assert!(!reapplied.project_filter);
+    assert_eq!(reapplied.provider_ids, vec![provider.id]);
+    for filtered in [route.id, project_route.id] {
+        assert!(
+            !service.get(filtered).await.expect("route survives").enabled,
+            "a route that lost its filters is disabled rather than widened to every project"
+        );
+    }
+    assert!(
+        service
+            .get(unfiltered_route.id)
+            .await
+            .expect("route survives")
+            .enabled,
+        "a route without filters keeps forwarding"
+    );
+    assert!(
+        test_db
+            .db
+            .execute_unprepared(&format!(
+                "UPDATE notification_routes SET sources = ARRAY['backup'] WHERE id = {}",
+                route.id
+            ))
+            .await
+            .is_err(),
+        "the CHECK refuses an unknown source"
+    );
+    assert!(
+        test_db
+            .db
+            .execute_unprepared(&format!(
+                "UPDATE notification_routes SET sources = ARRAY[]::TEXT[] WHERE id = {}",
+                route.id
+            ))
+            .await
+            .is_err(),
+        "the CHECK refuses an empty filter, which would match nothing"
+    );
+
+    test_db.cleanup().await;
+}
