@@ -6080,6 +6080,93 @@ async fn a_job_beside_a_worker_container_gets_its_deployments_variables(
     Ok(())
 }
 
+/// A container created under file delivery holds only `*_FILE` pointers.
+/// When its environment is switched back to `env` without a redeploy, a job
+/// run beside it must get the credentials recomputed into its environment,
+/// not that container's pointers to files the run does not have.
+#[tokio::test]
+async fn a_job_beside_a_container_created_under_file_delivery_gets_its_credentials_after_a_switch_back(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::services::workflow_planner::WorkflowPlanner;
+    use temps_entities::{env_var_environments, env_vars};
+
+    const SEEDED: &str = "seeded-switch-back-value-8d2e";
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping the switch-back job import test");
+        return Ok(());
+    }
+
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, _deployment, container) = setup_test_deployment(&db).await?;
+    let var = env_vars::ActiveModel {
+        project_id: Set(project.id),
+        environment_id: Set(Some(environment.id)),
+        key: Set("APP_SECRET".to_string()),
+        value: Set(SEEDED.to_string()),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    env_var_environments::ActiveModel {
+        env_var_id: Set(var.id),
+        environment_id: Set(environment.id),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+
+    // The running container was created under `file`; the environment is
+    // on `env` (its default) now.
+    let mut deployer = MockContainerDeployer::new();
+    deployer.expect_get_container_info().returning(|id| {
+        Ok(temps_deployer::ContainerInfo {
+            container_id: id.to_string(),
+            container_name: id.to_string(),
+            image_name: "nginx:latest".to_string(),
+            created_at: Utc::now(),
+            environment_vars: std::collections::HashMap::from([
+                (
+                    "APP_SECRET_FILE".to_string(),
+                    "/run/secrets/APP_SECRET".to_string(),
+                ),
+                ("HOST".to_string(), "0.0.0.0".to_string()),
+            ]),
+            status: temps_deployer::ContainerStatus::Running,
+            ..Default::default()
+        })
+    });
+    let service = create_cleanup_service_for_test(db.clone(), Arc::new(deployer));
+    let server_config = Arc::new(temps_config::ServerConfig::new(
+        "127.0.0.1:3000".to_string(),
+        "postgresql://test".to_string(),
+        None,
+        Some("127.0.0.1:8000".to_string()),
+    )?);
+    service.set_workflow_planner(Arc::new(WorkflowPlanner::new(
+        db.clone(),
+        Arc::new(temps_deployment_logs::LogService::new(std::env::temp_dir())),
+        create_test_external_service_manager(db.clone()),
+        Arc::new(temps_config::ConfigService::new(server_config, db.clone())),
+        Arc::new(temps_error_tracking::DSNService::new(db.clone())),
+        create_test_encryption_service(),
+    )));
+
+    let imported = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await?;
+    assert!(
+        imported.secret_files.is_empty(),
+        "env delivery imports variables only"
+    );
+    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
+    assert_eq!(vars.get("APP_SECRET").map(String::as_str), Some(SEEDED));
+    assert!(!vars.contains_key("APP_SECRET_FILE"), "{:?}", vars.keys());
+    Ok(())
+}
+
 // Helper function to setup a test deployment with a container
 async fn setup_test_deployment(
     db: &Arc<temps_database::DbConnection>,

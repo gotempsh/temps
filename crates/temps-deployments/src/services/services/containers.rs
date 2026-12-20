@@ -925,7 +925,11 @@ impl DeploymentService {
     /// - when the environment delivers credentials as files (ADR-137),
     ///   because the container's configured environment then holds none of
     ///   them. The run gets them the way the deployment does, as files
-    ///   under `/run/secrets`, never back in its environment.
+    ///   under `/run/secrets`, never back in its environment;
+    /// - when the container was created under file delivery and the
+    ///   environment has since been switched back to `env` without a
+    ///   redeploy: its environment holds only `*_FILE` pointers, so the run
+    ///   gets the variables, in its environment, as `env` delivers them.
     ///
     /// Carries secret values: never log the result (its `Debug` prints
     /// names only).
@@ -953,13 +957,21 @@ impl DeploymentService {
         let delivery = environment.credential_delivery;
         let in_environment = delivery == EnvironmentCredentialDelivery::Env;
         if container.node_id.is_none() && in_environment {
-            return Ok(self
-                .get_container_env_variables(project_id, environment_id, container_id)
-                .await?
-                .into());
+            let configured = self
+                .get_container_env_variables(project_id, environment_id, container_id.clone())
+                .await?;
+            // A container created before the environment was switched back
+            // to `env` names its credentials without holding them; copying
+            // its environment would leave the run with neither.
+            if !temps_workload_env::holds_moved_credentials(&configured) {
+                return Ok(configured.into());
+            }
         }
         let placement = match container.node_id {
             Some(node_id) => format!("on node {node_id}"),
+            None if in_environment => {
+                "created while its environment delivered credentials as files".to_string()
+            }
             None => "whose environment delivers credentials as files".to_string(),
         };
         let planner = self.workflow_planner.get().ok_or_else(|| {

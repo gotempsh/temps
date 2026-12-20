@@ -350,6 +350,24 @@ pub fn deliver_credentials(
     })
 }
 
+/// Whether an instance's configured environment was produced by
+/// [`CredentialDelivery::File`]: some `<NAME>_FILE` points at
+/// `SECRETS_DIR/<NAME>` and `<NAME>` itself is absent. Such an environment
+/// names its credentials without holding them, so whoever copies it (a job
+/// run beside the instance) must recompute them rather than reuse it.
+pub fn holds_moved_credentials(env: &[(String, String)]) -> bool {
+    env.iter().any(|(name, value)| {
+        let Some(moved) = name.strip_suffix("_FILE") else {
+            return false;
+        };
+        value
+            .strip_prefix(SECRETS_DIR)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|file| file == moved)
+            && !env.iter().any(|(other, _)| other == moved)
+    })
+}
+
 fn valid_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars
@@ -827,6 +845,43 @@ mod tests {
         );
         assert!(delivered.moved.is_empty());
         assert!(delivered.shadowed.is_empty());
+    }
+
+    #[test]
+    fn an_environment_produced_by_file_delivery_is_recognised() {
+        let source = vars(&[
+            ("DATABASE_URL", "postgres://app:pw-123456@db:5432/app"),
+            ("PORT", "3000"),
+        ]);
+        let as_files = deliver_credentials(
+            CredentialDelivery::File,
+            source.clone(),
+            [],
+            &nothing_public,
+        )
+        .unwrap();
+        let as_files: Vec<_> = as_files.env.into_iter().collect();
+        assert!(holds_moved_credentials(&as_files));
+
+        let in_env =
+            deliver_credentials(CredentialDelivery::Env, source, [], &nothing_public).unwrap();
+        let in_env: Vec<_> = in_env.env.into_iter().collect();
+        assert!(!holds_moved_credentials(&in_env));
+
+        // A workload's own pointer elsewhere, or one beside its variable,
+        // is not a moved credential.
+        assert!(!holds_moved_credentials(&vars(&[(
+            "CERT_FILE",
+            "/etc/app/cert.pem"
+        )])));
+        assert!(!holds_moved_credentials(&vars(&[
+            ("TOKEN_FILE", "/run/secrets/TOKEN"),
+            ("TOKEN", "abc"),
+        ])));
+        assert!(!holds_moved_credentials(&vars(&[(
+            "TOKEN_FILE",
+            "/run/secrets/OTHER"
+        )])));
     }
 
     #[test]
