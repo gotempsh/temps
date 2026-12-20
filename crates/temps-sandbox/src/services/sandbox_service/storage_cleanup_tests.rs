@@ -15,11 +15,13 @@ use super::{
     reconcile::VM_RECONCILE_REPORTED_IDS,
     source_import::{
         authorize_seed_connection, clean_git_environment, clone_url_names_repository,
-        connection_clone_credentials, git_source_network_options, project_clone_url,
+        connection_clone_credentials, git_credential_helper_path, git_credential_helper_script,
+        git_credential_options, git_source_network_options, project_clone_url,
         provider_clone_url_names_repository, provider_for_connection,
         sandbox_image_is_trusted_for_credentials, sanitize_privileged_import_environment,
-        tarball_extract_command, validate_connection_clone_origin, ProjectCloneUrl,
-        ProjectRepositoryGrant, SeedConnectionAuthority, SourceNetworkPin,
+        shell_escape_service, tarball_extract_command, validate_connection_clone_origin,
+        validate_git_credential_values, ProjectCloneUrl, ProjectRepositoryGrant,
+        SeedConnectionAuthority, SourceNetworkPin,
     },
 };
 use async_trait::async_trait;
@@ -3611,18 +3613,147 @@ fn tarball_import_disables_image_curl_configuration_before_other_flags() {
 
 #[test]
 fn git_import_uses_an_allowlisted_environment_without_secret_values() {
-    let environment = clean_git_environment(
-        "/root/.temps-source-auth-7",
-        Some("/root/.temps-source-auth-7/askpass.sh"),
-    );
+    let environment = clean_git_environment("/root/.temps-source-auth-7");
 
     assert!(environment.starts_with("env -i "));
     assert!(environment.contains("GIT_CONFIG_COUNT=0"));
     assert!(environment.contains("GIT_SSL_NO_VERIFY=false"));
-    assert!(environment.contains("GIT_ASKPASS="));
+    // Git executes a `GIT_ASKPASS` program directly, which the `noexec`
+    // tmpfs holding the credentials refuses.
+    assert!(!environment.contains("ASKPASS"));
     assert!(!environment.contains("GIT_PASS="));
     assert!(!environment.contains("GIT_USER="));
     assert!(!environment.contains("GIT_TRACE"));
+}
+
+#[test]
+fn git_credentials_git_cannot_carry_are_refused_without_echoing_them() {
+    assert!(validate_git_credential_values("x-access-token", "ghs_a b=c%d").is_ok());
+    for (username, password) in [
+        ("x-access-token", "ghs_secret\nusername=evil"),
+        ("x-access-token", "ghs_secret\r"),
+        ("x-access-token", "ghs_\0secret"),
+        ("user\nname", "ghs_secret"),
+    ] {
+        let err = validate_git_credential_values(username, password)
+            .expect_err("an unrepresentable credential is refused");
+        let message = err.to_string();
+        assert!(message.contains("line break or NUL"), "{message}");
+        assert!(!message.contains("ghs_"), "{message}");
+        assert!(!message.contains("user"), "{message}");
+    }
+}
+
+#[test]
+fn git_credential_options_drop_other_helpers_and_add_only_the_file_reader() {
+    let auth_dir = "/run/secrets/.temps-source-auth-7";
+    assert_eq!(
+        git_credential_options(auth_dir, false),
+        " -c credential.helper="
+    );
+    assert_eq!(
+        git_credential_options(auth_dir, true),
+        " -c credential.helper= -c 'credential.helper=!sh /run/secrets/.temps-source-auth-7/credential.sh'"
+    );
+    assert_eq!(
+        git_credential_helper_path(auth_dir),
+        "/run/secrets/.temps-source-auth-7/credential.sh"
+    );
+    // The shell Git hands the helper to sees a path with a space as one word.
+    assert_eq!(
+        git_credential_options("/tmp/auth dir", true),
+        " -c credential.helper= -c 'credential.helper=!sh '\\''/tmp/auth dir/credential.sh'\\'''"
+    );
+}
+
+/// Git, given the options a clone runs with, takes the username and password
+/// from the root-only files through a helper that has no execute permission:
+/// `/run/secrets` is a `noexec` tmpfs, where a `GIT_ASKPASS` shim cannot run.
+/// The directory has a space in its name, which the helper command quotes.
+#[test]
+fn git_reads_clone_credentials_through_a_helper_it_never_executes() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let auth_dir = std::env::temp_dir().join(format!(
+        "temps source auth test-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&auth_dir).unwrap();
+    let auth_dir_str = auth_dir.to_str().unwrap();
+    let user_file = auth_dir.join("username");
+    let password_file = auth_dir.join("password");
+    std::fs::write(&user_file, "x-access-token").unwrap();
+    std::fs::write(&password_file, "ghs_secret token").unwrap();
+    let helper_path = git_credential_helper_path(auth_dir_str);
+    std::fs::write(
+        &helper_path,
+        git_credential_helper_script(
+            &shell_escape_service(user_file.to_str().unwrap()),
+            &shell_escape_service(password_file.to_str().unwrap()),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let fill = |with_credentials: bool| {
+        let command = format!(
+            "{} git{} credential fill",
+            clean_git_environment(auth_dir_str),
+            git_credential_options(auth_dir_str, with_credentials)
+        );
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("sh runs");
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"protocol=https\nhost=github.com\npath=acme/tools.git\n\n")
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let answered = fill(true);
+    let stdout = String::from_utf8_lossy(&answered.stdout);
+    assert!(
+        answered.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&answered.stderr)
+    );
+    assert!(stdout.contains("username=x-access-token\n"), "{stdout}");
+    assert!(stdout.contains("password=ghs_secret token\n"), "{stdout}");
+
+    // Without credentials no helper answers, and with no terminal prompt Git
+    // gives up instead of asking.
+    let anonymous = fill(false);
+    assert!(!anonymous.status.success());
+    assert!(!String::from_utf8_lossy(&anonymous.stdout).contains("password="));
+
+    // `store` and `erase` leave nothing behind and print nothing.
+    for action in ["store", "erase"] {
+        let output = Command::new("sh")
+            .arg(&helper_path)
+            .arg(action)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty(), "{action}");
+    }
+    let mut files: Vec<_> = std::fs::read_dir(&auth_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["credential.sh", "password", "username"]);
+    let _ = std::fs::remove_dir_all(&auth_dir);
 }
 
 fn git_provider(
@@ -4025,16 +4156,37 @@ async fn a_credentialed_clone_leaves_no_token_behind() {
         "only GIT_PASS carries the token"
     );
     // The remote Git records in .git/config is the bare URL, and no
-    // credential helper can store what askpass answered.
+    // credential helper but the file reader is consulted: every Git
+    // invocation first drops the others, then adds it.
     assert!(script.contains(&format!(" {PROJECT_URL} ")));
     assert!(!script.contains("@github.com"));
-    assert!(script.matches("credential.helper= ").count() >= 2);
+    // (The clone runs under `sh -c`, so its options appear quoted once more.)
+    let helper = "credential.helper=!sh /run/secrets/.temps-source-auth-7/credential.sh";
+    let helpers = script.matches(helper).count();
+    assert_eq!(
+        helpers, 3,
+        "the clone, the fallback fetch and its checkout: {script}"
+    );
+    assert_eq!(script.matches("credential.helper= ").count(), helpers);
+    assert!(
+        script.find("credential.helper= ").unwrap() < script.find(helper).unwrap(),
+        "{script}"
+    );
+    // The helper is written readable only by root and is never made
+    // executable, and nothing asks Git to execute a program.
+    assert!(script.contains(
+        "cat > /run/secrets/.temps-source-auth-7/credential.sh <<'TEMPS_CREDENTIAL_EOF'"
+    ));
+    assert!(script.contains("chmod 600 /run/secrets/.temps-source-auth-7/credential.sh;"));
+    assert!(!script.contains("ASKPASS"));
+    assert!(!script.contains("chmod 700 /run/secrets/.temps-source-auth-7/credential.sh"));
+    assert!(!script.contains("chmod +x"));
 
     // Every git invocation runs under `env -i` with no credential variable,
-    // and the import shell drops them once the askpass files exist, before
+    // and the import shell drops them once the credential files exist, before
     // the clone, the quota monitor or the copy can inherit them.
     let auth_dir = "/run/secrets/.temps-source-auth-7";
-    let git_environment = clean_git_environment(auth_dir, Some(&format!("{auth_dir}/askpass.sh")));
+    let git_environment = clean_git_environment(auth_dir);
     assert!(!git_environment.contains("GIT_PASS"));
     let git_invocations = script.matches("git -").count();
     assert!(git_invocations >= 3, "{script}");
@@ -4051,7 +4203,7 @@ async fn a_credentialed_clone_leaves_no_token_behind() {
     let clone = script.find(" clone --depth").expect("the clone runs");
     assert!(written < unset && unset < clone, "{script}");
 
-    // The askpass shim and both credential files live in a tmpfs outside
+    // The credential helper and both credential files live in a tmpfs outside
     // the workspace, and an EXIT trap set before they are written shreds
     // them on success and failure alike.
     assert!(!auth_dir.starts_with("/workspace"));
