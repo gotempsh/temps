@@ -43,21 +43,29 @@ async fn build_image_labels<C: sea_orm::ConnectionTrait>(
     }
 }
 
+/// The registry a blank Registry URL stands for: the settings page tells the
+/// operator to leave the URL empty for Docker Hub.
+const BLANK_URL_REGISTRY: &str = "docker.io";
+
 /// The credentials of the Docker registry configured in settings, for the
-/// build's base-image pulls: none when it is disabled or incomplete. The daemon
-/// sends them only to that registry.
+/// build's base-image pulls: none when it is disabled or incomplete. A blank
+/// URL means Docker Hub. The daemon sends them only to that registry.
 fn build_registry_credentials(
     registry: &temps_config::DockerRegistrySettings,
 ) -> temps_deployer::BuildRegistryCredentials {
     if !registry.enabled {
         return Default::default();
     }
-    let (Some(registry_url), Some(username), Some(password)) = (
-        registry.registry_url.as_deref(),
-        registry.username.as_ref(),
-        registry.password.as_ref(),
-    ) else {
+    let (Some(username), Some(password)) = (registry.username.as_ref(), registry.password.as_ref())
+    else {
         return Default::default();
+    };
+    let registry_url = match registry.registry_url.as_deref() {
+        Some(url) if !url.trim().is_empty() => url,
+        // Docker Hub only with a real account: an empty login would turn
+        // every anonymous Docker Hub pull into a failed one.
+        _ if username.trim().is_empty() || password.is_empty() => return Default::default(),
+        _ => BLANK_URL_REGISTRY,
     };
     let credentials = temps_deployer::remote::RemotePullCredentials {
         username: Some(username.clone()),
@@ -794,14 +802,26 @@ mod tests {
     }
 
     /// A disabled or incomplete registry, or one whose URL names no host,
-    /// gives the build no credentials: it pulls anonymously, as before.
+    /// gives the build no credentials: it pulls anonymously, as before. A
+    /// blank URL with an empty login is incomplete too, so anonymous Docker
+    /// Hub pulls are not turned into failed logins.
     #[test]
     fn builds_pull_anonymously_without_a_usable_configured_registry() {
+        let blank_login = |username: &str, password: &str| temps_config::DockerRegistrySettings {
+            enabled: true,
+            registry_url: None,
+            username: Some(username.to_string()),
+            password: Some(password.to_string()),
+            ..Default::default()
+        };
         for settings in [
             registry(false, Some("registry.example.com"), Some("pw")),
-            registry(true, None, Some("pw")),
+            registry(false, None, Some("pw")),
+            registry(true, None, None),
             registry(true, Some("registry.example.com"), None),
             registry(true, Some("https://"), Some("pw")),
+            blank_login(" ", "pw"),
+            blank_login("builder", ""),
         ] {
             assert!(
                 build_registry_credentials(&settings).is_empty(),
@@ -809,6 +829,67 @@ mod tests {
                 settings.registry_url
             );
         }
+    }
+
+    /// The settings page says to leave the Registry URL empty for Docker
+    /// Hub, so a blank URL with a login pulls private Docker Hub images with
+    /// it, and is still not sent to any other registry.
+    #[test]
+    fn a_blank_registry_url_means_docker_hub() {
+        let docker_hub = temps_deployer::BuildRegistryCredentials::for_registry(
+            "docker.io",
+            temps_deployer::remote::RemotePullCredentials::default(),
+        )
+        .expect("docker.io names a registry");
+        let docker_hub: Vec<&str> = docker_hub.registries().collect();
+        let scoped = |credentials: &temps_deployer::BuildRegistryCredentials, dockerfile: &str| {
+            credentials
+                .scoped_to(&temps_deployer::build_protocol::dockerfile_pulled_images(
+                    dockerfile,
+                    &std::collections::HashMap::new(),
+                ))
+                .registries()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        for url in [None, Some(""), Some("   ")] {
+            let credentials = build_registry_credentials(&registry(true, url, Some("hub-pw-90c1")));
+            assert_eq!(
+                credentials.registries().collect::<Vec<_>>(),
+                docker_hub,
+                "{url:?}"
+            );
+            for dockerfile in [
+                "FROM team/private:1\n",
+                "FROM library/node:22\n",
+                "FROM docker.io/team/private:1\n",
+            ] {
+                assert_eq!(
+                    scoped(&credentials, dockerfile),
+                    docker_hub,
+                    "{url:?} {dockerfile}"
+                );
+            }
+            assert!(
+                scoped(&credentials, "FROM registry.example.com/team/base:1\n").is_empty(),
+                "{url:?}: another registry gets no Docker Hub login"
+            );
+            let sent = credentials
+                .docker_credentials()
+                .expect("the build carries the credentials");
+            assert!(
+                sent.values()
+                    .all(|auth| auth.password.as_deref() == Some("hub-pw-90c1")),
+                "{url:?}"
+            );
+        }
+        // An explicit URL keeps naming its own registry.
+        assert_eq!(
+            build_registry_credentials(&registry(true, Some("registry.example.com"), Some("pw")))
+                .registries()
+                .collect::<Vec<_>>(),
+            ["registry.example.com"]
+        );
     }
 
     /// Collects what a `fmt` subscriber writes, so a test can assert a log line.
