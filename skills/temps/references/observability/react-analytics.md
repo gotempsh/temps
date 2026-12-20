@@ -31,6 +31,21 @@ integrity is
 `sha512-qR2e1nBVc4YXxYAqmBsBpJN4wyGqv3lWh3rD+KPlo0tAQ5OS+dycqLW7W61up+76mFoeLnC1Eu74PIJcCyKoWQ==`.
 Verify that the resolved lockfile records this exact version and integrity.
 
+**A cookieless project installs `0.1.0-beta.68` instead** (read the mode as
+described below). `0.0.9`, the release npm tags `latest`, has no `cookieless`
+prop: TypeScript rejects it and the tracker stores a visitor and a session id
+on the first page view. `0.1.0-beta.68` is the first release that honours it:
+
+```bash
+npm install --ignore-scripts --save-exact @temps-sdk/react-analytics@0.1.0-beta.68
+```
+
+Its npm package integrity is
+`sha512-YDmZ4ioFzHCkAyyJ/x81+dQFpbjyQvJ5uXf8ZNipsYmbcTzOhXBdn9ynyPpQsxzColnXeQjeTyaFQksRrJ8YHg==`,
+and it depends on `@temps-sdk/analytics-core@0.1.0-beta.68` exactly. Verify
+both in the lockfile, with the same confirmation as above. This pin lasts until
+a release with cookieless support is tagged `latest`.
+
 Peer deps: React 18 or 19 (`react`, `react-dom`).
 
 ## Two things to know before wiring it up
@@ -38,7 +53,7 @@ Peer deps: React 18 or 19 (`react`, `react-dom`).
 1. **The package already ships `'use client'`** at the top of its build. In the Next.js App Router you import `TempsAnalyticsProvider` **directly into your Server Component `layout.tsx`** — you do **not** need to author your own `'use client'` wrapper component around it.
 2. **`ignoreLocalhost` defaults to `true`** → the SDK sends **nothing** while running on localhost. Correct for production, but it means you see no network requests in local dev. Pass `ignoreLocalhost={false}` only when you explicitly want to test locally.
 3. **Read the project's visitor identity mode first**: `bunx @temps-sdk/cli analytics identity show -p <project> --json` (`mode` is `cookieless` or `persistent`; new projects start `cookieless`). For a `cookieless` project, pass `cookieless` on every `<TempsAnalyticsProvider>`: left on its default, the tracker stores a visitor and a session id on the device on the first page view, before any consent. Do not add session replay or `identify` for a cookieless project; neither records anything. If the user asked for `cookieless` in the skill invocation, pass it even if the mode cannot be read.
-   > **Requires an SDK release with `cookieless` support.** Check the installed package's exported `TempsAnalyticsProviderProps` for `cookieless`, as for `ingestKey`. If it is missing (the pinned release above predates it), do not ship the provider silently: tell the user that this release stores ids on the device although the project is cookieless, and let them choose a release that supports it or accept that.
+   > **Requires an SDK release with `cookieless` support**: `0.1.0-beta.68` (see [Installation](#installation)), not `0.0.9`. If the app already has an older release, upgrade it to that one. If the user does not want to, do not ship the provider silently: tell them that their release stores ids on the device although the project is cookieless.
 
 ## basePath: what to set
 

@@ -43,6 +43,7 @@ import {
 } from '@/api/client/@tanstack/react-query.gen'
 import { useAnalyticsCheck } from './use-analytics-check'
 import { withCookielessTracker } from './analytics-tracker-snippets'
+import { sdkInstallCommand } from '@/lib/cookieless-sdk'
 import { IdentityModeGate } from './IdentityModeGate'
 import { useCookielessTracker } from './use-cookieless-tracker'
 import {
@@ -1334,7 +1335,11 @@ function IngestKeySetup({ project }: ProjectAnalyticsProps) {
           <TabsContent value="react" className="space-y-3 pt-3">
             <CodeBlock
               language="bash"
-              code="npm install @temps-sdk/react-analytics"
+              code={sdkInstallCommand(
+                'npm',
+                '@temps-sdk/react-analytics',
+                cookieless
+              )}
               showCopy
             />
             <CodeBlock
@@ -1450,21 +1455,10 @@ function AnalyticsSetup({ project }: ProjectAnalyticsProps) {
   const identity = useCookielessTracker(project.id)
   const { cookieless } = identity
 
-  // Package manager commands
-  const getInstallCommand = (basePackage: string) => {
-    switch (selectedPackageManager) {
-      case 'npm':
-        return `npm install ${basePackage}`
-      case 'yarn':
-        return `yarn add ${basePackage}`
-      case 'pnpm':
-        return `pnpm add ${basePackage}`
-      case 'bun':
-        return `bun add ${basePackage}`
-      default:
-        return `npm install ${basePackage}`
-    }
-  }
+  // Package manager commands; a cookieless tracker needs a release that
+  // honours the option, so its install is pinned to one.
+  const getInstallCommand = (basePackage: string) =>
+    sdkInstallCommand(selectedPackageManager, basePackage, cookieless)
 
   // Framework icons as inline SVG components
   const NextJsIcon = () => (

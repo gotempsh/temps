@@ -13,6 +13,8 @@
  * on the script tag.
  */
 
+import { pinCookielessSdk } from '@/lib/cookieless-sdk'
+
 /**
  * A tag's attributes up to its closing `>`, skipping a `>` inside a quoted
  * value or a JSX expression (a placeholder such as `"<base-path>"`).
@@ -50,13 +52,17 @@ function withScriptAttribute(attributes: string): string {
   return `${attributes} data-cookieless="true"`
 }
 
-/** `code` with the tracker told to store nothing when `cookieless` is set. */
+/**
+ * `code` with the tracker told to store nothing when `cookieless` is set,
+ * and its install commands and script URL pinned to a release that honours
+ * it (`COOKIELESS_SDK_VERSION`).
+ */
 export function withCookielessTracker(
   code: string,
   cookieless: boolean
 ): string {
   if (!cookieless) return code
-  return code
+  return pinCookielessSdk(code)
     .replace(
       PROVIDER_TAG,
       (_tag, props: string) =>

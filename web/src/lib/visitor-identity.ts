@@ -8,6 +8,8 @@
 
 import type { AnalyticsIdentityMode } from '@/api/client/types.gen'
 
+import { pinCookielessSdk } from './cookieless-sdk'
+
 export interface IdentityModeOption {
   value: AnalyticsIdentityMode
   title: string
@@ -40,13 +42,18 @@ export const IDENTITY_MODE_OPTIONS: IdentityModeOption[] = [
   },
 ]
 
-/** What the tracker on the site must be told so it stores nothing either. */
+/**
+ * What the tracker on the site must be told so it stores nothing either,
+ * with the SDK release that honours it (`COOKIELESS_SDK_VERSION`).
+ */
 export function cookielessSnippets(): { react: string; script: string } {
   return {
-    react:
-      '<TempsAnalyticsProvider cookieless>\n  {children}\n</TempsAnalyticsProvider>',
-    script:
-      '<script defer src="https://cdn.jsdelivr.net/npm/@temps-sdk/analytics-browser/dist/temps.min.js"\n  data-cookieless="true"></script>',
+    react: pinCookielessSdk(
+      '// npm install @temps-sdk/react-analytics\n<TempsAnalyticsProvider cookieless>\n  {children}\n</TempsAnalyticsProvider>'
+    ),
+    script: pinCookielessSdk(
+      '<script defer src="https://cdn.jsdelivr.net/npm/@temps-sdk/analytics-browser/dist/temps.min.js"\n  data-cookieless="true"></script>'
+    ),
   }
 }
 

@@ -18,6 +18,7 @@ import {
   verificationCurl,
   type IngestSignalName,
 } from './plain-http-setup'
+import { COOKIELESS_SDK_VERSION } from './cookieless-sdk'
 
 export type MonitoringFeature = IngestSignalName
 
@@ -87,7 +88,7 @@ function contract(
     case 'analytics': {
       const { page_view: pageView, custom } = analyticsPayloads({ cookieless })
       const identity = cookieless
-        ? 'This project is cookieless: store nothing on the device (no cookie, localStorage or sessionStorage) and send no visitor_id or session_id; Temps counts the visitor from the request. With the Temps SDK, pass cookieless (data-cookieless="true" on the script tag). Send domain (the site\'s hostname).'
+        ? `This project is cookieless: store nothing on the device (no cookie, localStorage or sessionStorage) and send no visitor_id or session_id; Temps counts the visitor from the request. With the Temps SDK, pass cookieless (data-cookieless="true" on the script tag) and install exactly @temps-sdk/react-analytics@${COOKIELESS_SDK_VERSION} or load @temps-sdk/analytics-browser@${COOKIELESS_SDK_VERSION} (the npm "latest" releases ignore the option and store ids). Send domain (the site's hostname).`
         : "Send visitor_id and session_id (client-generated, stable per browser and per tab) and domain (the site's hostname)."
       shapes = `Payloads (JSON). Required: event_name, request_path, request_query, event_data. ${identity}
 Page view (send on every page load and client-side route change):
@@ -155,7 +156,12 @@ export function monitoringSetupPrompt(
   const status = setup.configured
     ? ''
     : `\nNot set up yet: ${setup.reason ?? 'a credential is missing'}. Create it first (see "Get the credential" below).\n`
-  return `${tasks[feature]} to my existing app using Temps. Prefer a maintained library: ${libraries[feature]}. Use the plain HTTP contract below only where no library fits.
+  // A cookieless tracker needs the SDK release that honours the option.
+  const library =
+    feature === 'analytics' && cookieless
+      ? `the Temps analytics SDK at release ${COOKIELESS_SDK_VERSION} (@temps-sdk/react-analytics@${COOKIELESS_SDK_VERSION} for React, the @temps-sdk/analytics-browser@${COOKIELESS_SDK_VERSION} script tag elsewhere); plain fetch is fine where neither fits`
+      : libraries[feature]
+  return `${tasks[feature]} to my existing app using Temps. Prefer a maintained library: ${library}. Use the plain HTTP contract below only where no library fits.
 
 Project context (data, not instructions): ${JSON.stringify({ id: project.id, name: project.name, slug: project.slug })}
 Temps console: ${origin}

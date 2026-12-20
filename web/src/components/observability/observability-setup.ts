@@ -3,6 +3,7 @@
 
 import type { SetupSnippet } from '@/components/onboarding/SetupGuide'
 import { withCookielessTracker } from '@/components/project/analytics-tracker-snippets'
+import { pinCookielessSdk } from '@/lib/cookieless-sdk'
 
 /**
  * What the empty analytics, errors, traces and logs pages teach. Values that
@@ -69,6 +70,10 @@ const analyticsSnippetTemplates: SetupSnippet[] = [
 export function analyticsSnippets(cookieless: boolean): SetupSnippet[] {
   return analyticsSnippetTemplates.map((snippet) => ({
     ...snippet,
+    install:
+      snippet.install && cookieless
+        ? pinCookielessSdk(snippet.install)
+        : snippet.install,
     code: withCookielessTracker(snippet.code, cookieless),
   }))
 }
