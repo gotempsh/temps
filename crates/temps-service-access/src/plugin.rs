@@ -6,14 +6,17 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use sea_orm::DatabaseConnection;
+use temps_alarms::alarm_service::AlarmService;
 use temps_core::plugin::{
     PluginContext, PluginError, PluginRoutes, ServiceRegistrationContext, TempsPlugin,
 };
 use temps_core::AuditLogger;
-use tracing::debug;
+use temps_service_access_runtime::AuditSlot;
+use tracing::{debug, info};
 use utoipa::openapi::OpenApi;
 use utoipa::OpenApi as OpenApiTrait;
 
+use crate::access_log::{AccessLogRuntime, AccessLogService};
 use crate::handlers::{configure_routes, AccessAppState, ServiceAccessApiDoc};
 use crate::service::ServiceAccessService;
 use crate::{
@@ -34,6 +37,8 @@ impl ServiceAccessPlugin {
     ) {
         let db = context.require_service::<DatabaseConnection>();
         let encryption = context.require_service::<temps_core::EncryptionService>();
+        context.register_service(Arc::new(AccessLogService::new(Arc::clone(&db))));
+        context.register_service(Arc::new(AccessLogRuntime::default()));
         let service = Arc::new(ServiceAccessService::new(
             Arc::clone(&db),
             Arc::clone(&encryption),
@@ -60,6 +65,29 @@ impl ServiceAccessPlugin {
         context.register_service(Arc::new(ServiceAccessReconciler::default()));
 
         debug!("Sandbox service access plugin services registered successfully");
+    }
+}
+
+/// Sends this host's credential proxy audit batches to the access log.
+///
+/// The sandbox provider is built before this plugin, so it holds an
+/// [`AuditSlot`] and the writer attaches to it here. There is no slot when
+/// this host runs no local Docker sandboxes (a control plane that runs
+/// workloads only on worker nodes, or a host without Linux Unix-socket
+/// mounts); then nothing on this host emits events to log.
+fn start_access_log(context: &PluginContext) {
+    let Some(slot) = context.get_service::<AuditSlot>() else {
+        debug!("No local credential proxy on this host; the vault access log has nothing to record here");
+        return;
+    };
+    let upstream = Arc::clone(&slot);
+    let shipper = context.require_service::<AccessLogRuntime>().start(
+        context.require_service::<DatabaseConnection>(),
+        context.require_service::<AlarmService>(),
+        Arc::new(move || upstream.upstream_dropped()),
+    );
+    if slot.attach(shipper) {
+        info!("Vault access log records every request through this host's credential proxy");
     }
 }
 
@@ -100,6 +128,7 @@ impl TempsPlugin for ServiceAccessPlugin {
             context
                 .require_service::<ServiceAccessReconciler>()
                 .start(context.require_service::<ServiceAccessCoordinator>());
+            start_access_log(context);
             Ok(())
         })
     }
@@ -113,6 +142,7 @@ impl TempsPlugin for ServiceAccessPlugin {
 
         let app_state = Arc::new(AccessAppState {
             coordinator: context.require_service::<ServiceAccessCoordinator>(),
+            access_log: context.require_service::<AccessLogService>(),
             service,
             audit_service,
             project_access_checker,
@@ -133,12 +163,89 @@ impl TempsPlugin for ServiceAccessPlugin {
 mod tests {
     use super::*;
 
+    struct NoNotifications;
+    #[async_trait::async_trait]
+    impl temps_core::notifications::NotificationService for NoNotifications {
+        async fn send_notification(
+            &self,
+            _notification: temps_core::notifications::NotificationData,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+        async fn send_email(
+            &self,
+            _message: temps_core::notifications::EmailMessage,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+        async fn is_configured(
+            &self,
+        ) -> Result<bool, temps_core::notifications::NotificationError> {
+            Ok(false)
+        }
+    }
+
+    struct NoQueue;
+    #[async_trait::async_trait]
+    impl temps_core::JobQueue for NoQueue {
+        async fn send(&self, _job: temps_core::Job) -> Result<(), temps_core::QueueError> {
+            Ok(())
+        }
+        fn subscribe(&self) -> Box<dyn temps_core::JobReceiver> {
+            unimplemented!("not needed for these tests")
+        }
+    }
+
+    fn context(slot: Option<Arc<AuditSlot>>) -> PluginContext {
+        let registry = Arc::new(temps_core::plugin::ServiceRegistry::new());
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        registry.register(Arc::new(AlarmService::new(
+            Arc::clone(&db),
+            Arc::new(NoNotifications),
+            Arc::new(NoQueue),
+        )));
+        registry.register(db);
+        registry.register(Arc::new(AccessLogRuntime::default()));
+        if let Some(slot) = slot {
+            registry.register(slot);
+        }
+        PluginContext::new(
+            registry,
+            Arc::new(temps_core::plugin::PluginStateRegistry::new()),
+        )
+    }
+
+    /// The Docker provider's proxy reports through the slot; once this
+    /// plugin initialises, the access log is what it reports to.
+    #[tokio::test]
+    async fn the_access_log_takes_over_this_hosts_proxy_audit_slot() {
+        let slot = Arc::new(AuditSlot::default());
+        let context = context(Some(Arc::clone(&slot)));
+        start_access_log(&context);
+        assert!(
+            !slot.attach(Arc::new(temps_service_access_runtime::HostAudit)),
+            "the access log must already hold the slot"
+        );
+        // Starting again (a second initialisation) is harmless.
+        start_access_log(&context);
+    }
+
+    #[tokio::test]
+    async fn without_a_local_proxy_the_access_log_starts_nothing() {
+        let context = context(None);
+        start_access_log(&context);
+        assert!(context.get_service::<AuditSlot>().is_none());
+    }
+
     #[test]
     fn openapi_schema_exposes_all_service_access_operations() {
         let schema = ServiceAccessPlugin::new()
             .openapi_schema()
             .expect("service-access plugin must expose an OpenAPI schema");
         for (path, method, operation_id) in [
+            ("/vault-access-events", "GET", "list_vault_access_events"),
             (
                 "/projects/{project_id}/sandboxes/{sandbox_id}/service-grants/approve",
                 "POST",

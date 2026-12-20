@@ -103,7 +103,7 @@ Containers, networking, DNS and the processes that run on worker nodes and insid
 | [`temps-preview-gateway`](../../crates/temps-preview-gateway) | Preview gateway binary: in-network TCP reverse proxy that routes workspace preview hostnames to sandbox container ports | none | `temps-preview-gateway` |
 | [`temps-pty-agent`](../../crates/temps-pty-agent) | In-sandbox PTY multiplexer binary and its framed protocol, serving workspace terminals over a Unix socket | **1**: sandbox | `temps-pty-agent` |
 | [`temps-runtime-health`](../../crates/temps-runtime-health) | Node-local runtime health probes (process, HTTP, TCP) with bounded scheduling and lease-fenced assignments | **3**: deployer, deployments, node-agent |  |
-| [`temps-service-access-runtime`](../../crates/temps-service-access-runtime) | Worker-local credential proxy with strict sandbox bindings and signed policy delivery | **2**: sandbox-providers, service-access |  |
+| [`temps-service-access-runtime`](../../crates/temps-service-access-runtime) | Worker-local credential proxy with strict sandbox bindings and signed policy delivery | **3**: ai-agents, sandbox-providers, service-access |  |
 | [`temps-uptime-probe`](../../crates/temps-uptime-probe) | Uptime check specs and the probe that runs them against public targets, shared by the control plane and worker node agents (ADR 108 D3 to D5) | **2**: node-agent, status-page |  |
 | [`temps-vm-agent`](../../crates/temps-vm-agent) | In-guest PID 1 agent for Firecracker sandboxes and its vsock exec and filesystem RPC protocol | **1**: sandbox-providers | `temps-vm-agent` |
 | [`temps-wireguard`](../../crates/temps-wireguard) | WireGuard mesh for multi-node clusters: kernel mesh via netlink, userspace boringtun helpers and node pairing | **4**: cli, network, node-agent, nodes |  |
@@ -134,7 +134,7 @@ Control-plane features: a service layer plus HTTP handlers for one product area.
 
 | Crate | Description | Consumers | Binaries |
 |---|---|---|---|
-| [`temps-alarms`](../../crates/temps-alarms) | Alarm lifecycle and built-in alert rule seeding, without the container runtime | **6**: backup, git, ingress, monitoring, otel, providers |  |
+| [`temps-alarms`](../../crates/temps-alarms) | Alarm lifecycle and built-in alert rule seeding, without the container runtime | **7**: backup, git, ingress, monitoring, otel, providers, service-access |  |
 | [`temps-audit`](../../crates/temps-audit) | Audit log service and HTTP handlers for recording and querying audited write operations | **1**: cli |  |
 | [`temps-backup`](../../crates/temps-backup) | Backups and restores: per-engine backup engines (Postgres, MariaDB, MongoDB, Redis, S3), schedules, S3 storage and HTTP handlers | **1**: cli |  |
 | [`temps-blob`](../../crates/temps-blob) | Project-isolated S3-compatible blob storage service and HTTP API backed by RustFS | **2**: cli, deployments |  |

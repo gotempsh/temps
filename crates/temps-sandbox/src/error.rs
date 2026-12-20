@@ -342,12 +342,13 @@ pub enum SandboxError {
     )]
     ProjectHasNoRepo { project_id: i32, name: String },
 
-    /// The project stores no clone URL, and asking its git connection for
-    /// the URL of the repository it names failed (the repository is gone,
-    /// the connection lost access or needs reauthorizing). Mapped to HTTP
-    /// 502: the provider, not the request, is what failed.
+    /// Asking the project's git connection for the repository it names
+    /// failed (the repository is gone, renamed or moved, the connection lost
+    /// access or needs reauthorizing, or the provider answered for another
+    /// repository). Mapped to HTTP 502: the provider, not the request, is
+    /// what failed.
     #[error(
-        "Project {project_id} ('{name}') stores no clone URL, and git connection {connection_id} could not look up its repository {repository}: {reason}"
+        "Project {project_id} ('{name}'): git connection {connection_id} could not look up its repository {repository}: {reason}"
     )]
     ProjectRepositoryUnresolved {
         project_id: i32,
@@ -356,6 +357,14 @@ pub enum SandboxError {
         repository: String,
         reason: String,
     },
+
+    /// The git connection a seed would clone with has been deactivated, so
+    /// it authorizes no repository and its credential is not read. Mapped to
+    /// HTTP 400.
+    #[error(
+        "Git connection {connection_id} is deactivated: reactivate it, or link the project to an active connection, before seeding a sandbox with it"
+    )]
+    GitConnectionInactive { connection_id: i32 },
 
     /// An operation exceeded the per-sandbox timeout.
     #[error("Operation timed out in sandbox {sandbox_id} after {timeout_secs}s")]
@@ -561,10 +570,10 @@ impl SandboxError {
                 repository,
                 ..
             } => format!(
-                "Project {project_id} ('{name}') stores no clone URL, and git connection \
-                 {connection_id} could not look up its repository {repository}. Check that the \
-                 repository still exists and that the connection still has access to it, or \
-                 set the project's repository URL."
+                "Project {project_id} ('{name}'): git connection {connection_id} could not look \
+                 up its repository {repository}. Check that the repository still exists under \
+                 that name and that the connection still has access to it; if it was renamed \
+                 or moved, update the project's repository."
             ),
             other => other.to_string(),
         }
@@ -1196,6 +1205,10 @@ mod tests {
         assert!(err.to_string().contains("installation 99"));
         let detail = err.caller_detail();
         assert!(detail.contains("Project 3 ('example-project')"), "{detail}");
+        assert!(
+            detail.contains("update the project's repository"),
+            "{detail}"
+        );
         assert!(detail.contains("git connection 11"), "{detail}");
         assert!(
             detail.contains("example-owner/example-repository"),

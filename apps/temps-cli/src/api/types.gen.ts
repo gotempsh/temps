@@ -11852,12 +11852,20 @@ export type CronExecutionInfo = {
      * The last lines of the run's output, with secret values redacted.
      */
     output_tail?: string | null;
+    /**
+     * How long the `http` call took. `0` while `state` is `running`.
+     */
     response_time_ms: number;
     /**
-     * `running | succeeded | failed | skipped` for a `job` or `workflow`
-     * run; absent for an `http` call, whose outcome is `status_code`.
+     * Whether the run is still going, and how it ended: read this before
+     * `status_code`, which an `http` call only has once it is answered.
      */
-    state?: string | null;
+    state: CronRunState;
+    /**
+     * The `http` call's answer status. `0` while `state` is `running` and
+     * for a skipped occurrence; set by the gateway for `job` and `workflow`
+     * runs (200 succeeded, 500 failed).
+     */
     status_code: number;
     url: string;
     /**
@@ -11974,6 +11982,11 @@ export type CronMonitorView = {
     slug: string;
     status: string;
 };
+
+/**
+ * Where a cron run is: still going, or how it ended.
+ */
+export type CronRunState = 'running' | 'succeeded' | 'failed' | 'skipped';
 
 /**
  * A sibling project that shares the same `trace_id`, returned by the
@@ -12961,6 +12974,21 @@ export type DeployFromStaticRequest = {
      * Static bundle ID (required)
      */
     static_bundle_id: number;
+};
+
+/**
+ * Query parameters for deploying an uploaded source archive
+ */
+export type DeployFromUploadedSourceQuery = {
+    /**
+     * Client-generated ID for this upload attempt (a UUID): 1 to 128 ASCII
+     * letters, digits, `-`, `_` or `.`. It is stored on the deployment,
+     * unique per project and environment. A retry with the same ID gets the
+     * deployment the first attempt started instead of deploying again, and
+     * `GET …/deploy/source/{upload_request_id}` finds it after a lost
+     * response. Without it every call starts a new deployment.
+     */
+    upload_request_id?: string | null;
 };
 
 /**
@@ -29842,7 +29870,9 @@ export type PageBackendResponse = {
     p95_ms?: number | null;
     path: string;
     /**
-     * Why none were, when `configured` is false.
+     * Why none were, when `configured` is false; when `configured` is true,
+     * why the requests found are partial (a path key Temps Cloud could not
+     * be asked about). Null for a complete result.
      */
     reason?: string | null;
     /**
@@ -48475,6 +48505,68 @@ export type VariantWeight = {
      * to 100.
      */
     weight: number;
+};
+
+export type VaultAccessEventList = {
+    items: Array<VaultAccessEventResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+};
+
+/**
+ * One request a sandbox made through the credential proxy. Never carries
+ * headers, bodies, query strings or credentials.
+ */
+export type VaultAccessEventResponse = {
+    /**
+     * e.g. `proxy.inject`, `proxy.response`, `proxy.deny`, or
+     * `access_log.dropped` where events could not be recorded.
+     */
+    action: string;
+    at: string;
+    consumer_id?: string | null;
+    /**
+     * Why a request was refused or failed, its request and credential IDs,
+     * and rate-limit figures.
+     */
+    detail: {
+        [key: string]: string;
+    };
+    duration_ms?: number | null;
+    event_id: string;
+    grant_id?: string | null;
+    /**
+     * `host:port` of the upstream.
+     */
+    host?: string | null;
+    method?: string | null;
+    /**
+     * `success`, `denied` or `failure`.
+     */
+    outcome: string;
+    /**
+     * The request path, without its query string.
+     */
+    path?: string | null;
+    project_id?: number | null;
+    /**
+     * The sandbox's public ID, when it still exists.
+     */
+    sandbox_id?: string | null;
+    sandbox_name?: string | null;
+    service_id?: string | null;
+    service_name?: string | null;
+    /**
+     * The Temps access session the request was granted by.
+     */
+    session_id?: string | null;
+    /**
+     * The upstream's HTTP status, on `proxy.response`.
+     */
+    status?: number | null;
+    vault_id?: string | null;
+    vault_name?: string | null;
 };
 
 export type VaultLinkList = {
@@ -82651,6 +82743,10 @@ export type QueryLogsData = {
          */
         project_id: number;
         /**
+         * Only this environment's logs: by the log's deployment, or for a log with no deployment (an External project) by its deployment.environment resource attribute matching the environment's name or slug, ignoring case; also the outbound connections the platform records for the environment
+         */
+        environment_id?: number;
+        /**
          * Filter by severity (TRACE, DEBUG, INFO, WARN, ERROR, FATAL)
          */
         severity?: string;
@@ -83845,6 +83941,10 @@ export type IngestLogsByPathErrors = {
      */
     401: ProblemDetails;
     /**
+     * The path's environment or deployment is outside the token's scope, or not where the path says
+     */
+    403: ProblemDetails;
+    /**
      * Storage quota exceeded
      */
     413: ProblemDetails;
@@ -83900,6 +84000,10 @@ export type IngestMetricsByPathErrors = {
      */
     401: ProblemDetails;
     /**
+     * The path's environment or deployment is outside the token's scope, or not where the path says
+     */
+    403: ProblemDetails;
+    /**
      * Storage quota exceeded
      */
     413: ProblemDetails;
@@ -83954,6 +84058,10 @@ export type IngestTracesByPathErrors = {
      * Missing or invalid API key
      */
     401: ProblemDetails;
+    /**
+     * The path's environment or deployment is outside the token's scope, or not where the path says
+     */
+    403: ProblemDetails;
     /**
      * Storage quota exceeded
      */
@@ -97311,7 +97419,7 @@ export type DeployFromImageUploadErrors = {
      */
     404: unknown;
     /**
-     * Deployment method unavailable in stateless mode
+     * Deployment method unavailable in stateless mode, or the upload_request_id belongs to a source upload
      */
     409: unknown;
     /**
@@ -97387,13 +97495,23 @@ export type DeployFromUploadedSourceData = {
         project_id: number;
         environment_id: number;
     };
-    query?: never;
+    query?: {
+        /**
+         * Client-generated ID for this upload attempt (a UUID): 1 to 128 ASCII
+         * letters, digits, `-`, `_` or `.`. It is stored on the deployment,
+         * unique per project and environment. A retry with the same ID gets the
+         * deployment the first attempt started instead of deploying again, and
+         * `GET …/deploy/source/{upload_request_id}` finds it after a lost
+         * response. Without it every call starts a new deployment.
+         */
+        upload_request_id?: string | null;
+    };
     url: '/projects/{project_id}/environments/{environment_id}/deploy/source';
 };
 
 export type DeployFromUploadedSourceErrors = {
     /**
-     * Invalid source archive
+     * Invalid source archive or upload_request_id
      */
     400: unknown;
     /**
@@ -97401,19 +97519,71 @@ export type DeployFromUploadedSourceErrors = {
      */
     404: unknown;
     /**
-     * Deployment method unavailable in stateless mode
+     * Deployment method unavailable in stateless mode, or the upload_request_id belongs to another kind of upload
      */
     409: unknown;
 };
 
 export type DeployFromUploadedSourceResponses = {
     /**
-     * Source deployment started
+     * Source deployment started, or the deployment an earlier request with the same upload_request_id started
      */
     202: RemoteDeploymentResponse;
 };
 
 export type DeployFromUploadedSourceResponse = DeployFromUploadedSourceResponses[keyof DeployFromUploadedSourceResponses];
+
+export type GetSourceDeploymentByUploadRequestIdData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+        /**
+         * The upload_request_id sent with the original source upload
+         */
+        upload_request_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/deploy/source/{upload_request_id}';
+};
+
+export type GetSourceDeploymentByUploadRequestIdErrors = {
+    /**
+     * Invalid upload_request_id
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * No source deployment for this upload request
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetSourceDeploymentByUploadRequestIdResponses = {
+    /**
+     * Deployment started by this source upload
+     */
+    200: RemoteDeploymentResponse;
+};
+
+export type GetSourceDeploymentByUploadRequestIdResponse = GetSourceDeploymentByUploadRequestIdResponses[keyof GetSourceDeploymentByUploadRequestIdResponses];
 
 export type DeployFromStaticData = {
     body: DeployFromStaticRequest;
@@ -120030,6 +120200,10 @@ export type RestoreUserErrors = {
      */
     404: unknown;
     /**
+     * The user's original email now belongs to another account, or cannot be recovered
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -120359,7 +120533,7 @@ export type CreateSandboxErrors = {
      */
     500: unknown;
     /**
-     * The project stores no clone URL and its git connection could not look up the project's repository
+     * The project's git connection could not look up the project's repository
      */
     502: ProblemDetails;
 };
@@ -122293,6 +122467,74 @@ export type CmdKillResponses = {
 };
 
 export type CmdKillResponse = CmdKillResponses[keyof CmdKillResponses];
+
+export type ListVaultAccessEventsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Only events that used this vault's credentials.
+         */
+        vault_id?: string;
+        /**
+         * Only events from this sandbox (its public ID, as in `/sandboxes/{id}`).
+         */
+        sandbox_id?: string;
+        /**
+         * Only events from this consumer (`consumer_sandbox_<id>`).
+         */
+        consumer_id?: string;
+        /**
+         * `success`, `denied` or `failure`.
+         */
+        outcome?: string;
+        /**
+         * Events at or after this time (ISO 8601).
+         */
+        since?: string;
+        /**
+         * Events before this time (ISO 8601).
+         */
+        until?: string;
+        /**
+         * Page number, from 1.
+         */
+        page?: number;
+        /**
+         * Events per page: 20 by default, at most 100.
+         */
+        page_size?: number;
+    };
+    url: '/vault-access-events';
+};
+
+export type ListVaultAccessEventsErrors = {
+    /**
+     * Invalid filter
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Requires an instance administrator
+     */
+    403: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type ListVaultAccessEventsResponses = {
+    /**
+     * Access events, newest first
+     */
+    200: VaultAccessEventList;
+};
+
+export type ListVaultAccessEventsResponse = ListVaultAccessEventsResponses[keyof ListVaultAccessEventsResponses];
 
 export type GetVisitorSessionsData = {
     body?: never;

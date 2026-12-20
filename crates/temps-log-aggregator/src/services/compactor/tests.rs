@@ -155,11 +155,13 @@ async fn compaction_indexes_replacement_before_forgetting_sources() {
         1,
         "only the withdrawn replacement is forgotten on rejection: {events:?}"
     );
+    let forgotten: Option<i64> = events[0]
+        .strip_prefix("forget [")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .and_then(|seq| seq.parse().ok());
     assert!(
-        source_seqs
-            .iter()
-            .all(|seq| events[0] != format!("forget [{seq}]")),
-        "no source is forgotten on rejection: {events:?}"
+        forgotten.is_some_and(|seq| !source_seqs.contains(&seq)),
+        "one chunk, the withdrawn replacement and no source, is forgotten on rejection: {events:?}"
     );
     let (live, indexed) = manifests.index_coverage().await.unwrap();
     assert_eq!(
@@ -473,6 +475,23 @@ struct SwapFixture {
 
 impl SwapFixture {
     async fn new(container: &str) -> Option<Self> {
+        Self::build(container, false, false).await
+    }
+
+    /// [`Self::new`], with event times to the nanosecond, as Docker
+    /// reports them: the first line is at `.123456789`.
+    async fn with_nanosecond_times(container: &str) -> Option<Self> {
+        Self::build(container, false, true).await
+    }
+
+    /// [`Self::new`], with one late event in the second chunk: its time
+    /// falls among the third chunk's lines, so a merge of the first two
+    /// chunks overlaps a merge of the last two. 201 lines in all.
+    async fn with_late_line(container: &str) -> Option<Self> {
+        Self::build(container, true, false).await
+    }
+
+    async fn build(container: &str, late_line: bool, nanos: bool) -> Option<Self> {
         let db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(db) => db,
             Err(error)
@@ -497,13 +516,23 @@ impl SwapFixture {
         .await
         .unwrap();
         let (start, end) = CompactorService::previous_day(Utc::now());
-        let mut ts = start + chrono::Duration::hours(4);
+        let mut first = start + chrono::Duration::hours(4);
+        if nanos {
+            first += chrono::Duration::nanoseconds(120_456_789);
+        }
+        let mut ts = first;
         let mut n = 0usize;
-        for _ in 0..4 {
+        for chunk in 0..4 {
             for _ in 0..50 {
                 ts += chrono::Duration::milliseconds(3);
                 n += 1;
                 writer.write_line(line(container, ts, n)).await.unwrap();
+            }
+            if late_line && chunk == 1 {
+                // The third chunk's lines run from 303 to 450 ms.
+                n += 1;
+                let late = first + chrono::Duration::milliseconds(400);
+                writer.write_line(line(container, late, n)).await.unwrap();
             }
             writer.flush_all().await;
         }
@@ -527,14 +556,18 @@ impl SwapFixture {
     }
 
     async fn group(&self) -> MergeGroup {
+        self.group_of(&self.sources).await
+    }
+
+    async fn group_of(&self, sources: &[Manifest]) -> MergeGroup {
         let compactor = self.compactor();
         let mut lines = Vec::new();
-        for m in &self.sources {
+        for m in sources {
             lines.extend(compactor.read_all(m).await.unwrap());
         }
         MergeGroup {
-            identity: identity_of(&self.sources[0]),
-            sources: self.sources.clone(),
+            identity: identity_of(&sources[0]),
+            sources: sources.to_vec(),
             lines,
             resident: 0,
         }
@@ -560,34 +593,1114 @@ impl SwapFixture {
 
     /// Live manifests in the window the sources were written to (not
     /// recomputed, so a test running across UTC midnight still looks at
-    /// the same day).
+    /// the same day), unfinished merges included.
     async fn live(&self) -> Vec<Manifest> {
         let (start, end) = self.window;
-        self.manifests
-            .for_container_window(&self.sources[0].labels.container_id, start, end)
+        let rows = self
+            .db
+            .connection_arc()
+            .query_all(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT seq FROM log_chunks \
+                 WHERE deleted_at IS NULL AND container_id = $1 \
+                   AND ended_at >= $2 AND ended_at < $3 \
+                 ORDER BY ended_at ASC, seq ASC",
+                [
+                    self.sources[0].labels.container_id.clone().into(),
+                    start.into(),
+                    end.into(),
+                ],
+            ))
             .await
-            .unwrap()
+            .unwrap();
+        let mut live = Vec::new();
+        for row in rows {
+            let seq: i64 = row.try_get("", "seq").unwrap();
+            live.extend(
+                self.manifests
+                    .by_seq(&crate::store::LogAccessScope::All, seq)
+                    .await
+                    .unwrap(),
+            );
+        }
+        live
+    }
+
+    /// Overwrite `m`'s object with as many zero bytes: it is still there,
+    /// but its footer no longer decodes.
+    async fn corrupt(&self, m: &Manifest) {
+        let len = self.storage.read_chunk(&m.storage_key).await.unwrap().len();
+        self.storage
+            .write_chunk(&m.storage_key, &vec![0u8; len])
+            .await
+            .unwrap();
+    }
+
+    /// Every line the live chunks of the window hold, read from storage.
+    async fn live_lines(&self) -> usize {
+        let compactor = self.compactor();
+        let mut lines = 0;
+        for m in self.live().await {
+            lines += compactor.read_all(&m).await.unwrap().len();
+        }
+        lines
     }
 
     fn source_ids(&self) -> Vec<uuid::Uuid> {
         self.sources.iter().map(|m| m.id).collect()
     }
 
-    /// Merge the sources once, then make them live again: the state a
-    /// pass leaves when it stops between inserting the merged chunk and
-    /// retiring its sources. Returns the merged chunk's manifest.
+    /// Merge the sources and stop the pass while it indexes the merged
+    /// chunk, as a restart would: the merged chunk and its sources are all
+    /// live, and the merge is unfinished. Returns the merged chunk.
     async fn interrupted_swap(&self) -> Manifest {
-        let report = self
-            .compactor()
-            .merge_group(self.group().await)
-            .await
-            .unwrap();
-        assert_eq!(report.chunks_out, 1, "{report:?}");
-        let merged = self.live().await;
-        assert_eq!(merged.len(), 1, "the sources were retired: {merged:?}");
-        self.set_live(&self.source_ids(), true).await;
-        merged.into_iter().next().unwrap()
+        let sink = Arc::new(StopSink::default());
+        let compactor = self.compactor().with_line_index(sink.clone());
+        let merge = compactor.merge_group(self.group().await);
+        tokio::select! {
+            result = merge => panic!("the merge was to stop at the index: {result:?}"),
+            _ = sink.reached.notified() => {}
+        }
+        let live = self.live().await;
+        assert_eq!(live.len(), 5, "the sources and the merged chunk: {live:?}");
+        let sources = self.source_ids();
+        live.into_iter().find(|m| !sources.contains(&m.id)).unwrap()
     }
+}
+
+/// A process that stops while it indexes a merged chunk: the call never
+/// returns, and `reached` says it was made.
+#[derive(Default)]
+struct StopSink {
+    reached: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl LineIndexSink for StopSink {
+    async fn index_chunk(
+        &self,
+        _seq: i64,
+        _labels: &ChunkLabels,
+        _segments: &[Arc<Vec<LogLine>>],
+    ) -> Result<IndexOutcome, LogAggregatorError> {
+        self.reached.notify_one();
+        std::future::pending().await
+    }
+
+    async fn forget_chunks(&self, _seqs: &[i64]) -> Result<(), LogAggregatorError> {
+        Ok(())
+    }
+}
+
+/// A pass that restarts after another stopped between inserting its merged
+/// chunk and retiring the sources finishes that swap: it indexes the merged
+/// chunk and retires the sources in its favour, instead of merging the
+/// merged chunk with its own sources and writing every line twice.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_pass_after_a_restart_finishes_the_interrupted_swap() {
+    let Some(fx) = SwapFixture::new("swap-restart-finish-0025").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    let sink = Arc::new(RecordingSink::default());
+    let compactor = fx.compactor().with_line_index(sink.clone());
+    let (start, end) = fx.window;
+    let report = compactor.compact_window(start, end).await;
+    assert_eq!(
+        (report.chunks_in, report.chunks_out, report.failed),
+        (4, 1, 0),
+        "{report:?}"
+    );
+    let live = fx.live().await;
+    assert_eq!(
+        live.iter().map(|m| m.id).collect::<Vec<_>>(),
+        [merged.id],
+        "the interrupted merge is swapped in: {live:?}"
+    );
+    let lines = compactor.read_all(&live[0]).await.unwrap();
+    assert_eq!(lines.len(), 200, "every line once");
+    let mut source_seqs: Vec<i64> = fx.sources.iter().map(|m| m.seq).collect();
+    source_seqs.sort_unstable();
+    assert_eq!(
+        *sink.events.lock().unwrap(),
+        [
+            format!("index {} (200 lines)", merged.seq),
+            format!("forget {source_seqs:?}"),
+        ],
+        "indexed before its sources are forgotten"
+    );
+}
+
+/// An interrupted merge whose source a purge took since holds the purged
+/// lines: the next pass withdraws it rather than finishing the swap or
+/// merging it with the sources left.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_interrupted_merge_that_lost_a_source_is_withdrawn() {
+    let Some(fx) = SwapFixture::new("swap-restart-purged-0026").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    fx.set_live(&[fx.sources[0].id], false).await;
+    let sink = Arc::new(RecordingSink::default());
+    let (start, end) = fx.window;
+    let report = fx
+        .compactor()
+        .with_line_index(sink.clone())
+        .compact_window(start, end)
+        .await;
+    assert_eq!(report.failed, 0, "{report:?}");
+    let live_ids: HashSet<uuid::Uuid> = fx.live().await.iter().map(|m| m.id).collect();
+    assert_eq!(
+        live_ids,
+        fx.sources[1..].iter().map(|m| m.id).collect::<HashSet<_>>(),
+        "only the sources the purge left are live"
+    );
+    assert_eq!(
+        *sink.events.lock().unwrap(),
+        [format!("forget [{}]", merged.seq)],
+        "the withdrawn merged chunk's index rows are forgotten"
+    );
+}
+
+/// A merged chunk whose sources were retired in its favour is the only
+/// live copy of their lines: withdrawing it as an unfinished merge (a pass
+/// that lost its lock while another finished its swap) leaves it alone.
+#[tokio::test]
+#[serial_test::serial]
+async fn withdrawing_a_finished_merge_keeps_it() {
+    let Some(fx) = SwapFixture::new("swap-finished-keep-00027").await else {
+        return;
+    };
+    let report = fx.compactor().merge_group(fx.group().await).await.unwrap();
+    assert_eq!(report.chunks_out, 1, "{report:?}");
+    let merged = fx.live().await;
+    assert_eq!(merged.len(), 1, "{merged:?}");
+    let before = fx.manifests.pending_forgets(100).await.unwrap();
+    assert_eq!(
+        fx.manifests.withdraw_merge(merged[0].id).await.unwrap(),
+        crate::store::manifest::MergeWithdrawal::Finished
+    );
+    assert_eq!(fx.live().await, merged, "the merged chunk stays live");
+    assert_eq!(
+        fx.manifests.pending_forgets(100).await.unwrap(),
+        before,
+        "nothing more is queued for forgetting"
+    );
+}
+
+/// The sources of an unfinished merge are retired in its favour only while
+/// it is live and unfinished: never for a merged chunk another pass
+/// withdrew, which would leave no live copy of their lines, and never twice.
+#[tokio::test]
+#[serial_test::serial]
+async fn sources_are_retired_only_for_a_live_unfinished_merge() {
+    let Some(fx) = SwapFixture::new("swap-retire-for-merge-29").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    assert!(matches!(
+        fx.manifests.withdraw_merge(merged.id).await.unwrap(),
+        crate::store::manifest::MergeWithdrawal::Withdrawn(seq) if seq == merged.seq
+    ));
+    assert!(matches!(
+        fx.manifests
+            .retire_if_all_live(Some(merged.id), &fx.source_ids())
+            .await,
+        Retirement::Refused
+    ));
+    assert_eq!(fx.live().await, fx.sources, "the sources stay live");
+
+    let merged = fx.interrupted_swap().await;
+    assert!(matches!(
+        fx.manifests
+            .retire_if_all_live(Some(merged.id), &fx.source_ids())
+            .await,
+        Retirement::Retired
+    ));
+    assert_eq!(fx.live().await, std::slice::from_ref(&merged));
+    fx.set_live(&fx.source_ids(), true).await;
+    assert!(
+        matches!(
+            fx.manifests
+                .retire_if_all_live(Some(merged.id), &fx.source_ids())
+                .await,
+            Retirement::Refused
+        ),
+        "a finished swap is not finished again"
+    );
+}
+
+/// A pass that takes the lock from one that lost it may find that pass's
+/// merged chunk inserted after it looked for unfinished merges. It never
+/// merges that chunk with its sources: the input leaves it out, and a
+/// merge that included it anyway is refused its retirement and withdrawn.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_unfinished_merge_is_never_merged_with_its_own_sources() {
+    let Some(fx) = SwapFixture::new("swap-unfinished-input-30").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    let (start, end) = fx.window;
+    let input = fx
+        .manifests
+        .for_container_window(&fx.sources[0].labels.container_id, start, end)
+        .await
+        .unwrap();
+    assert_eq!(input, fx.sources, "the unfinished merge is no input");
+
+    let compactor = fx.compactor();
+    let mut group = fx.group().await;
+    group
+        .lines
+        .extend(compactor.read_all(&merged).await.unwrap());
+    group.sources.push(merged.clone());
+    let report = compactor.merge_group(group).await.unwrap();
+    assert_eq!(report.chunks_out, 0, "{report:?}");
+    let mut expected = fx.sources.clone();
+    expected.push(merged);
+    assert_eq!(
+        fx.live().await,
+        expected,
+        "the merge holding every line twice is withdrawn and retires nothing"
+    );
+}
+
+/// A merge left unfinished on an earlier day is settled by the next run,
+/// although compaction runs over the previous day only.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_unfinished_merge_of_an_earlier_day_is_settled() {
+    let Some(fx) = SwapFixture::new("swap-unfinished-day-00031").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    let (start, end) = fx.window;
+    let day = chrono::Duration::days(1);
+    let report = fx.compactor().compact_window(start + day, end + day).await;
+    assert_eq!(
+        (report.chunks_in, report.chunks_out, report.failed),
+        (4, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(fx.live().await, [merged], "the swap is finished");
+}
+
+/// An index mark says nothing about the object: a merge whose stopped pass
+/// indexed its chunk, and whose chunk can no longer be decoded, is withdrawn
+/// rather than swapped in, so its healthy sources are not retired in favour
+/// of a copy that cannot serve their lines.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_indexed_unfinished_merge_that_cannot_be_decoded_keeps_its_sources() {
+    let Some(fx) = SwapFixture::new("swap-undecodable-indexed-33").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    fx.manifests.mark_indexed(merged.seq).await.unwrap();
+    fx.corrupt(&merged).await;
+    let sink = Arc::new(RecordingSink::default());
+    let (start, end) = fx.window;
+    let report = fx
+        .compactor()
+        .with_line_index(sink.clone())
+        .compact_window(start, end)
+        .await;
+    assert_eq!(report.failed, 0, "{report:?}");
+    let live = fx.live().await;
+    assert!(
+        live.iter().all(|m| m.id != merged.id),
+        "the undecodable merged chunk is withdrawn: {live:?}"
+    );
+    assert_eq!(fx.live_lines().await, 200, "every line readable, once");
+    assert_eq!(
+        sink.events.lock().unwrap().first(),
+        Some(&format!("forget [{}]", merged.seq)),
+        "the withdrawn merged chunk's index rows are forgotten"
+    );
+}
+
+/// An unfinished merge whose object is gone is withdrawn too, even when
+/// the index holds its rows and the store reports the missing object as an
+/// I/O error rather than as a missing chunk.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_indexed_unfinished_merge_whose_object_is_gone_keeps_its_sources() {
+    let Some(fx) = SwapFixture::new("swap-gone-indexed-000034").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    fx.manifests.mark_indexed(merged.seq).await.unwrap();
+    fx.storage.delete_chunk(&merged.storage_key).await.unwrap();
+    let (start, end) = fx.window;
+    let report = fx.compactor().compact_window(start, end).await;
+    assert_eq!(report.failed, 0, "{report:?}");
+    let live = fx.live().await;
+    assert!(
+        live.iter().all(|m| m.id != merged.id),
+        "the merged chunk with no object is withdrawn: {live:?}"
+    );
+    assert_eq!(fx.live_lines().await, 200, "every line readable, once");
+}
+
+/// An unindexed unfinished merge that cannot be decoded does not hold the
+/// container's compaction up forever: it is withdrawn, and the same pass
+/// merges its healthy sources again.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_undecodable_unfinished_merge_does_not_block_the_container() {
+    let Some(fx) = SwapFixture::new("swap-undecodable-block-35").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    fx.corrupt(&merged).await;
+    let (start, end) = fx.window;
+    let report = fx.compactor().compact_window(start, end).await;
+    assert_eq!(
+        (report.chunks_in, report.chunks_out, report.failed),
+        (4, 1, 0),
+        "the sources are merged again: {report:?}"
+    );
+    let live = fx.live().await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_ne!(live[0].id, merged.id, "{live:?}");
+    assert_eq!(fx.live_lines().await, 200, "every line readable, once");
+}
+
+/// A chunk whose bytes do not decode, whether its frame or a JSON part of
+/// it (its footer's labels, a line's fields), can never be read back; a
+/// storage failure may pass.
+#[test]
+fn only_errors_a_retry_cannot_fix_make_a_chunk_unservable() {
+    let json = serde_json::from_slice::<serde_json::Value>(b"{\"n\":").unwrap_err();
+    assert!(is_unservable(&LogAggregatorError::Serialization(json)));
+    assert!(is_unservable(&LogAggregatorError::ChunkFormat {
+        reason: "footer crc32 mismatch".into()
+    }));
+    assert!(is_unservable(&LogAggregatorError::DecompressionFailed {
+        chunk_id: uuid::Uuid::nil(),
+        reason: "bad frame".into()
+    }));
+    assert!(!is_unservable(&LogAggregatorError::ChunkReadFailed {
+        chunk_id: uuid::Uuid::nil(),
+        storage_key: "k".into(),
+        reason: "timeout".into()
+    }));
+    assert!(!is_unservable(&LogAggregatorError::S3 {
+        bucket: "b".into(),
+        key: "k".into(),
+        reason: "AccessDenied".into()
+    }));
+    assert!(!is_unservable(&LogAggregatorError::Io(
+        std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+    )));
+}
+
+/// A source of an unfinished merge whose object is lost still has its lines
+/// in the merged chunk: reconciliation leaves it live instead of tombstoning
+/// it as missing, and the next pass finishes the swap rather than
+/// withdrawing the only copy of those lines as a merge that lost a source.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_lost_source_object_of_an_unfinished_merge_keeps_its_lines() {
+    let Some(fx) = SwapFixture::new("swap-lost-source-object-37").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    // Not the oldest: reconciliation then knows the store is the one that
+    // held these chunks, so the object counts as lost.
+    fx.storage
+        .delete_chunk(&fx.sources[1].storage_key)
+        .await
+        .unwrap();
+    let compactor = fx.compactor();
+    let reconciled = compactor.reconcile_once().await;
+    assert_eq!(
+        (reconciled.tombstoned, reconciled.failed),
+        (0, 0),
+        "{reconciled:?}"
+    );
+
+    let (start, end) = fx.window;
+    let report = compactor.compact_window(start, end).await;
+    assert_eq!(
+        (report.chunks_in, report.chunks_out, report.failed),
+        (4, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(fx.live().await, [merged], "the swap is finished");
+    assert_eq!(fx.live_lines().await, 200, "every line readable, once");
+}
+
+/// An unfinished merge holding the only copy of a lost source's lines is
+/// not withdrawn when finishing it fails for a reason a retry may fix (the
+/// index rejects its rows): withdrawn, its lines would be in no live chunk,
+/// and GC would delete its object. It stays live and unfinished, the
+/// container is reported as failed, and the next pass finishes the swap.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_failed_recovery_keeps_the_only_copy_of_a_lost_sources_lines() {
+    let Some(fx) = SwapFixture::new("swap-lost-source-retry-041").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    fx.storage
+        .delete_chunk(&fx.sources[1].storage_key)
+        .await
+        .unwrap();
+    let reconciled = fx.compactor().reconcile_once().await;
+    assert_eq!(
+        (reconciled.tombstoned, reconciled.failed),
+        (0, 0),
+        "{reconciled:?}"
+    );
+
+    let sink = Arc::new(RecordingSink::default());
+    *sink.reject.lock().unwrap() = true;
+    let compactor = fx.compactor().with_line_index(sink.clone());
+    let (start, end) = fx.window;
+    let report = compactor.compact_window(start, end).await;
+    assert_eq!((report.chunks_in, report.failed), (0, 1), "{report:?}");
+    assert_eq!(
+        fx.manifests.merge_state(merged.id).await.unwrap(),
+        Some(crate::store::manifest::MergeState {
+            live: true,
+            unfinished: true,
+        }),
+        "the merged chunk stays live and unfinished"
+    );
+    let mut expected = fx.sources.clone();
+    expected.push(merged.clone());
+    assert_eq!(fx.live().await, expected, "nothing is retired or withdrawn");
+
+    *sink.reject.lock().unwrap() = false;
+    let report = compactor.compact_window(start, end).await;
+    assert_eq!(
+        (report.chunks_in, report.chunks_out, report.failed),
+        (4, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(fx.live().await, [merged], "the swap is finished");
+    assert_eq!(fx.live_lines().await, 200, "every line readable, once");
+}
+
+/// Reconciliation does not tombstone a chunk whose object is missing while
+/// a compaction pass holds its container: that pass may have read the
+/// chunk just before its object went, and be about to record a merge that
+/// holds the only copy of its lines. Once the pass is over, the next run
+/// tombstones it.
+#[tokio::test]
+#[serial_test::serial]
+async fn reconcile_leaves_a_container_being_compacted_alone() {
+    let Some(fx) = SwapFixture::new("reconcile-compacting-00042").await else {
+        return;
+    };
+    fx.storage
+        .delete_chunk(&fx.sources[2].storage_key)
+        .await
+        .unwrap();
+    let lease = fx
+        .manifests
+        .try_lock_compaction(&fx.sources[0].labels.container_id)
+        .await
+        .unwrap()
+        .expect("the container is free");
+    let report = fx.compactor().reconcile_once().await;
+    assert_eq!((report.tombstoned, report.failed), (0, 0), "{report:?}");
+    assert_eq!(fx.live().await, fx.sources, "nothing is tombstoned");
+
+    lease.release().await;
+    let report = fx.compactor().reconcile_once().await;
+    assert_eq!((report.tombstoned, report.failed), (1, 0), "{report:?}");
+    let mut expected = fx.sources.clone();
+    expected.remove(2);
+    assert_eq!(fx.live().await, expected);
+}
+
+/// A store that answers "not found" for every object, as a missing or
+/// misnamed bucket does, and whose listing fails (`None`) or comes back
+/// with `listing`.
+struct NothingThere {
+    inner: Arc<dyn LogStorage>,
+    listing: Option<Vec<String>>,
+}
+
+fn not_found(key: &str) -> LogAggregatorError {
+    LogAggregatorError::ChunkNotFound {
+        chunk_id: uuid::Uuid::nil(),
+        storage_key: key.to_string(),
+    }
+}
+
+#[async_trait::async_trait]
+impl LogStorage for NothingThere {
+    async fn write_chunk(&self, key: &str, data: &[u8]) -> Result<u64, LogAggregatorError> {
+        self.inner.write_chunk(key, data).await
+    }
+
+    async fn read_chunk(&self, key: &str) -> Result<Vec<u8>, LogAggregatorError> {
+        Err(not_found(key))
+    }
+
+    async fn read_chunk_range(
+        &self,
+        key: &str,
+        _start: u64,
+        _end: Option<u64>,
+    ) -> Result<Vec<u8>, LogAggregatorError> {
+        Err(not_found(key))
+    }
+
+    async fn list_chunks(&self, _prefix: &str) -> Result<Vec<String>, LogAggregatorError> {
+        self.listing
+            .clone()
+            .ok_or_else(|| LogAggregatorError::ChunkListFailed {
+                project_id: 0,
+                service: String::new(),
+                reason: "test: NoSuchBucket".into(),
+            })
+    }
+
+    async fn delete_chunk(&self, key: &str) -> Result<(), LogAggregatorError> {
+        self.inner.delete_chunk(key).await
+    }
+
+    async fn chunk_exists(&self, _key: &str) -> Result<bool, LogAggregatorError> {
+        Ok(false)
+    }
+}
+
+/// Reconciliation never reads "not found" from a store that may not be
+/// the one holding the chunks as every object being gone: one it could not
+/// list (a missing bucket), one that lists nothing, or one that holds only
+/// a chunk written since a storage setting pointed it elsewhere. Otherwise
+/// every older chunk would be tombstoned, and GC would delete the real
+/// objects once the setting is fixed. A chunk that is gone from the store
+/// that holds the older ones is still tombstoned.
+#[tokio::test]
+#[serial_test::serial]
+async fn reconcile_tombstones_nothing_when_the_store_cannot_be_listed() {
+    let Some(fx) = SwapFixture::new("reconcile-no-bucket-00038").await else {
+        return;
+    };
+    let newest_only = vec![fx.sources[3].storage_key.clone()];
+    for listing in [None, Some(Vec::new()), Some(newest_only)] {
+        let storage: Arc<dyn LogStorage> = Arc::new(NothingThere {
+            inner: fx.storage.clone(),
+            listing: listing.clone(),
+        });
+        let report = CompactorService::new(fx.manifests.clone(), storage, None)
+            .reconcile_once()
+            .await;
+        assert_eq!(report.tombstoned, 0, "listing {listing:?}: {report:?}");
+        assert!(report.failed > 0, "listing {listing:?}: {report:?}");
+        assert_eq!(fx.live().await, fx.sources, "listing {listing:?}");
+    }
+
+    fx.storage
+        .delete_chunk(&fx.sources[2].storage_key)
+        .await
+        .unwrap();
+    let report = fx.compactor().reconcile_once().await;
+    assert_eq!(
+        (report.tombstoned, report.failed),
+        (1, 0),
+        "a chunk gone from the right store: {report:?}"
+    );
+    let mut expected = fx.sources.clone();
+    expected.remove(2);
+    assert_eq!(fx.live().await, expected);
+}
+
+/// An unfinished merge is not withdrawn by a store that holds none of its
+/// objects, the merged chunk's or its sources', as a missing bucket or a
+/// storage setting pointing elsewhere does not: a source whose object is
+/// really lost may have its only copy in the merged chunk, which GC would
+/// delete. Nothing is retired or withdrawn, and once the store is the right
+/// one the swap is finished.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_unfinished_merge_is_kept_by_a_store_that_holds_none_of_it() {
+    let Some(fx) = SwapFixture::new("swap-wrong-store-0000039").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    fx.manifests.mark_indexed(merged.seq).await.unwrap();
+    let storage: Arc<dyn LogStorage> = Arc::new(NothingThere {
+        inner: fx.storage.clone(),
+        listing: Some(Vec::new()),
+    });
+    let (start, end) = fx.window;
+    let report = CompactorService::new(fx.manifests.clone(), storage, None)
+        .compact_window(start, end)
+        .await;
+    assert_eq!(
+        (report.chunks_in, report.failed),
+        (0, 1),
+        "the container is skipped: {report:?}"
+    );
+    let mut expected = fx.sources.clone();
+    expected.push(merged.clone());
+    assert_eq!(fx.live().await, expected, "nothing is retired or withdrawn");
+
+    let report = fx.compactor().compact_window(start, end).await;
+    assert_eq!(
+        (report.chunks_in, report.chunks_out, report.failed),
+        (4, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(fx.live().await, [merged], "the swap is finished");
+    assert_eq!(fx.live_lines().await, 200, "every line readable, once");
+}
+
+/// A merge that stops after writing its merged chunk's object but before
+/// its row commits leaves an object no manifest names, while its sources
+/// stay live with every one of its lines. Reconciliation leaves that object
+/// unadopted while live chunks cover its span: adopted, it would serve each
+/// line twice, and the next compaction would merge the duplicates into one
+/// chunk for good. Once none do (a Postgres restored from before a merge
+/// whose sources' objects are gone), it is the only copy and is adopted.
+#[tokio::test]
+#[serial_test::serial]
+async fn reconcile_does_not_adopt_a_merged_chunk_whose_row_never_committed() {
+    let Some(fx) = SwapFixture::new("swap-orphan-merged-000040").await else {
+        return;
+    };
+    let conn = fx.db.connection_arc();
+    conn.execute_unprepared(
+        "CREATE FUNCTION test_refuse_merged_row() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'test: the process stopped before the row'; END $$; \
+         CREATE TRIGGER test_refuse_merged_row BEFORE INSERT ON log_chunks \
+         FOR EACH ROW WHEN (NEW.merged_from IS NOT NULL) \
+         EXECUTE FUNCTION test_refuse_merged_row()",
+    )
+    .await
+    .unwrap();
+    let merge = fx.compactor().merge_group(fx.group().await).await;
+    conn.execute_unprepared(
+        "DROP TRIGGER test_refuse_merged_row ON log_chunks; \
+         DROP FUNCTION test_refuse_merged_row()",
+    )
+    .await
+    .unwrap();
+    assert!(merge.is_err(), "{merge:?}");
+    let orphans: Vec<String> = fx
+        .storage
+        .list_chunks("logs/")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|key| fx.sources.iter().all(|m| &m.storage_key != key))
+        .collect();
+    assert_eq!(
+        orphans.len(),
+        1,
+        "the merged object was written: {orphans:?}"
+    );
+
+    let report = fx.compactor().reconcile_once().await;
+    assert_eq!(
+        (report.adopted, report.unadopted_merges, report.failed),
+        (0, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(fx.live().await, fx.sources, "only the sources are live");
+    assert_eq!(fx.live_lines().await, 200, "every line readable, once");
+
+    let (start, end) = fx.window;
+    let report = fx.compactor().compact_window(start, end).await;
+    assert_eq!(
+        (report.chunks_in, report.chunks_out, report.failed),
+        (4, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(fx.live_lines().await, 200, "merged once, every line once");
+    let report = fx.compactor().reconcile_once().await;
+    assert_eq!(
+        (report.adopted, report.unadopted_merges, report.failed),
+        (0, 1, 0),
+        "the new merged chunk covers the span: {report:?}"
+    );
+
+    let live: Vec<uuid::Uuid> = fx.live().await.iter().map(|m| m.id).collect();
+    fx.set_live(&live, false).await;
+    let report = fx.compactor().reconcile_once().await;
+    assert_eq!(
+        (report.adopted, report.unadopted_merges, report.failed),
+        (1, 0, 0),
+        "nothing else holds its lines: {report:?}"
+    );
+    assert_eq!(fx.live().await.len(), 1);
+    assert_eq!(fx.live_lines().await, 200, "every line readable, once");
+}
+
+/// A Postgres restored from before a merge whose sources' objects GC has
+/// deleted since: the store holds the merged chunk's object, with no row,
+/// and no older live chunk. The merged object vouches for the store, so the
+/// sources it covers are tombstoned as missing, and the next run adopts it,
+/// rather than both staying as they are on every run, the sources live and
+/// unreadable and the only copy of their lines unadopted.
+#[tokio::test]
+#[serial_test::serial]
+async fn reconcile_recovers_a_merged_chunk_whose_sources_a_restore_brought_back() {
+    let Some(fx) = SwapFixture::new("swap-restore-orphan-000043").await else {
+        return;
+    };
+    restore_recovers_the_merged_chunk(&fx).await;
+}
+
+/// [`reconcile_recovers_a_merged_chunk_whose_sources_a_restore_brought_back`]
+/// with event times to the nanosecond. The merged chunk's footer keeps its
+/// first line's nanosecond, its oldest source's row only the microsecond:
+/// compared as they are, that source would never count as covered, stay
+/// live, and keep the merged chunk unadopted for good.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restore_with_nanosecond_event_times_recovers_the_merged_chunk() {
+    let Some(fx) = SwapFixture::with_nanosecond_times("swap-restore-nanos-000045").await else {
+        return;
+    };
+    let first = fx.compactor().read_all(&fx.sources[0]).await.unwrap()[0].ts;
+    assert_eq!(first.timestamp_subsec_nanos(), 123_456_789);
+    restore_recovers_the_merged_chunk(&fx).await;
+}
+
+/// Merge `fx`'s sources with no row recorded for the merge, delete the
+/// sources' objects, and check that two reconcile runs tombstone the
+/// sources and adopt the merged chunk.
+async fn restore_recovers_the_merged_chunk(fx: &SwapFixture) {
+    let conn = fx.db.connection_arc();
+    conn.execute_unprepared(
+        "CREATE FUNCTION test_refuse_merged_row() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'test: the row is not in the restored database'; END $$; \
+         CREATE TRIGGER test_refuse_merged_row BEFORE INSERT ON log_chunks \
+         FOR EACH ROW WHEN (NEW.merged_from IS NOT NULL) \
+         EXECUTE FUNCTION test_refuse_merged_row()",
+    )
+    .await
+    .unwrap();
+    let merge = fx.compactor().merge_group(fx.group().await).await;
+    conn.execute_unprepared(
+        "DROP TRIGGER test_refuse_merged_row ON log_chunks; \
+         DROP FUNCTION test_refuse_merged_row()",
+    )
+    .await
+    .unwrap();
+    assert!(merge.is_err(), "{merge:?}");
+    for m in &fx.sources {
+        fx.storage.delete_chunk(&m.storage_key).await.unwrap();
+    }
+    assert_eq!(
+        fx.storage.list_chunks("logs/").await.unwrap().len(),
+        1,
+        "only the merged object is left"
+    );
+
+    let report = fx.compactor().reconcile_once().await;
+    assert_eq!(
+        (report.tombstoned, report.unadopted_merges, report.failed),
+        (4, 1, 0),
+        "{report:?}"
+    );
+    let report = fx.compactor().reconcile_once().await;
+    assert_eq!(
+        (report.adopted, report.unadopted_merges, report.failed),
+        (1, 0, 0),
+        "{report:?}"
+    );
+    assert_eq!(fx.live().await.len(), 1);
+    assert_eq!(fx.live_lines().await, 200, "every line readable, once");
+}
+
+/// A store that lists `inner`'s objects in another order.
+struct Relisted {
+    inner: Arc<dyn LogStorage>,
+    reorder: fn(&mut Vec<String>),
+}
+
+#[async_trait::async_trait]
+impl LogStorage for Relisted {
+    async fn write_chunk(&self, key: &str, data: &[u8]) -> Result<u64, LogAggregatorError> {
+        self.inner.write_chunk(key, data).await
+    }
+
+    async fn read_chunk(&self, key: &str) -> Result<Vec<u8>, LogAggregatorError> {
+        self.inner.read_chunk(key).await
+    }
+
+    async fn read_chunk_range(
+        &self,
+        key: &str,
+        start: u64,
+        end: Option<u64>,
+    ) -> Result<Vec<u8>, LogAggregatorError> {
+        self.inner.read_chunk_range(key, start, end).await
+    }
+
+    async fn list_chunks(&self, prefix: &str) -> Result<Vec<String>, LogAggregatorError> {
+        let mut keys = self.inner.list_chunks(prefix).await?;
+        (self.reorder)(&mut keys);
+        Ok(keys)
+    }
+
+    async fn delete_chunk(&self, key: &str) -> Result<(), LogAggregatorError> {
+        self.inner.delete_chunk(key).await
+    }
+
+    async fn chunk_exists(&self, key: &str) -> Result<bool, LogAggregatorError> {
+        self.inner.chunk_exists(key).await
+    }
+}
+
+/// With late events, two merges over different sources overlap in time. A
+/// Postgres restored from before both, whose sources' objects GC has
+/// deleted since, leaves only the two merged objects. Both are adopted,
+/// whichever the store lists first: the one adopted first overlaps the
+/// other, but is none of its sources, which all lie within a merged
+/// chunk's span.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restore_adopts_both_of_two_overlapping_merged_chunks() {
+    for (container, reversed) in [
+        ("swap-restore-overlap-ab-44", false),
+        ("swap-restore-overlap-ba-44", true),
+    ] {
+        let Some(fx) = SwapFixture::with_late_line(container).await else {
+            return;
+        };
+        let conn = fx.db.connection_arc();
+        conn.execute_unprepared(
+            "CREATE FUNCTION test_refuse_merged_row() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'test: the row is not in the restored database'; END $$; \
+             CREATE TRIGGER test_refuse_merged_row BEFORE INSERT ON log_chunks \
+             FOR EACH ROW WHEN (NEW.merged_from IS NOT NULL) \
+             EXECUTE FUNCTION test_refuse_merged_row()",
+        )
+        .await
+        .unwrap();
+        let earlier = fx
+            .compactor()
+            .merge_group(fx.group_of(&fx.sources[..2]).await)
+            .await;
+        let later = fx
+            .compactor()
+            .merge_group(fx.group_of(&fx.sources[2..]).await)
+            .await;
+        conn.execute_unprepared(
+            "DROP TRIGGER test_refuse_merged_row ON log_chunks; \
+             DROP FUNCTION test_refuse_merged_row()",
+        )
+        .await
+        .unwrap();
+        assert!(earlier.is_err() && later.is_err(), "{earlier:?} {later:?}");
+        for m in &fx.sources {
+            fx.storage.delete_chunk(&m.storage_key).await.unwrap();
+        }
+        assert_eq!(fx.storage.list_chunks("logs/").await.unwrap().len(), 2);
+
+        let storage: Arc<dyn LogStorage> = if reversed {
+            Arc::new(Relisted {
+                inner: fx.storage.clone(),
+                reorder: |keys| keys.reverse(),
+            })
+        } else {
+            fx.storage.clone()
+        };
+        let compactor = CompactorService::new(fx.manifests.clone(), storage, None);
+        let report = compactor.reconcile_once().await;
+        assert_eq!(
+            (report.tombstoned, report.unadopted_merges, report.failed),
+            (4, 2, 0),
+            "reversed {reversed}: {report:?}"
+        );
+        let report = compactor.reconcile_once().await;
+        assert_eq!(
+            (report.adopted, report.unadopted_merges, report.failed),
+            (2, 0, 0),
+            "reversed {reversed}: {report:?}"
+        );
+        assert_eq!(fx.live().await.len(), 2, "reversed {reversed}");
+        assert_eq!(
+            fx.live_lines().await,
+            201,
+            "reversed {reversed}: every line readable, once"
+        );
+    }
+}
+
+/// A Postgres restored from before the chunks a merge read were sealed,
+/// within GC's grace period after the merge: the store holds those chunks'
+/// objects and the merged chunk's, and no row names any of them. Every
+/// chunk is adopted before the merged one, whatever order the store lists
+/// them in, so the merged chunk finds them live and is left unadopted,
+/// rather than adopted next to them with every line served twice.
+#[tokio::test]
+#[serial_test::serial]
+async fn reconcile_adopts_a_merges_sources_before_the_merge() {
+    let Some(fx) = SwapFixture::new("swap-restore-writers-00046").await else {
+        return;
+    };
+    let conn = fx.db.connection_arc();
+    conn.execute_unprepared(
+        "CREATE FUNCTION test_refuse_merged_row() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'test: the row is not in the restored database'; END $$; \
+         CREATE TRIGGER test_refuse_merged_row BEFORE INSERT ON log_chunks \
+         FOR EACH ROW WHEN (NEW.merged_from IS NOT NULL) \
+         EXECUTE FUNCTION test_refuse_merged_row()",
+    )
+    .await
+    .unwrap();
+    let merge = fx.compactor().merge_group(fx.group().await).await;
+    conn.execute_unprepared(
+        "DROP TRIGGER test_refuse_merged_row ON log_chunks; \
+         DROP FUNCTION test_refuse_merged_row()",
+    )
+    .await
+    .unwrap();
+    assert!(merge.is_err(), "{merge:?}");
+    conn.execute(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "DELETE FROM log_chunks WHERE id = ANY($1::uuid[])",
+        [sea_orm::Value::from(fx.source_ids())],
+    ))
+    .await
+    .unwrap();
+
+    let storage: Arc<dyn LogStorage> = Arc::new(Relisted {
+        inner: fx.storage.clone(),
+        reorder: |keys| keys.sort_by_key(|key| !is_merged_chunk_key(key)),
+    });
+    assert!(is_merged_chunk_key(
+        &storage.list_chunks("logs/").await.unwrap()[0]
+    ));
+    let report = CompactorService::new(fx.manifests.clone(), storage, None)
+        .reconcile_once()
+        .await;
+    assert_eq!(
+        (report.adopted, report.unadopted_merges, report.failed),
+        (4, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(fx.live().await.len(), 4);
+    assert_eq!(fx.live_lines().await, 200, "every line readable, once");
+}
+
+/// Storage whose reads of one key fail as an outage would, while the object
+/// is still there.
+struct FailingReads {
+    inner: Arc<dyn LogStorage>,
+    key: String,
+}
+
+impl FailingReads {
+    fn check(&self, key: &str) -> Result<(), LogAggregatorError> {
+        if key == self.key {
+            return Err(LogAggregatorError::ChunkReadFailed {
+                chunk_id: uuid::Uuid::nil(),
+                storage_key: key.to_string(),
+                reason: "test outage".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl LogStorage for FailingReads {
+    async fn write_chunk(&self, key: &str, data: &[u8]) -> Result<u64, LogAggregatorError> {
+        self.inner.write_chunk(key, data).await
+    }
+
+    async fn read_chunk(&self, key: &str) -> Result<Vec<u8>, LogAggregatorError> {
+        self.check(key)?;
+        self.inner.read_chunk(key).await
+    }
+
+    async fn read_chunk_range(
+        &self,
+        key: &str,
+        start: u64,
+        end: Option<u64>,
+    ) -> Result<Vec<u8>, LogAggregatorError> {
+        self.check(key)?;
+        self.inner.read_chunk_range(key, start, end).await
+    }
+
+    async fn list_chunks(&self, prefix: &str) -> Result<Vec<String>, LogAggregatorError> {
+        self.inner.list_chunks(prefix).await
+    }
+
+    async fn delete_chunk(&self, key: &str) -> Result<(), LogAggregatorError> {
+        self.inner.delete_chunk(key).await
+    }
+
+    async fn chunk_exists(&self, key: &str) -> Result<bool, LogAggregatorError> {
+        self.inner.chunk_exists(key).await
+    }
+}
+
+/// A merged chunk that cannot be read back for now is neither swapped in
+/// nor withdrawn: the pass stops with both it and its sources live, and a
+/// later pass that can read it finishes the swap.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_unfinished_merge_that_cannot_be_read_for_now_retires_nothing() {
+    let Some(fx) = SwapFixture::new("swap-read-outage-0000036").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    fx.manifests.mark_indexed(merged.seq).await.unwrap();
+    let storage: Arc<dyn LogStorage> = Arc::new(FailingReads {
+        inner: fx.storage.clone(),
+        key: merged.storage_key.clone(),
+    });
+    let (start, end) = fx.window;
+    let report = CompactorService::new(fx.manifests.clone(), storage, None)
+        .compact_window(start, end)
+        .await;
+    assert_eq!(
+        (report.chunks_in, report.failed),
+        (0, 1),
+        "the container is skipped: {report:?}"
+    );
+    let mut expected = fx.sources.clone();
+    expected.push(merged.clone());
+    assert_eq!(fx.live().await, expected, "nothing is retired or withdrawn");
+
+    let report = fx.compactor().compact_window(start, end).await;
+    assert_eq!(
+        (report.chunks_in, report.chunks_out, report.failed),
+        (4, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(fx.live().await, [merged], "the swap is finished");
+}
+
+/// A merged chunk GC has already removed may still have index rows (a
+/// write that landed after its forget): withdrawing it forgets them again.
+#[tokio::test]
+#[serial_test::serial]
+async fn withdrawing_a_merged_chunk_gc_removed_still_forgets_it() {
+    let Some(fx) = SwapFixture::new("swap-gc-removed-forget-32").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    fx.set_live(&[merged.id], false).await;
+    assert_eq!(fx.manifests.hard_delete(&[merged.id]).await.unwrap(), 1);
+    let sink = Arc::new(RecordingSink::default());
+    let withdrawal = fx
+        .compactor()
+        .with_line_index(sink.clone())
+        .withdraw_replacement(merged.id, merged.seq, &merged.storage_key)
+        .await
+        .unwrap();
+    assert_eq!(withdrawal, crate::store::manifest::MergeWithdrawal::Missing);
+    assert_eq!(
+        *sink.events.lock().unwrap(),
+        [format!("forget [{}]", merged.seq)]
+    );
 }
 
 /// Tombstones one chunk (as a purge would) when asked to index, which
@@ -662,7 +1775,8 @@ async fn a_source_purged_during_the_merge_withdraws_the_merged_chunk() {
 /// A pass that stopped before retiring its sources leaves its merged chunk
 /// live. A later merge of the same sources publishes a chunk of its own
 /// and retires them; the earlier chunk is another pass's and stays, a
-/// duplicate rather than a gap.
+/// duplicate rather than a gap, until the next pass finds its sources gone
+/// and withdraws it.
 #[tokio::test]
 #[serial_test::serial]
 async fn merging_again_after_an_interrupted_swap_leaves_the_earlier_chunk_alone() {
@@ -684,6 +1798,16 @@ async fn merging_again_after_an_interrupted_swap_leaves_the_earlier_chunk_alone(
         .source_ids()
         .iter()
         .all(|id| live.iter().all(|m| m.id != *id)));
+
+    let (start, end) = fx.window;
+    let report = fx.compactor().compact_window(start, end).await;
+    assert_eq!(report.failed, 0, "{report:?}");
+    let live = fx.live().await;
+    assert_eq!(
+        live.iter().map(|m| m.id).collect::<Vec<_>>(),
+        [again.id],
+        "the earlier chunk is withdrawn: {live:?}"
+    );
 }
 
 /// When the index rejects a merged chunk that an earlier pass already
@@ -865,6 +1989,7 @@ async fn a_retirement_in_doubt_keeps_the_merged_chunk() {
             merged.id,
             merged.seq,
             &merged.storage_key,
+            OnFailure::Withdraw,
         )
         .await;
     assert!(result.is_err(), "the failure is reported");
@@ -886,6 +2011,7 @@ async fn a_retirement_in_doubt_keeps_the_merged_chunk() {
             merged.id,
             merged.seq,
             &merged.storage_key,
+            OnFailure::Withdraw,
         )
         .await;
     assert_eq!(
@@ -918,6 +2044,7 @@ async fn a_retirement_that_did_not_commit_withdraws_the_merged_chunk() {
             merged.id,
             merged.seq,
             &merged.storage_key,
+            OnFailure::Withdraw,
         )
         .await;
     assert!(result.is_err(), "the failure is reported");
@@ -1437,7 +2564,8 @@ impl LineIndexSink for DropLockAndBlockWithdrawalSink {
 
 /// When the lock is lost and withdrawing the merged chunk fails too, the
 /// error says the merged chunk is still live instead of claiming it was
-/// withdrawn.
+/// withdrawn. The next pass finishes that swap, without indexing the
+/// merged chunk again or merging it with its sources.
 #[tokio::test]
 #[serial_test::serial]
 async fn a_lost_lock_reports_a_merged_chunk_it_could_not_withdraw() {
@@ -1467,7 +2595,7 @@ async fn a_lost_lock_reports_a_merged_chunk_it_could_not_withdraw() {
     };
     let message = error.to_string();
     assert!(
-        message.contains("still live") && !message.contains("withdrawn"),
+        message.contains("so does the merged chunk") && !message.contains("was withdrawn"),
         "{message}"
     );
     let live = fx.live().await;
@@ -1476,6 +2604,122 @@ async fn a_lost_lock_reports_a_merged_chunk_it_could_not_withdraw() {
         .source_ids()
         .iter()
         .all(|id| live.iter().any(|m| m.id == *id)));
+    let merged = live
+        .iter()
+        .find(|m| !fx.source_ids().contains(&m.id))
+        .unwrap()
+        .clone();
+    lease.release().await;
+
+    let sink = Arc::new(RecordingSink::default());
+    let compactor = fx.compactor().with_line_index(sink.clone());
+    let (start, end) = fx.window;
+    let report = compactor.compact_window(start, end).await;
+    assert_eq!(
+        (report.chunks_in, report.chunks_out, report.failed),
+        (4, 1, 0),
+        "{report:?}"
+    );
+    let live = fx.live().await;
+    assert_eq!(live, [merged], "the merged chunk is swapped in");
+    assert_eq!(compactor.read_all(&live[0]).await.unwrap().len(), 200);
+    let mut source_seqs: Vec<i64> = fx.sources.iter().map(|m| m.seq).collect();
+    source_seqs.sort_unstable();
+    assert_eq!(
+        *sink.events.lock().unwrap(),
+        [format!("forget {source_seqs:?}")],
+        "already indexed, so only the sources are forgotten"
+    );
+}
+
+/// Tombstones the merged chunk (a purge) and blocks queuing its index
+/// forget while the compaction lock's connection is ended, as
+/// [`DropLockSink`] does: withdrawing it then fails although it is no
+/// longer live, as a withdrawal whose commit reply was lost would.
+struct DropLockAndPurgeMergedSink {
+    drop_lock: DropLockSink,
+}
+
+#[async_trait::async_trait]
+impl LineIndexSink for DropLockAndPurgeMergedSink {
+    async fn index_chunk(
+        &self,
+        seq: i64,
+        labels: &ChunkLabels,
+        segments: &[Arc<Vec<LogLine>>],
+    ) -> Result<IndexOutcome, LogAggregatorError> {
+        let db = &self.drop_lock.db;
+        db.execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE log_chunks SET deleted_at = now() WHERE seq = $1",
+            [seq.into()],
+        ))
+        .await?;
+        db.execute(Statement::from_string(
+            DbBackend::Postgres,
+            "CREATE OR REPLACE FUNCTION block_forget_queue() RETURNS trigger \
+             LANGUAGE plpgsql AS $$ BEGIN \
+             RAISE EXCEPTION 'queuing the forget of chunk % is blocked', NEW.chunk_seq; \
+             END $$",
+        ))
+        .await?;
+        db.execute(Statement::from_string(
+            DbBackend::Postgres,
+            format!(
+                "CREATE TRIGGER block_forget_queue BEFORE INSERT ON log_line_forget_backlog \
+                 FOR EACH ROW WHEN (NEW.chunk_seq = {seq}) \
+                 EXECUTE FUNCTION block_forget_queue()"
+            ),
+        ))
+        .await?;
+        self.drop_lock.index_chunk(seq, labels, segments).await?;
+        Ok(IndexOutcome::Skipped)
+    }
+
+    async fn forget_chunks(&self, _seqs: &[i64]) -> Result<(), LogAggregatorError> {
+        Ok(())
+    }
+}
+
+/// A withdrawal that reports an error after the lock is lost does not
+/// make the error call the merged chunk live when it is not.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_lost_lock_reads_whether_the_merged_chunk_is_still_live() {
+    let Some(fx) = SwapFixture::new("swap-lock-lost-gone-0028").await else {
+        return;
+    };
+    let container_id = fx.sources[0].labels.container_id.clone();
+    let sink = Arc::new(DropLockAndPurgeMergedSink {
+        drop_lock: DropLockSink {
+            db: fx.db.connection_arc(),
+            container_id: container_id.clone(),
+        },
+    });
+    let mut lease = fx
+        .manifests
+        .try_lock_compaction(&container_id)
+        .await
+        .unwrap()
+        .expect("no other pass holds the lock");
+    let result = fx
+        .compactor()
+        .with_line_index(sink)
+        .merge_group_under(fx.group().await, &mut lease)
+        .await;
+    let Err(error @ LogAggregatorError::CompactionLockLost { .. }) = result else {
+        panic!("expected the lost lock to be reported: {result:?}");
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("no longer live") && !message.contains("still live"),
+        "{message}"
+    );
+    let live_ids: HashSet<uuid::Uuid> = fx.live().await.iter().map(|m| m.id).collect();
+    assert_eq!(
+        live_ids,
+        fx.source_ids().into_iter().collect::<HashSet<_>>()
+    );
 }
 
 /// A server that accepts the lock's connection and then stops answering
@@ -1540,7 +2784,9 @@ async fn retiring_sources_queues_their_index_forget_with_the_tombstones() {
     };
     fx.set_live(&[fx.sources[0].id], false).await;
     assert!(matches!(
-        fx.manifests.retire_if_all_live(&fx.source_ids()).await,
+        fx.manifests
+            .retire_if_all_live(None, &fx.source_ids())
+            .await,
         Retirement::Refused
     ));
     assert!(
@@ -1550,7 +2796,9 @@ async fn retiring_sources_queues_their_index_forget_with_the_tombstones() {
 
     fx.set_live(&[fx.sources[0].id], true).await;
     assert!(matches!(
-        fx.manifests.retire_if_all_live(&fx.source_ids()).await,
+        fx.manifests
+            .retire_if_all_live(None, &fx.source_ids())
+            .await,
         Retirement::Retired
     ));
     let queued: HashSet<i64> = fx
