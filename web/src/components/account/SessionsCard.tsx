@@ -3,7 +3,7 @@
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
-import { useState } from 'react'
+import { type ReactNode, useState } from 'react'
 import { toast } from 'sonner'
 import {
   listOwnSessionsOptions,
@@ -94,12 +94,12 @@ export function SessionsCard() {
             <Skeleton className="h-12 w-full" />
             <Skeleton className="h-12 w-full" />
           </div>
-        ) : sessions.isError ? (
+        ) : sessions.isError && !sessions.data ? (
           <p className="text-sm text-destructive">
             {problemDetail(sessions.error, 'Could not load your sessions.')}
           </p>
         ) : (
-          <ul className="divide-y rounded-md border">
+          <SessionList refreshError={sessions.isError ? sessions.error : null}>
             {sessions.data.items.map((session) => (
               <li
                 key={session.id}
@@ -129,7 +129,7 @@ export function SessionsCard() {
                 )}
               </li>
             ))}
-          </ul>
+          </SessionList>
         )}
         {total > PAGE_SIZE ? (
           <ResponsivePagination
@@ -179,5 +179,30 @@ export function SessionsCard() {
         }}
       />
     </Card>
+  )
+}
+
+/**
+ * The session rows, kept on screen when a later refresh fails: the rows still
+ * show what was last loaded, and the notice says it may be out of date.
+ */
+function SessionList({
+  refreshError,
+  children,
+}: {
+  refreshError: unknown
+  children: ReactNode
+}) {
+  const detail = refreshError ? problemDetail(refreshError, '') : ''
+  return (
+    <div className="space-y-2">
+      {refreshError ? (
+        <div className="space-y-1 text-sm text-destructive">
+          <p>Could not refresh your sessions.</p>
+          {detail ? <p>{detail}</p> : null}
+        </div>
+      ) : null}
+      <ul className="divide-y rounded-md border">{children}</ul>
+    </div>
   )
 }

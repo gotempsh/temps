@@ -275,6 +275,8 @@ export function SecurityPage() {
               max={SESSION_LIFETIME_HOURS_MAX}
               step={1}
               className="w-full sm:w-[160px]"
+              // Not `disabled`, which would leave the field out of the form.
+              readOnly={isSubmitting}
               aria-invalid={errors.session_lifetime_hours ? true : undefined}
               {...register('session_lifetime_hours', {
                 valueAsNumber: true,

@@ -93,3 +93,32 @@ test('signing out every other browser asks first', async () => {
   ).toBeTruthy()
   expect(api.called('POST', '/users/me/sessions/revoke-others')).toBe(false)
 })
+
+test('a failed refresh keeps the sessions on screen and says it failed', async () => {
+  let fail = false
+  mockApi({
+    'GET /users/me/sessions': () =>
+      fail
+        ? jsonResponse({ title: 'Internal Server Error', status: 500 }, 500)
+        : jsonResponse(sessions),
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const view = render(
+    <QueryClientProvider client={client}>
+      <SessionsCard />
+    </QueryClientProvider>
+  )
+  expect(await view.findByText('This browser')).toBeTruthy()
+
+  fail = true
+  await act(async () => {
+    await client.refetchQueries()
+  })
+  await waitFor(() =>
+    expect(view.getByText('Could not refresh your sessions.')).toBeTruthy()
+  )
+  expect(view.getByText('This browser')).toBeTruthy()
+  expect(view.getByRole('button', { name: 'Sign out' })).toBeTruthy()
+})

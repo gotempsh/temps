@@ -271,7 +271,10 @@ export function OidcProviderDetailPage() {
         />
       )}
 
+      {/* Keyed by provider: a save still in flight for the provider shown
+          before must not move the next one's baseline when it finishes. */}
       <ProviderEditor
+        key={provider.id}
         provider={provider}
         redirectUri={redirectUri}
         onSave={(body, onSaved) =>
@@ -349,16 +352,10 @@ function ProviderEditor({
   // The form as it was filled from the server, to tell what the
   // administrator changed from what another administrator may have saved.
   const [loaded, setLoaded] = useState(() => providerToFormValues(provider))
-  const [loadedProviderId, setLoadedProviderId] = useState(provider.id)
   const reload = () => {
     const values = providerToFormValues(provider)
     setForm(values)
     setLoaded(values)
-  }
-
-  if (provider.id !== loadedProviderId) {
-    setLoadedProviderId(provider.id)
-    reload()
   }
 
   const handleSubmit = () => {
