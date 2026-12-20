@@ -170,7 +170,9 @@ pub fn assess(subject: WorkloadRef, placed_on: &[i32], nodes: &[NodeModeEntry]) 
 /// The nodes a new workload can be placed on: every node, or with `pinned`
 /// (see [`next_home`]) only those, and in both cases without the control
 /// plane (node 0) when it runs no workloads (the control-plane serve
-/// profile), where the scheduler refuses even an explicit target of node 0.
+/// profile), where the scheduler refuses even an explicit target of node 0;
+/// a pin that names node 0 there gets no candidates at all, since the
+/// scheduler then refuses the deployment outright.
 /// Telling the operator to enforce on a node the workload can never use
 /// would be a false alarm, and counting an enforcing node it can never use
 /// would be a false "protected". A workload actually placed somewhere is
@@ -183,6 +185,14 @@ pub fn placement_candidates(
     control_plane_hosts_workloads: bool,
     pinned: Option<&[i32]>,
 ) -> Vec<NodeModeEntry> {
+    // The scheduler refuses the whole deployment when its targets name the
+    // control plane in this profile, even alongside workers: there is no
+    // node it can land on.
+    if !control_plane_hosts_workloads
+        && pinned.is_some_and(|pinned| pinned.contains(&CONTROL_PLANE_NODE_ID))
+    {
+        return Vec::new();
+    }
     nodes
         .iter()
         .filter(|n| control_plane_hosts_workloads || n.node_id != CONTROL_PLANE_NODE_ID)
@@ -657,6 +667,23 @@ mod tests {
             &placement_candidates(&nodes_cp_enforces, false, Some(&[0])),
         );
         assert!(!result.configured, "{result:?}");
+        // Named alongside a worker that enforces, the deployment is still
+        // refused outright, so that worker is no protection either.
+        let mixed = [
+            node(0, "control-plane", NodeMode::Enforce, true),
+            node(4, "worker-1", NodeMode::Enforce, true),
+        ];
+        assert!(placement_candidates(&mixed, false, Some(&[0, 4])).is_empty());
+        assert!(
+            !assess(
+                environment(1),
+                &[],
+                &placement_candidates(&mixed, false, Some(&[0, 4]))
+            )
+            .configured
+        );
+        // Without node 0 in the pin, the worker counts.
+        assert_eq!(placement_candidates(&mixed, false, Some(&[4])).len(), 1);
         // When it does run workloads, the pin is honoured.
         let result = assess(
             environment(1),
