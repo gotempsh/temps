@@ -1507,6 +1507,44 @@ impl EmailProvider {
     /// Sends one message per recipient and records which ones the SMTP
     /// server accepted. Per-recipient failures are collected, not returned.
     async fn deliver(&self, notification: &Notification) -> Result<EmailDeliveryReport> {
+        // Combine configured addresses and admin emails into a single list
+        let mut all_recipients = self.to_addresses.clone();
+        all_recipients.extend(self.admin_emails().await);
+        self.deliver_to(notification, all_recipients).await
+    }
+
+    /// The email addresses of the administrators, which every notification
+    /// this provider sends also goes to. Empty when they cannot be read.
+    async fn admin_emails(&self) -> Vec<String> {
+        match self.get_admin_users().await {
+            Ok(admin_users) => admin_users
+                .into_iter()
+                .map(|user| user.email)
+                .filter(|email| !email.trim().is_empty())
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Send `notification` to exactly `recipients`: not the configured
+    /// `to_addresses` and not the administrators unless they are listed.
+    /// Used to tell the recipients a channel change took away without
+    /// telling the ones it kept.
+    async fn send_only_to(
+        &self,
+        notification: &Notification,
+        recipients: Vec<String>,
+    ) -> Result<()> {
+        let report = self.deliver_to(notification, recipients).await?;
+        self.delivery_result(&report, false)?;
+        Ok(())
+    }
+
+    async fn deliver_to(
+        &self,
+        notification: &Notification,
+        mut all_recipients: Vec<String>,
+    ) -> Result<EmailDeliveryReport> {
         let mailer = self
             .mailer
             .as_ref()
@@ -1534,17 +1572,6 @@ impl EmailProvider {
             Self::render_notification_email(notification)
         };
 
-        // Combine configured addresses and admin emails into a single list
-        let mut all_recipients = self.to_addresses.clone();
-        if let Ok(admin_users) = self.get_admin_users().await {
-            all_recipients.extend(admin_users.into_iter().filter_map(|user| {
-                if !user.email.trim().is_empty() {
-                    Some(user.email)
-                } else {
-                    None
-                }
-            }));
-        }
         // Remove duplicates
         all_recipients.sort();
         all_recipients.dedup();
@@ -3727,14 +3754,21 @@ impl NotificationService {
         before: DestinationSnapshot,
         notification: &Notification,
     ) -> std::result::Result<usize, NotificationRouteError> {
-        let now: std::collections::HashMap<i32, Option<serde_json::Value>> = self
+        let reached = self
             .routing_service
             .resolve_provider_models(before.severity)
-            .await?
+            .await?;
+        // Every email provider also writes to the administrators, so they
+        // lose nothing while one is still reached.
+        let email_still_reached = reached
+            .iter()
+            .any(|provider| provider.provider_type == "email");
+        let now: std::collections::HashMap<i32, Option<serde_json::Value>> = reached
             .into_iter()
             .map(|provider| (provider.id, self.stored_config(&provider)))
             .collect();
         let mut accepted = 0;
+        let mut admins_told = false;
         for (provider, config) in before.providers {
             let Some(config) = config else {
                 warn!(
@@ -3749,25 +3783,39 @@ impl NotificationService {
             else {
                 continue;
             };
-            let delivered = match self
-                .encryption_service
-                .encrypt_string(&departed.to_string())
-            {
-                Ok(encrypted) => {
-                    let mut model = provider.clone();
-                    model.config = encrypted;
-                    match self.load_provider(&model).await {
-                        Ok(loaded) => loaded.send(notification).await,
-                        Err(error) => Err(error),
+            let delivered = if provider.provider_type == "email" {
+                // Only the recipients taken away: the administrators are
+                // told only when the change left no email provider reaching
+                // them, and once.
+                let include_admins =
+                    !admins_told && !now.contains_key(&provider.id) && !email_still_reached;
+                let told = self
+                    .tell_departed_email(provider.id, &departed, include_admins, notification)
+                    .await;
+                admins_told |= include_admins && matches!(told, Ok(true));
+                told
+            } else {
+                match self
+                    .encryption_service
+                    .encrypt_string(&departed.to_string())
+                {
+                    Ok(encrypted) => {
+                        let mut model = provider.clone();
+                        model.config = encrypted;
+                        match self.load_provider(&model).await {
+                            Ok(loaded) => loaded.send(notification).await.map(|()| true),
+                            Err(error) => Err(error),
+                        }
                     }
+                    Err(error) => Err(NotificationError::ConfigDecryption {
+                        provider_id: Some(provider.id),
+                        reason: error.to_string(),
+                    }),
                 }
-                Err(error) => Err(NotificationError::ConfigDecryption {
-                    provider_id: Some(provider.id),
-                    reason: error.to_string(),
-                }),
             };
             match delivered {
-                Ok(()) => {
+                Ok(false) => {}
+                Ok(true) => {
                     accepted += 1;
                     info!(
                         provider_id = provider.id,
@@ -3784,6 +3832,34 @@ impl NotificationService {
             }
         }
         Ok(accepted)
+    }
+
+    /// Send `notification` through an email provider configured as `config`
+    /// to its listed recipients only, and to the administrators when
+    /// `include_admins`. `Ok(false)` when that leaves nobody to tell.
+    async fn tell_departed_email(
+        &self,
+        provider_id: i32,
+        config: &serde_json::Value,
+        include_admins: bool,
+        notification: &Notification,
+    ) -> Result<bool> {
+        let mut email: EmailProvider = serde_json::from_value(config.clone()).map_err(|error| {
+            NotificationError::ConfigParse {
+                provider_id: Some(provider_id),
+                reason: config_parse_reason(&error),
+            }
+        })?;
+        email.initialize(self.db.clone()).await?;
+        let mut recipients = email.to_addresses.clone();
+        if include_admins {
+            recipients.extend(email.admin_emails().await);
+        }
+        if recipients.is_empty() {
+            return Ok(false);
+        }
+        email.send_only_to(notification, recipients).await?;
+        Ok(true)
     }
 
     /// A provider's configuration as stored, for comparing two versions of
@@ -5302,6 +5378,72 @@ mod tests {
         );
     }
 
+    /// A notice for removed recipients goes to them alone: not to the
+    /// provider's other recipients, and not to the administrators every
+    /// ordinary email notification also reaches (which would need the
+    /// database this provider's mock refuses).
+    #[tokio::test]
+    async fn an_email_sent_only_to_some_recipients_reaches_only_them() {
+        let (port, delivered) = start_recording_smtp_server().await;
+        let provider = smtp_test_provider(port, &["kept@example.test", "gone@example.test"]).await;
+
+        provider
+            .send_only_to(
+                &Notification::new("Notification channel changed or removed", "Notice"),
+                vec!["gone@example.test".to_string()],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(*delivered.lock().unwrap(), vec!["gone@example.test"]);
+    }
+
+    /// An administrator with `email`: every email provider also writes to
+    /// them.
+    async fn store_admin(db: &DatabaseConnection, email: &str) {
+        let now = Utc::now();
+        let role = match roles::Entity::find()
+            .filter(roles::Column::Name.eq(RoleType::Admin.as_str()))
+            .one(db)
+            .await
+            .unwrap()
+        {
+            Some(role) => role,
+            None => roles::ActiveModel {
+                name: Set(RoleType::Admin.as_str().to_string()),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .unwrap(),
+        };
+        let user = users::ActiveModel {
+            name: Set("Admin".to_string()),
+            email: Set(email.to_string()),
+            email_verified: Set(true),
+            must_change_password: Set(false),
+            mfa_enabled: Set(false),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        user_roles::ActiveModel {
+            user_id: Set(user.id),
+            role_id: Set(role.id),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
     /// A channel change is reported through the routes as they are after it.
     /// The destinations it took away (here a provider given a new address,
     /// then a deleted route) are told with the configuration they had; a
@@ -5316,6 +5458,7 @@ mod tests {
         let service = NotificationService::new(db.clone(), encryption);
         let routing = NotificationRoutingService::new(db.clone());
         let (port, delivered) = start_recording_smtp_server().await;
+        store_admin(&db, "admin@example.test").await;
         let moved = store_email_provider(&service, &db, "Moved", port, "old@example.test").await;
         let kept = store_email_provider(&service, &db, "Kept", port, "kept@example.test").await;
         let route = routing
@@ -5370,10 +5513,20 @@ mod tests {
         routing.delete(route.id).await.unwrap();
         let told = service.notify_departed(before, &notice).await.unwrap();
 
+        // No email provider reaches the administrators any more, so they
+        // are told too, once; while one still did (the steps above) they
+        // were not.
         assert_eq!(told, 2);
         let mut recipients = delivered.lock().unwrap().clone();
         recipients.sort();
-        assert_eq!(recipients, vec!["kept@example.test", "new@example.test"]);
+        assert_eq!(
+            recipients,
+            vec![
+                "admin@example.test",
+                "kept@example.test",
+                "new@example.test"
+            ]
+        );
     }
 
     async fn smtp_test_provider(port: u16, recipients: &[&str]) -> EmailProvider {
