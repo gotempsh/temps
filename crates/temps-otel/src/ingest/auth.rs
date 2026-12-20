@@ -8,13 +8,21 @@
 //!   to identify the target project.
 //! - **Deployment tokens (`dt_`)**: Project-scoped. Project, environment, and
 //!   deployment IDs are inferred from the token record itself.
+//!
+//! An API key or service token stored with allowed source networks
+//! (`api_keys.allowed_cidrs`, ADR-137) is accepted only from them, as on
+//! every other path that verifies a key. The parsed list is cached with the
+//! rest of the key's verdict, so the check costs at most 32 prefix
+//! comparisons per request and no query or allocation.
 
 use moka::future::Cache;
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use temps_core::crypto::sha256_hex;
+use temps_core::source_networks::AllowedSources;
 use tracing::warn;
 
 use crate::error::{db_err_kind, OtelError, StorageErrorKind};
@@ -75,6 +83,45 @@ pub enum IngestAuth {
     Service(ServiceAuth),
 }
 
+/// What an unknown, expired or refused API key gets: a key presented from
+/// outside its allowed networks learns nothing more than an unknown one.
+const INVALID_API_KEY: &str = "Invalid or expired API key, or project not found";
+/// The same for a service ingest token.
+const INVALID_SERVICE_TOKEN: &str = "Invalid or expired service ingest token";
+
+/// The allowed source networks stored on the key row `key_id`.
+fn stored_sources(row: &sea_orm::QueryResult, key_id: i32) -> Result<AllowedSources, OtelError> {
+    let stored: Option<Vec<String>> =
+        row.try_get("", "allowed_cidrs")
+            .map_err(|_| OtelError::AuthFailed {
+                reason: format!("Could not read the allowed source networks of key {key_id}"),
+            })?;
+    Ok(AllowedSources::from_stored(stored.as_deref()))
+}
+
+/// Refuse key `token_id` when `source` is outside its allowed networks, with
+/// the answer an unknown key gets. Logged with the key's id, so an operator
+/// can tell a refused source from a wrong key.
+fn refuse_outside_sources(
+    sources: &AllowedSources,
+    source: Option<IpAddr>,
+    token_id: i32,
+    unknown_key: &'static str,
+) -> Result<(), OtelError> {
+    if sources.allows(source) {
+        return Ok(());
+    }
+    warn!(
+        api_key_id = token_id,
+        source = %source.map_or_else(|| "unknown".to_string(), |ip| ip.to_string()),
+        "Telemetry ingest refused key {token_id}: presented from a source address outside its \
+         allowed networks"
+    );
+    Err(OtelError::AuthFailed {
+        reason: unknown_key.into(),
+    })
+}
+
 const AUTH_CACHE_TTL: Duration = Duration::from_secs(5);
 const AUTH_CACHE_CAPACITY: u64 = 10_000;
 const LAST_USED_UPDATE_INTERVAL: Duration = Duration::from_secs(60);
@@ -89,8 +136,10 @@ enum AuthCacheKey {
 
 #[derive(Debug, Clone)]
 enum CachedAuth {
-    Project(ProjectAuth),
-    Service(ServiceAuth),
+    /// With where the token may be presented from: anywhere for a
+    /// deployment token, the key's stored list for an API key.
+    Project(ProjectAuth, AllowedSources),
+    Service(ServiceAuth, AllowedSources),
 }
 
 #[derive(Debug, Clone)]
@@ -320,17 +369,22 @@ impl OtelAuthService {
     ///
     /// Routes `si_` tokens to `authenticate_service_token`; all others fall
     /// through to the existing `authenticate` method.
+    ///
+    /// `source` is the request's client address
+    /// (`temps_core::client_ip::resolve_client_ip_addr`), checked against a
+    /// key's allowed source networks.
     pub async fn authenticate_any(
         &self,
         token: &str,
         header_project_id: Option<i32>,
+        source: Option<IpAddr>,
     ) -> Result<IngestAuth, OtelError> {
         if token.starts_with("si_") {
-            self.authenticate_service_token(token)
+            self.authenticate_service_token(token, source)
                 .await
                 .map(IngestAuth::Service)
         } else {
-            self.authenticate(token, header_project_id)
+            self.authenticate(token, header_project_id, source)
                 .await
                 .map(IngestAuth::Project)
         }
@@ -340,7 +394,11 @@ impl OtelAuthService {
     ///
     /// The token must exist in `api_keys` with `role_type = 'metrics_ingest'`
     /// and have a non-NULL `service_id` linking it to `external_services`.
-    async fn authenticate_service_token(&self, token: &str) -> Result<ServiceAuth, OtelError> {
+    async fn authenticate_service_token(
+        &self,
+        token: &str,
+        source: Option<IpAddr>,
+    ) -> Result<ServiceAuth, OtelError> {
         if token.len() < 10 {
             return Err(OtelError::InvalidApiKey);
         }
@@ -354,7 +412,7 @@ impl OtelAuthService {
             .try_get_with(cache_key, async {
                 self.lookup_service_token(key_hash)
                     .await
-                    .map(CachedAuth::Service)
+                    .map(|(auth, sources)| CachedAuth::Service(auth, sources))
                     .map_err(CachedAuthError::from)
             })
             .await
@@ -366,11 +424,12 @@ impl OtelAuthService {
         // `Project` value can never be read back here. Kept as a defensive
         // fallback (mapped to a generic 500, no cache internals leaked)
         // rather than `unreachable!()`, in case that invariant ever changes.
-        let CachedAuth::Service(auth) = cached else {
+        let CachedAuth::Service(auth, sources) = cached else {
             return Err(OtelError::Internal {
                 message: "Project auth found in service-token cache entry".into(),
             });
         };
+        refuse_outside_sources(&sources, source, auth.token_id, INVALID_SERVICE_TOKEN)?;
         self.touch_last_used(TokenUsageKey {
             table: TokenTable::ApiKeys,
             token_id: auth.token_id,
@@ -379,9 +438,12 @@ impl OtelAuthService {
         Ok(auth)
     }
 
-    async fn lookup_service_token(&self, key_hash: String) -> Result<ServiceAuth, OtelError> {
+    async fn lookup_service_token(
+        &self,
+        key_hash: String,
+    ) -> Result<(ServiceAuth, AllowedSources), OtelError> {
         let sql = r#"
-            SELECT ak.id AS key_id, ak.service_id, es.name AS service_name
+            SELECT ak.id AS key_id, ak.service_id, es.name AS service_name, ak.allowed_cidrs
             FROM api_keys ak
             JOIN external_services es ON es.id = ak.service_id
             WHERE ak.key_hash = $1
@@ -422,14 +484,19 @@ impl OtelAuthService {
                             reason: "Failed to parse service_name".into(),
                         })?;
 
-                Ok(ServiceAuth {
-                    service_id,
-                    service_name,
-                    token_id: key_id,
-                })
+                let sources = stored_sources(&row, key_id)?;
+
+                Ok((
+                    ServiceAuth {
+                        service_id,
+                        service_name,
+                        token_id: key_id,
+                    },
+                    sources,
+                ))
             }
             None => Err(OtelError::AuthFailed {
-                reason: "Invalid or expired service ingest token".into(),
+                reason: INVALID_SERVICE_TOKEN.into(),
             }),
         }
     }
@@ -441,15 +508,21 @@ impl OtelAuthService {
     ///
     /// For `dt_` (deployment token) tokens the project/environment/deployment
     /// are resolved from the token record; `header_project_id` is ignored.
+    ///
+    /// `source` is the request's client address; an API key with allowed
+    /// source networks is refused from outside them, and from an unknown
+    /// source, with the answer an unknown key gets.
     pub async fn authenticate(
         &self,
         token: &str,
         header_project_id: Option<i32>,
+        source: Option<IpAddr>,
     ) -> Result<ProjectAuth, OtelError> {
         if token.starts_with("dt_") {
             self.authenticate_deployment_token(token).await
         } else if token.starts_with("tk_") {
-            self.authenticate_api_key(token, header_project_id).await
+            self.authenticate_api_key(token, header_project_id, source)
+                .await
         } else {
             Err(OtelError::InvalidApiKey)
         }
@@ -464,6 +537,7 @@ impl OtelAuthService {
         &self,
         api_key: &str,
         header_project_id: Option<i32>,
+        source: Option<IpAddr>,
     ) -> Result<ProjectAuth, OtelError> {
         if api_key.len() < 10 {
             return Err(OtelError::InvalidApiKey);
@@ -485,7 +559,7 @@ impl OtelAuthService {
             .try_get_with(cache_key, async {
                 self.lookup_api_key(key_hash, project_id)
                     .await
-                    .map(CachedAuth::Project)
+                    .map(|(auth, sources)| CachedAuth::Project(auth, sources))
                     .map_err(CachedAuthError::from)
             })
             .await
@@ -494,11 +568,13 @@ impl OtelAuthService {
         // Unreachable in practice: see the matching comment in
         // `authenticate_service_token` — `AuthCacheKey::ApiKey` never shares
         // a cache slot with a `Service`-typed value.
-        let CachedAuth::Project(auth) = cached else {
+        let CachedAuth::Project(auth, sources) = cached else {
             return Err(OtelError::Internal {
                 message: "Service auth found in API-key cache entry".into(),
             });
         };
+        // Before the key counts as used.
+        refuse_outside_sources(&sources, source, auth.token_id, INVALID_API_KEY)?;
         self.touch_last_used(TokenUsageKey {
             table: TokenTable::ApiKeys,
             token_id: auth.token_id,
@@ -511,14 +587,15 @@ impl OtelAuthService {
         &self,
         key_hash: String,
         project_id: i32,
-    ) -> Result<ProjectAuth, OtelError> {
+    ) -> Result<(ProjectAuth, AllowedSources), OtelError> {
         // Look up the key and confirm the target project exists. The JOIN on a
         // bound constant only proves project existence — the user→project
         // access check happens below via the ADR-028 ProjectAccessChecker,
         // mirroring `project_access_guard!` (admin bypass, fail-closed on
         // infrastructure errors, allow when no checker is registered).
         let sql = r#"
-            SELECT ak.id AS key_id, ak.user_id, ak.role_type, ak.permissions, p.name AS project_name,
+            SELECT ak.id AS key_id, ak.user_id, ak.role_type, ak.permissions, ak.allowed_cidrs,
+                   p.name AS project_name,
                    EXISTS (
                        SELECT 1
                        FROM user_roles ur
@@ -589,16 +666,21 @@ impl OtelAuthService {
                 self.check_project_access(user_id, &role_type, owner_is_admin, project_id)
                     .await?;
 
-                Ok(ProjectAuth {
-                    project_id,
-                    environment_id: None,
-                    deployment_id: None,
-                    token_id: key_id,
-                    project_name,
-                })
+                let sources = stored_sources(&row, key_id)?;
+
+                Ok((
+                    ProjectAuth {
+                        project_id,
+                        environment_id: None,
+                        deployment_id: None,
+                        token_id: key_id,
+                        project_name,
+                    },
+                    sources,
+                ))
             }
             None => Err(OtelError::AuthFailed {
-                reason: "Invalid or expired API key, or project not found".into(),
+                reason: INVALID_API_KEY.into(),
             }),
         }
     }
@@ -693,7 +775,7 @@ impl OtelAuthService {
             .try_get_with(cache_key, async {
                 self.lookup_deployment_token(token_hash)
                     .await
-                    .map(CachedAuth::Project)
+                    .map(|auth| CachedAuth::Project(auth, AllowedSources::ANYWHERE))
                     .map_err(CachedAuthError::from)
             })
             .await
@@ -702,7 +784,7 @@ impl OtelAuthService {
         // Unreachable in practice: see the matching comment in
         // `authenticate_service_token` — `AuthCacheKey::DeploymentToken`
         // never shares a cache slot with a `Service`-typed value.
-        let CachedAuth::Project(auth) = cached else {
+        let CachedAuth::Project(auth, _) = cached else {
             return Err(OtelError::Internal {
                 message: "Service auth found in deployment-token cache entry".into(),
             });
@@ -877,7 +959,7 @@ mod tests {
         let service = OtelAuthService::new(Arc::new(db));
         for (token, project) in [("tk_abcdefghij", Some(23)), ("dt_abcdefghij", None)] {
             assert!(matches!(
-                service.authenticate(token, project).await,
+                service.authenticate(token, project, None).await,
                 Err(OtelError::AuthFailed { .. })
             ));
         }
@@ -1197,8 +1279,8 @@ mod tests {
         );
         let service = OtelAuthService::new(db);
 
-        let first = service.authenticate("dt_abcdefghij", None).await;
-        let second = service.authenticate("dt_abcdefghij", None).await;
+        let first = service.authenticate("dt_abcdefghij", None, None).await;
+        let second = service.authenticate("dt_abcdefghij", None, None).await;
 
         assert!(first.is_ok());
         assert!(second.is_ok());
@@ -1231,6 +1313,7 @@ mod tests {
             row.insert("permissions", Option::<String>::None.into());
             row.insert("project_name", project_name.into());
             row.insert("owner_is_admin", false.into());
+            row.insert("allowed_cidrs", Option::<Vec<String>>::None.into());
             row
         }
 
@@ -1250,13 +1333,117 @@ mod tests {
         service.set_project_access_checker(Arc::new(ProjectSpecificChecker));
 
         assert!(service
-            .authenticate("tk_abcdefghij", Some(23))
+            .authenticate("tk_abcdefghij", Some(23), None)
             .await
             .is_ok());
         assert!(matches!(
-            service.authenticate("tk_abcdefghij", Some(24)).await,
+            service.authenticate("tk_abcdefghij", Some(24), None).await,
             Err(OtelError::AuthFailed { .. })
         ));
+    }
+
+    /// ADR-137: an API key that lists allowed source networks is accepted on
+    /// telemetry ingest only from them, like on every other path that
+    /// verifies a key. A refusal is the answer an unknown key gets and does
+    /// not stamp the key as used; the cached verdict keeps the list, so a
+    /// later request from an allowed address still authenticates.
+    #[tokio::test]
+    async fn an_api_key_is_refused_on_ingest_from_outside_its_allowed_networks() {
+        use sea_orm::MockDatabase;
+        use std::collections::BTreeMap;
+
+        let mut row: BTreeMap<&str, sea_orm::Value> = BTreeMap::new();
+        row.insert("key_id", 17_i32.into());
+        row.insert("user_id", 19_i32.into());
+        row.insert("role_type", "admin".into());
+        row.insert("permissions", Option::<String>::None.into());
+        row.insert("project_name", "demo".into());
+        row.insert("owner_is_admin", true.into());
+        row.insert(
+            "allowed_cidrs",
+            Some(vec!["203.0.113.0/24".to_string()]).into(),
+        );
+        // One lookup only: every later call is served from the cache, and
+        // one `last_used_at` write, which only an accepted call may make.
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![row]])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let service = OtelAuthService::new(db.clone());
+        let ip = |address: &str| Some(address.parse::<IpAddr>().unwrap());
+
+        for refused in [ip("198.51.100.7"), ip("2001:db8::1"), None] {
+            match service
+                .authenticate("tk_abcdefghij", Some(23), refused)
+                .await
+            {
+                Err(OtelError::AuthFailed { reason }) => {
+                    assert_eq!(reason, INVALID_API_KEY, "{refused:?}");
+                    assert!(!reason.contains("203.0.113"), "{reason}");
+                }
+                other => panic!("{refused:?} was not refused: {other:?}"),
+            }
+        }
+        let accepted = service
+            .authenticate("tk_abcdefghij", Some(23), ip("203.0.113.9"))
+            .await
+            .expect("an allowed address authenticates");
+        assert_eq!(accepted.token_id, 17);
+        assert_eq!(accepted.project_id, 23);
+
+        // The refusals stamped nothing: the one `last_used_at` write is the
+        // accepted request's.
+        drop(service);
+        let Ok(db) = Arc::try_unwrap(db) else {
+            panic!("the service still holds the connection");
+        };
+        let log = db.into_transaction_log();
+        let writes = log
+            .iter()
+            .filter(|entry| format!("{entry:?}").contains("last_used_at"))
+            .count();
+        assert_eq!(writes, 1, "{log:?}");
+    }
+
+    /// The same for a service ingest token, which is also an `api_keys` row.
+    #[tokio::test]
+    async fn a_service_token_is_refused_on_ingest_from_outside_its_allowed_networks() {
+        use sea_orm::MockDatabase;
+        use std::collections::BTreeMap;
+
+        let mut row: BTreeMap<&str, sea_orm::Value> = BTreeMap::new();
+        row.insert("key_id", 31_i32.into());
+        row.insert("service_id", 5_i32.into());
+        row.insert("service_name", "postgres-main".into());
+        row.insert("allowed_cidrs", Some(vec!["10.0.0.0/8".to_string()]).into());
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![row]])
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection();
+        let service = OtelAuthService::new(Arc::new(db));
+
+        match service
+            .authenticate_any("si_abcdefghij", None, Some("192.0.2.4".parse().unwrap()))
+            .await
+        {
+            Err(OtelError::AuthFailed { reason }) => assert_eq!(reason, INVALID_SERVICE_TOKEN),
+            other => panic!("not refused: {other:?}"),
+        }
+        match service
+            .authenticate_any("si_abcdefghij", None, Some("10.1.2.3".parse().unwrap()))
+            .await
+        {
+            Ok(IngestAuth::Service(auth)) => assert_eq!(auth.service_id, 5),
+            other => panic!("an allowed address was refused: {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -1292,10 +1479,10 @@ mod tests {
         );
         let service = OtelAuthService::new(db);
 
-        let first = service.authenticate("dt_abcdefghij", None).await;
+        let first = service.authenticate("dt_abcdefghij", None, None).await;
         assert!(matches!(first, Err(OtelError::AuthFailed { .. })));
 
-        let second = service.authenticate("dt_abcdefghij", None).await;
+        let second = service.authenticate("dt_abcdefghij", None, None).await;
         assert_eq!(second.unwrap().project_id, 23);
     }
 
@@ -1341,8 +1528,8 @@ mod tests {
         let service = OtelAuthService::new(db);
 
         let (first, second) = tokio::join!(
-            service.authenticate("dt_abcdefghij", None),
-            service.authenticate("dt_abcdefghij", None)
+            service.authenticate("dt_abcdefghij", None, None),
+            service.authenticate("dt_abcdefghij", None, None)
         );
 
         assert_eq!(first.unwrap().project_id, 23);

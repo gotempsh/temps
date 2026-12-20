@@ -587,6 +587,10 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
       mintedKeyNameUsed = created.name
       newline()
       success(`Created API key "${created.name}" (${created.key_prefix}...)`)
+      if (created.expires_at) {
+        // The server's default lifetime: the app stops connecting after it.
+        info(`It expires on ${new Date(created.expires_at).toLocaleDateString()}; run this command again to renew it`)
+      }
     } else {
       // authenticatedApiKey (from ensureMcpAuth, above) is already bound to
       // target.url -- never requireAuth()'s ambient resolution, which

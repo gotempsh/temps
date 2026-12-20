@@ -16,6 +16,7 @@ import { PageHeader } from '@/components/layout/PageContainer'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
+import { Textarea } from '@/components/ui/textarea'
 import { Badge } from '@/components/ui/badge'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Separator } from '@/components/ui/separator'
@@ -28,6 +29,7 @@ import {
   Clock,
   AlertCircle,
   Activity,
+  Network,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { format } from 'date-fns'
@@ -44,6 +46,11 @@ import {
   expiryDateInput,
   expiryForUpdate,
 } from './api-key-expiry'
+import {
+  networksForUpdate,
+  networksText,
+  parseAllowedNetworks,
+} from './api-key-networks'
 
 export default function ApiKeyEdit() {
   usePageTitle('Edit API key')
@@ -55,6 +62,7 @@ export default function ApiKeyEdit() {
     name: '',
     is_active: true,
     expires_at: '',
+    allowed_networks: '',
   })
 
   const apiKeyId = Number(id)
@@ -75,6 +83,7 @@ export default function ApiKeyEdit() {
         name: apiKey.name,
         is_active: apiKey.is_active,
         expires_at: expiryDateInput(apiKey.expires_at),
+        allowed_networks: networksText(apiKey.allowed_cidrs),
       })
     }
   }
@@ -110,6 +119,13 @@ export default function ApiKeyEdit() {
       })
       return
     }
+    const networks = parseAllowedNetworks(formData.allowed_networks)
+    if (networks.error !== null) {
+      toast.error('The allowed networks are not valid', {
+        description: networks.error,
+      })
+      return
+    }
     const data: UpdateApiKeyRequest = {
       name: formData.name,
       is_active: formData.is_active,
@@ -117,6 +133,12 @@ export default function ApiKeyEdit() {
       expires_at: expiryForUpdate(
         formData.expires_at,
         loadedApiKey?.expires_at
+      ),
+      // An untouched list is not sent, so the stored one stays; an emptied
+      // one removes the restriction.
+      allowed_cidrs: networksForUpdate(
+        formData.allowed_networks,
+        loadedApiKey?.allowed_cidrs
       ),
     }
     updateMutation.mutate(data)
@@ -190,6 +212,7 @@ export default function ApiKeyEdit() {
   const isExpired =
     apiKey.expires_at && new Date(apiKey.expires_at) < new Date()
   const hasStoredExpiry = Boolean(apiKey.expires_at)
+  const networksError = parseAllowedNetworks(formData.allowed_networks).error
 
   return (
     <div className="w-full min-w-0 space-y-6">
@@ -344,6 +367,43 @@ export default function ApiKeyEdit() {
                     </AlertDescription>
                   </Alert>
                 )}
+              </div>
+
+              <div className="space-y-2">
+                <Label
+                  htmlFor="allowed_networks"
+                  className="flex items-center gap-2"
+                >
+                  <Network className="h-4 w-4" />
+                  Allowed networks
+                </Label>
+                <Textarea
+                  id="allowed_networks"
+                  rows={3}
+                  placeholder={'203.0.113.0/24\n2001:db8::/32'}
+                  value={formData.allowed_networks}
+                  onChange={(e) =>
+                    setFormData({
+                      ...formData,
+                      allowed_networks: e.target.value,
+                    })
+                  }
+                  aria-invalid={networksError !== null}
+                  aria-describedby="allowed_networks_hint"
+                  className="font-mono text-sm"
+                />
+                <p
+                  id="allowed_networks_hint"
+                  role={networksError ? 'alert' : undefined}
+                  className={
+                    networksError
+                      ? 'text-sm text-destructive'
+                      : 'text-sm text-muted-foreground'
+                  }
+                >
+                  {networksError ??
+                    'IP addresses or CIDRs the key is accepted from, one per line. Leave empty to accept it from any address.'}
+                </p>
               </div>
             </div>
           </CardContent>

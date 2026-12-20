@@ -257,6 +257,7 @@ mod tests {
     fn key(id: i32, name: &str) -> api_keys::Model {
         let created_at = Utc::now() - Duration::hours(1);
         api_keys::Model {
+            allowed_cidrs: None,
             id,
             name: name.to_string(),
             key_hash: format!("hash-{id}"),
@@ -321,7 +322,7 @@ mod tests {
         }
     }
 
-    /// `temps mcp add` keys default to a year; once one expires the agent
+    /// `temps mcp add` keys get the default lifetime; once one expires the agent
     /// holding it gets 401, so it no longer proves a connection.
     #[test]
     fn an_expired_agent_credential_or_dedicated_key_is_not_connected() {

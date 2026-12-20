@@ -14,7 +14,23 @@
 //! the socket peer. Direct callers cannot override their address.
 
 use axum::http::HeaderMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+
+/// Resolve the real client address for a request, or `None` without a peer.
+///
+/// The same resolution as [`resolve_client_ip`], for callers that decide on
+/// the address (an API key's allowed source networks) rather than print it.
+/// An IPv4 client seen through a dual-stack socket (`::ffff:a.b.c.d`) is
+/// returned as IPv4, so it compares against IPv4 networks.
+pub fn resolve_client_ip_addr(headers: &HeaderMap, peer: Option<SocketAddr>) -> Option<IpAddr> {
+    let peer = peer?;
+    let resolved = crate::trusted_proxies::resolve_trusted_proxy_ip(peer.ip(), headers, true)
+        .unwrap_or(peer.ip());
+    Some(match resolved {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    })
+}
 
 /// Resolve the real client IP for a request.
 ///
@@ -45,6 +61,31 @@ mod tests {
 
     fn parse_addr(s: &str) -> SocketAddr {
         s.parse().unwrap()
+    }
+
+    /// The address form agrees with the printed one, cannot be forged by a
+    /// direct caller, and reads an IPv4-mapped peer as IPv4.
+    #[test]
+    fn the_address_form_follows_the_same_trust_rules() {
+        let forwarded = make_headers(&[("x-forwarded-for", "203.0.113.9")]);
+        assert_eq!(
+            resolve_client_ip_addr(&forwarded, Some(parse_addr("127.0.0.1:1234"))),
+            Some("203.0.113.9".parse().unwrap()),
+            "the local proxy's forwarded address is the client"
+        );
+        assert_eq!(
+            resolve_client_ip_addr(&forwarded, Some(parse_addr("198.51.100.7:443"))),
+            Some("198.51.100.7".parse().unwrap()),
+            "a direct caller cannot claim another address"
+        );
+        assert_eq!(
+            resolve_client_ip_addr(
+                &HeaderMap::new(),
+                Some(parse_addr("[::ffff:198.51.100.7]:443"))
+            ),
+            Some("198.51.100.7".parse().unwrap())
+        );
+        assert_eq!(resolve_client_ip_addr(&forwarded, None), None);
     }
 
     /// Loopback peer with multi-hop XFF → rightmost entry (proxy-appended).

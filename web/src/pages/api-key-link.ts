@@ -19,7 +19,8 @@ import { canGrantPermission, canGrantRole } from './api-key-ceiling'
 /** How long a new key lasts. API keys always expire, so there is no "never". */
 export const API_KEY_EXPIRY_PRESETS = ['1d', '7d', '30d', '90d', '1y'] as const
 export type ApiKeyExpiryPreset = (typeof API_KEY_EXPIRY_PRESETS)[number]
-export const DEFAULT_API_KEY_EXPIRY: ApiKeyExpiryPreset = '1y'
+/** What the server gives a key created without an expiry (ADR-137). */
+export const DEFAULT_API_KEY_EXPIRY: ApiKeyExpiryPreset = '90d'
 
 export const API_KEY_EXPIRY_LABELS: Record<ApiKeyExpiryPreset, string> = {
   '1d': '1 day',

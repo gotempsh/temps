@@ -5,7 +5,9 @@ import { Command } from 'commander'
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import {
   registerApiKeysCommands,
+  allowedFrom,
   computeExpiryIso,
+  parseAllowedCidrsFlag,
   groupPermissionsByCategory,
   parseApiKeyScope,
   roleTypeForPermissions,
@@ -172,6 +174,32 @@ describe('apikeys create --yes', () => {
     }
   })
 
+  test('--allowed-cidrs sends the networks the key is accepted from', async () => {
+    await create('--name', 'ci', '--role', 'reader', '--allowed-cidrs', '203.0.113.0/24, 2001:db8::/32')
+    expect(bodies).toHaveLength(1)
+    expect(bodies[0]!.allowed_cidrs).toEqual(['203.0.113.0/24', '2001:db8::/32'])
+  })
+
+  test('without --allowed-cidrs or --expires-in neither is sent, so the server defaults apply', async () => {
+    await create('--name', 'ci', '--role', 'reader')
+    expect(bodies).toHaveLength(1)
+    expect(bodies[0]).not.toHaveProperty('allowed_cidrs')
+    expect(bodies[0]!.expires_at ?? null).toBeNull()
+    expect(printed.join('\n')).toContain('Any address')
+  })
+
+  test('an --allowed-cidrs list with an empty entry creates nothing', async () => {
+    const previous = process.exitCode ?? 0
+    try {
+      await create('--name', 'ci', '--role', 'reader', '--allowed-cidrs', '203.0.113.0/24,')
+      expect(bodies).toEqual([])
+      expect(process.exitCode).toBe(1)
+      expect(printed.join('\n')).toContain('--allowed-cidrs has an empty entry')
+    } finally {
+      process.exitCode = previous
+    }
+  })
+
   test('a predefined role without --permissions is sent as chosen', async () => {
     await create('--name', 'ci', '--role', 'reader')
     expect(bodies).toHaveLength(1)
@@ -179,6 +207,110 @@ describe('apikeys create --yes', () => {
     expect(bodies[0]).not.toHaveProperty('owner_user_id')
     expect(bodies[0]!.permissions ?? null).toBeNull()
     expect(printed.join('\n')).not.toContain('Using the custom role')
+  })
+})
+
+describe('parseAllowedCidrsFlag', () => {
+  test('splits on commas, trims and drops repeats', () => {
+    expect(parseAllowedCidrsFlag('203.0.113.0/24, 198.51.100.4,203.0.113.0/24')).toEqual({
+      ok: true,
+      value: ['203.0.113.0/24', '198.51.100.4'],
+    })
+  })
+
+  test('refuses more networks than a key can list, naming the flag', () => {
+    const many = Array.from({ length: 33 }, (_, n) => `10.0.${n}.0/24`).join(',')
+    const parsed = parseAllowedCidrsFlag(many, '--set')
+    expect(parsed).toEqual({ ok: false, error: '--set lists 33 networks; a key lists at most 32' })
+  })
+
+  test('a key without a list prints as usable from any address', () => {
+    expect(allowedFrom(null)).toBe('Any address')
+    expect(allowedFrom([])).toBe('Any address')
+    expect(allowedFrom(['203.0.113.0/24'])).toBe('203.0.113.0/24')
+  })
+})
+
+describe('apikeys networks', () => {
+  const realFetch = globalThis.fetch
+  const savedEnv = { token: process.env.TEMPS_TOKEN, url: process.env.TEMPS_API_URL }
+  const spies: { mockRestore: () => void }[] = []
+  let requests: { method: string, path: string, body: unknown }[] = []
+  let printed: string[] = []
+
+  beforeEach(() => {
+    requests = []
+    printed = []
+    process.env.TEMPS_TOKEN = 'tk_test'
+    process.env.TEMPS_API_URL = 'http://temps.test'
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const request = new Request(input, init)
+      const body = (await request.json()) as { allowed_cidrs?: string[] }
+      requests.push({ method: request.method, path: new URL(request.url).pathname, body })
+      return new Response(
+        JSON.stringify({
+          id: 7,
+          name: 'ci',
+          key_prefix: 'tk_crea',
+          role_type: 'reader',
+          is_active: true,
+          status: 'active',
+          created_at: '2026-01-01T00:00:00Z',
+          expires_at: '2027-01-01T00:00:00Z',
+          allowed_cidrs: body.allowed_cidrs && body.allowed_cidrs.length > 0 ? body.allowed_cidrs : null,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }) as typeof fetch
+    const capture = (...args: unknown[]) => { printed.push(args.map(String).join(' ')) }
+    spies.push(spyOn(console, 'log').mockImplementation(capture))
+    spies.push(spyOn(console, 'warn').mockImplementation(capture))
+    spies.push(spyOn(console, 'error').mockImplementation(capture))
+  })
+
+  afterEach(() => {
+    globalThis.fetch = realFetch
+    for (const s of spies.splice(0)) s.mockRestore()
+    if (savedEnv.token === undefined) delete process.env.TEMPS_TOKEN
+    else process.env.TEMPS_TOKEN = savedEnv.token
+    if (savedEnv.url === undefined) delete process.env.TEMPS_API_URL
+    else process.env.TEMPS_API_URL = savedEnv.url
+  })
+
+  async function networks(...argv: string[]) {
+    const program = new Command()
+    program.exitOverride()
+    registerApiKeysCommands(program)
+    await program.parseAsync(['apikeys', 'networks', ...argv], { from: 'user' })
+  }
+
+  test('--set replaces the list with a PATCH of only that field', async () => {
+    await networks('--id', '7', '--set', '203.0.113.0/24,2001:db8::/32')
+    expect(requests).toHaveLength(1)
+    expect(requests[0]!.method).toBe('PATCH')
+    expect(requests[0]!.path.endsWith('/api-keys/7')).toBe(true)
+    expect(requests[0]!.body).toEqual({ allowed_cidrs: ['203.0.113.0/24', '2001:db8::/32'] })
+    expect(printed.join('\n')).toContain('accepted only from 203.0.113.0/24, 2001:db8::/32')
+  })
+
+  test('--clear sends an empty list, which removes the restriction', async () => {
+    await networks('--id', '7', '--clear')
+    expect(requests).toHaveLength(1)
+    expect(requests[0]!.body).toEqual({ allowed_cidrs: [] })
+    expect(printed.join('\n')).toContain('accepted from any address')
+  })
+
+  test('neither or both of --set and --clear changes nothing', async () => {
+    const previous = process.exitCode ?? 0
+    try {
+      await networks('--id', '7')
+      await networks('--id', '7', '--set', '203.0.113.0/24', '--clear')
+      expect(requests).toEqual([])
+      expect(process.exitCode).toBe(1)
+      expect(printed.join('\n')).toContain('Pass exactly one of --set <cidrs> or --clear')
+    } finally {
+      process.exitCode = previous
+    }
   })
 })
 

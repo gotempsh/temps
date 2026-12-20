@@ -135,7 +135,7 @@ fn permission_ceiling_exceeded(perm_str: &str) -> Problem {
     request_body = CreateApiKeyRequest,
     responses(
         (status = 201, description = "API key created successfully", body = CreateApiKeyResponse),
-        (status = 400, description = "Bad request: a blank name, an expiry in the past, invalid permissions or scope, or an inactive owner"),
+        (status = 400, description = "Bad request: a blank name, an expiry in the past, invalid permissions or scope, an inactive owner, or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden: only instance admins can issue a key for another user, and the permissions must be held by the caller and owner"),
         (status = 404, description = "API key owner does not exist"),
@@ -208,6 +208,7 @@ pub async fn create_api_key(
         environment_id: api_key.environment_id,
         role_type,
         permissions,
+        allowed_cidrs: api_key.allowed_cidrs.clone(),
     };
     if let Err(e) = state.audit_service.create_audit_log(&audit).await {
         error!(
@@ -309,7 +310,7 @@ pub async fn get_api_key(
     request_body = UpdateApiKeyRequest,
     responses(
         (status = 200, description = "API key updated successfully", body = ApiKeyResponse),
-        (status = 400, description = "Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, or permissions that differ from the key's (they cannot change after creation)"),
+        (status = 400, description = "Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, permissions that differ from the key's (they cannot change after creation), or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Not found"),
@@ -336,6 +337,7 @@ pub async fn update_api_key(
         ("name", request.name.is_some()),
         ("is_active", request.is_active.is_some()),
         ("expires_at", matches!(request.expires_at, Some(Some(_)))),
+        ("allowed_cidrs", request.allowed_cidrs.is_some()),
     ]
     .into_iter()
     .filter_map(|(field, set)| set.then_some(field))
@@ -371,6 +373,7 @@ async fn audit_api_key_update(
         changed_fields,
         is_active: api_key.is_active,
         expires_at: api_key.expires_at,
+        allowed_cidrs: api_key.allowed_cidrs.clone(),
     };
     if let Err(e) = state.audit_service.create_audit_log(&audit).await {
         error!(
@@ -806,6 +809,7 @@ mod tests {
 
     fn custom_request(permissions: Vec<&str>) -> CreateApiKeyRequest {
         CreateApiKeyRequest {
+            allowed_cidrs: None,
             owner_user_id: None,
             project_id: None,
             environment_id: None,
@@ -847,6 +851,7 @@ mod tests {
 
     fn predefined_request(role_type: &str) -> CreateApiKeyRequest {
         CreateApiKeyRequest {
+            allowed_cidrs: None,
             owner_user_id: None,
             project_id: None,
             environment_id: None,
@@ -1126,7 +1131,7 @@ mod tests {
         assert_eq!(key.created_by_user_id, Some(admin.id));
 
         let auth = service
-            .validate_api_key_with_scope(&key.api_key)
+            .validate_api_key_with_scope(&key.api_key, None)
             .await
             .unwrap()
             .into_auth_context();
@@ -1174,13 +1179,14 @@ mod tests {
         .unwrap();
         assert_eq!(revoked.status(), StatusCode::OK);
         assert!(service
-            .validate_api_key_with_scope(&key.api_key)
+            .validate_api_key_with_scope(&key.api_key, None)
             .await
             .is_err());
     }
 
     fn update_request(permissions: Option<Vec<&str>>) -> UpdateApiKeyRequest {
         UpdateApiKeyRequest {
+            allowed_cidrs: None,
             name: None,
             is_active: None,
             permissions: permissions.map(|p| p.into_iter().map(String::from).collect()),
@@ -1222,6 +1228,7 @@ mod tests {
     fn harness_key_model(last_used: bool) -> temps_entities::api_keys::Model {
         let now = Utc::now();
         temps_entities::api_keys::Model {
+            allowed_cidrs: None,
             id: 12,
             name: crate::ai_harness::AI_HARNESS_KEY_NAME.to_string(),
             key_hash: "stored-hash-never-returned".to_string(),
@@ -1378,6 +1385,89 @@ mod tests {
         assert_eq!(payload["changed_fields"], serde_json::json!(["is_active"]));
         assert_eq!(payload["is_active"], false);
         assert!(!entries[0].1.contains("stored-hash"));
+    }
+
+    #[tokio::test]
+    async fn changing_a_keys_allowed_networks_is_returned_and_audit_logged() {
+        let stored = harness_key_model(false);
+        let mut updated = stored.clone();
+        updated.allowed_cidrs = Some(vec!["203.0.113.0/24".to_string()]);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![stored]])
+            .append_query_results([vec![updated]])
+            .into_connection();
+        let (state, audit) = state_over(db);
+
+        let response = update_api_key(
+            RequireAuth(user_auth(Role::Admin)),
+            State(state),
+            Extension(request_metadata()),
+            Path(12),
+            Json(UpdateApiKeyRequest {
+                allowed_cidrs: Some(vec!["203.0.113.9/24".to_string()]),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("update succeeds"))
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: ApiKeyResponse = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body.allowed_cidrs, Some(vec!["203.0.113.0/24".to_string()]));
+
+        let entries = audit.entries.lock().unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].0, "API_KEY_UPDATED");
+        let payload: serde_json::Value = serde_json::from_str(&entries[0].1).unwrap();
+        assert_eq!(
+            payload["changed_fields"],
+            serde_json::json!(["allowed_cidrs"])
+        );
+        assert_eq!(
+            payload["allowed_cidrs"],
+            serde_json::json!(["203.0.113.0/24"])
+        );
+        assert!(!entries[0].1.contains("stored-hash"));
+    }
+
+    #[tokio::test]
+    async fn an_allowed_network_that_is_not_a_cidr_is_a_400_and_is_not_audited() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![harness_key_model(false)]])
+            .into_connection();
+        let (state, audit) = state_over(db);
+
+        let error = match update_api_key(
+            RequireAuth(user_auth(Role::Admin)),
+            State(state),
+            Extension(request_metadata()),
+            Path(12),
+            Json(UpdateApiKeyRequest {
+                allowed_cidrs: Some(vec!["the office".to_string()]),
+                ..Default::default()
+            }),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("an entry that is not a network must not report success"),
+        };
+        assert_eq!(error.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error.body.get("error_code"),
+            Some(&serde_json::json!("VALIDATION_ERROR"))
+        );
+        let detail = error.body.get("detail").and_then(|detail| detail.as_str());
+        assert!(
+            detail.is_some_and(|detail| detail.contains("the office")),
+            "{detail:?}"
+        );
+        assert!(audit.entries.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

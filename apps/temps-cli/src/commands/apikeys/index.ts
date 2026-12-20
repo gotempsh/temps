@@ -9,7 +9,8 @@ import {
   deleteApiKey,
   getApiKey,
   getApiKeyPermissions,
-  listApiKeys
+  listApiKeys,
+  updateApiKey
 } from '../../api/sdk.gen.js'
 import type { ApiKeyResponse, ListApiKeysData } from '../../api/types.gen.js'
 import { fieldFlags } from '../../lib/endpoint.js'
@@ -77,6 +78,31 @@ export function parsePermissionSelection(input: string, available: string[]): Pa
   return { ok: true, value: [...new Set(entries.map(e => available[Number(e) - 1]!))] }
 }
 
+/** The server refuses a longer list. */
+export const MAX_ALLOWED_CIDRS = 32
+
+/**
+ * The source networks named by `--allowed-cidrs` / `--set`: IP addresses or
+ * CIDRs separated by commas, every entry non-blank. The server checks each
+ * one and answers with the canonical form it stored.
+ */
+export function parseAllowedCidrsFlag(value: string, flag = '--allowed-cidrs'): Parsed<string[]> {
+  const entries = value.split(',').map(e => e.trim())
+  if (entries.some(e => e === '')) {
+    return { ok: false, error: `${flag} has an empty entry; list IP addresses or CIDRs separated by commas, e.g. 203.0.113.0/24,2001:db8::/32` }
+  }
+  const unique = [...new Set(entries)]
+  if (unique.length > MAX_ALLOWED_CIDRS) {
+    return { ok: false, error: `${flag} lists ${unique.length} networks; a key lists at most ${MAX_ALLOWED_CIDRS}` }
+  }
+  return { ok: true, value: unique }
+}
+
+/** How a key's allowed networks print. */
+export function allowedFrom(allowed?: string[] | null): string {
+  return allowed && allowed.length > 0 ? allowed.join(', ') : 'Any address'
+}
+
 export function groupPermissionsByCategory<T extends { category?: string | null }>(
   permissions: T[],
 ): Map<string, T[]> {
@@ -112,7 +138,15 @@ interface CreateOptions {
   role?: string
   expiresIn?: string
   permissions?: string
+  allowedCidrs?: string
   yes?: boolean
+}
+
+interface NetworksOptions {
+  id: string
+  set?: string
+  clear?: boolean
+  json?: boolean
 }
 
 interface ShowOptions {
@@ -149,7 +183,8 @@ export function registerApiKeysCommands(program: Command): void {
     .description('Create a new API key')
     .option('-n, --name <name>', 'API key name')
     .option('-r, --role <role>', 'Role type (admin, platform_admin, user, reader, api_reader, custom, metrics_ingest)')
-    .option('-e, --expires-in <days>', 'Expires in N days (7, 30, 90, 365)')
+    .option('-e, --expires-in <days>', 'Expires in N days (default: 90)')
+    .option('--allowed-cidrs <cidrs>', 'Comma-separated IP addresses or CIDRs the key is accepted from (default: any address)')
     .option('-p, --permissions <permissions>', 'Comma-separated list of the key\'s exact permissions (the key uses the custom role)')
     .option('--owner-user-id <id>', 'Issue for another active user (instance admin and explicit permissions required)')
     .option('--project-id <id>', 'Confine to one project’s deployment and environment APIs')
@@ -184,6 +219,15 @@ export function registerApiKeysCommands(program: Command): void {
     .description('Deactivate an API key')
     .requiredOption('--id <id>', 'API key ID')
     .action(deactivateApiKeyAction)
+
+  apikeys
+    .command('networks')
+    .description('Set or clear the source networks an API key is accepted from')
+    .requiredOption('--id <id>', 'API key ID')
+    .option('--set <cidrs>', 'Comma-separated IP addresses or CIDRs the key is accepted from')
+    .option('--clear', 'Accept the key from any address')
+    .option('--json', 'Output in JSON format')
+    .action(setApiKeyNetworks)
 
   apikeys
     .command('permissions')
@@ -276,6 +320,17 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
   let roleType: string
   let expiresAt: string | null = null
   let selectedPermissions: string[] | null = null
+  let allowedCidrs: string[] | undefined
+
+  if (options.allowedCidrs !== undefined) {
+    const parsed = parseAllowedCidrsFlag(options.allowedCidrs)
+    if (!parsed.ok) {
+      failure(parsed.error)
+      process.exitCode = 1
+      return
+    }
+    allowedCidrs = parsed.value
+  }
 
   // An explicit --permissions list is the key's permissions in either mode.
   if (options.permissions !== undefined) {
@@ -326,7 +381,7 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
     })
 
     const hasExpiry = await promptConfirm({
-      message: 'Set an expiration date?',
+      message: 'Choose when the key expires? (otherwise in 90 days)',
       default: false,
     })
 
@@ -397,6 +452,7 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
         role_type: roleType,
         expires_at: expiresAt,
         permissions: selectedPermissions,
+        ...(allowedCidrs === undefined ? {} : { allowed_cidrs: allowedCidrs }),
       },
     })
     if (error) {
@@ -423,8 +479,58 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
     if (result.expires_at) {
       keyValue('Expires', new Date(result.expires_at).toLocaleString())
     }
+    keyValue('Allowed from', allowedFrom(result.allowed_cidrs))
     newline()
   }
+}
+
+async function setApiKeyNetworks(options: NetworksOptions): Promise<void> {
+  const id = parsePositiveId(options.id)
+  if (id === null) {
+    failure('Invalid API key ID')
+    process.exitCode = 1
+    return
+  }
+  if ((options.set === undefined) === (options.clear !== true)) {
+    failure('Pass exactly one of --set <cidrs> or --clear')
+    process.exitCode = 1
+    return
+  }
+  let allowedCidrs: string[] = []
+  if (options.set !== undefined) {
+    const parsed = parseAllowedCidrsFlag(options.set, '--set')
+    if (!parsed.ok) {
+      failure(parsed.error)
+      process.exitCode = 1
+      return
+    }
+    allowedCidrs = parsed.value
+  }
+  await requireAuth()
+  await setupClient()
+
+  const key = await withSpinner('Updating API key...', async () => {
+    const { data, error } = await updateApiKey({
+      client,
+      path: { id },
+      // An empty list removes the restriction.
+      body: { allowed_cidrs: allowedCidrs },
+    })
+    if (error || !data) {
+      throw new Error(getErrorMessage(error) ?? `API key ${options.id} not found`)
+    }
+    return data
+  })
+
+  if (options.json) {
+    json(key)
+    return
+  }
+  success(
+    key.allowed_cidrs && key.allowed_cidrs.length > 0
+      ? `API key "${key.name}" is now accepted only from ${key.allowed_cidrs.join(', ')}`
+      : `API key "${key.name}" is now accepted from any address`
+  )
 }
 
 async function showApiKey(options: ShowOptions): Promise<void> {
@@ -466,6 +572,7 @@ async function showApiKey(options: ShowOptions): Promise<void> {
   keyValue('Created', new Date(key.created_at).toLocaleString())
   keyValue('Last Used', key.last_used_at ? new Date(key.last_used_at).toLocaleString() : colors.muted('Never'))
   keyValue('Expires', key.expires_at ? new Date(key.expires_at).toLocaleString() : colors.muted('Never'))
+  keyValue('Allowed from', allowedFrom(key.allowed_cidrs))
   newline()
 }
 

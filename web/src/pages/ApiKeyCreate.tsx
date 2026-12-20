@@ -34,6 +34,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
+import { Textarea } from '@/components/ui/textarea'
 import { useCurrentUserRole } from '@/hooks/useCurrentUserRole'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
@@ -47,6 +48,7 @@ import {
   permissionCeiling,
 } from './api-key-ceiling'
 import { earliestExpiryDate, expiryFromDateInput } from './api-key-expiry'
+import { parseAllowedNetworks } from './api-key-networks'
 import {
   API_KEY_EXPIRY_LABELS,
   API_KEY_EXPIRY_PRESETS,
@@ -243,6 +245,8 @@ function ApiKeyCreateForm({
     prefill.expiresIn ?? DEFAULT_API_KEY_EXPIRY
   )
   const [customDate, setCustomDate] = useState('')
+  const [networksText, setNetworksText] = useState('')
+  const networksErrorId = useId()
   const [projectId, setProjectId] = useState<number | null>(
     prefill.scope?.kind === 'project' ? prefill.scope.projectId : null
   )
@@ -323,10 +327,12 @@ function ApiKeyCreateForm({
     (customDate !== '' && customDate >= earliestExpiryDate())
   const accessReady =
     access?.kind === 'role' || (access?.kind === 'custom' && selected.size > 0)
+  const networks = parseAllowedNetworks(networksText)
   const canCreate =
     trimmedName !== '' &&
     accessReady &&
     customDateValid &&
+    networks.error === null &&
     (!needsAcknowledgement || isAcknowledged) &&
     !createMutation.isPending
 
@@ -336,7 +342,9 @@ function ApiKeyCreateForm({
       ? 'Choose an access level or at least one permission'
       : !customDateValid
         ? 'Choose an expiration date after today'
-        : needsAcknowledgement && !isAcknowledged
+        : networks.error !== null
+          ? 'Fix the allowed networks'
+          : needsAcknowledgement && !isAcknowledged
           ? 'Confirm you have reviewed the high-risk access above'
           : undefined
 
@@ -353,6 +361,8 @@ function ApiKeyCreateForm({
         expiry === CUSTOM_DATE
           ? (expiryFromDateInput(customDate) ?? undefined)
           : expiryFromPreset(expiry),
+      // Left out for an empty field: the key works from any address.
+      allowed_cidrs: networks.entries.length > 0 ? networks.entries : undefined,
     }
     createMutation.mutate(
       { body },
@@ -490,6 +500,30 @@ function ApiKeyCreateForm({
               )}
               <p className="text-xs text-muted-foreground">
                 Fixed once the key is created.
+              </p>
+            </div>
+            <div className="space-y-2 md:col-span-2">
+              <Label htmlFor="allowed-networks">Allowed networks</Label>
+              <Textarea
+                id="allowed-networks"
+                rows={2}
+                placeholder={'203.0.113.0/24\n2001:db8::/32'}
+                value={networksText}
+                onChange={(event) => setNetworksText(event.target.value)}
+                aria-invalid={networks.error !== null}
+                aria-describedby={networksErrorId}
+                className="font-mono text-sm md:max-w-md"
+              />
+              <p
+                id={networksErrorId}
+                role={networks.error ? 'alert' : undefined}
+                className={cn(
+                  'text-xs',
+                  networks.error ? 'text-destructive' : 'text-muted-foreground'
+                )}
+              >
+                {networks.error ??
+                  'IP addresses or CIDRs the key is accepted from, one per line. Empty: any address.'}
               </p>
             </div>
           </CardContent>
@@ -714,6 +748,14 @@ function CreatedKey({
             <>
               <dt className="text-muted-foreground">Expires</dt>
               <dd>{new Date(createdKey.expires_at).toLocaleDateString()}</dd>
+            </>
+          )}
+          {createdKey.allowed_cidrs && createdKey.allowed_cidrs.length > 0 && (
+            <>
+              <dt className="text-muted-foreground">Allowed from</dt>
+              <dd className="font-mono text-xs [overflow-wrap:anywhere]">
+                {createdKey.allowed_cidrs.join(', ')}
+              </dd>
             </>
           )}
         </dl>

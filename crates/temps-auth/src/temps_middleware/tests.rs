@@ -628,6 +628,7 @@ mod anthropic_x_api_key {
             .create_api_key(
                 user.id,
                 CreateApiKeyRequest {
+                    allowed_cidrs: None,
                     project_id: None,
                     environment_id: None,
                     name: "claude code".to_string(),
@@ -846,6 +847,7 @@ mod same_origin_http {
             .create_api_key(
                 user.id,
                 CreateApiKeyRequest {
+                    allowed_cidrs: None,
                     project_id: None,
                     environment_id: None,
                     name: "cli".to_string(),
@@ -1205,5 +1207,140 @@ mod page_ticket_http {
         assert_eq!(status, StatusCode::OK);
         assert!(body["user"].is_null(), "{body}");
         assert!(body["page_of"].is_null(), "{body}");
+    }
+}
+
+/// An API key that lists the networks it may be used from (ADR-137),
+/// through the production middleware. The test router's peer is loopback,
+/// a trusted proxy hop, so `X-Forwarded-For` names the client the way the
+/// built-in proxy does in front of the console.
+mod api_key_source {
+    use crate::apikey_service::CreateApiKeyRequest;
+    use crate::http_test_support::{auth_state, insert_user, router, send_with_headers};
+    use axum::http::StatusCode;
+    use temps_test_utils::TestDatabase;
+
+    async fn test_db() -> Option<TestDatabase> {
+        match TestDatabase::with_migrations().await {
+            Ok(db) => Some(db),
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker not available, skipping test: {error}");
+                None
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        }
+    }
+
+    /// The router and a fresh key allowed from `allowed_cidrs`.
+    async fn key_allowed_from(
+        db: &TestDatabase,
+        allowed_cidrs: Option<Vec<String>>,
+    ) -> (axum::Router, String) {
+        let connection = db.connection_arc();
+        let state = auth_state(connection.clone());
+        let user = insert_user(
+            connection.as_ref(),
+            &format!("key-source-{}@example.com", uuid::Uuid::new_v4()),
+        )
+        .await;
+        let created = state
+            .api_key_service
+            .create_api_key(
+                user.id,
+                CreateApiKeyRequest {
+                    allowed_cidrs,
+                    project_id: None,
+                    environment_id: None,
+                    name: "ci".to_string(),
+                    role_type: "admin".to_string(),
+                    permissions: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .expect("create api key");
+        (router(state, connection), created.api_key)
+    }
+
+    async fn get_me_from(
+        router: &axum::Router,
+        api_key: &str,
+        forwarded_for: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let bearer = format!("Bearer {api_key}");
+        let mut headers = vec![("authorization", bearer.as_str())];
+        if let Some(forwarded_for) = forwarded_for {
+            headers.push(("x-forwarded-for", forwarded_for));
+        }
+        send_with_headers(router, "GET", "/user/me", &headers, None).await
+    }
+
+    #[tokio::test]
+    async fn a_key_presented_from_outside_its_allowed_networks_is_a_401() {
+        let Some(db) = test_db().await else { return };
+        let (router, api_key) =
+            key_allowed_from(&db, Some(vec!["203.0.113.0/24".to_string()])).await;
+
+        let (status, body) = get_me_from(&router, &api_key, Some("198.51.100.7")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        // What an unknown key gets: nothing about the key or its networks.
+        let (unknown_status, unknown_body) = get_me_from(
+            &router,
+            "tk_0123456789abcdef0123456789abcdef",
+            Some("198.51.100.7"),
+        )
+        .await;
+        assert_eq!(unknown_status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, unknown_body);
+        assert!(!body.to_string().contains("203.0.113"), "{body}");
+
+        // The connection's own address (loopback here) is not in the list
+        // either: no forwarded header does not mean "allowed".
+        let (status, _) = get_me_from(&router, &api_key, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_key_presented_from_an_allowed_network_authenticates() {
+        let Some(db) = test_db().await else { return };
+        let (router, api_key) = key_allowed_from(
+            &db,
+            Some(vec![
+                "203.0.113.0/24".to_string(),
+                "2001:db8::/32".to_string(),
+            ]),
+        )
+        .await;
+
+        for allowed in ["203.0.113.9", "2001:db8:7::1"] {
+            let (status, body) = get_me_from(&router, &api_key, Some(allowed)).await;
+            assert_eq!(status, StatusCode::OK, "{allowed}: {body}");
+            assert!(body["email"].is_string(), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_cannot_claim_an_allowed_address_in_front_of_the_proxy() {
+        let Some(db) = test_db().await else { return };
+        let (router, api_key) =
+            key_allowed_from(&db, Some(vec!["203.0.113.0/24".to_string()])).await;
+
+        // The proxy appends the address it saw; whatever the client wrote
+        // before it is not trusted.
+        let (status, _) = get_me_from(&router, &api_key, Some("203.0.113.9, 198.51.100.7")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_key_without_a_list_authenticates_from_anywhere() {
+        let Some(db) = test_db().await else { return };
+        let (router, api_key) = key_allowed_from(&db, None).await;
+
+        for source in [Some("198.51.100.7"), Some("2001:db8::1"), None] {
+            let (status, body) = get_me_from(&router, &api_key, source).await;
+            assert_eq!(status, StatusCode::OK, "{source:?}: {body}");
+        }
     }
 }

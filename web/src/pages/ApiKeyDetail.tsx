@@ -42,6 +42,7 @@ import {
 } from '@temps-sdk/ds'
 import { ArrowLeft, Check, Key, Shield, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
+import { networksSummary } from './api-key-networks'
 
 /** Refetch a moment after the expiry so the server sees it as passed. */
 const EXPIRY_REFETCH_SLACK_MS = 1000
@@ -91,6 +92,7 @@ function apiKeyFacts(apiKey: {
   created_at: string
   last_used_at?: string | null
   expires_at?: string | null
+  allowed_cidrs?: string[] | null
 }): DetailFact[] {
   return [
     { label: 'ID', value: <span className="font-mono">{apiKey.id}</span> },
@@ -126,6 +128,14 @@ function apiKeyFacts(apiKey: {
         'Never'
       ),
     },
+    {
+      label: 'Allowed from',
+      value: (
+        <span className="[overflow-wrap:anywhere]">
+          {networksSummary(apiKey.allowed_cidrs)}
+        </span>
+      ),
+    },
   ]
 }
 
@@ -135,7 +145,7 @@ function ApiKeyDetailSkeleton({ backAction }: { backAction: React.ReactNode }) {
       embedded
       title={<Skeleton className="h-7 w-48" />}
       actions={backAction}
-      facts={[0, 1, 2, 3, 4].map(() => ({
+      facts={[0, 1, 2, 3, 4, 5].map(() => ({
         label: <Skeleton className="h-3 w-16" />,
         value: <Skeleton className="h-4 w-24" />,
       }))}

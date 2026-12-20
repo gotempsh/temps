@@ -187,6 +187,8 @@ pub struct ApiKeyCreatedAudit {
     pub environment_id: Option<i32>,
     pub role_type: String,
     pub permissions: Option<Vec<String>>,
+    /// The source networks the key may be used from; `None`: any address.
+    pub allowed_cidrs: Option<Vec<String>>,
 }
 
 // API key rotation audit. Rotation invalidates the old secret and mints a new
@@ -207,10 +209,14 @@ pub struct ApiKeyUpdatedAudit {
     pub context: AuditContext,
     pub api_key_id: i32,
     pub api_key_name: String,
-    /// The fields the request set: `name`, `is_active`, `expires_at`.
+    /// The fields the request set: `name`, `is_active`, `expires_at`,
+    /// `allowed_cidrs`.
     pub changed_fields: Vec<&'static str>,
     pub is_active: bool,
     pub expires_at: Option<temps_core::UtcDateTime>,
+    /// The source networks the key may be used from after the change;
+    /// `None`: any address.
+    pub allowed_cidrs: Option<Vec<String>>,
 }
 
 // API key deletion audit. Deleting a key revokes it permanently; the id, name

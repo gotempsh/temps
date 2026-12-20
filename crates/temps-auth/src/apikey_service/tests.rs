@@ -76,6 +76,7 @@ async fn api_key_scope_validation_precedes_database_and_retains_database_errors(
             .create_api_key(
                 1,
                 CreateApiKeyRequest {
+                    allowed_cidrs: None,
                     name: "invalid-scope".into(),
                     role_type: "reader".into(),
                     permissions: None,
@@ -96,6 +97,7 @@ async fn api_key_scope_validation_precedes_database_and_retains_database_errors(
         .create_api_key(
             1,
             CreateApiKeyRequest {
+                allowed_cidrs: None,
                 name: "project-scope".into(),
                 role_type: "reader".into(),
                 permissions: None,
@@ -114,6 +116,7 @@ async fn scoped_api_key_lifecycle_preserves_scope_and_permissions() {
     let (db, service, user) = setup_test_env().await;
     db.db.execute_unprepared("INSERT INTO projects(id,name,slug,repo_name,repo_owner,directory,main_branch,preset,created_at,updated_at) VALUES(7001,'scope-fixture','scope-fixture','app','example','.','main','static',now(),now()),(7003,'other-fixture','other-fixture','app','example','.','main','static',now(),now()); INSERT INTO environments(id,name,slug,subdomain,host,project_id,created_at,updated_at,upstreams) VALUES(9001,'preview','preview','scope-preview','scope.example',7001,now(),now(),'[]')").await.unwrap();
     let make_request = |name: &str, project_id, environment_id| CreateApiKeyRequest {
+        allowed_cidrs: None,
         name: name.into(),
         role_type: "custom".into(),
         permissions: Some(vec!["deployments:create".into()]),
@@ -128,7 +131,7 @@ async fn scoped_api_key_lifecycle_preserves_scope_and_permissions() {
     assert!(key.api_key.starts_with("tkp_"));
     assert!(service.validate_api_key(&key.api_key).await.is_err());
     let auth = service
-        .validate_api_key_with_scope(&key.api_key)
+        .validate_api_key_with_scope(&key.api_key, None)
         .await
         .unwrap()
         .into_auth_context();
@@ -188,11 +191,11 @@ async fn scoped_api_key_lifecycle_preserves_scope_and_permissions() {
         (Some(7001), Some(9001))
     );
     assert!(service
-        .validate_api_key_with_scope(&key.api_key)
+        .validate_api_key_with_scope(&key.api_key, None)
         .await
         .is_err());
     assert!(service
-        .validate_api_key_with_scope(&rotated.api_key)
+        .validate_api_key_with_scope(&rotated.api_key, None)
         .await
         .is_ok());
     for (name, project, env) in [
@@ -216,7 +219,7 @@ async fn scoped_api_key_lifecycle_preserves_scope_and_permissions() {
         .await
         .unwrap();
     assert!(service
-        .validate_api_key_with_scope(&rotated.api_key)
+        .validate_api_key_with_scope(&rotated.api_key, None)
         .await
         .is_err());
     assert!(service
@@ -232,6 +235,7 @@ async fn test_create_api_key_with_admin_role() {
     let (_db, api_key_service, user) = setup_test_env().await;
 
     let request = CreateApiKeyRequest {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         name: "Admin API Key".to_string(),
@@ -257,6 +261,7 @@ async fn test_create_api_key_with_custom_role() {
     let (_db, api_key_service, user) = setup_test_env().await;
 
     let request = CreateApiKeyRequest {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         name: "Custom API Key".to_string(),
@@ -286,6 +291,7 @@ async fn test_create_api_key_custom_without_permissions_fails() {
     let (_db, api_key_service, user) = setup_test_env().await;
 
     let request = CreateApiKeyRequest {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         name: "Invalid Custom Key".to_string(),
@@ -309,6 +315,7 @@ async fn test_create_api_key_with_invalid_role() {
     let (_db, api_key_service, user) = setup_test_env().await;
 
     let request = CreateApiKeyRequest {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         name: "Invalid Role Key".to_string(),
@@ -333,6 +340,7 @@ async fn test_create_api_key_duplicate_name_fails() {
 
     // Create first key
     let request1 = CreateApiKeyRequest {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         name: "Duplicate Name".to_string(),
@@ -348,6 +356,7 @@ async fn test_create_api_key_duplicate_name_fails() {
 
     // Try to create second key with same name
     let request2 = CreateApiKeyRequest {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         name: "Duplicate Name".to_string(),
@@ -371,6 +380,7 @@ async fn test_create_api_key_with_invalid_permission() {
     let (_db, api_key_service, user) = setup_test_env().await;
 
     let request = CreateApiKeyRequest {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         name: "Invalid Permission Key".to_string(),
@@ -671,6 +681,7 @@ async fn test_update_api_key_name() {
     let api_key = create_test_api_key(&db.db, user.id, "Old Name", "admin").await;
 
     let request = UpdateApiKeyRequest {
+        allowed_cidrs: None,
         name: Some("New Name".to_string()),
         is_active: None,
         permissions: None,
@@ -693,6 +704,7 @@ async fn test_update_api_key_deactivate() {
     let api_key = create_test_api_key(&db.db, user.id, "Test Key", "admin").await;
 
     let request = UpdateApiKeyRequest {
+        allowed_cidrs: None,
         name: None,
         is_active: Some(false),
         permissions: None,
@@ -715,6 +727,7 @@ async fn test_update_api_key_expiration() {
 
     let new_expiry = Utc::now() + Duration::days(7);
     let request = UpdateApiKeyRequest {
+        allowed_cidrs: None,
         name: None,
         is_active: None,
         permissions: None,
@@ -739,6 +752,7 @@ async fn test_update_api_key_duplicate_name_fails() {
     let _api_key2 = create_test_api_key(&db.db, user.id, "Key 2", "reader").await;
 
     let request = UpdateApiKeyRequest {
+        allowed_cidrs: None,
         name: Some("Key 2".to_string()), // Try to rename to existing name
         is_active: None,
         permissions: None,
@@ -762,6 +776,7 @@ async fn test_update_api_key_not_found() {
     let (_db, api_key_service, user) = setup_test_env().await;
 
     let request = UpdateApiKeyRequest {
+        allowed_cidrs: None,
         name: Some("New Name".to_string()),
         is_active: None,
         permissions: None,
@@ -840,6 +855,7 @@ async fn test_rotate_api_key_invalidates_old_secret_and_issues_new_one() {
         .create_api_key(
             user.id,
             CreateApiKeyRequest {
+                allowed_cidrs: None,
                 project_id: None,
                 environment_id: None,
                 name: "Rotate Me".to_string(),
@@ -929,6 +945,7 @@ async fn test_validate_api_key_success() {
     let (_db, api_key_service, user) = setup_test_env().await;
 
     let request = CreateApiKeyRequest {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         name: "Valid Key".to_string(),
@@ -960,6 +977,7 @@ async fn test_validate_api_key_custom_permissions() {
     let (_db, api_key_service, user) = setup_test_env().await;
 
     let request = CreateApiKeyRequest {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         name: "Custom Key".to_string(),
@@ -1007,6 +1025,7 @@ async fn test_validate_api_key_expired() {
     let (_db, api_key_service, user) = setup_test_env().await;
 
     let request = CreateApiKeyRequest {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         name: "Expired Key".to_string(),
@@ -1047,6 +1066,7 @@ async fn test_validate_api_key_inactive() {
 
     // Create and then deactivate key
     let request = CreateApiKeyRequest {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         name: "Inactive Key".to_string(),
@@ -1082,6 +1102,7 @@ async fn test_validate_api_key_updates_last_used() {
     let (db, api_key_service, user) = setup_test_env().await;
 
     let request = CreateApiKeyRequest {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         name: "Track Usage Key".to_string(),
@@ -1116,6 +1137,7 @@ async fn test_validate_api_key_repeat_call_skips_last_used_update() {
     let (db, api_key_service, user) = setup_test_env().await;
 
     let request = CreateApiKeyRequest {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         name: "Throttled Usage Key".to_string(),
@@ -1238,6 +1260,7 @@ async fn failed_last_used_write_is_retried_on_the_next_request() {
     ));
     let now = Utc::now();
     let key = api_keys::Model {
+        allowed_cidrs: None,
         id: 41,
         name: "write-fails".to_string(),
         key_hash: "hash".to_string(),
@@ -1266,6 +1289,7 @@ async fn failed_last_used_write_is_retried_on_the_next_request() {
 
 fn admin_key_request(name: &str) -> CreateApiKeyRequest {
     CreateApiKeyRequest {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         name: name.to_string(),
@@ -1771,6 +1795,7 @@ async fn mint_key(service: &ApiKeyService, user_id: i32, name: &str, role: &str)
         .create_api_key(
             user_id,
             CreateApiKeyRequest {
+                allowed_cidrs: None,
                 project_id: None,
                 environment_id: None,
                 name: name.to_string(),
@@ -1857,6 +1882,7 @@ async fn test_error_to_problem_conversion() {
 
 fn key_request(name: &str, role_type: &str) -> CreateApiKeyRequest {
     CreateApiKeyRequest {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
         name: name.to_string(),
@@ -1907,18 +1933,296 @@ async fn create_refuses_an_expiry_in_the_past_for_every_key() {
 }
 
 #[tokio::test]
-async fn create_without_an_expiry_expires_in_one_year() {
+async fn create_without_an_expiry_expires_after_the_default_lifetime() {
     let (_db, service, user) = setup_test_env().await;
     let created = service
         .create_api_key(user.id, key_request("defaulted", "reader"))
         .await
         .unwrap();
     let expires_at = created.expires_at.expect("API keys always expire");
-    let in_a_year = Utc::now() + chrono::Duration::days(365);
+    assert_eq!(DEFAULT_API_KEY_LIFETIME_DAYS, 90);
+    let by_default = Utc::now() + chrono::Duration::days(DEFAULT_API_KEY_LIFETIME_DAYS);
     assert!(
-        (expires_at - in_a_year).num_minutes().abs() < 5,
+        (expires_at - by_default).num_minutes().abs() < 5,
         "{expires_at}"
     );
+}
+
+#[tokio::test]
+async fn an_explicit_expiry_outlives_the_default_lifetime() {
+    let (_db, service, user) = setup_test_env().await;
+    let in_two_years = Utc::now() + chrono::Duration::days(730);
+    let created = service
+        .create_api_key(
+            user.id,
+            CreateApiKeyRequest {
+                expires_at: Some(in_two_years),
+                ..key_request("long-lived", "reader")
+            },
+        )
+        .await
+        .unwrap();
+    let expires_at = created.expires_at.expect("the requested expiry");
+    assert!(
+        (expires_at - in_two_years).num_seconds().abs() < 5,
+        "{expires_at}"
+    );
+}
+
+#[tokio::test]
+async fn a_key_from_before_the_shorter_default_keeps_its_expiry() {
+    let (db, service, user) = setup_test_env().await;
+    // `create_test_api_key` writes the row directly with a one-year expiry,
+    // as a key created before the default changed has.
+    let stored = create_test_api_key(&db.db, user.id, "older key", "admin").await;
+    let listed = service.get_api_key(user.id, stored.id).await.unwrap();
+    assert_eq!(listed.expires_at, stored.expires_at);
+    assert_eq!(listed.allowed_cidrs, None);
+}
+
+fn sources(entries: &[&str]) -> Option<Vec<String>> {
+    Some(entries.iter().map(|entry| entry.to_string()).collect())
+}
+
+fn from(address: &str) -> Option<std::net::IpAddr> {
+    Some(address.parse().unwrap())
+}
+
+async fn last_used_at(db: &TestDatabase, api_key_id: i32) -> Option<chrono::DateTime<Utc>> {
+    use sea_orm::EntityTrait;
+    api_keys::Entity::find_by_id(api_key_id)
+        .one(db.db.as_ref())
+        .await
+        .unwrap()
+        .expect("the key row")
+        .last_used_at
+}
+
+#[tokio::test]
+async fn a_key_is_accepted_only_from_its_allowed_networks() {
+    let (db, service, user) = setup_test_env().await;
+    let created = service
+        .create_api_key(
+            user.id,
+            CreateApiKeyRequest {
+                allowed_cidrs: sources(&["203.0.113.77/24", "2001:DB8::/32", "198.51.100.4"]),
+                ..key_request("office only", "reader")
+            },
+        )
+        .await
+        .unwrap();
+    // Stored, and returned, in the canonical form that is enforced.
+    assert_eq!(
+        created.allowed_cidrs,
+        sources(&["198.51.100.4/32", "203.0.113.0/24", "2001:db8::/32"])
+    );
+
+    for outside in [
+        from("192.0.2.10"),
+        from("198.51.100.5"),
+        from("2001:db9::1"),
+        None,
+    ] {
+        let error = match service
+            .validate_api_key_with_scope(&created.api_key, outside)
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("{outside:?} is outside the list and must be refused"),
+        };
+        assert!(
+            matches!(error, ApiKeyServiceError::SourceNotAllowed { api_key_id } if api_key_id == created.id),
+            "{outside:?}: {error:?}"
+        );
+        let problem = error.to_problem();
+        assert_eq!(problem.status_code, StatusCode::UNAUTHORIZED);
+        // The same answer an unknown key gets, naming neither key nor list.
+        let body = serde_json::to_string(&problem.body).unwrap();
+        assert!(!body.contains("203.0.113"), "{body}");
+        assert!(!body.contains("source"), "{body}");
+    }
+    assert_eq!(
+        last_used_at(&db, created.id).await,
+        None,
+        "a refused source does not count as a use of the key"
+    );
+
+    for inside in [
+        from("203.0.113.9"),
+        from("198.51.100.4"),
+        from("2001:db8:12::7"),
+        // An IPv4 client seen through a dual-stack listener.
+        from("::ffff:203.0.113.9"),
+    ] {
+        let validated = service
+            .validate_api_key_with_scope(&created.api_key, inside)
+            .await
+            .unwrap_or_else(|error| panic!("{inside:?} is allowed: {error:?}"));
+        assert_eq!(validated.user.id, user.id);
+    }
+    // The unscoped entry point knows no source address.
+    assert!(matches!(
+        service.validate_api_key(&created.api_key).await,
+        Err(ApiKeyServiceError::SourceNotAllowed { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_key_without_a_list_is_accepted_from_anywhere() {
+    let (_db, service, user) = setup_test_env().await;
+    let created = service
+        .create_api_key(user.id, key_request("anywhere", "reader"))
+        .await
+        .unwrap();
+    assert_eq!(created.allowed_cidrs, None);
+    for source in [from("192.0.2.10"), from("2001:db8::1"), None] {
+        service
+            .validate_api_key_with_scope(&created.api_key, source)
+            .await
+            .unwrap_or_else(|error| panic!("{source:?}: {error:?}"));
+    }
+}
+
+#[tokio::test]
+async fn updating_the_allowed_networks_replaces_keeps_or_clears_them() {
+    let (_db, service, user) = setup_test_env().await;
+    let created = service
+        .create_api_key(
+            user.id,
+            CreateApiKeyRequest {
+                allowed_cidrs: sources(&["203.0.113.0/24"]),
+                ..key_request("moving office", "reader")
+            },
+        )
+        .await
+        .unwrap();
+    let update = |allowed_cidrs| UpdateApiKeyRequest {
+        allowed_cidrs,
+        ..Default::default()
+    };
+
+    // Left out: the stored list stays.
+    let renamed = service
+        .update_api_key(
+            user.id,
+            created.id,
+            UpdateApiKeyRequest {
+                name: Some("moved office".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed.allowed_cidrs, sources(&["203.0.113.0/24"]));
+
+    let replaced = service
+        .update_api_key(user.id, created.id, update(sources(&["198.51.100.0/24"])))
+        .await
+        .unwrap();
+    assert_eq!(replaced.allowed_cidrs, sources(&["198.51.100.0/24"]));
+    assert!(service
+        .validate_api_key_with_scope(&created.api_key, from("203.0.113.9"))
+        .await
+        .is_err());
+    assert!(service
+        .validate_api_key_with_scope(&created.api_key, from("198.51.100.9"))
+        .await
+        .is_ok());
+
+    // An empty list removes the restriction.
+    let cleared = service
+        .update_api_key(user.id, created.id, update(Some(Vec::new())))
+        .await
+        .unwrap();
+    assert_eq!(cleared.allowed_cidrs, None);
+    assert!(service
+        .validate_api_key_with_scope(&created.api_key, from("203.0.113.9"))
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn rotating_a_key_keeps_its_allowed_networks() {
+    let (_db, service, user) = setup_test_env().await;
+    let created = service
+        .create_api_key(
+            user.id,
+            CreateApiKeyRequest {
+                allowed_cidrs: sources(&["203.0.113.0/24"]),
+                ..key_request("rotated", "reader")
+            },
+        )
+        .await
+        .unwrap();
+    let rotated = service.rotate_api_key(user.id, created.id).await.unwrap();
+    assert_eq!(rotated.allowed_cidrs, sources(&["203.0.113.0/24"]));
+    assert!(matches!(
+        service
+            .validate_api_key_with_scope(&rotated.api_key, from("192.0.2.1"))
+            .await,
+        Err(ApiKeyServiceError::SourceNotAllowed { .. })
+    ));
+    assert!(service
+        .validate_api_key_with_scope(&rotated.api_key, from("203.0.113.1"))
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn an_invalid_or_oversized_list_is_refused_before_anything_is_stored() {
+    // No query result is queued: a list refused by validation never reaches
+    // the database.
+    let service = ApiKeyService::new(Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+    ));
+    for bad in [
+        "office",
+        "203.0.113.0/33",
+        "203.0.113.0/24,198.51.100.0/24",
+        "",
+    ] {
+        let error = service
+            .create_api_key(
+                1,
+                CreateApiKeyRequest {
+                    allowed_cidrs: sources(&[bad]),
+                    ..key_request("bad list", "reader")
+                },
+            )
+            .await
+            .expect_err("an entry that is not an address or CIDR must be refused");
+        assert!(
+            matches!(
+                &error,
+                ApiKeyServiceError::InvalidAllowedCidr { name, .. } if name == "bad list"
+            ),
+            "{bad:?}: {error:?}"
+        );
+        assert_eq!(error.to_problem().status_code, StatusCode::BAD_REQUEST);
+    }
+
+    let too_many: Vec<String> = (0..=MAX_ALLOWED_CIDRS)
+        .map(|n| format!("10.0.{n}.0/24"))
+        .collect();
+    let error = service
+        .create_api_key(
+            1,
+            CreateApiKeyRequest {
+                allowed_cidrs: Some(too_many),
+                ..key_request("long list", "reader")
+            },
+        )
+        .await
+        .expect_err("more networks than the bound must be refused");
+    assert!(
+        matches!(
+            error,
+            ApiKeyServiceError::TooManyAllowedCidrs { count, .. } if count == MAX_ALLOWED_CIDRS + 1
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.to_problem().status_code, StatusCode::BAD_REQUEST);
+    assert!(error.to_string().contains("33"), "{error}");
 }
 
 #[tokio::test]
@@ -2286,6 +2590,7 @@ async fn resending_the_stored_expiry_does_not_write_it() {
     use sea_orm::{DatabaseBackend, MockDatabase};
     let now = Utc::now();
     let stored = api_keys::Model {
+        allowed_cidrs: None,
         id: 7,
         name: "lapsed".to_string(),
         key_hash: "hash".to_string(),
@@ -2307,6 +2612,7 @@ async fn resending_the_stored_expiry_does_not_write_it() {
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![stored.clone()]])
             .append_query_results([vec![api_keys::Model {
+                allowed_cidrs: None,
                 is_active: false,
                 ..stored.clone()
             }]])

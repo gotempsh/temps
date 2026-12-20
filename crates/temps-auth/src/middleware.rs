@@ -154,7 +154,15 @@ pub async fn extract_auth_from_request(
 
                 // Try API key first (they have a specific format: tk_...)
                 if token.starts_with("tk_") || token.starts_with("tkp_") {
-                    match api_key_service.validate_api_key_with_scope(token).await {
+                    let peer = req
+                        .extensions()
+                        .get::<ConnectInfo<SocketAddr>>()
+                        .map(|connect| connect.0);
+                    let source = temps_core::client_ip::resolve_client_ip_addr(req.headers(), peer);
+                    match api_key_service
+                        .validate_api_key_with_scope(token, source)
+                        .await
+                    {
                         Ok(validated) => return Ok(validated.into_auth_context()),
                         Err(e) => {
                             // Logged so operators can tell `tk_` rejections from

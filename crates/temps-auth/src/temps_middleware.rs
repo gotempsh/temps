@@ -138,9 +138,12 @@ impl AuthMiddleware {
 
                     // Try API key first (they have a specific format: tk_...)
                     if token.starts_with("tk_") || token.starts_with("tkp_") {
-                        let lookup =
-                            bounded_lookup(self.api_key_service.validate_api_key_with_scope(token))
-                                .await;
+                        let source = request_source(&req);
+                        let lookup = bounded_lookup(
+                            self.api_key_service
+                                .validate_api_key_with_scope(token, source),
+                        )
+                        .await;
                         match classify_api_key_lookup(lookup) {
                             CredentialLookup::Valid(validated) => {
                                 user = Some(validated.user.clone());
@@ -461,6 +464,18 @@ fn timed_out_reason() -> String {
     )
 }
 
+/// The address a request came from, for a key that lists the networks it
+/// may be used from: the TCP peer, or the client a trusted proxy forwarded
+/// for. `None` when the listener recorded no peer, which such a key is
+/// refused for.
+fn request_source(req: &Request) -> Option<std::net::IpAddr> {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|connect| connect.0);
+    temps_core::client_ip::resolve_client_ip_addr(req.headers(), peer)
+}
+
 fn classify_api_key_lookup<T>(
     lookup: Result<Result<T, crate::apikey_service::ApiKeyServiceError>, LookupTimedOut>,
 ) -> CredentialLookup<T> {
@@ -478,6 +493,9 @@ fn classify_api_key_lookup<T>(
             | E::InternalServerError(_)
             | E::InvalidName { .. }
             | E::ExpiryInPast { .. }
+            | E::InvalidAllowedCidr { .. }
+            | E::TooManyAllowedCidrs { .. }
+            | E::SourceNotAllowed { .. }
             | E::PermissionsNeedCustomRole { .. }
             | E::PermissionsImmutable { .. }
             | E::ExpiryRequired { .. }

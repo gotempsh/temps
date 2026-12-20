@@ -24,8 +24,18 @@ use serde::{Deserialize, Serialize};
 
 use utoipa::ToSchema;
 
+pub mod source;
+
+pub use source::MAX_ALLOWED_CIDRS;
+
 /// How many days before its expiry an active key counts as expiring soon.
 pub const API_KEY_EXPIRING_SOON_DAYS: i64 = 30;
+
+/// How long a key lives when its creator names no `expires_at` (ADR-137).
+/// It was a year; a forgotten key now stops working after a quarter. A
+/// creator who wants longer says so with an explicit `expires_at`, and keys
+/// created before the change keep the expiry they were given.
+pub const DEFAULT_API_KEY_LIFETIME_DAYS: i64 = 90;
 
 /// A key's enabled and expiry state at the time of the response, computed by
 /// the service so every client classifies a key the same way. `active` does
@@ -96,6 +106,10 @@ pub struct ApiKeyResponse {
     /// Immutable optional deployment resource scope.
     pub project_id: Option<i32>,
     pub environment_id: Option<i32>,
+    /// The source networks a request presenting this key must come from, as
+    /// canonical CIDRs. `null`: the key works from any address.
+    #[schema(example = json!(["203.0.113.0/24", "2001:db8::/32"]))]
+    pub allowed_cidrs: Option<Vec<String>>,
 }
 
 impl ApiKeyResponse {
@@ -119,6 +133,7 @@ impl ApiKeyResponse {
             expires_at: model.expires_at,
             last_used_at: model.last_used_at,
             created_at: model.created_at,
+            allowed_cidrs: model.allowed_cidrs,
         }
     }
 }
@@ -147,6 +162,10 @@ pub struct CreateApiKeyResponse {
     /// Immutable optional deployment resource scope.
     pub project_id: Option<i32>,
     pub environment_id: Option<i32>,
+    /// The source networks a request presenting this key must come from, as
+    /// canonical CIDRs. `null`: the key works from any address.
+    #[schema(example = json!(["203.0.113.0/24"]))]
+    pub allowed_cidrs: Option<Vec<String>>,
 }
 
 /// Counts over all of the caller's keys, not just the returned page. Every key
@@ -195,11 +214,19 @@ pub struct CreateApiKeyRequest {
     pub role_type: String,
     #[schema(example = json!(["projects:read", "deployments:read"]))]
     pub permissions: Option<Vec<String>>,
+    /// When the key stops working. Left out, the key expires
+    /// `DEFAULT_API_KEY_LIFETIME_DAYS` (90) days after it is created.
     #[schema(value_type = Option<String>, format = "date-time", example = "2030-12-31T23:59:59Z")]
     pub expires_at: Option<UtcDateTime>,
     /// Immutable optional deployment resource scope.
     pub project_id: Option<i32>,
     pub environment_id: Option<i32>,
+    /// Source networks the key may be used from (IP addresses or IPv4/IPv6
+    /// CIDRs, at most 32). Left out or empty, the key works from any
+    /// address.
+    #[serde(default)]
+    #[schema(example = json!(["203.0.113.0/24", "2001:db8::/32"]))]
+    pub allowed_cidrs: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
@@ -218,6 +245,31 @@ pub struct UpdateApiKeyRequest {
     )]
     #[schema(value_type = Option<String>, format = "date-time", example = "2030-12-31T23:59:59Z")]
     pub expires_at: Option<Option<UtcDateTime>>,
+    /// Replaces the source networks the key may be used from. An empty list
+    /// removes the restriction; leaving the field out keeps the stored one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = json!(["203.0.113.0/24"]))]
+    pub allowed_cidrs: Option<Vec<String>>,
+}
+
+/// Validates a requested source list for key `name`, in canonical form.
+fn normalize_sources(
+    name: &str,
+    requested: &[String],
+) -> Result<Option<Vec<String>>, ApiKeyServiceError> {
+    source::normalize_allowed_cidrs(requested).map_err(|error| match error {
+        source::AllowedCidrsError::TooMany { count } => ApiKeyServiceError::TooManyAllowedCidrs {
+            name: name.to_string(),
+            count,
+        },
+        source::AllowedCidrsError::Invalid { entry, reason } => {
+            ApiKeyServiceError::InvalidAllowedCidr {
+                name: name.to_string(),
+                entry,
+                reason,
+            }
+        }
+    })
 }
 
 /// `Some(None)` for an explicit `null`, `None` when the field is absent.
@@ -314,6 +366,23 @@ pub enum ApiKeyServiceError {
     )]
     ExpiryRequired { api_key_id: i32 },
 
+    #[error("allowed_cidrs entry '{entry}' of API key '{name}' is invalid: {reason}")]
+    InvalidAllowedCidr {
+        name: String,
+        entry: String,
+        reason: &'static str,
+    },
+
+    #[error(
+        "API key '{name}' lists {count} allowed source networks; the maximum is {MAX_ALLOWED_CIDRS}"
+    )]
+    TooManyAllowedCidrs { name: String, count: usize },
+
+    /// The key is valid but was presented from an address outside its
+    /// `allowed_cidrs`. Says which key, never the address list.
+    #[error("API key {api_key_id} is not accepted from this source address")]
+    SourceNotAllowed { api_key_id: i32 },
+
     #[error("API key owner user {owner_user_id} does not exist")]
     OwnerNotFound { owner_user_id: i32 },
 
@@ -373,8 +442,20 @@ impl ApiKeyServiceError {
                     .value("error_code", "INTERNAL_SERVER_ERROR")
                     .build()
             }
+            // The same answer an unknown key gets: a caller outside the
+            // allowed networks learns nothing about the key it presented.
+            ApiKeyServiceError::SourceNotAllowed { .. } => {
+                ErrorBuilder::new(StatusCode::UNAUTHORIZED)
+                    .type_("https://temps.sh/probs/unauthorized")
+                    .title("Unauthorized")
+                    .detail("Invalid API key")
+                    .value("error_code", "UNAUTHORIZED")
+                    .build()
+            }
             ApiKeyServiceError::InvalidName { .. }
             | ApiKeyServiceError::ExpiryInPast { .. }
+            | ApiKeyServiceError::InvalidAllowedCidr { .. }
+            | ApiKeyServiceError::TooManyAllowedCidrs { .. }
             | ApiKeyServiceError::PermissionsNeedCustomRole { .. } => {
                 ErrorBuilder::new(StatusCode::BAD_REQUEST)
                     .type_("https://temps.sh/probs/validation-error")
@@ -587,6 +668,10 @@ impl ApiKeyService {
         if let Some(expires_at) = request.expires_at {
             require_future_expiry(&request.name, expires_at)?;
         }
+        let allowed_cidrs = match request.allowed_cidrs.as_deref() {
+            Some(requested) => normalize_sources(&request.name, requested)?,
+            None => None,
+        };
         temps_authz::ApiKeyScope::from_ids(request.project_id, request.environment_id).map_err(
             |error| {
                 ApiKeyServiceError::ValidationError(format!("API key '{}': {error}", request.name))
@@ -648,10 +733,9 @@ impl ApiKeyService {
         let key_prefix = api_key.chars().take(8).collect::<String>();
 
         let now = Utc::now();
-        let expires_at = request.expires_at.or_else(|| {
-            // Default expiration: 1 year from now
-            Some(now + chrono::Duration::days(365))
-        });
+        let expires_at = request
+            .expires_at
+            .or_else(|| Some(now + chrono::Duration::days(DEFAULT_API_KEY_LIFETIME_DAYS)));
 
         let new_api_key = ApiKeyActiveModel {
             project_id: Set(request.project_id),
@@ -668,6 +752,7 @@ impl ApiKeyService {
             last_used_at: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
+            allowed_cidrs: Set(allowed_cidrs),
             ..Default::default()
         };
 
@@ -688,6 +773,7 @@ impl ApiKeyService {
             api_key, // Only returned on creation
             expires_at: api_key_model.expires_at,
             created_at: api_key_model.created_at,
+            allowed_cidrs: api_key_model.allowed_cidrs,
         })
     }
 
@@ -828,6 +914,13 @@ impl ApiKeyService {
             Some(None) | None => {}
         }
 
+        // `None` keeps the stored list; an empty one removes the restriction.
+        let allowed_cidrs = request
+            .allowed_cidrs
+            .as_deref()
+            .map(|requested| normalize_sources(name.as_deref().unwrap_or(&api_key.name), requested))
+            .transpose()?;
+
         // Check if new name conflicts with existing keys
         if let Some(ref new_name) = name {
             if new_name != &api_key.name {
@@ -847,6 +940,7 @@ impl ApiKeyService {
         }
 
         let stored_expiry = api_key.expires_at;
+        let stored_cidrs = api_key.allowed_cidrs.clone();
         let mut api_key_active: ApiKeyActiveModel = api_key.into();
 
         if let Some(name) = name {
@@ -860,6 +954,12 @@ impl ApiKeyService {
         if let Some(Some(expires_at)) = request.expires_at {
             if stored_expiry != Some(expires_at) {
                 api_key_active.expires_at = Set(Some(expires_at));
+            }
+        }
+        // Like the expiry: resending the stored list writes nothing.
+        if let Some(allowed_cidrs) = allowed_cidrs {
+            if allowed_cidrs != stored_cidrs {
+                api_key_active.allowed_cidrs = Set(allowed_cidrs);
             }
         }
         api_key_active.updated_at = Set(Utc::now());
@@ -906,7 +1006,8 @@ impl ApiKeyService {
         ),
         ApiKeyServiceError,
     > {
-        let validated = self.validate_api_key_with_scope(api_key).await?;
+        // No source address: a key that lists allowed networks is refused.
+        let validated = self.validate_api_key_with_scope(api_key, None).await?;
         if validated.scope.is_some() {
             return Err(ApiKeyServiceError::Unauthorized(
                 "Scoped API keys require a scope-aware authentication adapter".into(),
@@ -921,9 +1022,18 @@ impl ApiKeyService {
         ))
     }
 
+    /// Validate a presented key.
+    ///
+    /// `source` is the address the request came from, resolved the way
+    /// audit logging resolves it (`temps_core::resolve_client_ip_addr`:
+    /// forwarded headers count only behind a trusted proxy). It is required
+    /// by a key that lists `allowed_cidrs`: such a key is refused from an
+    /// address outside them, and from an unknown one. A key without a list
+    /// ignores it.
     pub async fn validate_api_key_with_scope(
         &self,
         api_key: &str,
+        source: Option<std::net::IpAddr>,
     ) -> Result<ValidatedApiKey, ApiKeyServiceError> {
         let key_hash = self.hash_api_key(api_key);
         let key_prefix = api_key.chars().take(8).collect::<String>();
@@ -965,6 +1075,22 @@ impl ApiKeyService {
                     "API key has expired".to_string(),
                 ));
             }
+        }
+
+        // Before the key counts as used: a request from outside its allowed
+        // networks neither authenticates nor stamps `last_used_at`.
+        if !source::source_allowed(api_key_model.allowed_cidrs.as_deref(), source) {
+            warn!(
+                api_key_id = api_key_model.id,
+                user_id = api_key_model.user_id,
+                key_prefix = %api_key_model.key_prefix,
+                source = %source.map_or_else(|| "unknown".to_string(), |ip| ip.to_string()),
+                "API key {} was presented from a source address outside its allowed networks",
+                api_key_model.id
+            );
+            return Err(ApiKeyServiceError::SourceNotAllowed {
+                api_key_id: api_key_model.id,
+            });
         }
 
         // Get user, excluding soft-deleted users
@@ -1134,6 +1260,7 @@ impl ApiKeyService {
         api_key_id: i32,
     ) -> Result<ApiKeyResponse, ApiKeyServiceError> {
         let request = UpdateApiKeyRequest {
+            allowed_cidrs: None,
             name: None,
             is_active: Some(false),
             permissions: None,
@@ -1148,6 +1275,7 @@ impl ApiKeyService {
         api_key_id: i32,
     ) -> Result<ApiKeyResponse, ApiKeyServiceError> {
         let request = UpdateApiKeyRequest {
+            allowed_cidrs: None,
             name: None,
             is_active: Some(true),
             permissions: None,
@@ -1204,6 +1332,8 @@ impl ApiKeyService {
             api_key: new_secret, // Only returned on rotation
             expires_at: updated.expires_at,
             created_at: updated.created_at,
+            // Rotation replaces the secret, not where it may be used from.
+            allowed_cidrs: updated.allowed_cidrs,
         })
     }
 

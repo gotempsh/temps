@@ -668,6 +668,7 @@ mod tests {
     fn api_key(expires_at: Option<chrono::DateTime<Utc>>) -> temps_entities::api_keys::Model {
         let now = Utc::now();
         temps_entities::api_keys::Model {
+            allowed_cidrs: None,
             project_id: None,
             environment_id: None,
             id: 9,

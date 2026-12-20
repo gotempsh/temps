@@ -252,6 +252,72 @@ test('creating clears the link from history and shows the key only on the page',
   api.restore()
 })
 
+test('a new key defaults to the 90-day expiry the server applies', async () => {
+  let created: Record<string, unknown> | null = null
+  const api = mockCatalogue((body) => {
+    created = body
+  })
+  const view = renderPage('admin', '/settings/keys/new?name=ci&access=reader')
+  await view.findByLabelText('Name')
+  expect(
+    view.getByRole('combobox', { name: 'Expires in' }).textContent
+  ).toContain('90 days')
+  const before = Date.now()
+  fireEvent.click(createButton(view))
+  await view.findByLabelText('Your API key')
+
+  const days =
+    (new Date(created!.expires_at as string).getTime() - before) / 86_400_000
+  expect(Math.round(days)).toBe(90)
+  // No networks typed: the field is left out, so the key works anywhere.
+  expect(created).not.toHaveProperty('allowed_cidrs')
+  api.restore()
+})
+
+test('allowed networks are sent as a list and shown on the created key', async () => {
+  let created: Record<string, unknown> | null = null
+  const api = mockCatalogue((body) => {
+    created = body
+  })
+  const view = renderPage('admin', '/settings/keys/new?name=ci&access=reader')
+  await view.findByLabelText('Name')
+  await act(async () => {
+    fireEvent.change(view.getByLabelText('Allowed networks'), {
+      target: { value: '203.0.113.0/24\n2001:db8::/32' },
+    })
+  })
+  fireEvent.click(createButton(view))
+  await view.findByLabelText('Your API key')
+
+  expect(created!.allowed_cidrs).toEqual(['203.0.113.0/24', '2001:db8::/32'])
+  expect(view.getByText('203.0.113.0/24, 2001:db8::/32')).toBeTruthy()
+  api.restore()
+})
+
+test('a network that is not an address or CIDR blocks Create and says which', async () => {
+  let created = false
+  const api = mockCatalogue(() => {
+    created = true
+  })
+  const view = renderPage('admin', '/settings/keys/new?name=ci&access=reader')
+  await view.findByLabelText('Name')
+  await act(async () => {
+    fireEvent.change(view.getByLabelText('Allowed networks'), {
+      target: { value: 'the-office' },
+    })
+  })
+
+  expect(view.getByRole('alert').textContent).toBe(
+    'Not an IP address or CIDR: the-office'
+  )
+  expect(createButton(view).getAttribute('aria-disabled')).toBe('true')
+  expect(view.getByText('Fix the allowed networks')).toBeTruthy()
+  fireEvent.click(createButton(view))
+  await settle()
+  expect(created).toBe(false)
+  api.restore()
+})
+
 for (const entry of [
   `/settings/keys/new?name=x&permissions=${'projects:read,'.repeat(1000)}`,
   '/settings/keys/new?name=%E0%A4%A&scope=%ZZ&access=%',
@@ -298,7 +364,7 @@ test('Copy link copies the current configuration, without the empty name', async
   })
   await waitFor(() => expect(copied).toHaveLength(1))
   expect(copied[0]).toEndWith(
-    '/settings/keys/new?expires_in=1y&scope=account&access=reader'
+    '/settings/keys/new?expires_in=90d&scope=account&access=reader'
   )
   api.restore()
 })

@@ -27,8 +27,8 @@ pub struct CreateApiKeyRequest {
     /// created.
     #[schema(example = json!(["projects:read", "deployments:read"]))]
     pub permissions: Option<Vec<String>>,
-    /// When the key stops working. Must be in the future. Defaults to one
-    /// year after creation when left out: API keys always expire.
+    /// When the key stops working. Must be in the future. Defaults to 90
+    /// days after creation when left out: API keys always expire.
     #[schema(value_type = Option<String>, format = "date-time", example = "2030-12-31T23:59:59Z")]
     pub expires_at: Option<UtcDateTime>,
     /// Optional user ID to own the key. Defaults to the caller. Only instance
@@ -40,6 +40,13 @@ pub struct CreateApiKeyRequest {
     /// Immutable optional deployment resource scope.
     pub project_id: Option<i32>,
     pub environment_id: Option<i32>,
+    /// Source networks the key may be used from: IP addresses or IPv4/IPv6
+    /// CIDRs, at most 32. A request presenting the key from any other
+    /// address is refused with 401. Left out or empty, the key works from
+    /// any address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = json!(["203.0.113.0/24", "2001:db8::/32"]))]
+    pub allowed_cidrs: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
@@ -65,6 +72,12 @@ pub struct UpdateApiKeyRequest {
     )]
     #[schema(value_type = Option<String>, format = "date-time", example = "2030-12-31T23:59:59Z")]
     pub expires_at: Option<Option<UtcDateTime>>,
+    /// Replaces the source networks the key may be used from (IP addresses
+    /// or CIDRs, at most 32). An empty list removes the restriction; leave
+    /// the field out to keep the stored one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = json!(["203.0.113.0/24"]))]
+    pub allowed_cidrs: Option<Vec<String>>,
 }
 
 impl From<UpdateApiKeyRequest> for crate::apikey_service::UpdateApiKeyRequest {
@@ -74,6 +87,7 @@ impl From<UpdateApiKeyRequest> for crate::apikey_service::UpdateApiKeyRequest {
             is_active: request.is_active,
             permissions: request.permissions,
             expires_at: request.expires_at,
+            allowed_cidrs: request.allowed_cidrs,
         }
     }
 }
@@ -87,6 +101,7 @@ impl From<CreateApiKeyRequest> for crate::apikey_service::CreateApiKeyRequest {
             role_type: request.role_type,
             permissions: request.permissions,
             expires_at: request.expires_at,
+            allowed_cidrs: request.allowed_cidrs,
         }
     }
 }

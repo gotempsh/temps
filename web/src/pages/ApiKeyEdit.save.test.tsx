@@ -158,3 +158,77 @@ test('a key that never expires can still be saved without an expiry', async () =
   expect(sent!.expires_at ?? null).toBeNull()
   api.restore()
 })
+
+test('saving without touching the allowed networks does not send them', async () => {
+  let sent: Record<string, unknown> | null = null
+  const stored = { ...KEY, allowed_cidrs: ['203.0.113.0/24'] }
+  const api = mockApi({
+    'GET /api-keys/1': () => jsonResponse(stored),
+    'PATCH /api-keys/1': async (request) => {
+      sent = (await request.json()) as Record<string, unknown>
+      return jsonResponse({ ...stored, name: 'renamed-key' })
+    },
+  })
+  const view = renderPage()
+  const networks = (await view.findByLabelText(
+    /Allowed networks/
+  )) as HTMLTextAreaElement
+  expect(networks.value).toBe('203.0.113.0/24')
+  await rename(view, 'renamed-key')
+
+  expect(await view.findByText('API key updated successfully')).toBeTruthy()
+  expect(sent).not.toHaveProperty('allowed_cidrs')
+  api.restore()
+})
+
+test('changed allowed networks are sent, and an emptied field removes them', async () => {
+  const sent: Record<string, unknown>[] = []
+  const stored = { ...KEY, allowed_cidrs: ['203.0.113.0/24'] }
+  for (const [typed, expected] of [
+    ['198.51.100.0/24\n2001:db8::/32', ['198.51.100.0/24', '2001:db8::/32']],
+    ['', []],
+  ] as const) {
+    const api = mockApi({
+      'GET /api-keys/1': () => jsonResponse(stored),
+      'PATCH /api-keys/1': async (request) => {
+        sent.push((await request.json()) as Record<string, unknown>)
+        return jsonResponse(stored)
+      },
+    })
+    const view = renderPage()
+    const networks = await view.findByLabelText(/Allowed networks/)
+    await act(async () => {
+      fireEvent.change(networks, { target: { value: typed } })
+    })
+    await act(async () => {
+      fireEvent.click(view.getByRole('button', { name: 'Save' }))
+    })
+    await waitFor(() => expect(api.called('PATCH', '/api-keys/1')).toBe(true))
+    expect(sent[sent.length - 1]!.allowed_cidrs).toEqual([...expected])
+    api.restore()
+    cleanup()
+    toast.dismiss()
+  }
+})
+
+test('allowed networks with a typo are refused before anything is sent', async () => {
+  const api = mockApi({
+    'GET /api-keys/1': () => jsonResponse(KEY),
+    'PATCH /api-keys/1': () => jsonResponse(KEY),
+  })
+  const view = renderPage()
+  const networks = await view.findByLabelText(/Allowed networks/)
+  await act(async () => {
+    fireEvent.change(networks, { target: { value: '203.0.113.0/40' } })
+  })
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: 'Save' }))
+  })
+
+  expect(
+    await view.findByText('The allowed networks are not valid')
+  ).toBeTruthy()
+  expect(api.called('PATCH', '/api-keys/1')).toBe(false)
+  expect(view.queryByText('API key list')).toBeNull()
+  api.restore()
+})

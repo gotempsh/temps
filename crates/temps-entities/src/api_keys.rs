@@ -30,6 +30,12 @@ pub struct Model {
     /// Immutable resource confinement; absent on legacy account-wide keys.
     pub project_id: Option<i32>,
     pub environment_id: Option<i32>,
+    /// The source networks a request presenting this key must come from
+    /// (canonical IPv4/IPv6 CIDRs, ADR-137). `None` (NULL, every key from
+    /// before the column) means no restriction; a stored list is never
+    /// empty.
+    #[serde(default)]
+    pub allowed_cidrs: Option<Vec<String>>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
