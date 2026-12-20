@@ -6,7 +6,11 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
 import type { NotificationDeliveryCoverageResponse } from '@/api/client/types.gen'
 import { CoverageMessage } from './NotificationCoverageNotice'
-import { coverageQuery } from './notificationRouteUtils'
+import {
+  coverageQuery,
+  environmentsToCheck,
+  MAX_ENVIRONMENT_COVERAGE_CHECKS,
+} from './notificationRouteUtils'
 
 function render(
   coverage: NotificationDeliveryCoverageResponse,
@@ -214,5 +218,40 @@ describe('CoverageMessage for a rule watching every environment', () => {
       'Error notifications go to 1 provider from every environment'
     )
     expect(html).not.toContain('production')
+  })
+
+  test('names the environments it did not check instead of claiming every one', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <CoverageMessage
+          coverage={reaching([2])}
+          everyEnvironment={reaching([2])}
+          environments={[{ name: 'production', coverage: reaching([2]) }]}
+          uncheckedEnvironments={3}
+          returnTo="/projects/demo/errors/alert-rules/new"
+          scoped
+        />
+      </MemoryRouter>
+    )
+    expect(html).not.toContain('from every environment')
+    expect(html).toContain('production</span>: 1 provider')
+    expect(html).toContain('3 more environments were not checked')
+  })
+})
+
+describe('environmentsToCheck', () => {
+  test('asks about at most the cap, and counts the rest', () => {
+    const environments = Array.from({ length: 25 }, (_, id) => ({ id }))
+    const { checked, unchecked } = environmentsToCheck(environments)
+    expect(checked).toHaveLength(MAX_ENVIRONMENT_COVERAGE_CHECKS)
+    expect(checked[0]).toEqual({ id: 0 })
+    expect(unchecked).toBe(25 - MAX_ENVIRONMENT_COVERAGE_CHECKS)
+  })
+
+  test('checks every environment of a small project', () => {
+    expect(environmentsToCheck([{ id: 1 }, { id: 2 }])).toEqual({
+      checked: [{ id: 1 }, { id: 2 }],
+      unchecked: 0,
+    })
   })
 })

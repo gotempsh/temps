@@ -268,3 +268,19 @@ export function metricRuleCoverageEnvironment(
 ): number | 'none' {
   return rule?.environment_id ?? 'none'
 }
+
+/**
+ * Environments whose coverage the notice asks about, one request each. A
+ * project can have many (preview environments), so the rest are named as
+ * unchecked rather than fetched.
+ */
+export const MAX_ENVIRONMENT_COVERAGE_CHECKS = 10
+
+/** The environments to ask coverage for, and how many are left unchecked. */
+export function environmentsToCheck<T>(environments: T[]): {
+  checked: T[]
+  unchecked: number
+} {
+  const checked = environments.slice(0, MAX_ENVIRONMENT_COVERAGE_CHECKS)
+  return { checked, unchecked: environments.length - checked.length }
+}

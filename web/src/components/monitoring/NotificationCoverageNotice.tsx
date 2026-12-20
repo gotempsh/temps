@@ -11,7 +11,7 @@ import type {
 } from '@/api/client/types.gen'
 import { Skeleton } from '@/components/ui/skeleton'
 import { locationPath, withReturnTo } from '@/lib/safe-return-to'
-import { coverageQuery } from './notificationRouteUtils'
+import { coverageQuery, environmentsToCheck } from './notificationRouteUtils'
 import { Callout } from '@temps-sdk/ds'
 import { useQueries, useQuery } from '@tanstack/react-query'
 import { Link, useLocation } from 'react-router'
@@ -74,17 +74,18 @@ export function NotificationCoverageNotice({
     ...getEnvironmentsOptions({ path: { project_id: projectId ?? 0 } }),
     enabled: environmentDependent,
   })
+  const { checked: checkedEnvironments, unchecked: uncheckedEnvironments } =
+    environmentsToCheck(environmentDependent ? (environments.data ?? []) : [])
   const perEnvironment = useQueries({
-    queries: (environmentDependent ? (environments.data ?? []) : []).map(
-      (env) =>
-        getNotificationDeliveryCoverageOptions({
-          query: coverageQuery({
-            severity,
-            projectId,
-            environment: env.id,
-            source,
-          }),
-        })
+    queries: checkedEnvironments.map((env) =>
+      getNotificationDeliveryCoverageOptions({
+        query: coverageQuery({
+          severity,
+          projectId,
+          environment: env.id,
+          source,
+        }),
+      })
     ),
   })
 
@@ -120,12 +121,13 @@ export function NotificationCoverageNotice({
       }
       environments={
         environmentDependent
-          ? (environments.data ?? []).flatMap((env, index) => {
+          ? checkedEnvironments.flatMap((env, index) => {
               const data = perEnvironment[index]?.data
               return data ? [{ name: env.name, coverage: data }] : []
             })
           : undefined
       }
+      uncheckedEnvironments={uncheckedEnvironments}
       returnTo={locationPath(location)}
       onLeave={onLeave}
       scoped={projectId !== undefined || source !== undefined}
@@ -143,6 +145,7 @@ export function CoverageMessage({
   coverage,
   everyEnvironment,
   environments,
+  uncheckedEnvironments = 0,
   returnTo,
   onLeave,
   scoped = false,
@@ -161,6 +164,8 @@ export function CoverageMessage({
    * different environments, which no single alert reaches all of.
    */
   environments?: EnvironmentCoverage[]
+  /** Environments of the project beyond those in `environments`, not checked. */
+  uncheckedEnvironments?: number
   returnTo: string
   onLeave?: () => void
   /** Coverage was asked for this rule's project or kind, not all of them. */
@@ -197,11 +202,22 @@ export function CoverageMessage({
     </Link>
   )
   if (everyEnvironment && environments) {
+    const unchecked =
+      uncheckedEnvironments > 0 ? (
+        <p className="mt-1">
+          {uncheckedEnvironments} more{' '}
+          {uncheckedEnvironments === 1
+            ? 'environment was'
+            : 'environments were'}{' '}
+          not checked; review {routesLink} for them.
+        </p>
+      ) : null
     const rows: EnvironmentCoverage[] = [
       ...(environments ?? []),
       { name: 'No environment', coverage: everyEnvironment },
     ]
     if (
+      uncheckedEnvironments > 0 ||
       !rows.every((row) => sameDestinations(row.coverage, rows[0].coverage))
     ) {
       const someReachNoOne = rows.some((row) => !reachesAnyone(row.coverage))
@@ -223,11 +239,13 @@ export function CoverageMessage({
           own environment. Review {routesLink}, or pick the environment this
           rule watches.
           {list}
+          {unchecked}
         </Callout>
       ) : (
         <div className="text-sm text-muted-foreground">
           Each {coverage.severity} alert goes only to the destinations of its
           own environment, set in {routesLink}:{list}
+          {unchecked}
         </div>
       )
     }
