@@ -153,6 +153,11 @@ impl From<ApprovalError> for Problem {
                 .detail(detail)
                 .value("error_code", "APPROVAL_REQUESTER_GONE")
                 .build(),
+            ApprovalError::UnattributedCredential { .. } => conflict()
+                .title("No Person Stands Behind This Request")
+                .detail(detail)
+                .value("error_code", "APPROVAL_REQUESTER_UNATTRIBUTED")
+                .build(),
             ApprovalError::NotRequester { .. } => forbidden()
                 .title("Only The Requester Can Cancel")
                 .detail(detail)

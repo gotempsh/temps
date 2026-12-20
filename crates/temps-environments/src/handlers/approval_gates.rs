@@ -39,6 +39,7 @@ pub(super) fn settings_fingerprint(environment: &temps_entities::environments::M
         environment.protected,
         environment.attack_mode,
         &environment.shield_mode,
+        &environment.shield_exempt_paths,
         environment.force_https,
     ))
 }
@@ -589,6 +590,104 @@ mod tests {
             .await
             .expect("current");
         assert!(approved.was_claimed());
+    }
+
+    fn environment() -> temps_entities::environments::Model {
+        temps_entities::environments::Model {
+            id: 9,
+            project_id: 5,
+            name: "production".to_string(),
+            slug: "production".to_string(),
+            subdomain: "shop-production".to_string(),
+            branch: Some("main".to_string()),
+            host: String::new(),
+            upstreams: temps_entities::upstream_config::UpstreamList::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            last_deployment: None,
+            current_deployment_id: None,
+            deleted_at: None,
+            deployment_config: None,
+            is_preview: false,
+            protected: false,
+            sleeping: false,
+            attack_mode: None,
+            shield_mode: None,
+            shield_exempt_paths: Default::default(),
+            force_https: None,
+            last_activity_at: None,
+            ingress_mode: Default::default(),
+            egress_recording: false,
+            workload_mode: Default::default(),
+        }
+    }
+
+    #[test]
+    fn the_settings_fingerprint_follows_every_column_a_save_writes_and_nothing_else() {
+        let held = settings_fingerprint(&environment());
+        type Change = fn(&mut temps_entities::environments::Model);
+        let changed: [(&str, Change); 6] = [
+            ("branch", |env| env.branch = Some("release".to_string())),
+            ("protected", |env| env.protected = true),
+            ("attack mode", |env| env.attack_mode = Some(true)),
+            ("shield mode", |env| {
+                env.shield_mode = Some("block".to_string())
+            }),
+            ("shield exempt paths", |env| {
+                env.shield_exempt_paths.0 = vec!["/health".to_string()]
+            }),
+            ("force https", |env| env.force_https = Some(true)),
+        ];
+        for (what, change) in changed {
+            let mut env = environment();
+            change(&mut env);
+            assert_ne!(settings_fingerprint(&env), held, "{what}");
+        }
+        // Deploys and traffic move these on their own; they are not settings.
+        let mut busy = environment();
+        busy.updated_at = chrono::Utc::now() + chrono::Duration::hours(1);
+        busy.current_deployment_id = Some(42);
+        busy.last_activity_at = Some(chrono::Utc::now());
+        assert_eq!(settings_fingerprint(&busy), held);
+    }
+
+    #[tokio::test]
+    async fn a_branch_change_approved_before_protection_was_turned_on_cannot_remove_it() {
+        // Held on an unprotected environment as a branch change; its stored
+        // body says `protected: false`. Protection was turned on since, so
+        // the replay reaches the protection gate, which that approval does
+        // not open: nothing is written.
+        assert!(removes_protection_gate(true, Some(false)));
+        let (gate, recorded) = gate(SensitiveActionDecision::RequireApproval);
+        let approved = ApprovedChange::new(1, "change_project_source")
+            .with_precondition(Some("unprotected".to_string()));
+        let current_branch = Some("main".to_string());
+        let problem = environment_protection(
+            BranchChange {
+                gate: &gate,
+                auth: &auth(),
+                metadata: &metadata(),
+                approved: Some(&approved),
+                held: held(),
+                precondition: "protected".to_string(),
+            },
+            ProtectionTarget {
+                project_id: 5,
+                project_name: "shop",
+                environment_id: 9,
+                environment_name: "production",
+                currently_protected: true,
+                current_branch: &current_branch,
+            },
+            Some(false),
+            Some(&Some("release".to_string())),
+        )
+        .await
+        .expect_err("refused");
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["error_code"], "APPROVED_CHANGE_MISMATCH");
+        assert!(!approved.was_claimed());
+        assert!(recorded.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

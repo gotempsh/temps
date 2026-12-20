@@ -1014,6 +1014,14 @@ fn every_approval_error_maps_to_its_status_and_code() {
             Some("APPROVAL_REQUESTER_GONE"),
         ),
         (
+            ApprovalError::UnattributedCredential {
+                request_id: 1,
+                token_id: 9,
+            },
+            StatusCode::CONFLICT,
+            Some("APPROVAL_REQUESTER_UNATTRIBUTED"),
+        ),
+        (
             ApprovalError::NotRequester { request_id: 1 },
             StatusCode::FORBIDDEN,
             Some("APPROVAL_NOT_REQUESTER"),

@@ -919,6 +919,63 @@ async fn whoever_created_the_token_that_asked_cannot_approve_or_reject() {
 }
 
 #[tokio::test]
+async fn a_request_from_a_token_temps_minted_for_a_workload_cannot_be_approved() {
+    // Deployments receive a token nobody created. Anyone who can read a
+    // workload's environment holds it, so it binds no person: approving what
+    // it asked would let that person act alone.
+    let recorder = Recorder::default();
+    let db = mock()
+        .append_query_results([vec![asked_with(
+            ChangeRequesterKind::DeploymentToken,
+            None,
+            9,
+        )]])
+        .append_query_results([vec![deployment_token(9, None, true)]]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service.approve(41, &approver()).await.expect_err("refused");
+
+    assert!(
+        matches!(
+            error,
+            ApprovalError::UnattributedCredential {
+                request_id: 41,
+                token_id: 9
+            }
+        ),
+        "{error:?}"
+    );
+    assert_nothing_ran(&recorder, service, db);
+}
+
+#[tokio::test]
+async fn a_request_from_a_workload_token_can_still_be_rejected() {
+    let mut rejected = asked_with(ChangeRequesterKind::DeploymentToken, None, 9);
+    rejected.status = ApprovalStatus::Rejected.as_str().to_string();
+    rejected.decided_by = Some(APPROVER);
+    let db = mock()
+        .append_query_results([vec![asked_with(
+            ChangeRequesterKind::DeploymentToken,
+            None,
+            9,
+        )]])
+        .append_query_results([vec![deployment_token(9, None, true)]])
+        .append_exec_results([updated(1)])
+        .append_query_results([vec![rejected]])
+        .append_query_results([vec![user(APPROVER, true)]])
+        .append_query_results([vec![deployment_token(9, None, true)]]);
+    let (service, _db) = service_with(db, None);
+
+    let view = service
+        .reject(41, &approver(), None)
+        .await
+        .expect("rejected");
+
+    assert_eq!(view.request.status, "rejected");
+    assert!(view.credential.unattributed);
+}
+
+#[tokio::test]
 async fn whoever_issued_the_api_key_that_asked_cannot_approve() {
     // The key belongs to the requester, but the approver issued it for them.
     let recorder = Recorder::default();
@@ -1012,7 +1069,7 @@ fn whoever_stands_behind_a_request_is_not_offered_to_decide_it() {
         None,
         RequestCredential {
             created_by: Some(APPROVER),
-            revoked: false,
+            ..RequestCredential::default()
         }
     )));
     assert!(!offered(view(
@@ -1020,6 +1077,15 @@ fn whoever_stands_behind_a_request_is_not_offered_to_decide_it() {
         RequestCredential {
             created_by: Some(REQUESTER),
             revoked: true,
+            ..RequestCredential::default()
+        }
+    )));
+    // A token Temps minted for a workload: whoever reads its environment holds it.
+    assert!(!offered(view(
+        None,
+        RequestCredential {
+            unattributed: true,
+            ..RequestCredential::default()
         }
     )));
 }

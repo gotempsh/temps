@@ -182,9 +182,13 @@ and separation as approving, without the second-factor age.
 administrator's.
 
 A request made by a deployment token, or by an unattended caller, has no
-account behind it. Rule 2 binds the token's creator instead; an unattended
-caller binds nobody, and the approver is shown the kind of credential that
-asked. The list offers a decision only to someone these rules allow.
+account behind it. Rule 2 binds the token's creator instead. A token Temps
+minted for a running workload has no creator, and whoever can read that
+workload's environment holds it, so it binds nobody: what it asks for can be
+rejected but never approved (`409 APPROVAL_REQUESTER_UNATTRIBUTED`); a
+deployment to a protected environment asks with a token someone created. An
+unattended caller (a plugin's call) binds nobody either, and the approver is
+shown the kind of credential that asked. The list offers a decision only to someone these rules allow.
 
 ### D7. A held request answers `403`, and a path that cannot hold one refuses
 

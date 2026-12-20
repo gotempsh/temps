@@ -154,12 +154,17 @@ pub struct RequestCredential {
     /// The credential was deleted, deactivated or expired since it asked, so
     /// nobody stands behind the request any more.
     pub revoked: bool,
+    /// A deployment token Temps minted for a running workload: nobody
+    /// created it and whoever can read the workload's environment holds it,
+    /// so no person can be bound to what it asks for.
+    pub unattributed: bool,
 }
 
 /// A credential that no longer exists.
 const GONE: RequestCredential = RequestCredential {
     created_by: None,
     revoked: true,
+    unattributed: false,
 };
 
 impl ApprovalRequestView {
@@ -738,6 +743,12 @@ impl ApprovalService {
         if credential.revoked {
             return Err(ApprovalError::RequesterGone { request_id });
         }
+        if credential.unattributed {
+            return Err(ApprovalError::UnattributedCredential {
+                request_id,
+                token_id: row.requester_credential_id.unwrap_or_default(),
+            });
+        }
         let Some(requested_by) = row.requested_by else {
             // Only a credential with no account asks without one. Any other
             // kind without an account lost it since asking.
@@ -797,6 +808,7 @@ impl ApprovalService {
                     let credential = RequestCredential {
                         created_by: token.created_by,
                         revoked: !token.is_active || expired,
+                        unattributed: token.created_by.is_none(),
                     };
                     (token.id, credential)
                 })
@@ -813,9 +825,11 @@ impl ApprovalService {
                 .into_iter()
                 .map(|key| {
                     let expired = key.expires_at.is_some_and(|at| at <= now);
+                    // A key always belongs to an account: `requested_by`.
                     let credential = RequestCredential {
                         created_by: key.created_by_user_id,
                         revoked: !key.is_active || expired,
+                        unattributed: false,
                     };
                     (key.id, credential)
                 })
