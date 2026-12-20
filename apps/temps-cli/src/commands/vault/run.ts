@@ -201,6 +201,11 @@ export function childEnvironment(
     if (PROXY_ENV.includes(name.toUpperCase())) continue
     env[name] = value
   }
+  // Placeholders first: what follows is the runner's own, and wins over a
+  // placeholder of the same name from an older Temps.
+  for (const placeholder of session.placeholders) {
+    env[placeholder.name] = placeholder.value
+  }
   for (const name of ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY']) {
     env[name] = proxyUrl
     env[name.toLowerCase()] = proxyUrl
@@ -215,9 +220,6 @@ export function childEnvironment(
     REQUESTS_CA_BUNDLE: caFile,
     CURL_CA_BUNDLE: caFile,
   })
-  for (const placeholder of session.placeholders) {
-    env[placeholder.name] = placeholder.value
-  }
   return env
 }
 
@@ -248,6 +250,8 @@ export interface RunOptions {
   signal?: AbortSignal
   fetchImpl?: typeof fetch
   log?: (message: string) => void
+  /** Where the session's temporary directory is made (default: the OS's). */
+  tempRoot?: string
 }
 
 /** Runs the command under the vault and returns its exit code. */
@@ -263,9 +267,17 @@ export async function runUnderVault(options: RunOptions): Promise<number> {
   const env = options.env ?? []
   const api = new AgentSessionApi(options.baseUrl, options.apiKey, options.fetchImpl)
 
-  let current = await api.start(env)
+  // The directory first: a session is started only once nothing between
+  // it and the cleanup below can fail.
+  const directory = await mkdtemp(join(options.tempRoot ?? tmpdir(), 'temps-vault-'))
+  let current: AgentSessionResponse
+  try {
+    current = await api.start(env)
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true })
+    throw error
+  }
   const started = [current]
-  const directory = await mkdtemp(join(tmpdir(), 'temps-vault-'))
   const caFile = join(directory, 'ca.pem')
   let proxy: LocalProxy | undefined
   let renewal: ReturnType<typeof setTimeout> | undefined

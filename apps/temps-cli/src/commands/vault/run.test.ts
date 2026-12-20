@@ -218,7 +218,12 @@ describe('temps vault run', () => {
         bundle_version: 1,
         proxy: { host: 'h', port: 1, server_name: SERVER_NAME, certificate_pem: '' },
         ca_certificate_pem: '',
-        placeholders: [{ name: 'ANTHROPIC_API_KEY', value: PLACEHOLDER }],
+        placeholders: [
+          { name: 'ANTHROPIC_API_KEY', value: PLACEHOLDER },
+          { name: 'CURL_CA_BUNDLE', value: PLACEHOLDER },
+          { name: 'NODE_USE_ENV_PROXY', value: PLACEHOLDER },
+          { name: 'HTTPS_PROXY', value: PLACEHOLDER },
+        ],
         services: [],
       },
       'http://temps:pw@127.0.0.1:1',
@@ -239,9 +244,11 @@ describe('temps vault run', () => {
     expect(env.no_proxy).toBe('127.0.0.1,localhost,::1')
     expect(env.Http_Proxy).toBeUndefined()
     expect(values).not.toContain('corp-proxy')
-    for (const name of ['SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS', 'REQUESTS_CA_BUNDLE']) {
+    // The runner's own variables win over a placeholder of the same name.
+    for (const name of ['SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE']) {
       expect(env[name]).toBe('/tmp/ca.pem')
     }
+    expect(env.NODE_USE_ENV_PROXY).toBe('1')
   })
 
   test('never sends the agent key over plain HTTP beyond this machine', async () => {
@@ -265,6 +272,25 @@ describe('temps vault run', () => {
     ]) {
       expect(() => new AgentSessionApi(url, KEY, fetchImpl)).not.toThrow()
     }
+  })
+
+  test('starts no session when its temporary directory cannot be made', async () => {
+    let called = false
+    const fetchImpl = (async () => {
+      called = true
+      return new Response('{}')
+    }) as unknown as typeof fetch
+    await expect(
+      runUnderVault({
+        baseUrl: 'http://127.0.0.1:9',
+        apiKey: KEY,
+        command: ['true'],
+        fetchImpl,
+        log: () => {},
+        tempRoot: join(scratch, 'missing', 'deeper'),
+      }),
+    ).rejects.toThrow()
+    expect(called).toBe(false)
   })
 
   test('normalizes the console URL', () => {

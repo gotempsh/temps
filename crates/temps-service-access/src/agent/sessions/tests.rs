@@ -30,6 +30,8 @@ fn requested_variables_are_validated_and_reserved_ones_refused() {
         "TEMPS_API_KEY",
         "HTTPS_PROXY",
         "SSL_CERT_FILE",
+        "CURL_CA_BUNDLE",
+        "NODE_USE_ENV_PROXY",
     ] {
         let error = requested_env(&names(&[bad])).unwrap_err();
         assert!(

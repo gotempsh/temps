@@ -44,6 +44,8 @@ const RESERVED_ENV: &[&str] = &[
     "SSL_CERT_FILE",
     "NODE_EXTRA_CA_CERTS",
     "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "NODE_USE_ENV_PROXY",
 ];
 const MAX_ENV_NAMES: usize = 16;
 
@@ -343,10 +345,10 @@ impl AgentAccessService {
         let applied = self.gateway.apply_now().await;
         if self.gateway.route(&token_hash(&token)).is_none() {
             let reason = match applied {
-                Err(error) => error.to_string(),
-                Ok(()) => "its policy had no room for this session".to_owned(),
+                Err(error) => super::error::NotServed::Apply(error),
+                Ok(()) => super::error::NotServed::NoRoom,
             };
-            tracing::warn!(session_id = %id, reason, "Agent proxy did not serve a new session; ending it");
+            tracing::warn!(session_id = %id, %reason, "Agent proxy did not serve a new session; ending it");
             // Ended so it holds no grants or capacity. The renewed session,
             // if any, keeps serving.
             if let Err(error) = self.end_session(api_key_id, &id).await {
@@ -426,9 +428,9 @@ impl AgentAccessService {
         self.gateway
             .retire_session(session_id, session.agent_token_hash.as_deref())
             .await
-            .map_err(|error| AgentAccessError::SessionNotCut {
+            .map_err(|source| AgentAccessError::SessionNotCut {
                 session_id: session_id.into(),
-                reason: error.to_string(),
+                source,
             })
     }
 
