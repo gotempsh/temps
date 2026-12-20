@@ -81,7 +81,8 @@ yesterday.
 resolve to a privileged role the account does not hold gets the provider's
 unprivileged role, and `sso_role_elevations` keeps the request (one per user,
 replaced by the next sign-in) until an administrator confirms or dismisses it
-from the Users page; and D2 applies. The column defaults to **false**, so
+from the Users page; confirming replaces the user's roles with the requested
+one, as the sign-in would have; and D2 applies. The column defaults to **false**, so
 every existing provider grants what its claims say and links as it did; a provider created afterwards defaults
 to true in the API and the console. The Cloud-managed provider is exempt: it
 admits administrators only, so holding the role would lock everyone out.

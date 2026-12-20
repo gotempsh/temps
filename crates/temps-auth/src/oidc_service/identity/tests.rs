@@ -693,7 +693,7 @@ async fn resetting_the_link_unbinds_the_user_ends_their_sessions_and_lets_them_l
     let Some(fx) = fixture().await else {
         return;
     };
-    let provider = fx.provider("directory").await;
+    let provider = fx.confirming_provider("directory").await;
     let account = fx.user("admin@example.test", RoleType::Admin).await;
     let neighbour = fx.user("neighbour@example.test", RoleType::User).await;
     fx.service.allow_sso_link(account.id).await.unwrap();

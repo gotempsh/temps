@@ -236,6 +236,10 @@ impl OidcService {
 
     /// Grant the role `user_id`'s open request asks for and close it.
     ///
+    /// The requested role replaces the user's other roles, as the SSO role
+    /// sync does whenever the claims set a role: confirming leaves the user
+    /// with the role a sign-in would have given them had it not waited.
+    ///
     /// One transaction under the user's row lock: the request is read,
     /// granted and removed together, so a sign-in racing it either recorded
     /// the request first (and it is granted here) or runs after and finds
@@ -281,6 +285,11 @@ impl OidcService {
             .insert(&txn)
             .await?;
         }
+        user_roles::Entity::delete_many()
+            .filter(user_roles::Column::UserId.eq(user_id))
+            .filter(user_roles::Column::RoleId.ne(role.id))
+            .exec(&txn)
+            .await?;
         sso_role_elevations::Entity::delete_by_id(user_id)
             .exec(&txn)
             .await?;

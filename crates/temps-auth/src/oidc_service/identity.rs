@@ -582,14 +582,16 @@ async fn open_link_permit<C: ConnectionTrait>(
     user_sso_link_permits::Entity::delete_by_id(user_id)
         .exec(conn)
         .await?;
-    user_sso_link_permits::ActiveModel {
+    // Answer with the instant as stored (Postgres keeps microseconds), so
+    // the deadline this call reports is the one every later read reports.
+    let permit = user_sso_link_permits::ActiveModel {
         user_id: Set(user_id),
         allowed_until: Set(allowed_until),
         ..Default::default()
     }
     .insert(conn)
     .await?;
-    Ok(allowed_until)
+    Ok(permit.allowed_until)
 }
 
 /// Keep `users.oidc_provider_id` / `users.oidc_subject` on the identity the
