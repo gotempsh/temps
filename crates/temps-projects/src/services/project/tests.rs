@@ -10231,3 +10231,53 @@ async fn a_source_write_compares_the_locked_row_not_the_first_read() {
     assert!(log.contains("FOR UPDATE"), "{log}");
     assert!(!log.contains(" SET "), "{log}");
 }
+
+#[tokio::test]
+async fn a_settings_save_refused_in_its_source_step_leaves_its_connection_unsaved() {
+    // The connection and the rest of the source are one write: when the
+    // source step refuses, the connection this request carried is not left
+    // behind on its own (it used to commit in a transaction of its own first).
+    if !temps_test_utils::docker_available().await {
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let project = service
+        .create_project(create_request("Atomic source save"))
+        .await
+        .unwrap();
+    let mut row: projects::ActiveModel = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    row.git_url = Set(Some("https://git.example.test/owner/repo.git".to_string()));
+    row.update(db.as_ref()).await.unwrap();
+    let connection = insert_github_connection(&db, "pat").await;
+
+    // Repointing the repository without the clone URL is refused in the
+    // source step.
+    let error = service
+        .update_project_settings(
+            project.id,
+            UpdateProjectSettingsParams {
+                git_provider_connection_id: Some(connection),
+                repo_owner: Some("other-owner".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("the source step refuses the save");
+
+    assert!(matches!(error, ProjectError::InvalidInput(_)), "{error:?}");
+    let stored = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.git_provider_connection_id, None);
+    assert_eq!(stored.repo_owner, "owner");
+}

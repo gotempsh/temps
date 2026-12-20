@@ -608,8 +608,20 @@ impl ProjectService {
             }
         }
 
-        // Update git_provider_connection_id if provided
-        if let Some(connection_id) = git_provider_connection_id {
+        // Git-related fields and the preset are written together in one
+        // transaction below; the Git connection joins them when this request
+        // sets both, so a source change is all or nothing (ADR-136: a write
+        // refused for a stale source leaves none of its source parts saved).
+        let needs_git_update = main_branch.is_some()
+            || repo_owner.is_some()
+            || repo_name.is_some()
+            || preset.is_some()
+            || preset_config.is_some()
+            || directory.is_some();
+
+        // Update git_provider_connection_id if provided and nothing else of
+        // the source is.
+        if let Some(connection_id) = git_provider_connection_id.filter(|_| !needs_git_update) {
             let txn = self.db.begin().await?;
             let project = self
                 .lock_project_for_source_write(
@@ -625,31 +637,10 @@ impl ProjectService {
                 super::source_check::SourceParts::SourceOnly,
             )?;
 
-            // Verify connection exists and is active if non-zero
-            if connection_id > 0 {
-                use temps_entities::git_provider_connections;
-                let connection = git_provider_connections::Entity::find_by_id(connection_id)
-                    .one(self.db.as_ref())
-                    .await?
-                    .ok_or(ProjectError::GitProviderConnectionNotFound { connection_id })?;
-
-                if !connection.is_active {
-                    return Err(ProjectError::Other(format!(
-                        "Git provider connection {} is not active",
-                        connection_id
-                    )));
-                }
-
-                // Update the project with the new connection ID
-                let mut active_project: projects::ActiveModel = project.into();
-                active_project.git_provider_connection_id = Set(Some(connection_id));
-                active_project.update(&txn).await?;
-            } else {
-                // Setting to 0 or negative means remove the connection
-                let mut active_project: projects::ActiveModel = project.into();
-                active_project.git_provider_connection_id = Set(None);
-                active_project.update(&txn).await?;
-            }
+            let connection = Self::connection_to_set(&txn, connection_id).await?;
+            let mut active_project: projects::ActiveModel = project.into();
+            active_project.git_provider_connection_id = Set(connection);
+            active_project.update(&txn).await?;
             txn.commit().await?;
         }
 
@@ -807,13 +798,6 @@ impl ProjectService {
 
         // Update git-related fields and preset configuration atomically so a
         // config submitted with a new preset is parsed against that new preset.
-        let needs_git_update = main_branch.is_some()
-            || repo_owner.is_some()
-            || repo_name.is_some()
-            || preset.is_some()
-            || preset_config.is_some()
-            || directory.is_some();
-
         if needs_git_update {
             let txn = self.db.begin().await?;
             let project = self
@@ -827,13 +811,12 @@ impl ProjectService {
             super::source_check::ensure_source_unchanged(
                 checked_source.as_ref(),
                 &project,
-                // A connection this request set was written just above.
-                if git_provider_connection_id.is_some() {
-                    super::source_check::SourceParts::SourceButConnection
-                } else {
-                    super::source_check::SourceParts::SourceOnly
-                },
+                super::source_check::SourceParts::SourceOnly,
             )?;
+            let connection = match git_provider_connection_id {
+                Some(connection_id) => Some(Self::connection_to_set(&txn, connection_id).await?),
+                None => None,
+            };
             let initial_public_ports = compose_public_ports(project.preset_config.as_ref());
 
             // `repo_owner`/`repo_name` and `git_url` are read by different
@@ -867,6 +850,9 @@ impl ProjectService {
             let previous_branch = project.main_branch.clone();
             let mut active_project: projects::ActiveModel = project.into();
 
+            if let Some(connection) = connection {
+                active_project.git_provider_connection_id = Set(connection);
+            }
             if let Some(branch) = main_branch {
                 active_project.main_branch = Set(branch);
             }
@@ -1433,5 +1419,29 @@ impl ProjectService {
         }
 
         Ok(self.map_written_project(updated_project).await)
+    }
+
+    /// The connection a settings save sets: `connection_id` when it is an
+    /// active connection, none for zero or less (removing it). Read on the
+    /// save's own transaction, so a save holding a row lock never waits for a
+    /// second pooled connection.
+    async fn connection_to_set<C: sea_orm::ConnectionTrait>(
+        conn: &C,
+        connection_id: i32,
+    ) -> Result<Option<i32>, ProjectError> {
+        if connection_id <= 0 {
+            return Ok(None);
+        }
+        let connection =
+            temps_entities::git_provider_connections::Entity::find_by_id(connection_id)
+                .one(conn)
+                .await?
+                .ok_or(ProjectError::GitProviderConnectionNotFound { connection_id })?;
+        if !connection.is_active {
+            return Err(ProjectError::Other(format!(
+                "Git provider connection {connection_id} is not active"
+            )));
+        }
+        Ok(Some(connection_id))
     }
 }

@@ -40,9 +40,6 @@ pub(super) enum SourceParts {
     /// The source alone, for a later step of a save made in several
     /// transactions, whose own earlier steps have changed other settings.
     SourceOnly,
-    /// The source but the Git connection, for a step that follows the same
-    /// request's own change of connection.
-    SourceButConnection,
 }
 
 /// Fingerprint of a project's settings: what the source-changing requests
@@ -108,9 +105,6 @@ impl CheckedSource {
         parts: SourceParts,
     ) -> Result<(), ProjectError> {
         let mut now = Self::of_row(locked);
-        if parts == SourceParts::SourceButConnection {
-            now.git_provider_connection_id = self.git_provider_connection_id;
-        }
         now.held_state = self.held_state.clone();
         let source_unchanged = &now == self;
         let state_unchanged = match (&self.held_state, parts) {
@@ -191,20 +185,6 @@ mod tests {
                 "{part}"
             );
         }
-    }
-
-    #[test]
-    fn a_connection_the_same_request_just_wrote_is_not_a_change() {
-        let checked = CheckedSource::of_row(&row());
-        let mut locked = row();
-        locked.git_provider_connection_id = Some(9);
-        assert!(checked
-            .ensure_unchanged(&locked, SourceParts::SourceButConnection)
-            .is_ok());
-        locked.main_branch = "release".to_string();
-        assert!(checked
-            .ensure_unchanged(&locked, SourceParts::SourceButConnection)
-            .is_err());
     }
 
     #[test]
