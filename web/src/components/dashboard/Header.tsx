@@ -7,7 +7,10 @@ import { AiAssistantButton } from '@/components/ai/AiAssistantButton'
 import { BackupAlertsButton } from '@/components/dashboard/BackupAlertsButton'
 import { FeatureMaturityBadge } from '@/components/feature-maturity/FeatureMaturityBadge'
 import { OperationsTray } from '@/components/operations/OperationsTray'
-import { ServiceIcon } from '@/components/project/ServiceIcon'
+import {
+  ServiceIcon,
+  type ServiceIconProps,
+} from '@/components/project/ServiceIcon'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { featureKeyForPath } from '@/lib/feature-maturity'
 import { useConsoleExtensions } from '@temps-sdk/console-kit'
@@ -36,12 +39,15 @@ import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover'
 import { Separator } from '../ui/separator'
 import { SidebarTrigger } from '../ui/sidebar'
 
-function ProjectSwitcher({
+export function ProjectSwitcher({
   currentSlug,
   label,
+  service,
 }: {
   currentSlug: string
   label: string
+  /** The current project, for its icon beside the label. */
+  service?: ServiceIconProps['service']
 }) {
   const navigate = useNavigate()
   const [open, setOpen] = useState(false)
@@ -67,6 +73,7 @@ function ProjectSwitcher({
           aria-label={`${label}: switch service`}
           className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-md px-1.5 py-0.5 text-sm font-normal text-foreground transition-colors hover:bg-accent"
         >
+          {service && <ServiceIcon service={service} size="xxs" />}
           <span className="max-w-[120px] truncate sm:max-w-[200px] lg:max-w-[280px]">
             {label}
           </span>
@@ -161,6 +168,7 @@ export function Header() {
                         <ProjectSwitcher
                           currentSlug={projectSlug}
                           label={item.label}
+                          service={item.service}
                         />
                       ) : !isLast ? (
                         <BreadcrumbLink asChild href={item.href ?? '#'}>

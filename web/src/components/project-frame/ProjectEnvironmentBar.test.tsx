@@ -352,3 +352,44 @@ test('the menu holds everything but the two main actions, and on a phone those t
     expect(within(menu).getByRole('menuitem', { name })).toBeTruthy()
   expect(within(menu).getAllByRole('menuitem')).toHaveLength(4)
 })
+
+/** The element drawn right before the project's heading in the row. */
+function iconBeforeHeading(view: ReturnType<typeof render>) {
+  const heading = view.getByRole('heading', { level: 1 })
+  const icon = heading.previousElementSibling
+  if (!icon) throw new Error('nothing is drawn before the project name')
+  return icon
+}
+
+test("the project's logo stands before its name: the latest deployment's favicon", async () => {
+  const view = renderBar(service, null, {
+    routes: {
+      'GET /deployments/latest-media': () =>
+        jsonResponse({
+          projects: { 7: { url: 'https://app.example.com/' } },
+        }),
+    },
+  })
+
+  await waitFor(() =>
+    expect(
+      iconBeforeHeading(view).querySelector('img')?.getAttribute('src')
+    ).toBe('https://app.example.com/favicon.ico')
+  )
+  // The logo is decoration: the heading still reads as the name alone.
+  expect(iconBeforeHeading(view).getAttribute('aria-hidden')).toBe('true')
+  expect(
+    view.getByRole('heading', { level: 1, name: 'synthetic-api' })
+  ).toBeTruthy()
+})
+
+test('a project with no deployment media shows its initial before its name', async () => {
+  const view = renderBar(service, null, {
+    routes: {
+      'GET /deployments/latest-media': () => jsonResponse({ projects: {} }),
+    },
+  })
+
+  await waitFor(() => expect(iconBeforeHeading(view).textContent).toBe('S'))
+  expect(iconBeforeHeading(view).querySelector('img')).toBeNull()
+})
