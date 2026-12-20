@@ -308,8 +308,24 @@ impl AgentAccessService {
         .await
         .map_err(db("create agent session"))?;
         tx.commit().await.map_err(db("commit agent session"))?;
-        if let Err(error) = self.gateway.apply_now().await {
-            tracing::warn!(session_id = %id, %error, "Agent proxy did not apply a new session at once; it retries within 10 seconds");
+        // Answer only for a session the proxy serves: the caller starts its
+        // command, or moves to the replacement, on this response.
+        let applied = self.gateway.apply_now().await;
+        if self.gateway.route(&token_hash(&token)).is_none() {
+            let reason = match applied {
+                Err(error) => error.to_string(),
+                Ok(()) => "its policy had no room for this session".to_owned(),
+            };
+            tracing::warn!(session_id = %id, reason, "Agent proxy did not serve a new session; ending it");
+            // Ended so it holds no grants or capacity. The renewed session,
+            // if any, keeps serving.
+            if let Err(error) = self.end_session(api_key_id, &id).await {
+                tracing::warn!(session_id = %id, %error, "Could not end an agent session the proxy did not serve; it expires with its lease");
+            }
+            return Err(AgentAccessError::SessionNotServed {
+                session_id: id,
+                reason,
+            });
         }
         Ok(AgentSessionResponse {
             session_id: id,
@@ -326,7 +342,8 @@ impl AgentAccessService {
     }
 
     /// Ends one of the key's sessions and its grants, and cuts its
-    /// connections. Ending an ended session changes nothing.
+    /// connections. Ending an ended session changes nothing in storage, and
+    /// cuts again what the proxy may still serve.
     pub async fn end_session(
         &self,
         api_key_id: i32,
@@ -374,10 +391,15 @@ impl AgentAccessService {
         tx.commit()
             .await
             .map_err(db("commit ending agent session"))?;
-        if let Err(error) = self.gateway.apply_now().await {
-            tracing::warn!(%session_id, %error, "Agent proxy did not cut an ended session at once; its lease ends the access within 30 seconds");
-        }
-        Ok(())
+        // Cut it directly, also when it had already ended: a repeated end
+        // confirms the connections are closed.
+        self.gateway
+            .retire_session(session_id, session.agent_token_hash.as_deref())
+            .await
+            .map_err(|error| AgentAccessError::SessionNotCut {
+                session_id: session_id.into(),
+                reason: error.to_string(),
+            })
     }
 
     async fn live_key(

@@ -44,6 +44,16 @@ impl From<AgentAccessError> for Problem {
                 "Agent key is revoked or expired",
                 false,
             ),
+            AgentAccessError::SessionNotServed { .. } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Agent proxy did not serve the session",
+                false,
+            ),
+            AgentAccessError::SessionNotCut { .. } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Agent proxy has not closed the session yet",
+                false,
+            ),
             AgentAccessError::KeyRotated { .. } => {
                 (StatusCode::UNAUTHORIZED, "Agent key was rotated", false)
             }
@@ -293,7 +303,7 @@ pub async fn revoke_agent_key(
         (status = 403, description = "Not an agent key, or the key or its link is revoked"),
         (status = 404, description = "The key's bundle is retired"),
         (status = 409, description = "The bundle holds a service agents cannot use, or the key holds too many sessions"),
-        (status = 503, description = "The agent proxy is off, not listening or full"),
+        (status = 503, description = "The agent proxy is off, not listening or full, or did not serve the new session, which was then ended: start again"),
         (status = 500, description = "Storage failure")
     ),
     security(("bearer_auth" = [])))]
@@ -333,7 +343,7 @@ pub async fn start_agent_session(
         (status = 403, description = "Not an agent key, or the key or its link is revoked"),
         (status = 404, description = "No such session of this key"),
         (status = 409, description = "The session has ended"),
-        (status = 503, description = "The agent proxy is off, not listening or full"),
+        (status = 503, description = "The agent proxy is off, not listening or full, or did not serve the new session, which was then ended: start again"),
         (status = 500, description = "Storage failure")
     ),
     security(("bearer_auth" = [])))]
@@ -372,6 +382,7 @@ pub async fn renew_agent_session(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Not an agent key"),
         (status = 404, description = "No such session of this key"),
+        (status = 503, description = "Ended, but the agent proxy has not confirmed its connections are closed: end it again"),
         (status = 500, description = "Storage failure")
     ),
     security(("bearer_auth" = [])))]

@@ -85,6 +85,13 @@ pub struct AgentGateway {
     wake: Arc<Notify>,
     reconciler: std::sync::Mutex<Option<JoinHandle<()>>>,
     supervisor: listener::Supervisor,
+    /// How long a session start or end waits for the proxy, in milliseconds:
+    /// [`APPLY_DEADLINE`], shortened only by tests.
+    apply_deadline_ms: std::sync::atomic::AtomicU64,
+    /// Tests: a reconciliation holds the state and waits while this is set,
+    /// as a slow one would.
+    #[cfg(test)]
+    stalled: std::sync::atomic::AtomicBool,
 }
 
 impl AgentGateway {
@@ -105,6 +112,11 @@ impl AgentGateway {
             wake: Arc::new(Notify::new()),
             reconciler: std::sync::Mutex::new(None),
             supervisor: listener::Supervisor::default(),
+            apply_deadline_ms: std::sync::atomic::AtomicU64::new(
+                u64::try_from(APPLY_DEADLINE.as_millis()).unwrap_or(u64::MAX),
+            ),
+            #[cfg(test)]
+            stalled: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -202,17 +214,81 @@ impl AgentGateway {
     /// Applies the current sessions now, bounded by a deadline: a started
     /// session is served, and an ended one cut, before the API answers.
     pub async fn apply_now(&self) -> Result<(), GatewayError> {
-        tokio::time::timeout(APPLY_DEADLINE, self.reconcile())
+        let deadline = self.apply_deadline();
+        tokio::time::timeout(deadline, self.reconcile())
             .await
             .map_err(|_| GatewayError::Timeout {
-                seconds: APPLY_DEADLINE.as_secs(),
+                seconds: deadline.as_secs(),
             })?
+    }
+
+    fn apply_deadline(&self) -> Duration {
+        Duration::from_millis(
+            self.apply_deadline_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Stops serving one ended session and cuts its tunnels now, without a
+    /// reconciliation: an ended session must not depend on one completing.
+    /// Its route is removed by token too, since a reconciliation interrupted
+    /// by its deadline can leave a route its state no longer holds. Waits
+    /// for a reconciliation under way, which may have read the session as
+    /// live, and refuses only if that outlasts the deadline.
+    pub async fn retire_session(
+        &self,
+        session_id: &str,
+        token_hash: Option<&str>,
+    ) -> Result<(), GatewayError> {
+        let deadline = self.apply_deadline();
+        let mut state = tokio::time::timeout(deadline, self.state.lock())
+            .await
+            .map_err(|_| GatewayError::Timeout {
+                seconds: deadline.as_secs(),
+            })?;
+        let held = state.live.remove(session_id).map(|live| live.binding);
+        let mut routes = HashMap::clone(&self.routes.load());
+        let routed = token_hash.and_then(|hash| routes.remove(hash));
+        if let Some(binding) = &held {
+            binding.revoke();
+        }
+        if let Some(binding) = routed {
+            if !held
+                .as_ref()
+                .is_some_and(|held| Arc::ptr_eq(held, &binding))
+            {
+                binding.revoke();
+            }
+        }
+        // Under the state lock, so no reconciliation publishes in between.
+        self.routes.store(Arc::new(routes));
+        Ok(())
+    }
+
+    /// Shortens how long session starts and ends wait for the proxy.
+    #[cfg(test)]
+    pub(crate) fn set_apply_deadline(&self, deadline: Duration) {
+        self.apply_deadline_ms.store(
+            u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Makes reconciliations hold the proxy's state and wait while set.
+    #[cfg(test)]
+    pub(crate) fn stall_reconciliation(&self, stalled: bool) {
+        self.stalled
+            .store(stalled, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Reads every live agent session and makes the data plane serve exactly
     /// those, renewing their lease.
     pub async fn reconcile(&self) -> Result<(), GatewayError> {
         let mut state = self.state.lock().await;
+        #[cfg(test)]
+        while self.stalled.load(std::sync::atomic::Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         if !self.supervisor.accepting() {
             // Turned off: serve nothing, and cut the tunnels still open.
             self.retire_all(&mut state);

@@ -531,7 +531,11 @@ Where the implementation differs from the text above, and why:
 - **Rotating an agent key** keeps its bundle and expiry and mints a new
   `tkv_` secret. Its live sessions ran on the old secret's authority, so the
   hash change ends them and their grants in the same transaction, like a
-  revocation; the agent starts a new session with the new secret. Only an
+  revocation; the agent starts a new session with the new secret. A request
+  that authenticated with the old secret before the rotation committed is
+  refused (401) when it tries to start or renew a session afterwards:
+  authentication records which secret it accepted, and the session
+  transaction compares it with the key's row under the row's lock. Only an
   administrator rotates an agent key or moves its expiry (403 otherwise):
   agent keys are an administrator's to issue, and the permission ceiling
   that bounds other rotations has nothing to compare for a role with no
@@ -583,6 +587,12 @@ Where the implementation differs from the text above, and why:
   before answering, and re-reads all live sessions every 10 seconds, so a
   change made elsewhere (the key expiring, the issuer losing the admin role)
   is enforced there. Snapshot leases last 30 seconds, which bounds the rest.
+  A start or renewal answers 201 only once the proxy routes the new token;
+  otherwise the session is ended and the answer is 503, so the CLI never
+  starts a command, or moves to a replacement, on a session nothing serves.
+  An end cuts the session's route and binding directly rather than through a
+  reconciliation, and answers 503 if it could not within 10 seconds: the end
+  is committed either way, and ending it again confirms the cut.
 - **Path logging** (`log_path`) is a field of the service's policy, so it
   applies to every prefix of that service, and changing it is a policy
   change: a new service version, recorded in the service's audit event with

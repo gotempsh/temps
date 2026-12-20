@@ -971,6 +971,103 @@ async fn an_older_proxy_save_applied_late_does_not_undo_a_newer_one() {
     ));
 }
 
+/// A session the proxy did not serve is not returned as started: the
+/// command would run with a token every connection refuses. It is ended
+/// instead, so it holds no grants or capacity, and the caller can retry.
+#[tokio::test]
+async fn a_session_the_proxy_does_not_serve_is_ended_not_returned() {
+    let Some(f) = fixture("agent session not served").await else {
+        return;
+    };
+    let gateway = f.agent.gateway();
+    gateway.set_apply_deadline(StdDuration::from_millis(300));
+    gateway.stall_reconciliation(true);
+    let presented = credential(&f.db, f.key_id).await;
+    let error = f
+        .agent
+        .start_session(f.key_id, &presented, &f.bundle.id, no_env())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AgentAccessError::SessionNotServed { .. }),
+        "{error}"
+    );
+    assert_eq!(gateway.live_sessions(), 0);
+    let live = sessions::Entity::find()
+        .filter(sessions::Column::ConsumerKind.eq("api_key"))
+        .filter(sessions::Column::RevokedAt.is_null())
+        .count(f.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(live, 0, "the unserved session was ended");
+
+    // Once the proxy applies again, a start is served.
+    gateway.stall_reconciliation(false);
+    gateway.set_apply_deadline(StdDuration::from_secs(10));
+    f.agent
+        .start_session(f.key_id, &presented, &f.bundle.id, no_env())
+        .await
+        .unwrap();
+    assert_eq!(gateway.live_sessions(), 1);
+}
+
+/// An end that could not confirm the proxy cut the session says so, rather
+/// than answering as if its connections were closed; ending it again,
+/// once the proxy is free, cuts it.
+#[tokio::test]
+async fn an_end_the_proxy_could_not_confirm_is_reported_and_can_be_repeated() {
+    let Some(f) = fixture("agent session end not confirmed").await else {
+        return;
+    };
+    let gateway = f.agent.gateway();
+    let session = f
+        .agent
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gateway.live_sessions(), 1);
+
+    // A reconciliation under way holds the proxy past the end's deadline.
+    gateway.set_apply_deadline(StdDuration::from_millis(300));
+    gateway.stall_reconciliation(true);
+    let busy = tokio::spawn({
+        let gateway = Arc::clone(gateway);
+        async move { gateway.reconcile().await }
+    });
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+    let error = f
+        .agent
+        .end_session(f.key_id, &session.session_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, AgentAccessError::SessionNotCut { session_id, .. } if *session_id == session.session_id),
+        "{error}"
+    );
+    // The end itself is committed.
+    let row = session_row(f.db.as_ref(), &session.session_id)
+        .await
+        .unwrap();
+    assert!(row.revoked_at.is_some());
+
+    busy.abort();
+    let _ = busy.await;
+    gateway.stall_reconciliation(false);
+    f.agent
+        .end_session(f.key_id, &session.session_id)
+        .await
+        .unwrap();
+    assert!(gateway.route(&token_hash(&session.token)).is_none());
+    assert_eq!(gateway.live_sessions(), 0);
+    let reply = connect_through(&session, &session.token, "api0.example.com:443").await;
+    assert!(refused(&reply), "{reply}");
+}
+
 #[tokio::test]
 async fn no_session_starts_while_the_agent_proxy_is_off() {
     let Some(f) = fixture("agent proxy off").await else {
