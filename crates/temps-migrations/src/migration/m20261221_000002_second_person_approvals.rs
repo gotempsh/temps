@@ -21,6 +21,10 @@
 //!   factor is covered, including ones written later. Accounts enrolled before
 //!   this migration get their row's `updated_at`, the latest moment the factor
 //!   can have been enabled; `users` is small, so this runs in the migration.
+//!   The trigger's function keeps the `search_path` it was created with, so
+//!   it still finds `user_mfa_enrollments` when a backup restore loads
+//!   `users` with an empty `search_path`, as `pg_dump` archives do, and in
+//!   the per-test schemas of `TestDatabase`.
 //!
 //! `down` drops all three and the trigger. Open requests are lost; nothing
 //! else references them.
@@ -94,7 +98,8 @@ INSERT INTO user_mfa_enrollments (user_id, enrolled_at)
     SELECT id, updated_at FROM users WHERE mfa_enabled
     ON CONFLICT (user_id) DO NOTHING;
 
-CREATE OR REPLACE FUNCTION temps_track_mfa_enrollment() RETURNS trigger AS $$
+CREATE OR REPLACE FUNCTION temps_track_mfa_enrollment() RETURNS trigger
+    LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
 BEGIN
     IF NEW.mfa_enabled THEN
         IF TG_OP = 'INSERT' OR NOT OLD.mfa_enabled THEN
@@ -102,12 +107,12 @@ BEGIN
                 VALUES (NEW.id, now())
                 ON CONFLICT (user_id) DO UPDATE SET enrolled_at = EXCLUDED.enrolled_at;
         END IF;
-    ELSE
+    ELSIF TG_OP = 'UPDATE' AND OLD.mfa_enabled THEN
         DELETE FROM user_mfa_enrollments WHERE user_id = NEW.id;
     END IF;
     RETURN NULL;
 END;
-$$ LANGUAGE plpgsql;
+$$;
 
 DROP TRIGGER IF EXISTS users_track_mfa_enrollment ON users;
 CREATE TRIGGER users_track_mfa_enrollment

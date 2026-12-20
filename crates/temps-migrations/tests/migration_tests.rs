@@ -15069,6 +15069,26 @@ INSERT INTO users(id,name,email,mfa_enabled,updated_at)
         .await?;
     assert_eq!(enrolled_at(9802).await?, Some(first));
 
+    // A backup restore loads `users` with an empty `search_path`, as
+    // `pg_dump` archives set it; the trigger must still find its table, or
+    // the restore loses every account.
+    db.execute_unprepared(
+        r#"
+BEGIN;
+SET LOCAL search_path = '';
+INSERT INTO public.users(id,name,email,mfa_enabled,updated_at)
+    VALUES (9803,'Restored enrolled','restored-enrolled@example.com',true,now()),
+           (9804,'Restored plain','restored-plain@example.com',false,now());
+COMMIT;
+"#,
+    )
+    .await?;
+    assert!(
+        enrolled_at(9803).await?.is_some(),
+        "recorded during a restore"
+    );
+    assert_eq!(enrolled_at(9804).await?, None);
+
     // Off by default, one row at most, bounded values.
     db.execute_unprepared("INSERT INTO approval_settings (id) VALUES (1)")
         .await?;
