@@ -74,6 +74,7 @@ import {
   isInternalConsolePath,
   isJobActive,
   isTerminalJobStatus,
+  isTerminalJobStatusName,
   JOB_STATUS_DETAIL,
   JOB_STATUS_LABELS,
   percentLabel,
@@ -898,8 +899,13 @@ export function CloudTelemetryActivationSection({
         setConfirmOpen(false)
         setEstimate(null)
         invalidateJobQueries(conflictBatchId)
+        // `job_status` says which 409 this is: a job already running, or
+        // this same plan submitted before (a lost response being retried).
+        const jobStatus = problemValue(error, 'job_status')
         toast.info(
-          'An activation was already running, so this one was not queued. Showing the running job.'
+          isTerminalJobStatusName(jobStatus)
+            ? 'This plan was already submitted and its activation has finished. Showing that activation.'
+            : 'An activation was already running, so this one was not queued. Showing the running job.'
         )
         return
       }

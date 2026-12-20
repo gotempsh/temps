@@ -49,9 +49,9 @@ pub use console_proxy::{
 };
 pub use heartbeat::{ConsoleLogoutOutcome, ConsoleLogoutSink};
 pub use link::{
-    CloudFallbackReason, CloudLink, CloudTelemetryFallback, CredentialScopeRefused, Enrollment,
-    EnrollmentKind, FirstLinkEnrollment, FlushOutcome, OutboxShipOutcome, ScopedOfferCheck,
-    SubmissionScope, SubmissionScopeBusy,
+    CloudFallbackFailed, CloudFallbackReason, CloudLink, CloudTelemetryFallback,
+    CredentialScopeRefused, Enrollment, EnrollmentKind, FirstLinkEnrollment, FlushOutcome,
+    OutboxShipOutcome, ScopedOfferCheck, SubmissionScope, SubmissionScopeBusy,
 };
 pub use outbox::{
     ClaimedSpan, ClaimedTelemetryRow, DeadLetterSummary, DeliveryFailureSummary, DeliveryGap,
@@ -220,6 +220,16 @@ pub enum CloudError {
 
     #[error("Not linked to an account. Paste an enrollment code to connect one.")]
     NotEnrolled,
+
+    /// Disconnecting could not hand Cloud-primary projects back to local
+    /// span storage, so the instance stays linked rather than leave project
+    /// rows pointing at a link that no longer exists.
+    #[error(
+        "Could not disconnect from Temps Cloud: switching Cloud-primary projects back to \
+         local span storage failed ({detail}). The instance is still linked and nothing \
+         was revoked; retry the disconnect once the database is reachable"
+    )]
+    TelemetryFallbackFailed { detail: String },
 
     #[error(
         "Cloud link state at {path} is unreadable. Restore the original encryption key, or back up and remove the state file before reconnecting"

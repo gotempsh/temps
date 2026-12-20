@@ -3952,6 +3952,58 @@ mod bootstrap_backend_url_tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_refused_enrollment_for_another_organization_leaves_the_link_generation_alone() {
+        // Every enrollment points the link at the configured backend before
+        // the code is redeemed. With the backend unchanged that used to move
+        // the link to a new generation anyway, so a code for another
+        // organization, refused once redeemed, still aborted a running
+        // activation job as "destination changed".
+        let Some(backend) = serve(Stub::default()).await else {
+            return;
+        };
+        let (link, _directory) = unlinked_link();
+        let config = config_service(Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![settings_row(&backend)], vec![settings_row(&backend)]])
+                .into_connection(),
+        ));
+        let service = CloudService::new(
+            Arc::clone(&link),
+            config,
+            Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection()),
+            Arc::new(EncryptionService::new_from_password("enrollment-test")),
+            true,
+        );
+        service
+            .enroll_link("organization-a", BackupScheduleAuthority::InstanceAdmin)
+            .await
+            .expect("the first enrollment links the instance");
+        let generation = link.mirror_generation();
+        let credential = link.credential_issued_at();
+
+        let refused = service
+            .enroll_link("organization-b", BackupScheduleAuthority::InstanceAdmin)
+            .await;
+
+        assert!(
+            matches!(
+                refused,
+                Err(CloudServiceError::Client(
+                    temps_cloud_client::CloudError::LinkedToDifferentOrganization { .. }
+                ))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(
+            link.mirror_generation(),
+            generation,
+            "the link did not move"
+        );
+        assert_eq!(link.credential_issued_at(), credential);
+        assert!(link.is_linked());
+    }
+
     async fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
         for _ in 0..2_000 {
             if condition() {

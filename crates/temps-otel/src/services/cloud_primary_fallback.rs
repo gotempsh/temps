@@ -405,7 +405,10 @@ impl CloudPrimaryFallback {
 
 #[async_trait]
 impl CloudTelemetryFallback for CloudPrimaryFallback {
-    async fn revert_to_local(&self, reason: CloudFallbackReason) -> usize {
+    async fn revert_to_local(
+        &self,
+        reason: CloudFallbackReason,
+    ) -> Result<usize, temps_cloud_client::CloudFallbackFailed> {
         let ledger_reason = match reason {
             CloudFallbackReason::Disconnected | CloudFallbackReason::TelemetryDisabled => {
                 TelemetryWriteIntervalReason::CloudDisconnected
@@ -443,18 +446,22 @@ impl CloudTelemetryFallback for CloudPrimaryFallback {
                     reason = ?reason,
                     "Cloud-primary projects reverted to local span storage"
                 );
-                reverted.len()
+                Ok(reverted.len())
             }
             Err(error) => {
+                // Reported to the caller, which stops a disconnect before the
+                // credential is revoked and queues a feature-switch fallback
+                // again: project rows must not keep claiming `cloud` behind a
+                // link that reported success.
                 tracing::error!(
                     %error,
                     shipped,
                     spilled,
-                    "Could not revert Cloud-primary projects to local span storage. Span writes \
-                     have already resumed locally because the link is gone, but the project rows \
-                     still say `cloud` — set them back to `local` in project settings."
+                    "Could not revert Cloud-primary projects to local span storage"
                 );
-                0
+                Err(temps_cloud_client::CloudFallbackFailed {
+                    detail: error.to_string(),
+                })
             }
         }
     }

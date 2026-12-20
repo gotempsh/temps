@@ -224,9 +224,13 @@ fn problem(error: CloudServiceError) -> Problem {
         CloudServiceError::Client(
             temps_cloud_client::CloudError::LinkedToDifferentOrganization { .. },
         ) => StatusCode::CONFLICT,
+        // A disconnect stopped because the local database could not switch
+        // Cloud-primary projects back; nothing was revoked, and it can be
+        // retried.
         CloudServiceError::Client(
             temps_cloud_client::CloudError::Unreachable { .. }
-            | temps_cloud_client::CloudError::BackupUploadIdleTimeout { .. },
+            | temps_cloud_client::CloudError::BackupUploadIdleTimeout { .. }
+            | temps_cloud_client::CloudError::TelemetryFallbackFailed { .. },
         ) => StatusCode::SERVICE_UNAVAILABLE,
         CloudServiceError::Client(temps_cloud_client::CloudError::CredentialRejected) => {
             StatusCode::UNAUTHORIZED

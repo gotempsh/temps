@@ -665,7 +665,7 @@ impl CloudBulkActivationWorker {
                 project_id,
                 CloudTelemetryWriteMode::Cloud,
                 link_snapshot(&self.link),
-                approved_credential(approved, &self.link),
+                approved_credential(approved),
             )
             .await
         {
@@ -773,7 +773,7 @@ impl CloudBulkActivationWorker {
             // cancellation flag, the window's policy read) are long enough for
             // a disconnect and an enrollment for another organization.
             let destination =
-                BackfillDestination::ApprovedCredential(approved_credential(approved, &self.link));
+                BackfillDestination::ApprovedCredential(approved_credential(approved));
             if let Some(reason) = no_longer_approved(&self.link, approved) {
                 return ProjectOutcome::Abort(reason);
             }
@@ -1168,12 +1168,12 @@ fn no_longer_approved(link: &CloudLink, job: &BulkJob) -> Option<BulkAbortReason
         .then_some(BulkAbortReason::DestinationChanged)
 }
 
-/// The credential a write-mode switch is pinned to: the one recorded on the
-/// job, or, for a job from before that was recorded and already checked by
-/// [`no_longer_approved`], the one the link holds.
-fn approved_credential(job: &BulkJob, link: &CloudLink) -> Option<DBDateTime> {
+/// The credential a write-mode switch and a backfill scope are pinned to: the
+/// one recorded on the job. `None` (a job from before that was recorded) is
+/// accepted only by a link that records none either, never adopted from the
+/// link.
+fn approved_credential(job: &BulkJob) -> Option<DBDateTime> {
     job.destination_credential_issued_at
-        .or_else(|| link.credential_issued_at())
 }
 
 fn instance_wide_link_failure(link: &CloudLink) -> Option<BulkAbortReason> {

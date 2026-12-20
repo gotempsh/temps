@@ -584,14 +584,18 @@ pub async fn drain_metric_outbox_batch(
 
     let mut by_table: std::collections::BTreeMap<String, Vec<(i64, CloudMetricRow)>> =
         std::collections::BTreeMap::new();
+    let mut project_of: std::collections::HashMap<i64, i32> = std::collections::HashMap::new();
     let mut dead_lettered_ids = Vec::new();
 
     for row in claimed {
         match serde_json::from_slice::<CloudMetricRow>(&row.row_bytes) {
-            Ok(metric_row) => by_table
-                .entry(row.target_table.clone())
-                .or_default()
-                .push((row.id, metric_row)),
+            Ok(metric_row) => {
+                project_of.insert(row.id, row.project_id);
+                by_table
+                    .entry(row.target_table.clone())
+                    .or_default()
+                    .push((row.id, metric_row))
+            }
             Err(error) => {
                 tracing::error!(
                     outbox_id = row.id,
@@ -612,11 +616,82 @@ pub async fn drain_metric_outbox_batch(
             .await;
     }
 
+    if by_table.is_empty() {
+        return Ok(MetricDrainOutcome {
+            delivered_ids: Vec::new(),
+            dead_lettered_ids,
+        });
+    }
+
+    // The insert client and the pseudonyms the rows are checked against are
+    // read under one link generation: an enrollment or a disconnect between
+    // the two moves it, and the batch is then left for the next attempt
+    // rather than checked against one credential and sent with another.
+    let generation = link.mirror_generation();
+    let client = link
+        .clickhouse_insert_client()
+        .map_err(|source| MetricDrainError::Client { source })?;
+    let mut expected_refs: std::collections::HashMap<i32, String> =
+        std::collections::HashMap::new();
+    for project_id in project_of.values() {
+        if let std::collections::hash_map::Entry::Vacant(entry) = expected_refs.entry(*project_id) {
+            let project_ref = link
+                .pseudonymize_telemetry_id("project", &project_id.to_string())
+                .map_err(|source| MetricDrainError::Client { source })?;
+            entry.insert(project_ref);
+        }
+    }
+    if link.mirror_generation() != generation {
+        return Err(MetricDrainError::Client {
+            source: temps_cloud_client::CloudError::Rejected {
+                detail: "the Temps Cloud link changed while a metric batch was being prepared; \
+                         it is retried under the link as it is now"
+                    .to_string(),
+            },
+        });
+    }
+
+    // A row's `project_ref` is the pseudonym of the credential it was queued
+    // under. One from another credential was queued for a previous link (an
+    // instance disconnected and enrolled again, possibly for another
+    // organization) and is never sent under this one. Unlike spans it cannot
+    // be written back locally: the row holds only Cloud's projection (no
+    // metric type, unit or resource), so it is dead-lettered, with the reason.
+    let mut stale_ids = Vec::new();
+    for rows in by_table.values_mut() {
+        rows.retain(|(id, row)| {
+            let current = project_of
+                .get(id)
+                .and_then(|project_id| expected_refs.get(project_id))
+                .is_some_and(|expected| *expected == row.project_ref);
+            if !current {
+                stale_ids.push(*id);
+            }
+            current
+        });
+    }
+    by_table.retain(|_, rows| !rows.is_empty());
+    if !stale_ids.is_empty() {
+        tracing::warn!(
+            outbox_ids = ?stale_ids,
+            "Temps Cloud metric outbox rows were queued under a previous Cloud credential; \
+             dead-lettering them rather than sending them under the current one"
+        );
+        if let Err(error) = outbox
+            .dead_letter(
+                &stale_ids,
+                "queued under a previous Temps Cloud credential; never sent under the current one",
+            )
+            .await
+        {
+            // Left pending: the next attempt finds them stale again.
+            tracing::error!(%error, outbox_ids = ?stale_ids, "Could not dead-letter stale metric rows");
+        }
+        dead_lettered_ids.extend(stale_ids);
+    }
+
     let mut delivered_ids = Vec::new();
     for (target_table, rows) in by_table {
-        let client = link
-            .clickhouse_insert_client()
-            .map_err(|source| MetricDrainError::Client { source })?;
         let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
         match insert_batch(&client, &target_table, &rows).await {
             Ok(()) => delivered_ids.extend(ids),
@@ -882,6 +957,70 @@ mod tests {
             .expect("an all-undecodable batch is not itself an error");
 
         assert_eq!(outcome.dead_lettered_ids, vec![1]);
+        assert!(outcome.delivered_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_row_queued_under_a_previous_credential_is_dead_lettered_and_never_sent() {
+        // The instance was disconnected and enrolled again (possibly for
+        // another organization). A metric row queued before carries the old
+        // credential's pseudonym; it is never inserted under the new one.
+        let directory = tempfile::tempdir().expect("temp dir");
+        let state_path = directory.path().join("cloud-link/state.json");
+        let mut state = temps_cloud_client::EnrollmentState::new("https://cloud.test/");
+        state.token = Some("current-token".to_string());
+        state.tenant_id = Some(uuid::Uuid::new_v4());
+        state.save(&state_path).expect("persist enrollment state");
+        let link = temps_cloud_client::CloudLink::load(directory.path().to_path_buf(), "test");
+        link.set_feature_switches(temps_cloud_client::CloudFeatureSwitches {
+            telemetry: true,
+            backups: false,
+            notifications: false,
+            console_access: false,
+        })
+        .expect("enable telemetry export");
+        let current_ref = link
+            .pseudonymize_telemetry_id("project", "9")
+            .expect("a linked link pseudonymizes");
+        let stale = CloudMetricRow {
+            project_ref: "pseudonym-of-a-previous-credential".to_string(),
+            ..sample_metric_row()
+        };
+        assert_ne!(stale.project_ref, current_ref);
+
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![metric_outbox_claim_row(
+                    3,
+                    9,
+                    "otel_metrics",
+                    serde_json::to_vec(&stale).expect("serialize test row"),
+                )]])
+                .append_exec_results(vec![
+                    sea_orm::MockExecResult {
+                        last_insert_id: 0,
+                        rows_affected: 1,
+                    },
+                    sea_orm::MockExecResult {
+                        last_insert_id: 0,
+                        rows_affected: 1,
+                    },
+                ])
+                .into_connection(),
+        );
+        let outbox = temps_cloud_client::TelemetryOutbox::new(
+            db,
+            temps_entities::cloud_telemetry_outbox::CloudTelemetryOutboxEntityType::Metric,
+            1_000_000,
+        );
+
+        // Before, this row went to the insert client (here an unreachable
+        // backend, so an `Insert` error).
+        let outcome = drain_metric_outbox_batch(&link, &outbox, 10)
+            .await
+            .expect("a batch of stale rows sends nothing and is not an error");
+
+        assert_eq!(outcome.dead_lettered_ids, vec![3]);
         assert!(outcome.delivered_ids.is_empty());
     }
 

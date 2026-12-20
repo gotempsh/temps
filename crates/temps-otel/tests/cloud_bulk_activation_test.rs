@@ -1169,6 +1169,74 @@ async fn a_new_job_after_a_cancelled_one_starts_where_it_stopped() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_that_recorded_no_credential_never_adopts_the_links_and_switches_nothing() {
+    // A job from before jobs recorded the credential they were approved for.
+    // The link records one, so what the job was approved for is unknown: it
+    // used to adopt the link's credential and switch projects to
+    // Cloud-primary under it. It is now aborted, and nothing moves.
+    let Some(harness) = Harness::start(Duration::ZERO).await else {
+        return;
+    };
+    assert!(harness.link.credential_issued_at().is_some());
+    let project = harness
+        .project(
+            "bulk-unrecorded-credential",
+            CloudTelemetryFidelity::Queryable,
+        )
+        .await;
+    harness
+        .insert_spans(project, "unrecorded", day(0), SPANS_PER_DAY)
+        .await;
+
+    let jobs = harness.jobs();
+    let job_id = jobs
+        .enqueue_job(EnqueueBulkJobRequest {
+            trigger: BulkJobTrigger::Operator,
+            approved_credential_issued_at: harness.link.credential_issued_at(),
+            plan_token_digest: None,
+            requested_by_user_id: None,
+            plan_hash: None,
+            projects: vec![plan(project, day(0), day(1), SPANS_PER_DAY as u64)],
+        })
+        .await
+        .expect("the job row must be written")
+        .job
+        .id;
+    // What a row from before the column looks like. Enqueueing never writes
+    // one any more: it refuses an approval that names no credential.
+    harness
+        .db
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE cloud_telemetry_bulk_jobs SET destination_credential_issued_at = NULL \
+             WHERE id = $1",
+            vec![job_id.into()],
+        ))
+        .await
+        .expect("the credential column must clear");
+
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let worker = harness.worker(jobs.clone(), Arc::clone(&harness.link));
+    tokio::time::timeout(TEST_TIMEOUT, worker.run_once(&rx))
+        .await
+        .expect("the worker must return");
+
+    let detail = jobs.job_detail(job_id).await.expect("job must be readable");
+    assert_eq!(detail.job.status, BulkJobStatus::Aborted);
+    assert!(
+        detail
+            .job
+            .abort_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("destination_changed: ")),
+        "{:?}",
+        detail.job.abort_reason
+    );
+    assert_eq!(harness.write_mode_of(project).await, "local");
+    assert!(harness.stub.received().is_empty(), "nothing may be sent");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_credential_renewal_mid_job_aborts_the_whole_job_and_its_cursors_are_not_inherited() {
     // A job is approved for the credential the link held when it was created.
     // Re-enrolling for the same organization issues a new credential, which

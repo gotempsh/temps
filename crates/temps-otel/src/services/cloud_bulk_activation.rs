@@ -632,17 +632,13 @@ impl CloudBulkActivationService {
         // A cursor is delivery evidence for the credential its job was
         // approved for. One left by a job approved for another credential says
         // nothing about what this destination holds, so it is not inherited.
-        // Jobs from before the credential was recorded on the row fall back to
-        // "created after the current credential was issued".
+        // Nor is one from a job that recorded no credential, unless the link
+        // records none either: that job's destination is unknown
+        // (`job_targets_credential`).
         if self.link.is_some() {
             let same_credential = match self.credential_issued_at() {
-                Some(issued_at) => sea_orm::Condition::any()
-                    .add(bulk_jobs::Column::DestinationCredentialIssuedAt.eq(issued_at))
-                    .add(
-                        sea_orm::Condition::all()
-                            .add(bulk_jobs::Column::DestinationCredentialIssuedAt.is_null())
-                            .add(bulk_jobs::Column::CreatedAt.gte(issued_at)),
-                    ),
+                Some(issued_at) => sea_orm::Condition::all()
+                    .add(bulk_jobs::Column::DestinationCredentialIssuedAt.eq(issued_at)),
                 None => sea_orm::Condition::all()
                     .add(bulk_jobs::Column::DestinationCredentialIssuedAt.is_null()),
             };
@@ -1370,15 +1366,18 @@ fn clamp_to_i64(value: u64) -> i64 {
 
 /// Whether `job` was approved for the credential issued at `current`.
 ///
-/// Jobs record the credential they were approved for. Older rows, from before
-/// that was recorded, fall back to the earlier rule: created after the current
-/// credential was issued.
+/// Jobs record the credential they were approved for. A row that records
+/// none, from before that was recorded, was approved for an unknown
+/// credential: it is approved only while the link records none either. Once
+/// the link holds a recorded credential, "created after it was issued" is not
+/// proof of approval (the job would adopt a renewed credential and switch
+/// projects to Cloud-primary under it), so the job stops and the operator
+/// estimates again.
 pub fn job_targets_credential(job: &BulkJob, current: Option<DBDateTime>) -> bool {
     match (job.destination_credential_issued_at, current) {
         (Some(approved), Some(current)) => approved == current,
         (None, None) => true,
-        (Some(_), None) => false,
-        (None, Some(current)) => job.created_at >= current,
+        (Some(_), None) | (None, Some(_)) => false,
     }
 }
 
@@ -1519,8 +1518,10 @@ mod tests {
             !job_targets_credential(&approved_for(Some(issued)), None),
             "a disconnected link is no destination at all"
         );
-        // Rows from before the credential was recorded keep the older rule.
-        assert!(job_targets_credential(&approved_for(None), Some(issued)));
+        // A row from before the credential was recorded was approved for an
+        // unknown credential: never for one the link records, even one issued
+        // before the row was created.
+        assert!(!job_targets_credential(&approved_for(None), Some(issued)));
         assert!(!job_targets_credential(&approved_for(None), Some(renewed)));
         assert!(job_targets_credential(&approved_for(None), None));
     }

@@ -1287,7 +1287,9 @@ impl TelemetryWriteModeService {
             DatabaseBackend::Postgres,
             "SELECT id, slug, cloud_telemetry_fidelity, cloud_telemetry_write_mode, \
                     cloud_analytics_write_mode, cloud_telemetry_attribute_allowlist \
-             FROM projects WHERE cloud_telemetry_write_mode = 'cloud' FOR UPDATE",
+             FROM projects \
+             WHERE cloud_telemetry_write_mode = 'cloud' OR cloud_analytics_write_mode = 'cloud' \
+             FOR UPDATE",
             vec![],
         ))
         .all(&txn)
@@ -1302,16 +1304,46 @@ impl TelemetryWriteModeService {
         }
 
         let ids: Vec<i32> = cloud_projects.iter().map(|row| row.id).collect();
+        let span_ids: Vec<i32> = cloud_projects
+            .iter()
+            .filter(|row| row.cloud_telemetry_write_mode.is_cloud_primary())
+            .map(|row| row.id)
+            .collect();
+        // Analytics too: metrics written Cloud-primary after the link is gone
+        // would queue for whichever link comes next.
+        let analytics_ids: Vec<i32> = cloud_projects
+            .iter()
+            .filter(|row| row.cloud_analytics_write_mode.is_cloud_primary())
+            .map(|row| row.id)
+            .collect();
 
-        txn.execute(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "UPDATE projects SET cloud_telemetry_write_mode = 'local' WHERE id = ANY($1)",
-            vec![ids.clone().into()],
-        ))
-        .await
-        .map_err(|source| TelemetryWriteModeError::Ledger { source })?;
-
-        close_and_open_intervals(&txn, &ids, CloudTelemetryWriteMode::Local, reason).await?;
+        if !span_ids.is_empty() {
+            txn.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE projects SET cloud_telemetry_write_mode = 'local' WHERE id = ANY($1)",
+                vec![span_ids.clone().into()],
+            ))
+            .await
+            .map_err(|source| TelemetryWriteModeError::Ledger { source })?;
+            close_and_open_intervals(&txn, &span_ids, CloudTelemetryWriteMode::Local, reason)
+                .await?;
+        }
+        if !analytics_ids.is_empty() {
+            txn.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE projects SET cloud_analytics_write_mode = 'local' WHERE id = ANY($1)",
+                vec![analytics_ids.clone().into()],
+            ))
+            .await
+            .map_err(|source| TelemetryWriteModeError::Ledger { source })?;
+            close_and_open_analytics_intervals(
+                &txn,
+                &analytics_ids,
+                CloudTelemetryWriteMode::Local,
+                reason,
+            )
+            .await?;
+        }
 
         txn.commit()
             .await

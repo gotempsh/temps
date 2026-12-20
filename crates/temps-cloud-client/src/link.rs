@@ -131,7 +131,48 @@ pub trait CloudTelemetryFallback: Send + Sync {
     /// (local storage is always safe), but a failed disconnect that silently
     /// changed several projects' settings is exactly the kind of thing a
     /// self-hosted operator has nobody to ask about.
-    async fn revert_to_local(&self, reason: CloudFallbackReason) -> usize;
+    ///
+    /// An error means the projects' write mode could not be rewritten. The
+    /// disconnect then stops before anything is revoked, and a feature-switch
+    /// fallback is queued again, rather than reporting success with project
+    /// rows still claiming Cloud-primary.
+    async fn revert_to_local(
+        &self,
+        reason: CloudFallbackReason,
+    ) -> Result<usize, CloudFallbackFailed>;
+}
+
+/// [`CloudTelemetryFallback::revert_to_local`] could not rewrite the
+/// Cloud-primary projects' write mode.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{detail}")]
+pub struct CloudFallbackFailed {
+    pub detail: String,
+}
+
+/// Holds [`CloudLink::is_disconnecting`] set for the part of a revoke that
+/// awaits, and clears it however that part ends — an error, or the request
+/// being dropped midway — unless the revoke succeeded (the credential is then
+/// about to be forgotten, which clears it). A flag left set would refuse every
+/// switch to Cloud-primary and every activation until a restart.
+struct DisconnectingGuard<'a> {
+    flag: &'a AtomicBool,
+    keep: bool,
+}
+
+impl<'a> DisconnectingGuard<'a> {
+    fn set(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self { flag, keep: false }
+    }
+}
+
+impl Drop for DisconnectingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.flag.store(false, Ordering::Release);
+        }
+    }
 }
 
 /// What a Cloud-primary outbox shipment did (ADR-041 §3).
@@ -832,11 +873,26 @@ impl CloudLink {
             return;
         }
         if let Some(fallback) = self.telemetry_fallback() {
-            let reverted = fallback
+            match fallback
                 .revert_to_local(CloudFallbackReason::TelemetryDisabled)
-                .await;
-            self.telemetry_reverted_projects
-                .store(reverted, Ordering::Release);
+                .await
+            {
+                Ok(reverted) => self
+                    .telemetry_reverted_projects
+                    .store(reverted, Ordering::Release),
+                Err(error) => {
+                    // Queued again: the next outbox cycle retries, rather than
+                    // leaving project rows claiming Cloud-primary.
+                    self.telemetry_fallback_pending
+                        .store(true, Ordering::Release);
+                    tracing::error!(
+                        %error,
+                        "Could not switch Cloud-primary projects back to local span storage \
+                         after Temps Cloud telemetry export was turned off; retrying on the \
+                         next outbox cycle"
+                    );
+                }
+            }
         }
     }
 
@@ -1371,6 +1427,18 @@ impl CloudLink {
                     requested: next_url,
                 });
             }
+            // Nothing changes, so there is nothing to persist and no new
+            // generation: every enrollment configures the link first, and a
+            // bump here would refuse the batches of a running job as
+            // "link changed" even when the enrollment is then refused (an
+            // enrollment code for another organization).
+            if existing.base_url == next_url
+                && existing.allow_loopback_development == next_allows_loopback
+            {
+                drop(guard);
+                self.clear_outbound_block();
+                return Ok(());
+            }
         }
         let mut changed_origin = false;
         let next = match guard.as_ref() {
@@ -1636,12 +1704,25 @@ impl CloudLink {
         // Cloud-primary: the fallback below collects the projects it reverts
         // once, and a project switched after that read would be left pointing
         // at a link that is about to disappear.
-        self.disconnecting.store(true, Ordering::Release);
+        let mut disconnecting = DisconnectingGuard::set(&self.disconnecting);
         let reverted = match self.telemetry_fallback() {
             Some(fallback) => {
                 let reverted = fallback
                     .revert_to_local(CloudFallbackReason::Disconnected)
-                    .await;
+                    .await
+                    .map_err(|error| {
+                        // Nothing is revoked: the instance stays linked, and
+                        // the guard lets Cloud-primary switches resume.
+                        tracing::error!(
+                            %error,
+                            "Disconnect stopped before revoking the Temps Cloud credential: \
+                             Cloud-primary projects could not be switched back to local span \
+                             storage"
+                        );
+                        CloudError::TelemetryFallbackFailed {
+                            detail: error.detail,
+                        }
+                    })?;
                 self.telemetry_reverted_projects
                     .store(reverted, Ordering::Release);
                 reverted
@@ -1650,14 +1731,12 @@ impl CloudLink {
         };
 
         let outcome = self.revoke_credential().await;
+        // A revoked credential, or one Cloud already rejects (the caller
+        // treats it as revoked and forgets it), is about to be forgotten,
+        // which clears the flag. Anything else leaves the credential live and
+        // the disconnect not happening, so the guard clears it now.
+        disconnecting.keep = matches!(outcome, Ok(()) | Err(CloudError::CredentialRejected));
         if let Err(error) = &outcome {
-            // The credential is still live and the disconnect will not happen,
-            // so the link accepts Cloud-primary projects again. A rejected
-            // credential is the exception: the caller treats it as already
-            // revoked and goes on to forget it, which clears the flag.
-            if !matches!(error, CloudError::CredentialRejected) {
-                self.disconnecting.store(false, Ordering::Release);
-            }
             if reverted > 0 {
                 tracing::error!(
                     projects = reverted,
@@ -4956,6 +5035,77 @@ mod consent_reprojection_tests {
         );
         assert!(stub.accepted().is_empty());
         assert!(other.accepted().is_empty());
+    }
+
+    /// A fallback that never finishes, or that fails, as a disconnect sees it.
+    struct TestFallback {
+        fails: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl CloudTelemetryFallback for TestFallback {
+        async fn revert_to_local(
+            &self,
+            _reason: CloudFallbackReason,
+        ) -> Result<usize, CloudFallbackFailed> {
+            if self.fails {
+                return Err(CloudFallbackFailed {
+                    detail: "the database refused the transaction".to_string(),
+                });
+            }
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_disconnect_dropped_mid_fallback_clears_the_disconnecting_flag() {
+        // The request is dropped (client gone, timeout) while projects are
+        // being reverted. The flag used to stay set until a restart, refusing
+        // every switch to Cloud-primary and every activation.
+        let Some((link, _directory)) = linked_test_link(Stub::default()).await else {
+            return;
+        };
+        link.set_telemetry_fallback(Arc::new(TestFallback { fails: false }));
+
+        let mut revoke = Box::pin(link.revoke());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut revoke)
+                .await
+                .is_err(),
+            "the fallback never finishes"
+        );
+        assert!(link.is_disconnecting(), "set while the fallback runs");
+        drop(revoke);
+
+        assert!(
+            !link.is_disconnecting(),
+            "cleared once the revoke is dropped"
+        );
+        assert!(link.is_linked());
+    }
+
+    #[tokio::test]
+    async fn a_disconnect_whose_fallback_fails_revokes_nothing_and_stays_linked() {
+        // A failed revert used to report zero projects and let the disconnect
+        // succeed, leaving project rows claiming Cloud-primary behind a link
+        // that was gone.
+        let Some((link, _directory)) = linked_test_link(Stub::default()).await else {
+            return;
+        };
+        link.set_telemetry_fallback(Arc::new(TestFallback { fails: true }));
+        let credential = link.credential_issued_at();
+
+        let error = link.revoke().await.expect_err("the fallback failed");
+
+        // The stub serves no revoke route: reaching Cloud would have been a
+        // different error.
+        assert!(
+            matches!(error, CloudError::TelemetryFallbackFailed { .. }),
+            "{error}"
+        );
+        assert!(!link.is_disconnecting());
+        assert!(link.is_linked());
+        assert_eq!(link.credential_issued_at(), credential);
     }
 
     #[tokio::test]

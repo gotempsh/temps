@@ -855,6 +855,53 @@ async fn one_settings_request_raises_fidelity_sets_the_allowlist_and_goes_cloud_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnect_reverts_cloud_primary_analytics_as_well_as_spans() {
+    // Metrics written Cloud-primary after the link is gone would queue for
+    // whichever link comes next. The disconnect's revert now moves a
+    // project's analytics back to local too, even when its spans are local.
+    let Some(harness) = Harness::start().await else {
+        return;
+    };
+    let project = harness
+        .project(
+            "analytics-cloud-primary",
+            CloudTelemetryFidelity::Queryable,
+            CloudTelemetryWriteMode::Local,
+        )
+        .await;
+    harness
+        .db
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE projects SET cloud_analytics_write_mode = 'cloud' WHERE id = $1",
+            vec![project.into()],
+        ))
+        .await
+        .expect("analytics mode must update");
+
+    let reverted = harness
+        .write_modes()
+        .revert_all_to_local(
+            temps_entities::project_telemetry_write_intervals::TelemetryWriteIntervalReason::CloudDisconnected,
+        )
+        .await
+        .expect("the revert must succeed");
+
+    assert_eq!(reverted, vec![project]);
+    assert_eq!(
+        harness
+            .scalar::<String>(
+                "SELECT cloud_analytics_write_mode AS v FROM projects WHERE id = $1",
+                vec![project.into()],
+            )
+            .await
+            .as_deref(),
+        Some("local")
+    );
+    assert_eq!(harness.write_mode_of(project).await, "local");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cloud_write_mode_is_refused_while_the_instance_is_unlinked() {
     let Some(harness) = Harness::start().await else {
         return;

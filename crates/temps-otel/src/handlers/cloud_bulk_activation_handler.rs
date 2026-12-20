@@ -97,7 +97,9 @@ impl From<CloudBulkActivationError> for Problem {
                         CloudBulkActivationError::JobAlreadyActive { job_id, status }.to_string(),
                     )
                     .value("batch_id", job_id.to_string())
-                    .value("status", status.to_string())
+                    // Not `status`: that key is the Problem's numeric HTTP
+                    // status, and a string there hides the 409 from clients.
+                    .value("job_status", status.to_string())
                     .value(
                         "status_path",
                         format!("/otel/cloud-telemetry/bulk-jobs/{job_id}"),
@@ -137,7 +139,9 @@ impl From<CloudBulkActivationError> for Problem {
                             .to_string(),
                     )
                     .value("batch_id", job_id.to_string())
-                    .value("status", status.to_string())
+                    // Not `status`: that key is the Problem's numeric HTTP
+                    // status, and a string there hides the 409 from clients.
+                    .value("job_status", status.to_string())
                     .value(
                         "status_path",
                         format!("/otel/cloud-telemetry/bulk-jobs/{job_id}"),
@@ -1716,6 +1720,50 @@ mod tests {
         let body = format!("{problem:?}");
         assert!(body.contains(&job_id.to_string()), "{body}");
         assert!(body.contains("batch_id"), "{body}");
+    }
+
+    /// The body a client parses. The job's state goes in `job_status`, never
+    /// in `status`: the console copies the HTTP status onto an error body only
+    /// when the body has no `status` of its own, so a string there hid the
+    /// 409 and the console never switched to the job.
+    async fn problem_body(problem: Problem) -> serde_json::Map<String, serde_json::Value> {
+        use axum::response::IntoResponse;
+        let response = problem.into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("problem body");
+        serde_json::from_slice(&bytes).expect("problem body is a JSON object")
+    }
+
+    #[tokio::test]
+    async fn a_conflict_reports_the_job_state_outside_the_status_field() {
+        let job_id = Uuid::new_v4();
+        for problem in [
+            Problem::from(CloudBulkActivationError::JobAlreadyActive {
+                job_id,
+                status: BulkJobStatus::Running,
+            }),
+            Problem::from(CloudBulkActivationError::PlanAlreadySubmitted {
+                job_id,
+                status: BulkJobStatus::Completed,
+            }),
+        ] {
+            let body = problem_body(problem).await;
+            assert!(
+                body.get("status").is_none_or(serde_json::Value::is_number),
+                "{body:?}"
+            );
+            assert_eq!(
+                body.get("batch_id"),
+                Some(&serde_json::json!(job_id.to_string())),
+                "{body:?}"
+            );
+            assert!(
+                body.get("job_status")
+                    .is_some_and(serde_json::Value::is_string),
+                "{body:?}"
+            );
+        }
     }
 
     #[test]
