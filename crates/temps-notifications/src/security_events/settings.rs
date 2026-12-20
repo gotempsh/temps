@@ -10,11 +10,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
-use sea_orm::sea_query::OnConflict;
+use chrono::{DateTime, SubsecRound, Utc};
+use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, EntityTrait, Set,
-    Statement, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction,
+    EntityTrait, QueryFilter, Set, Statement, TransactionTrait,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -22,7 +22,15 @@ use temps_core::audit::AuditError;
 use temps_core::security_events::{security_event_rule, SecurityEventRule, SECURITY_EVENT_RULES};
 use temps_entities::security_notification_settings;
 
+use tracing::warn;
+
 use super::error::SecurityNotificationSettingsError;
+
+/// How far ahead of the change a row's provisional `updated_at` is written.
+/// The commit follows the last write by far less than this, so until the
+/// time after the commit replaces it, every event recorded while the old
+/// setting was still in force counts as recorded before the change.
+const PROVISIONAL_CHANGE_LEAD_SECS: i64 = 5;
 
 /// One security notification and whether it is sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,7 +118,9 @@ impl SecurityNotificationSettingsService {
     /// reach an event after an administrator turned its notification off,
     /// and that switch must not silence what happened while it was on. A
     /// notification turned off, on and off again after the event is treated
-    /// the same way, erring towards telling the administrators.
+    /// the same way, erring towards telling the administrators. A change
+    /// counts from just after its commit (see [`Self::update`]), so an event
+    /// recorded while it was being saved was recorded before it.
     pub async fn notifies_event_recorded_at(
         &self,
         rule: &'static SecurityEventRule,
@@ -210,6 +220,10 @@ impl SecurityNotificationSettingsService {
             .collect();
 
         let now = Utc::now();
+        // Stored to the microsecond, as Postgres keeps it, so the stamp
+        // after the commit can find the rows by it.
+        let provisional =
+            (now + chrono::Duration::seconds(PROVISIONAL_CHANGE_LEAD_SECS)).trunc_subsecs(6);
         let mut update = SecurityNotificationUpdate::default();
         for (rule, enabled) in requested {
             if effective(rule, stored.get(rule.key).copied()) == enabled {
@@ -221,7 +235,7 @@ impl SecurityNotificationSettingsService {
                     enabled: Set(enabled),
                     updated_by: Set(updated_by),
                     created_at: Set(now),
-                    updated_at: Set(now),
+                    updated_at: Set(provisional),
                 },
             )
             .on_conflict(
@@ -260,7 +274,48 @@ impl SecurityNotificationSettingsService {
         txn.commit()
             .await
             .map_err(SecurityNotificationSettingsError::database("commit"))?;
+        self.stamp_committed(&update, provisional).await;
         Ok((update, recorded))
+    }
+
+    /// Replace the provisional `updated_at` of the rows `update` changed
+    /// with the time now, after the commit: from then on an event recorded
+    /// after the change is judged by when the change took effect. Measured
+    /// on the same clock as an event's `recorded_at`. A row another change
+    /// has written since keeps that change's time. When this fails the rows
+    /// keep the provisional time, which only notifies events recorded up to
+    /// a few seconds after the change: logged, not an error.
+    async fn stamp_committed(
+        &self,
+        update: &SecurityNotificationUpdate,
+        provisional: DateTime<Utc>,
+    ) {
+        let changed: Vec<&str> = update
+            .turned_on
+            .iter()
+            .chain(&update.turned_off)
+            .copied()
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        let committed = Utc::now();
+        if let Err(error) = security_notification_settings::Entity::update_many()
+            .col_expr(
+                security_notification_settings::Column::UpdatedAt,
+                Expr::value(committed),
+            )
+            .filter(security_notification_settings::Column::EventKey.is_in(changed.clone()))
+            .filter(security_notification_settings::Column::UpdatedAt.eq(provisional))
+            .exec(self.db.as_ref())
+            .await
+        {
+            warn!(
+                event_keys = ?changed,
+                error = %error,
+                "could not record when a security notification change took effect; it counts from a few seconds later"
+            );
+        }
     }
 }
 
@@ -411,18 +466,20 @@ mod tests {
             .unwrap());
     }
 
-    /// Lock, read the stored rows (none), store one change.
+    /// Lock, read the stored rows (none), store one change, then stamp it
+    /// after the commit (and one spare result, for a record that writes).
     fn one_change_db() -> MockDatabase {
+        let written = sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        };
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_exec_results([sea_orm::MockExecResult {
                 last_insert_id: 0,
                 rows_affected: 0,
             }])
             .append_query_results([Vec::<security_notification_settings::Model>::new()])
-            .append_exec_results([sea_orm::MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 1,
-            }])
+            .append_exec_results([written.clone(), written.clone(), written])
     }
 
     fn statements(log: Vec<sea_orm::Transaction>) -> Vec<String> {
@@ -491,21 +548,22 @@ mod tests {
         assert_eq!(recorded, Some("the stored record"));
         drop(service);
         let sql = statements(Arc::try_unwrap(db).unwrap().into_transaction_log());
-        assert_eq!(sql.last().map(String::as_str), Some("COMMIT"), "{sql:?}");
+        let commit = sql.iter().position(|sql| sql == "COMMIT").unwrap();
+        // Then, outside the transaction, the change is stamped with the time
+        // after its commit.
+        let stamp = &sql[commit + 1..];
+        assert_eq!(stamp.len(), 1, "{sql:?}");
+        assert!(
+            stamp[0].starts_with(r#"UPDATE "security_notification_settings" SET "updated_at""#),
+            "{sql:?}"
+        );
     }
 
     /// The record is written through the settings transaction, inside it and
     /// before it commits: one connection, and nothing durable on its own.
     #[tokio::test]
     async fn the_record_is_written_through_the_settings_transaction() {
-        let db = Arc::new(
-            one_change_db()
-                .append_exec_results([sea_orm::MockExecResult {
-                    last_insert_id: 7,
-                    rows_affected: 1,
-                }])
-                .into_connection(),
-        );
+        let db = Arc::new(one_change_db().into_connection());
         let service = SecurityNotificationSettingsService::new(db.clone());
 
         service
@@ -529,8 +587,9 @@ mod tests {
 
         drop(service);
         let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
-        assert_eq!(log.len(), 1, "one transaction: {log:?}");
-        let sql = statements(log);
+        // The settings transaction, then the stamp after its commit.
+        assert_eq!(log.len(), 2, "{log:?}");
+        let sql = statements(log.into_iter().take(1).collect());
         let record = sql
             .iter()
             .position(|sql| sql.starts_with("INSERT INTO audit_logs"))
@@ -587,6 +646,15 @@ mod tests {
             vec!["administrator_granted", "worker_node_enrolled"]
         );
         assert!(update.turned_on.is_empty());
+        // The change counts from after its commit, not from the provisional
+        // time written ahead of it.
+        let stamped = security_notification_settings::Entity::find_by_id("administrator_granted")
+            .one(test.connection())
+            .await
+            .unwrap()
+            .unwrap()
+            .updated_at;
+        assert!(stamped <= Utc::now(), "{stamped} is still provisional");
 
         let granted = security_event_rule("administrator_granted").unwrap();
         let sign_on = security_event_rule("single_sign_on_changed").unwrap();
