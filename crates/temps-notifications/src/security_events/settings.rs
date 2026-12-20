@@ -22,7 +22,7 @@ use temps_core::audit::AuditError;
 use temps_core::security_events::{security_event_rule, SecurityEventRule, SECURITY_EVENT_RULES};
 use temps_entities::security_notification_settings;
 
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::error::SecurityNotificationSettingsError;
 
@@ -30,6 +30,25 @@ use super::error::SecurityNotificationSettingsError;
 /// stamp that dates a change after its commit takes too.
 const SETTINGS_LOCK_SQL: &str =
     "SELECT pg_advisory_xact_lock(hashtextextended('security-notification-settings', 0))";
+
+/// The same lock, taken only if it is free: a reader that dates a change on
+/// the way never waits behind a save.
+const SETTINGS_TRY_LOCK_SQL: &str =
+    "SELECT pg_try_advisory_xact_lock(hashtextextended('security-notification-settings', 0)) AS locked";
+
+/// Longest a reader spends dating changes on the way (it never waits for the
+/// lock, only for a connection and its statements).
+const READER_STAMP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether dating waits for the settings lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockWait {
+    /// A save dating its own change right after its commit.
+    Wait,
+    /// A reader: the event check or the settings list. A save holding the
+    /// lock dates its change itself after its commit.
+    SkipIfBusy,
+}
 
 /// The `updated_at` a change writes inside its transaction: "changed, not
 /// yet dated". Nobody sees it before the commit, so a reader that finds it
@@ -96,7 +115,7 @@ impl SecurityNotificationSettingsService {
         let pending = pending_change_at();
         let read_at = Utc::now();
         if stored.values().any(|row| row.updated_at == pending) {
-            self.stamp_pending_or_warn().await;
+            self.date_pending_on_the_way().await;
         }
         Ok(SECURITY_EVENT_RULES
             .iter()
@@ -160,7 +179,7 @@ impl SecurityNotificationSettingsService {
             // the event may predate the commit, so it is notified, and the
             // change is dated now so later events are judged by it.
             Some(row) if row.updated_at == pending_change_at() => {
-                self.stamp_pending_or_warn().await;
+                self.date_pending_on_the_way().await;
                 true
             }
             Some(row) => effective(rule, Some(row.enabled)) || row.updated_at > recorded_at,
@@ -301,7 +320,13 @@ impl SecurityNotificationSettingsService {
             .await
             .map_err(SecurityNotificationSettingsError::database("commit"))?;
         if !update.is_empty() {
-            self.stamp_pending_or_warn().await;
+            if let Err(error) = self.stamp_pending(LockWait::Wait).await {
+                warn!(
+                    event_keys = ?update.turned_on.iter().chain(&update.turned_off).collect::<Vec<_>>(),
+                    error = %error,
+                    "could not record when a security notification change took effect; events keep being notified until the next save, settings read or event check does"
+                );
+            }
         }
         Ok((update, recorded))
     }
@@ -312,14 +337,34 @@ impl SecurityNotificationSettingsService {
     /// after taking the lock is after each of those commits. An event recorded
     /// before a change therefore stays notified, and one recorded after the
     /// stamp is judged by it. Measured on the same clock as an event's
-    /// `recorded_at`.
-    async fn stamp_pending(&self) -> Result<u64, DbErr> {
+    /// `recorded_at`. With [`LockWait::SkipIfBusy`] it dates nothing and
+    /// returns `None` when a save holds the lock.
+    async fn stamp_pending(&self, wait: LockWait) -> Result<Option<u64>, DbErr> {
         let txn = self.db.begin().await?;
-        txn.execute(Statement::from_string(
-            DatabaseBackend::Postgres,
-            SETTINGS_LOCK_SQL,
-        ))
-        .await?;
+        match wait {
+            LockWait::Wait => {
+                txn.execute(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    SETTINGS_LOCK_SQL,
+                ))
+                .await?;
+            }
+            LockWait::SkipIfBusy => {
+                let locked = txn
+                    .query_one(Statement::from_string(
+                        DatabaseBackend::Postgres,
+                        SETTINGS_TRY_LOCK_SQL,
+                    ))
+                    .await?
+                    .map(|row| row.try_get::<bool>("", "locked"))
+                    .transpose()?
+                    .unwrap_or(false);
+                if !locked {
+                    txn.rollback().await?;
+                    return Ok(None);
+                }
+            }
+        }
         let committed = Utc::now();
         let stamped = security_notification_settings::Entity::update_many()
             .col_expr(
@@ -331,19 +376,32 @@ impl SecurityNotificationSettingsService {
             .await?
             .rows_affected;
         txn.commit().await?;
-        Ok(stamped)
+        Ok(Some(stamped))
     }
 
-    /// [`Self::stamp_pending`], best effort. Until a stamp succeeds a change
-    /// counts every event as recorded before it, so a notification turned off
-    /// keeps being sent rather than an event from before the change being
-    /// dropped; the next save, settings read or event check tries again.
-    async fn stamp_pending_or_warn(&self) {
-        if let Err(error) = self.stamp_pending().await {
-            warn!(
+    /// Date pending changes on the way through a read, best effort and
+    /// without waiting: skipped while a save holds the lock (that save dates
+    /// its change after its commit) and given up after
+    /// [`READER_STAMP_TIMEOUT`]. The caller has already decided what the
+    /// pending change means for it, so a skip or failure only leaves the
+    /// change for the next save, read or check; until it is dated, events
+    /// keep being notified rather than dropped.
+    async fn date_pending_on_the_way(&self) {
+        match tokio::time::timeout(READER_STAMP_TIMEOUT, self.stamp_pending(LockWait::SkipIfBusy))
+            .await
+        {
+            Ok(Ok(Some(_))) => {}
+            Ok(Ok(None)) => debug!(
+                "a security notification save holds the settings lock; it dates its change itself"
+            ),
+            Ok(Err(error)) => warn!(
                 error = %error,
                 "could not record when a security notification change took effect; events keep being notified until it is"
-            );
+            ),
+            Err(_) => warn!(
+                timeout_secs = READER_STAMP_TIMEOUT.as_secs(),
+                "dating a security notification change timed out; events keep being notified until it is"
+            ),
         }
     }
 }
@@ -661,6 +719,14 @@ mod tests {
             .unwrap());
     }
 
+    /// The answer to the settings lock a reader tries.
+    fn lock_free(free: bool) -> Vec<std::collections::BTreeMap<&'static str, sea_orm::Value>> {
+        vec![std::collections::BTreeMap::from([(
+            "locked",
+            sea_orm::Value::Bool(Some(free)),
+        )])]
+    }
+
     /// A reader that finds a change not dated yet dates it, under the
     /// settings lock, so the events after it are judged by that time.
     #[tokio::test]
@@ -669,16 +735,11 @@ mod tests {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![stored_row(rule.key, false, pending_change_at())]])
-                .append_exec_results([
-                    sea_orm::MockExecResult {
-                        last_insert_id: 0,
-                        rows_affected: 0,
-                    },
-                    sea_orm::MockExecResult {
-                        last_insert_id: 0,
-                        rows_affected: 1,
-                    },
-                ])
+                .append_query_results([lock_free(true)])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
                 .into_connection(),
         );
         let service = SecurityNotificationSettingsService::new(db.clone());
@@ -690,13 +751,42 @@ mod tests {
         let sql = statements(Arc::try_unwrap(db).unwrap().into_transaction_log());
         let lock = sql
             .iter()
-            .position(|sql| sql.contains("pg_advisory_xact_lock"))
+            .position(|sql| sql.contains("pg_try_advisory_xact_lock"))
             .unwrap_or_else(|| panic!("the stamp did not take the lock: {sql:?}"));
         let stamp = sql
             .iter()
             .position(|sql| sql.starts_with(r#"UPDATE "security_notification_settings""#))
             .unwrap_or_else(|| panic!("the change was not dated: {sql:?}"));
         assert!(lock < stamp, "{sql:?}");
+    }
+
+    /// An event check never waits behind a save holding the settings lock:
+    /// it notifies the event and leaves the dating to that save, so a stalled
+    /// save cannot use up the worker's delivery deadline.
+    #[tokio::test]
+    async fn a_check_does_not_wait_for_a_busy_settings_lock() {
+        let rule = security_event_rule("administrator_granted").unwrap();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![stored_row(rule.key, false, pending_change_at())]])
+                .append_query_results([lock_free(false)])
+                .into_connection(),
+        );
+        let service = SecurityNotificationSettingsService::new(db.clone());
+        assert!(service
+            .notifies_event_recorded_at(rule, Utc::now())
+            .await
+            .unwrap());
+        drop(service);
+        let sql = statements(Arc::try_unwrap(db).unwrap().into_transaction_log());
+        assert!(
+            !sql.iter().any(|sql| sql.contains("pg_advisory_xact_lock")),
+            "a check must not wait for the lock: {sql:?}"
+        );
+        assert!(
+            !sql.iter().any(|sql| sql.starts_with("UPDATE")),
+            "nothing is dated without the lock: {sql:?}"
+        );
     }
 
     /// The settings list shows a change not dated yet as made by the time of
@@ -839,6 +929,68 @@ mod tests {
             .unwrap();
         assert_eq!(back_on.turned_on, vec!["administrator_granted"]);
         assert!(service.is_enabled(granted).await.unwrap());
+        drop(service);
+        test.cleanup().await;
+    }
+
+    /// On a real database: while a save holds the settings lock, an event
+    /// check on a change not dated yet answers at once and leaves it marked;
+    /// once the lock is free, the next check dates it.
+    #[tokio::test]
+    async fn a_held_settings_lock_does_not_hold_up_an_event_check() {
+        let Some(mut test) = test_db().await else {
+            return;
+        };
+        let service = SecurityNotificationSettingsService::new(test.connection_arc());
+        let rule = security_event_rule("administrator_granted").unwrap();
+        security_notification_settings::Entity::insert(
+            security_notification_settings::ActiveModel {
+                event_key: Set(rule.key.to_string()),
+                enabled: Set(false),
+                updated_by: Set(None),
+                created_at: Set(Utc::now()),
+                updated_at: Set(pending_change_at()),
+            },
+        )
+        .exec(test.connection())
+        .await
+        .unwrap();
+        let stored_at = |test: &TestDatabase| {
+            let db = test.connection_arc();
+            async move {
+                security_notification_settings::Entity::find_by_id(rule.key)
+                    .one(db.as_ref())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .updated_at
+            }
+        };
+
+        let save = test.connection().begin().await.unwrap();
+        save.execute(Statement::from_string(
+            DatabaseBackend::Postgres,
+            SETTINGS_LOCK_SQL,
+        ))
+        .await
+        .unwrap();
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            service.notifies_event_recorded_at(rule, Utc::now()),
+        )
+        .await
+        .expect("the check does not wait for the save's lock")
+        .unwrap();
+        assert!(answer);
+        assert_eq!(stored_at(&test).await, pending_change_at());
+
+        save.rollback().await.unwrap();
+        assert!(service
+            .notifies_event_recorded_at(rule, Utc::now())
+            .await
+            .unwrap());
+        let dated = stored_at(&test).await;
+        assert!(dated <= Utc::now(), "{dated} was not dated");
         drop(service);
         test.cleanup().await;
     }
