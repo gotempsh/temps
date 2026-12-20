@@ -685,7 +685,9 @@ pub fn deployment_workload_spec(
         if !request.secrets.is_empty() {
             return Err(DeployerError::DeploymentFailed(format!(
                 "Container {} has {} secret file(s), which the microVM runtime cannot mount at \
-                 /run/secrets yet. Set this environment's workload_isolation back to process to \
+                 /run/secrets yet. Declared secrets and, when the environment's credential \
+                 delivery is file, its credentials become such files. Set this environment's \
+                 workload_isolation back to process, or its credential delivery to env, to \
                  deploy it",
                 request.container_name,
                 request.secrets.len()

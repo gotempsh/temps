@@ -23987,7 +23987,8 @@
       "CredentialDeliveryUnsupported": {
         "description": "Why `file` delivery cannot be selected for an environment.",
         "enum": [
-          "compose_stack"
+          "compose_stack",
+          "micro_vm"
         ],
         "type": "string"
       },

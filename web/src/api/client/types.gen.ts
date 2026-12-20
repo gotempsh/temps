@@ -11958,7 +11958,7 @@ export type CredentialDeliveryStatus = {
 /**
  * Why `file` delivery cannot be selected for an environment.
  */
-export type CredentialDeliveryUnsupported = 'compose_stack';
+export type CredentialDeliveryUnsupported = 'compose_stack' | 'micro_vm';
 
 /**
  * The credential is one stored secret. Formats differ only in how it is sent.

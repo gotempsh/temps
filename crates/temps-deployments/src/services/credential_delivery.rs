@@ -28,6 +28,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
+use temps_entities::environment_workload_isolation::{self, EnvironmentWorkloadIsolation};
 use temps_entities::preset::Preset;
 use temps_entities::{environments, projects};
 use temps_workload_env::{CredentialDelivery, Delivered, EnvError};
@@ -74,6 +75,9 @@ pub enum CredentialDeliveryUnsupported {
     /// A Docker Compose stack decides in its own compose file which variable
     /// reaches which service; Temps does not rewrite that.
     ComposeStack,
+    /// The environment's deployments run in microVMs, whose runtime cannot
+    /// mount `/run/secrets` yet.
+    MicroVm,
 }
 
 impl CredentialDeliveryUnsupported {
@@ -84,6 +88,11 @@ impl CredentialDeliveryUnsupported {
                  reaches which service, so Temps cannot move them into files. Mark the values \
                  as secrets instead: a secret is mounted as a file under /run/secrets in the \
                  services it is scoped to"
+            }
+            Self::MicroVm => {
+                "this environment's deployments run in microVMs (workload isolation micro_vm), \
+                 whose runtime cannot mount files under /run/secrets yet. Set its workload \
+                 isolation back to process to deliver credentials as files"
             }
         }
     }
@@ -143,16 +152,42 @@ pub enum CredentialDeliveryError {
     },
 }
 
-/// Why `file` cannot be selected for an environment of `project`, if so.
-pub fn file_unsupported(project: &projects::Model) -> Option<CredentialDeliveryUnsupported> {
-    (project.preset == Preset::DockerCompose).then_some(CredentialDeliveryUnsupported::ComposeStack)
+/// Why `file` cannot be selected for an environment of `project` whose
+/// deployments request `isolation`, if so.
+pub fn file_unsupported(
+    project: &projects::Model,
+    isolation: EnvironmentWorkloadIsolation,
+) -> Option<CredentialDeliveryUnsupported> {
+    if project.preset == Preset::DockerCompose {
+        return Some(CredentialDeliveryUnsupported::ComposeStack);
+    }
+    // Refused whatever the workload mode: only `enforce` honours the
+    // isolation today, but a later switch to `enforce` must not turn a
+    // stored `file` into deploys that fail.
+    (isolation == EnvironmentWorkloadIsolation::MicroVm)
+        .then_some(CredentialDeliveryUnsupported::MicroVm)
+}
+
+/// The isolation the environment's deployments request.
+async fn isolation_of<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    environment_id: i32,
+) -> Result<EnvironmentWorkloadIsolation, DbErr> {
+    Ok(
+        environment_workload_isolation::Entity::find_by_id(environment_id)
+            .one(db)
+            .await?
+            .map(|row| row.workload_isolation)
+            .unwrap_or_default(),
+    )
 }
 
 fn status_of(
     project: &projects::Model,
     environment: &environments::Model,
+    isolation: EnvironmentWorkloadIsolation,
 ) -> CredentialDeliveryStatus {
-    let unsupported = file_unsupported(project);
+    let unsupported = file_unsupported(project, isolation);
     CredentialDeliveryStatus {
         project_id: project.id,
         environment_id: environment.id,
@@ -207,7 +242,10 @@ impl EnvironmentCredentialDeliveryService {
                 project_id,
                 environment_id,
             })?;
-        Ok(status_of(&project, &environment))
+        let isolation = isolation_of(self.db.as_ref(), environment_id)
+            .await
+            .map_err(database("read the workload isolation for"))?;
+        Ok(status_of(&project, &environment, isolation))
     }
 
     /// Select `mode` for the environment. Returns the mode before and the
@@ -250,8 +288,11 @@ impl EnvironmentCredentialDeliveryService {
                 project_id,
                 environment_id,
             })?;
+        let isolation = isolation_of(&txn, environment_id)
+            .await
+            .map_err(database("read the workload isolation for"))?;
         if mode == EnvironmentCredentialDelivery::File {
-            if let Some(reason) = file_unsupported(&project) {
+            if let Some(reason) = file_unsupported(&project, isolation) {
                 return Err(CredentialDeliveryError::Unsupported {
                     project_id,
                     environment_id,
@@ -268,7 +309,7 @@ impl EnvironmentCredentialDeliveryService {
             active.update(&txn).await.map_err(database("store"))?
         };
         txn.commit().await.map_err(database("commit"))?;
-        Ok((previous, status_of(&project, &environment)))
+        Ok((previous, status_of(&project, &environment, isolation)))
     }
 }
 
@@ -561,6 +602,77 @@ mod tests {
             .set_mode(OTHER_PROJECT, ELSEWHERE, EnvironmentCredentialDelivery::Env)
             .await
             .expect("env is always available");
+    }
+
+    #[tokio::test]
+    async fn a_micro_vm_environment_refuses_file_and_says_why() {
+        let Some(f) = fixture().await else { return };
+        f.db.connection()
+            .execute_unprepared(&format!(
+                "UPDATE environments SET workload_isolation = 'micro_vm' WHERE id = {STAGING}"
+            ))
+            .await
+            .expect("run the environment in microVMs");
+        let service = service(&f);
+
+        let status = service.status(PROJECT, STAGING).await.expect("status");
+        assert!(!status.file_supported);
+        assert_eq!(
+            status.unsupported_reason_code,
+            Some(CredentialDeliveryUnsupported::MicroVm)
+        );
+        assert!(status
+            .unsupported_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("micro_vm")));
+
+        let error = service
+            .set_mode(PROJECT, STAGING, EnvironmentCredentialDelivery::File)
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(
+                error,
+                CredentialDeliveryError::Unsupported {
+                    project_id: PROJECT,
+                    environment_id: STAGING,
+                    reason: CredentialDeliveryUnsupported::MicroVm
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            stored_mode(&f, STAGING).await,
+            EnvironmentCredentialDelivery::Env,
+            "the refused write stored nothing"
+        );
+        // Its neighbour in the same project still runs as processes.
+        assert!(
+            service
+                .status(PROJECT, PRODUCTION)
+                .await
+                .expect("status")
+                .file_supported
+        );
+    }
+
+    #[test]
+    fn file_is_unsupported_for_a_compose_stack_or_a_micro_vm_environment() {
+        let mut project = crate::jobs::temps_yaml::test_support::uploaded_source_project(3);
+        project.preset = Preset::Dockerfile;
+        assert_eq!(
+            file_unsupported(&project, EnvironmentWorkloadIsolation::Process),
+            None
+        );
+        assert_eq!(
+            file_unsupported(&project, EnvironmentWorkloadIsolation::MicroVm),
+            Some(CredentialDeliveryUnsupported::MicroVm)
+        );
+        project.preset = Preset::DockerCompose;
+        assert_eq!(
+            file_unsupported(&project, EnvironmentWorkloadIsolation::Process),
+            Some(CredentialDeliveryUnsupported::ComposeStack)
+        );
     }
 
     #[tokio::test]
