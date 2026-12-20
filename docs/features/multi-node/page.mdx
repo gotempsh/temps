@@ -662,6 +662,14 @@ service runs on the machine that holds the database credentials and the
 installation key. It does not move the public proxy or the console off that
 machine; see [What each layout protects](#trust-boundaries).
 
+The profile stops anything new from being placed on this machine. It does not
+move or stop what already runs there: switching an existing server from
+`full` to `control-plane` leaves its application and managed-service
+containers running under its Docker daemon, which this profile no longer
+manages. Before relying on the separation, redeploy each environment so it is
+placed on a worker, move or delete its managed services, and stop what is
+left on the control plane's Docker daemon.
+
 ### What the control-plane profile turns off
 
 These plugins are not constructed at all — they hold no memory and start no
@@ -824,7 +832,7 @@ whole installation. What you can choose is how much else runs on that machine.
 | --- | --- | --- |
 | One server (the default) | Everything: the proxy, the console, builds, applications and managed databases | Nothing |
 | Workers joined, `--profile full` | The proxy, the console, and any build or application placed on the control plane | Applications and builds placed on workers |
-| Workers joined, `--profile control-plane` | The proxy and the console | Every application, build and managed service |
+| Workers joined, `--profile control-plane` | The proxy and the console, plus any container started before the switch until you move or stop it | Every application, build and managed service placed after it |
 
 **What a worker holds.** Its own credentials for talking to the control plane,
 and the decrypted variables and secrets of the workloads placed on it, which it
@@ -836,7 +844,10 @@ projects that never ran on it.
 **What the `control-plane` profile protects.** A flaw in an application, a
 build or a managed database can no longer reach the control plane's files or
 its Docker socket, because none of them run on that machine. The profile
-needs no Docker daemon, so the machine does not have to run one at all.
+needs no Docker daemon, so the machine does not have to run one at all. On a
+server that ran the `full` profile before, this holds only once the
+containers it started then are moved or stopped
+([see above](#control-plane-profile)).
 
 **What it does not protect.**
 

@@ -193,8 +193,10 @@ why Temps runs as a dedicated user. Colima, OrbStack, Rancher Desktop and
 rootless Docker use a different socket; see
 [Docker is not reachable](/docs/troubleshooting#startup). A control plane that
 runs no workloads itself (`temps serve --profile control-plane`) does not need
-Docker at all, and keeps applications and builds off the machine that holds
-the database credentials and the installation key; see
+Docker at all, and places no new application or build on the machine that
+holds the database credentials and the installation key. Containers a server
+started under the default profile keep running after the switch until you move
+or stop them; see
 [What each layout protects](/docs/multi-node#trust-boundaries).
 
 ### Docker address pools {{ anchor: true, id: 'docker-address-pools' }}

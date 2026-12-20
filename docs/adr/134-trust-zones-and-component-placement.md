@@ -46,7 +46,7 @@ code named in it.
 | Component | Holds today | Root on its machine obtains | Splits that exist today |
 |---|---|---|---|
 | **Public proxy** (`temps-proxy`; in `temps serve`, or the standalone `temps proxy`) | A full database connection, the installation key (`EncryptionService`), the auth secret (`CookieCrypto`), every certificate's private key once decrypted, and the Docker socket when on-demand wake is on (`crates/temps-cli/src/commands/proxy.rs`, `crates/temps-proxy/src/server.rs`) | Everything the console has: the database, and the key that decrypts it | ADR-017 runs it as its own process, with the same database URL and key files, so it separates restarts and not trust. A worker's public ingress and a dedicated edge serve routes with no database and no installation key (below) |
-| **Console and API** (`temps serve`, `--role=console`) | The database connection, the installation key, the auth secret, the cluster CA's key and every node's agent token (encrypted in the database), and in the `full` profile the Docker socket | The whole installation | The admin gate and the separate admin listener limit who can reach it. `--profile control-plane` removes the Docker socket and every workload from its machine |
+| **Console and API** (`temps serve`, `--role=console`) | The database connection, the installation key, the auth secret, the cluster CA's key and every node's agent token (encrypted in the database), and in the `full` profile the Docker socket | The whole installation | The admin gate and the separate admin listener limit who can reach it. `--profile control-plane` removes the Docker socket and places no new workload on its machine; containers started before a switch from `full` stay until moved or stopped |
 | **Workers** (`temps agent`) | The node's agent token and mTLS key, its WireGuard key, its ingress key, the Docker socket, and the decrypted variables and secrets of the workloads placed on it. No database credentials, no installation key (`crates/temps-cli/src/commands/agent.rs`) | The workloads on that node and their secrets; the node's identity towards the control plane's node API; published ports of other nodes over the mesh (ADR-080) | Separate machines by construction. `temps.sh/role=dedicated` keeps a node for the environments that pin it |
 | **Builders** | In the `full` profile a build runs on the control plane's Docker daemon, next to the key. On a worker it receives the source and the variables that are not secret; secrets, linked-service credentials and registry tokens are withheld (`docs/features/multi-node/page.mdx`, "Building from source") | On the control plane: the whole installation. On a worker: source code and non-secret build variables of every project built there, and the ability to alter the images it produces | `temps.sh/role=builder` nodes build and never host replicas. They are preferred, not required: with no builder of the right architecture online, the worker that will run the image builds it, and in the `full` profile the control plane does |
 | **Public ingest** (analytics events, session replay, performance, error envelopes, OTLP, log ingest, plus third-party callbacks) | Served by the console process through each plugin's `configure_public_routes`, so the same database connection and key as the administrative API | The whole installation | ADR-051's public-only listener (`--console-ingress-address`) guarantees a public request cannot reach an admin route. It is the same process |
@@ -331,9 +331,10 @@ it is mounted: a bounded channel drained by a batch writer, sent with
 `GET /platform/topology` (implemented with this ADR) reports which roles run on
 which machines: the control plane's roles, where it read the installation key
 from, what kind of address its database is at, which process takes public
-traffic, separate proxy processes and the machines they report from, and the
-workers counted by role. It states one fact above the others: whether
-applications and builds can run on the machine that holds the installation key.
+traffic, separate proxy processes and the host names they report (a host
+name is not taken as proof of the machine), and the workers counted by role.
+It states one fact above the others: whether applications and builds can run
+on the machine that holds the installation key.
 
 - The console shows it as one plain statement on the Worker Nodes page, with a
   link to the documented layouts. The CLI shows the same statement.
