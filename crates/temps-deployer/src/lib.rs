@@ -1999,6 +1999,8 @@ mod tests {
             "FROM REGISTRY.example.com:5000/team/base:1 AS build\nFROM build\n",
             "FROM node:22\nCOPY --from=registry.example.com:5000/tools /a /b\n",
             "ARG BASE=registry.example.com:5000/team/base\nFROM $BASE\n",
+            // A platform-dependent tag does not hide the registry.
+            "ARG BASE=registry.example.com:5000/team/base:${TARGETARCH}\nFROM ${BASE}\n",
             "# syntax=registry.example.com:5000/frontend:1\nFROM node:22\n",
         ] {
             assert_eq!(

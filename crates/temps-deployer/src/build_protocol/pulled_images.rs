@@ -183,7 +183,10 @@ fn is_stage(reference: &str, stage_names: &[Option<String>]) -> bool {
 /// What a variable reference finds.
 #[derive(Clone)]
 enum Lookup {
-    /// Set, possibly to the empty string.
+    /// Set, possibly to the empty string. Parts not known before the build
+    /// stand as [`UNKNOWN`] (`registry.example.com/app:${TARGETARCH}`), so a
+    /// reference built from it keeps its known registry; the value always
+    /// has at least one known character, so it is known to be non-empty.
     Set(String),
     /// Declared without a value, or not declared where that means unset.
     Unset,
@@ -249,8 +252,13 @@ impl Scope {
                 Lookup::Set(value.clone())
             } else if let Some(default) = default {
                 let lookup = |reference: &str| self.lookup(reference, global.is_some());
+                // An unknown part stays in the value, as it does inline in a
+                // `FROM`: only where it lands decides whether the registry
+                // is known. A value with nothing known in it may be empty.
                 match expand(default, escape, &lookup) {
-                    Some(value) if !value.contains(UNKNOWN) => Lookup::Set(value),
+                    Some(value) if value.is_empty() || value.chars().any(|c| c != UNKNOWN) => {
+                        Lookup::Set(value)
+                    }
                     _ => Lookup::Unknown,
                 }
             } else if let Some(inherited) = global.and_then(|global| global.0.get(name)) {
@@ -514,6 +522,47 @@ mod tests {
                 .collect::<BTreeSet<_>>(),
             set(&["registry.example.com", "node"])
         );
+    }
+
+    /// An `ARG` default with an unknown part keeps its known registry, as
+    /// the same reference written inline in the `FROM` does; only an unknown
+    /// host leaves it unresolved.
+    #[test]
+    fn an_arg_with_an_unknown_tag_keeps_its_registry() {
+        let hosts = |pulled: &PulledImages| {
+            pulled
+                .images
+                .iter()
+                .map(|image| image.split('/').next().unwrap_or_default().to_string())
+                .collect::<BTreeSet<_>>()
+        };
+        for dockerfile in [
+            "ARG BASE=registry.example.com/team/base:${TARGETARCH}\nFROM ${BASE}\n",
+            "ARG HOST=registry.example.com\nARG BASE=${HOST}/team/base:${TARGETARCH}\nFROM $BASE\n",
+            "FROM node\nARG IMG=registry.example.com/tools:${TARGETARCH}\nCOPY --from=$IMG /a /b\n",
+        ] {
+            let pulled = images(dockerfile, &[]);
+            assert_eq!(pulled.unresolved, 0, "{dockerfile}");
+            assert!(
+                hosts(&pulled).contains("registry.example.com"),
+                "{dockerfile}: {:?}",
+                pulled.images
+            );
+        }
+        for dockerfile in [
+            "ARG BASE=${TARGETARCH}.registry.example.com/team/base\nFROM ${BASE}\n",
+            "ARG BASE=${TARGETARCH}\nFROM ${BASE}/team/base\n",
+            // All unknown, so maybe empty: the fallback may or may not apply.
+            "ARG BASE=${TARGETARCH}\nFROM ${BASE:-registry.example.com/team/base}\n",
+        ] {
+            let pulled = images(dockerfile, &[]);
+            assert_eq!(pulled.unresolved, 1, "{dockerfile}");
+            assert!(
+                !hosts(&pulled).contains("registry.example.com"),
+                "{dockerfile}: {:?}",
+                pulled.images
+            );
+        }
     }
 
     /// A `FROM` inside a heredoc body is data, not a stage.
