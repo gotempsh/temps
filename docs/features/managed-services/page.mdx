@@ -791,10 +791,20 @@ sudo ufw allow in on br-0123456789ab from 172.20.0.0/16 to 172.20.0.1 proto tcp 
       MariaDB and MongoDB do not offer TLS yet
     - To encrypt and verify the server when TLS is **Available**, download the
       CA (**Download CA certificate**, or `temps services
-      get-managed-ca-certificate`) and add
-      `?sslmode=verify-full&sslrootcert=<ca-file>` to the URL; with
-      node-postgres, pass the CA as `ssl: { ca }`. `sslmode=require` encrypts
-      without checking the server's identity
+      get-managed-ca-certificate`) and pass the TLS options to the driver
+      rather than editing the URL, which for a cluster already has a query
+      string: `psycopg2.connect(url, sslmode='verify-full',
+      sslrootcert='/path/to/ca.pem')`, or `ssl: { ca }` with node-postgres.
+      `sslmode=require` encrypts without checking the server's identity
+    - Verification only succeeds for a host name the certificate lists: the
+      service's own names and, for a cluster, `<name>.temps.local` and each
+      data node's container name, host name and overlay address (the TLS card
+      shows them under **Names**). Verifying through a cluster's stable
+      endpoint, `temps-node.internal`, is not supported yet: its name is not
+      on the certificate, so `verify-full` fails on `POSTGRES_PRIMARY_URL` and
+      on the first host of `POSTGRES_URL` while apps get the endpoint. To
+      verify a cluster connection, connect to the data nodes by a listed name
+      and keep `target_session_attrs=read-write` so it lands on the primary
     - Asking for TLS from a standalone service whose TLS is **Off** fails the
       connection, because the server has none to offer. A cluster's data nodes
       always offer TLS, but with **Off** their certificate is self-signed, so
