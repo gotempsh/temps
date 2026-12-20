@@ -714,6 +714,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .down(&manager)
             .await
             .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&manager)
             .await
@@ -865,6 +866,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .down(&manager)
             .await
             .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&manager)
             .await
@@ -930,6 +932,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .down(&manager)
             .await
             .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&manager)
             .await
@@ -983,6 +986,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .down(&manager)
             .await
             .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&manager)
             .await
@@ -1038,6 +1042,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .down(&manager)
             .await
             .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&manager)
             .await
@@ -1084,6 +1089,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .down(&manager)
             .await
             .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&manager)
             .await
@@ -1137,6 +1143,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
         // Phase 2 references these tables, so it comes off first.
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration.down(&manager).await.unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
@@ -1213,6 +1220,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
         // Phase 2 references these tables, so it comes off first.
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration.down(&manager).await.unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
@@ -1252,6 +1260,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
         // Phase 2 references these tables, so it comes off first.
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration.down(&manager).await.unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
@@ -1321,6 +1330,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
         // Phase 2 references these tables, so it comes off first.
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration.down(&manager).await.unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
@@ -1387,6 +1397,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
         // Phase 2 references these tables, so it comes off first.
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration.down(&manager).await.unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
@@ -1477,6 +1488,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .down(&SchemaManager::new(db.as_ref()))
             .await
             .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&SchemaManager::new(db.as_ref())).await.unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&SchemaManager::new(db.as_ref()))
             .await
@@ -1530,6 +1542,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         // Phase 2 references these tables, so it comes off first.
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&SchemaManager::new(db.as_ref())).await.unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration.down(&SchemaManager::new(db.as_ref())).await.unwrap();
         Migration.down(&SchemaManager::new(db.as_ref())).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
@@ -1667,6 +1680,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .down(&SchemaManager::new(db.as_ref()))
             .await
             .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&SchemaManager::new(db.as_ref())).await.unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&SchemaManager::new(db.as_ref()))
             .await
@@ -1739,6 +1753,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .down(&manager)
             .await
             .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&manager)
             .await
@@ -1795,6 +1810,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .down(&manager)
             .await
             .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&manager)
             .await

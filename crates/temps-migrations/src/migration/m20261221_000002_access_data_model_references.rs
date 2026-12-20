@@ -874,6 +874,7 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
         Migration.down(&manager).await.unwrap();
         Foundation.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
@@ -940,6 +941,7 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
             }
 
             // Both downgrades work with the foreign keys added or not.
+            super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
             Migration.down(&manager).await.unwrap();
             Foundation.down(&manager).await.unwrap();
             assert!(strings(&db, &foreign_keys).await.is_empty(), "{round}");
@@ -966,6 +968,7 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
         Migration.down(&manager).await.unwrap();
         Foundation.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
@@ -1043,6 +1046,7 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
              WHERE n.nspname = current_schema() \
                AND p.proname IN ('access_service_record_revision', 'access_bundle_record_revision') \
              ORDER BY 1";
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
         Migration.down(&manager).await.unwrap();
         Foundation.down(&manager).await.unwrap();
         Foundation.up(&manager).await.unwrap();

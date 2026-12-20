@@ -2137,7 +2137,8 @@ async fn a_failed_resolution_does_not_keep_an_alarm_tracked_once_its_late_alarm_
 fn grant_row() -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
     std::collections::BTreeMap::from([
         ("grant_id", sea_orm::Value::from(grant_of_rule())),
-        ("sandbox_id", 42i32.into()),
+        ("consumer_id", Some("consumer_sandbox_42".to_owned()).into()),
+        ("sandbox_id", Some(42i32).into()),
         ("project_id", Some(7i32).into()),
         ("service_id", "svc_model".into()),
         ("service_name", Some("Model API".to_owned()).into()),
