@@ -1002,12 +1002,11 @@ async fn a_disable_saved_by_a_dropped_request_still_cuts_access() {
     assert_eq!(f.agent.gateway().live_sessions(), 1);
     // Hold the apply, so the request is still applying when it is dropped.
     let held = f.agent.proxy_apply.lock().await;
-    let request = f.agent.update_proxy_settings(PatchAgentProxySettings {
+    let mut request = Box::pin(f.agent.update_proxy_settings(PatchAgentProxySettings {
         enabled: Some(false),
         port: None,
         public_host: None,
-    });
-    tokio::pin!(request);
+    }));
     let deadline = std::time::Instant::now() + StdDuration::from_secs(10);
     while stored_proxy_enabled(&f).await {
         assert!(
