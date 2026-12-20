@@ -494,13 +494,21 @@ async fn a_restricted_environment_on_a_node_that_is_not_enforcing_says_so() {
         "{enforcement}"
     );
 
-    // A stopped container is not where the environment runs.
+    // A stopped container is not where the environment runs: it is then
+    // unplaced, so it is assessed against every node it could land on, and
+    // worker-1 still does not enforce.
     c.execute_unprepared("UPDATE deployment_containers SET status = 'stopped'")
         .await
         .expect("stop");
     let (_, policy) = send(state.clone(), admin(), "GET", &subject, None).await;
     assert_eq!(policy["enforcement"]["placed"], false, "{policy}");
-    assert_eq!(policy["enforcement"]["configured"], true, "{policy}");
+    assert_eq!(policy["enforcement"]["configured"], false, "{policy}");
+    assert!(
+        policy["enforcement"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("is not running yet") && r.contains("worker-1 (off)")),
+        "{policy}"
+    );
     // Running again, it is.
     c.execute_unprepared("UPDATE deployment_containers SET status = 'running'")
         .await
