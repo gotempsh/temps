@@ -787,3 +787,30 @@ test('a refetch of the same environment keeps a rate limiting change not saved y
     rateLimiting: { enabled: false, whitelistIps: [], blacklistIps: [] },
   })
 })
+
+test('an edited limit keeps an address another operator blocked meanwhile', async () => {
+  const { view, sent, save, show } = renderSecurity({
+    rateLimiting: { enabled: true, maxRequestsPerMinute: 10 },
+  })
+  fireEvent.change(view.getByLabelText('Max requests per minute'), {
+    target: { value: '3' },
+  })
+  // A refresh brings the address blocked elsewhere.
+  show(1, {
+    rateLimiting: {
+      enabled: true,
+      maxRequestsPerMinute: 10,
+      blacklistIps: ['198.51.100.7'],
+    },
+  })
+  save()
+  await waitFor(() => expect(sent).toHaveLength(1))
+  expect(sent[0].security).toEqual({
+    rateLimiting: {
+      enabled: true,
+      maxRequestsPerMinute: 3,
+      whitelistIps: [],
+      blacklistIps: ['198.51.100.7'],
+    },
+  })
+})

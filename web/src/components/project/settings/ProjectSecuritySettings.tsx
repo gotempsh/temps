@@ -34,13 +34,13 @@ import {
   TrafficCone,
 } from 'lucide-react'
 import { FeatureSwitchControl } from './FeatureSwitchControl'
+import { rebaseDraft, supersedes } from '@/lib/server-draft'
 import {
-  latestStored,
   securityToForm,
   securityToPayload,
   type SecurityFormValues,
 } from '@/lib/security-features'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 import { useForm, Controller, useWatch } from 'react-hook-form'
 import { toast } from 'sonner'
 import { useMutation } from '@tanstack/react-query'
@@ -97,22 +97,30 @@ export function ProjectSecuritySettings({
     getValues,
     setValue,
     reset,
-    formState: { isDirty, isSubmitting, defaultValues },
+    formState: { isDirty, isSubmitting },
   } = useForm<FormData>({
     defaultValues: projectToForm(project),
   })
 
-  // What the server holds, which a save builds on and a change is compared
-  // with: the last successful write's answer, whichever request made it,
-  // until a newer project arrives, so a second save made before that neither
-  // puts back what the first one changed nor skips undoing it. A refetch that
-  // started before the save finished brings an older one.
-  const [saved, setSaved] = useState<{
-    over: ProjectResponse
-    updated: ProjectResponse
-  }>()
-  const storedProject = latestStored(project, saved)
-  const storedSecurity = storedProject.deployment_config?.security
+  // The server's copy of the project, the newest that arrived, and the form
+  // values it gives, which are the form's defaults: what a save builds on and
+  // what a change is compared with.
+  const server = useRef({ source: project, baseline: projectToForm(project) })
+
+  /**
+   * Takes `source` as the server's copy. A field the form still has as in
+   * `reference` follows it; one changed since keeps the change, unsaved.
+   */
+  const takeServerCopy = useCallback(
+    (source: ProjectResponse, reference: FormData) => {
+      const fresh = projectToForm(source)
+      const edited = rebaseDraft(getValues(), reference, fresh)
+      server.current = { source, baseline: fresh }
+      reset(fresh)
+      reset(edited, { keepDefaultValues: true })
+    },
+    [getValues, reset]
+  )
 
   // `defaultValues` are only read on mount, but this component stays mounted
   // when the route switches between two projects' settings pages. Without
@@ -120,16 +128,22 @@ export function ProjectSecuritySettings({
   // Save would apply the old project's Shield mode / AI / vulnerability
   // scanning choices to the newly-selected project.
   //
-  // Keyed on the project *identity*, not its values: a plain refetch of the
-  // same project must not overwrite whatever the user is currently editing.
+  // A refetch of the same project replaces only what the user left alone,
+  // unless it is older than the copy the form already has.
   const syncedProjectId = useRef<number | undefined>(undefined)
   useEffect(() => {
-    if (project?.id === undefined || syncedProjectId.current === project.id) {
+    if (project?.id === undefined) return
+    if (syncedProjectId.current !== project.id) {
+      syncedProjectId.current = project.id
+      server.current = { source: project, baseline: projectToForm(project) }
+      reset(server.current.baseline)
       return
     }
-    syncedProjectId.current = project.id
-    reset(projectToForm(project))
-  }, [project, reset])
+    const { source, baseline } = server.current
+    if (project !== source && supersedes(project, source)) {
+      takeServerCopy(project, baseline)
+    }
+  }, [project, reset, takeServerCopy])
 
   const securityConfig = useWatch({ control, name: 'security' })
   const aiAlertSummariesEnabled = useWatch({
@@ -147,47 +161,60 @@ export function ProjectSecuritySettings({
 
   const onSubmit = async (data: FormData) => {
     if (!project?.id) return
+    const projectId = project.id
+    // Compared with the form's own baseline, which is what it shows as saved.
+    const { source, baseline } = server.current
+
+    // Changed project-level settings (Shield mode + AI opt-ins).
+    const projectSettings: {
+      shield_mode?: ShieldMode
+      ai_alert_summaries_enabled?: boolean
+      ai_api_traffic_summary_enabled?: boolean
+      vulnerability_scanning_enabled?: boolean
+    } = {}
+    if (data.shield_mode !== baseline.shield_mode) {
+      projectSettings.shield_mode = data.shield_mode
+    }
+    for (const field of [
+      'ai_alert_summaries_enabled',
+      'ai_api_traffic_summary_enabled',
+      'vulnerability_scanning_enabled',
+    ] as const) {
+      if ((data[field] ?? false) !== (baseline[field] ?? false)) {
+        projectSettings[field] = data[field]
+      }
+    }
+    const settingsFields = Object.keys(projectSettings) as Array<
+      keyof typeof projectSettings
+    >
+    // Left out unless the form changed it: saving anything else must not
+    // touch either feature.
+    const security = securityToPayload(
+      source.deployment_config?.security,
+      baseline.security,
+      data.security,
+      'service'
+    )
+
+    /**
+     * `answer` saved `sent` of `data`: a field still as sent takes the
+     * answer. Not when the page has moved on to another project meanwhile.
+     */
+    const saved = (answer: ProjectResponse, sent: Partial<FormData>) => {
+      if (syncedProjectId.current !== projectId) return
+      const current = server.current
+      takeServerCopy(
+        supersedes(answer, current.source) ? answer : current.source,
+        { ...current.baseline, ...sent }
+      )
+    }
 
     try {
-      // Collect changed project-level settings (Shield mode + AI opt-ins).
-      const projectSettings: {
-        shield_mode?: ShieldMode
-        ai_alert_summaries_enabled?: boolean
-        ai_api_traffic_summary_enabled?: boolean
-        vulnerability_scanning_enabled?: boolean
-      } = {}
-      if (data.shield_mode !== storedProject.shield_mode) {
-        projectSettings.shield_mode = data.shield_mode
-      }
-      if (
-        (data.ai_alert_summaries_enabled ?? false) !==
-        (storedProject.ai_alert_summaries_enabled ?? false)
-      ) {
-        projectSettings.ai_alert_summaries_enabled =
-          data.ai_alert_summaries_enabled
-      }
-      if (
-        (data.ai_api_traffic_summary_enabled ?? false) !==
-        (storedProject.ai_api_traffic_summary_enabled ?? false)
-      ) {
-        projectSettings.ai_api_traffic_summary_enabled =
-          data.ai_api_traffic_summary_enabled
-      }
-      if (
-        (data.vulnerability_scanning_enabled ?? false) !==
-        (storedProject.vulnerability_scanning_enabled ?? false)
-      ) {
-        projectSettings.vulnerability_scanning_enabled =
-          data.vulnerability_scanning_enabled
-      }
-      const settingsFields = Object.keys(projectSettings) as Array<
-        keyof typeof projectSettings
-      >
       if (settingsFields.length > 0) {
-        const settingsAnswer = await toast
+        const answer = await toast
           .promise(
             updateProjectSettings.mutateAsync({
-              path: { project_id: project.id },
+              path: { project_id: projectId },
               body: projectSettings,
             }),
             {
@@ -196,28 +223,14 @@ export function ProjectSecuritySettings({
             }
           )
           .unwrap()
-        // Saved even if the security configuration fails next: these fields
-        // now start from what was sent, so undoing one is a change to save.
-        if (syncedProjectId.current === project.id) {
-          setSaved({ over: project, updated: settingsAnswer })
-          keepSaved(settingsFields, data)
-        }
+        // Saved even if the security configuration fails next.
+        saved(answer, projectSettings)
       }
-
-      // Left out unless the form changed it: saving anything else must not
-      // touch either feature.
-      const security = securityToPayload(
-        storedSecurity,
-        (defaultValues as FormData).security,
-        data.security,
-        'service'
-      )
-      let answer: ProjectResponse | undefined
       if (security) {
-        answer = await toast
+        const answer = await toast
           .promise(
             updateDeploymentConfig.mutateAsync({
-              path: { project_id: project.id },
+              path: { project_id: projectId },
               body: { security },
             }),
             {
@@ -226,42 +239,15 @@ export function ProjectSecuritySettings({
             }
           )
           .unwrap()
-      }
-
-      // What was just saved is the new baseline: Save goes back to disabled.
-      // Not when the page has moved on to another project meanwhile.
-      if (syncedProjectId.current === project.id) {
-        if (answer) setSaved({ over: project, updated: answer })
-        const edited = getValues()
-        reset(data)
-        // Keep what was changed while the save was on its way.
-        if (JSON.stringify(edited) !== JSON.stringify(data)) {
-          reset(edited, { keepDefaultValues: true })
-        }
+        saved(answer, { security: data.security })
       }
     } catch (error) {
       // The mutations' `meta.errorTitle` already told the user. The form keeps
-      // the change as unsaved, so it can be saved again.
+      // what was not saved as unsaved, so it can be saved again.
       console.error('Failed to update settings:', error)
     } finally {
       refetch()
     }
-  }
-
-  /**
-   * `fields` were saved as `data` holds them: that is their new baseline,
-   * while every other field keeps its own. The switches are set with
-   * `setValue` rather than registered, which `resetField` ignores.
-   */
-  function keepSaved(fields: Array<keyof FormData>, data: FormData) {
-    const edited = getValues()
-    const baseline = { ...(defaultValues as FormData) }
-    for (const field of fields)
-      Object.assign(baseline, { [field]: data[field] })
-    reset(baseline)
-    // What is shown stays, including a change made while the save was on its
-    // way, and is compared with the new baseline.
-    reset(edited, { keepDefaultValues: true })
   }
 
   const handleAddWhitelistIp = () => {

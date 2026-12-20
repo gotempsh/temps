@@ -369,6 +369,46 @@ test('a setting saved before the security configuration failed is its baseline',
   expect(sent[1]).toEqual({ vulnerability_scanning_enabled: false })
 })
 
+test("a save's answer shows a Shield mode set elsewhere, and a later save keeps it", async () => {
+  const settingsSent: unknown[] = []
+  let stored = { ...project, shield_mode: 'attack' } as ProjectResponse
+  mockApi({
+    'POST /projects/7/settings': async (request) => {
+      const body = await request.json()
+      settingsSent.push(body)
+      stored = { ...stored, ...body }
+      return jsonResponse(stored)
+    },
+    'PATCH /projects/7/deployment-config': async (request) => {
+      const { security } = await request.json()
+      stored = {
+        ...stored,
+        deployment_config: { security },
+      } as ProjectResponse
+      return jsonResponse(stored)
+    },
+  })
+  // The page shows Log; another operator has since set Attack.
+  const view = renderSettings()
+  const shield = () =>
+    view
+      .getByRole('radiogroup', { name: 'Shield mode' })
+      .querySelector('[data-state="checked"]')
+      ?.getAttribute('value')
+  expect(shield()).toBe('log')
+
+  choose(view, HEADERS, 'On')
+  clickSave(view)
+  // The answer holds Attack, and the page left Shield alone: it follows.
+  await waitFor(() => expect(shield()).toBe('attack'))
+  expect(settingsSent).toHaveLength(0)
+
+  fireEvent.click(view.getByRole('switch', { name: SCANNING }))
+  clickSave(view)
+  await waitFor(() => expect(settingsSent).toHaveLength(1))
+  expect(settingsSent[0]).toEqual({ vulnerability_scanning_enabled: true })
+})
+
 test('switching to another project shows its own switches', () => {
   const view = renderSettings(
     withSecurity({

@@ -19,6 +19,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { ErrorAlert } from '@/components/utils/ErrorAlert'
 import { useSettings } from '@/hooks/useSettings'
 import { queryKeyPrefix } from '@/lib/refresh'
+import { supersedes } from '@/lib/server-draft'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Globe, Loader2, Trash2 } from 'lucide-react'
 import { useState } from 'react'
@@ -270,11 +271,26 @@ export function EnvironmentDetail({
   // The query above never refetches (it starts from the caller's
   // environment), so a card that saves stores what the server answered under
   // its own key: the page, and a card mounted again later, then show the
-  // saved value instead of the one from before.
-  const storeSavedEnvironment = (updated: EnvironmentResponse) => {
-    queryClient.setQueryData(
+  // saved value instead of the one from before. Two cards save the same
+  // record, and their answers can arrive in either order: one older than the
+  // cached copy is not stored. Container exec is the exec card's alone: its
+  // answer sets it even when older, which another card's answer never does,
+  // since that may have been read before the switch.
+  const storeSavedEnvironment = (
+    updated: EnvironmentResponse,
+    ownsContainerExec: boolean
+  ) => {
+    queryClient.setQueryData<EnvironmentResponse>(
       getEnvironmentQueryKey({ path: environmentPath }),
-      updated
+      (cached) => {
+        if (!cached) return updated
+        const newest = supersedes(updated, cached) ? updated : cached
+        return withContainerExec(
+          newest,
+          (ownsContainerExec ? updated : cached).deployment_config
+            ?.containerExecEnabled
+        )
+      }
     )
     queryClient.invalidateQueries({
       queryKey: queryKeyPrefix(getEnvironmentsQueryKey, {
@@ -294,7 +310,7 @@ export function EnvironmentDetail({
       <EnvironmentConfigurationCard
         project={project}
         environment={environment}
-        onUpdate={storeSavedEnvironment}
+        onUpdate={(updated) => storeSavedEnvironment(updated, false)}
       />
 
       <ProjectIpAccessCard
@@ -334,7 +350,7 @@ export function EnvironmentDetail({
         key={`container-exec:${environment.id}`}
         projectId={project.id}
         environment={environment}
-        onUpdate={storeSavedEnvironment}
+        onUpdate={(updated) => storeSavedEnvironment(updated, true)}
       />
 
       <EnvironmentVolumesCard
@@ -405,4 +421,19 @@ export function EnvironmentDetail({
       </SettingsSection>
     </div>
   )
+}
+
+/** `environment`, with container exec set to `containerExecEnabled`. */
+function withContainerExec(
+  environment: EnvironmentResponse,
+  containerExecEnabled: boolean | undefined
+): EnvironmentResponse {
+  if (!environment.deployment_config) return environment
+  return {
+    ...environment,
+    deployment_config: {
+      ...environment.deployment_config,
+      containerExecEnabled,
+    },
+  }
 }
