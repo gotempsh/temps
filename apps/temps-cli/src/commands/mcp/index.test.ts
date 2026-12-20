@@ -342,6 +342,7 @@ describe('the key an install replaces or leaves behind', () => {
           api_key: 'tk_new_secret',
           name: options.body.name,
           key_prefix: 'tk_new',
+          expires_at: '2027-03-20T12:00:00Z',
         },
         error: undefined,
       })) as never),
@@ -574,6 +575,17 @@ describe('the key an install replaces or leaves behind', () => {
   })
 
   const ALREADY = { success: true, alreadyInstalled: true }
+
+  test('the minted key expiry, and how to renew it, is told only when that key is installed', async () => {
+    const fresh = await add({})
+    expect(fresh.printed).toContain('Its API key expires on')
+    expect(fresh.printed).toContain('temps mcp remove cursor, then temps mcp add cursor')
+    // The entry in place kept its own key and the minted one was deleted:
+    // the minted key's date is not that key's.
+    const kept = await add({ before: 'tk_old_secret', result: ALREADY })
+    expect(kept.deleted).toEqual([50])
+    expect(kept.printed).not.toContain('expires on')
+  })
 
   test('an entry already in place whose key still works is kept, and nothing is said of its key', async () => {
     const { checked, removals, printed, exitCode } = await add({ before: 'tk_old_secret', result: ALREADY })

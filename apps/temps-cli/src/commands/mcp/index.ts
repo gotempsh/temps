@@ -549,6 +549,8 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
   // with it, so a failed or retried install leaves no unused credential.
   let mintedKeyId: number | undefined
   let mintedKeyNameUsed = ''
+  // When the minted key stops working: the server's default lifetime.
+  let mintedKeyExpiresAt: string | null = null
   if (!apiKey) {
     // -y always mints a key for the app, as the prompt's default does: a
     // reader key without --write, which must not install this login's
@@ -587,10 +589,7 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
       mintedKeyNameUsed = created.name
       newline()
       success(`Created API key "${created.name}" (${created.key_prefix}...)`)
-      if (created.expires_at) {
-        // The server's default lifetime: the app stops connecting after it.
-        info(`It expires on ${new Date(created.expires_at).toLocaleDateString()}; run this command again to renew it`)
-      }
+      mintedKeyExpiresAt = created.expires_at ?? null
     } else {
       // authenticatedApiKey (from ensureMcpAuth, above) is already bound to
       // target.url -- never requireAuth()'s ambient resolution, which
@@ -688,6 +687,9 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
     mintedKey = false
   } else {
     success(`${adapter.label} configured.`)
+    // Only now is the minted key the one the app sends.
+    const expiry = mintedKey ? mintedKeyExpiryNotice(adapter.id, mintedKeyExpiresAt) : null
+    if (expiry) info(expiry)
     const origin = originOf(mcpBaseUrl)
     // The login this command works with, for keys on this same instance.
     const current: Login = { url: target.url, apiKey: target.apiKey ?? authenticatedApiKey, origin }
@@ -787,6 +789,19 @@ function sentKey(adapter: McpClientAdapter, installed: string | undefined, entry
  * replaced with one that sends the key asked for now. A key that works, or
  * that cannot be checked, is left alone; the latter is said.
  */
+/**
+ * What to say about a minted key's expiry once the app is configured with
+ * it: when it stops working, and how to renew it before then. Running
+ * `mcp add` again keeps a key the server still accepts, so renewing is a
+ * remove and an add.
+ */
+export function mintedKeyExpiryNotice(clientId: string, expiresAt: string | null): string | null {
+  if (!expiresAt) return null
+  const day = new Date(expiresAt)
+  if (Number.isNaN(day.getTime())) return null
+  return `Its API key expires on ${day.toLocaleDateString()}. To renew it, run temps mcp remove ${clientId}, then temps mcp add ${clientId}`
+}
+
 async function replaceRejectedKey(
   adapter: McpClientAdapter,
   entry: McpServerEntry,
