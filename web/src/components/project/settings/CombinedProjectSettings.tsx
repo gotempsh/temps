@@ -13,6 +13,7 @@ import {
   Plug,
   Rocket,
   Settings2,
+  Vault,
   Webhook,
   Workflow,
 } from 'lucide-react'
@@ -262,7 +263,7 @@ export function CombinedProjectSettings({
           title: 'Vaults',
           description:
             'Shared services that sandboxes and AI chats in this service can request access to.',
-          icon: LockKeyhole,
+          icon: Vault,
           content: <ProjectVaultAccess projectId={project.id} />,
           fullWidth: true,
         },

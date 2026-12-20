@@ -37,7 +37,6 @@ import {
   History,
   LayoutGrid,
   ListChecks,
-  LockKeyhole,
   Mail,
   MessageSquare,
   Network,
@@ -51,6 +50,7 @@ import {
   Bot,
   ToggleRight,
   Truck,
+  Vault,
   Waypoints,
   Workflow,
   type LucideIcon,
@@ -377,7 +377,7 @@ export const SETTINGS_AREA_GROUPS: { label: string; areas: ServerNavArea[] }[] =
         {
           id: 'vault',
           title: 'Vault',
-          icon: LockKeyhole,
+          icon: Vault,
           url: '/vault',
           description:
             'Credentials agents and sandboxes may use, and for how long.',
