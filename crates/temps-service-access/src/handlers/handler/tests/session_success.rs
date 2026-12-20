@@ -463,7 +463,7 @@ async fn session_route(projectless: bool, removal: &str) {
         "unlink durably schedules worker reconciliation"
     );
     for id in stored.grant_ids {
-        let grant = temps_entities::sandbox_service_grants::Entity::find_by_id(id)
+        let grant = temps_entities::access_grants::Entity::find_by_id(id)
             .one(db.as_ref())
             .await
             .unwrap();

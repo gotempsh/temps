@@ -18,6 +18,18 @@ pub enum LogAggregatorError {
     #[error("Log WAL recovery is incomplete: generation '{path}' is still in the WAL directory after a recovery pass that neither replayed nor deferred it; log collection and purge stay paused until the next pass handles it")]
     WalRecoveryIncomplete { path: String },
 
+    /// `outcome` says what became of the sources and the merged chunk, as
+    /// far as the database could tell.
+    #[error(
+        "Lost the compaction lock of container '{container_id}' before retiring the sources of \
+         merged log chunk {seq}: {outcome}"
+    )]
+    CompactionLockLost {
+        container_id: String,
+        seq: i64,
+        outcome: &'static str,
+    },
+
     #[error("Timed out waiting to {operation} for {target}; in-flight I/O continues safely")]
     OperationTimedOut {
         operation: &'static str,
@@ -240,6 +252,7 @@ impl LogAggregatorError {
                 RetryClass::RepairRequired
             }
             Self::OperationTimedOut { .. }
+            | Self::CompactionLockLost { .. }
             | Self::ChunkWriteFailed { .. }
             | Self::ChunkReadFailed { .. }
             | Self::ChunkDeleteFailed { .. }

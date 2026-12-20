@@ -123,6 +123,7 @@ pub struct PolicyPlanner {
     github: Arc<dyn crate::github::GithubCredentialResolver>,
     // Optional by the ProjectAccessChecker contract; OSS may have no checker.
     checker: Arc<ProjectAccessBinding>,
+    foundation_copy: crate::foundation_copy::FoundationCopy,
 }
 impl PolicyPlanner {
     pub fn new(
@@ -136,6 +137,7 @@ impl PolicyPlanner {
             encryption,
             checker: Arc::new(ProjectAccessBinding(OnceLock::from(checker))),
             github,
+            foundation_copy: Default::default(),
         }
     }
 

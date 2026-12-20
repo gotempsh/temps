@@ -2014,19 +2014,7 @@ impl TempsPlugin for OtelPlugin {
 
             // ── Background Tasks ────────────────────────────────────
 
-            // 1. Retention cleanup task
-            //
-            // `apply_retention` is now a no-op — the OTel hypertables have
-            // a native `add_retention_policy(..., INTERVAL '90 days')`
-            // registered in `m20260225_000001_create_otel_tables`, which
-            // Timescale enforces via `drop_chunks` (atomic, chunk-aware,
-            // race-free). We keep the loop here so any future per-project
-            // retention logic has a hook, but it does no DB work today.
-            //
-            // We also skip the first `tick()` because `tokio::interval`
-            // fires immediately on creation, which would race with anything
-            // else still finishing during startup. Future hooks should
-            // wait one full interval before their first run.
+            // 1. Retention: the hypertables expire through their TimescaleDB policies; this hourly pass sweeps otel_trace_summaries on the otel_spans window, after skipping the immediate first tick.
             let retention_storage = storage.clone();
             let retention_interval = config.retention_check_interval_secs;
             tokio::spawn(async move {
@@ -2650,9 +2638,7 @@ fn read_clickhouse_otel_config_from_env() -> Option<ClickHouseOtelConfig> {
     Some(ClickHouseOtelConfig::new(url, database, user, password))
 }
 
-/// Run the storage's retention hook with `project_id = 0` (a global sweep).
-/// Expiry itself is done by the stores: TimescaleDB retention policies and the
-/// ClickHouse per-row TTL, both driven by `observability_retention`.
+/// Run the storage's retention hook with `project_id = 0`: hypertables expire by their policies and ClickHouse TTL, trace summaries by this sweep.
 async fn apply_retention_all(
     storage: &Arc<dyn crate::storage::OtelStorage>,
 ) -> Result<(), crate::error::OtelError> {

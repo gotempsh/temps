@@ -67,15 +67,30 @@ fn test_metadata() -> RequestMetadata {
 }
 
 fn state(db: MockDatabase, audit: Arc<Audit>) -> Arc<AccessAppState> {
-    state_with_db(Arc::new(db.into_connection()), audit)
+    // A mock database answers only the queries a test lists, so it starts
+    // with the foundation copy known to be complete.
+    state_for(Arc::new(db.into_connection()), audit, true)
 }
 fn state_with_db(db: Arc<sea_orm::DatabaseConnection>, audit: Arc<Audit>) -> Arc<AccessAppState> {
+    state_for(db, audit, false)
+}
+fn state_for(
+    db: Arc<sea_orm::DatabaseConnection>,
+    audit: Arc<Audit>,
+    copied: bool,
+) -> Arc<AccessAppState> {
     let encryption = Arc::new(temps_core::EncryptionService::new(&"ab".repeat(32)).unwrap());
-    let service = Arc::new(ServiceAccessService::new(
+    let db_for_log = db.clone();
+    let service = ServiceAccessService::new(
         db.clone(),
         encryption.clone(),
         Arc::new(UnavailableTokenlessBroker),
-    ));
+    );
+    let service = Arc::new(if copied {
+        service.assume_foundation_copied()
+    } else {
+        service
+    });
     let coordinator = Arc::new(crate::coordinator::ServiceAccessCoordinator::new(
         db,
         encryption,
@@ -89,6 +104,7 @@ fn state_with_db(db: Arc<sea_orm::DatabaseConnection>, audit: Arc<Audit>) -> Arc
     ));
     Arc::new(AccessAppState {
         coordinator,
+        access_log: Arc::new(crate::access_log::AccessLogService::new(db_for_log)),
         service,
         audit_service: audit,
         project_access_checker: None,
@@ -198,6 +214,7 @@ fn routes() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         ("DELETE", "/access-vaults/vault_test/links/link_test", ""),
         ("DELETE", "/access-vaults/vault_test", ""),
+        ("GET", "/vault-access-events", ""),
         (
             "DELETE",
             "/access-vaults/vault_test/bundles/bundle_test",
@@ -371,7 +388,7 @@ async fn problem_mapping_never_leaks_database_sources() {
 async fn create_returns_masked_service_and_audits_only_metadata() {
     use std::collections::BTreeMap;
     let now = chrono::Utc::now();
-    let model = temps_entities::sandbox_access_services::Model {
+    let model = temps_entities::access_services::Model {
         retired_at: None,
         id: "svc_test".into(),
         project_id: Some(7),
@@ -417,9 +434,7 @@ async fn create_returns_masked_service_and_audits_only_metadata() {
 }
 
 use chrono::{Duration, Utc};
-use temps_entities::{
-    sandbox_access_services as services, sandbox_service_grants as grants, sandboxes,
-};
+use temps_entities::{access_grants as grants, access_services as services, sandboxes};
 
 fn policy() -> SandboxAccessPolicy {
     SandboxAccessPolicy {
@@ -461,6 +476,7 @@ fn grant() -> grants::Model {
         created_at: now,
         expires_at: now + Duration::seconds(60),
         revoked_at: None,
+        access_consumer_id: Some("consumer_sandbox_42".into()),
     }
 }
 fn sandbox() -> sandboxes::Model {
@@ -497,6 +513,20 @@ async fn management_routes_return_typed_success_and_audit_each_write() {
     use std::collections::BTreeMap;
     let project = || BTreeMap::from([("id".to_string(), sea_orm::Value::Int(Some(7)))]);
     let count = || BTreeMap::from([("num_items".to_string(), sea_orm::Value::BigInt(Some(1)))]);
+    let revision = || {
+        BTreeMap::from([
+            ("service_id".to_string(), sea_orm::Value::from("svc_test")),
+            ("revision".to_string(), sea_orm::Value::from(1_i32)),
+            ("policy".to_string(), sea_orm::Value::from(row().policy)),
+        ])
+    };
+    let consumer = || temps_entities::access_consumers::Model {
+        id: "consumer_sandbox_42".into(),
+        kind: "sandbox".into(),
+        sandbox_id: Some(42),
+        api_key_id: None,
+        created_at: Utc::now(),
+    };
     let mut updated = row();
     updated.version = 2;
     let mut revoked = grant();
@@ -530,6 +560,7 @@ async fn management_routes_return_typed_success_and_audit_each_write() {
                 .append_query_results([vec![sandbox()]])
                 .append_query_results([vec![count()]])
                 .append_query_results([vec![(grant(), row())]])
+                .append_query_results([vec![revision()]])
                 .append_query_results([Vec::<BTreeMap<String, sea_orm::Value>>::new()]),
             200,
             false,
@@ -539,6 +570,7 @@ async fn management_routes_return_typed_success_and_audit_each_write() {
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![row()]])
                 .append_query_results([vec![sandbox()]])
+                .append_query_results([vec![consumer()]])
                 .append_query_results([vec![grant()]]),
             201,
             true,
@@ -549,7 +581,8 @@ async fn management_routes_return_typed_success_and_audit_each_write() {
                 .append_query_results([vec![sandbox()]])
                 .append_query_results([vec![grant()]])
                 .append_query_results([vec![row()]])
-                .append_query_results([vec![revoked]]),
+                .append_query_results([vec![revoked]])
+                .append_query_results([vec![revision()]]),
             200,
             true,
         ),
@@ -579,6 +612,49 @@ async fn management_routes_return_typed_success_and_audit_each_write() {
         }
         assert_eq!(audit.0.lock().unwrap().len(), usize::from(writes));
     }
+}
+
+/// A revocation commits before its policy is decoded for the response, so a
+/// grant whose recorded and copied policies are both unreadable is still
+/// audited, and its error is answered as Problem Details.
+#[tokio::test]
+async fn a_committed_revoke_is_audited_even_when_its_policy_is_unreadable() {
+    use std::collections::BTreeMap;
+    let malformed = serde_json::json!({ "origin": 7 });
+    let mut stored = grant();
+    stored.policy_snapshot = malformed.clone();
+    let mut revoked = stored.clone();
+    revoked.version = 2;
+    revoked.revoked_at = Some(Utc::now());
+    let revision = BTreeMap::from([
+        ("service_id".to_string(), sea_orm::Value::from("svc_test")),
+        ("revision".to_string(), sea_orm::Value::from(1_i32)),
+        ("policy".to_string(), sea_orm::Value::from(malformed)),
+    ]);
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![sandbox()]])
+        .append_query_results([vec![stored]])
+        .append_query_results([vec![row()]])
+        .append_query_results([vec![revoked]])
+        .append_query_results([vec![revision]]);
+    let audit = Arc::new(Audit::default());
+    let (method, path, body) = routes()[6];
+    let response = send(
+        method,
+        path,
+        body,
+        Some(AuthContext::new_session(test_user(), Role::Admin)),
+        state(db, audit.clone()),
+    )
+    .await;
+    assert_eq!(response.status().as_u16(), 500, "{method} {path}");
+    let logged = audit.0.lock().unwrap().clone();
+    assert_eq!(logged.len(), 1, "the committed revocation is audited");
+    assert!(
+        logged[0].contains("SANDBOX_SERVICE_GRANT_REVOKED"),
+        "{logged:?}"
+    );
+    assert!(logged[0].contains("grant_test"), "{logged:?}");
 }
 
 struct ProjectPermissions {
@@ -945,7 +1021,7 @@ async fn postgres_approval_route_is_fresh_scoped_idempotent_and_audited() {
         }
     }
     assert_eq!(
-        temps_entities::sandbox_service_grants::Entity::find()
+        temps_entities::access_grants::Entity::find()
             .count(db.as_ref())
             .await
             .unwrap(),
@@ -1530,4 +1606,139 @@ async fn service_catalog_returns_sdk_entries_without_credentials() {
         .iter()
         .any(|row| row["id"] == "deepseek" && row["supported"] == true));
     assert!(!body.to_string().contains("credential_encrypted"));
+}
+
+#[tokio::test]
+async fn vault_access_log_is_admin_only() {
+    for role in [Role::User, Role::Reader, Role::PlatformAdmin] {
+        let response = send(
+            "GET",
+            "/vault-access-events",
+            "",
+            Some(AuthContext::new_session(test_user(), role.clone())),
+            state(
+                MockDatabase::new(DatabaseBackend::Postgres),
+                Arc::new(Audit::default()),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{role:?}");
+        let body = to_bytes(response.into_body(), 8192).await.unwrap();
+        let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(problem["detail"]
+            .as_str()
+            .unwrap()
+            .contains("instance administrator"));
+    }
+}
+
+#[tokio::test]
+async fn vault_access_log_lists_events_for_admins() {
+    use std::collections::BTreeMap;
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-17T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let text = |value: &str| sea_orm::Value::String(Some(Box::new(value.to_owned())));
+    let row = BTreeMap::from([
+        (
+            "event_id".to_owned(),
+            text("6f9c0a4e-1b2d-4c3e-8f7a-5b6c7d8e9f01"),
+        ),
+        (
+            "at".to_owned(),
+            sea_orm::Value::ChronoDateTimeUtc(Some(Box::new(at))),
+        ),
+        ("action".to_owned(), text("proxy.response")),
+        ("outcome".to_owned(), text("success")),
+        ("consumer_id".to_owned(), text("consumer_sandbox_42")),
+        ("project_id".to_owned(), sea_orm::Value::Int(Some(7))),
+        ("sandbox_public_id".to_owned(), text("sbx_test")),
+        ("sandbox_name".to_owned(), text("Test sandbox")),
+        ("session_id".to_owned(), text("session_test")),
+        ("grant_id".to_owned(), text("grant_test")),
+        ("service_id".to_owned(), text("svc_test")),
+        ("service_name".to_owned(), text("API")),
+        ("vault_id".to_owned(), text("vault_test")),
+        ("vault_name".to_owned(), text("Vault")),
+        ("method".to_owned(), text("GET")),
+        ("host".to_owned(), text("api.example.com:443")),
+        ("path".to_owned(), text("/v1/models")),
+        ("status".to_owned(), sea_orm::Value::SmallInt(Some(200))),
+        ("duration_ms".to_owned(), sea_orm::Value::BigInt(Some(12))),
+        (
+            "detail".to_owned(),
+            sea_orm::Value::Json(Some(Box::new(serde_json::json!({"request_id": "req-1"})))),
+        ),
+    ]);
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![BTreeMap::from([(
+            "total".to_owned(),
+            sea_orm::Value::BigInt(Some(1)),
+        )])]])
+        .append_query_results([vec![row]]);
+    let response = send(
+        "GET",
+        "/vault-access-events?vault_id=vault_test&outcome=success",
+        "",
+        Some(AuthContext::new_session(test_user(), Role::Admin)),
+        state(db, Arc::new(Audit::default())),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(body["total"], 1);
+    assert_eq!(
+        (body["page"].clone(), body["page_size"].clone()),
+        (1.into(), 20.into())
+    );
+    let item = &body["items"][0];
+    assert_eq!(item["at"], "2026-12-17T10:00:00Z");
+    assert_eq!(item["sandbox_id"], "sbx_test");
+    assert_eq!(item["vault_name"], "Vault");
+    assert_eq!(item["status"], 200);
+    assert_eq!(item["detail"]["request_id"], "req-1");
+}
+
+#[tokio::test]
+async fn vault_access_log_rejects_bad_filters_as_problem_details() {
+    let response = send(
+        "GET",
+        "/vault-access-events?outcome=maybe",
+        "",
+        Some(AuthContext::new_session(test_user(), Role::Admin)),
+        state(
+            MockDatabase::new(DatabaseBackend::Postgres),
+            Arc::new(Audit::default()),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(response.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .contains("application/problem+json"));
+    let problem: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+    assert_eq!(problem["title"], "Invalid access log filter");
+    assert!(problem["detail"].as_str().unwrap().contains("outcome"));
+}
+
+#[tokio::test]
+async fn vault_access_log_storage_failures_do_not_leak_driver_text() {
+    let problem: Problem = crate::access_log::AccessLogError::List {
+        filter: "vault vault_test".into(),
+        source: sea_orm::DbErr::Custom("secret-driver-payload".into()),
+    }
+    .into();
+    assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+    let encoded = String::from_utf8(
+        to_bytes(problem.into_response().into_body(), 8192)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(encoded.contains("vault vault_test"));
+    assert!(!encoded.contains("secret-driver-payload"));
 }
