@@ -391,18 +391,20 @@ impl DockerRuntime {
     /// by inspecting the image's `Config.User`. Used to `chown` the
     /// bind-mounted secrets directory so the app can read its secret
     /// files even when the image runs as a non-root user (e.g. distroless
-    /// nonroot = 65532:65532).
+    /// nonroot = 65532:65532, or a named user such as `node`, resolved
+    /// from the image's own account files).
     ///
-    /// Falls back to `(0, 0)` — matching Docker's default when no USER is
-    /// set — on inspect failure or when the USER is a named user we can't
-    /// resolve without reading `/etc/passwd` from inside the image. Named
-    /// users are logged as a warning so it's obvious why secrets might be
-    /// unreadable for images like `node:alpine` (USER=node).
-    async fn resolve_image_user(&self, image_name: &str) -> (u32, u32) {
+    /// When the owner cannot be decided the container is refused with the
+    /// reason ([`temps_workload_docker::secrets::ImageOwnerError`]) rather
+    /// than given root-owned files its user cannot read.
+    async fn resolve_image_user(
+        &self,
+        image_name: &str,
+    ) -> Result<(u32, u32), temps_workload_docker::secrets::ImageOwnerError> {
         let Some(docker) = self.docker.cloned() else {
             // No local daemon — control-plane profile. Secret ownership
             // defaults to root; the actual deploy runs on a worker node.
-            return (0, 0);
+            return Ok((0, 0));
         };
         image_owner(&docker, image_name).await
     }
@@ -718,7 +720,13 @@ impl ContainerDeployer for DockerRuntime {
             // Resolve the image's USER so we can chown the secret files to
             // the uid that the container will actually run as — otherwise
             // mode-0400 root-owned files are unreadable by nonroot images.
-            let owner = self.resolve_image_user(&request.image_name).await;
+            let owner = self
+                .resolve_image_user(&request.image_name)
+                .await
+                .map_err(|e| DeployerError::SecretMountFailed {
+                    container_name: request.container_name.clone(),
+                    reason: e.to_string(),
+                })?;
             write_secrets_to_host_dir(&host_dir, &request.secrets, Some(owner)).map_err(|e| {
                 DeployerError::SecretMountFailed {
                     container_name: request.container_name.clone(),

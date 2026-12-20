@@ -16639,6 +16639,7 @@ dependencies = [
  "temps-docker-util",
  "temps-workload",
  "temps-workload-volumes",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]

@@ -271,53 +271,120 @@ pub fn parse_numeric_user_spec(spec: &str) -> Option<(u32, u32)> {
     Some((uid, gid))
 }
 
+/// Why the owner of an image's secret files could not be decided.
+///
+/// Each case refuses the container instead of falling back to root: files
+/// owned by root with mode 0400 cannot be read by an image that runs as
+/// another user, and an image whose named user its own account files do
+/// not hold would not start anyway (Docker resolves `USER` from them).
+#[derive(Debug, thiserror::Error)]
+pub enum ImageOwnerError {
+    #[error(
+        "inspecting image '{image}' to find the user its secret files must belong to failed: \
+         {source}"
+    )]
+    Inspect {
+        image: String,
+        #[source]
+        source: bollard::errors::Error,
+    },
+    #[error(
+        "image '{image}' runs as USER '{user}', and the owner of its secret files cannot be \
+         set because its account files could not be read: {source}. Retry the deployment if \
+         the Docker daemon was busy, or use a numeric USER (for example USER 1000:1000)"
+    )]
+    AccountFiles {
+        image: String,
+        user: String,
+        #[source]
+        source: Box<AccountFilesError>,
+    },
+    #[error(
+        "image '{image}' runs as USER '{user}', which its /etc/passwd and /etc/group do not \
+         name, so the owner of its secret files cannot be set and Docker could not start it \
+         as that user. Add the user to the image or use a numeric USER (for example USER \
+         1000:1000)"
+    )]
+    UnknownUser { image: String, user: String },
+}
+
+/// Why an image's `/etc/passwd` and `/etc/group` could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum AccountFilesError {
+    #[error("creating helper container {container} from image '{image}' failed: {source}")]
+    CreateHelper {
+        container: String,
+        image: String,
+        #[source]
+        source: bollard::errors::Error,
+    },
+    #[error("image '{image}' has no /etc/passwd")]
+    NoPasswd { image: String },
+    #[error("copying {path} out of helper container {container} failed: {source}")]
+    Copy {
+        container: String,
+        path: String,
+        #[source]
+        source: bollard::errors::Error,
+    },
+    #[error("{path} is larger than {limit} bytes")]
+    TooLarge { path: String, limit: usize },
+    #[error("reading {path} from the archive Docker returned failed: {source}")]
+    Archive {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("the archive Docker returned for {path} holds no file")]
+    EmptyArchive { path: String },
+    #[error("reading the account files of image '{image}' timed out after {seconds}s")]
+    Timeout { image: String, seconds: u64 },
+}
+
 /// The numeric `(uid, gid)` image `image` runs as, from its `Config.User`,
 /// so its secret files can be owned by that user.
 ///
-/// A named user or group (`USER node`, `USER app:staff`) is resolved from
-/// the image's own `/etc/passwd` and `/etc/group` ([`image_account_files`]).
-/// `(0, 0)` (Docker's default) when the image cannot be inspected or the
-/// name cannot be resolved; both cases are logged, since a nonroot image
-/// may then be unable to read its secrets.
-pub async fn image_owner(docker: &Docker, image: &str) -> (u32, u32) {
-    let inspect = match docker.inspect_image(image).await {
-        Ok(inspect) => inspect,
-        Err(e) => {
-            warn!(
-                "Failed to inspect image '{}' for secrets chown; defaulting to root: {}",
-                image, e
-            );
-            return (0, 0);
-        }
-    };
+/// A numeric `USER` (or none, root) is used as it is. A named user or group
+/// (`USER node`, `USER app:staff`) is resolved from the image's own
+/// `/etc/passwd` and `/etc/group` ([`image_account_files`]). When that is
+/// not possible the container is refused with the reason
+/// ([`ImageOwnerError`]), never given files its user cannot read.
+pub async fn image_owner(docker: &Docker, image: &str) -> Result<(u32, u32), ImageOwnerError> {
+    let inspect = docker
+        .inspect_image(image)
+        .await
+        .map_err(|source| ImageOwnerError::Inspect {
+            image: image.to_string(),
+            source,
+        })?;
     let user_spec = inspect
         .config
         .as_ref()
         .and_then(|c| c.user.as_deref())
         .unwrap_or("");
     if let Some(pair) = parse_numeric_user_spec(user_spec) {
-        return pair;
+        return Ok(pair);
     }
-    let resolved = match image_account_files(docker, image).await {
-        Ok(files) => resolve_user_spec(user_spec, &files.passwd, files.group.as_deref()),
-        Err(reason) => {
-            warn!(
-                "Image '{}' declares USER='{}', and its account files could not be read \
-                 ({}); secrets will be owned by root and may be unreadable. Use numeric \
-                 UIDs (e.g. USER 1000:1000) for secrets to work with this image.",
-                image, user_spec, reason
-            );
-            return (0, 0);
+    owner_from_account_files(image, user_spec, image_account_files(docker, image).await)
+}
+
+/// The owner of image `image`'s secret files for its named `user_spec`,
+/// from what reading its account files returned.
+pub fn owner_from_account_files(
+    image: &str,
+    user_spec: &str,
+    files: Result<ImageAccountFiles, AccountFilesError>,
+) -> Result<(u32, u32), ImageOwnerError> {
+    let files = files.map_err(|source| ImageOwnerError::AccountFiles {
+        image: image.to_string(),
+        user: user_spec.to_string(),
+        source: Box::new(source),
+    })?;
+    resolve_user_spec(user_spec, &files.passwd, files.group.as_deref()).ok_or_else(|| {
+        ImageOwnerError::UnknownUser {
+            image: image.to_string(),
+            user: user_spec.to_string(),
         }
-    };
-    resolved.unwrap_or_else(|| {
-        warn!(
-            "Image '{}' declares USER='{}', which its /etc/passwd and /etc/group do not \
-             name; secrets will be owned by root and may be unreadable. Use numeric UIDs \
-             (e.g. USER 1000:1000) for secrets to work with this image.",
-            image, user_spec
-        );
-        (0, 0)
     })
 }
 
@@ -334,12 +401,24 @@ const MAX_ACCOUNT_FILE_BYTES: usize = 1 << 20;
 /// How long reading an image's account files may take in all.
 const ACCOUNT_FILES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// How the helper container [`image_account_files`] creates is removed:
+/// forced (it was never started), with its anonymous volumes, which an
+/// image that declares a `VOLUME` gets on create and which would otherwise
+/// outlive it on every deployment.
+fn helper_remove_options() -> bollard::query_parameters::RemoveContainerOptions {
+    bollard::query_parameters::RemoveContainerOptionsBuilder::default()
+        .force(true)
+        .v(true)
+        .build()
+}
+
 /// Read `/etc/passwd` and `/etc/group` from image `image`, through a
-/// container created from it and never started, removed on every path.
+/// container created from it and never started, removed on every path
+/// together with its anonymous volumes.
 pub async fn image_account_files(
     docker: &Docker,
     image: &str,
-) -> Result<ImageAccountFiles, String> {
+) -> Result<ImageAccountFiles, AccountFilesError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = format!(
@@ -368,24 +447,30 @@ pub async fn image_account_files(
         docker
             .create_container(Some(options), config)
             .await
-            .map_err(|e| format!("creating container {name}: {e}"))?;
+            .map_err(|source| AccountFilesError::CreateHelper {
+                container: name.clone(),
+                image: image.to_string(),
+                source,
+            })?;
         let passwd = copy_file_out(docker, &name, "/etc/passwd")
             .await?
-            .ok_or_else(|| "the image has no /etc/passwd".to_string())?;
+            .ok_or_else(|| AccountFilesError::NoPasswd {
+                image: image.to_string(),
+            })?;
         let group = copy_file_out(docker, &name, "/etc/group").await?;
         Ok(ImageAccountFiles { passwd, group })
     };
     let result = match tokio::time::timeout(ACCOUNT_FILES_TIMEOUT, read).await {
         Ok(result) => result,
-        Err(_) => Err(format!(
-            "timed out after {}s",
-            ACCOUNT_FILES_TIMEOUT.as_secs()
-        )),
+        Err(_) => Err(AccountFilesError::Timeout {
+            image: image.to_string(),
+            seconds: ACCOUNT_FILES_TIMEOUT.as_secs(),
+        }),
     };
-    let remove = bollard::query_parameters::RemoveContainerOptionsBuilder::default()
-        .force(true)
-        .build();
-    if let Err(e) = docker.remove_container(&name, Some(remove)).await {
+    if let Err(e) = docker
+        .remove_container(&name, Some(helper_remove_options()))
+        .await
+    {
         // Not created at all is not a leak.
         if !e.to_string().contains("No such container") {
             warn!(
@@ -403,7 +488,7 @@ async fn copy_file_out(
     docker: &Docker,
     container: &str,
     path: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, AccountFilesError> {
     use futures::StreamExt;
     let mut stream = docker.download_from_container(
         container,
@@ -418,29 +503,39 @@ async fn copy_file_out(
                 archive.extend_from_slice(&bytes);
                 // The archive adds headers to the file: allow for them.
                 if archive.len() > MAX_ACCOUNT_FILE_BYTES + 64 * 1024 {
-                    return Err(format!(
-                        "{path} is larger than {MAX_ACCOUNT_FILE_BYTES} bytes"
-                    ));
+                    return Err(AccountFilesError::TooLarge {
+                        path: path.to_string(),
+                        limit: MAX_ACCOUNT_FILE_BYTES,
+                    });
                 }
             }
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
             }) => return Ok(None),
-            Err(e) => return Err(format!("copying {path} out: {e}")),
+            Err(source) => {
+                return Err(AccountFilesError::Copy {
+                    container: container.to_string(),
+                    path: path.to_string(),
+                    source,
+                })
+            }
         }
     }
-    first_file_in_tar(&archive).map(Some)
+    first_file_in_tar(&archive, path).map(Some)
 }
 
-/// The text of the first regular file in a tar archive.
-pub fn first_file_in_tar(archive: &[u8]) -> Result<String, String> {
+/// The text of the first regular file in a tar archive, the one Docker
+/// returned for `path`.
+pub fn first_file_in_tar(archive: &[u8], path: &str) -> Result<String, AccountFilesError> {
     use std::io::Read;
+    let archive_error = |source| AccountFilesError::Archive {
+        path: path.to_string(),
+        source,
+    };
     let mut entries = tar::Archive::new(archive);
-    let entries = entries
-        .entries()
-        .map_err(|e| format!("reading the archive: {e}"))?;
+    let entries = entries.entries().map_err(archive_error)?;
     for entry in entries {
-        let entry = entry.map_err(|e| format!("reading the archive: {e}"))?;
+        let entry = entry.map_err(archive_error)?;
         if !entry.header().entry_type().is_file() {
             continue;
         }
@@ -448,15 +543,18 @@ pub fn first_file_in_tar(archive: &[u8]) -> Result<String, String> {
         entry
             .take(MAX_ACCOUNT_FILE_BYTES as u64 + 1)
             .read_to_string(&mut text)
-            .map_err(|e| format!("reading the file: {e}"))?;
+            .map_err(archive_error)?;
         if text.len() > MAX_ACCOUNT_FILE_BYTES {
-            return Err(format!(
-                "the file is larger than {MAX_ACCOUNT_FILE_BYTES} bytes"
-            ));
+            return Err(AccountFilesError::TooLarge {
+                path: path.to_string(),
+                limit: MAX_ACCOUNT_FILE_BYTES,
+            });
         }
         return Ok(text);
     }
-    Err("the archive holds no file".to_string())
+    Err(AccountFilesError::EmptyArchive {
+        path: path.to_string(),
+    })
 }
 
 /// Resolve a `USER` spec whose user or group is a name, against an image's
@@ -716,10 +814,13 @@ mod tests {
             .append_data(&mut header, "passwd", PASSWD.as_bytes())
             .unwrap();
         let archive = builder.into_inner().unwrap();
-        assert_eq!(first_file_in_tar(&archive).unwrap(), PASSWD);
+        assert_eq!(first_file_in_tar(&archive, "/etc/passwd").unwrap(), PASSWD);
 
         let empty = tar::Builder::new(Vec::new()).into_inner().unwrap();
-        assert!(first_file_in_tar(&empty).is_err());
+        assert!(matches!(
+            first_file_in_tar(&empty, "/etc/passwd"),
+            Err(AccountFilesError::EmptyArchive { path }) if path == "/etc/passwd"
+        ));
 
         let mut builder = tar::Builder::new(Vec::new());
         let big = vec![b'x'; MAX_ACCOUNT_FILE_BYTES + 1];
@@ -730,7 +831,75 @@ mod tests {
             .append_data(&mut header, "passwd", big.as_slice())
             .unwrap();
         let archive = builder.into_inner().unwrap();
-        assert!(first_file_in_tar(&archive).unwrap_err().contains("larger"));
+        let error = first_file_in_tar(&archive, "/etc/group").unwrap_err();
+        assert!(matches!(
+            &error,
+            AccountFilesError::TooLarge { path, limit }
+                if path == "/etc/group" && *limit == MAX_ACCOUNT_FILE_BYTES
+        ));
+        assert!(
+            error.to_string().contains("/etc/group is larger"),
+            "{error}"
+        );
+    }
+
+    /// A named user that cannot be resolved refuses the container with the
+    /// reason, never root: root-owned 0400 files are unreadable to it.
+    #[test]
+    fn a_named_user_that_cannot_be_resolved_is_refused_not_given_root() {
+        let files = || {
+            Ok(ImageAccountFiles {
+                passwd: PASSWD.to_string(),
+                group: Some(GROUP.to_string()),
+            })
+        };
+        assert_eq!(
+            owner_from_account_files("app:1", "node", files()).unwrap(),
+            (1000, 1000)
+        );
+
+        let error = owner_from_account_files("app:1", "ghost", files()).unwrap_err();
+        assert!(
+            matches!(&error, ImageOwnerError::UnknownUser { image, user }
+                if image == "app:1" && user == "ghost"),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("numeric USER"), "{error}");
+
+        let unreadable = Err(AccountFilesError::Timeout {
+            image: "app:1".to_string(),
+            seconds: 20,
+        });
+        let error = owner_from_account_files("app:1", "node", unreadable).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ImageOwnerError::AccountFiles { source, .. }
+                    if matches!(**source, AccountFilesError::Timeout { .. })
+            ),
+            "{error:?}"
+        );
+        // The underlying error stays reachable, not only as text.
+        assert!(std::error::Error::source(&error).is_some());
+        assert!(error.to_string().contains("timed out after 20s"), "{error}");
+
+        let no_passwd = Err(AccountFilesError::NoPasswd {
+            image: "app:1".to_string(),
+        });
+        assert!(matches!(
+            owner_from_account_files("app:1", "node", no_passwd),
+            Err(ImageOwnerError::AccountFiles { source, .. })
+                if matches!(*source, AccountFilesError::NoPasswd { .. })
+        ));
+    }
+
+    /// The helper container is removed with its anonymous volumes, which an
+    /// image declaring a `VOLUME` gets on create.
+    #[test]
+    fn the_account_files_helper_is_removed_with_its_volumes() {
+        let options = helper_remove_options();
+        assert!(options.force);
+        assert!(options.v, "anonymous volumes of the helper must be removed");
     }
 
     /// An image whose `USER` is a name (`USER nobody`) gets its secret files
@@ -793,7 +962,7 @@ mod tests {
             .await;
         let image = format!("{repo}:latest");
         let owner = match committed {
-            Ok(_) => Some(image_owner(&docker, &image).await),
+            Ok(_) => Some(image_owner(&docker, &image).await.expect("resolved owner")),
             Err(e) => {
                 println!("commit failed: {e}");
                 None

@@ -368,7 +368,9 @@ impl DockerDriver {
             .iter()
             .map(|file| (file.name.clone(), file.value.clone()))
             .collect();
-        let owner = secrets::image_owner(&self.docker, &spec.image).await;
+        let owner = secrets::image_owner(&self.docker, &spec.image)
+            .await
+            .map_err(|e| secrets_error(e.to_string()))?;
         secrets::write_secrets_to_host_dir(&dir, &files, Some(owner))
             .map_err(|e| secrets_error(format!("write host dir {}: {e}", dir.display())))?;
         let bind = secrets::secrets_bind(&dir);
@@ -1323,10 +1325,22 @@ mod tests {
         );
     }
 
+    /// Answer the inspect of every image with `Config.User` set to `user`:
+    /// the owner of a spec's secret files is decided from it.
+    fn image_runs_as(fake: &temps_docker_capture::FakeDocker, user: &str) {
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/images/",
+            200,
+            serde_json::json!({ "Id": "sha256:4f2a9c1", "Config": { "User": user } }),
+        );
+    }
+
     #[tokio::test]
     async fn secret_files_are_written_privately_and_bound_read_only() {
         let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
         fake.allow_create("shop-production-31");
+        image_runs_as(&fake, "1000:1000");
         let root = tempfile::tempdir().unwrap();
         let driver = DockerDriver::new(fake.docker()).with_secrets_root(root.path());
         let mut s = spec();
@@ -1356,6 +1370,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_create_leaves_no_secrets_behind() {
         let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        image_runs_as(&fake, "1000:1000");
         let root = tempfile::tempdir().unwrap();
         let driver = DockerDriver::new(fake.docker()).with_secrets_root(root.path());
         let mut s = spec();
@@ -1364,6 +1379,54 @@ mod tests {
             value: "v".into(),
         });
         driver.create(&s, &attach()).await.unwrap_err();
+        // The create itself was attempted (the owner was decided) and failed.
+        assert_eq!(fake.creates().len(), 1);
+        assert!(!root.path().join("shop-production-31").exists());
+    }
+
+    /// When the owner of a spec's secret files cannot be decided, the
+    /// instance is refused with the reason before anything is written or
+    /// created: never given root-owned files its user could not read.
+    #[tokio::test]
+    async fn an_instance_whose_secret_owner_cannot_be_decided_is_refused() {
+        let secret = || temps_workload::SecretFile {
+            name: "API_TOKEN".into(),
+            value: "v".into(),
+        };
+
+        // The image cannot be inspected (the fake answers 404).
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("shop-production-31");
+        let root = tempfile::tempdir().unwrap();
+        let driver = DockerDriver::new(fake.docker()).with_secrets_root(root.path());
+        let mut s = spec();
+        s.secret_files.push(secret());
+        let err = driver.create(&s, &attach()).await.unwrap_err();
+        assert!(matches!(err, DriverError::Secrets { .. }), "{err}");
+        assert!(err.to_string().contains("inspecting image"), "{err}");
+        assert!(fake.creates().is_empty(), "nothing reached Docker");
+        assert!(!root.path().join("shop-production-31").exists());
+
+        // A named user whose account files cannot be read: the helper
+        // container that would read them is refused by the fake.
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("shop-production-31");
+        image_runs_as(&fake, "node");
+        let root = tempfile::tempdir().unwrap();
+        let driver = DockerDriver::new(fake.docker()).with_secrets_root(root.path());
+        let err = driver.create(&s, &attach()).await.unwrap_err();
+        let text = err.to_string();
+        assert!(matches!(err, DriverError::Secrets { .. }), "{text}");
+        assert!(
+            text.contains("runs as USER 'node'") && text.contains("numeric USER"),
+            "{text}"
+        );
+        assert!(
+            fake.creates()
+                .iter()
+                .all(|create| create.name.as_deref() != Some("shop-production-31")),
+            "the instance itself was not created"
+        );
         assert!(!root.path().join("shop-production-31").exists());
     }
 
