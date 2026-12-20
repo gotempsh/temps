@@ -195,6 +195,21 @@ impl ExternalServiceManager {
             None => PortsPutBack::NotEdited,
         };
         let lifecycle = match original.as_ref().filter(|o| o.running && !was_stopped) {
+            // The guard did not confirm the original is back as it was: a
+            // replacement it could not remove may still run on the same
+            // data. Starting the original then would put two servers on one
+            // volume (on different host ports, once one was edited).
+            Some(original) if Self::original_not_back_in_place(&failure) => Some(
+                self.record_state_after_rollback(
+                    service_id,
+                    true,
+                    &format!(
+                        "the replacement was not confirmed removed, so its original container                          '{}' was not started again: two servers must never share its data,                          and its containers need an operator",
+                        original.name
+                    ),
+                )
+                .await,
+            ),
             Some(original) => {
                 self.run_original_again(service, service_type, original)
                     .await
@@ -243,6 +258,22 @@ impl ExternalServiceManager {
                 Err(error) => error,
             },
         }
+    }
+
+    /// Whether `failure` is the recreate guard saying the original container
+    /// is not back in place as it was ([`RecreateGuardError::original_in_place`]
+    /// false): the original may still be set aside, or a replacement that
+    /// could not be removed may still hold its name or data. Nothing may
+    /// start the original then.
+    ///
+    /// [`RecreateGuardError::original_in_place`]: crate::externalsvc::recreate_guard::RecreateGuardError::original_in_place
+    fn original_not_back_in_place(failure: &ApplyFailure) -> bool {
+        let error = match failure {
+            ApplyFailure::Engine { error, .. } => error.as_ref(),
+            ApplyFailure::Manager(ExternalServiceError::Engine { source, .. }) => source.as_ref(),
+            ApplyFailure::Manager(_) => return false,
+        };
+        matches!(error, EngineError::RecreateGuard(guard) if !guard.original_in_place())
     }
 
     /// Store the host ports of `previous` again over what is stored now, and
@@ -1080,6 +1111,106 @@ mod tests {
                 .into_transaction_log()
         );
         assert!(log.contains("\"stopped\""), "{log}");
+    }
+
+    /// The recreate guard could not remove a failed replacement, so it left
+    /// the original stopped and said it is not back in place.
+    fn replacement_not_removed() -> ApplyFailure {
+        ApplyFailure::Engine {
+            error: Box::new(EngineError::from(
+                crate::externalsvc::recreate_guard::RecreateGuardError::SetAside {
+                    service: "postgres-test".to_string(),
+                    container: "postgres-postgres-test".to_string(),
+                    operation: "applying its edited host port".to_string(),
+                    reason: "removing the replacement failed: daemon is busy".to_string(),
+                    restored: String::new(),
+                    original_in_place: false,
+                },
+            )),
+            prefix: "",
+        }
+    }
+
+    /// Review of #2555: when the guard could not remove a failed
+    /// replacement (`original_in_place: false`), the rollback still started
+    /// the original by ID, so two servers could run on one data volume on
+    /// different host ports. The original stays stopped, the service is
+    /// recorded `failed`, and the error says why; the ports still go back.
+    #[tokio::test]
+    async fn an_original_the_guard_did_not_put_back_is_never_started_again() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        original_container(&fake, false);
+        fake.respond(
+            temps_docker_capture::Method::POST,
+            "/containers/original-id/start",
+            204,
+            serde_json::json!({}),
+        );
+        let db = rollback_db();
+        let manager = manager(db.clone(), &fake);
+        let service = encrypted_service_model(7, parameters(EDITED));
+        let instance = crate::externalsvc::postgres::PostgresService::new(
+            service.name.clone(),
+            Arc::new(fake.docker()),
+        );
+
+        let error = manager
+            .roll_back_failed_apply(
+                &service,
+                ServiceType::Postgres,
+                false,
+                original(),
+                Some(&previous()),
+                Some(&instance),
+                replacement_not_removed(),
+            )
+            .await;
+
+        let (restored, reason) = restored_ports(&error);
+        assert_eq!(
+            restored,
+            BTreeMap::from([("port".to_string(), PREVIOUS.to_string())])
+        );
+        assert!(
+            reason.contains("was not started again") && reason.contains("recorded failed"),
+            "{reason}"
+        );
+        assert!(!started_original(&fake), "calls: {:?}", fake.calls());
+        drop(manager);
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .unwrap_or_else(|_| panic!("the connection is still shared"))
+                .into_transaction_log()
+        );
+        assert!(log.contains("\"failed\""), "{log}");
+
+        // A guard error that put the original back does not stop the
+        // rollback from running it again.
+        let in_place = ApplyFailure::Engine {
+            error: Box::new(EngineError::from(
+                crate::externalsvc::recreate_guard::RecreateGuardError::SetAside {
+                    service: "postgres-test".to_string(),
+                    container: "postgres-postgres-test".to_string(),
+                    operation: "applying its edited host port".to_string(),
+                    reason: "renaming failed".to_string(),
+                    restored: String::new(),
+                    original_in_place: true,
+                },
+            )),
+            prefix: "",
+        };
+        assert!(!ExternalServiceManager::original_not_back_in_place(
+            &in_place
+        ));
+        assert!(ExternalServiceManager::original_not_back_in_place(
+            &replacement_not_removed()
+        ));
+        assert!(!ExternalServiceManager::original_not_back_in_place(
+            &docker_failure()
+        ));
     }
 
     /// A service that was stopped before the update is never started by
