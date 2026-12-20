@@ -62,7 +62,7 @@ export function registerSettingsEndpoints(program: Command): void {
       role_claim: 'string',
       scopes: 'string',
       template: 'string',
-      confirm_privileged_roles: { kind: 'bool', help: "Hold a privileged role from the provider's claims for an administrator to confirm (defaults true)" },
+      confirm_privileged_roles: { kind: 'bool', help: "A sign-in never gains admin access by itself: a privileged role from its claims waits for an administrator, and it links to an existing admin account only once that account allows it (defaults true)" },
       trust_idp_email: { kind: 'bool', help: "Defaults false" },
     },
   })

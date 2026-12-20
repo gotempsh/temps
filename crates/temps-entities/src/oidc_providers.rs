@@ -49,10 +49,12 @@ pub struct Model {
     /// `managed_by_cloud`; a belt-and-suspenders check independent of
     /// whatever Cloud's own account-linking screen enforces.
     pub admin_only_role_required: bool,
-    /// When true, a sign-in never grants a privileged role by itself: a
-    /// user whose claims resolve to one they do not hold gets the provider's
-    /// unprivileged role, and the request waits in `sso_role_elevations` for
-    /// an administrator. False on rows that existed before the column; true
+    /// When true, a sign-in never gains privileged access by itself: a
+    /// user whose claims resolve to a privileged role they do not hold gets
+    /// the provider's unprivileged role, and the request waits in
+    /// `sso_role_elevations` for an administrator; and an identity is not
+    /// linked by email to an account holding a privileged role until that
+    /// account allows it (`user_sso_link_permits`). False on rows that existed before the column; true
     /// by default for providers created through the API. Ignored on the
     /// Cloud-managed provider, whose `admin_only_role_required` gate admits
     /// only admins.

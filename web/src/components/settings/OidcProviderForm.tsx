@@ -363,11 +363,12 @@ export function OidcProviderForm({
         <div className="flex items-center justify-between rounded-lg border p-4">
           <div className="space-y-0.5 pr-4">
             <Label htmlFor="oidc-confirm-privileged-roles">
-              Confirm admin roles
+              Confirm admin access
             </Label>
             <p className="text-xs text-muted-foreground">
-              A sign-in that would make someone an admin gives them the default
-              role until an admin confirms it under Users.
+              A sign-in that would make someone an admin gets the default role
+              until an admin confirms it under Users, and links to an existing
+              admin account only after that admin allows it.
             </p>
           </div>
           <Switch

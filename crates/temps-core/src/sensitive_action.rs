@@ -95,7 +95,8 @@ pub enum SensitiveAction {
         user_id: i32,
     },
     /// Let the caller's own next single sign-on link an identity to their
-    /// account, which a sign-in alone never does for a privileged account.
+    /// account, which a sign-in alone does not do for a privileged account
+    /// on a provider that confirms privileged access.
     AllowOwnSsoLink,
     UpdateAccountEmail,
     RotateClusterCa,

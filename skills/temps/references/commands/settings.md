@@ -338,7 +338,7 @@ Create oidc provider
 | `--role-claim <value>` | Body field role_claim | - | No |
 | `--scopes <value>` | Body field scopes | - | No |
 | `--template <value>` | Body field template | - | No |
-| `--confirm-privileged-roles` | Hold a privileged role from the provider's claims for an administrator to confirm (defaults true) | - | No |
+| `--confirm-privileged-roles` | A sign-in never gains admin access by itself: a privileged role from its claims waits for an administrator, and it links to an existing admin account only once that account allows it (defaults true) | - | No |
 | `--no-confirm-privileged-roles` | Set confirm_privileged_roles to false | - | No |
 | `--trust-idp-email` | Defaults false | - | No |
 | `--no-trust-idp-email` | Set trust_idp_email to false | - | No |

@@ -9,9 +9,9 @@
 //!
 //! 1. **The subject is already bound**: that account signs in.
 //! 2. **An account has the token's email and no identity at this provider**:
-//!    the identity is linked to it, once. An account that holds a privileged
-//!    role is not linked by a sign-in alone; see
-//!    [`OidcError::PrivilegedLinkNotAllowed`].
+//!    the identity is linked to it, once. On a provider with
+//!    `confirm_privileged_roles`, an account that holds a privileged role is
+//!    not linked by a sign-in alone; see [`OidcError::PrivilegedLinkNotAllowed`].
 //! 3. **An account has the token's email and another subject at this
 //!    provider**: refused with [`OidcError::IdentityMismatch`]. Matching the
 //!    email is what links an identity the first time; it never replaces one.
@@ -385,11 +385,18 @@ impl OidcService {
                 let permitted = permit
                     .as_ref()
                     .is_some_and(|permit| permit.allowed_until > Utc::now());
-                // The Cloud-managed provider is exempt: it only admits an
-                // identity Temps Cloud itself asserts is an owner or admin
-                // of this instance, with a verified email, so the link adds
+                // Only on a provider that confirms privileged access
+                // (`confirm_privileged_roles`): linking into an account that
+                // administers the instance hands the sign-in that access, so
+                // it waits for a person just as a privileged role from claims
+                // does. A provider without the switch (every provider that
+                // existed before it) links by email as it always did. The
+                // Cloud-managed provider is exempt: it only admits an
+                // identity Temps Cloud itself asserts is an owner or admin of
+                // this instance, with a verified email, so the link adds
                 // nothing that identity would not get from provisioning.
-                if !provider.managed_by_cloud
+                if provider.confirm_privileged_roles
+                    && !provider.managed_by_cloud
                     && crate::user_service::holds_privileged_role(&txn, user.id).await?
                 {
                     if !permitted {

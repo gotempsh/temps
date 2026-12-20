@@ -24,7 +24,8 @@ import { problemDetail } from '@/lib/api-problem'
 /**
  * The identities the caller signs in with through single sign-on, and, for
  * an account that holds a privileged role, the switch that lets the next
- * sign-in link one (a sign-in alone never links one to such an account).
+ * sign-in link one (on a provider that confirms admin access, a sign-in alone
+ * never links one to such an account).
  */
 export function SsoLinkCard() {
   const queryClient = useQueryClient()

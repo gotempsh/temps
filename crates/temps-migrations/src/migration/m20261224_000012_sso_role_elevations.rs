@@ -1,14 +1,16 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Let a provider stop a sign-in from granting a privileged role by itself.
+//! Let a provider stop a sign-in from gaining privileged access by itself.
 //!
 //! `oidc_providers.confirm_privileged_roles`: when true, a sign-in whose
 //! claims resolve to a privileged role the account does not already hold
 //! gets the provider's unprivileged role instead, and the request waits in
-//! `sso_role_elevations` for an administrator to confirm it. The column
-//! defaults to false so every existing provider keeps granting what its
-//! claims say; providers created through the API afterwards default to true
+//! `sso_role_elevations` for an administrator to confirm it; and the sign-in
+//! does not link by email into an account that holds a privileged role
+//! until that account allows it. The column defaults to false so every
+//! existing provider keeps granting what its claims say and linking as it
+//! did; providers created through the API afterwards default to true
 //! (`CreateOidcProviderRequest`).
 //!
 //! `sso_role_elevations` holds at most one open request per user, replaced by

@@ -22021,7 +22021,7 @@
             "$ref": "#/components/schemas/SecretString"
           },
           "confirm_privileged_roles": {
-            "description": "Defaults true. When on, a sign-in never grants a privileged role by\nitself: a user whose claims resolve to one they do not already hold\ngets `default_role` (or `user`, if `default_role` is itself\nprivileged) and the request waits for an administrator to confirm it.",
+            "description": "Defaults true. When on, a sign-in never gains privileged access by\nitself: a user whose claims resolve to a privileged role they do not\nalready hold gets `default_role` (or `user`, if `default_role` is\nitself privileged) and the request waits for an administrator to\nconfirm it; and a sign-in that matches, by email, an account holding\na privileged role links to it only after the account's holder allows\nit or an administrator resets the account's link.",
             "type": "boolean"
           },
           "default_role": {
@@ -61382,7 +61382,7 @@
             "type": "string"
           },
           "confirm_privileged_roles": {
-            "description": "When true, a privileged role resolved from a sign-in's claims waits\nfor an administrator's confirmation instead of being granted. Always\nfalse on the Cloud-managed provider, which only admits admins.",
+            "description": "When true, a sign-in never gains privileged access by itself: a\nprivileged role resolved from its claims waits for an administrator's\nconfirmation, and it does not link into an account that holds a\nprivileged role until that account allows it. Always false on the\nCloud-managed provider, which only admits admins.",
             "type": "boolean"
           },
           "default_role": {

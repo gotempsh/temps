@@ -56,6 +56,13 @@ impl Fixture {
         self.provider_with(name, false, "user").await
     }
 
+    /// A provider that confirms privileged access, as new providers do: a
+    /// sign-in neither links into a privileged account nor grants a
+    /// privileged role by itself.
+    async fn confirming_provider(&self, name: &str) -> oidc_providers::Model {
+        self.provider_with(name, true, "user").await
+    }
+
     async fn provider_with(
         &self,
         name: &str,
@@ -471,14 +478,15 @@ async fn the_identity_of_a_deleted_account_neither_signs_in_nor_provisions_anoth
     assert_eq!(fx.user_count().await, 1, "no second account is provisioned");
 }
 
-/// A sign-in alone never links an identity to an account that administers
-/// the instance: holding the account's email at the provider is not enough.
+/// On a provider that confirms privileged access, a sign-in alone never links
+/// an identity to an account that administers the instance: holding the
+/// account's email at the provider is not enough.
 #[tokio::test]
 async fn signing_in_does_not_link_an_identity_to_a_privileged_account() {
     let Some(fx) = fixture().await else {
         return;
     };
-    let provider = fx.provider("directory").await;
+    let provider = fx.confirming_provider("directory").await;
     let admin = fx.user("admin@example.test", RoleType::Admin).await;
 
     let refused = fx
@@ -510,7 +518,7 @@ async fn a_privileged_account_links_once_its_holder_allows_it() {
     let Some(fx) = fixture().await else {
         return;
     };
-    let provider = fx.provider("directory").await;
+    let provider = fx.confirming_provider("directory").await;
     let admin = fx.user("admin@example.test", RoleType::Admin).await;
 
     let allowed_until = fx.service.allow_sso_link(admin.id).await.unwrap();
@@ -555,7 +563,7 @@ async fn a_privileged_account_links_once_its_holder_allows_it() {
             .await,
         Err(OidcError::IdentityMismatch { .. })
     ));
-    let second = fx.provider("second-directory").await;
+    let second = fx.confirming_provider("second-directory").await;
     assert!(matches!(
         fx.service
             .resolve_user(
@@ -573,7 +581,7 @@ async fn an_expired_decision_does_not_allow_the_link() {
     let Some(fx) = fixture().await else {
         return;
     };
-    let provider = fx.provider("directory").await;
+    let provider = fx.confirming_provider("directory").await;
     let admin = fx.user("admin@example.test", RoleType::Admin).await;
     user_sso_link_permits::ActiveModel {
         user_id: Set(admin.id),
@@ -595,6 +603,52 @@ async fn an_expired_decision_does_not_allow_the_link() {
         Err(OidcError::PrivilegedLinkNotAllowed { .. })
     ));
     assert!(fx.identities(admin.id).await.is_empty());
+}
+
+/// A provider without `confirm_privileged_roles` (every provider that existed
+/// before the switch) links a privileged account by email as it always did.
+/// This is the upgrade case: an administrator bound at one provider, whose
+/// link at a second one was overwritten by the single pair `users` kept, signs
+/// in through the second provider again and is let in.
+#[tokio::test]
+async fn a_provider_without_the_switch_links_a_privileged_account_as_before() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let first = fx.provider("first-directory").await;
+    let second = fx.provider("second-directory").await;
+    let admin = fx.user("admin@example.test", RoleType::Admin).await;
+    user_oidc_identities::ActiveModel {
+        user_id: Set(admin.id),
+        provider_id: Set(first.id),
+        subject: Set("subject-first".to_string()),
+        ..Default::default()
+    }
+    .insert(fx.db.db.as_ref())
+    .await
+    .unwrap();
+
+    let linked = fx
+        .service
+        .resolve_user(
+            second.id,
+            &claims("subject-second", "admin@example.test"),
+            &admin_role_claim(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(linked.user.id, admin.id);
+    assert_eq!(
+        linked.resolution,
+        OidcResolution::Linked { permit_used: false }
+    );
+    let mut expected = vec![
+        (first.id, "subject-first".to_string()),
+        (second.id, "subject-second".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(fx.identities(admin.id).await, expected);
 }
 
 /// The Cloud-managed provider only admits identities Temps Cloud asserts are

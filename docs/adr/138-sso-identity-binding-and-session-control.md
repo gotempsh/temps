@@ -54,10 +54,10 @@ A table, not more columns on `users`, because an account can sign in through
 more than one provider and each binding must survive a sign-in through the
 other.
 
-### D2. A privileged account is not linked by a sign-in alone
+### D2. On a provider that confirms privileged access, a privileged account is not linked by a sign-in alone
 
-Step 2 is refused (`link_not_allowed`) when the account already holds a
-privileged role, unless a deliberate decision is open in
+On a provider with `confirm_privileged_roles` (D3), step 2 is refused
+(`link_not_allowed`) when the account already holds a privileged role, unless a deliberate decision is open in
 `user_sso_link_permits`: the account holder allowing it from a signed-in
 session (`POST /users/me/sso-link/allow`, a sensitive action that needs a
 recent identity check), or an administrator resetting the account's link
@@ -65,14 +65,24 @@ recent identity check), or an administrator resetting the account's link
 sessions). A permit lasts 60 minutes and is deleted in
 the statement that spends it.
 
-### D3. A provider can hold privileged roles for confirmation
+Linking into an administrator's account hands the sign-in that account's
+access, which is the same thing D3 holds back when it comes from claims, so
+both follow one switch. It is not unconditional because the upgrade cannot
+know every identity an account used: `users` kept one `(provider, subject)`
+pair, overwritten by each sign-in through another provider, so an
+administrator who used two providers has a binding copied for the last one
+only. A provider that existed before the switch keeps linking by email, and
+that administrator's next sign-in through the other provider links as it did
+yesterday.
+
+### D3. A provider can hold privileged access for confirmation
 
 `oidc_providers.confirm_privileged_roles`. When true, a sign-in whose claims
 resolve to a privileged role the account does not hold gets the provider's
 unprivileged role, and `sso_role_elevations` keeps the request (one per user,
 replaced by the next sign-in) until an administrator confirms or dismisses it
-from the Users page. The column defaults to **false**, so every existing
-provider grants what its claims say; a provider created afterwards defaults
+from the Users page; and D2 applies. The column defaults to **false**, so
+every existing provider grants what its claims say and links as it did; a provider created afterwards defaults
 to true in the API and the console. The Cloud-managed provider is exempt: it
 admits administrators only, so holding the role would lock everyone out.
 
@@ -114,14 +124,14 @@ person must not hold or end another's access.
 ## Consequences
 
 - **Changed by default, deliberately:** a sign-in that matches an account by
-  email but carries a different subject than the one bound is refused, and a
-  privileged account that has never signed in through a provider needs a
-  permit to link. Both are the attack D1 and D2 close. The legitimate case (a
-  person whose directory account was recreated) is the administrator's
-  "Reset SSO link" on the Users page.
-- **Changed only when configured:** D3 on providers with the switch on, D4
-  with `require_mfa_for_admins` on, D5's lifetime when an administrator
-  changes it.
+  email but carries a different subject than the one bound at that provider
+  is refused: matching the email no longer replaces a bound identity, which
+  is the takeover D1 closes. The legitimate case (a person whose directory
+  account was recreated) is the administrator's "Reset SSO link" on the Users
+  page, and the login page says so.
+- **Changed only when configured:** D2 and D3 on providers with the switch on
+  (new providers default to it), D4 with `require_mfa_for_admins` on, D5's
+  lifetime when an administrator changes it.
 - Sessions issued before the upgrade show no issue time.
 - `down` drops the new tables and columns; the previous binary reads none of
   them and finds `users.oidc_provider_id`/`oidc_subject` where it left them.

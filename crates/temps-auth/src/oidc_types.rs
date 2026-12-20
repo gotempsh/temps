@@ -82,9 +82,11 @@ pub struct OidcProviderResponse {
     /// such a row — the API itself refuses those requests regardless
     /// (`OidcError::ManagedByCloudEdit`/`ManagedByCloudDelete`).
     pub managed_by_cloud: bool,
-    /// When true, a privileged role resolved from a sign-in's claims waits
-    /// for an administrator's confirmation instead of being granted. Always
-    /// false on the Cloud-managed provider, which only admits admins.
+    /// When true, a sign-in never gains privileged access by itself: a
+    /// privileged role resolved from its claims waits for an administrator's
+    /// confirmation, and it does not link into an account that holds a
+    /// privileged role until that account allows it. Always false on the
+    /// Cloud-managed provider, which only admits admins.
     pub confirm_privileged_roles: bool,
 }
 
@@ -115,10 +117,13 @@ pub struct CreateOidcProviderRequest {
     /// security tradeoff this enables.
     #[serde(default)]
     pub trust_idp_email: bool,
-    /// Defaults true. When on, a sign-in never grants a privileged role by
-    /// itself: a user whose claims resolve to one they do not already hold
-    /// gets `default_role` (or `user`, if `default_role` is itself
-    /// privileged) and the request waits for an administrator to confirm it.
+    /// Defaults true. When on, a sign-in never gains privileged access by
+    /// itself: a user whose claims resolve to a privileged role they do not
+    /// already hold gets `default_role` (or `user`, if `default_role` is
+    /// itself privileged) and the request waits for an administrator to
+    /// confirm it; and a sign-in that matches, by email, an account holding
+    /// a privileged role links to it only after the account's holder allows
+    /// it or an administrator resets the account's link.
     #[serde(default = "default_true")]
     pub confirm_privileged_roles: bool,
 }
