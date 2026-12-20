@@ -662,6 +662,7 @@ mod tests {
             step_up_expires_at: None,
             mfa_pending_origin: None,
             mfa_failed_attempts: 0,
+            created_at: None,
         }
     }
 

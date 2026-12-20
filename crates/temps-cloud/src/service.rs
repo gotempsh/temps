@@ -2685,6 +2685,7 @@ mod tests {
             trust_idp_email: false,
             managed_by_cloud: true,
             admin_only_role_required: true,
+            confirm_privileged_roles: false,
             cloud_sessions_confirmed_at: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),

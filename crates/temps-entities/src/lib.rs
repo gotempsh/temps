@@ -216,6 +216,7 @@ pub mod shield_snapshots;
 pub mod shield_sources;
 pub mod source_bundles;
 pub mod source_type;
+pub mod sso_role_elevations;
 pub mod stateless_control_plane;
 pub mod static_asset_cache;
 pub mod static_bundles;
@@ -231,7 +232,9 @@ pub mod types;
 pub mod upstream_config;
 pub mod user_login_guards;
 pub mod user_mfa_guards;
+pub mod user_oidc_identities;
 pub mod user_roles;
+pub mod user_sso_link_permits;
 pub mod users;
 
 // Teams + project-scoped RBAC entities

@@ -32,6 +32,9 @@ pub struct Model {
     /// The challenge is deleted once this reaches the per-challenge limit, so
     /// a single first-factor success buys only a handful of guesses.
     pub mfa_failed_attempts: i32,
+    /// When the session was issued. `None` for sessions issued before the
+    /// column existed.
+    pub created_at: Option<DBDateTime>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
