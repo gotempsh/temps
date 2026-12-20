@@ -1926,6 +1926,178 @@ mod tests {
         assert_eq!(body["pagination"]["total_count"], 0, "{body}");
     }
 
+    /// #2489: the aggregates and the SDK-ID lookup a project key reaches count
+    /// and find only its own project, even when the neighbour has more of
+    /// everything and the request names the neighbour's environment or SDK
+    /// event ID.
+    #[tokio::test]
+    async fn project_key_aggregates_and_lookups_see_only_its_own_project() {
+        use crate::services::types::CreateErrorEventData;
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+        use tower::ServiceExt;
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping neighbour error aggregate test: {error}");
+                return;
+            }
+            Err(error) => panic!("neighbour error aggregate test database setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let (project_id, _) = seed_group(db.as_ref()).await;
+        let (other_project, _) = seed_group(db.as_ref()).await;
+        let other_environment = db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                r#"INSERT INTO environments (name, slug, subdomain, host, upstreams, project_id,
+                     is_preview, created_at, updated_at)
+                   VALUES ('production', 'production', $1, $1, '[]'::json, $2, FALSE, NOW(), NOW())
+                   RETURNING id"#,
+                [
+                    format!("neighbour-{}", uuid::Uuid::new_v4()).into(),
+                    other_project.into(),
+                ],
+            ))
+            .await
+            .expect("insert the neighbour's environment")
+            .expect("a returned row")
+            .try_get::<i32>("", "id")
+            .expect("environment id");
+        let state = Arc::new(AppState {
+            error_tracking_service: Arc::new(ErrorTrackingService::new(db.clone())),
+            alert_service: Arc::new(ErrorAlertService::new(db.clone())),
+            audit_service: Arc::new(RecordingAuditLogger::default()),
+            project_access_checker: None,
+        });
+        const OWN_SDK_ID: &str = "11111111111111111111111111111111";
+        const OTHER_SDK_ID: &str = "22222222222222222222222222222222";
+        let ingest = |project_id: i32,
+                      environment_id: Option<i32>,
+                      error_type: &str,
+                      sdk_id: String| CreateErrorEventData {
+            source: Some("sentry".to_string()),
+            exception_type: Some(error_type.to_string()),
+            exception_value: Some("index out of range".to_string()),
+            raw_sentry_event: Some(serde_json::json!({ "event_id": sdk_id })),
+            project_id,
+            environment_id,
+            ..Default::default()
+        };
+        // One event in one new group for the key's project: with the seeded
+        // group, two groups. Three events in three new groups for the
+        // neighbour, all in its environment.
+        state
+            .error_tracking_service
+            .process_error_event(ingest(
+                project_id,
+                None,
+                "RangeError",
+                OWN_SDK_ID.to_string(),
+            ))
+            .await
+            .expect("ingest into the key's project");
+        for (index, error_type) in ["RangeError", "TypeError", "SyntaxError"]
+            .into_iter()
+            .enumerate()
+        {
+            let sdk_id = if index == 0 {
+                OTHER_SDK_ID.to_string()
+            } else {
+                format!("{index:032x}")
+            };
+            state
+                .error_tracking_service
+                .process_error_event(ingest(
+                    other_project,
+                    Some(other_environment),
+                    error_type,
+                    sdk_id,
+                ))
+                .await
+                .expect("ingest into the neighbour");
+        }
+        let send = |uri: String| {
+            let router = configure_routes().with_state(state.clone());
+            async move {
+                let mut request = axum::http::Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .expect("request");
+                request.extensions_mut().insert(
+                    AuthContext::new_api_key(
+                        test_user(5),
+                        Some(Role::Reader),
+                        None,
+                        "tkp_synthetic".to_string(),
+                        1,
+                    )
+                    .with_api_key_scope(Some(temps_authz::ApiKeyScope {
+                        project_id,
+                        environment_id: None,
+                    })),
+                );
+                request.extensions_mut().insert(metadata());
+                let response = router.oneshot(request).await.expect("router answers");
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("body");
+                let body: serde_json::Value =
+                    serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                (status, body)
+            }
+        };
+
+        let (status, body) = send(format!("/projects/{project_id}/error-stats")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total_groups"], 2, "{body}");
+        assert_eq!(body["unresolved_groups"], 2, "{body}");
+
+        let now = chrono::Utc::now();
+        let window = format!(
+            "start_time={}&end_time={}&bucket=1h",
+            (now - chrono::Duration::hours(1)).format("%Y-%m-%dT%H:%M:%SZ"),
+            (now + chrono::Duration::hours(1)).format("%Y-%m-%dT%H:%M:%SZ"),
+        );
+        let events_in = |body: &serde_json::Value| -> i64 {
+            body.as_array()
+                .expect("a list of buckets")
+                .iter()
+                .filter_map(|bucket| bucket["count"].as_i64())
+                .sum()
+        };
+        let (status, body) =
+            send(format!("/projects/{project_id}/error-time-series?{window}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(events_in(&body), 1, "{body}");
+        let (status, body) = send(format!(
+            "/projects/{project_id}/error-time-series?{window}&environment_id={other_environment}"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(events_in(&body), 0, "{body}");
+
+        let (status, body) = send(format!(
+            "/projects/{project_id}/error-groups?environment_id={other_environment}"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"].as_array().map(Vec::len), Some(0), "{body}");
+        assert_eq!(body["pagination"]["total_count"], 0, "{body}");
+
+        let (status, body) = send(format!(
+            "/projects/{project_id}/errors/events/by-sentry-id/{OWN_SDK_ID}"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = send(format!(
+            "/projects/{project_id}/errors/events/by-sentry-id/{OTHER_SDK_ID}"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+
     #[tokio::test]
     async fn update_error_group_emits_audit_event_only_on_success() {
         let test_db = match TestDatabase::with_migrations().await {

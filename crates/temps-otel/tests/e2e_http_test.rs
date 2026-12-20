@@ -690,6 +690,187 @@ async fn project_key_reads_only_its_own_projects_telemetry() {
     }
 }
 
+/// #2489: the telemetry routes a project key reaches take the project from
+/// the query or path, so a key reading its own project with a neighbour's
+/// environment, trace ID, service or metric name must get nothing of the
+/// neighbour, which holds telemetry of every kind in the same database.
+#[tokio::test]
+async fn project_key_reads_no_telemetry_of_a_neighbour_project() {
+    let Some((test_db, router, project_id, _)) =
+        setup_e2e_as_full(Some(temps_authz::Role::Reader), false, true, E2E_RATE_LIMIT).await
+    else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let other = insert_project(db.as_ref(), "neighbour-telemetry").await;
+    let other_environment = insert_environment(db.as_ref(), other, "production").await;
+
+    // Ingest is authenticated by the instance key in the harness, not by
+    // the project key under test.
+    let ingest = |project: i32, uri: &'static str, body: Vec<u8>| {
+        let router = router.clone();
+        async move {
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/x-protobuf")
+                        .header("authorization", format!("Bearer {TEST_API_KEY}"))
+                        .header("x-temps-project-id", project.to_string())
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri} for {project}");
+        }
+    };
+    let error_trace = |trace_id: &[u8; 16], service: &str| {
+        let mut request = build_trace_request(trace_id, service);
+        request.resource_spans[0].scope_spans[0].spans[0]
+            .status
+            .as_mut()
+            .unwrap()
+            .code = 2; // ERROR, always kept by the sampler
+        request
+    };
+    let own_trace_id = [0x0A; 16];
+    let other_trace_id = [0x0B; 16];
+    let own_trace = error_trace(&own_trace_id, "own-app");
+    let other_trace = error_trace(&other_trace_id, "neighbour-app");
+    ingest(project_id, "/otel/v1/traces", own_trace.encode_to_vec()).await;
+    ingest(other, "/otel/v1/traces", other_trace.encode_to_vec()).await;
+
+    ingest(
+        project_id,
+        "/otel/v1/logs",
+        build_logs_request("own-app", "own project log", 17).encode_to_vec(),
+    )
+    .await;
+    // The neighbour's log names its environment, so the environment filter
+    // would select it in the neighbour's own project.
+    let mut other_logs = build_logs_request("neighbour-app", "neighbour project log", 17);
+    other_logs.resource_logs[0]
+        .resource
+        .as_mut()
+        .unwrap()
+        .attributes
+        .push(temps_otel::proto::common::v1::KeyValue {
+            key: "deployment.environment".into(),
+            value: Some(temps_otel::proto::common::v1::AnyValue {
+                value: Some(
+                    temps_otel::proto::common::v1::any_value::Value::StringValue(
+                        "production".into(),
+                    ),
+                ),
+            }),
+        });
+    ingest(other, "/otel/v1/logs", other_logs.encode_to_vec()).await;
+
+    ingest(
+        project_id,
+        "/otel/v1/metrics",
+        build_metrics_request("own-app").encode_to_vec(),
+    )
+    .await;
+    let mut other_metrics = build_metrics_request("neighbour-app");
+    other_metrics.resource_metrics[0].scope_metrics[0].metrics[0].name =
+        "neighbour.only.metric".into();
+    ingest(other, "/otel/v1/metrics", other_metrics.encode_to_vec()).await;
+
+    let get = |uri: String| {
+        let router = router.clone();
+        async move {
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(&uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        }
+    };
+    let window = "start_time=2023-11-14T22:00:00Z&end_time=2023-11-14T23:00:00Z";
+    let field = |body: &serde_json::Value, name: &str| -> Vec<String> {
+        body["data"]
+            .as_array()
+            .expect("a data list")
+            .iter()
+            .filter_map(|row| row[name].as_str().map(str::to_string))
+            .collect()
+    };
+
+    // Logs: the project's own, never the neighbour's, whatever the filter.
+    let body = get(format!("/otel/logs?project_id={project_id}&severity=ERROR")).await;
+    assert_eq!(field(&body, "body"), vec!["own project log"], "{body}");
+    for filter in [
+        format!("environment_id={other_environment}"),
+        "service_name=neighbour-app".to_string(),
+        "search=neighbour".to_string(),
+    ] {
+        let body = get(format!("/otel/logs?project_id={project_id}&{filter}")).await;
+        assert_eq!(
+            body["data"].as_array().map(Vec::len),
+            Some(0),
+            "{filter}: {body}"
+        );
+    }
+
+    // Traces: the own trace is found by ID, the neighbour's is not, in the
+    // span list or the trace detail.
+    let own_hex = hex::encode(own_trace_id);
+    let other_hex = hex::encode(other_trace_id);
+    let body = get(format!(
+        "/otel/traces?project_id={project_id}&{window}&trace_id={own_hex}"
+    ))
+    .await;
+    assert!(body["count"].as_u64().unwrap_or_default() > 0, "{body}");
+    let body = get(trace_detail_uri(project_id, &own_hex, &own_trace)).await;
+    assert!(body["count"].as_u64().unwrap_or_default() > 0, "{body}");
+    for uri in [
+        format!("/otel/traces?project_id={project_id}&{window}&trace_id={other_hex}"),
+        format!("/otel/traces?project_id={project_id}&{window}&service_name=neighbour-app"),
+        format!("/otel/traces?project_id={project_id}&{window}&environment_id={other_environment}"),
+        trace_detail_uri(project_id, &other_hex, &other_trace),
+    ] {
+        let body = get(uri.clone()).await;
+        assert_eq!(body["count"], 0, "{uri}: {body}");
+    }
+
+    // Metrics: the own series and name, never the neighbour's.
+    let body = get(format!("/otel/metric-names/{project_id}")).await;
+    let names: Vec<&str> = body["names"]
+        .as_array()
+        .expect("a list of names")
+        .iter()
+        .filter_map(|name| name.as_str())
+        .collect();
+    assert!(names.contains(&"http.request.duration"), "{body}");
+    assert!(!names.contains(&"neighbour.only.metric"), "{body}");
+    let body = get(format!(
+        "/otel/metrics?project_id={project_id}&{window}&metric_name=http.request.duration&service_name=own-app"
+    ))
+    .await;
+    assert!(body["count"].as_u64().unwrap_or_default() > 0, "{body}");
+    for filter in [
+        "metric_name=neighbour.only.metric",
+        "metric_name=http.request.duration&service_name=neighbour-app",
+    ] {
+        let body = get(format!(
+            "/otel/metrics?project_id={project_id}&{window}&{filter}"
+        ))
+        .await;
+        assert_eq!(body["count"], 0, "{filter}: {body}");
+    }
+}
+
 #[tokio::test]
 async fn test_e2e_ingest_traces_and_query_back() {
     let Some((_db, router, project_id)) = setup_e2e().await else {

@@ -2994,6 +2994,183 @@ mod tests {
         }
     }
 
+    /// #2489: with a neighbour project in the same database, a project key's
+    /// lists, overview and incident buckets hold only its own project's
+    /// monitors and incidents, even filtered by the neighbour's environment,
+    /// and every by-ID read of the neighbour's monitor or incident is refused.
+    #[tokio::test]
+    async fn project_key_reads_nothing_of_a_neighbour_project() {
+        let fx = build_fixture(|_| None).await;
+        let db = fx._db.connection_arc();
+        let service = &fx.app_state.status_page_service;
+        let neighbour = create_test_project(&db).await;
+        let neighbour_environment = create_test_environment(&db, neighbour.id).await;
+        let neighbour_monitor = service
+            .monitor_service()
+            .create_monitor(
+                neighbour.id,
+                CreateMonitorRequest {
+                    name: "Neighbour Monitor".to_string(),
+                    monitor_type: "web".to_string(),
+                    environment_id: neighbour_environment.id,
+                    check_interval_seconds: Some(60),
+                    check_path: None,
+                    accepted_statuses: None,
+                },
+            )
+            .await
+            .expect("create the neighbour's monitor");
+        let mut neighbour_incidents = Vec::new();
+        for severity in ["critical", "major"] {
+            let incident = service
+                .incident_service()
+                .create_incident(
+                    neighbour.id,
+                    CreateIncidentRequest {
+                        title: "Neighbour Incident".to_string(),
+                        description: None,
+                        severity: severity.to_string(),
+                        environment_id: Some(neighbour_environment.id),
+                        monitor_id: Some(neighbour_monitor.id),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("create the neighbour's incident");
+            neighbour_incidents.push(incident.id);
+        }
+        let own = reader_key_scoped_to(fx.project_id, None);
+        let ids = |list: &serde_json::Value, pick: &dyn Fn(&serde_json::Value) -> i64| {
+            list.as_array()
+                .expect("a list")
+                .iter()
+                .map(pick)
+                .collect::<Vec<i64>>()
+        };
+        let incidents_in = |body: &serde_json::Value| -> i64 {
+            body["buckets"]
+                .as_array()
+                .expect("a list of buckets")
+                .iter()
+                .filter_map(|bucket| bucket["total_incidents"].as_i64())
+                .sum()
+        };
+
+        let (status, body) = send_as(
+            &fx,
+            own.clone(),
+            "GET",
+            format!("/projects/{}/monitors", fx.project_id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            ids(&body, &|monitor| monitor["id"].as_i64().unwrap_or_default()),
+            vec![i64::from(fx.monitor_id)],
+            "{body}"
+        );
+
+        let (status, body) = send_as(
+            &fx,
+            own.clone(),
+            "GET",
+            format!("/projects/{}/status", fx.project_id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            ids(&body["monitors"], &|status| status["monitor"]["id"]
+                .as_i64()
+                .unwrap_or_default()),
+            vec![i64::from(fx.monitor_id)],
+            "{body}"
+        );
+        assert_eq!(
+            ids(&body["recent_incidents"], &|incident| incident["id"]
+                .as_i64()
+                .unwrap_or_default()),
+            vec![i64::from(fx.incident_id)],
+            "{body}"
+        );
+        // Only the neighbour has major or critical incidents.
+        assert_eq!(body["status"], "degraded_performance", "{body}");
+
+        let (status, body) = send_as(
+            &fx,
+            own.clone(),
+            "GET",
+            format!("/projects/{}/incidents", fx.project_id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            ids(&body["incidents"], &|incident| incident["id"]
+                .as_i64()
+                .unwrap_or_default()),
+            vec![i64::from(fx.incident_id)],
+            "{body}"
+        );
+        assert_eq!(body["total"], 1, "{body}");
+
+        let (status, body) = send_as(
+            &fx,
+            own.clone(),
+            "GET",
+            format!("/projects/{}/incidents/bucketed", fx.project_id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(incidents_in(&body), 1, "{body}");
+
+        // Filtered by the neighbour's environment, the key's project has
+        // nothing in it.
+        let env = neighbour_environment.id;
+        for uri in [
+            format!("/projects/{}/monitors?environment_id={env}", fx.project_id),
+            format!(
+                "/projects/{}/incidents?environment_id={env}",
+                fx.project_id
+            ),
+        ] {
+            let (status, body) = send_as(&fx, own.clone(), "GET", uri.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            let list = body.get("incidents").unwrap_or(&body);
+            assert_eq!(list.as_array().map(Vec::len), Some(0), "{uri}: {body}");
+        }
+        let (status, body) = send_as(
+            &fx,
+            own.clone(),
+            "GET",
+            format!(
+                "/projects/{}/incidents/bucketed?environment_id={env}",
+                fx.project_id
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(incidents_in(&body), 0, "{body}");
+
+        let monitor = neighbour_monitor.id;
+        let mut by_id = vec![
+            format!("/monitors/{monitor}"),
+            format!("/monitors/{monitor}/current-status"),
+            format!("/monitors/{monitor}/uptime"),
+            format!("/monitors/{monitor}/bucketed"),
+        ];
+        for incident in &neighbour_incidents {
+            by_id.push(format!("/incidents/{incident}"));
+            by_id.push(format!("/incidents/{incident}/updates"));
+        }
+        for uri in by_id {
+            let (status, body) = send_as(&fx, own.clone(), "GET", uri.clone()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+            assert_eq!(
+                body["type"], "https://temps.sh/probs/cross-project-access-denied",
+                "{uri}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn projects_monitor_health_answers_401_without_credentials() {
         use tower::ServiceExt;
