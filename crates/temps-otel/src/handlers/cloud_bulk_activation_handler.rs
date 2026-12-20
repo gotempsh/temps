@@ -733,7 +733,7 @@ pub async fn estimate_bulk_activation(
         (status = 400, description = "The plan token is invalid, altered or expired", body = ProblemDetails),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
-        (status = 409, description = "An activation is already running, this plan was already submitted (both carry the batch_id), or the Temps Cloud link changed since the estimate", body = ProblemDetails),
+        (status = 409, description = "An activation is already running; the response carries its batch_id", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
