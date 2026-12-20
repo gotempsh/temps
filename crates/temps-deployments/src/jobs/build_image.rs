@@ -25,6 +25,7 @@ use temps_presets;
 use tokio::time::{sleep, Duration};
 
 mod identical_build;
+mod registry_credentials;
 pub use identical_build::{IdenticalBuildSettings, REUSED_IMAGE_FROM_DEPLOYMENT_OUTPUT};
 
 // Generated JavaScript workspace builds need root lockfiles and sibling packages.
@@ -2706,6 +2707,18 @@ impl BuildImageJob {
 
         let build_args_buildkit: HashMap<String, String> = buildkit_args.into_iter().collect();
 
+        // Only the registries this Dockerfile pulls from get their
+        // credentials, so a build that pulls nothing from the configured
+        // registry is never handed its account.
+        let registry_credentials = self
+            .registry_credentials_for_build(
+                context,
+                &dockerfile_path,
+                &build_args,
+                &build_args_buildkit,
+            )
+            .await?;
+
         // Create log callback to stream Docker build output to job logs with structured logging
         let log_service = self.log_service.clone();
         let log_id = self.log_id.clone();
@@ -2803,7 +2816,7 @@ impl BuildImageJob {
                     &self.build_config.image_labels,
                     &tag,
                 ),
-                registry_credentials: self.build_config.registry_credentials.clone(),
+                registry_credentials: registry_credentials.clone(),
                 build_secrets: build_secrets.clone(),
                 cache_from: self.build_config.cache_from.clone(),
                 image_name: tag.clone(),
@@ -5964,10 +5977,70 @@ mod tests {
         drop(result);
     }
 
-    /// A control-plane build sends the credentials with the build, so it
-    /// says nothing about anonymous pulls.
+    /// A control-plane build whose Dockerfile pulls from the configured
+    /// registry sends the credentials with the build, names the registry in
+    /// the build log (never the account or its password), and says nothing
+    /// about anonymous pulls.
     #[tokio::test]
     async fn a_control_plane_build_with_registry_credentials_does_not_warn() {
+        let builder = Arc::new(RecordingImageBuilder::default());
+        let job = BuildImageJobBuilder::new()
+            .job_id("build".into())
+            .download_job_id("download_repo".into())
+            .image_tag("app:latest".into())
+            .registry_credentials(synthetic_registry_credentials())
+            .build(builder.clone())
+            .unwrap();
+        let (_dir, _repo, context, logs) = worker_checkout(&[(
+            "Dockerfile",
+            "FROM registry.example.com/team/base:1\nCOPY . /app\n",
+        )]);
+
+        let result = job.execute(context).await;
+
+        assert_eq!(
+            builder.builds().len(),
+            1,
+            "the control plane builds the image"
+        );
+        let request = builder.requests.lock().unwrap()[0].clone();
+        assert_eq!(
+            request
+                .registry_credentials
+                .registries()
+                .collect::<Vec<_>>(),
+            ["registry.example.com"],
+            "a control-plane build pulling from the registry receives its credentials"
+        );
+        // As registry auth for the daemon's pulls, never as a build argument.
+        for (name, value) in request
+            .build_args
+            .iter()
+            .chain(&request.build_args_buildkit)
+        {
+            assert!(
+                !value.contains("registry-pw") && !name.to_ascii_lowercase().contains("registry"),
+                "{name}"
+            );
+        }
+        let lines = logs.lines.lock().unwrap().join("\n");
+        assert!(
+            lines.contains(
+                "Pulling images from registry.example.com with the configured registry credentials"
+            ),
+            "{lines}"
+        );
+        assert!(!lines.contains("registry-pw"), "{lines}");
+        assert!(!lines.contains("user:builder"), "{lines}");
+        assert!(!lines.contains("pulls FROM images anonymously"), "{lines}");
+        drop(result);
+    }
+
+    /// The registry configured in settings is instance-wide, but a build
+    /// whose Dockerfile pulls nothing from it is not handed its account: a
+    /// generated Dockerfile on public Docker Hub images gets no credentials.
+    #[tokio::test]
+    async fn a_build_that_pulls_nothing_from_the_registry_gets_no_credentials() {
         let builder = Arc::new(RecordingImageBuilder::default());
         let job = BuildImageJobBuilder::new()
             .job_id("build".into())
@@ -5981,19 +6054,18 @@ mod tests {
 
         let result = job.execute(context).await;
 
-        assert_eq!(
-            builder.builds().len(),
-            1,
-            "the control plane builds the image"
-        );
+        assert_eq!(builder.builds().len(), 1, "the image is built");
         assert!(
-            !builder.requests.lock().unwrap()[0]
+            builder.requests.lock().unwrap()[0]
                 .registry_credentials
                 .is_empty(),
-            "a control-plane build receives the credentials"
+            "a build pulling nothing from the configured registry gets no credentials"
         );
         let lines = logs.lines.lock().unwrap().join("\n");
-        assert!(!lines.contains("pulls FROM images anonymously"), "{lines}");
+        assert!(
+            !lines.contains("with the configured registry credentials"),
+            "{lines}"
+        );
         drop(result);
     }
 
