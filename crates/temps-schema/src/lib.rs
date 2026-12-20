@@ -25,9 +25,12 @@ pub use error::{SchemaError, SchemaResult};
 pub use lock_capacity::{read_lock_capacity, LockCapacity, LockSlotsExhausted};
 pub use maintenance::{
     detach_telemetry_foreign_keys, reconcile_otel_trace_summaries,
-    remaining_telemetry_foreign_keys, run_post_migration_backfill,
+    remaining_telemetry_foreign_keys, run_access_consumer_backfill,
+    run_access_consumer_backfill_until, run_access_data_model_backfill_until,
+    run_access_foundation_backfill_until, run_post_migration_backfill,
     run_post_migration_backfill_streaming, run_post_migration_indexes,
-    run_post_migration_indexes_streaming, run_vault_audit_backfill, MaintenanceProgress,
+    run_post_migration_indexes_streaming, run_vault_audit_backfill, AccessConsumerBackfillSummary,
+    AccessDataModelBackfillSummary, AccessFoundationBackfillSummary, MaintenanceProgress,
     TelemetryForeignKey, VaultAuditBackfillSummary, DETACH_TELEMETRY_FOREIGN_KEYS_STEP,
 };
 pub use migrations::{
@@ -658,6 +661,55 @@ mod tests {
         assert!(
             state.try_get::<bool>("", "is_valid")?,
             "idx_visitor_last_seen must be valid after the retry"
+        );
+        Ok(())
+    }
+
+    /// The index of unfinished log merges is not built by the migrations,
+    /// whose transaction would scan all of `log_chunks` under lock at
+    /// startup, but by the post-migration build, valid and partial.
+    #[tokio::test]
+    async fn test_post_migration_indexes_build_the_unfinished_log_merges_index(
+    ) -> anyhow::Result<()> {
+        let Some((_container, db)) = start_fresh_db().await? else {
+            println!("Docker not available, skipping");
+            return Ok(());
+        };
+        run_migrations(db.as_ref()).await?;
+        let state = |db: std::sync::Arc<DbConnection>| async move {
+            let row = db
+                .query_one(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT i.indisvalid AS is_valid, \
+                            pg_get_expr(i.indpred, i.indrelid) AS predicate \
+                     FROM pg_index i \
+                     WHERE i.indexrelid = to_regclass('idx_log_chunks_unfinished_merges')"
+                        .to_owned(),
+                ))
+                .await?;
+            row.map(|row| {
+                Ok::<_, sea_orm::DbErr>((
+                    row.try_get::<bool>("", "is_valid")?,
+                    row.try_get::<String>("", "predicate")?,
+                ))
+            })
+            .transpose()
+        };
+        assert_eq!(
+            state(db.clone()).await?,
+            None,
+            "the migrations leave the index to the post-migration build"
+        );
+
+        run_post_migration_indexes(db.as_ref()).await?;
+        let (is_valid, predicate) = state(db.clone())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("idx_log_chunks_unfinished_merges was not built"))?;
+        assert!(is_valid, "the index is valid");
+        assert!(
+            predicate.contains("deleted_at IS NULL")
+                && predicate.contains("merged_from IS NOT NULL"),
+            "only unfinished merges are indexed: {predicate}"
         );
         Ok(())
     }

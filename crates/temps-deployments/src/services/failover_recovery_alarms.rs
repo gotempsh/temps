@@ -11,8 +11,12 @@
 //! This listens for `DeploymentFailed` events, and for a deployment whose
 //! trigger is `failover_recovery` raises a critical `DeploymentFailed` alarm
 //! naming the environment, the deployment it replaced and why it failed. A
-//! later successful deployment of the environment closes it, together with
-//! any "can't fail over" alarm about the environment.
+//! later successful deployment of the environment closes it. The same
+//! success closes the environment's node failover alarms ("can't fail
+//! over", "below its replica count") only when it restored the replica
+//! count: the environment serves that deployment, with at least as many
+//! running replicas as it was deployed with. Anything else leaves them for
+//! the next deployment or for an operator to resolve.
 //!
 //! Event-driven on purpose: a periodic scan for failed recoveries would read
 //! the deployments table every tick with no index to bound it. One lookup per
@@ -22,10 +26,12 @@
 
 use std::sync::Arc;
 
-use sea_orm::{DatabaseConnection, DbErr, EntityTrait};
+use sea_orm::{
+    ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait, QueryFilter,
+};
 use temps_core::retry::RetryConfig;
 use temps_core::{DeploymentFailedJob, DeploymentSucceededJob, Job, JobQueue, QueueError};
-use temps_entities::{deployments, projects};
+use temps_entities::{deployment_containers, deployments, environments, projects};
 use temps_monitoring::alarm_service::{
     AlarmError, AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest,
 };
@@ -45,7 +51,7 @@ const MAX_ATTEMPTS: u32 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FailoverRecoveryAlarmError {
-    #[error("Failed to load {what} for failed deployment {deployment_id}: {source}")]
+    #[error("Failed to load {what} for deployment {deployment_id}: {source}")]
     Database {
         deployment_id: i32,
         what: &'static str,
@@ -297,13 +303,79 @@ impl FailoverRecoveryAlarms {
         Ok(true)
     }
 
-    /// A successful deployment ends the environment's failed-recovery and
-    /// "can't fail over" alarms: it runs again.
+    /// Whether the environment of `event` serves its deployment with at
+    /// least as many running replicas as it was deployed with: what a
+    /// successful deployment must show to close the environment's node
+    /// failover alarms. A deployment the environment no longer serves (a
+    /// rollback or another deployment replaced it before this event was
+    /// read) proves nothing about the replica count now.
+    async fn replica_count_restored(
+        &self,
+        event: &DeploymentSucceededJob,
+    ) -> Result<bool, FailoverRecoveryAlarmError> {
+        let deployment_id = event.deployment_id;
+        let database = |what| {
+            move |source| FailoverRecoveryAlarmError::Database {
+                deployment_id,
+                what,
+                source,
+            }
+        };
+        let serving = environments::Entity::find_by_id(event.environment_id)
+            .one(self.db.as_ref())
+            .await
+            .map_err(database("the environment"))?
+            .and_then(|environment| environment.current_deployment_id);
+        if serving != Some(deployment_id) {
+            return Ok(false);
+        }
+        let Some(deployment) = deployments::Entity::find_by_id(deployment_id)
+            .one(self.db.as_ref())
+            .await
+            .map_err(database("the deployment"))?
+        else {
+            return Ok(false);
+        };
+        let wanted = deployment
+            .deployment_config
+            .as_ref()
+            .map_or(1, |config| config.replicas)
+            .max(1);
+        let running = deployment_containers::Entity::find()
+            .filter(deployment_containers::Column::DeploymentId.eq(deployment_id))
+            .filter(deployment_containers::Column::DeletedAt.is_null())
+            .filter(
+                Condition::any()
+                    .add(deployment_containers::Column::Status.eq("running"))
+                    .add(deployment_containers::Column::Status.is_null()),
+            )
+            .count(self.db.as_ref())
+            .await
+            .map_err(database("the running replicas"))?;
+        Ok(running >= u64::from(wanted.unsigned_abs()))
+    }
+
+    /// A successful deployment ends the environment's failed-recovery alarm:
+    /// it runs again. Its node failover alarms close only when the
+    /// deployment also restored the replica count
+    /// ([`Self::replica_count_restored`]).
     pub async fn on_deployment_succeeded(
         &self,
         event: &DeploymentSucceededJob,
     ) -> Result<(), FailoverRecoveryAlarmError> {
-        for alarm_type in [AlarmType::DeploymentFailed, AlarmType::NodeFailover] {
+        let mut alarm_types = vec![AlarmType::DeploymentFailed];
+        if self.replica_count_restored(event).await? {
+            alarm_types.push(AlarmType::NodeFailover);
+        } else {
+            info!(
+                project_id = event.project_id,
+                environment_id = event.environment_id,
+                deployment_id = event.deployment_id,
+                "Deployment succeeded, but the environment does not serve it with its full \
+                 replica count; its node failover alarms stay open"
+            );
+        }
+        for alarm_type in alarm_types {
             let closed = self
                 .alarm_service
                 .resolve_environment_alarms(event.project_id, event.environment_id, alarm_type)
@@ -626,20 +698,26 @@ mod tests {
         );
     }
 
+    /// The success of a deployment the environment does not serve (here no
+    /// longer exists) closes its failed-recovery alarm, but not its node
+    /// failover alarms: it says nothing about the replica count. What closes
+    /// those is tested against Postgres in the node health check's
+    /// `capacity_alarm_lifecycle`.
     #[tokio::test]
-    async fn a_successful_deployment_closes_the_environments_failover_alarms() {
+    async fn a_successful_deployment_closes_the_failed_recovery_alarm() {
         let mut open = inserted_alarm(5);
         open.status = "firing".to_string();
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
+                // The environment: gone, so it serves nothing.
+                .append_query_results([Vec::<temps_entities::environments::Model>::new()])
                 .append_query_results([vec![open]])
                 .append_query_results([vec![std::collections::BTreeMap::from([(
                     "id",
                     sea_orm::Value::from(5),
                 )])]])
                 // The resolved notification's project and environment
-                // lookups, then the second alarm type: nothing open.
-                .append_query_results([Vec::<alarms::Model>::new()])
+                // lookups.
                 .append_query_results([Vec::<alarms::Model>::new()])
                 .append_query_results([Vec::<alarms::Model>::new()])
                 .into_connection(),
@@ -667,7 +745,7 @@ mod tests {
             .into_transaction_log();
         let sql = format!("{log:?}");
         assert!(sql.contains("deployment_failed"), "{sql}");
-        assert!(sql.contains("node_failover"), "{sql}");
+        assert!(!sql.contains("node_failover"), "{sql}");
         assert!(sql.contains("WHERE id IN (5)"), "{sql}");
         assert!(queue
             .0

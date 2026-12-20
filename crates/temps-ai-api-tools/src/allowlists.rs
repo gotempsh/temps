@@ -999,6 +999,7 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_managed_environment_variables",
     "get_failure_report_preview",
     "get_deployment_by_upload_request_id",
+    "get_source_deployment_by_upload_request_id",
     "list_operations",
     // Backups
     "list_s3_sources",
