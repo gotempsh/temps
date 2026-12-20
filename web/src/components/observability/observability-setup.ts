@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { SetupSnippet } from '@/components/onboarding/SetupGuide'
+import { withCookielessTracker } from '@/components/project/analytics-tracker-snippets'
 
 /**
  * What the empty analytics, errors, traces and logs pages teach. Values that
@@ -34,7 +35,7 @@ export function serviceSetupHref(
     : '/projects'
 }
 
-export const analyticsSnippets: SetupSnippet[] = [
+const analyticsSnippetTemplates: SetupSnippet[] = [
   {
     value: 'react',
     label: 'React',
@@ -58,6 +59,19 @@ export const analyticsSnippets: SetupSnippet[] = [
 </script>`,
   },
 ]
+
+/**
+ * The analytics snippets for a project's identity mode: a cookieless
+ * project's tracker is told to store nothing on the device (`cookieless`,
+ * `data-cookieless`). With no project chosen, pass `true`: new projects start
+ * cookieless (ADR 109 D3).
+ */
+export function analyticsSnippets(cookieless: boolean): SetupSnippet[] {
+  return analyticsSnippetTemplates.map((snippet) => ({
+    ...snippet,
+    code: withCookielessTracker(snippet.code, cookieless),
+  }))
+}
 
 export const errorSnippets: SetupSnippet[] = [
   {

@@ -13,8 +13,16 @@
  * on the script tag.
  */
 
-const PROVIDER_TAG = /<TempsAnalyticsProvider\b([^>]*)>/g
-const TRACKER_SCRIPT = /<script\b([^>]*\bdata-base-path=[^>]*)>/g
+/**
+ * A tag's attributes up to its closing `>`, skipping a `>` inside a quoted
+ * value or a JSX expression (a placeholder such as `"<base-path>"`).
+ */
+const ATTRIBUTES = String.raw`((?:"[^"]*"|'[^']*'|\{[^}]*\}|[^>"'{])*)`
+const PROVIDER_TAG = new RegExp(
+  String.raw`<TempsAnalyticsProvider\b` + ATTRIBUTES + '>',
+  'g'
+)
+const SCRIPT_TAG = new RegExp(String.raw`<script\b` + ATTRIBUTES + '>', 'g')
 
 function withProviderProp(props: string): string {
   // The prop itself, not the word inside a value such as a host name.
@@ -54,9 +62,11 @@ export function withCookielessTracker(
       (_tag, props: string) =>
         `<TempsAnalyticsProvider${withProviderProp(props)}>`
     )
-    .replace(
-      TRACKER_SCRIPT,
-      (_tag, attributes: string) => `<script${withScriptAttribute(attributes)}>`
+    .replace(SCRIPT_TAG, (tag, attributes: string) =>
+      // Only the tracker's tag: the one that names where it sends data.
+      /(^|\s)data-base-path=/.test(attributes)
+        ? `<script${withScriptAttribute(attributes)}>`
+        : tag
     )
 }
 

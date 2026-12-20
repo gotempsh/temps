@@ -15,6 +15,7 @@ import { ingestSetupFixture } from '@/lib/ingest-setup.fixture'
 import { QueryContent } from './GlobalPage'
 import { ObservabilitySetupGuide } from './ObservabilitySetupGuide'
 import {
+  analyticsSnippets,
   serviceSetupHref,
   traceEnvironment,
   type ObservabilityKind,
@@ -115,6 +116,74 @@ describe('empty observability pages teach the setup', () => {
       expect(html).toContain(HAND_OFF_LABEL)
       expect(html).not.toContain('disabled=""')
     }
+  })
+
+  // With no service chosen the snippets follow the new-project default; a
+  // chosen service's follow its saved mode, and wait for it.
+  test('the analytics snippets follow the identity mode', () => {
+    // Both snippets, as copied: the provider prop and the script attribute.
+    const [react, script] = analyticsSnippets(true)
+    expect(react.code).toContain(
+      '<TempsAnalyticsProvider basePath="<base-path>" ingestKey="<ingest-key>" cookieless>'
+    )
+    expect(script.code).toContain('data-cookieless="true"')
+    const [persistentReact, persistentScript] = analyticsSnippets(false)
+    expect(persistentReact.code).not.toContain('cookieless')
+    expect(persistentScript.code).not.toContain('cookieless')
+
+    const cookielessTag =
+      'ingestKey=&quot;&lt;ingest-key&gt;&quot; cookieless&gt;'
+    const noService = render(<ObservabilitySetupGuide kind="analytics" />)
+    expect(noService).toContain(cookielessTag)
+
+    const withMode = (mode?: 'persistent' | 'cookieless' | 'failed') => {
+      const client = new QueryClient({
+        defaultOptions: {
+          queries: { retry: false, retryOnMount: false, staleTime: Infinity },
+        },
+      })
+      client.setQueryData<object>(
+        getProjectOptions({ path: { id: 7 } }).queryKey,
+        { id: 7, name: 'Storefront', slug: 'storefront' }
+      )
+      const identity = getAnalyticsIdentitySettingsOptions({
+        path: { project_id: 7 },
+      }).queryKey
+      if (mode === 'failed') {
+        client
+          .getQueryCache()
+          .build(client, { queryKey: identity })
+          .setState({
+            status: 'error',
+            data: undefined,
+            error: { detail: 'identity read failed' } as never,
+            errorUpdatedAt: Date.now(),
+            fetchStatus: 'idle',
+          })
+      } else if (mode) {
+        client.setQueryData<object>(identity, { mode, project_id: 7 })
+      }
+      return render(
+        <ObservabilitySetupGuide kind="analytics" projectId={7} />,
+        client
+      )
+    }
+    const persistent = withMode('persistent')
+    expect(persistent).toContain('TempsAnalyticsProvider')
+    expect(persistent).not.toContain('cookieless')
+
+    const cookieless = withMode('cookieless')
+    expect(cookieless).toContain(cookielessTag)
+
+    const loading = withMode()
+    expect(loading).toContain('data-testid="identity-mode-loading"')
+    expect(loading).not.toContain('TempsAnalyticsProvider')
+
+    const failed = withMode('failed')
+    expect(failed).toContain(
+      'Could not load the project&#x27;s visitor identity'
+    )
+    expect(failed).not.toContain('TempsAnalyticsProvider')
   })
 
   test('manual trace export names the project, as API-key ingest requires', () => {

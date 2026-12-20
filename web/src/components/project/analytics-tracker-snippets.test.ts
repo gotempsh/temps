@@ -105,6 +105,33 @@ describe('cookieless in a prop value', () => {
   })
 })
 
+describe('placeholders holding a >', () => {
+  // The empty-page guide's snippets carry `<base-path>` placeholders; the
+  // tag ends at its own `>`, not at the one inside a quoted value.
+  test('the prop and attribute go on the tag, not inside a value', () => {
+    const react = withCookielessTracker(
+      '<TempsAnalyticsProvider basePath="<base-path>" ingestKey="<ingest-key>">',
+      true
+    )
+    expect(react).toBe(
+      '<TempsAnalyticsProvider basePath="<base-path>" ingestKey="<ingest-key>" cookieless>'
+    )
+    const script = withCookielessTracker(
+      `<script
+  defer
+  data-base-path="<base-path>"
+  data-ingest-key="<ingest-key>"
+  src="https://cdn.example.com/temps.min.js">
+</script>`,
+      true
+    )
+    expect(script).toContain('data-base-path="<base-path>"')
+    expect(script).toContain(
+      '  data-cookieless="true"\n  src="https://cdn.example.com/temps.min.js">'
+    )
+  })
+})
+
 describe('trackerIsCookieless', () => {
   test('only a project known to be persistent gets the persistent snippet', () => {
     expect(trackerIsCookieless('persistent')).toBe(false)
