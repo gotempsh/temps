@@ -269,6 +269,30 @@ async fn an_admin_changes_the_default_and_the_change_is_audited() {
     assert_eq!(recorded["user_id"], 7);
 }
 
+/// The change is committed and audited before the nodes are read; a failure
+/// there leaves the report out instead of answering 500 for a change that
+/// stands (a client retrying it would write and audit it twice).
+#[tokio::test]
+async fn a_saved_default_is_answered_when_the_enforcement_read_fails() {
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![settings_row("open", None)]])
+        .append_query_results([vec![settings_row("restricted", Some(7))]])
+        .append_query_errors([sea_orm::DbErr::Custom("connection reset".into())]);
+    let (state, audit) = mock_state(db);
+    let (status, body) = send(
+        state,
+        Some(auth(Role::Admin)),
+        "PATCH",
+        "/network-policy/settings",
+        Some(r#"{"default_environment_egress":"restricted"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["default_environment_egress"], "restricted");
+    assert_eq!(body["enforcement"], serde_json::Value::Null, "{body}");
+    assert_eq!(audit.entries().len(), 1);
+}
+
 #[tokio::test]
 async fn an_invalid_default_is_a_problem_and_writes_nothing() {
     // `closed` is not a profile; `none` is one, but not an instance default.
@@ -317,6 +341,20 @@ async fn a_stored_setting_the_server_cannot_read_is_a_500_problem() {
     );
 }
 
+/// A migrated database, or `None` when no container runtime answers. Any
+/// other failure (a migration, the image) fails the test instead of
+/// skipping it.
+async fn test_database() -> Option<TestDatabase> {
+    match TestDatabase::with_migrations().await {
+        Ok(db) => Some(db),
+        Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
+            eprintln!("Docker unavailable, skipping: {e}");
+            None
+        }
+        Err(e) => panic!("could not set up the migrated test database: {e:#}"),
+    }
+}
+
 async fn id(db: &sea_orm::DatabaseConnection, sql: &str) -> i32 {
     db.query_one(Statement::from_string(DatabaseBackend::Postgres, sql))
         .await
@@ -330,12 +368,8 @@ async fn id(db: &sea_orm::DatabaseConnection, sql: &str) -> i32 {
 /// set, whether the node it runs on enforces.
 #[tokio::test]
 async fn a_restricted_environment_on_a_node_that_is_not_enforcing_says_so() {
-    let db = match TestDatabase::with_migrations().await {
-        Ok(db) => db,
-        Err(e) => {
-            eprintln!("Docker/TimescaleDB unavailable, skipping: {e}");
-            return;
-        }
+    let Some(db) = test_database().await else {
+        return;
     };
     let conn = db.connection_arc();
     let c = conn.as_ref();
@@ -460,6 +494,20 @@ async fn a_restricted_environment_on_a_node_that_is_not_enforcing_says_so() {
         "{enforcement}"
     );
 
+    // A stopped container is not where the environment runs.
+    c.execute_unprepared("UPDATE deployment_containers SET status = 'stopped'")
+        .await
+        .expect("stop");
+    let (_, policy) = send(state.clone(), admin(), "GET", &subject, None).await;
+    assert_eq!(policy["enforcement"]["placed"], false, "{policy}");
+    assert_eq!(policy["enforcement"]["configured"], true, "{policy}");
+    // Running again, it is.
+    c.execute_unprepared("UPDATE deployment_containers SET status = 'running'")
+        .await
+        .expect("start");
+    let (_, policy) = send(state.clone(), admin(), "GET", &subject, None).await;
+    assert_eq!(policy["enforcement"]["placed"], true, "{policy}");
+
     // A removed container no longer counts as a placement.
     c.execute_unprepared("UPDATE deployment_containers SET deleted_at = NOW()")
         .await
@@ -559,12 +607,8 @@ async fn the_environment_policy_is_refused_outside_the_callers_projects() {
 
 #[tokio::test]
 async fn a_project_member_reads_their_environments_policy_and_no_other() {
-    let test_db = match TestDatabase::with_migrations().await {
-        Ok(db) => db,
-        Err(e) => {
-            eprintln!("Docker/TimescaleDB unavailable, skipping: {e}");
-            return;
-        }
+    let Some(test_db) = test_database().await else {
+        return;
     };
     let conn = test_db.connection_arc();
     let c = conn.as_ref();

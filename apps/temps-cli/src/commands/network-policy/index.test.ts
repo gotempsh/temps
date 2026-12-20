@@ -213,4 +213,10 @@ describe('describeEnforcement', () => {
     expect(result.summary).toBe('no, not on every node it could be placed on')
     expect(result.warning).toBe('No node is available.')
   })
+
+  test('a saved change whose enforcement could not be read says so instead of guessing', () => {
+    const result = describeEnforcement(null)
+    expect(result.summary).toBe('unknown')
+    expect(result.warning).toContain('could not be checked')
+  })
 })

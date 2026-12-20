@@ -23,7 +23,7 @@ use temps_core::{AuditContext, AuditLogger, AuditOperation, RequestMetadata, Utc
 use temps_entities::network_policy_rules;
 use temps_workload::WorkloadRef;
 use temps_workload_netpol::{NodeMode, PortRange};
-use tracing::error;
+use tracing::{error, warn};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::enforcement::{Enforcement, EnforcementNode};
@@ -448,7 +448,9 @@ pub struct ProfileChangeResponse {
     pub profile: ProfileResponse,
     /// Whether the nodes this workload runs on enforce. A profile is stored
     /// either way; when this is not `configured` it filters nothing yet.
-    pub enforcement: EnforcementResponse,
+    /// `null` when the profile was saved but reading where it is enforced
+    /// failed: the change stands, and `GET` on the subject reports it.
+    pub enforcement: Option<EnforcementResponse>,
 }
 
 /// Instance-wide network policy settings.
@@ -466,17 +468,41 @@ pub struct NetworkPolicySettingsResponse {
     /// Whether every node enforces: what a new environment gets wherever it
     /// is placed. When not `configured`, a restricted default is stored on
     /// new environments but filters nothing on the nodes named in `reason`.
-    pub enforcement: EnforcementResponse,
+    /// `null` only in the answer to a change that was saved when reading
+    /// the nodes then failed: the change stands, and `GET` reports it.
+    pub enforcement: Option<EnforcementResponse>,
 }
 
 impl NetworkPolicySettingsResponse {
-    fn new(settings: InstanceSettings, enforcement: Enforcement) -> Self {
+    fn new(settings: InstanceSettings, enforcement: Option<Enforcement>) -> Self {
         Self {
             default_environment_egress: profile_str(settings.default_environment_egress)
                 .to_string(),
             updated_at: settings.updated_at,
             updated_by: settings.updated_by,
-            enforcement: enforcement.into(),
+            enforcement: enforcement.map(Into::into),
+        }
+    }
+}
+
+/// The enforcement report that goes with a change already committed and
+/// audited. Failing the request now would answer 500 for a change that
+/// stands, and a client retrying it would write it twice; the report is
+/// informational, so it is left out (`null`) and the failure logged.
+fn enforcement_after_write(
+    read: Result<Enforcement, NetworkPolicyError>,
+    change: &str,
+) -> Option<Enforcement> {
+    match read {
+        Ok(enforcement) => Some(enforcement),
+        Err(e) => {
+            warn!(
+                change,
+                error = %e,
+                "Network policy change saved, but reading where it is enforced failed; \
+                 answering without the enforcement report"
+            );
+            None
         }
     }
 }
@@ -901,10 +927,13 @@ async fn set_profile(
     audit.record(&state.audit).await;
     // The profile is stored; whether it filters anything depends on the
     // nodes the workload runs on, so the answer says so.
-    let enforcement = state.service.enforcement(subject).await?;
+    let enforcement = enforcement_after_write(
+        state.service.enforcement(subject).await,
+        &format!("profile of {subject}"),
+    );
     Ok(Json(ProfileChangeResponse {
         profile: ProfileResponse::from(profiles),
-        enforcement: enforcement.into(),
+        enforcement: enforcement.map(Into::into),
     }))
 }
 
@@ -929,7 +958,7 @@ async fn get_network_policy_settings(
     let enforcement = state.service.instance_enforcement().await?;
     Ok(Json(NetworkPolicySettingsResponse::new(
         settings,
-        enforcement,
+        Some(enforcement),
     )))
 }
 
@@ -964,7 +993,10 @@ async fn update_network_policy_settings(
     audit.default_environment_egress =
         Some(profile_str(settings.default_environment_egress).to_string());
     audit.record(&state.audit).await;
-    let enforcement = state.service.instance_enforcement().await?;
+    let enforcement = enforcement_after_write(
+        state.service.instance_enforcement().await,
+        "default environment egress",
+    );
     Ok(Json(NetworkPolicySettingsResponse::new(
         settings,
         enforcement,

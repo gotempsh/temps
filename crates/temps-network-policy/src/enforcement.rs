@@ -207,12 +207,17 @@ struct PlacementRow {
 }
 
 /// The nodes a deployment's live containers are on; a `NULL` node is the
-/// control plane.
+/// control plane. Live is what the route table serves: not removed, and a
+/// status that is unset or `running`. A stopped, exited or retired container
+/// is not where the environment runs, and counting its node would report a
+/// gap (or a protection) that does not apply; when it runs again its status
+/// is `running` and the next read includes it.
 const ENVIRONMENT_PLACEMENT_SQL: &str = "\
     SELECT DISTINCT COALESCE(dc.node_id, 0) AS node_id \
     FROM deployment_containers dc \
     JOIN deployments d ON d.id = dc.deployment_id \
-    WHERE d.environment_id = $1 AND dc.deleted_at IS NULL";
+    WHERE d.environment_id = $1 AND dc.deleted_at IS NULL \
+      AND (dc.status IS NULL OR dc.status = 'running')";
 
 const SANDBOX_PLACEMENT_SQL: &str = "\
     SELECT COALESCE(node_id, 0) AS node_id \

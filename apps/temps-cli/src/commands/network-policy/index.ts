@@ -141,12 +141,20 @@ export const DEFAULT_ENVIRONMENT_EGRESS = ['open', 'restricted'] as const
  * Whether a policy is applied where the workload runs, as one line, and the
  * warning to print when it is not. A profile is stored either way; on a node
  * that does not enforce it filters nothing, and the output must not imply
- * otherwise.
+ * otherwise. The answer to a change has no report (`null`) when the change
+ * was saved but reading the nodes then failed; that is said, not guessed.
  */
-export function describeEnforcement(enforcement: EnforcementResponse): {
+export function describeEnforcement(enforcement: EnforcementResponse | null | undefined): {
   summary: string
   warning: string | null
 } {
+  if (!enforcement) {
+    return {
+      summary: 'unknown',
+      warning:
+        'The change was saved, but whether it is enforced could not be checked. Run the matching show command to see it.',
+    }
+  }
   const enforcing = enforcement.nodes.filter((node) => node.enforcing).length
   const where = enforcement.placed ? 'where it runs' : 'on every node it could be placed on'
   if (enforcement.configured) {
@@ -580,7 +588,7 @@ function printSettings(settings: NetworkPolicySettingsResponse): void {
   keyValue('Updated', formatRelativeTime(settings.updated_at))
   const enforcement = describeEnforcement(settings.enforcement)
   keyValue('Enforced', enforcement.summary)
-  if (settings.default_environment_egress !== 'open' && enforcement.warning) {
+  if ((settings.default_environment_egress !== 'open' || !settings.enforcement) && enforcement.warning) {
     warning(enforcement.warning)
   }
 }

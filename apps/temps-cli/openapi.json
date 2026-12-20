@@ -59068,8 +59068,15 @@
             "type": "string"
           },
           "enforcement": {
-            "$ref": "#/components/schemas/EnforcementResponse",
-            "description": "Whether every node enforces: what a new environment gets wherever it\nis placed. When not `configured`, a restricted default is stored on\nnew environments but filters nothing on the nodes named in `reason`."
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EnforcementResponse",
+                "description": "Whether every node enforces: what a new environment gets wherever it\nis placed. When not `configured`, a restricted default is stored on\nnew environments but filters nothing on the nodes named in `reason`.\n`null` only in the answer to a change that was saved when reading\nthe nodes then failed: the change stands, and `GET` reports it."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "updated_at": {
             "format": "date-time",
@@ -59086,8 +59093,7 @@
         },
         "required": [
           "default_environment_egress",
-          "updated_at",
-          "enforcement"
+          "updated_at"
         ],
         "type": "object"
       },
@@ -68935,13 +68941,17 @@
           {
             "properties": {
               "enforcement": {
-                "$ref": "#/components/schemas/EnforcementResponse",
-                "description": "Whether the nodes this workload runs on enforce. A profile is stored\neither way; when this is not `configured` it filters nothing yet."
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/EnforcementResponse",
+                    "description": "Whether the nodes this workload runs on enforce. A profile is stored\neither way; when this is not `configured` it filters nothing yet.\n`null` when the profile was saved but reading where it is enforced\nfailed: the change stands, and `GET` on the subject reports it."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
-            "required": [
-              "enforcement"
-            ],
             "type": "object"
           }
         ],

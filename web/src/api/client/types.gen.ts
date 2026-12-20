@@ -27783,12 +27783,7 @@ export type NetworkPolicySettingsResponse = {
      * service links allow). Existing environments keep their profile.
      */
     default_environment_egress: string;
-    /**
-     * Whether every node enforces: what a new environment gets wherever it
-     * is placed. When not `configured`, a restricted default is stored on
-     * new environments but filters nothing on the nodes named in `reason`.
-     */
-    enforcement: EnforcementResponse;
+    enforcement?: EnforcementResponse | null;
     updated_at: string;
     /**
      * The user who last changed the settings, if anyone has.
@@ -33130,11 +33125,7 @@ export type ProblemDetails = {
  * runs.
  */
 export type ProfileChangeResponse = ProfileResponse & {
-    /**
-     * Whether the nodes this workload runs on enforce. A profile is stored
-     * either way; when this is not `configured` it filters nothing yet.
-     */
-    enforcement: EnforcementResponse;
+    enforcement?: EnforcementResponse | null;
 };
 
 export type ProfileResponse = {

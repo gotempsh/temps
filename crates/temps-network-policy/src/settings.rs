@@ -9,7 +9,8 @@
 //! environment's profile.
 
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use sea_orm::sea_query::OnConflict;
+use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, QuerySelect, Set, TransactionTrait};
 use temps_core::UtcDateTime;
 use temps_entities::network_policy_settings;
 use temps_workload_netpol::Profile;
@@ -49,31 +50,60 @@ impl InstanceSettings {
 }
 
 impl NetworkPolicyService {
-    async fn settings_row(&self) -> Result<network_policy_settings::Model, NetworkPolicyError> {
-        if let Some(row) = network_policy_settings::Entity::find_by_id(SETTINGS_ROW_ID)
-            .one(self.db.as_ref())
+    /// The settings row, recreated with the defaults if someone removed it
+    /// (the migration inserts it). Two concurrent first reads both insert
+    /// with `ON CONFLICT DO NOTHING` and then read the one row that won.
+    async fn settings_row<C: ConnectionTrait>(
+        db: &C,
+        lock: bool,
+    ) -> Result<network_policy_settings::Model, NetworkPolicyError> {
+        let find = || {
+            let query = network_policy_settings::Entity::find_by_id(SETTINGS_ROW_ID);
+            if lock {
+                query.lock_exclusive()
+            } else {
+                query
+            }
+        };
+        if let Some(row) = find()
+            .one(db)
             .await
             .map_err(NetworkPolicyError::db("read the network policy settings"))?
         {
             return Ok(row);
         }
-        // The migration inserts the row; recreate it with the defaults if
-        // someone removed it.
-        network_policy_settings::ActiveModel {
+        let defaults = network_policy_settings::ActiveModel {
             id: Set(SETTINGS_ROW_ID),
             default_environment_egress: Set(profile_str(Profile::Open).to_string()),
             updated_by: Set(None),
             updated_at: Set(Utc::now()),
-        }
-        .insert(self.db.as_ref())
-        .await
-        .map_err(NetworkPolicyError::db(
-            "create the network policy settings row",
-        ))
+        };
+        network_policy_settings::Entity::insert(defaults)
+            .on_conflict(
+                OnConflict::column(network_policy_settings::Column::Id)
+                    .do_nothing()
+                    .to_owned(),
+            )
+            .do_nothing()
+            .exec(db)
+            .await
+            .map_err(NetworkPolicyError::db(
+                "create the network policy settings row",
+            ))?;
+        find()
+            .one(db)
+            .await
+            .map_err(NetworkPolicyError::db("read the network policy settings"))?
+            .ok_or_else(|| NetworkPolicyError::Database {
+                operation: "read the network policy settings row after recreating it",
+                source: sea_orm::DbErr::RecordNotFound(format!(
+                    "network_policy_settings id {SETTINGS_ROW_ID}"
+                )),
+            })
     }
 
     pub async fn instance_settings(&self) -> Result<InstanceSettings, NetworkPolicyError> {
-        InstanceSettings::from_row(self.settings_row().await?)
+        InstanceSettings::from_row(Self::settings_row(self.db.as_ref(), false).await?)
     }
 
     /// Sets the egress profile newly created environments start with, and
@@ -82,6 +112,10 @@ impl NetworkPolicyService {
     /// Existing environments keep their profile. `none` is refused: a new
     /// environment that reaches nothing, not even the services linked to it,
     /// cannot be deployed onto, so it is a per-environment choice only.
+    ///
+    /// The read and the write are one transaction holding the row lock, so
+    /// two concurrent changes each report the value the other replaced, and
+    /// the audit trail's "previous" values chain without a gap.
     pub async fn set_default_environment_egress(
         &self,
         egress: Profile,
@@ -94,18 +128,21 @@ impl NetworkPolicyService {
                  services linked to it",
             ));
         }
-        let row = self.settings_row().await?;
+        let txn = self.db.begin().await.map_err(NetworkPolicyError::db(
+            "begin the default environment egress change",
+        ))?;
+        let row = Self::settings_row(&txn, true).await?;
         let previous = InstanceSettings::from_row(row.clone())?.default_environment_egress;
         let mut active: network_policy_settings::ActiveModel = row.into();
         active.default_environment_egress = Set(profile_str(egress).to_string());
         active.updated_by = Set(updated_by);
         active.updated_at = Set(Utc::now());
-        let row = active
-            .update(self.db.as_ref())
-            .await
-            .map_err(NetworkPolicyError::db(
-                "set the default environment egress profile",
-            ))?;
+        let row = active.update(&txn).await.map_err(NetworkPolicyError::db(
+            "set the default environment egress profile",
+        ))?;
+        txn.commit().await.map_err(NetworkPolicyError::db(
+            "commit the default environment egress change",
+        ))?;
         Ok((previous, InstanceSettings::from_row(row)?))
     }
 }
@@ -180,10 +217,12 @@ mod tests {
                 let service = Arc::new(NetworkPolicyService::new(db.connection_arc()));
                 Some((db, service))
             }
-            Err(e) => {
-                eprintln!("Docker/TimescaleDB unavailable, skipping: {e}");
+            Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
+                eprintln!("Docker unavailable, skipping: {e}");
                 None
             }
+            // A migration or image failure is a test failure, not a skip.
+            Err(e) => panic!("could not set up the migrated test database: {e:#}"),
         }
     }
 

@@ -828,9 +828,13 @@ impl NetworkPolicyService {
             .map_err(NetworkPolicyError::db(
                 "read the links that point at a subject",
             ))?;
+        // Placement first, then the modes, as in `enforcement()`: a node that
+        // joins between the two reads is then assessed with its current
+        // mode rather than missed. The two reads are not one snapshot; the
+        // report is informational, and the next read reflects any change.
+        let placed_on = self.placement(subject).await?;
         let nodes = self.node_modes().await?;
-        let enforcement =
-            crate::enforcement::assess(subject, &self.placement(subject).await?, &nodes);
+        let enforcement = crate::enforcement::assess(subject, &placed_on, &nodes);
         // A stored `enforce` on a node without a live enforcer is not real.
         let enforcing_nodes = nodes
             .into_iter()
