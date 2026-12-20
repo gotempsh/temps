@@ -9,7 +9,6 @@
 //! email provider reaching them.
 
 use super::*;
-use futures::StreamExt;
 
 /// The configuration fields that decide where a provider's messages go, by
 /// provider type. Credentials, sender names and transport options are left
@@ -50,14 +49,17 @@ const DEPARTED_SEND_CONCURRENCY: usize = 4;
 /// providers have their own timeouts, up to 120 seconds for a webhook.
 const DEPARTED_DESTINATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(130);
 
-/// Longest one removed email provider may take to tell the administrators
-/// before the ones it has not told are tried on the next, so a server that
-/// accepts connections and never answers cannot use up the whole budget.
+/// Longest one removed email provider may take to tell one administrator,
+/// once that message's turn comes, before the administrator is tried on the
+/// next: a server that accepts connections and never answers holds each
+/// message up this long at most, and every carrier gets its own.
 const ADMINISTRATOR_CARRIER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// Send `notification` through `email` to each of `recipients` on its own,
-/// a few at a time, for at most `within`. Returns the indexes of the
-/// recipients it reached; one not reached in time counts as not reached.
+/// a few at a time, giving each at most `within` once its turn comes, so a
+/// recipient queued behind slow ones still gets its full share. Returns the
+/// indexes of the recipients it reached; one not reached in time counts as
+/// not reached.
 async fn send_to_each_within(
     email: &EmailProvider,
     recipients: &[String],
@@ -67,43 +69,28 @@ async fn send_to_each_within(
 ) -> std::collections::HashSet<usize> {
     let sending = tokio::sync::Semaphore::new(DEPARTED_SEND_CONCURRENCY);
     let sending = &sending;
-    let mut sends: futures::stream::FuturesUnordered<_> = recipients
-        .iter()
-        .enumerate()
-        .map(|(index, recipient)| async move {
-            let Ok(_permit) = sending.acquire().await else {
-                return (index, false);
-            };
-            let sent = email
-                .send_only_to(notification, vec![recipient.clone()])
-                .await
-                .is_ok();
-            (index, sent)
-        })
-        .collect();
-    let mut reached = std::collections::HashSet::new();
-    let deadline = tokio::time::sleep(within);
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            next = sends.next() => match next {
-                Some((index, true)) => {
-                    reached.insert(index);
-                }
-                Some((_, false)) => {}
-                None => break,
-            },
-            () = &mut deadline => {
+    let sends = recipients.iter().enumerate().map(|(index, recipient)| async move {
+        let Ok(_permit) = sending.acquire().await else {
+            return None;
+        };
+        let send = email.send_only_to(notification, vec![recipient.clone()]);
+        match tokio::time::timeout(within, send).await {
+            Ok(sent) => sent.is_ok().then_some(index),
+            Err(_) => {
                 warn!(
                     provider_id,
                     timeout_secs = within.as_secs(),
-                    "an email provider did not finish telling the administrators in time; the rest are tried on the next"
+                    "an email provider did not tell an administrator in time; they are tried on the next"
                 );
-                break;
+                None
             }
         }
-    }
-    reached
+    });
+    futures::future::join_all(sends)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// The mailboxes in `config`'s `to_addresses`; see [`mailbox_address`].
@@ -355,8 +342,8 @@ impl NotificationService {
     }
 
     /// [`Self::tell_departed`], giving each destination `per_destination`
-    /// (counted once its turn comes) and each carrier of the
-    /// administrators' notice `per_carrier`.
+    /// (counted once its turn comes) and each administrators' message
+    /// through a carrier `per_carrier` (likewise).
     async fn tell_departed_within(
         &self,
         departures: Departures,
@@ -507,8 +494,8 @@ impl NotificationService {
     /// Tell each of `administrators` once, through the first of `carriers`
     /// (email providers the change removed) that accepts a message to them:
     /// an administrator one server refuses, or does not answer for within
-    /// `per_carrier`, is tried on the next. Returns the carriers that told
-    /// at least one.
+    /// `per_carrier` of their message starting, is tried on the next.
+    /// Returns the carriers that told at least one.
     async fn tell_administrators_departed(
         &self,
         carriers: &[&DepartedDestination],
@@ -1096,6 +1083,30 @@ mod tests {
             }
         });
         (port, most_seen)
+    }
+
+    /// Each recipient gets the whole limit once its send starts: the one
+    /// queued behind as many slow sends as run at once is still reached,
+    /// though the batch takes longer than the limit.
+    #[tokio::test]
+    async fn a_recipient_queued_behind_slow_sends_gets_its_own_time() {
+        let (port, _) = start_counting_smtp_server(std::time::Duration::from_millis(300)).await;
+        let email = smtp_test_provider(port, &[]).await;
+        let recipients: Vec<String> = (0..=DEPARTED_SEND_CONCURRENCY)
+            .map(|index| format!("admin{index}@example.test"))
+            .collect();
+        let notice = Notification::new("Notification channel changed or removed", "Notice");
+
+        let reached = send_to_each_within(
+            &email,
+            &recipients,
+            &notice,
+            std::time::Duration::from_millis(500),
+            1,
+        )
+        .await;
+
+        assert_eq!(reached.len(), recipients.len(), "{reached:?}");
     }
 
     /// Telling many recipients keeps only a few sends in flight at once.
