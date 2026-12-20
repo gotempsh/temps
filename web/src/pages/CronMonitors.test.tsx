@@ -220,7 +220,7 @@ test('a severity chosen in the form is sent on create', async () => {
   )
 })
 
-test('an edit that leaves the severity alone does not send it', async () => {
+test('an edit that changes only the runtime sends only the runtime', async () => {
   const bodies: Record<string, unknown>[] = []
   serveMonitorWrites(bodies)
   const view = renderCronForm('/check-ins/4/edit')
@@ -233,13 +233,11 @@ test('an edit that leaves the severity alone does not send it', async () => {
     fireEvent.submit(severity.closest('form')!)
   })
   await waitFor(() => expect(bodies.length).toBe(1))
-  const config = bodies[0].config as Record<string, unknown>
-  expect(config.max_runtime).toBe(45)
   // A severity loaded earlier could undo a change made since in another tab.
-  expect('severity' in config).toBe(false)
+  expect(bodies[0].config).toEqual({ max_runtime: 45 })
 })
 
-test('an edit that changes the severity sends it', async () => {
+test('an edit that changes only the severity sends only the severity', async () => {
   const bodies: Record<string, unknown>[] = []
   serveMonitorWrites(bodies)
   const view = renderCronForm('/check-ins/4/edit')
@@ -251,7 +249,26 @@ test('an edit that changes the severity sends it', async () => {
     fireEvent.submit(severity.closest('form')!)
   })
   await waitFor(() => expect(bodies.length).toBe(1))
-  expect((bodies[0].config as Record<string, unknown>).severity).toBe('info')
+  // The runtime and schedule this tab loaded may be stale: a newer value
+  // saved elsewhere is kept, and the monitor's health is not reset.
+  expect(bodies[0].config).toEqual({ severity: 'info' })
+})
+
+test('an edit that changes the schedule sends the whole schedule', async () => {
+  const bodies: Record<string, unknown>[] = []
+  serveMonitorWrites(bodies)
+  const view = renderCronForm('/check-ins/4/edit')
+  const severity = await view.findByLabelText('Alarm severity')
+  fireEvent.change(view.getByLabelText('Crontab expression'), {
+    target: { value: '15 3 * * *' },
+  })
+  await act(async () => {
+    fireEvent.submit(severity.closest('form')!)
+  })
+  await waitFor(() => expect(bodies.length).toBe(1))
+  expect(bodies[0].config).toEqual({
+    schedule: { type: 'crontab', value: '15 3 * * *' },
+  })
 })
 
 test('a monitor page checks notification delivery at the monitor severity', async () => {

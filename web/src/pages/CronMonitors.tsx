@@ -41,6 +41,7 @@ import {
 import type {
   CronMonitorView,
   MonitorConfig,
+  MonitorConfigPatch,
   ProjectResponse,
 } from '@/api/client'
 import {
@@ -717,6 +718,28 @@ const cronFormSchema = z
   })
 type CronFormValues = z.infer<typeof cronFormSchema>
 
+/**
+ * The fields of `config` edited in the form. A value loaded in an older tab
+ * must not undo a change saved since in another, so an edit sends only what
+ * was changed here; the server keeps the rest.
+ */
+function changedConfig(
+  config: MonitorConfig,
+  dirty: (name: keyof CronFormValues) => boolean
+): MonitorConfigPatch {
+  const patch: MonitorConfigPatch = {}
+  if ((['kind', 'cron', 'interval', 'unit'] as const).some(dirty))
+    patch.schedule = config.schedule
+  if (dirty('timezone')) patch.timezone = config.timezone
+  if (dirty('margin')) patch.checkin_margin = config.checkin_margin
+  if (dirty('runtime')) patch.max_runtime = config.max_runtime
+  if (dirty('failures'))
+    patch.failure_issue_threshold = config.failure_issue_threshold
+  if (dirty('recoveries')) patch.recovery_threshold = config.recovery_threshold
+  if (dirty('severity')) patch.severity = config.severity
+  return patch
+}
+
 function CronForm({
   project,
   monitor,
@@ -780,12 +803,14 @@ function CronForm({
         severity: values.severity,
       }
       if (monitor) {
-        // A severity loaded in an older tab must not undo a newer change,
-        // so it is sent only when edited here.
-        if (!form.getFieldState('severity').isDirty) delete config.severity
         const result = await updateCronMonitor({
           path: { project_id: project.id, monitor_id: monitor.id },
-          body: { config },
+          body: {
+            config: changedConfig(
+              config,
+              (name) => form.getFieldState(name).isDirty
+            ),
+          },
           throwOnError: true,
         })
         return result.data
@@ -936,7 +961,9 @@ function CronForm({
             <Select
               value={kind}
               onValueChange={(v) =>
-                form.setValue('kind', v as CronFormValues['kind'])
+                form.setValue('kind', v as CronFormValues['kind'], {
+                  shouldDirty: true,
+                })
               }
             >
               <SelectTrigger {...props}>
@@ -971,7 +998,9 @@ function CronForm({
                 <Select
                   value={unit}
                   onValueChange={(value) =>
-                    form.setValue('unit', value as CronFormValues['unit'])
+                    form.setValue('unit', value as CronFormValues['unit'], {
+                      shouldDirty: true,
+                    })
                   }
                 >
                   <SelectTrigger {...props}>
