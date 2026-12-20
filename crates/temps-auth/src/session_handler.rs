@@ -348,7 +348,10 @@ mod tests {
     use crate::http_test_support::{
         insert_user, recording_auth_state, router, send, RecordingAudit,
     };
-    use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder};
+    use sea_orm::{
+        ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
+        QueryOrder, QuerySelect, TransactionTrait,
+    };
     use temps_entities::types::RoleType;
     use temps_entities::{sessions, users};
     use temps_test_utils::TestDatabase;
@@ -503,6 +506,56 @@ mod tests {
     /// Issuing a session reads the lifetime through its own transaction, so
     /// a one-connection pool neither waits for a second connection nor falls
     /// back to the lifetime issued when the setting cannot be read.
+    /// Signing a user out everywhere takes the user's lock, as completing a
+    /// sign-in challenge does when it writes the session that replaces the
+    /// challenge. A session committed while the sign-out waits is therefore
+    /// visible to its delete instead of surviving a sign-out that reported
+    /// success.
+    #[tokio::test]
+    async fn signing_out_everywhere_waits_for_a_sign_in_holding_the_user_lock() {
+        let Some(fx) = fixture().await else {
+            return;
+        };
+        let user = fx.user("racing", RoleType::User).await;
+        let neighbour = fx.user("neighbour", RoleType::User).await;
+        fx.sign_in(user.id).await;
+        fx.sign_in(neighbour.id).await;
+
+        // The sign-in completing: the user lock, then a new session row.
+        let completion = fx.db.begin().await.unwrap();
+        users::Entity::find_by_id(user.id)
+            .lock_exclusive()
+            .one(&completion)
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        sessions::ActiveModel {
+            user_id: Set(user.id),
+            session_token: Set(crate::auth_service::stored_session_token("racing-session")),
+            expires_at: Set(now + chrono::Duration::hours(1)),
+            mfa_pending: Set(false),
+            created_at: Set(Some(now)),
+            ..Default::default()
+        }
+        .insert(&completion)
+        .await
+        .unwrap();
+        let (revoked, ()) = tokio::join!(
+            fx.state.user_service.revoke_user_sessions(user.id, None),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                completion.commit().await.unwrap();
+            }
+        );
+        let revoked = revoked.expect("the sign-out succeeds");
+        assert_eq!(
+            revoked.sessions, 2,
+            "both the earlier and the racing session"
+        );
+        assert_eq!(fx.session_count(user.id).await, 0);
+        assert_eq!(fx.session_count(neighbour.id).await, 1);
+    }
+
     #[tokio::test]
     async fn a_one_connection_pool_issues_sessions_with_the_configured_lifetime() {
         let Some(fx) = fixture().await else {

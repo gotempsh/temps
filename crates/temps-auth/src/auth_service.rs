@@ -8,8 +8,8 @@ use axum::http::HeaderMap;
 use chrono::{Duration, Utc};
 use rand::RngExt;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, JoinType, PaginatorTrait,
+    QueryFilter, QuerySelect, RelationTrait, Set, TransactionTrait,
 };
 use serde::Serialize;
 use std::sync::Arc;
@@ -87,6 +87,10 @@ pub enum AuthError {
         "User {user_id} enabled MFA after the first factor was checked; a session needs the second factor"
     )]
     MfaRequired { user_id: i32 },
+    #[error(
+        "User {user_id} holds the admin role without a second factor and require_mfa_for_admins is on; a single sign-on session needs an enrolment first"
+    )]
+    MfaEnrolmentRequired { user_id: i32 },
 }
 
 /// See [`AuthService::sso_second_factor_step`].
@@ -337,6 +341,17 @@ impl AuthService {
         // committed must not write a full session after it.
         if second_factor == SecondFactor::NotPresented && user.mfa_enabled {
             return Err(AuthError::MfaRequired { user_id });
+        }
+        // A single sign-on decided whether `require_mfa_for_admins` applies
+        // before it asked for this session. A role confirmation that granted
+        // admin in the meantime ended the user's sessions under the exclusive
+        // lock this shared lock waits for, but this one did not exist yet, so
+        // the policy is checked again here against the roles as they are now.
+        if issuer.is_some()
+            && second_factor == SecondFactor::NotPresented
+            && admin_needs_second_factor_on(transaction, &user).await?
+        {
+            return Err(AuthError::MfaEnrolmentRequired { user_id });
         }
 
         let session_token = self.generate_session_token();
@@ -1906,6 +1921,33 @@ async fn spend_challenge(
     ))
 }
 
+/// Whether `require_mfa_for_admins` keeps `user` from a session without a
+/// second factor: it is on, the user has none, and holds the admin role
+/// (the same rule as [`AuthService::requires_mfa_enrollment`]), read through
+/// `conn` so a caller holding the user's row lock sees the roles as of now.
+async fn admin_needs_second_factor_on<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    user: &temps_entities::users::Model,
+) -> Result<bool, sea_orm::DbErr> {
+    if user.mfa_enabled || !get_settings_on(conn).await?.require_mfa_for_admins {
+        return Ok(false);
+    }
+    let admin = temps_entities::user_roles::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            temps_entities::user_roles::Relation::Role.def(),
+        )
+        .filter(temps_entities::user_roles::Column::UserId.eq(user.id))
+        .filter(
+            temps_entities::roles::Column::Name.eq(temps_entities::types::RoleType::Admin
+                .as_str()
+                .to_lowercase()),
+        )
+        .one(conn)
+        .await?;
+    Ok(admin.is_some())
+}
+
 /// The application settings, read through `conn`.
 async fn get_settings_on<C: sea_orm::ConnectionTrait>(
     conn: &C,
@@ -2552,6 +2594,110 @@ mod tests {
             0,
             "no session outlives the revocation"
         );
+    }
+
+    /// A single sign-on that decided no second factor was needed checks
+    /// `require_mfa_for_admins` again when it writes its session, under the
+    /// user lock: a role confirmation granting admin meanwhile (which holds
+    /// that lock exclusively and ends the user's sessions) leaves the sign-in
+    /// without a session instead of with an admin session and no second
+    /// factor.
+    #[tokio::test]
+    async fn an_sso_session_rechecks_the_admin_second_factor_rule_under_the_user_lock() {
+        let Some((db, auth)) = setup_test_env_with_mfa_setting(true).await else {
+            return;
+        };
+        let oidc = crate::oidc_service::OidcService::new(
+            db.db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "mfa-oidc-test",
+            )),
+            Arc::new(crate::UserService::new(
+                db.db.clone(),
+                crate::mfa_guard::test_support::encryption(),
+            )),
+        );
+        let provider = oidc
+            .upsert_managed_cloud_provider(crate::oidc_service::ManagedCloudOidcConfig {
+                issuer: "https://cloud.example.com".into(),
+                client_id: "client".into(),
+                client_secret: "test-secret".into(),
+            })
+            .await
+            .expect("provider is provisioned");
+        crate::user_service::UserService::new(
+            db.db.clone(),
+            crate::mfa_guard::test_support::encryption(),
+        )
+        .initialize_roles()
+        .await
+        .unwrap();
+        let admin_role = temps_entities::roles::Entity::find()
+            .filter(temps_entities::roles::Column::Name.eq(RoleType::Admin.as_str()))
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .expect("the admin role is seeded");
+        let user =
+            create_test_user_with_mfa(&db.db, "sso-member@example.com", "Password123!", false)
+                .await;
+        let full_sessions = || async {
+            sessions::Entity::find()
+                .filter(sessions::Column::UserId.eq(user.id))
+                .filter(sessions::Column::MfaPending.eq(false))
+                .count(db.db.as_ref())
+                .await
+                .unwrap()
+        };
+
+        // Not an admin: the rule does not apply.
+        auth.create_oidc_session(user.id, provider.id)
+            .await
+            .expect("a member without a second factor signs in");
+        assert_eq!(full_sessions().await, 1);
+
+        // A confirmation granting admin holds the user lock while this
+        // sign-in asks for its session, and commits first.
+        let confirmation = db.db.begin().await.unwrap();
+        users::Entity::find_by_id(user.id)
+            .lock_exclusive()
+            .one(&confirmation)
+            .await
+            .unwrap();
+        let now = Utc::now();
+        temps_entities::user_roles::ActiveModel {
+            user_id: Set(user.id),
+            role_id: Set(admin_role.id),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&confirmation)
+        .await
+        .unwrap();
+        let (signed_in, ()) = tokio::join!(auth.create_oidc_session(user.id, provider.id), async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            confirmation.commit().await.unwrap();
+        });
+        assert!(
+            matches!(signed_in, Err(AuthError::MfaEnrolmentRequired { user_id }) if user_id == user.id),
+            "{signed_in:?}"
+        );
+        assert_eq!(
+            full_sessions().await,
+            1,
+            "no admin session without a second factor"
+        );
+
+        // Once the user has a second factor, a session needs the code, as
+        // before.
+        let mut enrolled: users::ActiveModel = user.clone().into();
+        enrolled.mfa_enabled = Set(true);
+        enrolled.update(db.db.as_ref()).await.unwrap();
+        assert!(matches!(
+            auth.create_oidc_session(user.id, provider.id).await,
+            Err(AuthError::MfaRequired { .. })
+        ));
     }
 
     /// Provider teardown locks the provider row and then deletes its pending

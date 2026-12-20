@@ -76,7 +76,9 @@ instead) is kept only if, under the user's row lock the reset holds, the
 identity that earned it is still bound; a reset racing the callback therefore
 ends whichever it issued. Completing an MFA challenge spends it and issues the
 session in one transaction under the same lock, so a reset cannot land between
-the two.
+the two; it locks the challenge's provider first, the order provider teardown
+uses. Signing a user out of their other sessions or everywhere takes the same
+user lock, so a session that replaces a challenge meanwhile is not missed.
 
 Linking into an administrator's account hands the sign-in that account's
 access, which is the same thing D3 holds back when it comes from claims, so
@@ -103,7 +105,10 @@ a role the confirmation did not show. A confirmation that grants a role the
 user did not hold also ends their sessions: those were issued through the
 sign-in requirements for a user without the role (an unenrolled user gets no
 second-factor gate before it), so the next sign-in must meet the ones for it,
-`require_mfa_for_admins` included. The column defaults to **false**, so
+`require_mfa_for_admins` included. A sign-in already past that gate when the
+confirmation commits checks the rule again under the user lock as it writes its
+session, and is refused (`role_changed`) instead of becoming an admin session
+without a second factor. The column defaults to **false**, so
 every existing provider grants what its claims say and links as it did; a provider created afterwards defaults
 to true in the API and the console. The Cloud-managed provider is exempt: it
 admits administrators only, so holding the role would lock everyone out.

@@ -48,6 +48,8 @@ export const OIDC_ERROR_MESSAGES: Record<string, string> = {
     'This SSO provider was disabled or removed while you were signing in. Start sign-in again, or use another way to sign in.',
   link_reset:
     'Your SSO link was reset while you were signing in. Sign in with SSO again.',
+  role_changed:
+    'You were given an admin role while you were signing in, and admins need two-factor authentication. Sign in with SSO again to set it up.',
   identity_mismatch:
     'This Temps account is linked to a different identity at your provider. Ask an administrator to reset your SSO link under Users, then sign in again.',
   link_not_allowed:

@@ -1600,8 +1600,11 @@ impl UserService {
         // while that challenge is still live: waiting for the setup permit
         // and generating the candidate take time, and a challenge revoked
         // (a link reset, a provider teardown) or expired meanwhile no longer
-        // authorizes anything. Revocations delete the challenge under this
-        // same user lock, so this read sees their result.
+        // authorizes anything. The challenge row is held `FOR SHARE` until
+        // this commits: a revocation that deletes it first is waited for and
+        // the row is then gone, and one that comes later waits for this
+        // commit. That holds whether or not the revocation takes the user
+        // lock (provider teardown does not).
         if let MfaSetupReauth::SsoSignInChallenge(token) = reauth {
             let live = temps_entities::sessions::Entity::find()
                 .filter(
@@ -1611,6 +1614,7 @@ impl UserService {
                 .filter(temps_entities::sessions::Column::UserId.eq(user_id))
                 .filter(temps_entities::sessions::Column::MfaPending.eq(true))
                 .filter(temps_entities::sessions::Column::ExpiresAt.gt(Utc::now()))
+                .lock_shared()
                 .one(&transaction)
                 .await?
                 .is_some();

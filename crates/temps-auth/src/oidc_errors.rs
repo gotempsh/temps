@@ -136,6 +136,15 @@ pub enum OidcError {
     )]
     LinkResetDuringLogin { user_id: i32, provider_id: i32 },
 
+    /// `require_mfa_for_admins` came to apply to the user while this sign-in
+    /// was in flight (a role confirmation granted admin after the callback
+    /// decided no second factor was needed), so no session was issued; the
+    /// next sign-in asks for the enrolment.
+    #[error(
+        "User {user_id} was granted the admin role while this single sign-on was in progress, and require_mfa_for_admins needs a second factor first; no session was issued"
+    )]
+    RoleChangedDuringLogin { user_id: i32 },
+
     /// The account matched by email is already bound to another subject at
     /// this provider, so the presented identity is not the one that owns it.
     /// Both subjects are carried for the audit record and the server log
@@ -303,6 +312,9 @@ impl From<OidcError> for Problem {
                 .with_detail(err.to_string()),
             OidcError::LinkResetDuringLogin { .. } => problem_new(StatusCode::UNAUTHORIZED)
                 .with_title("Single Sign-On Link Reset")
+                .with_detail(err.to_string()),
+            OidcError::RoleChangedDuringLogin { .. } => problem_new(StatusCode::UNAUTHORIZED)
+                .with_title("Sign In Again")
                 .with_detail(err.to_string()),
             OidcError::InsufficientRole { .. } => problem_new(StatusCode::FORBIDDEN)
                 .with_title("Insufficient Role")

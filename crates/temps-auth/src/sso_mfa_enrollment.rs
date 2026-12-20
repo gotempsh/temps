@@ -241,7 +241,10 @@ mod tests {
     use crate::http_test_support::{
         insert_user, recording_auth_state, router, send, send_with_headers, RecordingAudit,
     };
-    use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
+    use sea_orm::{
+        ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
+        TransactionTrait,
+    };
     use temps_entities::types::RoleType;
     use temps_entities::users;
     use temps_test_utils::TestDatabase;
@@ -449,6 +452,69 @@ mod tests {
             .await
             .expect("a live challenge authorizes setup");
         assert!(fx.reload(admin.id).await.mfa_secret.is_some());
+    }
+
+    /// A revocation that deletes the challenge while setup is preparing the
+    /// second factor, without the user lock (provider teardown deletes
+    /// challenges by origin), is waited for: setup reads the challenge
+    /// `FOR SHARE`, finds it gone once the revocation commits, and writes
+    /// nothing.
+    #[tokio::test]
+    async fn setup_waits_for_a_revocation_deleting_its_challenge() {
+        let Some(fx) = fixture(true).await else {
+            return;
+        };
+        let admin = fx.admin().await;
+        let token = fx
+            .state
+            .auth_service
+            .create_mfa_session(admin.id, &fx.sso_origin)
+            .await
+            .unwrap();
+        let revocation = fx.db.begin().await.unwrap();
+        let deleted = temps_entities::sessions::Entity::delete_many()
+            .filter(temps_entities::sessions::Column::MfaPendingOrigin.eq(fx.sso_origin.clone()))
+            .exec(&revocation)
+            .await
+            .unwrap()
+            .rows_affected;
+        assert_eq!(deleted, 1);
+        let (setup, ()) = tokio::join!(
+            fx.state
+                .user_service
+                .setup_mfa_at_sso_sign_in(admin.id, &token),
+            async {
+                // Commit once setup waits on the challenge row (or after a
+                // deadline, when nothing waits: without the row lock setup
+                // has already read the uncommitted row and written).
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                while tokio::time::Instant::now() < deadline {
+                    let waiting = fx
+                        .db
+                        .query_one(sea_orm::Statement::from_string(
+                            sea_orm::DatabaseBackend::Postgres,
+                            "SELECT count(*) AS waiting FROM pg_stat_activity \
+                             WHERE wait_event_type = 'Lock' AND query ILIKE '%FOR SHARE%'",
+                        ))
+                        .await
+                        .unwrap()
+                        .and_then(|row| row.try_get::<i64>("", "waiting").ok())
+                        .unwrap_or(0);
+                    if waiting > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                revocation.commit().await.unwrap();
+            }
+        );
+        assert!(
+            matches!(setup, Err(UserServiceError::SsoChallengeEnded { user_id }) if user_id == admin.id),
+            "{setup:?}"
+        );
+        let untouched = fx.reload(admin.id).await;
+        assert!(untouched.mfa_secret.is_none());
+        assert!(untouched.mfa_recovery_codes.is_none());
     }
 
     /// A password sign-in never opens an enrolment: its challenge only

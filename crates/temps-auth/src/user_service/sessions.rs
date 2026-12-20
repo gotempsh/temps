@@ -146,7 +146,13 @@ impl UserService {
         keep: Option<i32>,
     ) -> Result<RevokedAccess, UserServiceError> {
         let txn = self.db.begin().await?;
+        // Completing a sign-in challenge replaces it with a session under
+        // this user's exclusive lock. Without the lock this delete could wait
+        // on the challenge row, then miss the session that replaced it (it
+        // was not visible when the statement began) and report the user
+        // signed out while that browser stays signed in.
         let exists = temps_entities::users::Entity::find_by_id(user_id)
+            .lock_exclusive()
             .one(&txn)
             .await?
             .is_some();

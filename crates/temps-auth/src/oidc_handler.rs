@@ -662,6 +662,7 @@ fn login_error_code_for(err: &OidcError) -> &'static str {
         | OidcError::ManagedIssuerAlreadyUsed { .. } => "issuer_managed_by_cloud",
         OidcError::ProviderRevokedDuringLogin { .. } => "provider_revoked",
         OidcError::LinkResetDuringLogin { .. } => "link_reset",
+        OidcError::RoleChangedDuringLogin { .. } => "role_changed",
         OidcError::IdentityMismatch { .. } => "identity_mismatch",
         OidcError::PrivilegedLinkNotAllowed { .. } => "link_not_allowed",
         OidcError::LinkedAccountDeleted { .. } => "account_deleted",
@@ -932,9 +933,14 @@ async fn complete_oidc_login(
         .auth_service
         .create_oidc_session(user.id, provider.id)
         .await
-        .map_err(|e| OidcError::DiscoveryFailed {
-            issuer: provider.issuer_url.clone(),
-            reason: format!("failed to create session: {e}"),
+        .map_err(|e| match e {
+            crate::auth_service::AuthError::MfaEnrolmentRequired { user_id } => {
+                OidcError::RoleChangedDuringLogin { user_id }
+            }
+            e => OidcError::DiscoveryFailed {
+                issuer: provider.issuer_url.clone(),
+                reason: format!("failed to create session: {e}"),
+            },
         })?;
     // SECURITY: a revocation (Cloud disconnect, provider delete/disable) that
     // landed while this login was talking to the IdP already deleted every
