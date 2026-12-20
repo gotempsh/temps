@@ -7,11 +7,11 @@ import { useState } from 'react'
 import { toast } from 'sonner'
 import {
   listOwnSessionsOptions,
-  listOwnSessionsQueryKey,
   revokeOtherOwnSessionsMutation,
   revokeOwnSessionMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import type { UserSessionResponse } from '@/api/client'
+import { refreshOwnSessions } from '@/components/account/own-sessions'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
@@ -44,8 +44,7 @@ export function SessionsCard() {
   const query = { page, page_size: PAGE_SIZE }
   const sessions = useQuery(listOwnSessionsOptions({ query }))
   useClampedPage(page, setPage, sessions.data?.total, PAGE_SIZE)
-  const refresh = () =>
-    queryClient.invalidateQueries({ queryKey: listOwnSessionsQueryKey() })
+  const refresh = () => refreshOwnSessions(queryClient)
 
   const revokeOne = useMutation({
     ...revokeOwnSessionMutation(),

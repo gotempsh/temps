@@ -19,6 +19,8 @@ import { OidcRoleMappingsCard } from '@/components/settings/OidcRoleMappingsCard
 import {
   getOidcRedirectUri,
   isOidcEditFormValid,
+  oidcProviderUpdateBody,
+  type OidcProviderUpdateBody,
   problemMessage,
   providerToFormValues,
 } from '@/components/settings/oidc-provider-constants'
@@ -273,8 +275,11 @@ export function OidcProviderDetailPage() {
       <ProviderEditor
         provider={provider}
         redirectUri={redirectUri}
-        onSave={(body) =>
-          updateProvider.mutate({ path: { provider_id: provider.id }, body })
+        onSave={(body, onSaved) =>
+          updateProvider.mutate(
+            { path: { provider_id: provider.id }, body },
+            { onSuccess: onSaved }
+          )
         }
         saving={updateProvider.isPending}
         onTest={() => {
@@ -335,21 +340,8 @@ function ProviderEditor({
 }: {
   provider: OidcProviderResponse
   redirectUri: string
-  onSave: (body: {
-    name: string
-    issuer_url: string
-    client_id: string
-    client_secret?: string
-    scopes: string
-    enabled: boolean
-    jit_provisioning: boolean
-    template: string
-    group_claim: string
-    role_claim: string
-    default_role: string
-    trust_idp_email: boolean
-    confirm_privileged_roles: boolean
-  }) => void
+  /** `onSaved` runs once the server has stored `body`. */
+  onSave: (body: OidcProviderUpdateBody, onSaved: () => void) => void
   saving: boolean
   onTest: () => void
   testing: boolean
@@ -358,11 +350,19 @@ function ProviderEditor({
   testResult: OidcTestConnectionResponse | null
 }) {
   const [form, setForm] = useState(() => providerToFormValues(provider))
+  // The form as it was filled from the server, to tell what the
+  // administrator changed from what another administrator may have saved.
+  const [loaded, setLoaded] = useState(() => providerToFormValues(provider))
   const [loadedProviderId, setLoadedProviderId] = useState(provider.id)
+  const reload = () => {
+    const values = providerToFormValues(provider)
+    setForm(values)
+    setLoaded(values)
+  }
 
   if (provider.id !== loadedProviderId) {
     setLoadedProviderId(provider.id)
-    setForm(providerToFormValues(provider))
+    reload()
   }
 
   const handleSubmit = () => {
@@ -370,23 +370,10 @@ function ProviderEditor({
       toast.error('Fill in name, issuer URL, and client ID')
       return
     }
-    onSave({
-      name: form.name.trim(),
-      issuer_url: form.issuer_url.trim(),
-      client_id: form.client_id.trim(),
-      ...(form.client_secret.trim().length > 0
-        ? { client_secret: form.client_secret }
-        : {}),
-      scopes: form.scopes.trim(),
-      enabled: form.enabled,
-      jit_provisioning: form.jit_provisioning,
-      template: form.template,
-      group_claim: form.group_claim.trim(),
-      role_claim: form.role_claim.trim(),
-      default_role: form.default_role,
-      trust_idp_email: form.trust_idp_email,
-      confirm_privileged_roles: form.confirm_privileged_roles,
-    })
+    const saved = form
+    // Once stored, what was saved is the new baseline: changing the policy
+    // back afterwards is a change again.
+    onSave(oidcProviderUpdateBody(form, loaded), () => setLoaded(saved))
   }
 
   return (
@@ -407,7 +394,7 @@ function ProviderEditor({
           value={form}
           onChange={setForm}
           redirectUri={redirectUri}
-          onCancel={() => setForm(providerToFormValues(provider))}
+          onCancel={reload}
           onSubmit={handleSubmit}
           submitting={saving}
           submitLabel="Save"

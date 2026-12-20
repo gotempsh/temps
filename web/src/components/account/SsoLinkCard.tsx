@@ -60,9 +60,14 @@ export function SsoLinkCard() {
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
+        {link.isError && link.data ? (
+          <p className="text-sm text-destructive">
+            {problemDetail(link.error, 'Could not refresh your sign-in links.')}
+          </p>
+        ) : null}
         {link.isPending ? (
           <Skeleton className="h-10 w-full" />
-        ) : link.isError ? (
+        ) : !link.data ? (
           <p className="text-sm text-destructive">
             {problemDetail(link.error, 'Could not load your sign-in links.')}
           </p>

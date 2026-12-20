@@ -89,7 +89,21 @@ export function PendingRoleElevationsCard({ enabled }: { enabled: boolean }) {
     },
   })
 
-  if (enabled && query.isError) {
+  const loadError = query.isError ? (
+    <LoadError
+      message={problemDetail(
+        query.error,
+        query.data
+          ? 'Could not refresh the role requests.'
+          : 'Could not load the role requests waiting for confirmation.'
+      )}
+      retrying={query.isFetching}
+      onRetry={() => void query.refetch()}
+    />
+  ) : null
+  // Only a failed first read replaces the card: after a failed refresh the
+  // loaded requests, the page and any open verification stay in place.
+  if (enabled && query.isError && !query.data) {
     return (
       <Card>
         <CardHeader>
@@ -98,25 +112,7 @@ export function PendingRoleElevationsCard({ enabled }: { enabled: boolean }) {
             Role requests from single sign-on
           </CardTitle>
         </CardHeader>
-        <CardContent className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <p className="text-sm text-destructive">
-            {problemDetail(
-              query.error,
-              'Could not load the role requests waiting for confirmation.'
-            )}
-          </p>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={query.isFetching}
-            onClick={() => void query.refetch()}
-          >
-            {query.isFetching && (
-              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-            )}
-            Retry
-          </Button>
-        </CardContent>
+        <CardContent>{loadError}</CardContent>
       </Card>
     )
   }
@@ -143,6 +139,7 @@ export function PendingRoleElevationsCard({ enabled }: { enabled: boolean }) {
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
+        {loadError}
         <ul className="divide-y rounded-md border">
           {data.items.map((request) => (
             <li
@@ -198,5 +195,25 @@ export function PendingRoleElevationsCard({ enabled }: { enabled: boolean }) {
         )}
       </CardContent>
     </Card>
+  )
+}
+
+function LoadError({
+  message,
+  retrying,
+  onRetry,
+}: {
+  message: string
+  retrying: boolean
+  onRetry: () => void
+}) {
+  return (
+    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <p className="text-sm text-destructive">{message}</p>
+      <Button size="sm" variant="outline" disabled={retrying} onClick={onRetry}>
+        {retrying && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+        Retry
+      </Button>
+    </div>
   )
 }

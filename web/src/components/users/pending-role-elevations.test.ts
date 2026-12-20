@@ -4,7 +4,7 @@
 import { expect, test } from 'bun:test'
 import { elevationSummary } from './pending-role-elevations'
 
-test('a request says what was asked for, through which provider, and what is held', () => {
+test('a request says what was asked for, through which provider, and what that sign-in gave', () => {
   expect(
     elevationSummary({
       user_id: 4,
@@ -16,5 +16,5 @@ test('a request says what was asked for, through which provider, and what is hel
       granted_role: 'user',
       requested_at: '2026-01-15T10:30:00Z',
     })
-  ).toBe('Asked for ADMIN through Example SSO; holds USER until confirmed')
+  ).toBe('Asked for ADMIN through Example SSO; given USER at sign-in')
 })

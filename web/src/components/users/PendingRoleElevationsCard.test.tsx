@@ -61,3 +61,56 @@ test('a failed read says so and can be retried, instead of looking empty', async
       .length
   ).toBe(2)
 })
+
+test('a failed refresh keeps the loaded requests and offers a retry', async () => {
+  let fail = false
+  mockApi({
+    'GET /users/sso-role-elevations': () =>
+      fail
+        ? jsonResponse(
+            {
+              title: 'Internal Server Error',
+              status: 500,
+              detail: 'The role requests could not be read.',
+            },
+            500
+          )
+        : jsonResponse({
+            items: [
+              {
+                user_id: 4,
+                user_name: 'Pat',
+                user_email: 'pat@example.test',
+                provider_id: 2,
+                provider_name: 'Example SSO',
+                requested_role: 'admin',
+                granted_role: 'user',
+                requested_at: '2026-01-15T10:30:00Z',
+              },
+            ],
+            total: 1,
+            page: 1,
+            page_size: 20,
+          }),
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const view = render(
+    <QueryClientProvider client={client}>
+      <PendingRoleElevationsCard enabled />
+    </QueryClientProvider>
+  )
+  expect(await view.findByText('Pat')).toBeTruthy()
+
+  fail = true
+  await act(async () => {
+    await client.refetchQueries()
+  })
+  await waitFor(() =>
+    expect(view.getByText('The role requests could not be read.')).toBeTruthy()
+  )
+  expect(view.getByText('Pat')).toBeTruthy()
+  expect(view.getByRole('button', { name: 'Confirm' })).toBeTruthy()
+  expect(view.getByRole('button', { name: 'Retry' })).toBeTruthy()
+})

@@ -194,6 +194,55 @@ export function providerToFormValues(
   }
 }
 
+/** What the provider editor saves. */
+export type OidcProviderUpdateBody = {
+  name: string
+  issuer_url: string
+  client_id: string
+  client_secret?: string
+  scopes: string
+  enabled: boolean
+  jit_provisioning: boolean
+  template: string
+  group_claim: string
+  role_claim: string
+  default_role: string
+  trust_idp_email: boolean
+  confirm_privileged_roles?: boolean
+}
+
+/**
+ * The update body for the provider editor. `loaded` is the form as it was
+ * filled from the server. `confirm_privileged_roles` is sent only when the
+ * administrator changed it from that, so saving an unrelated change (a name)
+ * never undoes another administrator's change to the confirmation policy
+ * made while this editor was open. The server keeps an omitted field.
+ */
+export function oidcProviderUpdateBody(
+  form: OidcProviderFormValues,
+  loaded: OidcProviderFormValues
+): OidcProviderUpdateBody {
+  return {
+    name: form.name.trim(),
+    issuer_url: form.issuer_url.trim(),
+    client_id: form.client_id.trim(),
+    ...(form.client_secret.trim().length > 0
+      ? { client_secret: form.client_secret }
+      : {}),
+    scopes: form.scopes.trim(),
+    enabled: form.enabled,
+    jit_provisioning: form.jit_provisioning,
+    template: form.template,
+    group_claim: form.group_claim.trim(),
+    role_claim: form.role_claim.trim(),
+    default_role: form.default_role,
+    trust_idp_email: form.trust_idp_email,
+    ...(form.confirm_privileged_roles !== loaded.confirm_privileged_roles
+      ? { confirm_privileged_roles: form.confirm_privileged_roles }
+      : {}),
+  }
+}
+
 export function isOidcEditFormValid(form: OidcProviderFormValues): boolean {
   return (
     form.name.trim().length > 0 &&

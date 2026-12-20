@@ -3,7 +3,7 @@
 
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render } from '@testing-library/react'
+import { act, cleanup, render, waitFor } from '@testing-library/react'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { SsoLinkCard } from './SsoLinkCard'
@@ -61,4 +61,43 @@ test('the protection is described as the confirming providers’ only', async ()
     )
   ).toBeTruthy()
   expect(view.queryByText(/^Administrator accounts are not linked/)).toBeNull()
+})
+
+test('a failed refresh keeps the loaded identities and says it failed', async () => {
+  let fail = false
+  mockApi({
+    'GET /users/me/sso-link': () =>
+      fail
+        ? jsonResponse(
+            {
+              title: 'Internal Server Error',
+              status: 500,
+              detail: 'The sign-in links could not be read.',
+            },
+            500
+          )
+        : jsonResponse({
+            identities: linked,
+            link_allowed_until: null,
+            link_requires_permission: false,
+          }),
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const view = render(
+    <QueryClientProvider client={client}>
+      <SsoLinkCard />
+    </QueryClientProvider>
+  )
+  expect(await view.findByText('Example SSO')).toBeTruthy()
+
+  fail = true
+  await act(async () => {
+    await client.refetchQueries()
+  })
+  await waitFor(() =>
+    expect(view.getByText('The sign-in links could not be read.')).toBeTruthy()
+  )
+  expect(view.getByText('Example SSO')).toBeTruthy()
 })
