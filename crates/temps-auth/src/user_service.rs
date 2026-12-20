@@ -1613,11 +1613,14 @@ impl UserService {
                 )
                 .filter(temps_entities::sessions::Column::UserId.eq(user_id))
                 .filter(temps_entities::sessions::Column::MfaPending.eq(true))
-                .filter(temps_entities::sessions::Column::ExpiresAt.gt(Utc::now()))
                 .lock_shared()
                 .one(&transaction)
                 .await?
-                .is_some();
+                // Expiry is judged once the lock is held: the read can wait
+                // on a revocation that then rolls back, and a cutoff taken
+                // before that wait would accept a challenge that expired
+                // during it.
+                .is_some_and(|challenge| challenge.expires_at > Utc::now());
             if !live {
                 warn!(
                     user_id,

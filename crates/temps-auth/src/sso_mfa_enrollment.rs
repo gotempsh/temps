@@ -243,7 +243,7 @@ mod tests {
     };
     use sea_orm::{
         ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-        TransactionTrait,
+        QuerySelect, TransactionTrait,
     };
     use temps_entities::types::RoleType;
     use temps_entities::users;
@@ -515,6 +515,59 @@ mod tests {
         let untouched = fx.reload(admin.id).await;
         assert!(untouched.mfa_secret.is_none());
         assert!(untouched.mfa_recovery_codes.is_none());
+    }
+
+    /// A challenge that expires while setup waits for its row lock (held by
+    /// a revocation that then rolls back) authorizes nothing: expiry is
+    /// judged after the lock is acquired, not before the wait.
+    #[tokio::test]
+    async fn a_challenge_that_expires_while_setup_waits_authorizes_nothing() {
+        let Some(fx) = fixture(true).await else {
+            return;
+        };
+        let admin = fx.admin().await;
+        let token = fx
+            .state
+            .auth_service
+            .create_mfa_session(admin.id, &fx.sso_origin)
+            .await
+            .unwrap();
+        let expires_at = chrono::Utc::now() + chrono::Duration::seconds(3);
+        temps_entities::sessions::Entity::update_many()
+            .col_expr(
+                temps_entities::sessions::Column::ExpiresAt,
+                sea_orm::sea_query::Expr::value(expires_at),
+            )
+            .filter(temps_entities::sessions::Column::MfaPendingOrigin.eq(fx.sso_origin.clone()))
+            .exec(fx.db.as_ref())
+            .await
+            .unwrap();
+        let holder = fx.db.begin().await.unwrap();
+        temps_entities::sessions::Entity::find()
+            .filter(temps_entities::sessions::Column::MfaPendingOrigin.eq(fx.sso_origin.clone()))
+            .lock_exclusive()
+            .one(&holder)
+            .await
+            .unwrap()
+            .expect("the challenge exists");
+        let (setup, ()) = tokio::join!(
+            fx.state
+                .user_service
+                .setup_mfa_at_sso_sign_in(admin.id, &token),
+            async {
+                // Hold the row past the challenge's expiry, then let go
+                // without changing it.
+                let until = expires_at + chrono::Duration::milliseconds(500);
+                let wait = (until - chrono::Utc::now()).to_std().unwrap_or_default();
+                tokio::time::sleep(wait).await;
+                holder.rollback().await.unwrap();
+            }
+        );
+        assert!(
+            matches!(setup, Err(UserServiceError::SsoChallengeEnded { user_id }) if user_id == admin.id),
+            "{setup:?}"
+        );
+        assert!(fx.reload(admin.id).await.mfa_secret.is_none());
     }
 
     /// A password sign-in never opens an enrolment: its challenge only
