@@ -2407,15 +2407,15 @@ async fn admin_addresses(db: &DatabaseConnection) -> Vec<String> {
     }
 }
 
-/// `administrators` without the ones a departed email provider lists among
-/// the recipients it takes away: that provider's own notice already tells
-/// them, so the administrators' notice would reach them twice.
-fn administrators_not_listed(
+/// `administrators` without the ones an email provider of `destinations`
+/// lists among the recipients it takes away: that provider's own notice
+/// tells them, so the administrators' notice would reach them twice.
+fn administrators_not_listed<'a>(
     administrators: Vec<String>,
-    destinations: &[DepartedDestination],
+    destinations: impl IntoIterator<Item = &'a DepartedDestination>,
 ) -> Vec<String> {
     let listed: std::collections::HashSet<String> = destinations
-        .iter()
+        .into_iter()
         .filter(|destination| destination.provider.provider_type == "email")
         .flat_map(|destination| recipients(&destination.config))
         .collect();
@@ -3880,7 +3880,9 @@ impl NotificationService {
     /// configuration it had before the change. An email provider writes
     /// only to the recipients taken away. When the change left no email
     /// provider reaching the administrators, they are told too, through an
-    /// email provider the change removed, each once. Failures are logged per
+    /// email provider the change removed, each once: an administrator a
+    /// removed provider lists is told by that provider's notice, and as an
+    /// administrator only if that notice failed. Failures are logged per
     /// destination. Returns how many destinations accepted it.
     pub async fn tell_departed(
         &self,
@@ -3904,17 +3906,33 @@ impl NotificationService {
         let administrators = if carriers.is_empty() {
             Vec::new()
         } else {
-            administrators_not_listed(admin_addresses(&self.db).await, &destinations)
+            admin_addresses(&self.db).await
         };
+        // Administrators a removed provider lists are left to its own notice.
+        let unlisted = administrators_not_listed(administrators.clone(), &destinations);
         let (told, _) = futures::future::join(
             futures::future::join_all(
                 destinations
                     .iter()
                     .map(|destination| self.tell_one_departed(destination, notification)),
             ),
-            self.tell_administrators_departed(&carriers, administrators, notification),
+            self.tell_administrators_departed(&carriers, unlisted.clone(), notification),
         )
         .await;
+        // When that notice failed, they are told as administrators after all.
+        let delivered = destinations
+            .iter()
+            .zip(&told)
+            .filter(|(_, told)| **told)
+            .map(|(destination, _)| destination);
+        let missed: Vec<String> = administrators_not_listed(administrators, delivered)
+            .into_iter()
+            .filter(|administrator| !unlisted.contains(administrator))
+            .collect();
+        if !missed.is_empty() {
+            self.tell_administrators_departed(&carriers, missed, notification)
+                .await;
+        }
         told.into_iter().filter(|told| *told).count()
     }
 
@@ -5662,6 +5680,63 @@ mod tests {
             administrators,
             vec!["other@example.test", "root@example.test"]
         );
+    }
+
+    /// An administrator a removed provider lists is left to that provider's
+    /// notice; when it fails, they are still told, as an administrator,
+    /// through another removed provider.
+    #[tokio::test]
+    async fn a_listed_administrator_whose_provider_fails_is_told_through_another() {
+        let now = Utc::now();
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![roles::Model {
+                id: 1,
+                name: RoleType::Admin.as_str().to_string(),
+                created_at: now,
+                updated_at: now,
+            }]])
+            .append_query_results([vec![users::Model {
+                id: 7,
+                name: "Lead".to_string(),
+                email: "lead@example.test".to_string(),
+                password_hash: None,
+                email_verified: true,
+                email_verification_token: None,
+                email_verification_expires: None,
+                password_reset_token: None,
+                password_reset_expires: None,
+                must_change_password: false,
+                deleted_at: None,
+                mfa_secret: None,
+                mfa_enabled: false,
+                mfa_recovery_codes: None,
+                oidc_subject: None,
+                oidc_provider_id: None,
+                created_at: now,
+                updated_at: now,
+            }]]);
+        let service = NotificationService::new(
+            Arc::new(db.into_connection()),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "departed-listed-administrator-test",
+            )),
+        );
+        let (port, delivered) = start_recording_smtp_server().await;
+        let departures = Departures {
+            destinations: vec![
+                departed_email(1, refused_smtp_port().await, &["Lead <lead@example.test>"]),
+                departed_email(2, port, &[]),
+            ],
+            tell_administrators: true,
+        };
+        let notice = Notification::new("Notification channel changed or removed", "Notice");
+
+        let told = service.tell_departed(departures, &notice).await;
+
+        // Neither destination accepted its own notice: the first is down
+        // and the second lists nobody but the administrators.
+        assert_eq!(told, 0);
+        assert_eq!(*delivered.lock().unwrap(), vec!["lead@example.test"]);
     }
 
     /// An administrator the first removed email provider cannot deliver to
