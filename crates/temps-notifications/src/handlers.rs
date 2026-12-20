@@ -8,10 +8,11 @@ use crate::routing::{
     NotificationRoutePage, NotificationRouteTestResult, NotificationRoutingService,
     RouteTestDelivery, RouteTestDeliveryStatus, UpdateNotificationRoute,
 };
+use crate::security_events::departed::{channel_change_severity, departed_destination_notice};
 use crate::services::{
-    NotificationPreferences, NotificationPreferencesError, NotificationPreferencesService,
-    NotificationProviderConfigError, NotificationProviderCreateError,
-    NotificationProviderRevealError, NotificationService, TlsMode,
+    DestinationSnapshot, NotificationPreferences, NotificationPreferencesError,
+    NotificationPreferencesService, NotificationProviderConfigError,
+    NotificationProviderCreateError, NotificationProviderRevealError, NotificationService, TlsMode,
 };
 use crate::telegram::TELEGRAM_PROVIDER_TYPE;
 use axum::{
@@ -166,6 +167,84 @@ fn make_audit_context(auth: &temps_authz::AuthContext, metadata: &RequestMetadat
         ip_address: Some(metadata.ip_address.clone()),
         user_agent: metadata.user_agent.clone(),
     }
+}
+
+/// Longest the notices to destinations a channel change took away may take.
+/// Providers have their own timeouts; this only bounds the background task.
+const DEPARTED_NOTICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Before a notification provider or route changes: the destinations that
+/// receive the alert about such a change now, so the ones the change takes
+/// away can be told afterwards. `None`, logged, when they cannot be read;
+/// the change itself goes ahead.
+async fn channel_destinations_before(app_state: &NotificationState) -> Option<DestinationSnapshot> {
+    match app_state
+        .notification_service
+        .snapshot_destinations(channel_change_severity())
+        .await
+    {
+        Ok(snapshot) => Some(snapshot),
+        Err(error) => {
+            warn!(
+                error = %error,
+                "could not read which destinations receive security notifications before a channel change; a destination it takes away will not be told"
+            );
+            None
+        }
+    }
+}
+
+/// After a notification provider or route change succeeded: tell, in the
+/// background, each destination of `before` that the change took away (see
+/// [`crate::security_events::departed`]). The request does not wait for it.
+fn tell_departed_destinations(
+    app_state: &NotificationState,
+    before: Option<DestinationSnapshot>,
+    auth: &temps_authz::AuthContext,
+    metadata: &RequestMetadata,
+    operation: &'static str,
+    values: Vec<(&'static str, String)>,
+) {
+    let Some(before) = before else {
+        return;
+    };
+    let Some(notice) = departed_destination_notice(
+        operation,
+        auth.user.as_ref(),
+        &values,
+        Some(&metadata.ip_address),
+        chrono::Utc::now(),
+    ) else {
+        return;
+    };
+    let service = app_state.notification_service.clone();
+    tokio::spawn(async move {
+        match tokio::time::timeout(
+            DEPARTED_NOTICE_TIMEOUT,
+            service.notify_departed(before, &notice),
+        )
+        .await
+        {
+            Ok(Ok(told)) => {
+                if told > 0 {
+                    info!(
+                        operation,
+                        told, "told destinations a channel change took away"
+                    );
+                }
+            }
+            Ok(Err(error)) => warn!(
+                operation,
+                error = %error,
+                "could not tell the destinations a channel change took away"
+            ),
+            Err(_) => warn!(
+                operation,
+                timeout_secs = DEPARTED_NOTICE_TIMEOUT.as_secs(),
+                "telling the destinations a channel change took away timed out"
+            ),
+        }
+    });
 }
 
 #[derive(OpenApi)]
@@ -991,6 +1070,7 @@ async fn update_notification_provider(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
     info!("Updating notification provider {}", id);
+    let departed_before = channel_destinations_before(&app_state).await;
     match app_state
         .notification_service
         .update_provider(id, request.into())
@@ -1006,6 +1086,17 @@ async fn update_notification_provider(
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
             }
+            tell_departed_destinations(
+                &app_state,
+                departed_before,
+                &auth,
+                &metadata,
+                "NOTIFICATION_PROVIDER_UPDATED",
+                vec![
+                    ("provider_id", provider.id.to_string()),
+                    ("provider_type", provider.provider_type.clone()),
+                ],
+            );
 
             let config = app_state
                 .notification_service
@@ -1065,6 +1156,7 @@ async fn delete_notification_provider(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersDelete);
     info!("Deleting notification provider {}", id);
+    let departed_before = channel_destinations_before(&app_state).await;
     match app_state.notification_service.delete_provider(id).await {
         Ok(true) => {
             let audit = NotificationProviderAudit {
@@ -1076,6 +1168,14 @@ async fn delete_notification_provider(
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
             }
+            tell_departed_destinations(
+                &app_state,
+                departed_before,
+                &auth,
+                &metadata,
+                "NOTIFICATION_PROVIDER_DELETED",
+                vec![("provider_id", id.to_string())],
+            );
 
             Ok(StatusCode::NO_CONTENT)
         }
@@ -1334,6 +1434,7 @@ async fn update_slack_provider(
         config: request.config.map(SlackConfig::into_stored_value),
         enabled: request.enabled,
     };
+    let departed_before = channel_destinations_before(&app_state).await;
     match app_state
         .notification_service
         .update_provider_of_type(id, "slack", update_request.into())
@@ -1349,6 +1450,17 @@ async fn update_slack_provider(
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
             }
+            tell_departed_destinations(
+                &app_state,
+                departed_before,
+                &auth,
+                &metadata,
+                "NOTIFICATION_PROVIDER_UPDATED",
+                vec![
+                    ("provider_id", provider.id.to_string()),
+                    ("provider_type", provider.provider_type.clone()),
+                ],
+            );
 
             let config = app_state
                 .notification_service
@@ -1416,6 +1528,7 @@ async fn update_notification_email_provider(
         config: request.config.map(EmailConfig::into_stored_value),
         enabled: request.enabled,
     };
+    let departed_before = channel_destinations_before(&app_state).await;
     match app_state
         .notification_service
         .update_provider_of_type(id, "email", update_request.into())
@@ -1431,6 +1544,17 @@ async fn update_notification_email_provider(
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
             }
+            tell_departed_destinations(
+                &app_state,
+                departed_before,
+                &auth,
+                &metadata,
+                "NOTIFICATION_PROVIDER_UPDATED",
+                vec![
+                    ("provider_id", provider.id.to_string()),
+                    ("provider_type", provider.provider_type.clone()),
+                ],
+            );
 
             let config = app_state
                 .notification_service
@@ -1578,6 +1702,7 @@ async fn update_webhook_provider(
         config: request.config.map(WebhookConfig::into_stored_value),
         enabled: request.enabled,
     };
+    let departed_before = channel_destinations_before(&app_state).await;
     match app_state
         .notification_service
         .update_provider_of_type(id, "webhook", update_request.into())
@@ -1593,6 +1718,17 @@ async fn update_webhook_provider(
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
             }
+            tell_departed_destinations(
+                &app_state,
+                departed_before,
+                &auth,
+                &metadata,
+                "NOTIFICATION_PROVIDER_UPDATED",
+                vec![
+                    ("provider_id", provider.id.to_string()),
+                    ("provider_type", provider.provider_type.clone()),
+                ],
+            );
 
             let config = app_state
                 .notification_service
@@ -1732,6 +1868,7 @@ async fn update_cloudflare_provider(
         config: request.config.map(CloudflareConfig::into_stored_value),
         enabled: request.enabled,
     };
+    let departed_before = channel_destinations_before(&app_state).await;
     match app_state
         .notification_service
         .update_provider_of_type(id, "cloudflare", update_request.into())
@@ -1747,6 +1884,17 @@ async fn update_cloudflare_provider(
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
             }
+            tell_departed_destinations(
+                &app_state,
+                departed_before,
+                &auth,
+                &metadata,
+                "NOTIFICATION_PROVIDER_UPDATED",
+                vec![
+                    ("provider_id", provider.id.to_string()),
+                    ("provider_type", provider.provider_type.clone()),
+                ],
+            );
 
             let config = app_state
                 .notification_service
@@ -1876,6 +2024,7 @@ async fn update_telegram_provider(
         config: request.config.map(TelegramConfig::into_stored_value),
         enabled: request.enabled,
     };
+    let departed_before = channel_destinations_before(&app_state).await;
     let provider = app_state
         .notification_service
         .update_provider_of_type(id, TELEGRAM_PROVIDER_TYPE, update_request.into())
@@ -1901,6 +2050,17 @@ async fn update_telegram_provider(
     if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
         error!("Failed to create audit log: {}", e);
     }
+    tell_departed_destinations(
+        &app_state,
+        departed_before,
+        &auth,
+        &metadata,
+        "NOTIFICATION_PROVIDER_UPDATED",
+        vec![
+            ("provider_id", provider.id.to_string()),
+            ("provider_type", provider.provider_type.clone()),
+        ],
+    );
 
     let response = provider_response(&app_state, provider)?;
     Ok((StatusCode::OK, Json(response)))
@@ -2495,6 +2655,7 @@ async fn update_notification_route(
     Json(request): Json<UpdateNotificationRouteRequest>,
 ) -> Result<Json<NotificationRoute>, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
+    let departed_before = channel_destinations_before(&app_state).await;
     let route = app_state
         .notification_routing_service
         .update(
@@ -2517,6 +2678,14 @@ async fn update_notification_route(
     if let Err(error) = app_state.audit_service.create_audit_log(&audit).await {
         tracing::error!(route_id = route.id, error = %error, "Failed to audit notification route update");
     }
+    tell_departed_destinations(
+        &app_state,
+        departed_before,
+        &auth,
+        &metadata,
+        "NOTIFICATION_ROUTE_UPDATED",
+        vec![("route_id", route.id.to_string())],
+    );
     Ok(Json(route))
 }
 
@@ -2539,6 +2708,7 @@ async fn delete_notification_route(
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<StatusCode, Problem> {
     permission_guard!(auth, NotificationProvidersDelete);
+    let departed_before = channel_destinations_before(&app_state).await;
     app_state
         .notification_routing_service
         .delete(id)
@@ -2552,6 +2722,14 @@ async fn delete_notification_route(
     if let Err(error) = app_state.audit_service.create_audit_log(&audit).await {
         tracing::error!(route_id = id, error = %error, "Failed to audit notification route deletion");
     }
+    tell_departed_destinations(
+        &app_state,
+        departed_before,
+        &auth,
+        &metadata,
+        "NOTIFICATION_ROUTE_DELETED",
+        vec![("route_id", id.to_string())],
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 

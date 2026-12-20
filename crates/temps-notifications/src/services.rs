@@ -2346,6 +2346,42 @@ impl NotificationProvider for WebhookProvider {
     }
 }
 
+/// The destinations a notification of one severity reached at one moment,
+/// with the configuration each had; see
+/// [`NotificationService::snapshot_destinations`]. Short-lived: it holds
+/// each provider's decrypted configuration only to compare it with the one
+/// stored after the change, and its `Debug` shows provider IDs alone.
+pub struct DestinationSnapshot {
+    severity: NotificationSeverity,
+    providers: Vec<(notification_providers::Model, Option<serde_json::Value>)>,
+}
+
+impl std::fmt::Debug for DestinationSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DestinationSnapshot")
+            .field("severity", &self.severity)
+            .field(
+                "provider_ids",
+                &self
+                    .providers
+                    .iter()
+                    .map(|(provider, _)| provider.id)
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl DestinationSnapshot {
+    /// The providers it holds.
+    pub fn provider_ids(&self) -> Vec<i32> {
+        self.providers
+            .iter()
+            .map(|(provider, _)| provider.id)
+            .collect()
+    }
+}
+
 pub struct NotificationService {
     db: Arc<DatabaseConnection>,
     encryption_service: Arc<temps_core::EncryptionService>,
@@ -3567,6 +3603,90 @@ impl NotificationService {
             .await?
             .len();
         Ok(routed + usize::from(self.cloud_notifications_enabled()))
+    }
+
+    /// The providers a notification at `severity` reaches now, each with
+    /// the configuration it is stored with: taken before a notification
+    /// provider or route changes, so [`Self::notify_departed`] can tell the
+    /// destinations the change takes away.
+    pub async fn snapshot_destinations(
+        &self,
+        severity: NotificationSeverity,
+    ) -> std::result::Result<DestinationSnapshot, NotificationRouteError> {
+        let providers = self
+            .routing_service
+            .resolve_provider_models(severity)
+            .await?
+            .into_iter()
+            .map(|provider| {
+                let config = self.stored_config(&provider);
+                (provider, config)
+            })
+            .collect();
+        Ok(DestinationSnapshot {
+            severity,
+            providers,
+        })
+    }
+
+    /// Send `notification` to every destination of `before` that a change
+    /// since took away: a provider no longer reached at the snapshot's
+    /// severity (deleted, disabled, or no longer on a route covering it), or
+    /// reached with a different configuration (a new address, channel or
+    /// URL). Each goes out with the configuration it had when the snapshot
+    /// was taken, so the old destination hears that it was replaced.
+    ///
+    /// A destination still reached as before is skipped: the change's own
+    /// notification reaches it. Failures are logged per destination and do
+    /// not stop the others. Returns how many destinations accepted it.
+    pub async fn notify_departed(
+        &self,
+        before: DestinationSnapshot,
+        notification: &Notification,
+    ) -> std::result::Result<usize, NotificationRouteError> {
+        let now: std::collections::HashMap<i32, Option<serde_json::Value>> = self
+            .routing_service
+            .resolve_provider_models(before.severity)
+            .await?
+            .into_iter()
+            .map(|provider| (provider.id, self.stored_config(&provider)))
+            .collect();
+        let mut accepted = 0;
+        for (provider, config) in before.providers {
+            if now.get(&provider.id) == Some(&config) && config.is_some() {
+                continue;
+            }
+            let delivered = match self.load_provider(&provider).await {
+                Ok(loaded) => loaded.send(notification).await,
+                Err(error) => Err(error),
+            };
+            match delivered {
+                Ok(()) => {
+                    accepted += 1;
+                    info!(
+                        provider_id = provider.id,
+                        provider_type = %provider.provider_type,
+                        "told a notification destination that a change took it away"
+                    );
+                }
+                Err(error) => warn!(
+                    provider_id = provider.id,
+                    provider_type = %provider.provider_type,
+                    error = %error,
+                    "could not tell a notification destination that a change took it away"
+                ),
+            }
+        }
+        Ok(accepted)
+    }
+
+    /// A provider's configuration as stored, for comparing two versions of
+    /// it: `None` when it cannot be read, which never compares equal.
+    fn stored_config(&self, provider: &notification_providers::Model) -> Option<serde_json::Value> {
+        self.encryption_service
+            .decrypt_string(&provider.config)
+            .ok()
+            .and_then(|config| serde_json::from_str(&config).ok())
     }
 
     /// Whether Temps Cloud delivers notifications in addition to the routed
@@ -4869,21 +4989,32 @@ mod tests {
     /// Minimal plaintext SMTP server: accepts every recipient except those
     /// starting with `reject`, which get a permanent 550.
     async fn start_fake_smtp_server() -> u16 {
+        start_recording_smtp_server().await.0
+    }
+
+    /// [`start_fake_smtp_server`], also recording every accepted recipient
+    /// of a delivered message, lowercased.
+    async fn start_recording_smtp_server() -> (u16, Arc<Mutex<Vec<String>>>) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let log = delivered.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                let log = log.clone();
                 tokio::spawn(async move {
                     let (read, mut write) = stream.into_split();
                     let mut lines = BufReader::new(read).lines();
                     let _ = write.write_all(b"220 fake ESMTP\r\n").await;
                     let mut in_data = false;
+                    let mut recipients = Vec::new();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let reply: &[u8] = if in_data {
                             if line == "." {
                                 in_data = false;
+                                log.lock().unwrap().append(&mut recipients);
                                 b"250 queued\r\n"
                             } else {
                                 continue;
@@ -4892,6 +5023,14 @@ mod tests {
                             let upper = line.to_ascii_uppercase();
                             if upper.starts_with("RCPT TO:<REJECT") {
                                 b"550 no such user\r\n"
+                            } else if upper.starts_with("RCPT TO:") {
+                                recipients.push(
+                                    line[8..]
+                                        .trim()
+                                        .trim_matches(|c| c == '<' || c == '>')
+                                        .to_ascii_lowercase(),
+                                );
+                                b"250 ok\r\n"
                             } else if upper.starts_with("DATA") {
                                 in_data = true;
                                 b"354 go ahead\r\n"
@@ -4909,7 +5048,107 @@ mod tests {
                 });
             }
         });
-        port
+        (port, delivered)
+    }
+
+    /// An email provider row sending through the fake server at `port` to
+    /// `recipient`, stored encrypted as the service stores it.
+    async fn store_email_provider(
+        service: &NotificationService,
+        db: &DatabaseConnection,
+        name: &str,
+        port: u16,
+        recipient: &str,
+    ) -> notification_providers::Model {
+        let now = Utc::now();
+        notification_providers::ActiveModel {
+            name: Set(name.to_string()),
+            provider_type: Set("email".to_string()),
+            config: Set(stored_email_config(service, port, recipient)),
+            enabled: Set(true),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+    }
+
+    fn stored_email_config(service: &NotificationService, port: u16, recipient: &str) -> String {
+        let config = serde_json::json!({
+            "smtp_host": "127.0.0.1",
+            "smtp_port": port,
+            "username": null,
+            "password": null,
+            "from_address": "temps@example.com",
+            "from_name": null,
+            "to_addresses": [recipient],
+            "tls_mode": "None",
+            "starttls_required": false,
+            "accept_invalid_certs": false,
+        });
+        service
+            .encryption_service
+            .encrypt_string(&config.to_string())
+            .unwrap()
+    }
+
+    /// A channel change is reported through the routes as they are after it.
+    /// The destinations it took away (here a provider given a new address,
+    /// then a deleted route) are told with the configuration they had; a
+    /// destination still reached as before is not told twice.
+    #[tokio::test]
+    async fn a_channel_change_tells_the_destinations_it_takes_away() {
+        let test_db = test_database_or_skip!();
+        let db = test_db.connection_arc();
+        let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+            "departed-destination-test",
+        ));
+        let service = NotificationService::new(db.clone(), encryption);
+        let routing = NotificationRoutingService::new(db.clone());
+        let (port, delivered) = start_recording_smtp_server().await;
+        let moved = store_email_provider(&service, &db, "Moved", port, "old@example.test").await;
+        let kept = store_email_provider(&service, &db, "Kept", port, "kept@example.test").await;
+        let route = routing
+            .create(crate::routing::CreateNotificationRoute {
+                name: "Critical".to_string(),
+                enabled: true,
+                min_severity: "critical".to_string(),
+                max_severity: "emergency".to_string(),
+                provider_ids: vec![moved.id, kept.id],
+            })
+            .await
+            .unwrap();
+        let notice = Notification::new("Notification channel changed or removed", "Notice");
+
+        // A provider is given a new address.
+        let before = service
+            .snapshot_destinations(NotificationSeverity::Critical)
+            .await
+            .unwrap();
+        let mut redirected: notification_providers::ActiveModel = moved.clone().into();
+        redirected.config = Set(stored_email_config(&service, port, "new@example.test"));
+        redirected.update(db.as_ref()).await.unwrap();
+        let told = service.notify_departed(before, &notice).await.unwrap();
+
+        assert_eq!(told, 1);
+        assert_eq!(*delivered.lock().unwrap(), vec!["old@example.test"]);
+
+        // The route reaching both is deleted.
+        delivered.lock().unwrap().clear();
+        let before = service
+            .snapshot_destinations(NotificationSeverity::Critical)
+            .await
+            .unwrap();
+        assert_eq!(before.provider_ids().len(), 2);
+        routing.delete(route.id).await.unwrap();
+        let told = service.notify_departed(before, &notice).await.unwrap();
+
+        assert_eq!(told, 2);
+        let mut recipients = delivered.lock().unwrap().clone();
+        recipients.sort();
+        assert_eq!(recipients, vec!["kept@example.test", "new@example.test"]);
     }
 
     async fn smtp_test_provider(port: u16, recipients: &[&str]) -> EmailProvider {

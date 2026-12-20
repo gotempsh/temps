@@ -21,7 +21,9 @@
 //!   off. Changing them, or changing or removing a notification provider or
 //!   route, is itself a security event that cannot be turned off,
 //!   so an administrator can stop a notification but not without the others
-//!   hearing about it.
+//!   hearing about it. A destination such a change takes away is told
+//!   directly ([`departed`]), since the routes after the change no longer
+//!   reach it.
 //! - **Sign-ins from a new network** ([`networks`]) remember a bounded number
 //!   of networks per administrator.
 //!
@@ -30,6 +32,7 @@
 //! queued events, each one audit payload. Saturation: new events are dropped
 //! and counted; queued events are lost on shutdown.
 
+pub mod departed;
 pub mod dispatcher;
 pub mod error;
 pub mod handlers;
