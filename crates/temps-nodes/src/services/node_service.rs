@@ -10130,3 +10130,35 @@ mod tests {
         assert_eq!(stale, 2);
     }
 }
+
+#[cfg(test)]
+mod host_policy_change_tests {
+    use super::host_policy_change;
+    use serde_json::json;
+
+    fn capacity(denied: &[&str]) -> serde_json::Value {
+        json!({ "cpu_cores": 2, "host_policy": { "denied_capabilities": denied, "pinned_compose_checks": [] } })
+    }
+
+    /// ADR-133 §9: a first advertisement is compared with "denies nothing",
+    /// like the control plane's first start; later ones with the previous
+    /// heartbeat. A node that reports nothing is never a change.
+    #[test]
+    fn a_policy_change_is_measured_from_the_previous_heartbeat_or_from_nothing() {
+        let older_agent = json!({ "cpu_cores": 2 });
+
+        let first = host_policy_change(4, "worker-1", &older_agent, &capacity(&["container_exec"]))
+            .expect("a first report that denies something is recorded");
+        assert_eq!(first.changes.added_capabilities, ["container_exec"]);
+        assert_eq!(first.node_name, "worker-1");
+        assert!(host_policy_change(4, "worker-1", &older_agent, &capacity(&[])).is_none());
+
+        let same = capacity(&["container_exec"]);
+        assert!(host_policy_change(4, "worker-1", &same, &same).is_none());
+        let lifted = host_policy_change(4, "worker-1", &same, &capacity(&[]))
+            .expect("lifting a denial is recorded");
+        assert_eq!(lifted.changes.removed_capabilities, ["container_exec"]);
+
+        assert!(host_policy_change(4, "worker-1", &same, &older_agent).is_none());
+    }
+}

@@ -397,8 +397,37 @@ macro_rules! impl_audit_operation {
 }
 
 impl_audit_operation!(NodeArchitectureChangedAudit, "NODE_ARCHITECTURE_CHANGED");
-impl_audit_operation!(NodeHostPolicyChangedAudit, NODE_HOST_POLICY_CHANGED);
-impl_audit_operation!(
+/// An event no user caused, such as a machine reporting the file it read at
+/// startup: recorded with no actor. `audit_logs.user_id` references a user,
+/// so an invented one (`0`) would make the insert fail and the event vanish.
+macro_rules! impl_system_audit_operation {
+    ($type:ty, $op:expr) => {
+        impl AuditOperation for $type {
+            fn operation_type(&self) -> String {
+                $op.to_string()
+            }
+
+            fn user_id(&self) -> Option<i32> {
+                None
+            }
+
+            fn ip_address(&self) -> Option<String> {
+                self.context.ip_address.clone()
+            }
+
+            fn user_agent(&self) -> &str {
+                &self.context.user_agent
+            }
+
+            fn serialize(&self) -> temps_core::AuditResult<String> {
+                temps_core::serialize_audit_operation(self)
+            }
+        }
+    };
+}
+
+impl_system_audit_operation!(NodeHostPolicyChangedAudit, NODE_HOST_POLICY_CHANGED);
+impl_system_audit_operation!(
     ControlPlaneHostPolicyChangedAudit,
     CONTROL_PLANE_HOST_POLICY_CHANGED
 );
@@ -617,3 +646,42 @@ pub struct EnvironmentVolumeDeletedAudit {
 }
 
 impl_audit_operation!(EnvironmentVolumeDeletedAudit, "ENVIRONMENT_VOLUME_DELETED");
+
+#[cfg(test)]
+mod host_policy_audit_tests {
+    use super::*;
+
+    fn context() -> AuditContext {
+        AuditContext {
+            user_id: 0,
+            ip_address: None,
+            user_agent: CONTROL_PLANE_HOST_POLICY_AGENT.to_string(),
+        }
+    }
+
+    /// No user changed a host policy file, and `audit_logs.user_id` is a
+    /// foreign key: both events are written with no actor, never user `0`.
+    #[test]
+    fn host_policy_changes_are_recorded_without_an_actor() {
+        let node = NodeHostPolicyChangedAudit {
+            context: context(),
+            node_id: 4,
+            node_name: "worker-1".to_string(),
+            current: Default::default(),
+            changes: Default::default(),
+        };
+        let control_plane = ControlPlaneHostPolicyChangedAudit {
+            context: context(),
+            node: "control-plane".to_string(),
+            current: Default::default(),
+            changes: Default::default(),
+        };
+        assert_eq!(node.user_id(), None);
+        assert_eq!(control_plane.user_id(), None);
+        assert_eq!(node.operation_type(), NODE_HOST_POLICY_CHANGED);
+        assert_eq!(
+            control_plane.operation_type(),
+            CONTROL_PLANE_HOST_POLICY_CHANGED
+        );
+    }
+}
