@@ -12,8 +12,9 @@
  *    cases) set to it and NO_PROXY set to loopback only, replacing any the
  *    caller had, a CA file (system roots plus the Temps CA), the session's
  *    placeholders, and without the key.
- * 4. Renews the session at three quarters of its lifetime, and ends every
- *    session it started when the command exits or is interrupted.
+ * 4. Renews the session at three quarters of its lifetime, and ends the
+ *    sessions still live (at most two) when the command exits or is
+ *    interrupted.
  */
 
 import type { Command } from 'commander'
@@ -34,6 +35,8 @@ export const RENEW_AT = 0.75
 const CREDENTIAL_ENV = ['TEMPS_API_KEY', 'TEMPS_TOKEN', 'TEMPS_API_TOKEN']
 /** How long ending the sessions may take once the command exits. */
 const END_TIMEOUT_MS = 5_000
+/** At most this many session ends are sent at once. */
+export const END_CONCURRENCY = 4
 
 /** Signals this close together are one interrupt delivered twice. */
 export const DUPLICATE_SIGNAL_MS = 500
@@ -254,6 +257,31 @@ export interface RunOptions {
   tempRoot?: string
 }
 
+/**
+ * Ends these sessions, at most `limit` requests at a time. Resolves true
+ * when every end succeeded.
+ */
+export async function endSessions(
+  sessionIds: readonly string[],
+  end: (sessionId: string) => Promise<void>,
+  limit = END_CONCURRENCY,
+): Promise<boolean> {
+  let next = 0
+  let ended = true
+  const worker = async () => {
+    while (next < sessionIds.length) {
+      const sessionId = sessionIds[next++]!
+      try {
+        await end(sessionId)
+      } catch {
+        ended = false
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, sessionIds.length) }, worker))
+  return ended
+}
+
 /** Runs the command under the vault and returns its exit code. */
 export async function runUnderVault(options: RunOptions): Promise<number> {
   const log = options.log ?? ((message: string) => process.stderr.write(`${message}\n`))
@@ -277,7 +305,10 @@ export async function runUnderVault(options: RunOptions): Promise<number> {
     await rm(directory, { recursive: true, force: true })
     throw error
   }
-  const started = [current]
+  // The sessions that may still be live, to end on exit. Renewing a
+  // session ends the one it replaced, so this is the current session and,
+  // once renewed, the one before it: never more than two.
+  let live = [current]
   const caFile = join(directory, 'ca.pem')
   let proxy: LocalProxy | undefined
   let renewal: ReturnType<typeof setTimeout> | undefined
@@ -308,7 +339,7 @@ export async function runUnderVault(options: RunOptions): Promise<number> {
           await api.end(next.session_id).catch(() => undefined)
           return
         }
-        started.push(next)
+        live = [current, next]
         if (next.ca_certificate_pem !== current.ca_certificate_pem) {
           await writeCaFile(caFile, next)
           log('temps vault run: Temps restarted; restart the command if its HTTPS requests fail')
@@ -360,10 +391,13 @@ export async function runUnderVault(options: RunOptions): Promise<number> {
     stopped = true
     if (renewal) clearTimeout(renewal)
     await proxy?.close()
-    const ending = Promise.allSettled(started.map((session) => api.end(session.session_id)))
+    const ending = endSessions(
+      live.map((session) => session.session_id),
+      (sessionId) => api.end(sessionId),
+    )
     let giveUp: ReturnType<typeof setTimeout> | undefined
     const ended = await Promise.race([
-      ending.then((results) => results.every((result) => result.status === 'fulfilled')),
+      ending,
       new Promise<boolean>((resolve) => {
         giveUp = setTimeout(() => resolve(false), END_TIMEOUT_MS)
       }),

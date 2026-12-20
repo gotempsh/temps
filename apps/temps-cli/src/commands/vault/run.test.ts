@@ -8,6 +8,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import tls from 'node:tls'
 import {
+  END_CONCURRENCY,
+  endSessions,
   AgentApiError,
   AgentSessionApi,
   DUPLICATE_SIGNAL_MS,
@@ -370,6 +372,35 @@ describe('temps vault run', () => {
     }
   })
 
+  test.skipIf(!withOpenssl())('ends only the sessions still live after many renewals', async () => {
+    const temps = await fakeTemps()
+    temps.lifetimeMs = 400
+    try {
+      const code = await runUnderVault({
+        baseUrl: temps.url,
+        apiKey: KEY,
+        command: [process.execPath, agentScript(scratch, 2_500), join(scratch, 'renewals.json')],
+        stdio: 'ignore',
+        log: () => {},
+      })
+      expect(code).toBe(7)
+      const renewals = temps.calls.filter((call) => call.includes('/renew'))
+      expect(renewals.length).toBeGreaterThanOrEqual(4)
+      // Each renewal ended the session the renewed one replaced, so only the
+      // last two can still be live.
+      const last = renewals.length + 1
+      const ends = temps.calls
+        .filter((call) => call.startsWith('DELETE'))
+        .map((call) => call.split(' ')[1])
+        .sort()
+      expect(ends).toEqual(
+        [`/api/vault-agent/sessions/session_${last - 1}`, `/api/vault-agent/sessions/session_${last}`].sort(),
+      )
+    } finally {
+      temps.close()
+    }
+  })
+
   test.skipIf(!withOpenssl())('stops renewing once the key is revoked', async () => {
     const temps = await fakeTemps()
     temps.lifetimeMs = 1_000
@@ -511,6 +542,27 @@ process.exitCode = await runUnderVault({
     expect(result.stderr).toBe('')
     expect(result.status).toBe(0)
     expect(Date.now() - started).toBeLessThan(3_000)
+  })
+})
+
+describe('ending sessions', () => {
+  test('sends at most END_CONCURRENCY ends at once and reports a failed one', async () => {
+    let inFlight = 0
+    let most = 0
+    const ended: string[] = []
+    const ids = Array.from({ length: 10 }, (_, i) => `session_${i}`)
+    const ok = await endSessions(ids, async (id) => {
+      inFlight += 1
+      most = Math.max(most, inFlight)
+      await Bun.sleep(5)
+      inFlight -= 1
+      if (id === 'session_3') throw new Error('unavailable')
+      ended.push(id)
+    })
+    expect(most).toBe(END_CONCURRENCY)
+    expect(ok).toBe(false)
+    expect(ended.sort()).toEqual(ids.filter((id) => id !== 'session_3').sort())
+    expect(await endSessions([], async () => {})).toBe(true)
   })
 })
 
