@@ -883,27 +883,33 @@ impl CloudLink {
         if self.telemetry_fallback_completed.load(Ordering::Acquire) >= requested {
             return;
         }
-        if let Some(fallback) = self.telemetry_fallback() {
-            match fallback
-                .revert_to_local(CloudFallbackReason::TelemetryDisabled)
-                .await
-            {
-                Ok(reverted) => {
-                    self.telemetry_reverted_projects
-                        .store(reverted, Ordering::Release);
-                    self.telemetry_fallback_completed
-                        .fetch_max(requested, Ordering::AcqRel);
-                }
-                Err(error) => {
-                    // Still owed: the next outbox cycle retries, rather than
-                    // leaving project rows claiming Cloud-primary.
-                    tracing::error!(
-                        %error,
-                        "Could not switch Cloud-primary projects back to local span storage \
-                         after Temps Cloud telemetry export was turned off; retrying on the \
-                         next outbox cycle"
-                    );
-                }
+        let Some(fallback) = self.telemetry_fallback() else {
+            // Nothing owns Cloud-primary write modes on this instance, so
+            // there is nothing to revert. Settled, as before, so switches to
+            // Cloud-primary are not refused for a fallback that cannot run.
+            self.telemetry_fallback_completed
+                .fetch_max(requested, Ordering::AcqRel);
+            return;
+        };
+        match fallback
+            .revert_to_local(CloudFallbackReason::TelemetryDisabled)
+            .await
+        {
+            Ok(reverted) => {
+                self.telemetry_reverted_projects
+                    .store(reverted, Ordering::Release);
+                self.telemetry_fallback_completed
+                    .fetch_max(requested, Ordering::AcqRel);
+            }
+            Err(error) => {
+                // Still owed: the next outbox cycle retries, rather than
+                // leaving project rows claiming Cloud-primary.
+                tracing::error!(
+                    %error,
+                    "Could not switch Cloud-primary projects back to local span storage \
+                     after Temps Cloud telemetry export was turned off; retrying on the \
+                     next outbox cycle"
+                );
             }
         }
     }
@@ -5201,6 +5207,17 @@ mod consent_reprojection_tests {
         // Settled: later cycles do not run it again.
         link.run_pending_telemetry_fallback().await;
         assert_eq!(fallback.runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_switch_off_with_no_fallback_registered_owes_nothing() {
+        let Some((link, _directory)) = linked_test_link(Stub::default()).await else {
+            return;
+        };
+        link.set_feature_switches(CloudFeatureSwitches::default())
+            .expect("export off");
+        link.run_pending_telemetry_fallback().await;
+        assert!(!link.telemetry_fallback_pending());
     }
 
     #[tokio::test]
