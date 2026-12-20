@@ -18,6 +18,10 @@ import {
   toggleRouteProject,
   toggleSource,
 } from '@/components/monitoring/notificationRouteUtils'
+import {
+  ServiceIcon,
+  type ServiceIconProps,
+} from '@/components/project/ServiceIcon'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
@@ -138,6 +142,7 @@ export function RouteFilterFields({
                 key={projectId}
                 projectId={projectId}
                 name={`Project ${projectId}`}
+                icon={{ name: `Project ${projectId}` }}
                 rows={projects}
                 disabled={disabled}
                 onChange={onProjectsChange}
@@ -148,6 +153,7 @@ export function RouteFilterFields({
                 key={project.id}
                 projectId={project.id}
                 name={project.name}
+                icon={project}
                 rows={projects}
                 disabled={disabled}
                 onChange={onProjectsChange}
@@ -215,6 +221,11 @@ export function RouteFilterFields({
 type ProjectFilterOptionProps = {
   projectId: number
   name: string
+  /**
+   * What `ServiceIcon` shows. A selected project not on this page carries no
+   * id: the caller may not be able to read it.
+   */
+  icon: ServiceIconProps['service']
   rows: NotificationRouteProject[]
   disabled: boolean
   onChange: (rows: NotificationRouteProject[]) => void
@@ -223,6 +234,7 @@ type ProjectFilterOptionProps = {
 function ProjectFilterOption({
   projectId,
   name,
+  icon,
   rows,
   disabled,
   onChange,
@@ -250,6 +262,7 @@ function ProjectFilterOption({
             onChange(toggleRouteProject(rows, projectId, checked === true))
           }
         />
+        <ServiceIcon service={icon} size="xs" />
         <span className="min-w-0 flex-1 truncate text-sm font-medium [overflow-wrap:anywhere]">
           {name}
         </span>

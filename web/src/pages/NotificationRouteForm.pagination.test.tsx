@@ -80,3 +80,34 @@ test('the project filter pages through every project', async () => {
   expect(requestedPages).toContain('2')
   api.restore()
 })
+
+test('each project in the filter shows its service icon', async () => {
+  const api = mockApi({
+    'GET /projects': () =>
+      jsonResponse({
+        projects: [
+          {
+            id: 1,
+            name: 'storefront',
+            slug: 'storefront',
+            service_template_image_url:
+              'https://cdn.example.com/storefront.png',
+          },
+        ],
+        total: 1,
+        page: 1,
+        per_page: 20,
+      }),
+    'GET /notification-providers': () => jsonResponse([]),
+    'GET /notification-routes/7': () => jsonResponse(ROUTE),
+  })
+  const view = renderEditPage()
+  const name = await view.findByText('storefront')
+  const card = name.closest('label')
+  expect(card).not.toBeNull()
+  const icon = card?.querySelector('img')
+  expect(icon?.getAttribute('src')).toBe(
+    'https://cdn.example.com/storefront.png'
+  )
+  api.restore()
+})
