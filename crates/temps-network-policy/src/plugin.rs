@@ -60,7 +60,15 @@ impl TempsPlugin for NetworkPolicyPlugin {
     ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
         Box::pin(async move {
             let db = context.require_service::<DatabaseConnection>();
-            context.register_service(Arc::new(NetworkPolicyService::new(db.clone())));
+            // Under the control-plane serve profile this process runs no
+            // workloads, so its own node is no placement to report on.
+            let local_workloads = temps_core::policy_or_default(
+                context.get_service::<temps_core::LocalWorkloadPolicy>(),
+            );
+            context.register_service(Arc::new(
+                NetworkPolicyService::new(db.clone())
+                    .with_control_plane_hosts_workloads(local_workloads.local_workloads_enabled()),
+            ));
             context.register_service(Arc::new(InternalAccessService::new(db)));
             debug!("network-policy: services registered");
             Ok(())

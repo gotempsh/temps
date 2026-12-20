@@ -245,6 +245,11 @@ pub struct NetworkPolicyService {
     pub(crate) local_recording: std::sync::Mutex<temps_workload_netpol::EgressRecordingCapability>,
     /// Built snapshots of `off` nodes ([`crate::idle`]).
     pub(crate) snapshots: crate::idle::SnapshotCache,
+    /// Whether this process (node 0) runs workloads. `false` under the
+    /// control-plane serve profile, where applications only run on workers:
+    /// node 0 is then never a placement and is left out of the enforcement
+    /// report for a workload that runs nowhere yet and for the instance.
+    pub(crate) control_plane_hosts_workloads: bool,
 }
 
 pub(crate) fn parse_mode(node_id: i32, value: &str) -> Result<NodeMode, NetworkPolicyError> {
@@ -308,7 +313,15 @@ impl NetworkPolicyService {
                 temps_workload_netpol::EgressRecordingCapability::detect(false),
             ),
             snapshots: std::sync::Mutex::new(Default::default()),
+            control_plane_hosts_workloads: true,
         }
+    }
+
+    /// Records whether this process runs workloads (the serve profile's
+    /// local workload policy); see `control_plane_hosts_workloads`.
+    pub fn with_control_plane_hosts_workloads(mut self, hosts: bool) -> Self {
+        self.control_plane_hosts_workloads = hosts;
+        self
     }
 
     /// Records that `node_id`'s agent runs an enforcer with `backend`.
@@ -834,7 +847,7 @@ impl NetworkPolicyService {
         // report is informational, and the next read reflects any change.
         let placed_on = self.placement(subject).await?;
         let nodes = self.node_modes().await?;
-        let enforcement = crate::enforcement::assess(subject, &placed_on, &nodes);
+        let enforcement = self.assess_placement(subject, &placed_on, &nodes);
         // A stored `enforce` on a node without a live enforcer is not real.
         let enforcing_nodes = nodes
             .into_iter()

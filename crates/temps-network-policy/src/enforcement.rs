@@ -18,7 +18,7 @@ use temps_workload::{WorkloadKind, WorkloadRef};
 use temps_workload_netpol::NodeMode;
 
 use crate::error::NetworkPolicyError;
-use crate::service::{NetworkPolicyService, NodeModeEntry};
+use crate::service::{NetworkPolicyService, NodeModeEntry, CONTROL_PLANE_NODE_ID};
 
 /// Where an operator sets a node's mode.
 pub const NODE_MODE_SETUP_PATH: &str = "/settings/network-policy";
@@ -163,6 +163,22 @@ pub fn assess(subject: WorkloadRef, placed_on: &[i32], nodes: &[NodeModeEntry]) 
     }
 }
 
+/// The nodes a new workload can be placed on: every node, except the control
+/// plane (node 0) when it runs no workloads (the control-plane serve
+/// profile). Telling the operator to enforce on a node nothing runs on would
+/// be a false alarm. A workload actually placed on node 0 is still assessed
+/// there: [`assess`] reports every node it is placed on.
+pub fn placement_candidates(
+    nodes: &[NodeModeEntry],
+    control_plane_hosts_workloads: bool,
+) -> Vec<NodeModeEntry> {
+    nodes
+        .iter()
+        .filter(|n| control_plane_hosts_workloads || n.node_id != CONTROL_PLANE_NODE_ID)
+        .cloned()
+        .collect()
+}
+
 /// Assesses the whole instance: what a workload created now would get,
 /// wherever it is placed. Used where an instance-wide default is set.
 pub fn assess_instance(nodes: &[NodeModeEntry]) -> Enforcement {
@@ -271,7 +287,23 @@ impl NetworkPolicyService {
     ) -> Result<Enforcement, NetworkPolicyError> {
         let placed_on = self.placement(subject).await?;
         let nodes = self.node_modes().await?;
-        Ok(assess(subject, &placed_on, &nodes))
+        Ok(self.assess_placement(subject, &placed_on, &nodes))
+    }
+
+    /// [`assess`], with the control plane left out of the candidates when it
+    /// runs no workloads (see [`placement_candidates`]).
+    pub(crate) fn assess_placement(
+        &self,
+        subject: WorkloadRef,
+        placed_on: &[i32],
+        nodes: &[NodeModeEntry],
+    ) -> Enforcement {
+        if placed_on.is_empty() {
+            let candidates = placement_candidates(nodes, self.control_plane_hosts_workloads);
+            assess(subject, placed_on, &candidates)
+        } else {
+            assess(subject, placed_on, nodes)
+        }
     }
 
     /// An environment's effective policy, for a caller authorized on
@@ -311,7 +343,11 @@ impl NetworkPolicyService {
     /// Whether every node enforces: what a new workload gets wherever it is
     /// placed.
     pub async fn instance_enforcement(&self) -> Result<Enforcement, NetworkPolicyError> {
-        Ok(assess_instance(&self.node_modes().await?))
+        let nodes = self.node_modes().await?;
+        Ok(assess_instance(&placement_candidates(
+            &nodes,
+            self.control_plane_hosts_workloads,
+        )))
     }
 }
 
@@ -441,5 +477,56 @@ mod tests {
         let result = assess_instance(&enforcing);
         assert!(result.configured);
         assert_eq!((result.reason, result.setup_path), (None, None));
+    }
+
+    /// A control plane that runs no workloads (the control-plane serve
+    /// profile) is not a placement: leaving it off is no gap, and the
+    /// operator is not told to enforce on it.
+    #[test]
+    fn a_control_plane_without_workloads_is_not_a_placement() {
+        let nodes = [
+            node(0, "control-plane", NodeMode::Off, true),
+            node(4, "worker-1", NodeMode::Enforce, true),
+        ];
+        let candidates = placement_candidates(&nodes, false);
+        let instance = assess_instance(&candidates);
+        assert!(instance.configured, "{instance:?}");
+        assert_eq!(instance.nodes.len(), 1);
+        assert!(assess(environment(1), &[], &candidates).configured);
+
+        // When it does run workloads, it is one of the candidates.
+        let instance = assess_instance(&placement_candidates(&nodes, true));
+        assert!(!instance.configured);
+        assert!(instance
+            .reason
+            .is_some_and(|r| r.contains("control-plane (off)")));
+
+        // No worker at all: nothing can enforce, and it says so.
+        let alone = placement_candidates(&nodes[..1], false);
+        let instance = assess_instance(&alone);
+        assert!(!instance.configured);
+        assert!(instance.nodes.is_empty());
+    }
+
+    /// The service applies the profile to unplaced workloads only: one that
+    /// is placed on node 0 anyway is still reported there.
+    #[test]
+    fn a_placement_on_the_control_plane_is_still_reported() {
+        let service = NetworkPolicyService::new(std::sync::Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        ))
+        .with_control_plane_hosts_workloads(false);
+        let nodes = [
+            node(0, "control-plane", NodeMode::Off, true),
+            node(4, "worker-1", NodeMode::Enforce, true),
+        ];
+        assert!(
+            service
+                .assess_placement(environment(1), &[], &nodes)
+                .configured
+        );
+        let placed = service.assess_placement(environment(1), &[0], &nodes);
+        assert!(!placed.configured);
+        assert_eq!(placed.nodes[0].node_id, 0);
     }
 }
