@@ -2708,11 +2708,13 @@ impl NotificationService {
             .await
             .map_err(NotificationError::database("record the notification"))?;
 
-        // Get the occurrence count for the message modification
-        let occurrence_count_val = if let Some(existing) = existing {
-            existing.occurrence_count + 1
-        } else {
-            1
+        // Get the occurrence count for the message modification. A send that
+        // bypasses throttling was never held back, so nothing was batched
+        // behind it: it reports only its own event, never the previous row's
+        // count (a security alert must not claim events that did not happen).
+        let occurrence_count_val = match existing {
+            Some(existing) if !notification.bypass_throttling => existing.occurrence_count + 1,
+            _ => 1,
         };
 
         // Modify the notification message if there were batched occurrences
@@ -4581,6 +4583,33 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_send_that_bypasses_throttling_does_not_claim_batched_occurrences() {
+        // The previous send of the same kind is still on record, as it is for
+        // every second security alert of one rule.
+        let mut previous = episode_row("{}");
+        previous.occurrence_count = 1;
+        let db = Arc::new(
+            MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![previous]])
+                .append_query_results([vec![episode_row("{}")]])
+                .append_query_results([Vec::<notification_routes::Model>::new()])
+                .append_query_results([vec![episode_row("{}")]])
+                .into_connection(),
+        );
+        let cloud = Arc::new(MockManagedNotificationSender::new(true, true));
+        let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+            "bypass-occurrence-test",
+        ));
+        let service = service_with_managed_sender(db, encryption, cloud.clone());
+        let mut notification = Notification::new("Administrator created", "Second event");
+        notification.bypass_throttling = true;
+        service.send_notification(notification).await.unwrap();
+        let requests = cloud.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].message, "Second event");
     }
 
     #[tokio::test]
