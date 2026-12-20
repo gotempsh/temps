@@ -653,6 +653,17 @@ mod tests {
                 ("Owner user ID", "1"),
             ]
         );
+        // The key a CLI device approval mints for an administrator is
+        // recorded with the `admin` role, also when the approval fails after
+        // minting it.
+        assert_eq!(
+            classify_security_event("API_KEY_CREATED", Some(1), &key("admin"))
+                .unwrap()
+                .unwrap()
+                .rule
+                .key,
+            "administrator_api_key_created"
+        );
         assert_eq!(
             classify_security_event("API_KEY_CREATED", Some(1), &key("reader")).unwrap(),
             None
