@@ -84,6 +84,7 @@ import { registerPresetsCommands } from './commands/presets/index.js'
 import { registerAnalyticsCommands } from './commands/analytics/index.js'
 import { registerFunnelsCommands } from './commands/funnels/index.js'
 import { registerNotificationPreferencesCommands } from './commands/notification-preferences/index.js'
+import { registerSecurityNotificationsCommands } from './commands/security-notifications/index.js'
 import { registerSkillsCommands } from './commands/skills/index.js'
 import { registerMcpServersCommands } from './commands/mcp-servers/index.js'
 import { registerMcpCommands } from './commands/mcp/index.js'
@@ -254,6 +255,7 @@ export function createProgram(): Command {
   registerAnalyticsCommands(program)
   registerFunnelsCommands(program)
   registerNotificationPreferencesCommands(program)
+  registerSecurityNotificationsCommands(program)
   registerSkillsCommands(program)
   registerMcpServersCommands(program)
   registerMcpCommands(program)

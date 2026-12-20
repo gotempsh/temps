@@ -1,0 +1,83 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { describe, expect, test } from 'bun:test'
+import type {
+  SecurityNotificationEventResponse,
+  SecurityNotificationsResponse,
+} from '../../api/types.gen.js'
+import { buildToggleRequest, describeLosses } from './index.js'
+
+function event(key: string, canBeTurnedOff = true): SecurityNotificationEventResponse {
+  return {
+    key,
+    label: key,
+    description: '',
+    enabled: true,
+    severity: 'critical',
+    can_be_turned_off: canBeTurnedOff,
+  }
+}
+
+const EVENTS = [
+  event('administrator_granted'),
+  event('worker_node_enrolled'),
+  event('security_notification_settings_changed', false),
+]
+
+function settings(overrides: Partial<SecurityNotificationsResponse> = {}): SecurityNotificationsResponse {
+  return {
+    configured: true,
+    delivery: [],
+    events: EVENTS,
+    dropped_events: 0,
+    failed_events: 0,
+    undelivered_events: 0,
+    queue_capacity: 256,
+    remembered_networks_per_account: 16,
+    ...overrides,
+  }
+}
+
+describe('buildToggleRequest', () => {
+  test('lists each named key once with the requested state', () => {
+    expect(buildToggleRequest(['administrator_granted', 'administrator_granted', 'worker_node_enrolled'], false, EVENTS)).toEqual({
+      events: [
+        { key: 'administrator_granted', enabled: false },
+        { key: 'worker_node_enrolled', enabled: false },
+      ],
+    })
+  })
+
+  test('rejects a key the server did not list, naming the available ones', () => {
+    expect(() => buildToggleRequest(['not_a_key'], true, EVENTS)).toThrow(
+      /Unknown security notification key\(s\): not_a_key\. Available: administrator_granted/,
+    )
+  })
+
+  test('refuses to turn off an always-on notification', () => {
+    expect(() => buildToggleRequest(['security_notification_settings_changed'], false, EVENTS)).toThrow(/cannot be turned off/)
+  })
+
+  test('allows turning an always-on notification on', () => {
+    expect(buildToggleRequest(['security_notification_settings_changed'], true, EVENTS).events).toEqual([
+      { key: 'security_notification_settings_changed', enabled: true },
+    ])
+  })
+
+  test('requires at least one key', () => {
+    expect(() => buildToggleRequest([], true, EVENTS)).toThrow(/at least one/)
+  })
+})
+
+describe('describeLosses', () => {
+  test('is null when nothing was lost', () => {
+    expect(describeLosses(settings())).toBeNull()
+  })
+
+  test('names drops with the queue bound, failures and undelivered events', () => {
+    expect(describeLosses(settings({ dropped_events: 3, failed_events: 1, undelivered_events: 2 }))).toBe(
+      'Since the server started: 3 dropped because the queue of 256 was full, 1 failed, 2 accepted by no destination',
+    )
+  })
+})
