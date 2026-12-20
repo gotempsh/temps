@@ -6,6 +6,7 @@ import { TOKEN_ENV_VAR } from './clients/codex.js'
 import {
   codexTokenExportLine,
   formatMcpAccess,
+  mcpAddLine,
   mcpRemoveLine,
   mintedKeyExpiryNotice,
   mintedKeyName,
@@ -75,6 +76,34 @@ describe('mintedKeyExpiryNotice', () => {
   test("a plugin's entry is removed with --plugin", () => {
     expect(mcpRemoveLine({ clientId: 'cursor', plugin: 'notes' })).toBe('temps mcp remove cursor --plugin notes')
     expect(mcpRemoveLine({ clientId: 'cursor' })).toBe('temps mcp remove cursor')
+  })
+
+  test('a bridge install is renewed with its deploy folders, so it does not come back over plain HTTP', () => {
+    const notice = mintedKeyExpiryNotice(
+      {
+        clientId: 'claude-code',
+        url: 'https://temps.example.test',
+        deployFolders: ['/home/dev/code', '/home/dev/my projects'],
+        write: true,
+      },
+      EXPIRES,
+    )
+    expect(notice).toContain(
+      "then temps mcp add claude-code --url https://temps.example.test --deploy-folder /home/dev/code --deploy-folder '/home/dev/my projects'",
+    )
+    // --deploy-folder already implies --write.
+    expect(notice).not.toContain('--write')
+  })
+
+  test('an install with write tools or legacy groups is renewed with them', () => {
+    expect(mcpAddLine({ clientId: 'cursor', write: true })).toBe('temps mcp add cursor --write')
+    expect(mcpAddLine({ clientId: 'cursor', groups: ['deployments', 'logs'] })).toBe(
+      'temps mcp add cursor --groups deployments,logs',
+    )
+    expect(mcpAddLine({ clientId: 'cursor', plugin: 'notes', write: true })).toBe(
+      'temps mcp add cursor --plugin notes --write',
+    )
+    expect(mcpAddLine({ clientId: 'cursor', write: false, groups: [], deployFolders: [] })).toBe('temps mcp add cursor')
   })
 })
 

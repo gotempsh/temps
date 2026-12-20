@@ -12,6 +12,7 @@ import { settingsWriteBody, settingsWriteError } from '../../lib/settings-revisi
 import { header, icons, info, keyValue, newline, success, warning, failure, cancelled } from '../../ui/output.js'
 import { promptConfirm, promptSearch, promptSelect, promptText } from '../../ui/prompts.js'
 import { withSpinner } from '../../ui/spinner.js'
+import { shellQuote } from '../../ui/terminal.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
 import { CLIENT_ADAPTERS, getClientAdapter, getPluginClientAdapter, listClientIds } from './clients/index.js'
 import { TOKEN_ENV_VAR as CODEX_TOKEN_ENV_VAR } from './clients/codex.js'
@@ -689,7 +690,10 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
     success(`${adapter.label} configured.`)
     // Only now is the minted key the one the app sends.
     const expiry = mintedKey
-      ? mintedKeyExpiryNotice({ clientId: adapter.id, plugin, url: target.url }, mintedKeyExpiresAt)
+      ? mintedKeyExpiryNotice(
+          { clientId: adapter.id, plugin, url: target.url, deployFolders, groups, write },
+          mintedKeyExpiresAt,
+        )
       : null
     if (expiry) info(expiry)
     const origin = originOf(mcpBaseUrl)
@@ -797,6 +801,12 @@ export interface McpInstall {
   plugin?: string
   /** The instance chosen with --url or the picker; none means the default one. */
   url?: string
+  /** The folders a local bridge deploys from (--deploy-folder), already resolved. */
+  deployFolders?: string[]
+  /** The legacy --groups filter. */
+  groups?: string[]
+  /** Whether the install has the write tools. A bridge always does. */
+  write?: boolean
 }
 
 /**
@@ -808,11 +818,20 @@ export function mcpRemoveLine({ clientId, plugin }: McpInstall): string {
 }
 
 /**
- * The `mcp add` line that makes this install again: the same plugin, and the
- * same instance, since without --url it would configure the default one.
+ * The `mcp add` line that makes this install again: the same plugin, the
+ * same instance (without --url it would configure the default one), the same
+ * bridge folders (without them it would connect over HTTP), and the same
+ * write access and groups.
  */
-export function mcpAddLine({ clientId, plugin, url }: McpInstall): string {
-  return `temps mcp add ${clientId}${plugin === undefined ? '' : ` --plugin ${plugin}`}${url ? ` --url ${url}` : ''}`
+export function mcpAddLine({ clientId, plugin, url, deployFolders = [], groups = [], write }: McpInstall): string {
+  const args = [`temps mcp add ${clientId}`]
+  if (plugin !== undefined) args.push(`--plugin ${shellQuote(plugin)}`)
+  if (url) args.push(`--url ${shellQuote(url)}`)
+  for (const folder of deployFolders) args.push(`--deploy-folder ${shellQuote(folder)}`)
+  // --deploy-folder implies --write, so it is named only without a bridge.
+  if (write && deployFolders.length === 0) args.push('--write')
+  if (groups.length > 0) args.push(`--groups ${shellQuote(groups.join(','))}`)
+  return args.join(' ')
 }
 
 /**
