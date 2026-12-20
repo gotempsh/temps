@@ -607,12 +607,12 @@ impl ExternalServiceManager {
 
         // Probe fresh against the new container. Best-effort, and only at
         // its own running container's published port (#2555 review).
-        let service_config = self.get_service_config(service_id).await?;
+        let mut service_config = self.get_service_config(service_id).await?;
         if let Err(error) = self
             .verify_endpoint(
                 &service,
                 service_config.service_type,
-                &service_config.parameters,
+                &mut service_config.parameters,
             )
             .await
         {

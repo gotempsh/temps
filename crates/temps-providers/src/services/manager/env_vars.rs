@@ -429,7 +429,7 @@ impl ExternalServiceManager {
             return Ok(cluster_vars);
         }
 
-        let service_config = ServiceConfig {
+        let mut service_config = ServiceConfig {
             name: service.name.clone(),
             service_type,
             version: service.version.clone(),
@@ -492,7 +492,7 @@ impl ExternalServiceManager {
         // own running container, at the port it publishes now. A stopped
         // service, or one whose edited port was not applied, is refused
         // before anything is sent (#2555 review).
-        self.verify_endpoint(&service, service_type, &service_config.parameters)
+        self.verify_endpoint(&service, service_type, &mut service_config.parameters)
             .await?;
 
         if let Some((login, adopt_existing)) = project_login {
@@ -623,7 +623,7 @@ impl ExternalServiceManager {
                 crate::sandbox_engines::SandboxNamespace::sandbox(scope.sandbox_public_id.clone())
             }
         };
-        let parameters = self.get_service_parameters(service_id_val).await?;
+        let mut parameters = self.get_service_parameters(service_id_val).await?;
         // The engine creates the sandbox's access with the service's
         // administrator credentials (#2555 review).
         if let Ok(service_type) = ServiceType::from_str(&service.service_type) {
@@ -634,7 +634,13 @@ impl ExternalServiceManager {
                     ),
                 }
             })?;
-            self.verify_endpoint(&service, service_type, &value).await?;
+            let mut value = value;
+            self.verify_endpoint(&service, service_type, &mut value)
+                .await?;
+            // The sandbox's access is created at the address just verified.
+            if let Some(host) = value.get("host") {
+                parameters.insert("host".to_string(), host.clone());
+            }
         }
         engine
             .issue(
@@ -949,7 +955,7 @@ impl ExternalServiceManager {
             return Ok(cluster_vars);
         }
 
-        let service_config = ServiceConfig {
+        let mut service_config = ServiceConfig {
             name: service.name.clone(),
             service_type,
             version: service.version.clone(),
@@ -991,7 +997,7 @@ impl ExternalServiceManager {
             &parameters,
         )?;
         if service_instance.preview_reads_the_service() {
-            self.verify_endpoint(&service, service_type, &service_config.parameters)
+            self.verify_endpoint(&service, service_type, &mut service_config.parameters)
                 .await?;
         }
 

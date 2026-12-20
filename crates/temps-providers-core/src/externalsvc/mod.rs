@@ -437,6 +437,42 @@ pub fn dial_address(host: &str) -> Option<std::net::IpAddr> {
     }
 }
 
+/// Point `parameters` at `dial`, the address an endpoint check verified,
+/// when their `host` does not already name it exactly: `localhost` (or no
+/// host, or a wildcard) is pinned to the loopback address the binding was
+/// checked against. A client never resolves `localhost` itself, so it can
+/// never pick `::1` where the check confirmed only `127.0.0.1` and reach
+/// something else listening there (#2555 review). An exact address literal
+/// is left as written.
+pub fn pin_dialled_host(parameters: &mut serde_json::Value, dial: std::net::IpAddr) {
+    let Some(parameters) = parameters.as_object_mut() else {
+        return;
+    };
+    let stored = parameters
+        .get("host")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let bracketed = stored.starts_with('[') && stored.ends_with(']');
+    let bare = if bracketed {
+        &stored[1..stored.len() - 1]
+    } else {
+        stored.as_str()
+    };
+    if bare
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| !ip.is_unspecified() && ip == dial)
+    {
+        return;
+    }
+    let pinned = match dial {
+        std::net::IpAddr::V6(ip) if bracketed => format!("[{ip}]"),
+        ip => ip.to_string(),
+    };
+    parameters.insert("host".to_string(), serde_json::Value::String(pinned));
+}
+
 /// Whether a binding published on `host_ip` (Docker's `HostIp`) receives a
 /// connection made to `dial`: no address or `::` is every interface of both
 /// families, `0.0.0.0` every IPv4 interface, and anything else only that
@@ -2260,6 +2296,33 @@ mod left_as_found_tests {
         assert_eq!(dial_address("[fd00::7]"), Some(ip("fd00::7")));
         assert_eq!(dial_address("10.100.0.7"), Some(ip("10.100.0.7")));
         assert_eq!(dial_address("db.example.internal"), None);
+    }
+
+    /// Review of #2555: a client resolving `localhost` could dial `::1`
+    /// where the binding was confirmed only on `127.0.0.1`. The host is
+    /// pinned to the verified address; an exact literal is kept.
+    #[test]
+    fn a_local_host_is_pinned_to_the_address_that_was_verified() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().expect("an address");
+        let pinned = |host: serde_json::Value, dial: &str| {
+            let mut parameters = serde_json::json!({ "host": host, "port": "5432" });
+            pin_dialled_host(&mut parameters, ip(dial));
+            parameters["host"].clone()
+        };
+        assert_eq!(pinned("localhost".into(), "127.0.0.1"), "127.0.0.1");
+        assert_eq!(pinned("".into(), "127.0.0.1"), "127.0.0.1");
+        assert_eq!(pinned("0.0.0.0".into(), "127.0.0.1"), "127.0.0.1");
+        assert_eq!(pinned("[::]".into(), "::1"), "[::1]");
+        assert_eq!(pinned("[::1]".into(), "::1"), "[::1]");
+        assert_eq!(pinned("127.0.0.1".into(), "127.0.0.1"), "127.0.0.1");
+        let mut missing = serde_json::json!({ "port": "6379" });
+        pin_dialled_host(&mut missing, ip("127.0.0.1"));
+        assert_eq!(missing["host"], "127.0.0.1");
+        // Every host pinned is exactly the address the check was given.
+        for host in ["localhost", "", "0.0.0.0"] {
+            let dial = dial_address(host).expect("dialled");
+            assert_eq!(pinned(host.into(), &dial.to_string()), dial.to_string());
+        }
     }
 
     /// A credential sent to two ports (an S3 API and its admin API) is sent

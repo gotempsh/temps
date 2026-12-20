@@ -106,6 +106,7 @@ impl ExternalServiceManager {
                     &service,
                     &parameters,
                     &service_type_enum,
+                    previous,
                 )
                 .await;
         }
@@ -179,7 +180,7 @@ impl ExternalServiceManager {
                     was_stopped,
                     original,
                     previous,
-                    service_instance.as_ref(),
+                    Some(service_instance.as_ref()),
                     failure,
                 )
                 .await);
@@ -215,6 +216,13 @@ impl ExternalServiceManager {
     }
 
     /// Initialize a service on a remote node via the agent API.
+    ///
+    /// Anything that fails after its container was stopped is rolled back
+    /// as on this host ([`Self::roll_back_failed_apply`]): the edited host
+    /// ports (`previous`) are stored again, and a service that was running
+    /// has its original container started again through the agent and
+    /// confirmed by the agent's endpoint check, or its real state recorded
+    /// (#2555 review).
     async fn initialize_service_remote(
         &self,
         service_id: i32,
@@ -222,6 +230,7 @@ impl ExternalServiceManager {
         service: &external_services::Model,
         parameters: &HashMap<String, serde_json::Value>,
         service_type: &ServiceType,
+        previous: Option<&HashMap<String, serde_json::Value>>,
     ) -> Result<(), ExternalServiceError> {
         info!(
             "Initializing service {} on remote node {}",
@@ -260,8 +269,15 @@ impl ExternalServiceManager {
                 .await?,
         );
 
-        // Try to stop existing container first (ignore errors — may not exist)
+        // What runs now, read before it is stopped: a failure below puts
+        // the service back as it was (#2555 review).
         let container_name = create_params.name.clone();
+        let was_stopped = service.status == "stopped";
+        let original = self
+            .original_on_worker(&client, node_id, &container_name)
+            .await;
+
+        // Try to stop existing container first (ignore errors — may not exist)
         if let Err(e) = client.stop_service(&container_name).await {
             info!(
                 "Could not stop remote container {} (may not exist): {}",
@@ -269,12 +285,62 @@ impl ExternalServiceManager {
             );
         }
 
+        if let Err(error) = self
+            .create_on_worker_after_stop(
+                service_id,
+                node_id,
+                service,
+                &client,
+                create_params,
+                generated,
+            )
+            .await
+        {
+            return Err(self
+                .roll_back_failed_apply(
+                    service,
+                    *service_type,
+                    was_stopped,
+                    original,
+                    previous,
+                    None,
+                    super::apply_rollback::ApplyFailure::Manager(error),
+                )
+                .await);
+        }
+
+        // Publish `<service>.temps.local` -> the overlay IP the agent
+        // reported. Best-effort for the same reason as the local path.
+        if let Err(e) = self.register_standalone_service_dns(service_id).await {
+            warn!(
+                service_id,
+                node_id,
+                error = %e,
+                "Failed to publish internal DNS record for remote service; cross-node \
+                 linking will be refused at deploy time until this succeeds"
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Create the service's container on worker `node_id` once the old one
+    /// was stopped, and store what the agent reports it runs with.
+    async fn create_on_worker_after_stop(
+        &self,
+        service_id: i32,
+        node_id: i32,
+        service: &external_services::Model,
+        client: &crate::remote_service_client::RemoteServiceClient,
+        create_params: crate::remote_service_client::RemoteServiceCreateParams,
+        generated: Vec<(&'static str, String)>,
+    ) -> Result<(), ExternalServiceError> {
         // Create the container on the remote node. A database in `enforce`
         // mode (ADR-055 Phase 4) is created from its admitted workload spec
         // through the agent's Docker driver; every other service sends the
         // agent's own request exactly as before.
         let response = if service.workload_mode.creates_from_spec() {
-            self.create_remote_from_workload_spec(service, &client, &create_params)
+            self.create_remote_from_workload_spec(service, client, &create_params)
                 .await
                 .map_err(|e| ExternalServiceError::InitializationFailed {
                     id: service_id,
@@ -350,21 +416,8 @@ impl ExternalServiceManager {
         service_update.config = Set(Some(encrypted_config));
         service_update.updated_at = Set(Utc::now());
         self.persist_service_config(service_id, service_update)
-            .await?;
-
-        // Publish `<service>.temps.local` -> the overlay IP the agent
-        // reported. Best-effort for the same reason as the local path.
-        if let Err(e) = self.register_standalone_service_dns(service_id).await {
-            warn!(
-                service_id,
-                node_id,
-                error = %e,
-                "Failed to publish internal DNS record for remote service; cross-node \
-                 linking will be refused at deploy time until this succeeds"
-            );
-        }
-
-        Ok(())
+            .await
+            .map(|_| ())
     }
 
     /// Merge what a remote (re)create inferred into the service's stored

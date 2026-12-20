@@ -33,6 +33,8 @@ pub(super) struct OriginalContainer {
     pub(super) name: String,
     pub(super) id: String,
     pub(super) running: bool,
+    /// The worker node it runs on; `None` on this host.
+    pub(super) node_id: Option<i32>,
 }
 
 /// What failed after the container was stopped.
@@ -90,6 +92,26 @@ impl ExternalServiceManager {
                 .as_ref()
                 .and_then(|state| state.running)
                 .unwrap_or(false),
+            node_id: None,
+        })
+    }
+
+    /// The container `container_name` on worker `node_id`, as its agent
+    /// reports it now. `None` when there is none, or it cannot be asked.
+    pub(super) async fn original_on_worker(
+        &self,
+        client: &crate::remote_service_client::RemoteServiceClient,
+        node_id: i32,
+        container_name: &str,
+    ) -> Option<OriginalContainer> {
+        let status = client.service_status(container_name).await.ok()?;
+        Some(OriginalContainer {
+            name: container_name.to_string(),
+            id: status
+                .container_id
+                .unwrap_or_else(|| container_name.to_string()),
+            running: status.running,
+            node_id: Some(node_id),
         })
     }
 
@@ -149,12 +171,12 @@ impl ExternalServiceManager {
         was_stopped: bool,
         original: Option<OriginalContainer>,
         previous: Option<&HashMap<String, serde_json::Value>>,
-        instance: &dyn ExternalService,
+        instance: Option<&dyn ExternalService>,
         failure: ApplyFailure,
     ) -> ExternalServiceError {
         let service_id = service.id;
-        let failure = match failure {
-            ApplyFailure::Engine { error, prefix } => ApplyFailure::Engine {
+        let failure = match (failure, instance) {
+            (ApplyFailure::Engine { error, prefix }, Some(instance)) => ApplyFailure::Engine {
                 error: Box::new(
                     self.keep_stopped_after_unapplied_port(
                         service_id,
@@ -166,7 +188,7 @@ impl ExternalServiceManager {
                 ),
                 prefix,
             },
-            manager => manager,
+            (failure, _) => failure,
         };
         let ports = match previous {
             Some(previous) => self.put_previous_ports_back(service_id, previous).await,
@@ -182,7 +204,8 @@ impl ExternalServiceManager {
         let container = original
             .as_ref()
             .map(|original| original.name.clone())
-            .unwrap_or_else(|| instance.get_docker_container_name());
+            .or_else(|| instance.map(|instance| instance.get_docker_container_name()))
+            .unwrap_or_else(|| service.name.clone());
 
         let (reason, prefix, failure) = match failure {
             ApplyFailure::Engine { error, prefix } => {
@@ -262,6 +285,9 @@ impl ExternalServiceManager {
     /// Start `original` again and check that the service answers on its
     /// stored ports. `None` when it does; otherwise the service's real state
     /// is recorded and what to add to the reported error is returned.
+    ///
+    /// On this host through Docker and [`Self::verify_endpoint`]; on a
+    /// worker through its agent ([`Self::run_original_again_on_worker`]).
     async fn run_original_again(
         &self,
         service: &external_services::Model,
@@ -269,6 +295,31 @@ impl ExternalServiceManager {
         original: &OriginalContainer,
     ) -> Option<String> {
         let service_id = service.id;
+        if let Some(node_id) = original.node_id {
+            return match self.get_remote_client(node_id).await {
+                Ok(client) => {
+                    self.run_original_again_on_worker(
+                        &client,
+                        node_id,
+                        service,
+                        service_type,
+                        original,
+                    )
+                    .await
+                }
+                Err(client_error) => Some(
+                    self.record_state_after_rollback(
+                        service_id,
+                        true,
+                        &format!(
+                            "the agent of node {node_id} that runs it cannot be reached to start \
+                             it again: {client_error}"
+                        ),
+                    )
+                    .await,
+                ),
+            };
+        }
         let docker = match self.require_docker() {
             Ok(docker) => docker,
             Err(docker_error) => {
@@ -296,37 +347,18 @@ impl ExternalServiceManager {
             Err(start_error) => Err(start_error.to_string()),
         };
         let check = match started {
-            Ok(()) => {
-                match (
-                    self.get_service(service_id).await,
-                    self.get_service_parameters(service_id).await,
-                ) {
-                    (Ok(now), Ok(parameters)) => {
-                        let parameters =
-                            serde_json::Value::Object(parameters.into_iter().collect());
-                        self.verify_endpoint(&now, service_type, &parameters)
-                            .await
-                            .map(|_| ())
-                            .map_err(|verify_error| verify_error.to_string())
-                    }
-                    (Err(read_error), _) | (_, Err(read_error)) => Err(read_error.to_string()),
-                }
-            }
-            Err(start_error) => Err(format!(
-                "its original container '{}' could not be started again: {start_error}",
-                original.name
-            )),
+            Ok(()) => match self.stored_endpoint(service_id).await {
+                Ok((now, mut parameters)) => self
+                    .verify_endpoint(&now, service_type, &mut parameters)
+                    .await
+                    .map(|_| ())
+                    .map_err(|verify_error| verify_error.to_string()),
+                Err(read_error) => Err(read_error),
+            },
+            Err(start_error) => Err(Self::not_started_again(original, &start_error)),
         };
         match check {
-            Ok(()) => {
-                info!(
-                    service_id,
-                    container = %original.name,
-                    "Started the original container of service {} again after its update failed",
-                    service_id
-                );
-                None
-            }
+            Ok(()) => Self::running_again(service_id, original),
             Err(reason) => {
                 let running = docker
                     .inspect_container(
@@ -348,6 +380,95 @@ impl ExternalServiceManager {
                 )
             }
         }
+    }
+
+    /// [`Self::run_original_again`] for an original on worker `node_id`,
+    /// through `client`, its agent: started with the agent's start route,
+    /// confirmed by its endpoint check (`/agent/services/verify-endpoint`,
+    /// [`Self::verify_on_worker`]), and, when that fails, recorded as the
+    /// agent reports it.
+    pub(super) async fn run_original_again_on_worker(
+        &self,
+        client: &crate::remote_service_client::RemoteServiceClient,
+        node_id: i32,
+        service: &external_services::Model,
+        service_type: ServiceType,
+        original: &OriginalContainer,
+    ) -> Option<String> {
+        let service_id = service.id;
+        let check = match client.start_service(&original.name).await {
+            Ok(()) => match self.stored_endpoint(service_id).await {
+                Ok((now, parameters)) => {
+                    if now.topology == "cluster" || !super::endpoint::dials_this_host(&parameters) {
+                        Ok(())
+                    } else {
+                        let config = ServiceConfig {
+                            name: now.name.clone(),
+                            service_type,
+                            version: now.version.clone(),
+                            parameters,
+                        };
+                        self.verify_on_worker(client, node_id, &now, config)
+                            .await
+                            .map(|_| ())
+                            .map_err(|verify_error| verify_error.to_string())
+                    }
+                }
+                Err(read_error) => Err(read_error),
+            },
+            Err(start_error) => Err(Self::not_started_again(original, &start_error.to_string())),
+        };
+        match check {
+            Ok(()) => Self::running_again(service_id, original),
+            Err(reason) => {
+                // Unknown is not "stopped": something may be serving.
+                let running = client
+                    .service_status(&original.name)
+                    .await
+                    .map(|status| status.running)
+                    .unwrap_or(true);
+                Some(
+                    self.record_state_after_rollback(service_id, running, &reason)
+                        .await,
+                )
+            }
+        }
+    }
+
+    /// The service and the parameters stored for it now, to check it with.
+    async fn stored_endpoint(
+        &self,
+        service_id: i32,
+    ) -> Result<(external_services::Model, serde_json::Value), String> {
+        let now = self
+            .get_service(service_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let parameters = self
+            .get_service_parameters(service_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((
+            now,
+            serde_json::Value::Object(parameters.into_iter().collect()),
+        ))
+    }
+
+    fn not_started_again(original: &OriginalContainer, start_error: &str) -> String {
+        format!(
+            "its original container '{}' could not be started again: {start_error}",
+            original.name
+        )
+    }
+
+    fn running_again(service_id: i32, original: &OriginalContainer) -> Option<String> {
+        info!(
+            service_id,
+            container = %original.name,
+            "Started the original container of service {} again after its update failed",
+            service_id
+        );
+        None
     }
 
     /// Record the state a service is really in after its original container
@@ -493,6 +614,7 @@ mod tests {
             name: "postgres-postgres-test".to_string(),
             id: "original-id".to_string(),
             running: true,
+            node_id: None,
         })
     }
 
@@ -531,6 +653,323 @@ mod tests {
             .any(|call| call.to_string().contains("/containers/original-id/start"))
     }
 
+    /// A fake worker agent: its start route answers `start_status`, its
+    /// status route reports the container `running_after`, and its endpoint
+    /// check confirms the container on the previous port. Every request's
+    /// method and path is recorded.
+    async fn worker_agent(
+        start_status: axum::http::StatusCode,
+        running_after: bool,
+    ) -> (
+        temps_entities::nodes::Model,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use axum::http::{Method, StatusCode, Uri};
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+            let recorded = recorded.clone();
+            async move {
+                let path = uri.path().to_string();
+                recorded
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(format!("{method} {path}"));
+                let ok = |data: serde_json::Value| {
+                    serde_json::json!({ "success": true, "data": data, "error": null }).to_string()
+                };
+                if path.ends_with("/start") {
+                    if start_status.is_success() {
+                        return (StatusCode::OK, ok(serde_json::json!({ "started": true })));
+                    }
+                    return (
+                        start_status,
+                        serde_json::json!({
+                            "success": false,
+                            "error": "port is already allocated",
+                        })
+                        .to_string(),
+                    );
+                }
+                if path == "/agent/services/verify-endpoint" {
+                    return (
+                        StatusCode::OK,
+                        ok(serde_json::json!({
+                            "container": "postgres-postgres-test",
+                            "container_id": "worker-original",
+                            "ports": [{ "container_port": "5432", "host_port": PREVIOUS }],
+                        })),
+                    );
+                }
+                if path.ends_with("/status") {
+                    return (
+                        StatusCode::OK,
+                        ok(serde_json::json!({
+                            "container_name": "postgres-postgres-test",
+                            "container_id": "worker-original",
+                            "running": running_after,
+                            "health": null,
+                        })),
+                    );
+                }
+                (StatusCode::NOT_FOUND, "{}".to_string())
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the fake agent");
+        let address = listener.local_addr().expect("its address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut node = crate::services::test_support::nodes_test_model(3);
+        node.address = format!("http://{address}");
+        node.token_encrypted = Some(
+            temps_core::EncryptionService::new_from_password("service-parameter-reveal-test")
+                .encrypt_string("node-token")
+                .expect("encrypt the node token"),
+        );
+        // Its key, so requests carrying the service's credentials are sealed
+        // to it (a plain-http node without one is refused them).
+        let (_, public_key) =
+            temps_core::worker_ingress::generate_ingress_key().expect("an ingress key");
+        node.edge_public_key = Some(public_key);
+        (node, seen)
+    }
+
+    /// The database a worker service's rollback reads: the edited service
+    /// while its ports are put back, then (to start the original and have
+    /// its agent confirm it) the node, the restored service, and the node
+    /// again for the endpoint check and its data address.
+    fn worker_rollback_db(
+        node: &temps_entities::nodes::Model,
+        starts: bool,
+    ) -> Arc<sea_orm::DatabaseConnection> {
+        worker_db(node, true, starts)
+    }
+
+    /// `ports`: the edited ports are put back first. `starts`: the original
+    /// starts, so the service is read again and its node's data address
+    /// looked up for the agent's endpoint check.
+    fn worker_db(
+        node: &temps_entities::nodes::Model,
+        ports: bool,
+        starts: bool,
+    ) -> Arc<sea_orm::DatabaseConnection> {
+        let on_worker = |port| {
+            let mut service = encrypted_service_model(7, parameters(port));
+            service.node_id = Some(3);
+            service
+        };
+        let (edited, restored) = (on_worker(EDITED), on_worker(PREVIOUS));
+        let exec = || sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        };
+        let mut db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres);
+        if ports {
+            db = db
+                .append_query_results([
+                    vec![edited.clone()],
+                    vec![edited.clone()],
+                    vec![edited.clone()],
+                    vec![edited.clone()],
+                    vec![restored.clone()],
+                ])
+                // The agent's client.
+                .append_query_results([vec![node.clone()]]);
+        }
+        if starts {
+            db = db
+                .append_query_results([vec![restored.clone()], vec![restored.clone()]])
+                .append_query_results([vec![node.clone()]]);
+        }
+        Arc::new(db.append_exec_results([exec(), exec()]).into_connection())
+    }
+
+    fn worker_original() -> Option<OriginalContainer> {
+        Some(OriginalContainer {
+            name: "postgres-postgres-test".to_string(),
+            id: "worker-original".to_string(),
+            running: true,
+            node_id: Some(3),
+        })
+    }
+
+    /// What the agent's create failing after the stop looks like.
+    fn worker_create_failure() -> ApplyFailure {
+        ApplyFailure::Manager(ExternalServiceError::InitializationFailed {
+            id: 7,
+            reason: "Remote agent create_service failed: port 5599 is already allocated"
+                .to_string(),
+        })
+    }
+
+    /// Review of #2555: an edit that failed on a worker after its container
+    /// was stopped was not rolled back: a running service was left stopped.
+    /// As on this host, its original is started again through the agent and
+    /// confirmed by the agent's endpoint check (sealed: it carries the
+    /// service's credentials), and nothing is recorded against it.
+    #[tokio::test]
+    async fn a_worker_services_original_is_started_and_confirmed_through_its_agent() {
+        let (node, seen) = worker_agent(axum::http::StatusCode::OK, true).await;
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let db = worker_db(&node, false, true);
+        let manager = manager(db.clone(), &fake);
+        let mut service = encrypted_service_model(7, parameters(EDITED));
+        service.node_id = Some(3);
+        let client = crate::remote_service_client::RemoteServiceClient::new(
+            node.address.clone(),
+            "node-token".to_string(),
+            node.name.clone(),
+        )
+        .expect("an agent client")
+        // Sealed to the agent's key, as over its mTLS address.
+        .with_sealing(temps_core::sealed_request::NodeSealing::Key(
+            node.edge_public_key.clone().expect("the agent's key"),
+        ));
+
+        let lifecycle = manager
+            .run_original_again_on_worker(
+                &client,
+                3,
+                &service,
+                ServiceType::Postgres,
+                worker_original().as_ref().expect("an original"),
+            )
+            .await;
+
+        assert_eq!(lifecycle, None, "confirmed running again");
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            seen.iter()
+                .any(|r| r == "POST /agent/services/postgres-postgres-test/start"),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|r| r == "POST /agent/services/verify-endpoint"),
+            "{seen:?}"
+        );
+        assert!(
+            fake.calls().is_empty(),
+            "nothing on this host: {:?}",
+            fake.calls()
+        );
+        drop((manager, client));
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .unwrap_or_else(|_| panic!("the connection is still shared"))
+                .into_transaction_log()
+        );
+        assert!(!log.contains("UPDATE"), "nothing recorded: {log}");
+    }
+
+    /// The whole rollback of a worker service whose edit failed after the
+    /// stop: its ports go back, its original is started through the agent,
+    /// and, as its agent cannot confirm it here (this node is plain http, so
+    /// the check's credentials are never sent), it is recorded `failed`
+    /// while its agent reports it running, and the error says so.
+    #[tokio::test]
+    async fn a_worker_service_whose_update_failed_is_rolled_back_through_its_agent() {
+        let (node, seen) = worker_agent(axum::http::StatusCode::OK, true).await;
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let db = worker_rollback_db(&node, true);
+        let manager = manager(db.clone(), &fake);
+        let mut service = encrypted_service_model(7, parameters(EDITED));
+        service.node_id = Some(3);
+
+        let error = manager
+            .roll_back_failed_apply(
+                &service,
+                ServiceType::Postgres,
+                false,
+                worker_original(),
+                Some(&previous()),
+                None,
+                worker_create_failure(),
+            )
+            .await;
+
+        let (restored, reason) = restored_ports(&error);
+        assert_eq!(
+            restored,
+            BTreeMap::from([("port".to_string(), PREVIOUS.to_string())])
+        );
+        assert!(reason.contains("create_service failed"), "{reason}");
+        assert!(
+            reason.contains("did not confirm its container") && reason.contains("recorded failed"),
+            "{reason}"
+        );
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            seen.iter()
+                .any(|r| r == "POST /agent/services/postgres-postgres-test/start"),
+            "{seen:?}"
+        );
+        assert!(
+            fake.calls().is_empty(),
+            "nothing on this host: {:?}",
+            fake.calls()
+        );
+        drop(manager);
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .unwrap_or_else(|_| panic!("the connection is still shared"))
+                .into_transaction_log()
+        );
+        assert!(log.contains("\"failed\""), "{log}");
+    }
+
+    /// When the worker cannot start the original again, the service is
+    /// recorded as its agent reports it (`stopped`), and the error says so.
+    #[tokio::test]
+    async fn a_worker_service_whose_original_does_not_start_again_is_recorded_stopped() {
+        let (node, seen) = worker_agent(axum::http::StatusCode::CONFLICT, false).await;
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let db = worker_db(&node, true, false);
+        let manager = manager(db.clone(), &fake);
+        let mut service = encrypted_service_model(7, parameters(EDITED));
+        service.node_id = Some(3);
+
+        let error = manager
+            .roll_back_failed_apply(
+                &service,
+                ServiceType::Postgres,
+                false,
+                worker_original(),
+                Some(&previous()),
+                None,
+                worker_create_failure(),
+            )
+            .await;
+
+        let (_, reason) = restored_ports(&error);
+        assert!(
+            reason.contains("could not be started again") && reason.contains("recorded stopped"),
+            "{reason}"
+        );
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            !seen.iter().any(|r| r.ends_with("/verify-endpoint")),
+            "nothing to confirm: {seen:?}"
+        );
+        drop(manager);
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .unwrap_or_else(|_| panic!("the connection is still shared"))
+                .into_transaction_log()
+        );
+        assert!(log.contains("\"stopped\""), "{log}");
+    }
+
     /// Review of #2555: an update of a running service failed after the
     /// manager stopped its container (an inspection error, not an
     /// unapplied port), and returned early: the service stayed stopped
@@ -564,7 +1003,7 @@ mod tests {
                 false,
                 original(),
                 Some(&previous()),
-                &instance,
+                Some(&instance),
                 docker_failure(),
             )
             .await;
@@ -623,7 +1062,7 @@ mod tests {
                 false,
                 original(),
                 Some(&previous()),
-                &instance,
+                Some(&instance),
                 docker_failure(),
             )
             .await;
@@ -666,7 +1105,7 @@ mod tests {
                 true,
                 original(),
                 Some(&previous()),
-                &instance,
+                Some(&instance),
                 docker_failure(),
             )
             .await;

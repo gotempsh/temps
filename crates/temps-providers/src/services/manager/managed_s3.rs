@@ -246,7 +246,7 @@ impl ExternalServiceManager {
         ) {
             return Ok(());
         }
-        let config = self.get_service_config(service.id).await?;
+        let mut config = self.get_service_config(service.id).await?;
         // A remote service's engine is only reachable from its worker, so the
         // owning agent performs the revocation there.
         let remote_node = match service_execution_route(service.node_id) {
@@ -324,7 +324,7 @@ impl ExternalServiceManager {
         // agent confirms) on its worker. A key that cannot be reached is not
         // reported revoked, and the caller keeps the link (#2555 review).
         if !scopes.is_empty() {
-            self.verify_endpoint(service, service_type, &config.parameters)
+            self.verify_endpoint(service, service_type, &mut config.parameters)
                 .await?;
         }
 

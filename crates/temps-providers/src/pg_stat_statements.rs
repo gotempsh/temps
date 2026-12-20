@@ -439,7 +439,7 @@ impl PgStatStatementsService {
         &self,
         service_id: i32,
     ) -> Result<(tokio_postgres::Client, i32), PgStatStatementsError> {
-        let service_config = self
+        let mut service_config = self
             .external_service_manager
             .get_service_config(service_id)
             .await
@@ -510,7 +510,7 @@ impl PgStatStatementsService {
                     .verify_endpoint(
                         &service,
                         service_config.service_type,
-                        &service_config.parameters,
+                        &mut service_config.parameters,
                     )
                     .await
                     .map_err(|e| PgStatStatementsError::ConnectionFailed {
@@ -525,7 +525,19 @@ impl PgStatStatementsService {
                     {
                         pg_stat_connection_target(Some((worker, port)), config.host.clone(), port)
                     }
-                    _ => pg_stat_connection_target(None, config.host.clone(), port),
+                    // On this host: the address the check confirmed
+                    // (`localhost` pinned to `127.0.0.1`), never a name
+                    // the client resolves itself.
+                    _ => pg_stat_connection_target(
+                        None,
+                        service_config
+                            .parameters
+                            .get("host")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| config.host.clone()),
+                        port,
+                    ),
                 }
             }
             Err(e) => {

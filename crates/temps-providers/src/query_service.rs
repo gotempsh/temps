@@ -421,7 +421,7 @@ impl QueryService {
         // not confirmed just now (#2555 review).
         let check = self
             .external_service_manager
-            .verify_endpoint(&placement, service.service_type, &service.parameters)
+            .verify_endpoint(&placement, service.service_type, &mut service.parameters)
             .await
             .map_err(|e| DataError::ConnectionFailed(e.to_string()))?;
 

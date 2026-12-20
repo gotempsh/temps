@@ -535,7 +535,7 @@ pub async fn probe_service_health(
         )),
     };
 
-    validate_owned_container_port(&config, instance.as_ref(), &docker)
+    validate_owned_container_port(&mut config, instance.as_ref(), &docker)
         .await
         .map_err(|error| {
             ServiceHealthProbeError::Configuration(error.into_engine_error(&config.name))
@@ -591,7 +591,7 @@ pub async fn probe_postgres_wal_health(
         });
     }
     let instance = PostgresService::new(config.name.clone(), docker.clone());
-    validate_owned_container_port(&config, &instance, &docker)
+    validate_owned_container_port(&mut config, &instance, &docker)
         .await
         .map_err(|error| {
             ServiceHealthProbeError::Configuration(error.into_engine_error(&config.name))
@@ -863,7 +863,7 @@ pub async fn provision_runtime_environment(
         set_runtime_container_name(&mut config, &canonical_name)?;
     }
 
-    validate_owned_container_port(&config, instance.as_ref(), &docker)
+    validate_owned_container_port(&mut config, instance.as_ref(), &docker)
         .await
         .map_err(|error| {
             RuntimeProvisioningError::Provider(error.into_engine_error(&config.name))
@@ -934,7 +934,7 @@ pub async fn preview_runtime_environment(
         });
     }
     set_runtime_container_name(&mut config, &container)?;
-    validate_owned_container_port(&config, instance.as_ref(), &docker)
+    validate_owned_container_port(&mut config, instance.as_ref(), &docker)
         .await
         .map_err(|error| {
             RuntimeProvisioningError::Provider(error.into_engine_error(&config.name))
@@ -982,7 +982,7 @@ pub async fn verify_service_endpoint_on_node(
 pub async fn revoke_runtime_environment(
     name: String,
     service_type: ServiceType,
-    config: ServiceConfig,
+    mut config: ServiceConfig,
     project_slug: &str,
     environment_slug: &str,
     docker: Arc<bollard::Docker>,
@@ -1039,7 +1039,7 @@ pub async fn revoke_runtime_environment(
     // at its own running container, at every port they are sent to (#2555
     // review). A key that cannot be reached is not reported revoked.
     let instance = runtime_instance(&name, service_type, &config.parameters, docker.clone())?;
-    validate_owned_container_port(&config, instance.as_ref(), &docker)
+    validate_owned_container_port(&mut config, instance.as_ref(), &docker)
         .await
         .map_err(|error| RuntimeProvisioningError::Provider(error.into_engine_error(&name)))?;
     backend
@@ -1175,7 +1175,7 @@ fn validate_runtime_target(
 }
 
 async fn validate_owned_container_port(
-    config: &ServiceConfig,
+    config: &mut ServiceConfig,
     instance: &dyn ExternalService,
     docker: &bollard::Docker,
 ) -> std::result::Result<(), OwnedContainerTargetError> {
@@ -1222,8 +1222,12 @@ fn stored_host_port(config: &ServiceConfig, parameter: &str) -> Option<u16> {
 /// container is the recorded `container_name` and no other; a service Temps
 /// created is the engine's names for it. Anything it cannot confirm is an
 /// error, and nothing is connected to (#2555 review).
+///
+/// On success `config`'s host is pinned to the address the binding was
+/// checked against ([`temps_providers_core::externalsvc::pin_dialled_host`]),
+/// so whatever connects with it next dials exactly that address.
 pub(crate) async fn verified_service_endpoint(
-    config: &ServiceConfig,
+    config: &mut ServiceConfig,
     instance: &dyn ExternalService,
     docker: &bollard::Docker,
 ) -> std::result::Result<VerifiedEndpoint, OwnedContainerTargetError> {
@@ -1237,7 +1241,9 @@ pub(crate) async fn verified_service_endpoint(
             host: host.to_string(),
         }
     })?;
-    verified_service_endpoint_at(config, instance, docker, dial).await
+    let verified = verified_service_endpoint_at(config, instance, docker, dial).await?;
+    temps_providers_core::externalsvc::pin_dialled_host(&mut config.parameters, dial);
+    Ok(verified)
 }
 
 /// [`verified_service_endpoint`] for a connection made to `dial` rather than
@@ -1548,7 +1554,7 @@ mod verified_endpoint_tests {
         let instance = PostgresService::new("orders".to_string(), Arc::new(fake.docker()));
         let mut config = postgres_config(port);
         config.parameters["container_name"] = serde_json::json!("imported-orders-db");
-        let refused = verified_service_endpoint(&config, &instance, &fake.docker())
+        let refused = verified_service_endpoint(&mut config, &instance, &fake.docker())
             .await
             .expect_err("the derived container is not the imported one");
         assert!(

@@ -1437,7 +1437,7 @@ impl ExternalServiceHealthMonitor {
         &self,
         service: &external_services::Model,
     ) -> Option<PostgresWalHealth> {
-        let service_config = match self.manager.get_service_config(service.id).await {
+        let mut service_config = match self.manager.get_service_config(service.id).await {
             Ok(cfg) => cfg,
             Err(e) => {
                 debug!(
@@ -1454,7 +1454,7 @@ impl ExternalServiceHealthMonitor {
             .verify_endpoint(
                 service,
                 service_config.service_type,
-                &service_config.parameters,
+                &mut service_config.parameters,
             )
             .await
         {
