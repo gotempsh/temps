@@ -21,6 +21,22 @@ use super::{ai_read_allowlist, ai_read_safe_posts, ai_write_allowlist};
 /// Operations withheld from the assistant, grouped by the reason they are.
 pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
     (
+        "sign-in identity controls (SSO links, role confirmations, sessions, MFA enrolment) decide who can sign in and as whom; a person performs them, and an assistant acting for one must not hold or revoke another's access",
+        &[
+            "allow_own_sso_link",
+            "confirm_sso_role_elevation",
+            "dismiss_sso_role_elevation",
+            "get_own_sso_link",
+            "list_own_sessions",
+            "list_sso_role_elevations",
+            "reset_user_sso_link",
+            "revoke_other_own_sessions",
+            "revoke_own_session",
+            "revoke_user_sessions",
+            "start_sso_mfa_enrollment",
+        ],
+    ),
+    (
         "project PostgreSQL login settings control deployment credentials and database ownership; operators manage them directly",
         &["get_project_postgres_login", "set_project_postgres_login"],
     ),
