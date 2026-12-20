@@ -2,13 +2,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { SegmentedControl } from '@/components/ui/segmented-control'
-import type { FeatureSwitch, RateLimitState } from '@/lib/security-features'
+import {
+  isFeatureSwitch,
+  type FeatureSwitch,
+  type RateLimitState,
+} from '@/lib/security-features'
 
 interface FeatureSwitchControlProps {
   /** The feature's name on the page, which also names the control. */
   label: string
   description: string
-  /** 'instance' matches none of the choices, so none is shown as chosen. */
+  /** 'instance' and 'custom' match none of the choices: none is shown chosen. */
   value: RateLimitState
   onChange: (value: FeatureSwitch) => void
   /** Who decides while nothing is set here, e.g. "Inherit from global". */
@@ -36,7 +40,7 @@ export function FeatureSwitchControl({
       <SegmentedControl<RateLimitState>
         label={label}
         value={value}
-        onValueChange={(next) => next !== 'instance' && onChange(next)}
+        onValueChange={(next) => isFeatureSwitch(next) && onChange(next)}
         options={[
           { value: 'inherit', label: inheritLabel },
           { value: 'off', label: 'Off' },

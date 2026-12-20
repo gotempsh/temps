@@ -306,6 +306,69 @@ test('a project read while a save was on its way does not undo it', async () => 
   })
 })
 
+const SCANNING = 'Enable vulnerability scanning'
+
+/** Answers settings saves with the project as saved, recording each body. */
+function recordSettings(): unknown[] {
+  const sent: unknown[] = []
+  let stored = project
+  mockApi({
+    'POST /projects/7/settings': async (request) => {
+      const body = await request.json()
+      sent.push(body)
+      stored = { ...stored, ...body }
+      return jsonResponse(stored)
+    },
+    'PATCH /projects/7/deployment-config': () =>
+      jsonResponse({ title: 'Unavailable' }, 503),
+  })
+  return sent
+}
+
+test('undoing a saved setting before the refetch saves again', async () => {
+  const sent = recordSettings()
+  const view = renderSettings()
+  const save = view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement
+
+  fireEvent.click(view.getByRole('switch', { name: SCANNING }))
+  clickSave(view)
+  await waitFor(() => expect(sent).toHaveLength(1))
+  await waitFor(() => expect(save.disabled).toBe(true))
+
+  // `project` still has scanning off, as before the first save.
+  fireEvent.click(view.getByRole('switch', { name: SCANNING }))
+  expect(save.disabled).toBe(false)
+  clickSave(view)
+  await waitFor(() => expect(sent).toHaveLength(2))
+  expect(sent[1]).toEqual({ vulnerability_scanning_enabled: false })
+  await waitFor(() => expect(view.getByText('All changes saved')).toBeTruthy())
+})
+
+test('a setting saved before the security configuration failed is its baseline', async () => {
+  const sent = recordSettings()
+  const view = renderSettings()
+  const save = view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement
+
+  fireEvent.click(view.getByRole('switch', { name: SCANNING }))
+  choose(view, HEADERS, 'On')
+  clickSave(view)
+  await waitFor(() => expect(sent).toHaveLength(1))
+  // The settings were saved, the security configuration was not.
+  await waitFor(() => expect(save.disabled).toBe(false))
+  expect(
+    view.getByRole('switch', { name: SCANNING }).getAttribute('aria-checked')
+  ).toBe('true')
+
+  // Undoing both: scanning differs from what is saved now, headers do not.
+  choose(view, HEADERS, 'Inherit from global')
+  fireEvent.click(view.getByRole('switch', { name: SCANNING }))
+  expect(save.disabled).toBe(false)
+  expect(view.getByText('You have unsaved changes')).toBeTruthy()
+  clickSave(view)
+  await waitFor(() => expect(sent).toHaveLength(2))
+  expect(sent[1]).toEqual({ vulnerability_scanning_enabled: false })
+})
+
 test('switching to another project shows its own switches', () => {
   const view = renderSettings(
     withSecurity({

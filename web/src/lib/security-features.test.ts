@@ -14,13 +14,18 @@ import {
   type SecurityFormValues,
 } from './security-features'
 
-const states = (
+const pair = (form: SecurityFormValues): [FeatureSwitch, RateLimitState] => [
+  form.headers.state,
+  form.rateLimiting.state,
+]
+/** A service's states. */
+const states = (stored: SecurityConfig | undefined) =>
+  pair(securityToForm(stored, 'service'))
+/** An environment's states, under a service storing `parent`. */
+const envStates = (
   stored: SecurityConfig | undefined,
   parent?: SecurityConfig
-): [FeatureSwitch, RateLimitState] => {
-  const form = securityToForm(stored, parent)
-  return [form.headers.state, form.rateLimiting.state]
-}
+) => pair(securityToForm(stored, 'environment', parent))
 
 /**
  * What saving sends (as JSON) after `change` edits the form: an
@@ -31,15 +36,11 @@ function save(
   change: (form: SecurityFormValues) => void,
   parent?: SecurityConfig
 ): unknown {
-  const baseline = securityToForm(stored, parent)
+  const level = parent ? 'environment' : 'service'
+  const baseline = securityToForm(stored, level, parent)
   const form = structuredClone(baseline)
   change(form)
-  const payload = securityToPayload(
-    stored,
-    baseline,
-    form,
-    parent ? 'environment' : 'service'
-  )
+  const payload = securityToPayload(stored, baseline, form, level)
   return payload && JSON.parse(JSON.stringify(payload))
 }
 
@@ -82,25 +83,47 @@ describe('securityToForm', () => {
     ])
   })
 
-  test("an environment's shared off is no choice of its own where the service limits", () => {
+  test("an environment's shared off keeps the instance's limits, whatever the service chooses", () => {
     const old = { enabled: false, rateLimiting: {} }
-    expect(states(old, { rateLimiting: { enabled: true } })[1]).toBe('instance')
-    // The service's own Off would lift the instance's limits.
-    expect(states(old, { rateLimiting: { enabled: false } })[1]).toBe(
-      'instance'
-    )
-    expect(
-      states({ enabled: false }, { rateLimiting: { enabled: false } })[1]
-    ).toBe('instance')
-    // The service's shared on would switch on the limits stored here.
     const withLimits = {
       enabled: false,
       rateLimiting: { maxRequestsPerMinute: 5 },
     }
-    expect(states(withLimits, { enabled: true })[1]).toBe('instance')
-    expect(states({ enabled: false }, { enabled: true })[1]).toBe('inherit')
-    expect(states(withLimits, { enabled: false })[1]).toBe('inherit')
-    expect(states(old, undefined)[1]).toBe('inherit')
+    // The service's own On is withheld here and its own Off would lift the
+    // instance's limits; the shared off keeps them in both cases, and also
+    // where the service chooses nothing yet, since it may later.
+    for (const service of [
+      { rateLimiting: { enabled: true } },
+      { rateLimiting: { enabled: false } },
+      { enabled: true },
+      { enabled: false },
+      undefined,
+    ]) {
+      expect(envStates(old, service)[1]).toBe('instance')
+      expect(envStates({ enabled: false }, service)[1]).toBe('instance')
+      expect(envStates(withLimits, service)[1]).toBe('instance')
+    }
+    // A service's shared off withheld only its own limits: it inherits.
+    expect(states({ enabled: false, rateLimiting: {} })[1]).toBe('inherit')
+  })
+
+  test("an environment's limits stored with no switch show as its own", () => {
+    // They replace the service's while it limits requests, so they are not
+    // "Inherit", and the form keeps them where they can be seen.
+    const stored = { rateLimiting: { maxRequestsPerMinute: 3 } }
+    const service = {
+      rateLimiting: { enabled: true, maxRequestsPerMinute: 60 },
+    }
+    const form = securityToForm(stored, 'environment', service)
+    expect(form.rateLimiting.state).toBe('custom')
+    expect(form.rateLimiting.maxRequestsPerMinute).toBe(3)
+    expect(
+      envStates({ rateLimiting: { whitelistIps: ['192.0.2.1'] } })[1]
+    ).toBe('custom')
+    // Nothing stored but an empty object is no limit of its own.
+    expect(envStates({ rateLimiting: {} }, service)[1]).toBe('inherit')
+    // A service's stored limits with no switch never apply at the service.
+    expect(states(stored)[1]).toBe('inherit')
   })
 })
 
@@ -239,7 +262,7 @@ describe('securityToPayload', () => {
 
   test("an environment's shared off stays until rate limiting gets a choice", () => {
     const stored = { enabled: false } satisfies SecurityConfig
-    const baseline = securityToForm(stored, {
+    const baseline = securityToForm(stored, 'environment', {
       rateLimiting: { enabled: true },
     })
     const changed = (headers: FeatureSwitch, rateLimiting: RateLimitState) => ({
@@ -275,6 +298,58 @@ describe('securityToPayload', () => {
     })
   })
 
+  test('Inherit clears limits an environment stored with no switch', () => {
+    const service = {
+      rateLimiting: { enabled: true, maxRequestsPerMinute: 60 },
+    }
+    const stored = {
+      headers: { enabled: true },
+      rateLimiting: { maxRequestsPerMinute: 3 },
+    } satisfies SecurityConfig
+    expect(
+      save(
+        stored,
+        (form) => {
+          form.rateLimiting.state = 'inherit'
+        },
+        service
+      )
+    ).toEqual({ headers: { enabled: true } })
+    // Edited in place, they still follow the service's switch.
+    expect(
+      save(
+        stored,
+        (form) => {
+          form.rateLimiting.maxRequestsPerMinute = 5
+        },
+        service
+      )
+    ).toEqual({
+      headers: { enabled: true },
+      rateLimiting: {
+        maxRequestsPerMinute: 5,
+        whitelistIps: [],
+        blacklistIps: [],
+      },
+    })
+    // Leaving them alone keeps them as stored.
+    expect(save(stored, () => {}, service)).toBeUndefined()
+  })
+
+  test("an environment's older shared off is kept by a change of its headers alone", () => {
+    // Under a service that chooses nothing for rate limiting yet. Dropping
+    // the shared off would make a later choice of the service's apply here:
+    // its Off would lift the instance's limits.
+    const stored = { enabled: false } satisfies SecurityConfig
+    const baseline = securityToForm(stored, 'environment', {})
+    const form = structuredClone(baseline)
+    form.headers.state = 'inherit'
+    expect(needsRateLimitChoice(form)).toBe(true)
+    expect(securityToPayload(stored, baseline, form, 'environment')).toEqual({
+      enabled: false,
+    })
+  })
+
   test('only "custom" keeps header values, so a preset or inherit applies', () => {
     const stored = {
       headers: {
@@ -305,29 +380,30 @@ describe('securityToPayload', () => {
 
 describe('rebaseSecurityDraft', () => {
   test('a feature the draft left alone follows what is stored now', () => {
-    // An environment on the older shared off, under a service that inherits.
-    const started = securityToForm({ enabled: false })
+    // An environment on the older shared on, under a service that stores no
+    // limits: nothing to switch on yet.
+    const stored = { enabled: true } satisfies SecurityConfig
+    const started = securityToForm(stored, 'environment', {})
+    expect(started.rateLimiting.state).toBe('inherit')
     const draft = structuredClone(started)
-    draft.headers.state = 'inherit'
-    // The service then switches its rate limiting off.
-    const current = securityToForm(
-      { enabled: false },
-      { rateLimiting: { enabled: false } }
-    )
+    draft.headers.state = 'off'
+    // The service then stores limits, which the shared on switches on here.
+    const current = securityToForm(stored, 'environment', {
+      rateLimiting: { enabled: false },
+    })
     const rebased = rebaseSecurityDraft(draft, started, current)
-    expect(rebased.headers.state).toBe('inherit')
-    expect(rebased.rateLimiting.state).toBe('instance')
-    // So saving asks for a rate limiting choice instead of dropping the
-    // shared off, which keeps the instance limits there.
-    expect(needsRateLimitChoice(draft)).toBe(false)
-    expect(needsRateLimitChoice(rebased)).toBe(true)
+    expect(rebased.headers.state).toBe('off')
+    expect(rebased.rateLimiting.state).toBe('on')
   })
 
   test('a feature the draft changed keeps the change', () => {
-    const started = securityToForm(undefined)
+    const started = securityToForm(undefined, 'service')
     const draft = structuredClone(started)
     draft.rateLimiting.state = 'off'
-    const current = securityToForm({ rateLimiting: { enabled: true } })
+    const current = securityToForm(
+      { rateLimiting: { enabled: true } },
+      'service'
+    )
     expect(rebaseSecurityDraft(draft, started, current)).toEqual({
       headers: current.headers,
       rateLimiting: draft.rateLimiting,

@@ -15,11 +15,22 @@ import type { SecurityConfig, SecurityHeadersConfig } from '@/api/client'
 export type FeatureSwitch = 'inherit' | 'on' | 'off'
 
 /**
- * 'instance' is what the older shared `false` left on an environment whose
- * service limits requests: not the service's limits, but still the instance's.
- * No switch position says that, so none is shown as chosen.
+ * States of an environment's rate limiting that no switch position says, so
+ * none is shown as chosen:
+ * - 'instance' is what the older shared `false` leaves: not the service's
+ *   limits, but still the instance's, whatever the service chooses.
+ * - 'custom' is limits stored with no switch: the service's choice decides
+ *   whether they apply, and while it is on they replace the service's.
  */
-export type RateLimitState = FeatureSwitch | 'instance'
+export type RateLimitState = FeatureSwitch | 'instance' | 'custom'
+
+/** Whether a state is one of the switch positions. */
+export const isFeatureSwitch = (
+  state: RateLimitState
+): state is FeatureSwitch => state !== 'instance' && state !== 'custom'
+
+/** Which level a `security` is saved for. */
+export type SecurityLevel = 'service' | 'environment'
 
 export interface SecurityFormValues {
   headers: {
@@ -62,36 +73,41 @@ function headersState(security: SecurityConfig): FeatureSwitch {
   return unset ? 'off' : 'on'
 }
 
+/** Whether a `rateLimiting` holds a limit or a list of its own. */
+const holdsLimits = (rateLimiting: SecurityConfig['rateLimiting']) =>
+  rateLimiting != null &&
+  (rateLimiting.maxRequestsPerMinute != null ||
+    rateLimiting.maxRequestsPerHour != null ||
+    (rateLimiting.whitelistIps?.length ?? 0) > 0 ||
+    (rateLimiting.blacklistIps?.length ?? 0) > 0)
+
 function rateLimitState(
   security: SecurityConfig,
-  parent: SecurityConfig | null | undefined
+  parent: SecurityConfig | null | undefined,
+  level: SecurityLevel
 ): RateLimitState {
   const own = security.rateLimiting?.enabled
   if (own != null) return fromFlag(own)
-  const parentState = parent ? rateLimitState(parent, null) : 'inherit'
   if (security.enabled === true) {
     return security.rateLimiting || parent?.rateLimiting ? 'on' : 'inherit'
   }
-  // The shared `false` only withheld the limits set here and above, never the
-  // instance's. That differs from inheriting where the level above decides
-  // for itself, and where its own shared `true` would switch on the limits
-  // stored here once this `false` is gone.
-  if (
-    security.enabled === false &&
-    (parentState !== 'inherit' ||
-      (security.rateLimiting != null && parent?.enabled === true))
-  ) {
-    return 'instance'
-  }
-  return 'inherit'
+  // A service's shared `false` withheld only its own limits, which is what
+  // inheriting from the instance does.
+  if (level === 'service') return 'inherit'
+  // An environment's withholds the service's limits whatever the service
+  // chooses later, even where it chooses nothing now: the instance's apply.
+  if (security.enabled === false) return 'instance'
+  // Limits stored with no switch replace the service's while it limits.
+  return holdsLimits(security.rateLimiting) ? 'custom' : 'inherit'
 }
 
 /**
- * The form values for a stored configuration. `parent` is the service's, for
- * an environment.
+ * The form values for a stored configuration at `level`. `parent` is the
+ * service's, for an environment.
  */
 export function securityToForm(
   stored: SecurityConfig | null | undefined,
+  level: SecurityLevel,
   parent?: SecurityConfig | null
 ): SecurityFormValues {
   const security = stored ?? {}
@@ -109,7 +125,7 @@ export function securityToForm(
       referrerPolicy: headers?.referrerPolicy ?? '',
     },
     rateLimiting: {
-      state: rateLimitState(security, parent),
+      state: rateLimitState(security, parent, level),
       maxRequestsPerMinute:
         security.rateLimiting?.maxRequestsPerMinute ?? undefined,
       maxRequestsPerHour:
@@ -147,7 +163,8 @@ function rateLimitConfig({
 }: SecurityFormValues['rateLimiting']): SecurityConfig['rateLimiting'] {
   if (state === 'inherit' || state === 'instance') return undefined
   return {
-    enabled: state === 'on',
+    // Limits stored with no switch keep following the service's.
+    enabled: state === 'custom' ? undefined : state === 'on',
     maxRequestsPerMinute: limit(limits.maxRequestsPerMinute),
     maxRequestsPerHour: limit(limits.maxRequestsPerHour),
     whitelistIps: limits.whitelistIps,
@@ -224,9 +241,6 @@ export function latestStored<T extends { id: number; updated_at: string }>(
 export const needsRateLimitChoice = (form: SecurityFormValues) =>
   form.headers.state === 'inherit' && form.rateLimiting.state === 'instance'
 
-/** Which level a `security` is saved for. */
-export type SecurityLevel = 'service' | 'environment'
-
 /**
  * Whether going back to "not set" drops the older shared switch at `level`.
  *
@@ -289,6 +303,7 @@ export function securityToPayload(
     if (
       !rateLimitChanged &&
       next.rateLimiting?.enabled == null &&
+      isFeatureSwitch(baseline.rateLimiting.state) &&
       baseline.rateLimiting.state !== 'inherit'
     ) {
       next.rateLimiting = {

@@ -267,6 +267,22 @@ export function EnvironmentDetail({
     )
   }
 
+  // The query above never refetches (it starts from the caller's
+  // environment), so a card that saves stores what the server answered under
+  // its own key: the page, and a card mounted again later, then show the
+  // saved value instead of the one from before.
+  const storeSavedEnvironment = (updated: EnvironmentResponse) => {
+    queryClient.setQueryData(
+      getEnvironmentQueryKey({ path: environmentPath }),
+      updated
+    )
+    queryClient.invalidateQueries({
+      queryKey: queryKeyPrefix(getEnvironmentsQueryKey, {
+        path: { project_id: project.id },
+      }),
+    })
+  }
+
   if (!environment) return null
 
   // Check if this is a production environment
@@ -278,9 +294,7 @@ export function EnvironmentDetail({
       <EnvironmentConfigurationCard
         project={project}
         environment={environment}
-        onUpdate={() => {
-          queryClient.invalidateQueries({ queryKey: ['environment'] })
-        }}
+        onUpdate={storeSavedEnvironment}
       />
 
       <ProjectIpAccessCard
@@ -320,21 +334,7 @@ export function EnvironmentDetail({
         key={`container-exec:${environment.id}`}
         projectId={project.id}
         environment={environment}
-        onUpdate={(updated) => {
-          // The query above never refetches (it starts from the caller's
-          // environment), so store what the server saved under its own key:
-          // the switch then shows the new value and the next click sends
-          // the opposite one.
-          queryClient.setQueryData(
-            getEnvironmentQueryKey({ path: environmentPath }),
-            updated
-          )
-          queryClient.invalidateQueries({
-            queryKey: queryKeyPrefix(getEnvironmentsQueryKey, {
-              path: { project_id: project.id },
-            }),
-          })
-        }}
+        onUpdate={storeSavedEnvironment}
       />
 
       <EnvironmentVolumesCard

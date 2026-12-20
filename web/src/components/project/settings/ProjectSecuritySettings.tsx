@@ -68,7 +68,7 @@ function projectToForm(project: ProjectResponse): FormData {
       project.ai_api_traffic_summary_enabled ?? false,
     vulnerability_scanning_enabled:
       project.vulnerability_scanning_enabled ?? false,
-    security: securityToForm(project.deployment_config?.security),
+    security: securityToForm(project.deployment_config?.security, 'service'),
   }
 }
 
@@ -102,16 +102,17 @@ export function ProjectSecuritySettings({
     defaultValues: projectToForm(project),
   })
 
-  // What the server holds, which a save builds on: the last save's answer
-  // until a newer project arrives, so a second save made before that does not
-  // put back what the first one changed. A refetch that started before the
-  // save finished brings an older one.
+  // What the server holds, which a save builds on and a change is compared
+  // with: the last successful write's answer, whichever request made it,
+  // until a newer project arrives, so a second save made before that neither
+  // puts back what the first one changed nor skips undoing it. A refetch that
+  // started before the save finished brings an older one.
   const [saved, setSaved] = useState<{
     over: ProjectResponse
     updated: ProjectResponse
   }>()
-  const storedSecurity = latestStored(project, saved).deployment_config
-    ?.security
+  const storedProject = latestStored(project, saved)
+  const storedSecurity = storedProject.deployment_config?.security
 
   // `defaultValues` are only read on mount, but this component stays mounted
   // when the route switches between two projects' settings pages. Without
@@ -155,32 +156,35 @@ export function ProjectSecuritySettings({
         ai_api_traffic_summary_enabled?: boolean
         vulnerability_scanning_enabled?: boolean
       } = {}
-      if (data.shield_mode !== project.shield_mode) {
+      if (data.shield_mode !== storedProject.shield_mode) {
         projectSettings.shield_mode = data.shield_mode
       }
       if (
         (data.ai_alert_summaries_enabled ?? false) !==
-        (project.ai_alert_summaries_enabled ?? false)
+        (storedProject.ai_alert_summaries_enabled ?? false)
       ) {
         projectSettings.ai_alert_summaries_enabled =
           data.ai_alert_summaries_enabled
       }
       if (
         (data.ai_api_traffic_summary_enabled ?? false) !==
-        (project.ai_api_traffic_summary_enabled ?? false)
+        (storedProject.ai_api_traffic_summary_enabled ?? false)
       ) {
         projectSettings.ai_api_traffic_summary_enabled =
           data.ai_api_traffic_summary_enabled
       }
       if (
         (data.vulnerability_scanning_enabled ?? false) !==
-        (project.vulnerability_scanning_enabled ?? false)
+        (storedProject.vulnerability_scanning_enabled ?? false)
       ) {
         projectSettings.vulnerability_scanning_enabled =
           data.vulnerability_scanning_enabled
       }
-      if (Object.keys(projectSettings).length > 0) {
-        await toast
+      const settingsFields = Object.keys(projectSettings) as Array<
+        keyof typeof projectSettings
+      >
+      if (settingsFields.length > 0) {
+        const settingsAnswer = await toast
           .promise(
             updateProjectSettings.mutateAsync({
               path: { project_id: project.id },
@@ -192,6 +196,12 @@ export function ProjectSecuritySettings({
             }
           )
           .unwrap()
+        // Saved even if the security configuration fails next: these fields
+        // now start from what was sent, so undoing one is a change to save.
+        if (syncedProjectId.current === project.id) {
+          setSaved({ over: project, updated: settingsAnswer })
+          keepSaved(settingsFields, data)
+        }
       }
 
       // Left out unless the form changed it: saving anything else must not
@@ -236,6 +246,22 @@ export function ProjectSecuritySettings({
     } finally {
       refetch()
     }
+  }
+
+  /**
+   * `fields` were saved as `data` holds them: that is their new baseline,
+   * while every other field keeps its own. The switches are set with
+   * `setValue` rather than registered, which `resetField` ignores.
+   */
+  function keepSaved(fields: Array<keyof FormData>, data: FormData) {
+    const edited = getValues()
+    const baseline = { ...(defaultValues as FormData) }
+    for (const field of fields)
+      Object.assign(baseline, { [field]: data[field] })
+    reset(baseline)
+    // What is shown stays, including a change made while the save was on its
+    // way, and is compared with the new baseline.
+    reset(edited, { keepDefaultValues: true })
   }
 
   const handleAddWhitelistIp = () => {

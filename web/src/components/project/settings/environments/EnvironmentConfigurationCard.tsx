@@ -36,10 +36,10 @@ import { ComposePlacementPanel } from './ComposePlacementPanel'
 import { FeatureSwitchControl } from '../FeatureSwitchControl'
 import {
   latestStored,
-  needsRateLimitChoice,
   rebaseSecurityDraft,
   securityToForm,
   securityToPayload,
+  type RateLimitState,
   type SecurityFormValues,
 } from '@/lib/security-features'
 import { projectHasGitRepo } from '@/lib/project-git'
@@ -95,7 +95,8 @@ import { toast } from 'sonner'
 interface EnvironmentConfigurationCardProps {
   project: ProjectResponse
   environment: EnvironmentResponse
-  onUpdate: () => void
+  /** Called with what the server saved. */
+  onUpdate: (updated: EnvironmentResponse) => void
 }
 
 /** Select value for the tri-state environment HTTP→HTTPS redirect override. */
@@ -268,6 +269,7 @@ export function EnvironmentConfigurationCard({
     ?.security
   const storedSecurityForm = securityToForm(
     storedSecurity,
+    'environment',
     project.deployment_config?.security
   )
   const draftSecurity = (draft: typeof formData) =>
@@ -279,15 +281,6 @@ export function EnvironmentConfigurationCard({
         )
       : storedSecurityForm
   const security = draftSecurity(formData)
-  const setHeaders = (change: Partial<SecurityFormValues['headers']>) =>
-    setFormData((prev) => {
-      const current = draftSecurity(prev)
-      return {
-        ...prev,
-        security: { ...current, headers: { ...current.headers, ...change } },
-        securityBaseline: storedSecurityForm,
-      }
-    })
   const setRateLimiting = (
     change: Partial<SecurityFormValues['rateLimiting']>
   ) =>
@@ -389,8 +382,10 @@ export function EnvironmentConfigurationCard({
         environment.deployment_config?.security?.passwordProtection?.enabled ??
         false,
       password: '',
-      security: null,
-      securityBaseline: null,
+      // A refetch of the same environment keeps a security change not saved
+      // yet: it is compared with what is stored now when read.
+      security: changedIdentity ? null : previous.security,
+      securityBaseline: changedIdentity ? null : previous.securityBaseline,
     }))
   }, [environment, healthForm])
 
@@ -433,6 +428,7 @@ export function EnvironmentConfigurationCard({
                 ...previous,
                 securityBaseline: securityToForm(
                   updated.deployment_config?.security,
+                  'environment',
                   project.deployment_config?.security
                 ),
               }
@@ -442,7 +438,7 @@ export function EnvironmentConfigurationCard({
       if (updated.placement_warning) {
         toast.warning(updated.placement_warning)
       }
-      onUpdate()
+      onUpdate(updated)
     },
   })
 
@@ -500,14 +496,6 @@ export function EnvironmentConfigurationCard({
     setStopTimeoutError(stopTimeoutError)
     if (stopTimeoutError) {
       toast.error('Check the stop timeout', { description: stopTimeoutError })
-      return
-    }
-
-    if (needsRateLimitChoice(security)) {
-      toast.error('Choose Inherit, Off or On for rate limiting', {
-        description:
-          'Security headers can only go back to inheriting once rate limiting has a setting of its own.',
-      })
       return
     }
 
@@ -1524,39 +1512,25 @@ export function EnvironmentConfigurationCard({
               </Select>
             </div>
 
-            <div className="p-3 border rounded-lg">
-              <FeatureSwitchControl
-                label="Security headers"
-                description="Apply security headers to HTTP responses"
-                value={security.headers.state}
-                onChange={(state) => setHeaders({ state })}
-                inheritLabel="Inherit from service"
-              />
+            {/* The proxy adds the service's headers to every environment,
+                so there is no switch here that would look like it works. */}
+            <div className="space-y-1 p-3 border rounded-lg">
+              <p className="text-sm font-medium">Security headers</p>
+              <p className="text-sm text-muted-foreground">
+                Every environment gets the service&apos;s headers.{' '}
+                <Link
+                  to={`/projects/${project.slug}/settings/security#security-headers`}
+                  className="font-medium text-foreground underline underline-offset-4"
+                >
+                  Service headers
+                </Link>
+              </p>
+              {security.headers.state !== 'inherit' && (
+                <p className="text-xs text-muted-foreground">
+                  {storedHeadersNote(security.headers)}
+                </p>
+              )}
             </div>
-
-            {security.headers.state === 'on' && (
-              <div className="space-y-4 p-4 border rounded-lg bg-muted/30">
-                <div>
-                  <Label htmlFor="env-security-preset">Header preset</Label>
-                  <Select
-                    value={security.headers.preset}
-                    onValueChange={(preset) => setHeaders({ preset })}
-                  >
-                    <SelectTrigger id="env-security-preset">
-                      <SelectValue placeholder="Inherit" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="strict">Strict</SelectItem>
-                      <SelectItem value="moderate">Moderate</SelectItem>
-                      <SelectItem value="permissive">Permissive</SelectItem>
-                      {security.headers.preset === 'custom' && (
-                        <SelectItem value="custom">Custom</SelectItem>
-                      )}
-                    </SelectContent>
-                  </Select>
-                </div>
-              </div>
-            )}
 
             {/* Password Protection */}
             <div className="flex items-start sm:items-center gap-3 p-3 border rounded-lg">
@@ -1618,18 +1592,15 @@ export function EnvironmentConfigurationCard({
             <div className="p-3 border rounded-lg">
               <FeatureSwitchControl
                 label="Rate limiting"
-                description={
-                  security.rateLimiting.state === 'instance'
-                    ? "The service's limits are not applied here, only the global ones"
-                    : 'Limit requests per IP address'
-                }
+                description={rateLimitDescription(security.rateLimiting.state)}
                 value={security.rateLimiting.state}
                 onChange={(state) => setRateLimiting({ state })}
                 inheritLabel="Inherit from service"
               />
             </div>
 
-            {security.rateLimiting.state === 'on' && (
+            {(security.rateLimiting.state === 'on' ||
+              security.rateLimiting.state === 'custom') && (
               <div className="grid grid-cols-1 gap-4 p-4 border rounded-lg bg-muted/30 md:grid-cols-2">
                 <div>
                   <Label htmlFor="env-max-requests-per-minute">
@@ -1686,6 +1657,34 @@ export function EnvironmentConfigurationCard({
       </div>
     </form>
   )
+}
+
+/**
+ * What an environment's own stored header setting is, which the proxy does
+ * not apply: it uses the service's.
+ */
+function storedHeadersNote({
+  state,
+  preset,
+}: SecurityFormValues['headers']): string {
+  const setting =
+    state === 'off'
+      ? 'Off'
+      : preset
+        ? `On, ${preset === 'custom' ? 'custom headers' : `${preset} preset`}`
+        : 'On'
+  return `A setting saved for this environment (${setting}) is not applied.`
+}
+
+function rateLimitDescription(state: RateLimitState): string {
+  switch (state) {
+    case 'instance':
+      return "The service's limits are not applied here, only the global ones"
+    case 'custom':
+      return "The limits below replace the service's while it limits requests. Choose Inherit to clear them."
+    default:
+      return 'Limit requests per IP address'
+  }
 }
 
 const defaultLoadBalancing: LoadBalancingConfig = {
