@@ -407,6 +407,10 @@ impl BuildImageJob {
         } else {
             BuilderKind::ControlPlane
         };
+        // Configured, not scoped to this Dockerfile: a generated Dockerfile
+        // does not exist yet. Wider is the safe side, declining a reuse
+        // rather than accepting an image another account pulled.
+        let registry_credentials = self.build_config.registry_credentials.identity();
         let inputs = BuildInputs {
             source: &settings.source,
             commit_sha: &commit_sha,
@@ -422,6 +426,7 @@ impl BuildImageJob {
             platforms: &platforms,
             builder,
             registry_mirror_prefix: self.registry_mirror_prefix.as_deref(),
+            registry_credentials: registry_credentials.as_deref(),
             cache_from: &self.build_config.cache_from,
             build_args: &self.build_config.build_args,
             buildkit_build_args: &self.build_config.build_args_buildkit,

@@ -484,6 +484,52 @@ impl BuildRegistryCredentials {
         self.0.keys().map(String::as_str)
     }
 
+    /// Only the credentials for registries one of `pulled`'s images comes
+    /// from. A build is handed a registry's credentials only when its own
+    /// Dockerfile pulls from that registry; an image whose registry is not
+    /// known before the build (see [`build_protocol::PulledImages`]) earns
+    /// none.
+    pub fn scoped_to(&self, pulled: &build_protocol::PulledImages) -> Self {
+        let pulled_from: std::collections::BTreeSet<String> = pulled
+            .images
+            .iter()
+            .map(|image| image_registry_auth_key(image))
+            .collect();
+        Self(
+            self.0
+                .iter()
+                .filter(|(registry, _)| pulled_from.contains(*registry))
+                .map(|(registry, credentials)| (registry.clone(), credentials.clone()))
+                .collect(),
+        )
+    }
+
+    /// Which account pulls from which registry, without any secret: each
+    /// registry with the username used there, or `token` for an identity
+    /// token. Builds whose identities differ may resolve the same `FROM` to
+    /// different images, so an identical-build fingerprint includes it.
+    /// `None` when there are no credentials.
+    pub fn identity(&self) -> Option<String> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let mut identity = String::new();
+        for (registry, credentials) in &self.0 {
+            let account = match (&credentials.username, &credentials.identity_token) {
+                (Some(username), _) => format!("user:{username}"),
+                (None, Some(_)) => "token".to_string(),
+                (None, None) => "anonymous".to_string(),
+            };
+            // Length-prefixed, so no two different sets read the same.
+            identity.push_str(&format!(
+                "{}:{registry}{}:{account}\n",
+                registry.len(),
+                account.len()
+            ));
+        }
+        Some(identity)
+    }
+
     /// The credentials in the shape bollard sends with a build: the
     /// `X-Registry-Config` header for the legacy builder, the session's auth
     /// provider for BuildKit. `None` when there are none.
@@ -565,6 +611,25 @@ fn registry_auth_key(registry_url: &str) -> Option<String> {
             Some(DOCKER_HUB_AUTH_KEY.to_string())
         }
         _ => Some(host),
+    }
+}
+
+/// The key Docker looks an image's registry credentials up by: the image's
+/// registry host (with its port), lowercased, or Docker Hub's key for an
+/// image with no registry host (`node:22`, `library/node`) or one on
+/// Docker Hub. Agrees with [`registry_auth_key`] for the same registry.
+fn image_registry_auth_key(image: &str) -> String {
+    if temps_core::registry_prefix::is_docker_hub_image(image) {
+        return DOCKER_HUB_AUTH_KEY.to_string();
+    }
+    let host = image
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match host.as_str() {
+        "docker.io" | "index.docker.io" | "registry-1.docker.io" => DOCKER_HUB_AUTH_KEY.to_string(),
+        _ => host,
     }
 }
 
@@ -1903,6 +1968,108 @@ mod tests {
         assert_eq!(
             sent.keys().map(String::as_str).collect::<Vec<_>>(),
             ["registry.example.com"]
+        );
+    }
+
+    fn configured(url: &str, password: &str) -> BuildRegistryCredentials {
+        BuildRegistryCredentials::for_registry(url, registry_login(password))
+            .unwrap_or_else(|| panic!("{url} names a registry"))
+    }
+
+    fn scoped(credentials: &BuildRegistryCredentials, dockerfile: &str) -> Vec<String> {
+        credentials
+            .scoped_to(&build_protocol::dockerfile_pulled_images(
+                dockerfile,
+                &HashMap::new(),
+            ))
+            .registries()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A build gets the configured registry's credentials only when its own
+    /// Dockerfile pulls from that registry: a Dockerfile that only pulls
+    /// public images, or names the registry where it is not pulled, gets
+    /// none.
+    #[test]
+    fn a_build_gets_registry_credentials_only_for_registries_its_dockerfile_pulls_from() {
+        let credentials = configured("https://Registry.Example.com:5000/v2", "pw");
+        for dockerfile in [
+            "FROM registry.example.com:5000/team/base:1\n",
+            "FROM REGISTRY.example.com:5000/team/base:1 AS build\nFROM build\n",
+            "FROM node:22\nCOPY --from=registry.example.com:5000/tools /a /b\n",
+            "ARG BASE=registry.example.com:5000/team/base\nFROM $BASE\n",
+            "# syntax=registry.example.com:5000/frontend:1\nFROM node:22\n",
+        ] {
+            assert_eq!(
+                scoped(&credentials, dockerfile),
+                ["registry.example.com:5000"],
+                "{dockerfile}"
+            );
+        }
+        for dockerfile in [
+            "FROM node:22\n",
+            "FROM other.example.com/base\n",
+            // Another port is another registry.
+            "FROM registry.example.com/base\n",
+            // A mention that pulls nothing.
+            "FROM node:22\nRUN echo registry.example.com:5000/base\n",
+            "FROM node:22\nCOPY <<EOF /x\nFROM registry.example.com:5000/base\nEOF\n",
+            // Its registry is not known before the build.
+            "FROM ${TARGETARCH}registry.example.com:5000/base\n",
+        ] {
+            assert!(
+                scoped(&credentials, dockerfile).is_empty(),
+                "{dockerfile} gets no credentials"
+            );
+        }
+
+        // Docker Hub's credentials go with a Docker Hub image in any form.
+        let hub = configured("docker.io", "hub-pw");
+        for dockerfile in [
+            "FROM node:22\n",
+            "FROM library/node\n",
+            "FROM docker.io/team/private:1\n",
+            "FROM index.docker.io/team/private\n",
+        ] {
+            assert_eq!(
+                scoped(&hub, dockerfile),
+                [DOCKER_HUB_AUTH_KEY],
+                "{dockerfile}"
+            );
+        }
+        assert!(scoped(&hub, "FROM registry.example.com/base\n").is_empty());
+    }
+
+    /// The identity names each registry and the account used there, never a
+    /// password, and differs when either changes.
+    #[test]
+    fn registry_credentials_identity_names_the_account_without_its_secret() {
+        assert_eq!(BuildRegistryCredentials::default().identity(), None);
+        let identity = configured("registry.example.com", "secret-pw-41d2")
+            .identity()
+            .expect("credentials are configured");
+        assert!(identity.contains("registry.example.com"), "{identity}");
+        assert!(identity.contains("builder"), "{identity}");
+        assert!(!identity.contains("secret-pw-41d2"), "{identity}");
+
+        // A new password for the same account pulls as the same account.
+        assert_eq!(
+            configured("registry.example.com", "rotated-pw").identity(),
+            Some(identity.clone())
+        );
+        let other_account = BuildRegistryCredentials::for_registry(
+            "registry.example.com",
+            remote::RemotePullCredentials {
+                username: Some("deployer".to_string()),
+                ..registry_login("pw")
+            },
+        )
+        .and_then(|credentials| credentials.identity());
+        assert_ne!(other_account, Some(identity.clone()));
+        assert_ne!(
+            configured("other.example.com", "pw").identity(),
+            Some(identity)
         );
     }
 

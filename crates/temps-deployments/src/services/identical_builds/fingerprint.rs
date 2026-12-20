@@ -129,6 +129,12 @@ pub struct BuildInputs<'a> {
     pub platforms: &'a [String],
     pub builder: BuilderKind,
     pub registry_mirror_prefix: Option<&'a str>,
+    /// Which account pulls from which configured registry
+    /// (`BuildRegistryCredentials::identity`): registry hosts and usernames,
+    /// never a password or token. A build pulling as another account, or
+    /// anonymously, may resolve the same `FROM` to another image. `None` when
+    /// no registry credentials are configured.
+    pub registry_credentials: Option<&'a str>,
     pub cache_from: &'a [String],
     pub build_args: &'a [(String, String)],
     pub buildkit_build_args: &'a [(String, String)],
@@ -406,6 +412,12 @@ pub fn identify(
         }
     }
 
+    // Only when configured, so a build without registry credentials keeps
+    // the fingerprint it had before this input existed.
+    if let Some(identity) = inputs.registry_credentials {
+        canonical.field("registry_credentials", identity.as_bytes());
+    }
+
     Ok(BuildIdentity {
         fingerprint: canonical.finish(key),
         source_key,
@@ -481,6 +493,7 @@ mod tests {
                 platforms: &self.platforms,
                 builder: BuilderKind::ControlPlane,
                 registry_mirror_prefix: None,
+                registry_credentials: None,
                 cache_from: &self.cache_from,
                 build_args: &self.args,
                 buildkit_build_args: &[],
@@ -494,6 +507,44 @@ mod tests {
     }
 
     const DOCKERFILE: &str = "FROM node:22 AS build\nARG NEXT_PUBLIC_API_URL\nRUN --mount=type=secret,id=NPM_AUTH npm ci\nFROM node:22\nCOPY --from=build /app /app\n";
+
+    /// A build pulling its `FROM` images as another registry account, or
+    /// anonymously, is not identical: an image built under one credential
+    /// context is never handed to a build under another. A new password for
+    /// the same account is the same context, and no secret is an input.
+    #[test]
+    fn registry_credentials_separate_builds_by_account_not_by_secret() {
+        let account = |username: &str, password: &str| {
+            temps_deployer::BuildRegistryCredentials::for_registry(
+                "registry.example.com",
+                temps_deployer::remote::RemotePullCredentials {
+                    username: Some(username.to_string()),
+                    password: Some(password.to_string()),
+                    identity_token: None,
+                    server_address: None,
+                },
+            )
+            .and_then(|credentials| credentials.identity())
+        };
+        let owned = owned(Some(DOCKERFILE), &[]);
+        let fingerprint = |identity: Option<String>| {
+            identify(
+                &BuildInputs {
+                    registry_credentials: identity.as_deref(),
+                    ..owned.inputs()
+                },
+                &KEY,
+            )
+            .expect("identifiable")
+            .fingerprint
+        };
+        let builder = fingerprint(account("builder", "pw-1"));
+        assert_eq!(fingerprint(account("builder", "pw-2")), builder);
+        assert_ne!(fingerprint(account("deployer", "pw-1")), builder);
+        assert_ne!(fingerprint(None), builder);
+        let identity = account("builder", "pw-1").expect("an identity");
+        assert!(!identity.contains("pw-1"), "{identity}");
+    }
 
     #[test]
     fn the_same_inputs_give_the_same_identity() {
@@ -791,6 +842,13 @@ mod tests {
                 "cache",
                 BuildInputs {
                     cache_from: &cache,
+                    ..b
+                },
+            ),
+            (
+                "registry credentials",
+                BuildInputs {
+                    registry_credentials: Some("20:registry.example.com12:user:builder\n"),
                     ..b
                 },
             ),
