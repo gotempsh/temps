@@ -594,6 +594,26 @@ async fn a_restricted_environment_on_a_node_that_is_not_enforcing_says_so() {
             .is_some_and(|r| r.contains("in progress") && r.contains("worker-1 (off)")),
         "{policy}"
     );
+    // Pinning it to the control plane now does not bind the deployment
+    // already running, which kept the targets it started with.
+    c.execute_unprepared(&format!(
+        "UPDATE environments SET deployment_config = '{{\"targetNodes\":[0]}}' \
+         WHERE id = {environment}"
+    ))
+    .await
+    .expect("pin mid-deployment");
+    let (_, policy) = send(state.clone(), admin(), "GET", &subject, None).await;
+    assert_eq!(policy["enforcement"]["configured"], false, "{policy}");
+    // Stopped as well, the deployment in progress can still land on worker-1.
+    c.execute_unprepared("UPDATE deployment_containers SET status = 'stopped'")
+        .await
+        .expect("stop mid-deployment");
+    let (_, policy) = send(state.clone(), admin(), "GET", &subject, None).await;
+    assert_eq!(policy["enforcement"]["placed"], false, "{policy}");
+    assert_eq!(policy["enforcement"]["configured"], false, "{policy}");
+    c.execute_unprepared("UPDATE deployment_containers SET status = 'running'")
+        .await
+        .expect("start again");
     c.execute_unprepared(&format!(
         "UPDATE deployments SET state = 'completed' WHERE id = {in_flight}"
     ))
@@ -601,6 +621,11 @@ async fn a_restricted_environment_on_a_node_that_is_not_enforcing_says_so() {
     .expect("finish the deployment");
     let (_, policy) = send(state.clone(), admin(), "GET", &subject, None).await;
     assert_eq!(policy["enforcement"]["configured"], true, "{policy}");
+    c.execute_unprepared(&format!(
+        "UPDATE environments SET deployment_config = NULL WHERE id = {environment}"
+    ))
+    .await
+    .expect("unpin");
     c.execute_unprepared(&format!(
         "UPDATE deployment_containers SET node_id = {worker}"
     ))

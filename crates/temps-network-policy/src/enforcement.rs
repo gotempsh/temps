@@ -350,8 +350,10 @@ const DEPLOYMENT_IN_FLIGHT_SQL: &str = "\
 pub(crate) struct PlacementInputs {
     /// Where it runs (see [`NetworkPolicyService::placement`]).
     pub placed_on: Vec<i32>,
-    /// Where it lands next (see [`next_home`]), when that matters: it runs
-    /// nowhere yet, or a deployment is in progress.
+    /// Where it lands next (see [`next_home`]) when it runs nowhere yet.
+    /// Always `None` while a deployment is in progress: that deployment was
+    /// planned with the settings read when it started, which may have been
+    /// changed since, so the current ones must not narrow where it can land.
     pub pinned: Option<Vec<i32>>,
     /// A deployment of this environment is in progress.
     pub deploying: bool,
@@ -420,11 +422,14 @@ impl NetworkPolicyService {
         subject: WorkloadRef,
     ) -> Result<PlacementInputs, NetworkPolicyError> {
         let placed_on = self.placement(subject).await?;
-        let deploying = !placed_on.is_empty() && self.deployment_in_flight(subject).await?;
-        // Where a deployment in progress lands is where an unplaced one would.
-        let pinned = self
-            .pinned_nodes(subject, if deploying { &[] } else { &placed_on })
-            .await?;
+        let deploying = self.deployment_in_flight(subject).await?;
+        // A deployment in progress keeps the targets (and Compose home) it
+        // read when it started; settings changed since then do not bind it.
+        let pinned = if deploying {
+            None
+        } else {
+            self.pinned_nodes(subject, &placed_on).await?
+        };
         Ok(PlacementInputs {
             placed_on,
             pinned,
@@ -801,17 +806,6 @@ mod tests {
         assert!(
             reason.contains("worker-1 (off)") && !reason.contains("worker-2"),
             "{reason}"
-        );
-
-        // Pinned to nodes that enforce, it cannot land on worker-1.
-        let pinned = PlacementInputs {
-            pinned: Some(vec![5]),
-            ..deploying.clone()
-        };
-        assert!(
-            service
-                .assess_placement(environment(1), &pinned, &nodes)
-                .configured
         );
 
         // Where it runs already does not enforce: that is the answer.
