@@ -308,6 +308,35 @@ enum DnsCleanupError {
     },
 }
 
+/// Audit entry for `DELETE /domains/{domain}`: the row that was deleted (its
+/// id and stored name) and the spelling the request named it by, which can
+/// differ (`App.Example.com` deletes the stored `app.example.com` row).
+#[derive(Debug, Clone, serde::Serialize)]
+struct DomainDeletedAudit {
+    context: AuditContext,
+    domain_id: i32,
+    domain: String,
+    requested: String,
+}
+
+impl AuditOperation for DomainDeletedAudit {
+    fn operation_type(&self) -> String {
+        "DOMAIN_DELETED".to_string()
+    }
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
 impl AuditOperation for DomainAudit {
     fn operation_type(&self) -> String {
         self.action.clone()
@@ -1762,7 +1791,7 @@ async fn delete_domain(
 
     info!("Deleting domain: {} for user: {}", domain, auth.user_id());
 
-    app_state
+    let deleted = app_state
         .domain_service
         .delete_domain(&domain)
         .await
@@ -1771,17 +1800,21 @@ async fn delete_domain(
             e
         })?;
 
-    info!("Domain {} deleted successfully", domain);
+    info!(
+        "Domain {} (ID {}) deleted successfully",
+        deleted.domain, deleted.id
+    );
 
-    // Audit log
-    let audit = DomainAudit {
+    // Audit the row that was deleted, not only the spelling requested.
+    let audit = DomainDeletedAudit {
         context: AuditContext {
             user_id: auth.user_id(),
             ip_address: Some(metadata.ip_address.clone()),
             user_agent: metadata.user_agent.clone(),
         },
-        domain: domain.clone(),
-        action: "DOMAIN_DELETED".to_string(),
+        domain_id: deleted.id,
+        domain: deleted.domain,
+        requested: domain,
     };
     if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
         error!("Failed to create audit log: {}", e);

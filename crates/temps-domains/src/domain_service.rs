@@ -1689,7 +1689,13 @@ impl DomainService {
     /// Case is never folded beyond that: a name never reaches a legacy row
     /// stored with other capitals than its own, so a retried delete under the
     /// canonical spelling is `NotFound` and leaves such a row alone.
-    pub async fn delete_domain(&self, domain_name: &str) -> Result<(), DomainServiceError> {
+    ///
+    /// Returns the row that was deleted, so the caller can record which one
+    /// (its id and stored name) rather than the spelling it was asked for.
+    pub async fn delete_domain(
+        &self,
+        domain_name: &str,
+    ) -> Result<domains::Model, DomainServiceError> {
         info!("Deleting domain: {}", domain_name);
 
         let canonical = normalize_domain_name(domain_name);
@@ -1721,8 +1727,13 @@ impl DomainService {
             .exec(self.db.as_ref())
             .await?;
 
-        info!("Domain deleted successfully: {}", domain_name);
-        Ok(())
+        info!(
+            domain_id = domain.id,
+            domain = %domain.domain,
+            requested = %domain_name,
+            "Domain deleted successfully"
+        );
+        Ok(domain)
     }
 
     /// Delete the `domains` row a caller created itself, and nothing else:

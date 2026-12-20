@@ -81,6 +81,8 @@ impl CertificateProvider for UnusedCertificateProvider {
 #[derive(Default)]
 struct RecordingAudit {
     operations: Mutex<Vec<String>>,
+    /// Each operation's serialized payload, in the same order.
+    payloads: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -93,6 +95,7 @@ impl AuditLogger for RecordingAudit {
             .lock()
             .unwrap()
             .push(operation.operation_type());
+        self.payloads.lock().unwrap().push(operation.serialize()?);
         Ok(())
     }
 }
@@ -1194,4 +1197,83 @@ async fn create_domain_http_normalizes_mixed_trailing_whitespace_and_dots() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["id"], row.id);
     assert_eq!(json["domain"], "example.com");
+}
+
+/// `DELETE /domains/{domain}` named with other capitals and a trailing dot
+/// deletes the row stored under the canonical name, and the audit entry
+/// records that row (its id and stored name) next to the spelling the request
+/// used, not only the spelling. An unrelated row is untouched.
+#[tokio::test]
+async fn delete_domain_http_audits_the_row_it_deleted() {
+    use sea_orm::EntityTrait;
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Docker unavailable; skipping delete-domain audit router test: {error}");
+            return;
+        }
+        Err(error) => panic!("failed to create test database: {error}"),
+    };
+    let db = test_db.db.clone();
+    let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
+    let repository = Arc::new(DefaultCertificateRepository::new(
+        db.clone(),
+        encryption.clone(),
+    ));
+    let provider = Arc::new(FailingProvisionProvider);
+    let domain_service = Arc::new(DomainService::new(
+        db.clone(),
+        provider.clone(),
+        repository.clone(),
+        encryption,
+    ));
+    let stored = domain_service
+        .create_domain("app.example.com", "http-01")
+        .await
+        .expect("create domain");
+    let neighbour = domain_service
+        .create_domain("other.example.com", "http-01")
+        .await
+        .expect("create neighbour domain");
+    let audit = Arc::new(RecordingAudit::default());
+    let state = Arc::new(DomainAppState {
+        tls_service: Arc::new(TlsService::new(repository.clone(), provider).unwrap()),
+        repository,
+        domain_service,
+        dns_provider_service: None,
+        audit_service: audit.clone(),
+        telemetry: Arc::new(NoopTelemetryReporter),
+        sensitive_action_authorizer: Arc::new(AllowAllSensitiveActions),
+        address_records: unused_address_records(),
+    });
+    let router = temps_domains::configure_routes().with_state(state);
+
+    let mut request = Request::builder()
+        .method(Method::DELETE)
+        .uri("/domains/App.Example.COM.")
+        .body(Body::empty())
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(auth(vec![temps_auth::Permission::DomainsDelete]));
+    request.extensions_mut().insert(metadata());
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let rows = temps_entities::domains::Entity::find()
+        .all(db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+        vec![neighbour.id],
+        "only the stored app.example.com row was deleted: {rows:?}"
+    );
+
+    assert_eq!(*audit.operations.lock().unwrap(), ["DOMAIN_DELETED"]);
+    let payloads = audit.payloads.lock().unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
+    assert_eq!(payload["domain_id"], stored.id, "{payload}");
+    assert_eq!(payload["domain"], "app.example.com", "{payload}");
+    assert_eq!(payload["requested"], "App.Example.COM.", "{payload}");
 }
