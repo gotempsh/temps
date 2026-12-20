@@ -29,13 +29,17 @@ use temps_core::{
 use utoipa::OpenApi;
 
 #[derive(OpenApi)]
-#[openapi(paths(super::general_services::service_catalog,super::links::get_vault_eligibility,super::general_services::delete_access_service_general,super::links::delete_access_vault_general,super::links::delete_access_bundle_general,super::links::sandbox_access_vaults,super::links::project_access_vaults,super::general_services::general_access_capability,super::general_services::list_access_services_general,super::general_services::get_access_service_general,super::general_services::create_access_service_general,super::general_services::update_access_service_general,super::general_sessions::list_access_sessions_general,super::general_sessions::get_access_session_general,super::general_sessions::create_access_session_general,super::general_sessions::revoke_access_session_general,super::links::list_vault_links,super::links::create_vault_link,super::links::delete_vault_link,super::general_vaults::list_access_vaults_general,super::general_vaults::get_access_vault_general,super::general_vaults::create_access_vault_general,super::general_vaults::update_access_vault_general,super::general_vaults::list_access_bundles_general,super::general_vaults::create_access_bundle_general,super::general_vaults::update_access_bundle_general,super::assignments::list_sandbox_services, super::assignments::request_sandbox_service, super::assignments::approve_sandbox_service, super::assignments::revoke_sandbox_service,super::sessions::list_access_sessions, super::sessions::get_access_session, super::sessions::create_access_session, super::sessions::revoke_access_session,super::vaults::list_access_vaults,super::vaults::get_access_vault,super::vaults::create_access_vault,super::vaults::update_access_vault,super::vaults::list_access_bundles,super::vaults::create_access_bundle,super::vaults::update_access_bundle,super::approval::approve_service_grant, access_capability, get_access_service, list_access_services, create_access_service, update_access_service, list_service_grants, request_service_grant, revoke_service_grant),
-    components(schemas(crate::link_types::CreateVaultLink,crate::link_types::VaultLinkResponse,crate::link_types::VaultLinkList,RequestSandboxService, ApproveSandboxService, RevokeSandboxService, SandboxServiceResponse, SandboxServiceList, SandboxServiceStatus,CreateAccessSession, AccessSessionConsumer, SessionServiceVersion, AccessSessionResponse, AccessSessionStatus, AccessSessionDetail, AccessSessionList,AccessVaultResponse, AccessVaultOverview, AccessVaultList, AccessVaultDetail, SaveAccessVault, AccessBundleResponse, AccessBundleList, SaveAccessBundle,ApproveServiceGrant, ServiceGrantApproval, AccessCapability, AccessCapabilityState, SandboxAccessPolicy, AccessMethod, SaveAccessService, AccessServiceResponse, AccessServiceList, RequestServiceGrant, RevokeServiceGrant, ServiceGrantResponse, ServiceGrantList, ServiceGrantStatus)),
+#[openapi(paths(super::access_log::list_vault_access_events,super::general_services::service_catalog,super::links::get_vault_eligibility,super::general_services::delete_access_service_general,super::links::delete_access_vault_general,super::links::delete_access_bundle_general,super::links::sandbox_access_vaults,super::links::project_access_vaults,super::general_services::general_access_capability,super::general_services::list_access_services_general,super::general_services::get_access_service_general,super::general_services::create_access_service_general,super::general_services::update_access_service_general,super::general_sessions::list_access_sessions_general,super::general_sessions::get_access_session_general,super::general_sessions::create_access_session_general,super::general_sessions::revoke_access_session_general,super::links::list_vault_links,super::links::create_vault_link,super::links::delete_vault_link,super::general_vaults::list_access_vaults_general,super::general_vaults::get_access_vault_general,super::general_vaults::create_access_vault_general,super::general_vaults::update_access_vault_general,super::general_vaults::list_access_bundles_general,super::general_vaults::create_access_bundle_general,super::general_vaults::update_access_bundle_general,super::assignments::list_sandbox_services, super::assignments::request_sandbox_service, super::assignments::approve_sandbox_service, super::assignments::revoke_sandbox_service,super::sessions::list_access_sessions, super::sessions::get_access_session, super::sessions::create_access_session, super::sessions::revoke_access_session,super::vaults::list_access_vaults,super::vaults::get_access_vault,super::vaults::create_access_vault,super::vaults::update_access_vault,super::vaults::list_access_bundles,super::vaults::create_access_bundle,super::vaults::update_access_bundle,super::approval::approve_service_grant, access_capability, get_access_service, list_access_services, create_access_service, update_access_service, list_service_grants, request_service_grant, revoke_service_grant),
+    components(schemas(crate::access_log::VaultAccessEventResponse,crate::access_log::VaultAccessEventList,crate::link_types::CreateVaultLink,crate::link_types::VaultLinkResponse,crate::link_types::VaultLinkList,RequestSandboxService, ApproveSandboxService, RevokeSandboxService, SandboxServiceResponse, SandboxServiceList, SandboxServiceStatus,CreateAccessSession, AccessSessionConsumer, SessionServiceVersion, AccessSessionResponse, AccessSessionStatus, AccessSessionDetail, AccessSessionList,AccessVaultResponse, AccessVaultOverview, AccessVaultList, AccessVaultDetail, SaveAccessVault, AccessBundleResponse, AccessBundleList, SaveAccessBundle,ApproveServiceGrant, ServiceGrantApproval, AccessCapability, AccessCapabilityState, SandboxAccessPolicy, AccessMethod, SaveAccessService, AccessServiceResponse, AccessServiceList, RequestServiceGrant, RevokeServiceGrant, ServiceGrantResponse, ServiceGrantList, ServiceGrantStatus)),
     tags((name="Sandbox service access", description="Saved service policies and time-limited access requests; runtime integration is not installed")))]
 pub struct ServiceAccessApiDoc;
 
 pub fn configure_routes() -> Router<Arc<AccessAppState>> {
     Router::new()
+        .route(
+            "/vault-access-events",
+            get(super::access_log::list_vault_access_events),
+        )
         .route(
             "/service-access/catalog",
             get(super::general_services::service_catalog),
@@ -225,6 +229,14 @@ impl From<AccessError> for Problem {
             AccessError::StoredPolicy { .. } => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Stored service access policy is invalid",
+            ),
+            AccessError::RevisionMissing { .. } => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Service access revision is missing",
+            ),
+            AccessError::ConsumerMissing { .. } => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Service access consumer is missing",
             ),
             AccessError::BrokerUnavailable { .. } => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -592,7 +604,7 @@ pub async fn revoke_service_grant(
         project_id,
         &state.project_access_checker
     );
-    let response = state
+    let revoked = state
         .service
         .revoke_grant(
             project_id,
@@ -603,17 +615,19 @@ pub async fn revoke_service_grant(
             request.expected_version,
         )
         .await?;
+    // The revocation has committed: audit it even when its policy cannot be
+    // decoded for the response.
     audit(
         &state,
         &auth,
         metadata,
         project_id,
-        &response.id,
-        response.version,
+        &revoked.id,
+        revoked.version,
         "SANDBOX_SERVICE_GRANT_REVOKED",
     )
     .await;
-    Ok((StatusCode::OK, Json(response)))
+    Ok((StatusCode::OK, Json(revoked.response?)))
 }
 
 #[cfg(test)]

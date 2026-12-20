@@ -77,6 +77,19 @@ fn response(row: sessions::Model, now: chrono::DateTime<Utc>) -> AccessSessionRe
     }
 }
 
+/// The response with the bundle name read from the approved revision. A
+/// session older than the revision tables keeps the name it copied.
+fn approved(
+    mut row: sessions::Model,
+    names: &std::collections::HashMap<(String, i32), String>,
+    now: chrono::DateTime<Utc>,
+) -> AccessSessionResponse {
+    if let Some(name) = names.get(&(row.bundle_id.clone(), row.bundle_version)) {
+        row.bundle_name = name.clone();
+    }
+    response(row, now)
+}
+
 impl ServiceAccessService {
     /// The handler checks both project/sandbox permissions and Git permission
     /// when selected policies use a project GitHub connection.
@@ -145,8 +158,9 @@ impl ServiceAccessService {
                     "already used for different session consent",
                 ));
             }
-            // Returning the original record never extends it or reinstalls access.
-            return Ok(response(existing, Utc::now()));
+            // Returning the original record never extends it or reinstalls
+            // access; it names the bundle as reads do.
+            return Ok(Self::approved_response(&tx, existing, project_id).await);
         }
         let bundle = bundles::Entity::find_by_id(&request.bundle_id)
             .filter(bundles::Column::RetiredAt.is_null())
@@ -161,7 +175,12 @@ impl ServiceAccessService {
                 version: request.bundle_version,
             });
         }
-        if request.ttl_seconds > bundle.ttl_seconds {
+        // What the session approves is the recorded revision of the pinned
+        // version, which never changes, not the live bundle row.
+        let revision = self
+            .bundle_revision(&tx, &bundle.id, bundle.version, project_id)
+            .await?;
+        if request.ttl_seconds > revision.row.ttl_seconds.unwrap_or(bundle.ttl_seconds) {
             return Err(invalid(
                 "ttl_seconds",
                 "exceeds the access bundle maximum lifetime",
@@ -172,7 +191,7 @@ impl ServiceAccessService {
             .iter()
             .map(|s| s.service_id.clone())
             .collect();
-        if ids != bundle.service_ids.iter().cloned().collect() {
+        if ids != revision.services {
             return Err(invalid(
                 "services",
                 "review the exact current service selection in the bundle",
@@ -217,6 +236,7 @@ impl ServiceAccessService {
                 ))
             })
             .collect::<Result<Vec<_>, AccessError>>()?;
+        let consumer = self.sandbox_consumer(&tx, sandbox.id, project_id).await?;
         let grant_ids = self
             .authorize_locked_grants(
                 &tx,
@@ -226,6 +246,7 @@ impl ServiceAccessService {
                     user_id,
                     admin,
                     selections,
+                    consumer: Some(consumer.clone()),
                 },
                 observed,
                 now,
@@ -241,7 +262,7 @@ impl ServiceAccessService {
             link_id: Set(Some(link.id)),
             legacy_project_link: Set(false),
             bundle_id: Set(bundle.id),
-            bundle_name: Set(bundle.name),
+            bundle_name: Set(revision.row.name),
             bundle_version: Set(bundle.version),
             consumer_kind: Set("sandbox".into()),
             consumer_id: Set(sandbox.public_id),
@@ -252,6 +273,7 @@ impl ServiceAccessService {
             created_at: Set(now),
             expires_at: Set(now + Duration::seconds(i64::from(request.ttl_seconds))),
             revoked_at: Set(None),
+            access_consumer_id: Set(Some(consumer)),
         }
         .insert(&tx)
         .await
@@ -332,12 +354,14 @@ impl ServiceAccessService {
             .await
             .map_err(|e| AccessError::database("count vault sessions", project_id, e))?;
         let now = Utc::now();
-        let items = pages
+        let rows = pages
             .fetch_page(page - 1)
             .await
-            .map_err(|e| AccessError::database("list vault sessions", project_id, e))?
+            .map_err(|e| AccessError::database("list vault sessions", project_id, e))?;
+        let names = Self::approved_bundle_names(self.db.as_ref(), &rows, project_id).await?;
+        let items = rows
             .into_iter()
-            .map(|row| response(row, now))
+            .map(|row| approved(row, &names, now))
             .collect();
         Ok(AccessSessionList {
             items,
@@ -399,25 +423,37 @@ impl ServiceAccessService {
             .session(self.db.as_ref(), project_id, id, user_id, admin)
             .await?;
         let now = Utc::now();
-        let mut grants = grants::Entity::find()
+        let rows = grants::Entity::find()
             .filter(grants::Column::SandboxId.eq(row.sandbox_id))
             .filter(grants::Column::Id.is_in(row.grant_ids.clone()))
             .order_by_asc(grants::Column::Id)
             .find_also_related(services::Entity)
             .all(self.db.as_ref())
             .await
-            .map_err(|e| AccessError::database("read session grant policies", project_id, e))?
+            .map_err(|e| AccessError::database("read session grants", project_id, e))?;
+        let policies = self
+            .grant_policies(
+                self.db.as_ref(),
+                &rows.iter().map(|(grant, _)| grant).collect::<Vec<_>>(),
+                project_id,
+            )
+            .await?;
+        let mut grants = rows
             .into_iter()
             .map(|(grant, service)| {
                 let service = service
                     .ok_or_else(|| not_found("service", grant.service_id.clone(), project_id))?;
-                grant_response(grant, &service, &row.consumer_id, now)
+                let policy = super::enforced_policy(&policies, &grant)?;
+                grant_response(grant, policy, &service, &row.consumer_id, now)
             })
             .collect::<Result<Vec<_>, _>>()?;
         self.observe_grants(row.project_id, row.sandbox_id, &mut grants)
             .await?;
+        let names =
+            Self::approved_bundle_names(self.db.as_ref(), std::slice::from_ref(&row), project_id)
+                .await?;
         Ok(AccessSessionDetail {
-            session: response(row, now),
+            session: approved(row, &names, now),
             grants,
         })
     }
@@ -438,7 +474,7 @@ impl ServiceAccessService {
         self.project(&tx, project_id).await?;
         let visible = self.session(&tx, project_id, id, user_id, admin).await?;
         if visible.revoked_at.is_some() {
-            return Ok(response(visible, Utc::now()));
+            return Ok(Self::approved_response(&tx, visible, project_id).await);
         }
         // Serialize with unlink/retirement, then update grants before the session,
         // matching the revocation trigger's lock order.
@@ -449,7 +485,7 @@ impl ServiceAccessService {
             .map_err(|e| AccessError::database("lock session revocation", project_id, e))?
             .ok_or_else(|| not_found("session", id.into(), project_id))?;
         if row.revoked_at.is_some() {
-            return Ok(response(row, Utc::now()));
+            return Ok(Self::approved_response(&tx, row, project_id).await);
         }
         // One bounded update. Existing grant triggers durably wake worker removal;
         // an HTTP success still does not claim the worker has acknowledged it.
@@ -474,7 +510,32 @@ impl ServiceAccessService {
         tx.commit()
             .await
             .map_err(|e| AccessError::database("commit session revocation", project_id, e))?;
-        Ok(response(row, Utc::now()))
+        // Named after the commit: the revocation never depends on the lookup.
+        Ok(Self::approved_response(self.db.as_ref(), row, project_id).await)
+    }
+
+    /// One session's response with the bundle name of its approved revision,
+    /// so revocation and retries answer with the same name as reads. The name
+    /// is display only: when the lookup fails the session keeps the name it
+    /// copied, and the failure is logged rather than failing the request.
+    async fn approved_response<C: sea_orm::ConnectionTrait>(
+        db: &C,
+        row: sessions::Model,
+        project_id: Option<i32>,
+    ) -> AccessSessionResponse {
+        match Self::approved_bundle_names(db, std::slice::from_ref(&row), project_id).await {
+            Ok(names) => approved(row, &names, Utc::now()),
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %row.id,
+                    bundle_id = %row.bundle_id,
+                    bundle_version = row.bundle_version,
+                    error = %error,
+                    "Could not read the approved bundle name; answering with the session's copy"
+                );
+                response(row, Utc::now())
+            }
+        }
     }
 }
 

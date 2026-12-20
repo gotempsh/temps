@@ -193,6 +193,11 @@ fn updater(dir: &Path, disabled_by_flag: bool, supervisor: SupervisorKind) -> Bi
         pre_migration_backup: false,
         public_listeners: Vec::new(),
         listeners_bound: temps_proxy::fatal_service::ListenersBound::new(),
+        // No socket handoff: the capability tests cover the exit-and-restart
+        // path. `handoff::capability` has the decision's own tests, and
+        // `handoff` has the successor-mode and failure-path ones.
+        handoff: None,
+        systemd_notify: Arc::new(RwLock::new(None)),
     }
 }
 
@@ -1106,6 +1111,37 @@ fn test_capability_reports_migration_progress_from_state() {
         cap.current_migration_name.as_deref(),
         Some("m20260811_add_column")
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_capability_says_which_path_an_update_takes_and_why() {
+    // The console renders "no downtime" from this, so an install that cannot
+    // hand its listeners over must say so — and name what is in the way —
+    // before the operator clicks, not after a dropped connection.
+    let dir = temp_dir("update-path");
+    let u = updater(&dir, false, SupervisorKind::Systemd);
+    let cap = u.capability(&policy(true));
+    assert_eq!(cap.update_path, temps_core::SelfUpdatePath::Restart);
+    assert_eq!(
+        cap.handoff_blocker,
+        // This fixture holds no public listeners (no handoff support), which
+        // is the most fundamental obstacle of the five.
+        Some(temps_core::SelfUpdateHandoffBlocker::NotServingPublicPorts)
+    );
+    assert!(
+        cap.update_path_reason.contains("restart"),
+        "the reason must say what the operator gets: {}",
+        cap.update_path_reason
+    );
+
+    // An install nothing would relaunch installs only, and still explains it.
+    let u = updater(&dir, false, SupervisorKind::None);
+    let cap = u.capability(&policy(true));
+    assert_eq!(cap.update_path, temps_core::SelfUpdatePath::Install);
+    assert!(cap
+        .update_path_reason
+        .contains("keep serving the current version"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

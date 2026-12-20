@@ -11,16 +11,19 @@ use cron::Schedule;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Select, Set,
+    QueryFilter, QueryOrder, QuerySelect, Select, Set, TransactionTrait,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use temps_core::{EncryptionService, UtcDateTime};
 use temps_database::DbConnection;
 use temps_entities::{cron_executions, crons, deployment_containers, deployment_jobs, deployments};
 use temps_monitoring::alarm_service::{AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest};
 use thiserror::Error;
+use tokio::sync::Semaphore;
+use tokio::task::{self, JoinSet};
 use tokio::time::{self, Duration};
 use tracing::{debug, error, info, warn};
 
@@ -34,6 +37,9 @@ use crate::services::sensitive_envelope::{read_sealed, SensitiveEnvelopeError};
 use temps_core::CronConcurrencyPolicy;
 use temps_entities::{environments, nodes, projects};
 use temps_workload_plane::{ApplyRequest, Owner, WorkloadPlane};
+
+mod pending_completions;
+use pending_completions::{PendingCompletion, PendingCompletions};
 
 #[derive(Error, Debug)]
 pub enum CronServiceError {
@@ -147,11 +153,26 @@ const ALARM_DELIVERY_TIMEOUT: Duration = Duration::from_secs(60);
 /// of the operating system's much longer connect timeout.
 const CRON_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Upper bound on one HTTP cron request, answer included. Crons run in
-/// batches the scheduler waits for, so a request that never completes (a
-/// pooled connection to a node that died) would otherwise hold back every
-/// later cron.
+/// Upper bound on one HTTP cron request, answer included. Each cron runs in
+/// its own task, so a request that never completes (a pooled connection to a
+/// node that died) holds only its own cron and one of the
+/// [`MAX_CONCURRENT_CRON_RUNS`] slots, until this expires.
 const CRON_REQUEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Age past which an HTTP call still recorded as `running` no longer stops
+/// the cron's next occurrence: the server making it stopped before it could
+/// record the answer. Longer than any call can take, so a call that is
+/// still going always counts.
+pub(crate) const HTTP_CALL_STALE_AFTER: Duration =
+    Duration::from_secs(CRON_REQUEST_TIMEOUT.as_secs() + 5 * 60);
+
+/// Most crons processed at once (an HTTP request waiting for its answer, or
+/// a `job`/`workflow` run being dispatched). A due cron beyond this waits in
+/// its task for a slot; the scheduler itself never waits, so one slow
+/// endpoint cannot delay the crons due after it. Ten matches the batch size
+/// the scheduler used before and keeps the open connections and DB work of
+/// a 1 vCPU / 2 GB server small.
+const MAX_CONCURRENT_CRON_RUNS: usize = 10;
 
 /// Node status of a node whose heartbeats stopped.
 const NODE_STATUS_OFFLINE: &str = "offline";
@@ -193,6 +214,201 @@ pub struct DatabaseCronConfigService {
     /// loaded. Unset means `workflow` crons are recorded as failed with
     /// that reason.
     workflows: OnceLock<Arc<dyn temps_core::WorkflowControl>>,
+    /// Results and alarms of `http` calls the database could not take when
+    /// the call ended, written again on every sweep before anything is
+    /// claimed ([`pending_completions`]).
+    pending: Arc<PendingCompletions>,
+}
+
+/// Whether a database error is one that clears without operator action (no
+/// connection could be had, or it dropped, or the server is restarting),
+/// so writing again can succeed.
+fn is_transient_db_error(error: &sea_orm::DbErr) -> bool {
+    use sea_orm::{sqlx, DbErr, RuntimeErr};
+    match error {
+        DbErr::ConnectionAcquire(_) | DbErr::Conn(_) => true,
+        DbErr::Exec(RuntimeErr::SqlxError(error)) | DbErr::Query(RuntimeErr::SqlxError(error)) => {
+            match error {
+                sqlx::Error::Io(_)
+                | sqlx::Error::PoolTimedOut
+                | sqlx::Error::PoolClosed
+                | sqlx::Error::WorkerCrashed => true,
+                // Connection exceptions (class 08), the server shutting
+                // down or starting (57P01-57P03), and a serialization
+                // failure or deadlock (40001, 40P01).
+                sqlx::Error::Database(error) => error.code().is_some_and(|code| {
+                    code.starts_with("08")
+                        || matches!(&*code, "57P01" | "57P02" | "57P03" | "40001" | "40P01")
+                }),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// How an `http` call's answer is written again when the database fails
+/// transiently: three attempts within about a second and a half, so a run
+/// holds its slot only briefly.
+fn answer_write_retry() -> temps_core::retry::RetryConfig {
+    temps_core::retry::RetryConfig::new(3)
+        .with_base_delay(Duration::from_millis(500))
+        .with_max_delay(Duration::from_secs(1))
+}
+
+/// Why an `http` call recorded as running for longer than
+/// [`HTTP_CALL_STALE_AFTER`] is reported as failed.
+pub(crate) fn interrupted_call_message() -> String {
+    format!(
+        "Interrupted: no answer was recorded within {}s of the call; the Temps server \
+         making it stopped (a restart, say) before it could record one",
+        HTTP_CALL_STALE_AFTER.as_secs()
+    )
+}
+
+/// What [`DatabaseCronConfigService::claim_occurrence`] did.
+enum Claim {
+    /// Claimed at `at`; for an `http` cron, the call's `running` row. The
+    /// claim also took `catch_up`, a later occurrence that has already
+    /// come and can still start, which this run starts straight after.
+    Claimed {
+        at: DateTime<Utc>,
+        http_call: Option<i32>,
+        catch_up: Option<UtcDateTime>,
+    },
+    /// Claimed, and recorded as skipped: the cron's previous call has not
+    /// finished.
+    StillCalling,
+    /// Another scheduler ran or skipped it, or the cron changed or was
+    /// removed, since it was read.
+    Elsewhere,
+}
+
+/// What the scheduler does with a due cron, given the runs it has started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    /// No run of this cron is in flight: start one.
+    Start,
+    /// The due occurrence is the one a task already holds, still waiting for
+    /// a slot or running: it is neither started again nor skipped. A task
+    /// advances `next_run` only once it has a slot, so until then every
+    /// sweep reads the occurrence it is waiting to run.
+    AlreadyHeld,
+    /// A later occurrence came due while the previous run is still going:
+    /// skip it, as the `forbid` policy says.
+    Overlaps,
+    /// The cron was rescheduled (a redeploy) while its run has not yet
+    /// claimed an occurrence (it waits for a slot, or is reading the cron
+    /// again). Nothing has run, so nothing is skipped: the run reads the
+    /// cron once it has a slot and runs what is due then, or the next sweep
+    /// after it ends starts it.
+    Rescheduled,
+    /// The run of this very occurrence ended after the due crons were read,
+    /// before it advanced `next_run`: a stale read, not a new occurrence.
+    JustRan,
+}
+
+/// The occurrence a cron run task holds.
+struct HeldRun {
+    /// Its due time (`None`: a never-scheduled cron being seeded).
+    due_at: Option<UtcDateTime>,
+    /// Set once the task has claimed an occurrence (moved `next_run` past
+    /// it) and runs it; until then it waits for a slot or reads the cron.
+    started: Arc<AtomicBool>,
+}
+
+/// The cron runs a scheduler has started and not yet reaped. Dropping it
+/// aborts them.
+///
+/// Bounded: at most one task per cron (a cron still in flight is skipped,
+/// not queued again), and at most [`MAX_CONCURRENT_CRON_RUNS`] of them
+/// past the semaphore at once.
+struct CronRuns {
+    tasks: JoinSet<()>,
+    /// The cron each task runs, so a finished (or panicked) task frees it.
+    by_task: HashMap<task::Id, i32>,
+    /// Crons with a task in `tasks`, with the occurrence that task holds.
+    in_flight: HashMap<i32, HeldRun>,
+    /// Crons whose task was reaped since the sweep began after claiming its
+    /// occurrence, with the due time of that occurrence.
+    finished: HashMap<i32, Option<UtcDateTime>>,
+    permits: Arc<Semaphore>,
+}
+
+impl CronRuns {
+    fn new(max_concurrent: usize) -> Self {
+        Self {
+            tasks: JoinSet::new(),
+            by_task: HashMap::new(),
+            in_flight: HashMap::new(),
+            finished: HashMap::new(),
+            permits: Arc::new(Semaphore::new(max_concurrent)),
+        }
+    }
+
+    /// Start a sweep: forget the runs reaped during the previous one.
+    fn begin_sweep(&mut self) {
+        self.finished.clear();
+    }
+
+    /// Record the task `task_id` started to run `cron_id`'s occurrence due
+    /// at `due_at`; it sets `started` once it has a slot.
+    fn hold(
+        &mut self,
+        task_id: task::Id,
+        cron_id: i32,
+        due_at: Option<UtcDateTime>,
+        started: Arc<AtomicBool>,
+    ) {
+        self.by_task.insert(task_id, cron_id);
+        self.in_flight.insert(cron_id, HeldRun { due_at, started });
+    }
+
+    /// Decide what to do with `cron_id`, read as due at `due_at`.
+    ///
+    /// Reaps first, so a run that ended while the due crons were being read,
+    /// or while an earlier cron of this sweep was handled, is not counted as
+    /// still running.
+    fn admit(&mut self, cron_id: i32, due_at: Option<UtcDateTime>) -> Admission {
+        self.reap();
+        match self.in_flight.get(&cron_id) {
+            Some(held) if held.due_at == due_at => Admission::AlreadyHeld,
+            Some(held) if !held.started.load(Ordering::Acquire) => Admission::Rescheduled,
+            Some(_) => Admission::Overlaps,
+            None if self.finished.get(&cron_id) == Some(&due_at) => Admission::JustRan,
+            None => Admission::Start,
+        }
+    }
+
+    /// Free the crons whose task has ended.
+    fn reap(&mut self) {
+        while let Some(joined) = self.tasks.try_join_next_with_id() {
+            let task_id = match joined {
+                Ok((task_id, ())) => task_id,
+                Err(join_error) => {
+                    let task_id = join_error.id();
+                    error!(
+                        cron_id = self.by_task.get(&task_id).copied(),
+                        "Cron run task ended abnormally: {join_error}"
+                    );
+                    task_id
+                }
+            };
+            if let Some(cron_id) = self.by_task.remove(&task_id) {
+                // Only a run that claimed its occurrence ran it. One that
+                // ended before (the cron could not be read again, or nothing
+                // was due) ran nothing: a sweep still reading that occurrence
+                // starts it again rather than taking it as just run, which
+                // would leave it to a later sweep, possibly past its
+                // starting deadline.
+                if let Some(held) = self.in_flight.remove(&cron_id) {
+                    if held.started.load(Ordering::Acquire) {
+                        self.finished.insert(cron_id, held.due_at);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Where a `job` cron's run comes from: the environment's current
@@ -232,7 +448,64 @@ impl DatabaseCronConfigService {
             alarm_service: OnceLock::new(),
             plane: OnceLock::new(),
             workflows: OnceLock::new(),
+            pending: Arc::new(PendingCompletions::default()),
         })
+    }
+
+    /// Close `call`, the `running` row the claim recorded for `cron`, with
+    /// `completed` (its answer, or why it was not made), retrying a
+    /// transient database failure. If it still cannot be written, it is kept
+    /// and written again by the next sweep, on this server, whoever claims
+    /// the cron's next occurrence ([`pending_completions::flush`]); the HTTP
+    /// request is never made again for it.
+    async fn record_completion(
+        &self,
+        cron: &crons::Model,
+        call: i32,
+        completed: cron_executions::ActiveModel,
+        at: DateTime<Utc>,
+    ) -> Result<(), CronServiceError> {
+        let written = answer_write_retry()
+            .retry_if(
+                || completed.clone().update(self.db.as_ref()),
+                is_transient_db_error,
+            )
+            .await;
+        match written {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                error!(
+                    cron_id = cron.id,
+                    project_id = cron.project_id,
+                    execution_id = call,
+                    "Could not record the result of cron {}'s call (execution {}); it is \
+                     written again on the next sweep: {e}",
+                    cron.id,
+                    call
+                );
+                self.pending.keep(
+                    call,
+                    PendingCompletion {
+                        cron_id: cron.id,
+                        execution: Some(completed),
+                        alarm: None,
+                        at,
+                    },
+                );
+                Err(CronServiceError::DatabaseError(e))
+            }
+        }
+    }
+
+    /// Write the kept completions of `cron_id`, or of every cron.
+    async fn flush_pending_completions(&self, cron_id: Option<i32>) {
+        pending_completions::flush(
+            &self.pending,
+            self.db.as_ref(),
+            self.alarm_service.get(),
+            cron_id,
+        )
+        .await;
     }
 
     /// Wire in the workflows engine that `workflow` crons start runs on.
@@ -638,6 +911,153 @@ impl DatabaseCronConfigService {
         Ok(())
     }
 
+    /// Claim `cron`'s occurrence due at `due_at` for this scheduler, only
+    /// while the row still names that occurrence and the configuration that
+    /// was read; [`Claim::Elsewhere`] means another scheduler ran or skipped
+    /// it, or a redeploy changed or removed the cron, since it was read.
+    ///
+    /// The claim first takes the cron's row lock, so claims of one cron by
+    /// servers sharing the database take turns, and only then reads its
+    /// time and decides what follows ([`after_due`]): a claim that waited on
+    /// the lock past the starting deadline is seen as late, and the
+    /// occurrence it catches up is one that can still start. `next_run`
+    /// moves past that time (or onto the terminal sentinel when nothing is
+    /// left), never onto an occurrence that is already due: the occurrence
+    /// caught up is taken by this same claim, so no other scheduler can
+    /// claim and run it too.
+    ///
+    /// Like [`Self::persist_next_run`], it leaves `updated_at` alone.
+    ///
+    /// An `http` cron, whose overlap is always forbidden, is not called
+    /// while another call of it, from any server, is unfinished: the
+    /// occurrence is recorded as skipped instead. A call that is made is
+    /// recorded as `running` in the same commit.
+    async fn claim_occurrence(
+        &self,
+        cron: &crons::Model,
+        due_at: UtcDateTime,
+        schedule: &Schedule,
+        now: DateTime<Utc>,
+    ) -> Result<Claim, CronServiceError> {
+        let txn = self.db.begin().await?;
+        // Locked only while it still names the occurrence that was read: a
+        // claim that waited on another one re-reads the row, finds it moved
+        // on and claims nothing.
+        let locked = crons::Entity::find()
+            .filter(crons::Column::Id.eq(cron.id))
+            .filter(crons::Column::NextRun.eq(due_at))
+            .filter(crons::Column::UpdatedAt.eq(cron.updated_at))
+            .filter(crons::Column::DeletedAt.is_null())
+            .lock_exclusive()
+            .one(&txn)
+            .await?;
+        if locked.is_none() {
+            return Ok(Claim::Elsewhere);
+        }
+        let at = Utc::now();
+        // An `http` cron does not enforce a starting deadline: it is called
+        // however late, so nothing after it is caught up.
+        let deadline = if cron.mode == crons::MODE_HTTP {
+            None
+        } else {
+            cron.starting_deadline_seconds
+        };
+        let after = after_due(schedule, due_at, now.max(at), deadline);
+        crons::Entity::update_many()
+            .col_expr(
+                crons::Column::NextRun,
+                Expr::value(after.next_run.unwrap_or_else(Self::retired_sentinel)),
+            )
+            .filter(crons::Column::Id.eq(cron.id))
+            .exec(&txn)
+            .await?;
+        let mut http_call = None;
+        if cron.mode == crons::MODE_HTTP {
+            let stale_before = at
+                - chrono::Duration::from_std(HTTP_CALL_STALE_AFTER)
+                    .unwrap_or(chrono::Duration::MAX);
+            // A call whose server stopped before recording its answer is
+            // recorded as failed, not left running in the history.
+            cron_executions::Entity::update_many()
+                .col_expr(
+                    cron_executions::Column::State,
+                    Expr::value(cron_executions::STATE_FAILED),
+                )
+                .col_expr(
+                    cron_executions::Column::ErrorMessage,
+                    Expr::value(interrupted_call_message()),
+                )
+                .col_expr(cron_executions::Column::FinishedAt, Expr::value(at))
+                .filter(cron_executions::Column::CronId.eq(cron.id))
+                .filter(cron_executions::Column::State.eq(cron_executions::STATE_RUNNING))
+                .filter(cron_executions::Column::WorkloadId.is_null())
+                .filter(cron_executions::Column::WorkflowRunId.is_null())
+                .filter(cron_executions::Column::ExecutedAt.lte(stale_before))
+                .exec(&txn)
+                .await?;
+            let unfinished = cron_executions::Entity::find()
+                .filter(cron_executions::Column::CronId.eq(cron.id))
+                .filter(cron_executions::Column::State.eq(cron_executions::STATE_RUNNING))
+                .filter(cron_executions::Column::WorkloadId.is_null())
+                .filter(cron_executions::Column::WorkflowRunId.is_null())
+                .filter(cron_executions::Column::ExecutedAt.gt(stale_before))
+                .order_by_desc(cron_executions::Column::ExecutedAt)
+                .one(&txn)
+                .await?;
+            if let Some(unfinished) = unfinished {
+                let message = format!(
+                    "ConcurrencyForbidden: the run due at {} was skipped because the call of \
+                     cron {} started at {} (on this or another Temps server) has not finished; \
+                     a call recorded as running for over {}s no longer counts",
+                    due_at.to_rfc3339(),
+                    cron.id,
+                    unfinished.executed_at.to_rfc3339(),
+                    HTTP_CALL_STALE_AFTER.as_secs()
+                );
+                Self::job_outcome(cron, at, cron_executions::STATE_SKIPPED, message)
+                    .insert(&txn)
+                    .await?;
+                txn.commit().await?;
+                warn!(
+                    cron_id = cron.id,
+                    project_id = cron.project_id,
+                    environment_id = cron.environment_id,
+                    due_at = %due_at.to_rfc3339(),
+                    "Cron occurrence skipped: its previous call is still in progress"
+                );
+                return Ok(Claim::StillCalling);
+            }
+            let call = cron_executions::ActiveModel {
+                cron_id: Set(cron.id),
+                executed_at: Set(at),
+                url: Set(cron.path.clone()),
+                status_code: Set(0),
+                headers: Set("{}".to_string()),
+                response_time_ms: Set(0),
+                state: Set(Some(cron_executions::STATE_RUNNING.to_string())),
+                ..Default::default()
+            }
+            .insert(&txn)
+            .await?;
+            http_call = Some(call.id);
+        }
+        txn.commit().await?;
+        if after.next_run.is_none() {
+            info!(
+                cron_id = cron.id,
+                schedule = %cron.schedule,
+                catch_up = ?after.catch_up.map(|at| at.to_rfc3339()),
+                "Cron schedule has no further occurrences; retiring it once this run (and any \
+                 occurrence it catches up) has started (redeploy with a live schedule to resume)"
+            );
+        }
+        Ok(Claim::Claimed {
+            at,
+            http_call,
+            catch_up: after.catch_up,
+        })
+    }
+
     /// Terminal `next_run` for a cron that can never fire again.
     ///
     /// The `crons` table has no `enabled` column, so `next_run` is the only
@@ -667,51 +1087,294 @@ impl DatabaseCronConfigService {
             .await
     }
 
-    pub async fn start_cron_scheduler(&self) {
+    /// Run the scheduler until the returned future is dropped, which aborts
+    /// the cron runs it started.
+    pub async fn start_cron_scheduler(self: Arc<Self>) {
         debug!("Starting cron scheduler");
+        let mut runs = CronRuns::new(MAX_CONCURRENT_CRON_RUNS);
 
         loop {
             time::sleep(Self::duration_until_next_minute(Utc::now())).await;
-
-            let now = Utc::now();
-
-            // Use a block to ensure db connection is dropped after use
-            let crons_list = match Self::due_crons_query(now).all(self.db.as_ref()).await {
-                Ok(crons_list) => crons_list,
-                Err(e) => {
-                    error!("Failed to fetch due crons: {}", e);
-                    continue;
-                }
-            };
-
-            if crons_list.is_empty() {
-                continue;
-            }
-
-            debug!("Processing {} due cron(s)", crons_list.len());
-
-            // Process crons in chunks to limit concurrency
-            for chunk in crons_list.chunks(10) {
-                let futures: Vec<_> = chunk
-                    .iter()
-                    .map(|cron| self.process_cron(cron, now))
-                    .collect();
-
-                let results = futures::future::join_all(futures).await;
-                for result in results {
-                    if let Err(e) = result {
-                        error!("Error processing cron: {}", e);
-                    }
-                }
-            }
+            self.run_due_crons(&mut runs, Utc::now()).await;
         }
     }
 
+    /// Start every cron due at `now` in its own task and return without
+    /// waiting for them, so the next sweep starts on time however long an
+    /// endpoint takes to answer (#2450).
+    ///
+    /// A cron is never processed twice at once. An occurrence that comes due
+    /// while the previous one is still running is skipped and recorded as
+    /// such: the `forbid` concurrency policy every `http` cron is stored
+    /// with. An occurrence still waiting for a slot is not skipped: it runs
+    /// once a slot frees up. Each run records its own result, as before.
+    async fn run_due_crons(self: &Arc<Self>, runs: &mut CronRuns, now: DateTime<Utc>) {
+        runs.begin_sweep();
+        // Before any claim, and whether or not the cron is due now: a row
+        // left `running` skips the cron's next occurrence on every server.
+        self.flush_pending_completions(None).await;
+
+        let crons_list = match Self::due_crons_query(now).all(self.db.as_ref()).await {
+            Ok(crons_list) => crons_list,
+            Err(e) => {
+                error!("Failed to fetch due crons: {}", e);
+                return;
+            }
+        };
+        // Reaped after the read, not before it: a run that ended while the
+        // due crons were read is then not counted as still running.
+        runs.reap();
+
+        if crons_list.is_empty() {
+            return;
+        }
+
+        debug!(
+            due = crons_list.len(),
+            in_flight = runs.in_flight.len(),
+            "Processing due cron(s)"
+        );
+
+        for cron in crons_list {
+            match runs.admit(cron.id, cron.next_run) {
+                Admission::Start => {}
+                Admission::AlreadyHeld => {
+                    debug!(
+                        cron_id = cron.id,
+                        "Cron's due occurrence is already waiting for a slot or running"
+                    );
+                    continue;
+                }
+                Admission::Rescheduled => {
+                    debug!(
+                        cron_id = cron.id,
+                        "Cron was rescheduled while its run waits for a slot; nothing is skipped"
+                    );
+                    continue;
+                }
+                Admission::JustRan => {
+                    debug!(
+                        cron_id = cron.id,
+                        "Cron's due occurrence ran while the due crons were read"
+                    );
+                    continue;
+                }
+                Admission::Overlaps if !Self::overlap_is_skipped(&cron) => {
+                    // Its policy allows runs to overlap, or replaces the
+                    // running one: that is the dispatcher's decision, not
+                    // this one. The occurrence stays due and is dispatched
+                    // by the first sweep after this dispatch has finished.
+                    debug!(
+                        cron_id = cron.id,
+                        concurrency_policy = %cron.concurrency_policy,
+                        "Cron's next occurrence waits for its previous dispatch to finish"
+                    );
+                    continue;
+                }
+                Admission::Overlaps => {
+                    if let Err(e) = self.skip_in_flight(&cron, now).await {
+                        error!(
+                            cron_id = cron.id,
+                            project_id = cron.project_id,
+                            "Failed to record the skipped occurrence of a cron whose previous \
+                             run is still in progress: {e}"
+                        );
+                    }
+                    continue;
+                }
+            }
+
+            let cron_id = cron.id;
+            let due_at = cron.next_run;
+            let service: Arc<Self> = Arc::clone(self);
+            let permits = Arc::clone(&runs.permits);
+            let started = Arc::new(AtomicBool::new(false));
+            let started_in_task = Arc::clone(&started);
+            let handle = runs.tasks.spawn(service.run_when_a_slot_is_free(
+                cron,
+                now,
+                permits,
+                started_in_task,
+            ));
+            runs.hold(handle.id(), cron_id, due_at, started);
+        }
+    }
+
+    /// The task of one cron run: wait for a slot, read the cron again, and
+    /// run whatever of it is due then.
+    ///
+    /// `started` is set only once the run has claimed its occurrence (moved
+    /// `next_run` past it), never while it waits or reads the cron. Until
+    /// then a sweep treats a later due time as a reschedule, which skips
+    /// nothing: were it set earlier, a sweep landing between the slot and
+    /// the read would record the rescheduled occurrence as skipped and move
+    /// `next_run` on, and the read would then find nothing due, losing that
+    /// occurrence.
+    ///
+    /// The run's clock is the time it has its slot and has read the cron
+    /// again (or the sweep's, if later), so a run that waited past its
+    /// starting deadline is recorded as having missed it rather than
+    /// started late.
+    async fn run_when_a_slot_is_free(
+        self: Arc<Self>,
+        cron: crons::Model,
+        swept_at: DateTime<Utc>,
+        permits: Arc<Semaphore>,
+        started: Arc<AtomicBool>,
+    ) {
+        // The semaphore is never closed, so this only waits.
+        let Ok(_permit) = permits.acquire_owned().await else {
+            return;
+        };
+        // The wait for a slot can be long: run what the cron is now, and
+        // nothing if it was removed meanwhile.
+        let cron = match crons::Entity::find_by_id(cron.id)
+            .one(self.db.as_ref())
+            .await
+        {
+            Ok(Some(current)) if current.deleted_at.is_none() => current,
+            Ok(_) => {
+                debug!(
+                    cron_id = cron.id,
+                    "Cron was removed while its run waited for a slot; not running it"
+                );
+                return;
+            }
+            Err(e) => {
+                error!(
+                    cron_id = cron.id,
+                    project_id = cron.project_id,
+                    "Failed to read cron {} again once a slot was free; the next \
+                     sweep retries it: {e}",
+                    cron.id
+                );
+                return;
+            }
+        };
+        // Read after the cron, not before: reading it can wait on the
+        // database, and a run that could only start past its starting
+        // deadline must be recorded as having missed it.
+        let now = swept_at.max(Utc::now());
+        if let Err(e) = self.run_cron(&cron, now, Some(&started)).await {
+            error!(
+                cron_id = cron.id,
+                project_id = cron.project_id,
+                environment_id = cron.environment_id,
+                "Error processing cron: {e}"
+            );
+        }
+    }
+
+    /// Whether an occurrence of `cron` that comes due while its previous run
+    /// is still going is skipped: always for an `http` cron (stored with the
+    /// `forbid` policy), and for a `job` or `workflow` cron whose policy is
+    /// `forbid`. Under `allow` or `replace` the dispatcher decides.
+    fn overlap_is_skipped(cron: &crons::Model) -> bool {
+        cron.mode == crons::MODE_HTTP
+            || CronConcurrencyPolicy::from_stored(&cron.concurrency_policy)
+                == CronConcurrencyPolicy::Forbid
+    }
+
+    /// `cron` came due while its previous run is still in progress: advance
+    /// its due time past `now` and record this occurrence as skipped, with
+    /// why, so the gap is visible in its history instead of silent.
+    ///
+    /// Both writes commit together, and the due time moves on only from the
+    /// occurrence that was read: if recording the skip fails, the occurrence
+    /// stays due and the next sweep tries again.
+    async fn skip_in_flight(
+        &self,
+        cron: &crons::Model,
+        now: DateTime<Utc>,
+    ) -> Result<(), CronServiceError> {
+        let Some(due_at) = cron.next_run else {
+            // Never seeded: nothing is due. It is seeded once it is free.
+            return Ok(());
+        };
+        let normalized = Self::normalize_schedule(&cron.schedule);
+        let schedule =
+            Schedule::from_str(&normalized).map_err(|e| CronServiceError::InvalidSchedule {
+                schedule: cron.schedule.clone(),
+                message: e.to_string(),
+            })?;
+        // The next occurrence after the skipped one, not after now: an
+        // occurrence in between is still due, and the next sweep records it
+        // too rather than losing it from the history.
+        let upcoming = schedule.after(&due_at).next();
+        let message = format!(
+            "ConcurrencyForbidden: the run due at {} was skipped because the previous run \
+             of cron {} has not finished (an HTTP cron waits up to {}s for its endpoint \
+             to answer)",
+            due_at.to_rfc3339(),
+            cron.id,
+            CRON_REQUEST_TIMEOUT.as_secs()
+        );
+
+        let txn = self.db.begin().await?;
+        let advanced = crons::Entity::update_many()
+            .col_expr(
+                crons::Column::NextRun,
+                Expr::value(upcoming.unwrap_or_else(Self::retired_sentinel)),
+            )
+            .filter(crons::Column::Id.eq(cron.id))
+            .filter(crons::Column::NextRun.eq(due_at))
+            // The policy that decided this skip is the one read: a redeploy
+            // that changed or removed the cron since decides anew.
+            .filter(crons::Column::UpdatedAt.eq(cron.updated_at))
+            .filter(crons::Column::DeletedAt.is_null())
+            .exec(&txn)
+            .await?;
+        if advanced.rows_affected == 0 {
+            // The row changed since it was read (a redeploy rescheduled,
+            // reconfigured or removed it): this skip no longer applies.
+            return Ok(());
+        }
+        Self::job_outcome(cron, now, cron_executions::STATE_SKIPPED, message)
+            .insert(&txn)
+            .await?;
+        txn.commit().await?;
+
+        if upcoming.is_none() {
+            info!(
+                cron_id = cron.id,
+                schedule = %cron.schedule,
+                "Cron schedule has no further occurrences; retiring it (redeploy with a live schedule to resume)"
+            );
+        }
+        warn!(
+            cron_id = cron.id,
+            project_id = cron.project_id,
+            environment_id = cron.environment_id,
+            due_at = %due_at.to_rfc3339(),
+            "Cron occurrence skipped: its previous run is still in progress"
+        );
+        Ok(())
+    }
+
+    /// [`Self::run_cron`] outside the scheduler, with no run to mark.
+    #[cfg(test)]
     async fn process_cron(
         &self,
         cron: &crons::Model,
         now: DateTime<Utc>,
     ) -> Result<(), CronServiceError> {
+        self.run_cron(cron, now, None).await
+    }
+
+    /// Run `cron`'s due occurrence, if any, setting `claimed` once
+    /// `next_run` has moved past it: the point from which it runs and a
+    /// sweep may count it as running.
+    async fn run_cron(
+        &self,
+        cron: &crons::Model,
+        now: DateTime<Utc>,
+        claimed: Option<&AtomicBool>,
+    ) -> Result<(), CronServiceError> {
+        let claim = || {
+            if let Some(claimed) = claimed {
+                claimed.store(true, Ordering::Release);
+            }
+        };
         // Skip if cron is deleted
         if cron.deleted_at.is_some() {
             return Ok(());
@@ -724,15 +1387,13 @@ impl DatabaseCronConfigService {
                 message: e.to_string(),
             })?;
 
-        // Whether there is any occurrence left *after* now. Deliberately not
-        // an early return: a cron whose `next_run` is already due but whose
-        // expression has no further occurrence (a 7-field expression with a
-        // fixed year, say) still owes exactly one final run. Returning here —
-        // as this did — skipped that run entirely, persisted nothing, and left
-        // the row due forever so the scheduler re-selected it every minute.
-        let upcoming = schedule.upcoming(Utc).next();
-
+        // A cron whose `next_run` is already due but whose expression has no
+        // further occurrence (a 7-field expression with a fixed year, say)
+        // still owes exactly one final run, so having no occurrence left is
+        // not an early return: returning here, as this once did, skipped
+        // that run, persisted nothing and left the row due forever.
         let Some(due_at) = cron.next_run else {
+            let upcoming = schedule.upcoming(Utc).next();
             // Never scheduled before (a new cron, or a row predating
             // `next_run` being maintained). Seed the due time so it stops
             // being re-selected on every sweep, and let it fire at its next
@@ -750,52 +1411,66 @@ impl DatabaseCronConfigService {
         let should_run = due_at <= now;
 
         if should_run {
-            if cron.mode == crons::MODE_WORKFLOW {
-                // Only the scheduler holding this exact due occurrence may
-                // dispatch it. A concurrent scheduler or a reconfiguration
-                // must not repeat `replace` against newer workflow runs.
-                let claimed = crons::Entity::update_many()
-                    .col_expr(
-                        crons::Column::NextRun,
-                        Expr::value(upcoming.unwrap_or_else(Self::retired_sentinel)),
-                    )
-                    .filter(crons::Column::Id.eq(cron.id))
-                    .filter(crons::Column::NextRun.eq(due_at))
-                    .filter(crons::Column::UpdatedAt.eq(cron.updated_at))
-                    .filter(crons::Column::DeletedAt.is_null())
-                    .exec(self.db.as_ref())
-                    .await?;
-                if claimed.rows_affected == 0 {
-                    return Ok(());
-                }
-                return super::cron_workflows::dispatch_workflow(
-                    self.db.as_ref(),
-                    self.workflows.get(),
-                    cron,
-                    due_at,
-                    now,
-                )
-                .await
-                .map_err(CronServiceError::from);
+            // Advance the due time *before* executing, and only from the
+            // occurrence that was read. A failed execution returns early
+            // below, and leaving `next_run` in the past would then replay
+            // the same minute on every sweep. Only the scheduler that moves
+            // it runs the occurrence: another Temps server sharing this
+            // database may have run it or recorded it as skipped, or a
+            // redeploy may have changed the cron, since it was read.
+            // A run that waited into its next occurrence must not discard
+            // that one while it can still start in time: the claim takes it
+            // too, and it is started below ([`after_due`]).
+            if cron.mode == crons::MODE_HTTP {
+                self.flush_pending_completions(Some(cron.id)).await;
+            }
+            let (claimed_at, http_call, catch_up) =
+                match self.claim_occurrence(cron, due_at, &schedule, now).await? {
+                    Claim::Claimed {
+                        at,
+                        http_call,
+                        catch_up,
+                    } => (at, http_call, catch_up),
+                    Claim::StillCalling => {
+                        claim();
+                        return Ok(());
+                    }
+                    Claim::Elsewhere => {
+                        debug!(
+                            cron_id = cron.id,
+                            "Cron occurrence was claimed, skipped or rescheduled elsewhere; not \
+                             running it"
+                        );
+                        return Ok(());
+                    }
+                };
+            claim();
+            // The claim may have waited on the row's lock: the starting
+            // deadline and the record count from when it was taken.
+            let now = now.max(claimed_at);
+
+            // A `workflow` or `job` cron is dispatched by its policy; after
+            // its due occurrence, the one the claim caught up, if any.
+            if cron.mode == crons::MODE_WORKFLOW || cron.mode == crons::MODE_JOB {
+                let dispatched = self.dispatch_occurrence(cron, due_at, now).await;
+                let Some(catch_up) = catch_up else {
+                    return dispatched;
+                };
+                info!(
+                    cron_id = cron.id,
+                    project_id = cron.project_id,
+                    due_at = %due_at.to_rfc3339(),
+                    catch_up = %catch_up.to_rfc3339(),
+                    "Cron's run started late; starting the occurrence that came meanwhile and \
+                     can still start within its starting deadline"
+                );
+                let caught_up = self
+                    .dispatch_occurrence(cron, catch_up, now.max(Utc::now()))
+                    .await;
+                return dispatched.and(caught_up);
             }
 
-            // Advance the due time *before* executing. A failed execution
-            // returns early below, and leaving `next_run` in the past would
-            // then replay the same minute on every sweep.
-            match upcoming {
-                Some(upcoming) => self.persist_next_run(cron.id, upcoming).await?,
-                // This is the final run. Park the row on the terminal
-                // sentinel *before* executing, for the same reason: a failure
-                // below must not replay it every minute forever.
-                None => self.retire_cron(cron).await?,
-            }
-
-            // A `job` cron runs on the workload plane; everything below is
-            // the `http` path, unchanged.
-            if cron.mode == crons::MODE_JOB {
-                return self.dispatch_job(cron, due_at, now).await;
-            }
-
+            // Everything below is the `http` path, which catches nothing up.
             // Execute the cron. The address is resolved once, so the URL that
             // is recorded is the URL that was called. A cron with no replica
             // to call is recorded and alarmed like any failed run, with why.
@@ -814,7 +1489,25 @@ impl DatabaseCronConfigService {
                     }
                 },
                 Err(CronServiceError::DatabaseError(e)) => {
-                    return Err(CronServiceError::DatabaseError(e))
+                    // Not left `running`, which would skip the cron's next
+                    // occurrences until it went stale.
+                    // Kept and written again by the next sweep if the
+                    // database fails here too.
+                    if let Some(call) = http_call {
+                        let not_made = cron_executions::ActiveModel {
+                            id: sea_orm::ActiveValue::Unchanged(call),
+                            state: Set(Some(cron_executions::STATE_FAILED.to_string())),
+                            finished_at: Set(Some(Utc::now())),
+                            status_code: Set(500),
+                            error_message: Set(Some(format!(
+                                "DatabaseError: could not resolve the deployment to call: {e}"
+                            ))),
+                            ..Default::default()
+                        };
+                        // Logged, and kept, by `record_completion`.
+                        let _ = self.record_completion(cron, call, not_made, now).await;
+                    }
+                    return Err(CronServiceError::DatabaseError(e));
                 }
                 Err(unresolved) => {
                     warn!(
@@ -861,7 +1554,22 @@ impl DatabaseCronConfigService {
                 ..Default::default()
             };
 
-            new_execution.insert(self.db.as_ref()).await?;
+            // A failure to record it does not return early: a failed call
+            // still raises its alarm below, and is reported after it.
+            let recorded = match http_call {
+                // The row the claim recorded as running, now answered.
+                Some(call) => {
+                    let mut answered = new_execution;
+                    answered.id = sea_orm::ActiveValue::Unchanged(call);
+                    answered.state = Set(None);
+                    self.record_completion(cron, call, answered, now).await
+                }
+                None => new_execution
+                    .insert(self.db.as_ref())
+                    .await
+                    .map(|_| ())
+                    .map_err(CronServiceError::from),
+            };
 
             // A failed invocation raises an alarm, which delivers through the
             // configured notification routes, and is also published on the
@@ -879,33 +1587,16 @@ impl DatabaseCronConfigService {
                 };
 
                 if let Some(alarm_service) = self.alarm_service.get() {
-                    let alarm_service = Arc::clone(alarm_service);
-                    let request = Self::failure_alarm(cron, &e, &url, last_successful_run);
-                    let (cron_id, project_id) = (cron.id, cron.project_id);
-                    // Delivery waits on notification providers; the scheduler
-                    // must not, or one stalled provider would hold up every
-                    // later cron.
-                    tokio::spawn(async move {
-                        match time::timeout(
-                            ALARM_DELIVERY_TIMEOUT,
-                            alarm_service.fire_alarm(request),
-                        )
-                        .await
-                        {
-                            Ok(Ok(_)) => {}
-                            Ok(Err(alarm_err)) => error!(
-                                "Failed to raise alarm for failed cron {} in project {}: {}",
-                                cron_id, project_id, alarm_err
-                            ),
-                            Err(_) => error!(
-                                "Raising the alarm for failed cron {} in project {} did not \
-                                 finish within {}s; notification delivery may be stalled",
-                                cron_id,
-                                project_id,
-                                ALARM_DELIVERY_TIMEOUT.as_secs()
-                            ),
-                        }
-                    });
+                    // Kept with the call, and raised again by the next
+                    // sweep, if the database fails while it is stored.
+                    pending_completions::spawn_alarm(
+                        Arc::clone(alarm_service),
+                        Arc::clone(&self.pending),
+                        Self::failure_alarm(cron, &e, &url, last_successful_run),
+                        cron.id,
+                        http_call,
+                        now,
+                    );
                 } else {
                     warn!(
                         "Cron {} in project {} failed but no alarm service is wired; \
@@ -935,11 +1626,41 @@ impl DatabaseCronConfigService {
                         cron.id, queue_err
                     );
                 }
+                if let Err(record_err) = recorded {
+                    error!(
+                        cron_id = cron.id,
+                        "Cron {} failed and its result could not be recorded: {record_err}",
+                        cron.id
+                    );
+                }
                 return Err(e);
             }
+            recorded?;
         }
 
         Ok(())
+    }
+
+    /// Dispatch the claimed occurrence of `workflow` or `job` cron `cron`
+    /// due at `due_at`, at `now`.
+    async fn dispatch_occurrence(
+        &self,
+        cron: &crons::Model,
+        due_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), CronServiceError> {
+        if cron.mode == crons::MODE_WORKFLOW {
+            return super::cron_workflows::dispatch_workflow(
+                self.db.as_ref(),
+                self.workflows.get(),
+                cron,
+                due_at,
+                now,
+            )
+            .await
+            .map_err(CronServiceError::from);
+        }
+        self.dispatch_job(cron, due_at, now).await
     }
 
     /// Dispatch the run of `job` cron `cron` due at `due_at` to the
@@ -1132,7 +1853,8 @@ impl DatabaseCronConfigService {
         })
     }
 
-    /// Record a `job` cron occurrence that did not become a run.
+    /// Record a cron occurrence that did not become a run: a `job` cron's,
+    /// or one of any mode skipped because its previous run had not finished.
     async fn record_job_outcome(
         &self,
         cron: &crons::Model,
@@ -1140,6 +1862,20 @@ impl DatabaseCronConfigService {
         state: &'static str,
         message: String,
     ) -> Result<(), CronServiceError> {
+        Self::job_outcome(cron, now, state, message)
+            .insert(self.db.as_ref())
+            .await?;
+        Ok(())
+    }
+
+    /// The execution row recording a run that did not call anything: skipped,
+    /// or failed before it could start.
+    fn job_outcome(
+        cron: &crons::Model,
+        now: DateTime<Utc>,
+        state: &'static str,
+        message: String,
+    ) -> cron_executions::ActiveModel {
         let status_code = if state == cron_executions::STATE_SKIPPED {
             0
         } else {
@@ -1157,9 +1893,6 @@ impl DatabaseCronConfigService {
             finished_at: Set(Some(now)),
             ..Default::default()
         }
-        .insert(self.db.as_ref())
-        .await?;
-        Ok(())
     }
 
     /// Status code stored for a failed invocation: the endpoint's own status
@@ -1527,11 +2260,83 @@ fn request_failure(error: &reqwest::Error) -> String {
     described
 }
 
+/// What claiming the occurrence due at `due_at`, at `clock`, also decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AfterDue {
+    /// An occurrence after `due_at` that has already come by `clock` but
+    /// can still start within its starting deadline. The claim takes it
+    /// with the due one and the same run starts it straight after, since
+    /// the next sweep would already find it past its deadline.
+    pub(crate) catch_up: Option<UtcDateTime>,
+    /// What `next_run` becomes: always after `clock`, so a claim never
+    /// publishes an occurrence that is already due. `None`: the schedule
+    /// has nothing left and the cron is retired.
+    pub(crate) next_run: Option<UtcDateTime>,
+}
+
+/// The occurrences that follow the one due at `due_at` once it is claimed
+/// at `clock`.
+///
+/// Without a starting deadline a late run starts anyway, and the schedule
+/// resumes at the first occurrence after `clock`. With one, the next run is
+/// the earliest occurrence after `due_at` whose deadline has not passed at
+/// `clock`. When that occurrence has already come it is caught up
+/// ([`AfterDue::catch_up`]) by the run that claims `due_at`, and `next_run`
+/// moves to the first occurrence after `clock`: at most one occurrence is
+/// caught up per claim, so a backlog converges instead of each occurrence
+/// being published already late and missing its deadline at the next sweep.
+/// A schedule whose final occurrence is still within its deadline is
+/// retired only together with that occurrence's catch-up, never instead of
+/// it.
+pub(crate) fn after_due(
+    schedule: &Schedule,
+    due_at: DateTime<Utc>,
+    clock: DateTime<Utc>,
+    starting_deadline_seconds: Option<i32>,
+) -> AfterDue {
+    let following = schedule.after(&clock).next();
+    let Some(deadline) = starting_deadline_seconds else {
+        return AfterDue {
+            catch_up: None,
+            next_run: following,
+        };
+    };
+    let deadline = chrono::Duration::seconds(i64::from(deadline.max(0)));
+    // Occurrences before `clock - deadline` have missed their deadline;
+    // start just before that, so a long-idle schedule is not walked from
+    // `due_at` one occurrence at a time.
+    let from = due_at.max(clock - deadline - chrono::Duration::seconds(1));
+    let earliest = schedule
+        .after(&from)
+        .take_while(|at| *at <= clock)
+        .find(|at| clock - *at <= deadline);
+    AfterDue {
+        catch_up: earliest,
+        next_run: following,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    mod concurrency;
     mod deployed_secret;
+
+    /// A migrated test database, or `None` (with the reason printed) when no
+    /// container runtime is available. Any other setup failure fails the test.
+    async fn database_or_skip() -> Option<TestDatabase> {
+        match TestDatabase::with_migrations().await {
+            Ok(db) => Some(db),
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker unavailable; skipping: {error}");
+                None
+            }
+            Err(error) => panic!("failed to prepare test database: {error}"),
+        }
+    }
 
     fn replica_row(
         node_id: Option<i32>,
@@ -3151,6 +3956,185 @@ mod tests {
         );
         // The alarm row is still recorded even though delivery never finishes.
         assert_eq!(wait_for_cron_alarms(db.as_ref(), project.id).await.len(), 1);
+    }
+
+    /// Answer `200` at once, except to `/slow`, which is read and then never
+    /// answered, as an endpoint stuck on a long job would. Counts the answered
+    /// requests.
+    async fn fast_and_hanging_endpoint() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test endpoint");
+        let port = listener.local_addr().expect("local addr").port();
+        let answered = Arc::new(AtomicUsize::new(0));
+        let counter = answered.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 2048];
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    if buffer[..read].starts_with(b"GET /slow ") {
+                        // Hold the connection open without answering.
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                        return;
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        (port, answered)
+    }
+
+    /// Wait (bounded) until `cron_id`'s run has ended and been reaped.
+    async fn wait_until_reaped(runs: &mut CronRuns, cron_id: i32) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            runs.reap();
+            if !runs.in_flight.contains_key(&cron_id) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "cron {cron_id} did not finish within 10s"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Wait (bounded) until the run holding `cron_id` has claimed its
+    /// occurrence: from then on, a sweep counts it as running.
+    async fn wait_until_claimed(runs: &CronRuns, cron_id: i32) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !runs
+            .in_flight
+            .get(&cron_id)
+            .is_some_and(|held| held.started.load(std::sync::atomic::Ordering::Acquire))
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "cron {cron_id} did not claim its occurrence within 10s"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// #2450: one cron whose endpoint does not answer must not hold up the
+    /// scheduler. The other due cron runs on time every minute, and the slow
+    /// one's own next occurrence is skipped (forbid), and recorded as such,
+    /// while its first call is still waiting.
+    #[tokio::test]
+    async fn a_slow_http_cron_does_not_delay_the_other_due_crons() {
+        use std::sync::atomic::Ordering;
+        let Some(test_db) = database_or_skip().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (port, answered) = fast_and_hanging_endpoint().await;
+        let (project, environment, fast) = cron_fixture_on_port(&db, port).await;
+        crons::Entity::update_many()
+            .col_expr(crons::Column::Schedule, Expr::value("* * * * *"))
+            .filter(crons::Column::Id.eq(fast.id))
+            .exec(db.as_ref())
+            .await
+            .expect("every-minute schedule");
+        let slow = crons::ActiveModel {
+            project_id: Set(project.id),
+            environment_id: Set(environment.id),
+            path: Set("/slow".to_string()),
+            schedule: Set("* * * * *".to_string()),
+            next_run: Set(Some(Utc::now() - chrono::Duration::minutes(1))),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("slow cron insert");
+
+        let service = Arc::new(cron_service(&db));
+        let mut runs = CronRuns::new(MAX_CONCURRENT_CRON_RUNS);
+
+        // This minute: both are due. The sweep starts them and returns
+        // without waiting for `/slow` to answer.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            service.run_due_crons(&mut runs, Utc::now()),
+        )
+        .await
+        .expect("the scheduler must not wait for a cron's endpoint to answer");
+        wait_until_reaped(&mut runs, fast.id).await;
+        let fast_runs = executions_of(db.as_ref(), fast.id).await;
+        assert_eq!(fast_runs.len(), 1, "{fast_runs:?}");
+        assert_eq!(fast_runs[0].status_code, 200);
+        assert!(
+            runs.in_flight.contains_key(&slow.id),
+            "/slow is still waiting"
+        );
+        // Until `/slow` has claimed its occurrence, a sweep reads that same
+        // occurrence and leaves it to the waiting run: the skip below needs
+        // the call to be under way, not merely spawned.
+        wait_until_claimed(&runs, slow.id).await;
+        let calling = executions_of(db.as_ref(), slow.id).await;
+        assert!(
+            calling.len() == 1
+                && calling[0].state.as_deref() == Some(cron_executions::STATE_RUNNING),
+            "the call under way is recorded as running, nothing else: {calling:?}"
+        );
+
+        // The next minutes: the fast cron runs again on time; the slow one is
+        // still in flight, so its occurrence is skipped and recorded, not
+        // started a second time.
+        let later = Utc::now() + chrono::Duration::minutes(2);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            service.run_due_crons(&mut runs, later),
+        )
+        .await
+        .expect("the scheduler must not wait for a cron's endpoint to answer");
+        wait_until_reaped(&mut runs, fast.id).await;
+        let fast_runs = executions_of(db.as_ref(), fast.id).await;
+        assert_eq!(fast_runs.len(), 2, "{fast_runs:?}");
+        assert_eq!(answered.load(Ordering::SeqCst), 2);
+
+        let slow_runs: Vec<_> = executions_of(db.as_ref(), slow.id)
+            .await
+            .into_iter()
+            .filter(|row| row.state.as_deref() != Some(cron_executions::STATE_RUNNING))
+            .collect();
+        assert_eq!(slow_runs.len(), 1, "{slow_runs:?}");
+        assert_eq!(
+            slow_runs[0].state.as_deref(),
+            Some(cron_executions::STATE_SKIPPED)
+        );
+        assert!(
+            slow_runs[0]
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("ConcurrencyForbidden")),
+            "{slow_runs:?}"
+        );
+        let slow_row = crons::Entity::find_by_id(slow.id)
+            .one(db.as_ref())
+            .await
+            .expect("slow cron lookup")
+            .expect("slow cron row");
+        assert!(
+            slow_row.next_run.is_some_and(|next| next > Utc::now()),
+            "a skipped occurrence advances the due time: {:?}",
+            slow_row.next_run
+        );
+        assert!(runs.in_flight.contains_key(&slow.id), "only one /slow call");
+
+        // Dropping the runs aborts the call that is still waiting.
+        drop(runs);
     }
 
     #[tokio::test]
