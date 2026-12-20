@@ -539,7 +539,10 @@ function JoinTokenSection() {
           onRetry={() => void refetchStatus()}
           retrying={statusFetching}
         />
-        <WorkerJoinGuide token={null} />
+        <WorkerJoinGuide
+          token={null}
+          sharedTokenRefused={!sharedTokenAccepted}
+        />
       </div>
     )
   }
@@ -560,7 +563,10 @@ function JoinTokenSection() {
           </AlertDescription>
         </Alert>
 
-        <WorkerJoinGuide token={generatedToken} />
+        <WorkerJoinGuide
+          token={generatedToken}
+          sharedTokenRefused={!sharedTokenAccepted}
+        />
 
         <div className="flex items-center gap-2">
           <Button
@@ -595,19 +601,16 @@ function JoinTokenSection() {
           </span>
         </div>
 
-        {sharedTokenAccepted ? (
-          <WorkerJoinGuide token={null} />
-        ) : (
-          <Alert>
-            <Shield className="h-4 w-4" />
-            <AlertTitle>The shared join token is no longer accepted</AlertTitle>
-            <AlertDescription>
-              A node that presents it is refused at registration. Add a node
-              with an enrollment token instead: each one is for a single node
-              and expires.
-            </AlertDescription>
-          </Alert>
+        {sharedTokenAccepted ? null : (
+          <p className="text-sm text-muted-foreground">
+            The shared join token is no longer accepted at registration, so the
+            join commands below carry a single-use enrollment token instead.
+          </p>
         )}
+        <WorkerJoinGuide
+          token={null}
+          sharedTokenRefused={!sharedTokenAccepted}
+        />
 
         <div className="flex items-center gap-2">
           <Button
@@ -670,6 +673,7 @@ function JoinTokenSection() {
           onGenerate: () => void handleGenerate(),
           generating: generateToken.isPending,
         }}
+        sharedTokenRefused={!sharedTokenAccepted}
       />
     </div>
   )

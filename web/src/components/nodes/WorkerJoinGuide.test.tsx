@@ -38,7 +38,10 @@ const pairing = {
   created_at: '2026-11-06T08:00:00Z',
 }
 
-function setup({ version = RELEASE }: { version?: string } = {}) {
+function setup({
+  version = RELEASE,
+  sharedTokenRefused = false,
+}: { version?: string; sharedTokenRefused?: boolean } = {}) {
   const api = mockApi({
     'GET /nodes/wireguard': () =>
       jsonResponse({
@@ -63,6 +66,15 @@ function setup({ version = RELEASE }: { version?: string } = {}) {
       jsonResponse({ pairing, join_command: PAIRING_COMMAND }, 201),
     'GET /settings/update': () =>
       jsonResponse({ current_version: version, phase: 'idle' }),
+    'POST /settings/enrollment-tokens': () =>
+      jsonResponse(
+        {
+          id: 9,
+          token: 'tenroll_once',
+          expires_at: '2099-01-01T00:00:00Z',
+        },
+        201
+      ),
   })
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -70,7 +82,10 @@ function setup({ version = RELEASE }: { version?: string } = {}) {
   render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
-        <WorkerJoinGuide token="tk_join" />
+        <WorkerJoinGuide
+          token="tk_join"
+          sharedTokenRefused={sharedTokenRefused}
+        />
       </MemoryRouter>
     </QueryClientProvider>
   )
@@ -119,4 +134,29 @@ test('an unreadable server version says the install is not pinned', async () => 
       "This server's release could not be read"
     )
   )
+})
+
+test('with the shared token refused, every way in stays and joins carry an enrollment token', async () => {
+  const { api } = setup({ sharedTokenRefused: true })
+  // Pairing, SSH and the pending pairings do not use the shared token.
+  expect(await screen.findByLabelText('Worker public IP')).toBeTruthy()
+  expect(screen.getByRole('button', { name: /Add it over SSH/ })).toBeTruthy()
+
+  const privateTab = screen.getByRole('tab', { name: /Same private network/ })
+  fireEvent.mouseDown(privateTab)
+  fireEvent.click(privateTab)
+  fireEvent.click(
+    await screen.findByRole('button', { name: /Create join command/ })
+  )
+  await waitFor(() => {
+    expect(document.body.textContent).toContain(
+      'temps join http://localhost:8080 tenroll_once --private-address'
+    )
+  })
+  expect(document.body.textContent).not.toContain('tk_join')
+  const minted = api.calls.find(
+    (call) =>
+      call.method === 'POST' && call.path === '/settings/enrollment-tokens'
+  )
+  expect(minted).toBeTruthy()
 })
