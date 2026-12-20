@@ -103,6 +103,38 @@ test('saving drops the inactive exception so the server does not refuse it', asy
   ])
 })
 
+test('completing a legacy migration drops the inactive exception too', async () => {
+  const { sent } = renderWith({
+    checks,
+    policy: { disabled_checks: ['privileged', 'gpu'] },
+    can_edit: true,
+    legacy_migration_pending: true,
+    host_pinned_checks: ['privileged'],
+    inactive_exceptions: ['privileged'],
+    host_policy_notice: 'Pinned by the host policy on control-plane.',
+  })
+
+  fireEvent.click(
+    await screen.findByRole('checkbox', {
+      name: /I have reviewed the exceptions/,
+    })
+  )
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Complete legacy migration' })
+  )
+  for (let i = 0; i < 20 && sent.length === 0; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  expect(sent).toEqual([
+    {
+      policy: { disabled_checks: ['gpu'] },
+      expected_policy: { disabled_checks: ['privileged', 'gpu'] },
+      acknowledge_risks: false,
+      acknowledge_legacy_migration: true,
+    },
+  ])
+})
+
 test('without a host policy every check is the project’s to decide', async () => {
   renderWith({
     checks,

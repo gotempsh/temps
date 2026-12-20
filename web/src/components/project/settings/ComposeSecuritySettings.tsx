@@ -298,7 +298,9 @@ export function ComposeSecuritySettings({
                     mutation.mutate({
                       path: { id: projectId },
                       body: {
-                        policy: query.data.policy,
+                        // Inactive exceptions are dropped: the server refuses
+                        // to store one for a check the host policy pins.
+                        policy: { disabled_checks: effective },
                         expected_policy: query.data.policy,
                         acknowledge_risks: false,
                         acknowledge_legacy_migration: true,
