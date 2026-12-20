@@ -11,14 +11,13 @@
 //! spend a second slot, and must not be refused for a visitor the first one
 //! was admitted to create.
 
+use dashmap::DashMap;
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
 use std::future::Future;
 use std::hash::BuildHasher;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
 
 /// Cap on new `visitor` rows created per project per minute via a lookup
 /// miss. Before ADR-040, `visitor_id` only ever came from a server-issued
@@ -38,19 +37,21 @@ const WINDOW: Duration = Duration::from_secs(60);
 type RefusalHook = Arc<dyn Fn(i32) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// Per project, the visitor ids admitted within the window: when, and a
-/// hash of the id.
-type Admissions = HashMap<i32, Vec<(Instant, u64)>>;
+/// hash of the id. Sharded, so projects on different shards never wait on
+/// each other, and no lock is held across an await.
+type Admissions = DashMap<i32, Vec<(Instant, u64)>>;
 
 /// The shared budget behind [`MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE`].
 /// Cloning shares the budget: every clone counts against the same window.
 ///
 /// Memory: per project, at most `MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE`
 /// admissions (an instant and a 64-bit hash of the visitor id), since an
-/// admission is only recorded while the window has room. The lock is taken
-/// only on a visitor lookup miss, never per request.
+/// admission is only recorded while the window has room. Consulted only on
+/// a visitor lookup miss, never per request, and then only one project's
+/// shard, held for a scan of at most that many entries.
 #[derive(Clone)]
 pub struct VisitorCreationCap {
-    admissions: Arc<Mutex<Admissions>>,
+    admissions: Arc<Admissions>,
     hasher: Arc<RandomState>,
     refusal_hook: Option<RefusalHook>,
 }
@@ -85,8 +86,7 @@ impl VisitorCreationCap {
         let key = self.hasher.hash_one(visitor_id);
         let now = Instant::now();
         let allowed = {
-            let mut admissions = self.admissions.lock().await;
-            let window = admissions.entry(project_id).or_default();
+            let mut window = self.admissions.entry(project_id).or_default();
             window.retain(|(at, _)| now.duration_since(*at) < WINDOW);
             if window.iter().any(|(_, admitted)| *admitted == key) {
                 true
@@ -122,6 +122,7 @@ impl VisitorCreationCap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[tokio::test]
     async fn clones_share_one_budget_per_project() {
@@ -159,6 +160,39 @@ mod tests {
             !events.allow(1, "someone-else").await,
             "the budget is spent; the repeat did not free or take a slot"
         );
+    }
+
+    /// Callers racing on several projects at once: each project admits
+    /// exactly its budget, whichever shard it is on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_callers_admit_exactly_the_budget_per_project() {
+        let cap = VisitorCreationCap::new();
+        let mut tasks = Vec::new();
+        for project_id in 1..=4 {
+            for n in 0..MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE * 2 {
+                let cap = cap.clone();
+                tasks.push(tokio::spawn(async move {
+                    (
+                        project_id,
+                        cap.allow(project_id, &format!("visitor-{n}")).await,
+                    )
+                }));
+            }
+        }
+        let mut admitted = HashMap::new();
+        for task in tasks {
+            let (project_id, allowed) = task.await.expect("task");
+            if allowed {
+                *admitted.entry(project_id).or_insert(0) += 1;
+            }
+        }
+        for project_id in 1..=4 {
+            assert_eq!(
+                admitted.get(&project_id),
+                Some(&MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE),
+                "project {project_id}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -12914,6 +12914,7 @@ dependencies = [
  "axum",
  "chrono",
  "clickhouse",
+ "dashmap 6.2.1",
  "ipnet",
  "moka",
  "sea-orm 1.1.20",
