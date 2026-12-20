@@ -80,6 +80,7 @@ syntax may have changed.
 - [`analytics`](analytics.md)
 - [`funnels`](funnels.md)
 - [`notification-preferences`](notification-preferences.md)
+- [`security-notifications`](security-notifications.md)
 - [`skills`](skills.md)
 - [`mcp-servers`](mcp-servers.md)
 - [`mcp`](mcp.md)

@@ -117,6 +117,7 @@ Use this index or search for a top-level command heading to load only the releva
 - [`analytics`](#analytics-alias-stats) - View project analytics
 - [`funnels`](#funnels-alias-funnel) - Manage analytics funnels for projects
 - [`notification-preferences`](#notification-preferences-alias-notif-prefs) - Manage notification preferences
+- [`security-notifications`](#security-notifications-alias-security-alerts) - Notify administrators when security-relevant changes happen
 - [`skills`](#skills-alias-skill) - Manage AI skill definitions (global or project-scoped)
 - [`mcp-servers`](#mcp-servers) - Manage MCP server definitions (global or project-scoped)
 - [`mcp`](#mcp) - Configure this Temps instance as an MCP server for AI clients (Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Zed)
@@ -20666,6 +20667,38 @@ Reset notification preferences to defaults
 |------|-------------|---------|----------|
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation prompts (alias for --force) | - | No |
+
+## `security-notifications` (alias: `security-alerts`)
+
+Notify administrators when security-relevant changes happen
+
+**Subcommands:**
+
+- `show` (`get`) - List security notifications, whether each is sent and whether they can be delivered
+- `enable` - Send the given security notifications (keys from `show`)
+- `disable` - Stop sending the given security notifications (keys from `show`)
+
+### `security-notifications show` (alias: `get`)
+
+List security notifications, whether each is sent and whether they can be delivered
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `security-notifications enable`
+
+Send the given security notifications (keys from `show`)
+
+**Usage:** `security-notifications enable <keys...>`
+
+### `security-notifications disable`
+
+Stop sending the given security notifications (keys from `show`)
+
+**Usage:** `security-notifications disable <keys...>`
 
 ## `skills` (alias: `skill`)
 
