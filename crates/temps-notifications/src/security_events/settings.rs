@@ -97,6 +97,32 @@ impl SecurityNotificationSettingsService {
         Ok(effective(rule, stored.map(|row| row.enabled)))
     }
 
+    /// Whether an event of `rule` recorded at `recorded_at` is notified.
+    ///
+    /// Unlike [`Self::is_enabled`], an event recorded before the notification
+    /// was last changed is still notified when it is now off: the worker may
+    /// reach an event after an administrator turned its notification off,
+    /// and that switch must not silence what happened while it was on. A
+    /// notification turned off, on and off again after the event is treated
+    /// the same way, erring towards telling the administrators.
+    pub async fn notifies_event_recorded_at(
+        &self,
+        rule: &'static SecurityEventRule,
+        recorded_at: DateTime<Utc>,
+    ) -> Result<bool, SecurityNotificationSettingsError> {
+        if !rule.can_be_turned_off {
+            return Ok(true);
+        }
+        let stored = security_notification_settings::Entity::find_by_id(rule.key)
+            .one(self.db.as_ref())
+            .await
+            .map_err(SecurityNotificationSettingsError::database("load"))?;
+        Ok(match stored {
+            Some(row) => effective(rule, Some(row.enabled)) || row.updated_at > recorded_at,
+            None => effective(rule, None),
+        })
+    }
+
     /// Turn the named notifications on or off, all or none.
     ///
     /// Refuses an unknown key, a key listed twice and turning off a
@@ -275,6 +301,48 @@ mod tests {
 
         assert!(service.is_enabled(rule).await.unwrap());
         assert!(effective(rule, Some(false)));
+    }
+
+    fn stored_row(
+        event_key: &str,
+        enabled: bool,
+        updated_at: DateTime<Utc>,
+    ) -> security_notification_settings::Model {
+        security_notification_settings::Model {
+            event_key: event_key.to_string(),
+            enabled,
+            updated_by: Some(1),
+            created_at: updated_at,
+            updated_at,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_event_recorded_before_its_notification_was_turned_off_is_still_notified() {
+        let turned_off_at = Utc::now();
+        let rule = security_event_rule("administrator_granted").unwrap();
+        let service = mock_service(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![stored_row(rule.key, false, turned_off_at)]])
+                .append_query_results([vec![stored_row(rule.key, false, turned_off_at)]])
+                .append_query_results([Vec::<security_notification_settings::Model>::new()]),
+        );
+
+        let before = turned_off_at - chrono::Duration::seconds(5);
+        let after = turned_off_at + chrono::Duration::seconds(5);
+        assert!(service
+            .notifies_event_recorded_at(rule, before)
+            .await
+            .unwrap());
+        assert!(!service
+            .notifies_event_recorded_at(rule, after)
+            .await
+            .unwrap());
+        // Never changed: on.
+        assert!(service
+            .notifies_event_recorded_at(rule, after)
+            .await
+            .unwrap());
     }
 
     async fn test_db() -> Option<TestDatabase> {

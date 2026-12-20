@@ -199,7 +199,7 @@ impl SecurityEventDispatcher {
 
         let enabled = self
             .settings
-            .is_enabled(matched.rule)
+            .notifies_event_recorded_at(matched.rule, event.recorded_at)
             .await
             .map_err(|source| SecurityEventDispatchError::Settings {
                 event_key: matched.rule.key,
