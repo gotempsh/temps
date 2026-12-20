@@ -50,6 +50,14 @@ export function MonitorFailureThresholdForm({
     mutationFn: (values: Values) =>
       updateMonitorFailureThreshold(monitor, values.failure_threshold),
     onSuccess: async (updated) => {
+      // A server older than this setting ignores it and answers without the field.
+      if (updated.failure_threshold == null) {
+        form.setError('root', {
+          message:
+            'This Temps server does not support failure thresholds, so nothing was saved. Upgrade the server to use this setting.',
+        })
+        return
+      }
       const monitorKey = getMonitorOptions({
         path: { monitor_id: monitor.id },
       }).queryKey
@@ -61,7 +69,7 @@ export function MonitorFailureThresholdForm({
           path: { project_id: monitor.project_id },
         }),
       })
-      form.reset({ failure_threshold: updated.failure_threshold ?? 1 })
+      form.reset({ failure_threshold: updated.failure_threshold })
       toast.success('Failure threshold updated')
     },
     onError: () => {

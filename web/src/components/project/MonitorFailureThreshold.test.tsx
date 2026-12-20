@@ -128,6 +128,29 @@ test('a monitor from a server without the setting reads as the default', () => {
   expect(thresholdInput().value).toBe('1')
 })
 
+test('a server that ignores the threshold is not reported as saved', async () => {
+  const success = spyOn(toast, 'success').mockImplementation(() => 'id')
+  const { failure_threshold: _unused, ...older } = MONITOR as unknown as Record<
+    string,
+    unknown
+  >
+  mockApi({ 'PATCH /monitors/5': () => jsonResponse(older) })
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <MonitorFailureThresholdForm monitor={MONITOR} />
+    </QueryClientProvider>
+  )
+
+  fireEvent.change(thresholdInput(), { target: { value: '3' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save threshold' }))
+
+  await screen.findByText(
+    'This Temps server does not support failure thresholds, so nothing was saved. Upgrade the server to use this setting.'
+  )
+  expect(success).not.toHaveBeenCalled()
+  expect(thresholdInput().value).toBe('3')
+})
+
 test('a poll that started before the save does not bring the old value back', async () => {
   spyOn(toast, 'success').mockImplementation(() => 'id')
   const client = new QueryClient({
