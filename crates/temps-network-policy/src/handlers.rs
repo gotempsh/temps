@@ -93,7 +93,7 @@ pub fn router(state: Arc<NetworkPolicyAppState>) -> Router {
         CreateNetworkPolicyRuleRequest,
         EffectivePolicyResponse,
         SetProfileRequest,
-        SetProfileResponse,
+        ProfileChangeResponse,
         ProfileResponse,
         EnforcementResponse,
         EnforcementNodeResponse,
@@ -443,7 +443,7 @@ pub struct SetProfileRequest {
 /// The profile now in effect, and whether it is enforced where the workload
 /// runs.
 #[derive(Debug, Serialize, ToSchema)]
-pub struct SetProfileResponse {
+pub struct ProfileChangeResponse {
     #[serde(flatten)]
     pub profile: ProfileResponse,
     /// Whether the nodes this workload runs on enforce. A profile is stored
@@ -861,7 +861,7 @@ async fn get_environment_network_policy(
     ),
     request_body = SetProfileRequest,
     responses(
-        (status = 200, description = "The profile now in effect, and whether it is enforced where the workload runs", body = SetProfileResponse),
+        (status = 200, description = "The profile now in effect, and whether it is enforced where the workload runs", body = ProfileChangeResponse),
         (status = 400, description = "Invalid profile or missing workload", body = problemdetails::ProblemDetails),
         (status = 401, description = "Unauthorized", body = problemdetails::ProblemDetails),
         (status = 403, description = "Instance administrators only", body = problemdetails::ProblemDetails),
@@ -902,7 +902,7 @@ async fn set_profile(
     // The profile is stored; whether it filters anything depends on the
     // nodes the workload runs on, so the answer says so.
     let enforcement = state.service.enforcement(subject).await?;
-    Ok(Json(SetProfileResponse {
+    Ok(Json(ProfileChangeResponse {
         profile: ProfileResponse::from(profiles),
         enforcement: enforcement.into(),
     }))
