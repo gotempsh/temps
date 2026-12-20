@@ -969,9 +969,39 @@ async fn a_notification_no_destination_accepts_is_counted_as_undelivered() {
         ))
         .await;
 
+    // Every destination may be briefly down: the send is retried first.
+    assert_eq!(notifier.attempts.load(Ordering::SeqCst), 3);
     assert_eq!(stats.undelivered(), 1);
     assert_eq!(stats.failed(), 0);
     assert_eq!(stats.delivered.load(Ordering::Relaxed), 0);
+}
+
+/// An email provider sends a message that starts like an HTML document as
+/// raw HTML. An account name is chosen by its owner, so it never starts one.
+#[tokio::test]
+async fn an_account_name_cannot_make_the_message_raw_html() {
+    let notifier = RecordingNotifier::new(Behaviour::Accept);
+    let (dispatcher, _stats) = dispatcher_over(
+        actor_row(
+            setting_absent(postgres()),
+            "<html><body><a href=\"https://example.test\">Sign in</a>",
+            "ada@example.test",
+            true,
+        ),
+        notifier.clone(),
+    );
+
+    dispatcher
+        .dispatch(&event(
+            "ROLE_ASSIGNED",
+            Some(1),
+            payload(serde_json::json!({"target_user_id": 7, "username": "sam", "role": "admin"})),
+        ))
+        .await
+        .unwrap();
+
+    let message = notifier.only().message;
+    assert!(message.starts_with("User <html>"), "{message}");
 }
 
 #[tokio::test]

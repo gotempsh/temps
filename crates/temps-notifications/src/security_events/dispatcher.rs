@@ -10,14 +10,15 @@
 //! finished.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use sea_orm::{DatabaseBackend, DatabaseConnection, DbErr, FromQueryResult, Statement};
 use temps_core::notifications::{
-    NotificationData, NotificationPriority, NotificationService as CoreNotificationService,
-    NotificationType,
+    NotificationData, NotificationError as CoreNotificationError, NotificationPriority,
+    NotificationService as CoreNotificationService, NotificationType,
 };
 use temps_core::retry::RetryConfig;
 use temps_core::security_events::{
@@ -56,6 +57,24 @@ pub enum DispatchOutcome {
     Delivered,
     /// Sent, and no destination accepted it.
     Undelivered,
+}
+
+/// Why one send attempt reached nobody.
+#[derive(Debug)]
+enum SendAttemptError {
+    /// The send worked and no destination accepted the notification.
+    NotAccepted,
+    /// The send failed.
+    Failed(CoreNotificationError),
+}
+
+impl fmt::Display for SendAttemptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAccepted => f.write_str("no destination accepted the security notification"),
+            Self::Failed(source) => write!(f, "sending the security notification failed: {source}"),
+        }
+    }
 }
 
 /// The account an audit row names as its actor.
@@ -217,20 +236,31 @@ impl SecurityEventDispatcher {
         };
         let notification = build_notification(&matched, event, actor.as_ref());
         let notifier = &self.notifier;
-        let delivered = self
+        // A send no destination accepted is retried like a failed one: the
+        // providers absorb their own errors, so a transient outage of every
+        // destination looks like this.
+        let attempt = self
             .send_retry
-            .retry(|| notifier.send_notification_confirmed(notification.clone()))
-            .await
-            .map_err(|source| SecurityEventDispatchError::Send {
+            .retry(|| {
+                let notification = notification.clone();
+                async move {
+                    match notifier.send_notification_confirmed(notification).await {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err(SendAttemptError::NotAccepted),
+                        Err(source) => Err(SendAttemptError::Failed(source)),
+                    }
+                }
+            })
+            .await;
+        match attempt {
+            Ok(()) => Ok(DispatchOutcome::Delivered),
+            Err(SendAttemptError::NotAccepted) => Ok(DispatchOutcome::Undelivered),
+            Err(SendAttemptError::Failed(source)) => Err(SecurityEventDispatchError::Send {
                 event_key: matched.rule.key,
                 audit_log_id,
                 source,
-            })?;
-        Ok(if delivered {
-            DispatchOutcome::Delivered
-        } else {
-            DispatchOutcome::Undelivered
-        })
+            }),
+        }
     }
 
     async fn load_actor(
@@ -284,6 +314,13 @@ fn build_notification(
         (None, None) => "A caller without a user account".to_string(),
     };
 
+    // Email providers send a message that starts like an HTML document as
+    // raw HTML; an account name must not be able to choose that.
+    let who = if who.trim_start().starts_with('<') {
+        format!("User {who}")
+    } else {
+        who
+    };
     let mut lines = vec![
         format!("{who} {}.", matched.operation.action),
         String::new(),
