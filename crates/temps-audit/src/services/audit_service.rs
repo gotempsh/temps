@@ -29,6 +29,38 @@ pub struct AuditLogFilter<'a> {
     pub offset: i32,
 }
 
+/// Where an audited request came from, resolved by
+/// [`AuditService::resolve_origin`] before the row is written.
+#[derive(Debug, Clone)]
+pub struct AuditOrigin {
+    ip_address: Option<String>,
+    resolved: Option<ResolvedOrigin>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedOrigin {
+    ip_address_id: i32,
+    network: AuditedNetwork,
+}
+
+/// An audit row written by [`AuditService::insert_audit_log`] that nobody has
+/// been told about yet.
+#[derive(Debug)]
+#[must_use = "publish the row once the transaction that stored it commits"]
+pub struct StoredAuditLog {
+    row: audit_logs::Model,
+    ip_address: Option<String>,
+    network: Option<AuditedNetwork>,
+    recorded_at: chrono::DateTime<Utc>,
+}
+
+impl StoredAuditLog {
+    /// The row as stored.
+    pub fn row(&self) -> &audit_logs::Model {
+        &self.row
+    }
+}
+
 /// How a resource's audit page finds the events of a vault's children.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResourceReadPlan {
@@ -253,66 +285,127 @@ impl AuditService {
         &self,
         operation: &T,
     ) -> AuditResult<temps_entities::audit_logs::Model> {
-        let now = Utc::now();
-        let operation_type = operation.operation_type();
-        let ip_address = operation.ip_address();
+        let origin = self
+            .resolve_origin(&operation.operation_type(), operation.ip_address())
+            .await;
+        let stored = self
+            .insert_audit_log(origin, operation, self.db.as_ref())
+            .await?;
+        Ok(self.publish(stored))
+    }
+
+    /// Resolve where a request came from, for an audit row written later.
+    ///
+    /// The first of three steps of [`Self::create_audit_log_typed`], for a
+    /// caller that writes the row inside its own transaction: this one reads
+    /// the pool (the geolocation lookup), so it runs before the transaction
+    /// opens and the transaction never waits for a second connection.
+    pub async fn resolve_origin(
+        &self,
+        operation_type: &str,
+        ip_address: Option<String>,
+    ) -> AuditOrigin {
         // Permission denials are attacker-amplifiable and already retain their
         // safe origin string inside the bounded audit JSON. Creating a durable
         // geolocation row for each rotating denial IP would outlive the 90-day
         // audit row and turn the security signal into an unbounded side table.
-        let resolved_ip = match (operation_type.as_str(), ip_address.as_deref()) {
+        let resolved = match (operation_type, ip_address.as_deref()) {
             (PERMISSION_DENIED_OPERATION | VISITOR_ENRICHED_OPERATION, _) => None,
-            (_, Some(ip_address)) => match self.ip_service.get_or_create_ip(ip_address).await {
-                Ok(resolved) => Some(resolved),
+            (_, Some(ip)) => match self.ip_service.get_or_create_ip(ip).await {
+                Ok(resolved) => Some(ResolvedOrigin {
+                    ip_address_id: resolved.id,
+                    network: AuditedNetwork {
+                        country: resolved.country,
+                        country_code: resolved.country_code,
+                        city: resolved.city,
+                        asn_number: resolved.asn_number,
+                        asn_organization: resolved.asn_org,
+                    },
+                }),
                 Err(err) => {
-                    warn!("Error getting ip address {:?}: {}", ip_address, err);
+                    warn!("Error getting ip address {:?}: {}", ip, err);
                     None
                 }
             },
             (_, None) => None,
         };
+        AuditOrigin {
+            ip_address,
+            resolved,
+        }
+    }
 
-        // Serialize the operation to JSON
+    /// Store the audit row for `operation` through `connection` (a
+    /// transaction, or the pool), without telling anyone yet.
+    ///
+    /// The second step: hand the result to [`Self::publish`] once whatever
+    /// `connection` belongs to has committed, so the notifier never acts on
+    /// a row that was rolled back. An `origin` resolved for another address
+    /// is not attached to this row.
+    pub async fn insert_audit_log<T, C>(
+        &self,
+        origin: AuditOrigin,
+        operation: &T,
+        connection: &C,
+    ) -> AuditResult<StoredAuditLog>
+    where
+        T: AuditOperation + ?Sized,
+        C: ConnectionTrait,
+    {
+        let now = Utc::now();
+        let operation_type = operation.operation_type();
+        let ip_address = operation.ip_address();
+        let resolved = origin.resolved.filter(|_| origin.ip_address == ip_address);
         let data_json = operation.serialize()?;
 
         let new_audit_log = audit_logs::ActiveModel {
             user_id: Set(stored_actor(operation.user_id())),
             operation_type: Set(operation_type.clone()),
             user_agent: Set(operation.user_agent().to_string()),
-            ip_address_id: Set(resolved_ip.as_ref().map(|resolved| resolved.id)),
+            ip_address_id: Set(resolved.as_ref().map(|resolved| resolved.ip_address_id)),
             audit_date: Set(now),
             created_at: Set(now),
             data: Set(data_json),
             ..Default::default()
         };
 
-        let result = new_audit_log
-            .insert(self.db.as_ref())
+        let row = new_audit_log
+            .insert(connection)
             .await
             .map_err(|source| AuditError::write(&operation_type, source))?;
+        Ok(StoredAuditLog {
+            row,
+            ip_address,
+            network: resolved.map(|resolved| resolved.network),
+            recorded_at: now,
+        })
+    }
 
-        // Offered only once the row is stored, and never awaited: the sink
-        // queues or drops, so it can neither delay nor fail the audited write.
-        if let Some(sink) = self.event_tap.sink_for(&operation_type) {
+    /// Offer a stored row to the notifier and return it: the last step,
+    /// once the row is durable.
+    ///
+    /// Never awaited on: the sink queues or drops, so it can neither delay
+    /// nor fail the audited write.
+    pub fn publish(&self, stored: StoredAuditLog) -> audit_logs::Model {
+        let StoredAuditLog {
+            row,
+            ip_address,
+            network,
+            recorded_at,
+        } = stored;
+        if let Some(sink) = self.event_tap.sink_for(&row.operation_type) {
             sink.offer(AuditedEvent {
-                audit_log_id: result.id,
-                operation_type,
-                actor_user_id: result.user_id,
+                audit_log_id: row.id,
+                operation_type: row.operation_type.clone(),
+                actor_user_id: row.user_id,
                 ip_address,
-                user_agent: result.user_agent.clone(),
-                data: result.data.clone(),
-                network: resolved_ip.map(|resolved| AuditedNetwork {
-                    country: resolved.country,
-                    country_code: resolved.country_code,
-                    city: resolved.city,
-                    asn_number: resolved.asn_number,
-                    asn_organization: resolved.asn_org,
-                }),
-                recorded_at: now,
+                user_agent: row.user_agent.clone(),
+                data: row.data.clone(),
+                network,
+                recorded_at,
             });
         }
-
-        Ok(result)
+        row
     }
 
     /// Delete one bounded batch of expired permission-denial rows.

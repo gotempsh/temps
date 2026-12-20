@@ -13,10 +13,11 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, Set, Statement,
-    TransactionTrait,
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, EntityTrait, Set,
+    Statement, TransactionTrait,
 };
 use std::future::Future;
+use std::pin::Pin;
 use temps_core::audit::AuditError;
 use temps_core::security_events::{security_event_rule, SecurityEventRule, SECURITY_EVENT_RULES};
 use temps_entities::security_notification_settings;
@@ -128,26 +129,13 @@ impl SecurityNotificationSettingsService {
         })
     }
 
-    /// Turn the named notifications on or off, all or none, and record the
-    /// change with `record` before anyone can see it.
-    ///
-    /// Refuses an unknown key, a key listed twice and turning off a
-    /// notification that cannot be. What actually changed is read and written
-    /// in one transaction; `record` receives it (and is not called when
-    /// nothing changed), and the transaction commits only if it succeeds. The
-    /// notifier therefore never acts on a change that was not recorded, and a
-    /// failed record leaves nothing to put back. Updates are serialized, so
-    /// each reads the one committed before it.
-    pub async fn update<R, F>(
-        &self,
+    /// Check a request without reading anything: refuses an empty one, an
+    /// unknown key, a key listed twice and turning off a notification that
+    /// cannot be. [`Self::update`] checks the same; a caller may check first
+    /// to avoid any work for a request that will be refused.
+    pub fn validate(
         changes: &[SecurityNotificationChange],
-        updated_by: Option<i32>,
-        record: R,
-    ) -> Result<SecurityNotificationUpdate, SecurityNotificationSettingsError>
-    where
-        R: FnOnce(SecurityNotificationUpdate) -> F,
-        F: Future<Output = Result<(), AuditError>>,
-    {
+    ) -> Result<Vec<(&'static SecurityEventRule, bool)>, SecurityNotificationSettingsError> {
         if changes.is_empty() {
             return Err(SecurityNotificationSettingsError::NoEvents);
         }
@@ -171,6 +159,34 @@ impl SecurityNotificationSettingsService {
             }
             requested.push((rule, change.enabled));
         }
+        Ok(requested)
+    }
+
+    /// Turn the named notifications on or off, all or none, and record the
+    /// change with `record` before anyone can see it.
+    ///
+    /// Refuses an unknown key, a key listed twice and turning off a
+    /// notification that cannot be. What actually changed is read and written
+    /// in one transaction; `record` receives it with that transaction (and is
+    /// not called when nothing changed), writes its record through it, and
+    /// the transaction commits only if it succeeds. The change and its record
+    /// are therefore committed together or not at all, using one connection,
+    /// and what `record` returned is handed back only once both are durable,
+    /// for the caller to announce. Updates are serialized, so each reads the
+    /// one committed before it.
+    pub async fn update<R, T>(
+        &self,
+        changes: &[SecurityNotificationChange],
+        updated_by: Option<i32>,
+        record: R,
+    ) -> Result<(SecurityNotificationUpdate, Option<T>), SecurityNotificationSettingsError>
+    where
+        R: for<'t> FnOnce(
+            SecurityNotificationUpdate,
+            &'t DatabaseTransaction,
+        ) -> RecordFuture<'t, T>,
+    {
+        let requested = Self::validate(changes)?;
 
         let txn = self
             .db
@@ -226,22 +242,31 @@ impl SecurityNotificationSettingsService {
                 update.turned_off.push(rule.key);
             }
         }
-        if !update.is_empty() {
-            if let Err(source) = record(update.clone()).await {
+        let recorded = if update.is_empty() {
+            None
+        } else {
+            match record(update.clone(), &txn).await {
+                Ok(recorded) => Some(recorded),
                 // Dropping the transaction rolls the change back.
-                return Err(SecurityNotificationSettingsError::NotRecorded {
-                    turned_on: update.turned_on,
-                    turned_off: update.turned_off,
-                    source,
-                });
+                Err(source) => {
+                    return Err(SecurityNotificationSettingsError::NotRecorded {
+                        turned_on: update.turned_on,
+                        turned_off: update.turned_off,
+                        source,
+                    })
+                }
             }
-        }
+        };
         txn.commit()
             .await
             .map_err(SecurityNotificationSettingsError::database("commit"))?;
-        Ok(update)
+        Ok((update, recorded))
     }
 }
+
+/// What a settings change's record step returns: it borrows the settings
+/// transaction it writes through.
+pub type RecordFuture<'t, T> = Pin<Box<dyn Future<Output = Result<T, AuditError>> + Send + 't>>;
 
 /// The setting in effect: on without a row, and always on for a notification
 /// that cannot be turned off, whatever a row says.
@@ -264,8 +289,8 @@ mod tests {
     }
 
     /// A record that always succeeds.
-    fn recorded(_: SecurityNotificationUpdate) -> std::future::Ready<Result<(), AuditError>> {
-        std::future::ready(Ok(()))
+    fn recorded(_: SecurityNotificationUpdate, _: &DatabaseTransaction) -> RecordFuture<'_, ()> {
+        Box::pin(std::future::ready(Ok(())))
     }
 
     fn mock_service(db: MockDatabase) -> SecurityNotificationSettingsService {
@@ -413,12 +438,16 @@ mod tests {
         let service = SecurityNotificationSettingsService::new(db.clone());
 
         let error = service
-            .update(&[change("administrator_granted", false)], Some(1), |_| {
-                std::future::ready(Err(AuditError::write(
-                    "SECURITY_NOTIFICATION_SETTINGS_UPDATED",
-                    "audit store unavailable",
-                )))
-            })
+            .update(
+                &[change("administrator_granted", false)],
+                Some(1),
+                |_, _| {
+                    Box::pin(std::future::ready(Err::<(), _>(AuditError::write(
+                        "SECURITY_NOTIFICATION_SETTINGS_UPDATED",
+                        "audit store unavailable",
+                    ))))
+                },
+            )
             .await
             .unwrap_err();
 
@@ -445,13 +474,13 @@ mod tests {
         let service = SecurityNotificationSettingsService::new(db.clone());
         let seen = std::sync::Mutex::new(None);
 
-        let update = service
+        let (update, recorded) = service
             .update(
                 &[change("administrator_granted", false)],
                 Some(1),
-                |update| {
+                |update, _| {
                     *seen.lock().unwrap() = Some(update);
-                    std::future::ready(Ok(()))
+                    Box::pin(std::future::ready(Ok("the stored record")))
                 },
             )
             .await
@@ -459,9 +488,55 @@ mod tests {
 
         assert_eq!(update.turned_off, vec!["administrator_granted"]);
         assert_eq!(seen.lock().unwrap().as_ref(), Some(&update));
+        assert_eq!(recorded, Some("the stored record"));
         drop(service);
         let sql = statements(Arc::try_unwrap(db).unwrap().into_transaction_log());
         assert_eq!(sql.last().map(String::as_str), Some("COMMIT"), "{sql:?}");
+    }
+
+    /// The record is written through the settings transaction, inside it and
+    /// before it commits: one connection, and nothing durable on its own.
+    #[tokio::test]
+    async fn the_record_is_written_through_the_settings_transaction() {
+        let db = Arc::new(
+            one_change_db()
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 7,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let service = SecurityNotificationSettingsService::new(db.clone());
+
+        service
+            .update(
+                &[change("administrator_granted", false)],
+                Some(1),
+                |_, txn| {
+                    Box::pin(async move {
+                        txn.execute(Statement::from_string(
+                            DatabaseBackend::Postgres,
+                            "INSERT INTO audit_logs DEFAULT VALUES",
+                        ))
+                        .await
+                        .map_err(|source| AuditError::write("TEST", source))?;
+                        Ok(())
+                    })
+                },
+            )
+            .await
+            .unwrap();
+
+        drop(service);
+        let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
+        assert_eq!(log.len(), 1, "one transaction: {log:?}");
+        let sql = statements(log);
+        let record = sql
+            .iter()
+            .position(|sql| sql.starts_with("INSERT INTO audit_logs"))
+            .unwrap_or_else(|| panic!("the record was not written: {sql:?}"));
+        let commit = sql.iter().position(|sql| sql == "COMMIT").unwrap();
+        assert!(record < commit, "{sql:?}");
     }
 
     async fn test_db() -> Option<TestDatabase> {
@@ -488,13 +563,14 @@ mod tests {
             .all(|setting| setting.enabled && setting.updated_at.is_none()));
 
         // Turning on what is already on changes nothing.
-        let unchanged = service
+        let (unchanged, nothing_recorded) = service
             .update(&[change("administrator_granted", true)], None, recorded)
             .await
             .unwrap();
+        assert!(nothing_recorded.is_none());
         assert!(unchanged.is_empty());
 
-        let update = service
+        let (update, _) = service
             .update(
                 &[
                     change("administrator_granted", false),
@@ -530,7 +606,7 @@ mod tests {
             .updated_at
             .is_some());
 
-        let back_on = service
+        let (back_on, _) = service
             .update(&[change("administrator_granted", true)], None, recorded)
             .await
             .unwrap();

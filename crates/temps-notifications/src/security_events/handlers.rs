@@ -11,12 +11,13 @@ use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use temps_audit::AuditService;
 use temps_authz::{permission_guard, RequireAuth};
 use temps_core::problemdetails::{self, Problem};
 use temps_core::security_events::{
     SecurityEventSeverity, NOTIFICATION_SETTINGS_OPERATION, SECURITY_EVENT_RULES,
 };
-use temps_core::{AuditContext, AuditLogger, AuditOperation, RequestMetadata};
+use temps_core::{AuditContext, AuditOperation, RequestMetadata};
 use tracing::{error, info};
 use utoipa::{OpenApi, ToSchema};
 
@@ -37,7 +38,10 @@ pub struct SecurityNotificationState {
     routing: Arc<NotificationRoutingService>,
     notifications: Arc<NotificationService>,
     stats: Arc<SecurityEventStats>,
-    audit_service: Arc<dyn AuditLogger>,
+    /// The audit writer itself, not the `AuditLogger` indirection: a settings
+    /// change writes its record inside the settings transaction, which only
+    /// the writer can do.
+    audit_service: Arc<AuditService>,
 }
 
 impl SecurityNotificationState {
@@ -46,7 +50,7 @@ impl SecurityNotificationState {
         routing: Arc<NotificationRoutingService>,
         notifications: Arc<NotificationService>,
         stats: Arc<SecurityEventStats>,
-        audit_service: Arc<dyn AuditLogger>,
+        audit_service: Arc<AuditService>,
     ) -> Self {
         Self {
             settings,
@@ -326,9 +330,13 @@ async fn get_security_notifications(
 /// Store the change and record it, or leave nothing changed.
 ///
 /// The audit record is what notifies the other administrators that a
-/// notification was turned off. It is written before the change commits, so
-/// the notifier never acts on a change nobody was told about, and when it
-/// cannot be written the change is rolled back.
+/// notification was turned off. It is written through the settings
+/// transaction, so the change and its record commit together or not at all
+/// on one connection, and it is offered to the notifier only once both are
+/// committed: nobody is told of a change that was rolled back, and the
+/// notifier never acts on a change nobody was told about. Where the request
+/// came from is resolved before the transaction opens, since that lookup
+/// reads the pool.
 async fn apply_update(
     state: Arc<SecurityNotificationState>,
     changes: Vec<SecurityNotificationChange>,
@@ -336,19 +344,28 @@ async fn apply_update(
 ) -> Result<SecurityNotificationUpdate, SecurityNotificationSettingsError> {
     let actor = Some(context.user_id).filter(|id| *id != 0);
     let user_id = context.user_id;
+    // A request that will be refused costs nothing, not even the lookup.
+    SecurityNotificationSettingsService::validate(&changes)?;
     let audit_service = state.audit_service.clone();
-    let update = state
+    let origin = audit_service
+        .resolve_origin(NOTIFICATION_SETTINGS_OPERATION, context.ip_address.clone())
+        .await;
+    let writer = audit_service.clone();
+    let (update, stored) = state
         .settings
-        .update(&changes, actor, |update| async move {
-            let audit = SecurityNotificationSettingsUpdatedAudit {
-                context,
-                turned_on: update.turned_on,
-                turned_off: update.turned_off,
-            };
-            audit_service.create_audit_log(&audit).await
+        .update(&changes, actor, move |update, txn| {
+            Box::pin(async move {
+                let audit = SecurityNotificationSettingsUpdatedAudit {
+                    context,
+                    turned_on: update.turned_on,
+                    turned_off: update.turned_off,
+                };
+                writer.insert_audit_log(origin, &audit, txn).await
+            })
         })
         .await?;
-    if !update.is_empty() {
+    if let Some(stored) = stored {
+        audit_service.publish(stored);
         info!(
             user_id,
             turned_on = ?update.turned_on,

@@ -1,57 +1,68 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use sea_orm::{ActiveModelTrait, DatabaseConnection, MockDatabase, Set};
+use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, MockDatabase, Set};
 use temps_core::security_events::NOTIFICATION_SETTINGS_RULE_KEY;
-use temps_entities::notification_providers;
+use temps_core::{AuditEventSink, AuditEventTap, AuditedEvent};
+use temps_entities::{audit_logs, notification_providers};
+use temps_geo::geoip_service::{GeoIpService, MockGeoIpService};
+use temps_geo::IpAddressService;
 use temps_test_utils::TestDatabase;
 use tower::ServiceExt;
 
 use super::*;
 use crate::routing::CreateNotificationRoute;
 
-/// Records audit events; refuses them while `failing` is set.
+/// Records what the audit writer offers to the notifier.
 #[derive(Default)]
-struct RecordingAuditLogger {
-    events: Mutex<Vec<(String, serde_json::Value)>>,
-    failing: AtomicBool,
+struct RecordingSink {
+    offered: Mutex<Vec<AuditedEvent>>,
 }
 
-impl RecordingAuditLogger {
+impl RecordingSink {
+    /// What was offered: operation type and stored payload.
     fn events(&self) -> Vec<(String, serde_json::Value)> {
-        self.events.lock().unwrap().clone()
-    }
-}
-
-#[async_trait::async_trait]
-impl AuditLogger for RecordingAuditLogger {
-    async fn create_audit_log(
-        &self,
-        operation: &dyn AuditOperation,
-    ) -> temps_core::AuditResult<()> {
-        if self.failing.load(Ordering::SeqCst) {
-            return Err(temps_core::AuditError::write(
-                operation.operation_type(),
-                "audit store unavailable",
-            ));
-        }
-        let data = serde_json::from_str(&operation.serialize()?).unwrap();
-        self.events
+        self.offered
             .lock()
             .unwrap()
-            .push((operation.operation_type(), data));
-        Ok(())
+            .iter()
+            .map(|event| {
+                (
+                    event.operation_type.clone(),
+                    serde_json::from_str(&event.data).unwrap(),
+                )
+            })
+            .collect()
     }
+}
+
+impl AuditEventSink for RecordingSink {
+    fn accepts(&self, _operation_type: &str) -> bool {
+        true
+    }
+
+    fn offer(&self, event: AuditedEvent) {
+        self.offered.lock().unwrap().push(event);
+    }
+}
+
+/// The real audit writer over `db`, telling `sink` about what it stores.
+fn audit_over(db: Arc<DatabaseConnection>, sink: Arc<RecordingSink>) -> Arc<AuditService> {
+    let geoip = Arc::new(GeoIpService::Mock(MockGeoIpService::new()));
+    let ip_service = Arc::new(IpAddressService::new(db.clone(), geoip));
+    let tap = Arc::new(AuditEventTap::new());
+    tap.install(sink).unwrap();
+    Arc::new(AuditService::new(db, ip_service).with_event_tap(tap))
 }
 
 fn state_over(
     db: Arc<DatabaseConnection>,
-    audit: Arc<RecordingAuditLogger>,
+    audit: Arc<RecordingSink>,
 ) -> Arc<SecurityNotificationState> {
     let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
         "security-notification-handler-test",
@@ -59,9 +70,9 @@ fn state_over(
     Arc::new(SecurityNotificationState::new(
         Arc::new(SecurityNotificationSettingsService::new(db.clone())),
         Arc::new(NotificationRoutingService::new(db.clone())),
-        Arc::new(NotificationService::new(db, encryption)),
+        Arc::new(NotificationService::new(db.clone(), encryption)),
         Arc::new(SecurityEventStats::default()),
-        audit,
+        audit_over(db, audit),
     ))
 }
 
@@ -155,7 +166,7 @@ fn turn(key: &str, enabled: bool) -> serde_json::Value {
 fn unreachable_state() -> Arc<SecurityNotificationState> {
     state_over(
         Arc::new(MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection()),
-        Arc::new(RecordingAuditLogger::default()),
+        Arc::new(RecordingSink::default()),
     )
 }
 
@@ -181,7 +192,7 @@ async fn a_user_without_the_settings_permissions_is_refused() {
         );
         assert_eq!(body["required_permission"], "settings:read");
 
-        let audit = Arc::new(RecordingAuditLogger::default());
+        let audit = Arc::new(RecordingSink::default());
         let state = state_over(
             Arc::new(MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection()),
             audit.clone(),
@@ -229,7 +240,7 @@ async fn invalid_changes_answer_400_as_problem_details() {
             None,
         ),
     ] {
-        let audit = Arc::new(RecordingAuditLogger::default());
+        let audit = Arc::new(RecordingSink::default());
         let state = state_over(
             Arc::new(MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection()),
             audit.clone(),
@@ -264,7 +275,7 @@ async fn a_database_failure_answers_500_without_the_database_error() {
                 )])
                 .into_connection(),
         ),
-        Arc::new(RecordingAuditLogger::default()),
+        Arc::new(RecordingSink::default()),
     );
 
     let (status, problem) = send(state, "GET", None, Some(auth(temps_authz::Role::Admin))).await;
@@ -304,10 +315,7 @@ async fn without_a_provider_the_settings_are_listed_with_what_is_missing() {
     let Some(mut test) = test_db().await else {
         return;
     };
-    let state = state_over(
-        test.connection_arc(),
-        Arc::new(RecordingAuditLogger::default()),
-    );
+    let state = state_over(test.connection_arc(), Arc::new(RecordingSink::default()));
 
     let (status, body) = send(state, "GET", None, Some(auth(temps_authz::Role::Admin))).await;
 
@@ -373,7 +381,7 @@ async fn delivery_is_reported_per_severity() {
         })
         .await
         .unwrap();
-    let state = state_over(db, Arc::new(RecordingAuditLogger::default()));
+    let state = state_over(db, Arc::new(RecordingSink::default()));
 
     let (status, body) = send(state, "GET", None, Some(auth(temps_authz::Role::Admin))).await;
 
@@ -398,7 +406,7 @@ async fn turning_a_notification_off_stores_it_and_audits_who_did_it() {
     let Some(mut test) = test_db().await else {
         return;
     };
-    let audit = Arc::new(RecordingAuditLogger::default());
+    let audit = Arc::new(RecordingSink::default());
     let state = state_over(test.connection_arc(), audit.clone());
     let admin = || Some(auth(temps_authz::Role::Admin));
 
@@ -455,15 +463,23 @@ async fn turning_a_notification_off_stores_it_and_audits_who_did_it() {
     test.cleanup().await;
 }
 
-/// The audit record is what tells the other administrators. When it cannot
-/// be written the notification stays on.
+/// The audit record is what tells the other administrators. When the
+/// database refuses it the notification stays on, nothing is stored, and
+/// nobody is told of a change that did not happen.
 #[tokio::test]
 async fn a_change_that_cannot_be_audited_is_not_kept() {
     let Some(mut test) = test_db().await else {
         return;
     };
-    let audit = Arc::new(RecordingAuditLogger::default());
-    audit.failing.store(true, Ordering::SeqCst);
+    test.execute_sql(
+        "CREATE FUNCTION refuse_audit_rows() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'audit store unavailable'; END $$;
+         CREATE TRIGGER refuse_audit_rows BEFORE INSERT ON audit_logs
+         FOR EACH ROW EXECUTE FUNCTION refuse_audit_rows();",
+    )
+    .await
+    .unwrap();
+    let audit = Arc::new(RecordingSink::default());
     let state = state_over(test.connection_arc(), audit.clone());
 
     let (status, problem) = send(
@@ -479,8 +495,57 @@ async fn a_change_that_cannot_be_audited_is_not_kept() {
         problem["title"],
         "Security notification settings not changed"
     );
-    audit.failing.store(false, Ordering::SeqCst);
+    assert!(audit.events().is_empty(), "nothing is announced");
     let (_, body) = send(state, "GET", None, Some(auth(temps_authz::Role::Admin))).await;
     assert_eq!(event(&body, "administrator_granted")["enabled"], true);
+    test.cleanup().await;
+}
+
+/// The change and its record share one connection: a pool of one, a
+/// supported size, can still save a change. Writing the record through a
+/// second connection would wait for the one the settings transaction holds
+/// until the pool gave up, and roll the change back.
+#[tokio::test]
+async fn a_change_is_saved_and_recorded_with_a_single_database_connection() {
+    let Some(mut test) = test_db().await else {
+        return;
+    };
+    let mut options = sea_orm::ConnectOptions::new(test.database_url.clone());
+    options
+        .max_connections(1)
+        .min_connections(1)
+        .acquire_timeout(Duration::from_secs(5));
+    let single = Arc::new(sea_orm::Database::connect(options).await.unwrap());
+    let audit = Arc::new(RecordingSink::default());
+    let state = state_over(single.clone(), audit.clone());
+
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(30),
+        send(
+            state,
+            "PUT",
+            Some(turn("administrator_granted", false)),
+            Some(auth(temps_authz::Role::Admin)),
+        ),
+    )
+    .await
+    .expect("the change finishes");
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(event(&body, "administrator_granted")["enabled"], false);
+    let stored = audit_logs::Entity::find()
+        .all(test.connection())
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(
+        stored[0].operation_type,
+        "SECURITY_NOTIFICATION_SETTINGS_UPDATED"
+    );
+    // Offered once committed, as the row that was stored.
+    let offered = audit.offered.lock().unwrap().clone();
+    assert_eq!(offered.len(), 1);
+    assert_eq!(offered[0].audit_log_id, stored[0].id);
+    drop(single);
     test.cleanup().await;
 }

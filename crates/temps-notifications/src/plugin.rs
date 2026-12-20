@@ -124,7 +124,9 @@ impl TempsPlugin for NotificationsPlugin {
                 notification_routing_service.clone(),
                 notification_service.clone(),
                 security_event_stats,
-                audit_service.clone(),
+                // The writer itself: a settings change writes its record
+                // inside the settings transaction.
+                context.require_service::<temps_audit::AuditService>(),
             )));
 
             // Create NotificationState for handlers
