@@ -128,6 +128,34 @@ fn require_admin(auth: &AuthContext) -> Result<(), Problem> {
 }
 
 /// The calling agent key and its bundle; any other caller is refused.
+/// A start or renewal the proxy did not serve committed a session, then
+/// ended it: that write is audited like any other before the 503 goes out.
+async fn unserved_audit(
+    state: &AccessAppState,
+    auth: &AuthContext,
+    metadata: RequestMetadata,
+    error: &AgentAccessError,
+    operation: &'static str,
+) {
+    if let AgentAccessError::SessionNotServed {
+        session_id,
+        bundle_version,
+        ..
+    } = error
+    {
+        audit(
+            state,
+            auth,
+            metadata,
+            None,
+            session_id.as_str(),
+            *bundle_version,
+            operation,
+        )
+        .await;
+    }
+}
+
 fn require_agent_key(auth: &AuthContext) -> Result<(i32, String), Problem> {
     auth.agent_key()
         .map(|(id, bundle)| (id, bundle.to_owned()))
@@ -317,10 +345,24 @@ pub async fn start_agent_session(
     let (key_id, bundle_id) = require_agent_key(&auth)?;
     let credential = presented_credential(&auth, key_id)?;
     let request = session_request(&body)?;
-    let session = state
+    let session = match state
         .agent
         .start_session(key_id, &credential, &bundle_id, request)
-        .await?;
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => {
+            unserved_audit(
+                &state,
+                &auth,
+                metadata,
+                &error,
+                "START_VAULT_AGENT_SESSION_UNSERVED",
+            )
+            .await;
+            return Err(error.into());
+        }
+    };
     audit(
         &state,
         &auth,
@@ -358,10 +400,24 @@ pub async fn renew_agent_session(
     let (key_id, bundle_id) = require_agent_key(&auth)?;
     let credential = presented_credential(&auth, key_id)?;
     let request = session_request(&body)?;
-    let session = state
+    let session = match state
         .agent
         .renew_session(key_id, &credential, &bundle_id, &session_id, request)
-        .await?;
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => {
+            unserved_audit(
+                &state,
+                &auth,
+                metadata,
+                &error,
+                "RENEW_VAULT_AGENT_SESSION_UNSERVED",
+            )
+            .await;
+            return Err(error.into());
+        }
+    };
     audit(
         &state,
         &auth,
@@ -394,7 +450,22 @@ pub async fn end_agent_session(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, VaultAgentSessionsWrite);
     let (key_id, _) = require_agent_key(&auth)?;
-    state.agent.end_session(key_id, &session_id).await?;
+    if let Err(error) = state.agent.end_session(key_id, &session_id).await {
+        // The end is committed even when the proxy has not confirmed the cut.
+        if matches!(error, AgentAccessError::SessionNotCut { .. }) {
+            audit(
+                &state,
+                &auth,
+                metadata,
+                None,
+                session_id.as_str(),
+                1,
+                "END_VAULT_AGENT_SESSION",
+            )
+            .await;
+        }
+        return Err(error.into());
+    }
     audit(
         &state,
         &auth,

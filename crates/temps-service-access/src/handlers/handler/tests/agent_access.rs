@@ -205,6 +205,7 @@ async fn agent_errors_map_to_problem_details_without_storage_internals() {
         (
             AgentAccessError::SessionNotServed {
                 session_id: "session_x".into(),
+                bundle_version: 1,
                 reason: crate::agent::error::NotServed::NoRoom,
             },
             StatusCode::SERVICE_UNAVAILABLE,
@@ -458,6 +459,81 @@ async fn an_administrator_issues_a_key_that_starts_and_ends_sessions() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    // A 503 that follows a committed write still audits that write.
+    let audited = |operation: &str, session: Option<&str>| {
+        audit.0.lock().unwrap().iter().any(|line| {
+            line.contains(&format!(r#""operation":"{operation}""#))
+                && session.is_none_or(|id| line.contains(id))
+        })
+    };
+    let gateway = Arc::clone(state.agent.gateway());
+    gateway.set_apply_deadline(std::time::Duration::from_millis(300));
+    gateway.stall_reconciliation(true);
+    let response = send(
+        "POST",
+        "/vault-agent/sessions",
+        "",
+        Some(caller()),
+        state.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        audited("START_VAULT_AGENT_SESSION_UNSERVED", None),
+        "an unserved start is audited"
+    );
+    gateway.stall_reconciliation(false);
+    let response = send(
+        "POST",
+        "/vault-agent/sessions",
+        "",
+        Some(caller()),
+        state.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let live = problem(response).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    gateway.stall_reconciliation(true);
+    let response = send(
+        "POST",
+        &format!("/vault-agent/sessions/{live}/renew"),
+        "",
+        Some(caller()),
+        state.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        audited("RENEW_VAULT_AGENT_SESSION_UNSERVED", None),
+        "an unserved renewal is audited"
+    );
+    // A reconciliation under way holds the proxy past the end's deadline.
+    let busy = tokio::spawn({
+        let gateway = Arc::clone(&gateway);
+        async move { gateway.reconcile().await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let response = send(
+        "DELETE",
+        &format!("/vault-agent/sessions/{live}"),
+        "",
+        Some(caller()),
+        state.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        audited("END_VAULT_AGENT_SESSION", Some(&live)),
+        "an end whose cut is unconfirmed is audited"
+    );
+    busy.abort();
+    let _ = busy.await;
+    gateway.stall_reconciliation(false);
+    gateway.set_apply_deadline(std::time::Duration::from_secs(10));
 
     let response = send(
         "DELETE",

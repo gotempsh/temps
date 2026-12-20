@@ -24,6 +24,8 @@ pub enum AgentAccessError {
     #[error("Agent session {session_id} was not served by the agent proxy ({reason}), so it was ended; start a new session")]
     SessionNotServed {
         session_id: String,
+        /// The bundle version the ended session was started at, for its audit.
+        bundle_version: i32,
         #[source]
         reason: NotServed,
     },

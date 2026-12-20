@@ -356,6 +356,7 @@ impl AgentAccessService {
             }
             return Err(AgentAccessError::SessionNotServed {
                 session_id: id,
+                bundle_version: bundle.version,
                 reason,
             });
         }
