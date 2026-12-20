@@ -227,7 +227,9 @@ impl AlarmType {
             | Self::DnsQueryFailures
             | Self::DnsInternalProxyDown
             | Self::ControlPlaneUnreachable
-            | Self::ServiceAddressDrift => NotificationSource::Platform,
+            | Self::ServiceAddressDrift
+            | Self::VaultAccessDenied
+            | Self::VaultCredentialRejected => NotificationSource::Platform,
         }
     }
 
@@ -2836,6 +2838,13 @@ mod tests {
             (AlarmType::BackupFailed, NotificationSource::Platform),
             (AlarmType::DiskSpaceLow, NotificationSource::Platform),
             (AlarmType::NodeOffline, NotificationSource::Platform),
+            // The credential proxy's alarms are about the vault, not one
+            // project's deployment.
+            (AlarmType::VaultAccessDenied, NotificationSource::Platform),
+            (
+                AlarmType::VaultCredentialRejected,
+                NotificationSource::Platform,
+            ),
         ] {
             assert_eq!(
                 alarm_type.notification_source(),
