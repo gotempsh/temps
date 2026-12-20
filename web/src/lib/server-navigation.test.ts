@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
+import { LockKeyhole, Vault } from 'lucide-react'
 import {
   ALERTS_URL,
   ASSISTANT_AREA,
@@ -29,6 +30,19 @@ const urlsOf = (id: string) => [
 ]
 
 describe('the server-wide pages', () => {
+  test('Vault shows a lock, not the boxed X that reads as close or delete', () => {
+    // At sidebar size lucide's Vault icon is a square with a cross in it.
+    // KeyRound is taken by a project's Secrets row in the same tree.
+    expect(area('vault').icon).toBe(LockKeyhole)
+    expect(area('vault').icon).not.toBe(Vault)
+  })
+
+  test('no two entries of the server nav share an icon', () => {
+    const entries = [...new Set(SERVER_AREAS)]
+    const icons = entries.map((entry) => entry.icon)
+    expect(new Set(icons).size).toBe(entries.length)
+  })
+
   test('every record of the server is a tab of the Server page, which opens on its nodes', () => {
     expect(SERVER_HOME.url).toBe('/projects')
     expect(SERVER_ENTITIES.map((item) => [item.title, item.url])).toEqual([
