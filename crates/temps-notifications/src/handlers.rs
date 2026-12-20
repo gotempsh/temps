@@ -2695,9 +2695,9 @@ pub struct NotificationDeliveryCoverageQuery {
     /// routes narrowed to an environment count as covering it, unless
     /// `without_environment` is set.
     pub environment_id: Option<i32>,
-    /// The notification is known to carry no environment (metric alerts
-    /// never do), so routes narrowed to an environment do not cover it.
-    /// Cannot be combined with `environment_id`.
+    /// The notification is known to carry no environment (a metric rule
+    /// saved without one, a platform alarm), so routes narrowed to an
+    /// environment do not cover it. Cannot be combined with `environment_id`.
     #[serde(default)]
     pub without_environment: bool,
     /// Kind of notification: uptime, http_check, cron_monitor,
