@@ -128,6 +128,7 @@ import {
   X,
 } from 'lucide-react'
 import Github from '@/icons/Github'
+import { isApprovalRequired } from '@/lib/approvals'
 import Gitlab from '@/icons/Gitlab'
 
 const EMPTY_SERVICE_IDS: number[] = []
@@ -612,6 +613,9 @@ function SingleServiceTemplateConfigurator({
       ) {
         return
       }
+      // Held for a second person (ADR-136): the app-wide handler has said
+      // so, and nothing failed.
+      if (isApprovalRequired(error)) return
       // The backend returns RFC 7807 Problem Details, which surface their
       // message via `detail` / `title` rather than `error.message` (which is
       // `undefined` and previously rendered as "Failed to create project: undefined").

@@ -97,8 +97,11 @@ export function ApprovalSettingsPage() {
 
   usePageTitle('Approval settings')
 
+  // A refetch (a reconnect, another save's refresh) brings the stored values
+  // without discarding a field being edited; a save resets explicitly below.
   useEffect(() => {
-    if (settings.data) reset(toFormData(settings.data))
+    if (settings.data)
+      reset(toFormData(settings.data), { keepDirtyValues: true })
   }, [settings.data, reset])
 
   const enabled = useWatch({ control, name: 'enabled' })

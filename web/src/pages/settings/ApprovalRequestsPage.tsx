@@ -29,7 +29,10 @@ import {
   approvalDecisions,
   approvalRequesterKindLabel,
   approvalStatusBadge,
+  reportApproveFailure,
 } from '@/lib/approvals'
+import { announceMutationFailure } from '@/lib/mutation-error-toast'
+import type { ProblemDetails } from '@/api/client'
 import {
   Callout,
   DataTable,
@@ -227,10 +230,17 @@ export function ApprovalRequestsPage() {
       }
       void refreshAll()
     },
-    onError: (error, variables) => {
+    onError: (error, variables, _onMutateResult, context) => {
       // Approving needs a second factor verified in this session; the dialog
-      // asks for it and then approves the same request.
-      handleSensitiveActionError(error, () => approve.mutate(variables))
+      // asks for it and then approves the same request. This handler replaces
+      // the app-wide one, so every other refusal is announced here.
+      reportApproveFailure(
+        error,
+        (failure) =>
+          handleSensitiveActionError(failure, () => approve.mutate(variables)),
+        (failure) =>
+          announceMutationFailure(failure as unknown as ProblemDetails, context)
+      )
     },
   })
   const reject = useMutation({

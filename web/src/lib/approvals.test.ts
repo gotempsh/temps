@@ -16,6 +16,8 @@ import {
   isApprovalRequired,
   isApprovalsQuery,
   pendingApprovalsLine,
+  reportApproveFailure,
+  unlessHeldForApproval,
 } from './approvals'
 
 describe('a held change', () => {
@@ -128,18 +130,56 @@ describe('the decisions offered on a request', () => {
   })
 
   test('a request whose credential no longer stands can only be rejected', () => {
-    expect(approvalDecisions({ can_decide: true, can_approve: false })).toEqual({
-      approve: false,
-      reject: true,
-      rejectOnly: true,
-    })
+    expect(approvalDecisions({ can_decide: true, can_approve: false })).toEqual(
+      {
+        approve: false,
+        reject: true,
+        rejectOnly: true,
+      }
+    )
   })
 
   test('the requester, or whoever made their credential, is offered nothing', () => {
-    expect(approvalDecisions({ can_decide: false, can_approve: false })).toEqual({
+    expect(
+      approvalDecisions({ can_decide: false, can_approve: false })
+    ).toEqual({
       approve: false,
       reject: false,
       rejectOnly: false,
     })
+  })
+})
+
+describe('failure handlers on gated actions', () => {
+  const held = { error_code: 'APPROVAL_REQUIRED', approval_request_id: 41 }
+  const refused = { error_code: 'FORBIDDEN', detail: 'No access' }
+
+  test('a held change is not also reported as a failure', () => {
+    const seen: unknown[] = []
+    const onError = unlessHeldForApproval((error: unknown, variables: string) =>
+      seen.push([error, variables])
+    )
+    onError(held, 'promote')
+    expect(seen).toEqual([])
+    onError(refused, 'promote')
+    expect(seen).toEqual([[refused, 'promote']])
+  })
+
+  test('an approve the verification dialog does not take is announced', () => {
+    const announced: unknown[] = []
+    const tooRecent = { error_code: 'APPROVER_MFA_TOO_RECENT', detail: 'x' }
+    reportApproveFailure(
+      tooRecent,
+      () => false,
+      (error) => announced.push(error)
+    )
+    expect(announced).toEqual([tooRecent])
+
+    reportApproveFailure(
+      { error_code: 'STEP_UP_REQUIRED' },
+      () => true,
+      (error) => announced.push(error)
+    )
+    expect(announced).toEqual([tooRecent])
   })
 })

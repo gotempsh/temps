@@ -35,6 +35,7 @@ export const REFUSED_WHILE_ON = [
   'Creating an AI application workspace',
   'Services a plugin provisions as projects',
   'Uploading source files or an image tarball to a protected environment',
+  'Uploading source files to a project that has no source yet',
 ] as const
 
 type ProblemLike = {
@@ -55,6 +56,33 @@ function member(error: unknown, key: keyof ProblemLike): unknown {
 /** The change was recorded and waits for a second person; it has not run. */
 export function isApprovalRequired(error: unknown): boolean {
   return member(error, 'error_code') === 'APPROVAL_REQUIRED'
+}
+
+/**
+ * Wrap a gated mutation's own `onError`. The app-wide handler has already
+ * announced a change held for a second person; a per-mutation handler that
+ * also showed it as a failure would contradict that notice.
+ */
+export function unlessHeldForApproval<E, Rest extends unknown[]>(
+  handler: (error: E, ...rest: Rest) => void
+): (error: E, ...rest: Rest) => void {
+  return (error, ...rest) => {
+    if (isApprovalRequired(error)) return
+    handler(error, ...rest)
+  }
+}
+
+/**
+ * A failed approve: the verification dialog takes the errors that ask for a
+ * fresh second factor; every other refusal (a factor enrolled too recently,
+ * a request that changed, a network failure) is announced, never silent.
+ */
+export function reportApproveFailure<E>(
+  error: E,
+  verify: (error: E) => boolean,
+  announce: (error: E) => void
+): void {
+  if (!verify(error)) announce(error)
 }
 
 /**
