@@ -454,6 +454,31 @@ mod tests {
         assert!(fx.reload(admin.id).await.mfa_secret.is_some());
     }
 
+    /// Wait until a `FOR SHARE` read (setup's challenge read) is blocked on
+    /// a row lock, or until `deadline`. Returns whether one was seen.
+    async fn setup_waits_on_a_row_lock(
+        db: &sea_orm::DatabaseConnection,
+        deadline: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        while chrono::Utc::now() < deadline {
+            let waiting = db
+                .query_one(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT count(*) AS waiting FROM pg_stat_activity \
+                     WHERE wait_event_type = 'Lock' AND query ILIKE '%FOR SHARE%'",
+                ))
+                .await
+                .unwrap()
+                .and_then(|row| row.try_get::<i64>("", "waiting").ok())
+                .unwrap_or(0);
+            if waiting > 0 {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+
     /// A revocation that deletes the challenge while setup is preparing the
     /// second factor, without the user lock (provider teardown deletes
     /// challenges by origin), is waited for: setup reads the challenge
@@ -487,24 +512,11 @@ mod tests {
                 // Commit once setup waits on the challenge row (or after a
                 // deadline, when nothing waits: without the row lock setup
                 // has already read the uncommitted row and written).
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-                while tokio::time::Instant::now() < deadline {
-                    let waiting = fx
-                        .db
-                        .query_one(sea_orm::Statement::from_string(
-                            sea_orm::DatabaseBackend::Postgres,
-                            "SELECT count(*) AS waiting FROM pg_stat_activity \
-                             WHERE wait_event_type = 'Lock' AND query ILIKE '%FOR SHARE%'",
-                        ))
-                        .await
-                        .unwrap()
-                        .and_then(|row| row.try_get::<i64>("", "waiting").ok())
-                        .unwrap_or(0);
-                    if waiting > 0 {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
+                setup_waits_on_a_row_lock(
+                    &fx.db,
+                    chrono::Utc::now() + chrono::Duration::seconds(30),
+                )
+                .await;
                 revocation.commit().await.unwrap();
             }
         );
@@ -532,7 +544,9 @@ mod tests {
             .create_mfa_session(admin.id, &fx.sso_origin)
             .await
             .unwrap();
-        let expires_at = chrono::Utc::now() + chrono::Duration::seconds(3);
+        // Room for setup to prepare its candidate (about a second) and reach
+        // the row lock well before the challenge expires.
+        let expires_at = chrono::Utc::now() + chrono::Duration::seconds(10);
         temps_entities::sessions::Entity::update_many()
             .col_expr(
                 temps_entities::sessions::Column::ExpiresAt,
@@ -555,6 +569,12 @@ mod tests {
                 .user_service
                 .setup_mfa_at_sso_sign_in(admin.id, &token),
             async {
+                // Setup must be waiting on the row before the challenge
+                // expires, or this would not exercise the wait.
+                assert!(
+                    setup_waits_on_a_row_lock(&fx.db, expires_at).await,
+                    "setup reached the challenge row lock before it expired"
+                );
                 // Hold the row past the challenge's expiry, then let go
                 // without changing it.
                 let until = expires_at + chrono::Duration::milliseconds(500);
