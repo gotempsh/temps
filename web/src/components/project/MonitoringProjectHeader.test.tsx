@@ -11,6 +11,7 @@ import {
   type ProjectEnvironmentContextValue,
 } from '@/components/project-frame/project-environment-context'
 import { installBrowserWindow } from '@/test/dom'
+import { mockApi } from '@/test/fetch-mock'
 import { MonitoringProjectHeader } from './MonitoringProjectOverview'
 
 installBrowserWindow()
@@ -22,6 +23,13 @@ const production = {
   slug: 'production',
   is_preview: false,
 } as EnvironmentResponse
+
+const external = {
+  id: 1,
+  slug: 'synthetic',
+  name: 'Synthetic',
+  source_type: 'external',
+} as ProjectResponse
 
 function renderHeader(
   environments: EnvironmentResponse[],
@@ -42,11 +50,7 @@ function renderHeader(
     <QueryClientProvider client={new QueryClient()}>
       <MemoryRouter initialEntries={['/projects/synthetic/errors']}>
         <ProjectEnvironmentContext.Provider value={bar}>
-          <MonitoringProjectHeader
-            project={
-              { id: 1, slug: 'synthetic', name: 'Synthetic' } as ProjectResponse
-            }
-          />
+          <MonitoringProjectHeader project={external} />
         </ProjectEnvironmentContext.Provider>
       </MemoryRouter>
     </QueryClientProvider>
@@ -102,4 +106,16 @@ test('no Add environment while environments load or failed to load', () => {
     expect(view.queryByRole('button', { name: 'Add environment' })).toBeNull()
     cleanup()
   }
+})
+
+test("the project's icon stands before its name, and an external project asks for no deployment media", async () => {
+  const api = mockApi({})
+  const view = renderHeader([production])
+  const heading = view.getByRole('heading', { level: 1, name: 'Synthetic' })
+  const icon = heading.previousElementSibling
+  expect(icon?.getAttribute('aria-hidden')).toBe('true')
+  // Nothing of its own is deployed, so the icon falls back to the initial.
+  expect(icon?.textContent).toBe('S')
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(api.calls).toEqual([])
 })
