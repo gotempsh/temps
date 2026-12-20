@@ -225862,7 +225862,7 @@
             "description": "Storage failure"
           },
           "503": {
-            "description": "The agent proxy is off, not listening or full"
+            "description": "The agent proxy is off, not listening or full, or did not serve the new session, which was then ended: start again"
           }
         },
         "security": [
@@ -225903,6 +225903,9 @@
           },
           "500": {
             "description": "Storage failure"
+          },
+          "503": {
+            "description": "Ended, but the agent proxy has not confirmed its connections are closed: end it again"
           }
         },
         "security": [
@@ -225965,7 +225968,7 @@
             "description": "Storage failure"
           },
           "503": {
-            "description": "The agent proxy is off, not listening or full"
+            "description": "The agent proxy is off, not listening or full, or did not serve the new session, which was then ended: start again"
           }
         },
         "security": [

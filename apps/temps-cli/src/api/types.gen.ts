@@ -122929,7 +122929,7 @@ export type StartAgentSessionErrors = {
      */
     500: unknown;
     /**
-     * The agent proxy is off, not listening or full
+     * The agent proxy is off, not listening or full, or did not serve the new session, which was then ended: start again
      */
     503: unknown;
 };
@@ -122969,6 +122969,10 @@ export type EndAgentSessionErrors = {
      * Storage failure
      */
     500: unknown;
+    /**
+     * Ended, but the agent proxy has not confirmed its connections are closed: end it again
+     */
+    503: unknown;
 };
 
 export type EndAgentSessionResponses = {
@@ -123011,7 +123015,7 @@ export type RenewAgentSessionErrors = {
      */
     500: unknown;
     /**
-     * The agent proxy is off, not listening or full
+     * The agent proxy is off, not listening or full, or did not serve the new session, which was then ended: start again
      */
     503: unknown;
 };
