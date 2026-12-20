@@ -61,9 +61,7 @@ export function SsoLinkCard() {
       </CardHeader>
       <CardContent className="space-y-4">
         {link.isError && link.data ? (
-          <p className="text-sm text-destructive">
-            {problemDetail(link.error, 'Could not refresh your sign-in links.')}
-          </p>
+          <RefreshFailed detail={problemDetail(link.error, '')} />
         ) : null}
         {link.isPending ? (
           <Skeleton className="h-10 w-full" />
@@ -114,5 +112,15 @@ export function SsoLinkCard() {
         {verificationDialog}
       </CardContent>
     </Card>
+  )
+}
+
+/** A refresh failed: the list below is what loaded before. */
+function RefreshFailed({ detail }: { detail: string }) {
+  return (
+    <div className="space-y-1 text-sm text-destructive">
+      <p>Could not refresh your sign-in links.</p>
+      {detail ? <p>{detail}</p> : null}
+    </div>
   )
 }

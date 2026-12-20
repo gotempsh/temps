@@ -99,5 +99,38 @@ test('a failed refresh keeps the loaded identities and says it failed', async ()
   await waitFor(() =>
     expect(view.getByText('The sign-in links could not be read.')).toBeTruthy()
   )
+  expect(view.getByText('Could not refresh your sign-in links.')).toBeTruthy()
+  expect(view.getByText('Example SSO')).toBeTruthy()
+})
+
+test('a failed refresh without a server explanation still says it failed', async () => {
+  let fail = false
+  mockApi({
+    'GET /users/me/sso-link': () =>
+      fail
+        ? jsonResponse({ title: 'Internal Server Error', status: 500 }, 500)
+        : jsonResponse({
+            identities: linked,
+            link_allowed_until: null,
+            link_requires_permission: false,
+          }),
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const view = render(
+    <QueryClientProvider client={client}>
+      <SsoLinkCard />
+    </QueryClientProvider>
+  )
+  expect(await view.findByText('Example SSO')).toBeTruthy()
+
+  fail = true
+  await act(async () => {
+    await client.refetchQueries()
+  })
+  await waitFor(() =>
+    expect(view.getByText('Could not refresh your sign-in links.')).toBeTruthy()
+  )
   expect(view.getByText('Example SSO')).toBeTruthy()
 })

@@ -91,19 +91,20 @@ export function PendingRoleElevationsCard({ enabled }: { enabled: boolean }) {
 
   const loadError = query.isError ? (
     <LoadError
-      message={problemDetail(
-        query.error,
+      summary={
         query.data
           ? 'Could not refresh the role requests.'
           : 'Could not load the role requests waiting for confirmation.'
-      )}
+      }
+      detail={problemDetail(query.error, '')}
       retrying={query.isFetching}
       onRetry={() => void query.refetch()}
     />
   ) : null
-  // Only a failed first read replaces the card: after a failed refresh the
-  // loaded requests, the page and any open verification stay in place.
-  if (enabled && query.isError && !query.data) {
+  // Only a failed read with nothing to show replaces the card: after a
+  // failed refresh the loaded requests, the page and any open verification
+  // stay in place, and a refresh of an empty list still says it failed.
+  if (enabled && query.isError && (!query.data || query.data.total === 0)) {
     return (
       <Card>
         <CardHeader>
@@ -199,17 +200,22 @@ export function PendingRoleElevationsCard({ enabled }: { enabled: boolean }) {
 }
 
 function LoadError({
-  message,
+  summary,
+  detail,
   retrying,
   onRetry,
 }: {
-  message: string
+  summary: string
+  detail: string
   retrying: boolean
   onRetry: () => void
 }) {
   return (
     <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-      <p className="text-sm text-destructive">{message}</p>
+      <div className="space-y-1 text-sm text-destructive">
+        <p>{summary}</p>
+        {detail && detail !== summary ? <p>{detail}</p> : null}
+      </div>
       <Button size="sm" variant="outline" disabled={retrying} onClick={onRetry}>
         {retrying && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
         Retry
