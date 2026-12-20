@@ -494,7 +494,7 @@ fn classify_api_key_lookup<T>(
             | E::AgentKeyExpiryTooLate { .. }
             | E::AgentKeyLifetimeTooLong { .. }
             | E::AgentKeyRevoked { .. }
-            | E::AgentKeyNotRotatable { .. },
+            | E::AgentKeyAdminOnly { .. },
         )) => CredentialLookup::Rejected,
         Err(LookupTimedOut) => CredentialLookup::Unavailable(timed_out_reason()),
     }

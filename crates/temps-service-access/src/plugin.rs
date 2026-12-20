@@ -49,10 +49,16 @@ impl ServiceAccessPlugin {
             plugin_name: "service-access".to_owned(),
             error: error.to_string(),
         })?;
+        let gateway = Arc::new(gateway);
+        // A rotated, revoked, deleted or shortened agent key ends or cuts its
+        // sessions in the database; the API keys endpoints wake the proxy so
+        // it drops them now.
+        context
+            .register_service(Arc::clone(&gateway) as Arc<dyn temps_auth::AgentKeyChangeListener>);
         context.register_service(Arc::new(AgentAccessService::new(
             Arc::clone(&db),
             context.require_service::<temps_config::ConfigService>(),
-            Arc::new(gateway),
+            gateway,
         )));
         context.register_service(agent_slot);
         context.register_service(Arc::new(AccessLogService::new(Arc::clone(&db))));

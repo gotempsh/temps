@@ -404,6 +404,16 @@ impl AgentGateway {
     }
 }
 
+impl temps_auth::AgentKeyChangeListener for AgentGateway {
+    fn agent_key_changed(&self, api_key_id: i32) {
+        tracing::debug!(
+            api_key_id,
+            "Agent key changed; reconciling the agent proxy now"
+        );
+        self.wake();
+    }
+}
+
 impl Drop for AgentGateway {
     fn drop(&mut self) {
         if let Ok(mut task) = self.reconciler.lock() {

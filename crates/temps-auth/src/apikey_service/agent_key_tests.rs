@@ -189,12 +189,30 @@ async fn agent_keys_are_issued_only_from_a_vault_with_a_bounded_expiry() {
         matches!(error, ApiKeyServiceError::AgentKeyExpiryTooLate { .. }),
         "{error}"
     );
+    // Nor clear it.
+    let error = service
+        .update_api_key(
+            issuer.id,
+            row.id,
+            UpdateApiKeyRequest {
+                name: None,
+                is_active: None,
+                permissions: None,
+                expires_at: Some(None),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ApiKeyServiceError::ExpiryRequired { api_key_id } if api_key_id == row.id),
+        "{error}"
+    );
 }
 
 #[tokio::test]
-async fn a_revoked_agent_key_stays_revoked_and_an_agent_key_is_not_rotated() {
+async fn rotating_an_agent_key_keeps_its_bundle_and_retires_the_old_secret() {
     let (db, service, issuer, bundle_id) = setup().await;
-    let (row, secret) = ApiKeyService::insert_agent_key(
+    let (row, old_secret) = ApiKeyService::insert_agent_key(
         db.db.as_ref(),
         issuer.id,
         "rotating",
@@ -204,21 +222,38 @@ async fn a_revoked_agent_key_stays_revoked_and_an_agent_key_is_not_rotated() {
     .await
     .unwrap();
 
-    // Rotation would keep its sessions on the old secret's authority.
-    let error = service.rotate_api_key(issuer.id, row.id).await.unwrap_err();
+    let rotated = service.rotate_api_key(issuer.id, row.id).await.unwrap();
     assert!(
-        matches!(error, ApiKeyServiceError::AgentKeyNotRotatable { api_key_id } if api_key_id == row.id),
-        "{error}"
+        rotated.api_key.starts_with(AGENT_KEY_PREFIX),
+        "{}",
+        rotated.key_prefix
     );
-    assert_eq!(
-        error.to_problem().status_code,
-        axum::http::StatusCode::CONFLICT
-    );
+    assert_eq!(rotated.role_type, "vault_launcher");
+    assert_eq!(rotated.expires_at, row.expires_at);
     let validated = service
-        .validate_api_key_with_scope(secret.expose())
+        .validate_api_key_with_scope(&rotated.api_key)
         .await
         .unwrap();
+    assert_eq!(validated.id, row.id);
     assert_eq!(validated.bundle_id.as_deref(), Some(bundle_id.as_str()));
+    assert!(service
+        .validate_api_key_with_scope(old_secret.expose())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn a_revoked_agent_key_stays_revoked() {
+    let (db, service, issuer, bundle_id) = setup().await;
+    let (row, _) = ApiKeyService::insert_agent_key(
+        db.db.as_ref(),
+        issuer.id,
+        "revoked",
+        &bundle_id,
+        Utc::now() + Duration::days(30),
+    )
+    .await
+    .unwrap();
 
     service.deactivate_api_key(issuer.id, row.id).await.unwrap();
     let error = service

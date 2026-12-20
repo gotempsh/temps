@@ -224,6 +224,31 @@ DROP TRIGGER IF EXISTS access_api_key_deletion ON api_keys;
 CREATE TRIGGER access_api_key_deletion BEFORE DELETE ON api_keys
  FOR EACH ROW WHEN (OLD.bundle_id IS NOT NULL) EXECUTE FUNCTION access_api_key_revoked();
 
+-- Rotating a key (a new hash) or moving its expiry to the past ends its
+-- live sessions and grants; moving the expiry earlier cuts them to it. Same
+-- transaction as the key write, so no session outlives the key that holds it.
+CREATE OR REPLACE FUNCTION access_api_key_changed() RETURNS trigger
+LANGUAGE plpgsql AS $$ DECLARE consumer text := 'consumer_api_key_' || NEW.id; BEGIN
+ IF NEW.key_hash IS DISTINCT FROM OLD.key_hash
+    OR NEW.expires_at IS NULL OR NEW.expires_at <= now() THEN
+  UPDATE access_grants SET revoked_at = now(), version = version + 1
+   WHERE sandbox_id IS NULL AND access_consumer_id = consumer AND revoked_at IS NULL;
+  UPDATE access_sessions SET revoked_at = now()
+   WHERE consumer_kind = 'api_key' AND access_consumer_id = consumer AND revoked_at IS NULL;
+ ELSIF NEW.expires_at < OLD.expires_at THEN
+  UPDATE access_grants SET expires_at = NEW.expires_at, version = version + 1
+   WHERE sandbox_id IS NULL AND access_consumer_id = consumer AND revoked_at IS NULL
+     AND expires_at > NEW.expires_at;
+  UPDATE access_sessions SET expires_at = NEW.expires_at
+   WHERE consumer_kind = 'api_key' AND access_consumer_id = consumer AND revoked_at IS NULL
+     AND expires_at > NEW.expires_at;
+ END IF;
+ RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS access_api_key_change ON api_keys;
+CREATE TRIGGER access_api_key_change AFTER UPDATE OF key_hash, expires_at ON api_keys
+ FOR EACH ROW WHEN (OLD.bundle_id IS NOT NULL) EXECUTE FUNCTION access_api_key_changed();
+
 -- Who an agent key's events belong to, kept after the key and its consumer
 -- are deleted: no foreign key, written when the key is issued or renamed.
 CREATE TABLE IF NOT EXISTS access_consumer_attributions (
@@ -275,6 +300,8 @@ END $$;
 DROP TRIGGER IF EXISTS access_consumer_attribution ON api_keys;
 DROP FUNCTION IF EXISTS access_consumer_attribution();
 DROP TABLE IF EXISTS access_consumer_attributions;
+DROP TRIGGER IF EXISTS access_api_key_change ON api_keys;
+DROP FUNCTION IF EXISTS access_api_key_changed();
 DROP TRIGGER IF EXISTS access_api_key_deletion ON api_keys;
 DROP TRIGGER IF EXISTS access_api_key_deactivation ON api_keys;
 DROP FUNCTION IF EXISTS access_api_key_revoked();
@@ -528,6 +555,66 @@ INSERT INTO access_sessions(id,vault_id,link_id,legacy_project_link,bundle_id,bu
         // And up applies again over the restored schema.
         Migration.up(&manager).await.unwrap();
         db.execute_unprepared(&agent_key(9965)).await.unwrap();
+        test.cleanup().await;
+    }
+
+    /// A key's issuer is whoever created it (`created_by_user_id`), falling
+    /// back to its owner, and stays recorded through a rename and after the
+    /// key is deleted.
+    #[tokio::test]
+    async fn the_issuer_is_the_creator_and_outlives_renames_and_deletion() {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping agent key issuer attribution: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        db.execute_unprepared(FIXTURE).await.unwrap();
+        db.execute_unprepared(
+            "INSERT INTO users(id,name,email) VALUES(9962,'Creator','vault-agent-keys-creator@example.com')",
+        )
+        .await
+        .unwrap();
+        // Owned by 9961, created by 9962; and one with no creator recorded.
+        db.execute_unprepared(&key(
+            9971,
+            "tkv_",
+            ",bundle_id,expires_at,created_by_user_id",
+            "'vault_launcher',true,now(),now(),'bundle_agent',now()+interval '30 days',9962",
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&agent_key(9972)).await.unwrap();
+        let issuers = "SELECT consumer_id || ' ' || name || ' ' || issued_by \
+             FROM access_consumer_attributions ORDER BY 1";
+        assert_eq!(
+            strings(&db, issuers).await,
+            vec![
+                "consumer_api_key_9971 Agent 9971 9962".to_string(),
+                "consumer_api_key_9972 Agent 9972 9961".to_string(),
+            ]
+        );
+
+        db.execute_unprepared("UPDATE api_keys SET name='renamed' WHERE id=9971")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM api_keys WHERE id IN (9971,9972)")
+            .await
+            .unwrap();
+        assert_eq!(
+            strings(&db, issuers).await,
+            vec![
+                "consumer_api_key_9971 renamed 9962".to_string(),
+                "consumer_api_key_9972 Agent 9972 9961".to_string(),
+            ]
+        );
+        db.execute_unprepared("DELETE FROM access_consumer_attributions")
+            .await
+            .unwrap();
         test.cleanup().await;
     }
 

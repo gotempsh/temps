@@ -33,6 +33,14 @@ pub const AGENT_KEY_PREFIX: &str = "tkv_";
 /// The longest an agent key may live, counted from its creation.
 pub const AGENT_KEY_MAX_DAYS: i64 = 90;
 
+/// Told when an agent key changed through the API keys endpoints (rotated,
+/// deactivated, deleted, its expiry moved). The database already ended or cut
+/// the key's sessions in the same transaction; this only asks whoever serves
+/// them (the agent proxy) to drop them now rather than at its next pass.
+pub trait AgentKeyChangeListener: Send + Sync {
+    fn agent_key_changed(&self, api_key_id: i32);
+}
+
 /// A key's enabled and expiry state at the time of the response, computed by
 /// the service so every client classifies a key the same way. `active` does
 /// not by itself mean a request with the key is accepted: validation also
@@ -365,10 +373,13 @@ pub enum ApiKeyServiceError {
     AgentKeyRevoked { api_key_id: i32 },
 
     #[error(
-        "agent key {api_key_id} cannot be rotated: issue a new key for its bundle, \
-         then revoke this one, which also ends its sessions"
+        "only an instance administrator can {action} agent key {api_key_id}; agent keys \
+         are issued and managed by administrators"
     )]
-    AgentKeyNotRotatable { api_key_id: i32 },
+    AgentKeyAdminOnly {
+        api_key_id: i32,
+        action: &'static str,
+    },
 }
 
 impl ApiKeyServiceError {
@@ -455,10 +466,10 @@ impl ApiKeyServiceError {
                 .title("Agent Key Revoked")
                 .detail(self.to_string())
                 .build(),
-            ApiKeyServiceError::AgentKeyNotRotatable { .. } => {
-                ErrorBuilder::new(StatusCode::CONFLICT)
-                    .type_("https://temps.sh/probs/agent-key-not-rotatable")
-                    .title("Agent Key Cannot Be Rotated")
+            ApiKeyServiceError::AgentKeyAdminOnly { .. } => {
+                ErrorBuilder::new(StatusCode::FORBIDDEN)
+                    .type_("https://temps.sh/probs/agent-key-admin-only")
+                    .title("Agent Keys Are Managed By Administrators")
                     .detail(self.to_string())
                     .build()
             }
@@ -1275,12 +1286,15 @@ impl ApiKeyService {
                 ApiKeyServiceError::NotFound(format!("API key {} not found", api_key_id))
             })?;
 
-        // A new secret would leave the key's live sessions running on the
-        // old one's authority; a new key plus a revocation ends them.
-        if api_key.bundle_id.is_some() {
-            return Err(ApiKeyServiceError::AgentKeyNotRotatable { api_key_id });
-        }
-        let new_secret = self.generate_api_key_for_scope(api_key.project_id);
+        // An agent key keeps its bundle and gets a new tkv_ secret. Its
+        // sessions run on the old secret's authority, so the hash change ends
+        // them and their grants in this transaction (the
+        // access_api_key_change trigger), like a revocation.
+        let new_secret = if api_key.bundle_id.is_some() {
+            generate_secret(AGENT_KEY_PREFIX)
+        } else {
+            self.generate_api_key_for_scope(api_key.project_id)
+        };
         let key_hash = self.hash_api_key(&new_secret);
         let key_prefix = new_secret.chars().take(8).collect::<String>();
 

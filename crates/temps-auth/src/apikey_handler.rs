@@ -45,6 +45,40 @@ pub struct ApiKeyState {
     pub audit_service: Arc<dyn temps_core::AuditLogger>,
     /// Central policy evaluator for sensitive mutations.
     pub sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
+    /// Told when an agent key changed here, so its sessions stop at once.
+    /// Absent when no plugin serves agent sessions.
+    pub agent_key_listener: Option<Arc<dyn crate::apikey_service::AgentKeyChangeListener>>,
+}
+
+impl ApiKeyState {
+    /// Tells the agent proxy, if one runs, that this agent key changed.
+    fn agent_key_changed(&self, role_type: &str, api_key_id: i32) {
+        if temps_authz::Role::from_str(role_type) != Some(temps_authz::Role::VaultLauncher) {
+            return;
+        }
+        if let Some(listener) = &self.agent_key_listener {
+            listener.agent_key_changed(api_key_id);
+        }
+    }
+}
+
+/// Agent keys are issued by administrators (ADR-132 §1), so only an
+/// administrator rotates one or moves its expiry.
+fn require_admin_for_agent_key(
+    auth: &temps_authz::AuthContext,
+    role_type: &str,
+    api_key_id: i32,
+    action: &'static str,
+) -> Result<(), Problem> {
+    if temps_authz::Role::from_str(role_type) == Some(temps_authz::Role::VaultLauncher)
+        && !auth.is_admin()
+    {
+        return Err(
+            crate::apikey_service::ApiKeyServiceError::AgentKeyAdminOnly { api_key_id, action }
+                .to_problem(),
+        );
+    }
+    Ok(())
 }
 
 /// Privilege-escalation ceiling: an API key must never grant more than the
@@ -341,12 +375,30 @@ pub async fn update_api_key(
     .filter_map(|(field, set)| set.then_some(field))
     .collect::<Vec<_>>();
 
+    if request.expires_at.is_some() {
+        let target = state
+            .api_key_service
+            .get_api_key(auth.user_id(), api_key_id)
+            .await
+            .map_err(|e| e.to_problem())?;
+        let unchanged = matches!(request.expires_at, Some(at) if at == target.expires_at);
+        if !unchanged {
+            require_admin_for_agent_key(
+                &auth,
+                &target.role_type,
+                api_key_id,
+                "change the expiry of",
+            )?;
+        }
+    }
+
     let api_key = state
         .api_key_service
         .update_api_key(auth.user_id(), api_key_id, request.into())
         .await
         .map_err(|e| e.to_problem())?;
 
+    state.agent_key_changed(&api_key.role_type, api_key.id);
     audit_api_key_update(&state, &auth, &metadata, &api_key, changed_fields).await;
     Ok(Json(api_key))
 }
@@ -411,6 +463,7 @@ pub async fn delete_api_key(
         .delete_api_key(auth.user_id(), api_key_id)
         .await
         .map_err(|e| e.to_problem())?;
+    state.agent_key_changed(&deleted.role_type, deleted.id);
 
     let audit = ApiKeyDeletedAudit {
         context: AuditContext {
@@ -463,6 +516,7 @@ pub async fn deactivate_api_key(
         .deactivate_api_key(auth.user_id(), api_key_id)
         .await
         .map_err(|e| e.to_problem())?;
+    state.agent_key_changed(&api_key.role_type, api_key.id);
     audit_api_key_update(&state, &auth, &metadata, &api_key, vec!["is_active"]).await;
     Ok(Json(api_key))
 }
@@ -513,7 +567,6 @@ pub async fn activate_api_key(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Not found"),
-        (status = 409, description = "An agent key: issue a new one and revoke it instead"),
         (status = 428, description = "Recent MFA verification required"),
         (status = 500, description = "Internal server error")
     ),
@@ -543,21 +596,24 @@ pub async fn rotate_api_key(
         .get_api_key(auth.user_id(), api_key_id)
         .await
         .map_err(|e| e.to_problem())?;
-    // Said before the ceiling check, which no caller passes for an agent
-    // key's role and would answer with a misleading 403.
+    // An agent key's role carries no permissions to compare against the
+    // caller's; what bounds it is that only an administrator manages one.
     if temps_authz::Role::from_str(&target.role_type) == Some(temps_authz::Role::VaultLauncher) {
-        return Err(
-            crate::apikey_service::ApiKeyServiceError::AgentKeyNotRotatable { api_key_id }
-                .to_problem(),
-        );
+        require_admin_for_agent_key(&auth, &target.role_type, api_key_id, "rotate")?;
+    } else {
+        enforce_permission_ceiling_for_role(
+            &auth,
+            &target.role_type,
+            target.permissions.as_deref(),
+        )?;
     }
-    enforce_permission_ceiling_for_role(&auth, &target.role_type, target.permissions.as_deref())?;
 
     let rotated = state
         .api_key_service
         .rotate_api_key(auth.user_id(), api_key_id)
         .await
         .map_err(|e| e.to_problem())?;
+    state.agent_key_changed(&rotated.role_type, rotated.id);
 
     let audit = ApiKeyRotatedAudit {
         context: AuditContext {
@@ -682,7 +738,7 @@ mod tests {
     use temps_entities::users;
 
     use crate::context::AuthContext;
-    use crate::permissions::Role;
+    use crate::permissions::{Permission, Role};
 
     struct RequireVerificationAuthorizer;
 
@@ -718,6 +774,7 @@ mod tests {
             telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
             audit_service: Arc::new(NoopAuditLogger),
             sensitive_action_authorizer: Arc::new(RequireVerificationAuthorizer),
+            agent_key_listener: None,
         })
     }
 
@@ -826,12 +883,9 @@ mod tests {
         }
     }
 
-    /// An agent key cannot be rotated: an administrator is told so with a
-    /// 409, not the 403 the permission ceiling would give for its role.
-    #[tokio::test]
-    async fn rotating_an_agent_key_is_a_409_naming_the_key() {
+    fn agent_key_row() -> temps_entities::api_keys::Model {
         let now = Utc::now();
-        let agent_key = temps_entities::api_keys::Model {
+        temps_entities::api_keys::Model {
             id: 123,
             name: "laptop agent".to_string(),
             key_hash: "hash".to_string(),
@@ -849,36 +903,92 @@ mod tests {
             project_id: None,
             environment_id: None,
             bundle_id: Some("bundle_fixture".to_string()),
-        };
+        }
+    }
+
+    /// A caller allowed to manage API keys, but not an administrator.
+    fn key_manager_auth() -> AuthContext {
+        AuthContext::new_api_key(
+            test_user(42),
+            Some(Role::Custom),
+            Some(vec![
+                Permission::ApiKeysRead,
+                Permission::ApiKeysWrite,
+                Permission::ApiKeysCreate,
+            ]),
+            "key manager".to_string(),
+            7,
+        )
+    }
+
+    fn agent_key_state() -> Arc<ApiKeyState> {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![agent_key]])
+                .append_query_results([vec![agent_key_row()]])
                 .into_connection(),
         );
-        let state = Arc::new(ApiKeyState {
+        Arc::new(ApiKeyState {
             api_key_service: Arc::new(ApiKeyService::new(db)),
             telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
             audit_service: Arc::new(NoopAuditLogger),
             sensitive_action_authorizer: Arc::new(AllowAuthorizer),
-        });
-        let error = match rotate_api_key(
-            RequireAuth(persisted_admin_auth()),
-            State(state),
-            Extension(request_metadata()),
-            Path(123),
-        )
-        .await
-        {
-            Err(error) => error,
-            Ok(_) => panic!("an agent key must not be rotated"),
-        };
-        assert_eq!(error.status_code, StatusCode::CONFLICT);
+            agent_key_listener: None,
+        })
+    }
+
+    fn assert_admin_only(error: Problem) {
+        assert_eq!(error.status_code, StatusCode::FORBIDDEN);
+        assert_eq!(
+            error.body.get("type").and_then(|t| t.as_str()),
+            Some("https://temps.sh/probs/agent-key-admin-only")
+        );
         let detail = error
             .body
             .get("detail")
             .and_then(|d| d.as_str())
             .unwrap_or_default();
         assert!(detail.contains("123"), "{detail}");
+    }
+
+    /// Agent keys are an administrator's: anyone else who may manage API
+    /// keys is refused rotating one, before the service runs.
+    #[tokio::test]
+    async fn rotating_an_agent_key_takes_an_administrator() {
+        let error = match rotate_api_key(
+            RequireAuth(key_manager_auth()),
+            State(agent_key_state()),
+            Extension(request_metadata()),
+            Path(123),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("only an administrator rotates an agent key"),
+        };
+        assert_admin_only(error);
+    }
+
+    /// Nor may they move its expiry.
+    #[tokio::test]
+    async fn moving_an_agent_key_s_expiry_takes_an_administrator() {
+        let error = match update_api_key(
+            RequireAuth(key_manager_auth()),
+            State(agent_key_state()),
+            Extension(request_metadata()),
+            Path(123),
+            Json(UpdateApiKeyRequest {
+                name: None,
+                is_active: None,
+                permissions: None,
+                expires_at: Some(Some(Utc::now() + chrono::Duration::days(1))),
+            }),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("only an administrator moves an agent key's expiry"),
+        };
+        assert_admin_only(error);
     }
 
     fn custom_request(permissions: Vec<&str>) -> CreateApiKeyRequest {
@@ -1142,6 +1252,7 @@ mod tests {
                 sensitive_action_authorizer: Arc::new(
                     crate::sensitive_action::DefaultSensitiveActionAuthorizer::new(db.db.clone()),
                 ),
+                agent_key_listener: None,
             }));
         let send = |method: &'static str, path: String, actor: Option<AuthContext>, body: Body| {
             let mut request = Request::builder()
@@ -1328,6 +1439,7 @@ mod tests {
             telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
             audit_service: audit.clone(),
             sensitive_action_authorizer: Arc::new(RequireVerificationAuthorizer),
+            agent_key_listener: None,
         });
         (state, audit)
     }

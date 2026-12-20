@@ -92,7 +92,7 @@ async fn fixture(name: &str) -> Option<Fixture> {
         .unwrap();
     let db = test.connection_arc();
     db.execute_unprepared(&format!(
-        "INSERT INTO users (id,name,email) VALUES ({ADMIN},'Admin','agent-admin@example.com'); \
+        "INSERT INTO users (id,name,email,created_at,updated_at) VALUES ({ADMIN},'Admin','agent-admin@example.com',now(),now()); \
          INSERT INTO roles (name,created_at,updated_at) SELECT 'admin',now(),now() WHERE NOT EXISTS (SELECT 1 FROM roles WHERE name='admin'); \
          INSERT INTO user_roles (user_id,role_id,created_at,updated_at) SELECT {ADMIN},id,now(),now() FROM roles WHERE name='admin'; \
          INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,created_at,updated_at) VALUES (9901,'Agents','repo','owner','/','main','nodejs','agent-tests',now(),now())"
@@ -985,4 +985,190 @@ async fn a_key_cannot_renew_or_end_another_key_s_session_of_the_same_bundle() {
         .end_session(f.key_id, &renewal.session_id)
         .await
         .unwrap();
+}
+
+async fn session_row(db: &sea_orm::DatabaseConnection, id: &str) -> Option<sessions::Model> {
+    sessions::Entity::find_by_id(id).one(db).await.unwrap()
+}
+
+async fn session_grants(
+    db: &sea_orm::DatabaseConnection,
+    session: &sessions::Model,
+) -> Vec<temps_entities::access_grants::Model> {
+    temps_entities::access_grants::Entity::find()
+        .filter(temps_entities::access_grants::Column::Id.is_in(session.grant_ids.clone()))
+        .all(db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn rotating_an_agent_key_ends_its_sessions_and_keeps_its_bundle() {
+    let Some(f) = fixture("agent key rotation").await else {
+        return;
+    };
+    let session = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap();
+    assert_eq!(f.agent.gateway().live_sessions(), 1);
+
+    let keys = temps_auth::ApiKeyService::new(f.db.clone());
+    let rotated = keys.rotate_api_key(ADMIN, f.key_id).await.unwrap();
+
+    // The old secret's sessions and grants end with the rotation.
+    let row = session_row(f.db.as_ref(), &session.session_id)
+        .await
+        .unwrap();
+    assert!(row.revoked_at.is_some(), "rotation ends the key's sessions");
+    assert!(session_grants(f.db.as_ref(), &row)
+        .await
+        .iter()
+        .all(|g| g.revoked_at.is_some()));
+    f.agent.gateway().apply_now().await.unwrap();
+    assert_eq!(f.agent.gateway().live_sessions(), 0);
+    let reply = connect_through(&session, &session.token, "api0.example.com:443").await;
+    assert!(refused(&reply), "{reply}");
+    let error = f
+        .agent
+        .renew_session(f.key_id, &f.bundle.id, &session.session_id, no_env())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AgentAccessError::SessionEnded { .. }),
+        "{error}"
+    );
+
+    // The replacement is the same agent key, scoped to the same bundle, and
+    // starts a session of its own.
+    assert!(rotated.api_key.starts_with(temps_auth::AGENT_KEY_PREFIX));
+    let validated = keys
+        .validate_api_key_with_scope(&rotated.api_key)
+        .await
+        .unwrap();
+    assert_eq!(validated.id, f.key_id);
+    assert_eq!(validated.bundle_id.as_deref(), Some(f.bundle.id.as_str()));
+    assert_eq!(validated.role, Some(temps_auth::Role::VaultLauncher));
+    let fresh = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap();
+    let reply = connect_through(&fresh, &fresh.token, "api0.example.com:443").await;
+    assert!(!refused(&reply), "{reply}");
+}
+
+#[tokio::test]
+async fn moving_an_agent_key_s_expiry_earlier_cuts_its_sessions() {
+    let Some(f) = fixture("agent key expiry shortened").await else {
+        return;
+    };
+    let session = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap();
+    let keys = temps_auth::ApiKeyService::new(f.db.clone());
+
+    // Earlier than the session's end: the session and its grants end then.
+    let expiry = Utc::now() + Duration::seconds(120);
+    assert!(expiry < session.expires_at);
+    keys.update_api_key(
+        ADMIN,
+        f.key_id,
+        temps_auth::UpdateApiKeyRequest {
+            name: None,
+            is_active: None,
+            permissions: None,
+            expires_at: Some(Some(expiry)),
+        },
+    )
+    .await
+    .unwrap();
+    let row = session_row(f.db.as_ref(), &session.session_id)
+        .await
+        .unwrap();
+    assert!(row.revoked_at.is_none());
+    assert!(
+        (row.expires_at - expiry).num_milliseconds().abs() < 1,
+        "session ends at {}, key at {expiry}",
+        row.expires_at
+    );
+    let grants = session_grants(f.db.as_ref(), &row).await;
+    assert!(!grants.is_empty());
+    assert!(grants.iter().all(|g| g.expires_at <= expiry), "{grants:?}");
+
+    // Later again: nothing is extended.
+    keys.update_api_key(
+        ADMIN,
+        f.key_id,
+        temps_auth::UpdateApiKeyRequest {
+            name: None,
+            is_active: None,
+            permissions: None,
+            expires_at: Some(Some(Utc::now() + Duration::days(20))),
+        },
+    )
+    .await
+    .unwrap();
+    let row = session_row(f.db.as_ref(), &session.session_id)
+        .await
+        .unwrap();
+    assert!((row.expires_at - expiry).num_milliseconds().abs() < 1);
+
+    // An expiry already past (the endpoint refuses one; a direct write does
+    // not) ends them, and the proxy stops serving the token.
+    f.db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE api_keys SET expires_at = now() - interval '1 second' WHERE id = $1",
+        [f.key_id.into()],
+    ))
+    .await
+    .unwrap();
+    let row = session_row(f.db.as_ref(), &session.session_id)
+        .await
+        .unwrap();
+    assert!(row.revoked_at.is_some());
+    assert!(session_grants(f.db.as_ref(), &row)
+        .await
+        .iter()
+        .all(|g| g.revoked_at.is_some()));
+    f.agent.gateway().apply_now().await.unwrap();
+    let reply = connect_through(&session, &session.token, "api0.example.com:443").await;
+    assert!(refused(&reply), "{reply}");
+}
+
+#[tokio::test]
+async fn deleting_an_agent_key_from_the_api_keys_list_ends_its_sessions() {
+    let Some(f) = fixture("agent key deleted from the key list").await else {
+        return;
+    };
+    let session = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap();
+    assert_eq!(f.agent.gateway().live_sessions(), 1);
+
+    temps_auth::ApiKeyService::new(f.db.clone())
+        .delete_api_key(ADMIN, f.key_id)
+        .await
+        .unwrap();
+    assert!(session_row(f.db.as_ref(), &session.session_id)
+        .await
+        .is_none());
+    f.agent.gateway().apply_now().await.unwrap();
+    assert_eq!(f.agent.gateway().live_sessions(), 0);
+    let reply = connect_through(&session, &session.token, "api0.example.com:443").await;
+    assert!(refused(&reply), "{reply}");
+    let error = f
+        .agent
+        .renew_session(f.key_id, &f.bundle.id, &session.session_id, no_env())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AgentAccessError::KeyInactive { .. }),
+        "{error}"
+    );
 }
