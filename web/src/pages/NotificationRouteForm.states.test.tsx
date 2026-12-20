@@ -102,6 +102,7 @@ test('a route whose projects were all deleted says it forwards nothing', () => {
     project_filter: true,
     projects: [],
     sources: ['uptime'],
+    has_hidden_projects: false,
     created_at: '1970-01-01T00:00:00Z',
     updated_at: '1970-01-01T00:00:00Z',
   })
@@ -114,5 +115,27 @@ test('a route whose projects were all deleted says it forwards nothing', () => {
   expect(html).not.toContain(
     'All projects, and notifications that belong to none.'
   )
+  client.clear()
+})
+
+test('a route that also forwards projects the user cannot access cannot be saved', () => {
+  const client = createClient()
+  client.setQueryData(routeKey, {
+    id: 7,
+    name: 'Shared alerts',
+    enabled: true,
+    min_severity: 'debug',
+    max_severity: 'emergency',
+    provider_ids: [1],
+    project_filter: true,
+    projects: [{ project_id: 3, environment_id: null }],
+    sources: [],
+    has_hidden_projects: true,
+    created_at: '1970-01-01T00:00:00Z',
+    updated_at: '1970-01-01T00:00:00Z',
+  })
+  const html = render(client)
+  expect(html).toContain('Only part of this route is shown')
+  expect(html).toMatch(/<button[^>]*type="submit"[^>]*disabled=""/)
   client.clear()
 })

@@ -4,8 +4,14 @@
 import type { NotificationProviderResponse } from '@/api/client/types.gen'
 import { describe, expect, it } from 'bun:test'
 import {
+  WAL_ALARM_COVERAGE_QUERY,
   applyDraftEdit,
   applyProviderToggles,
+  applyRouteProjectEdits,
+  cronAlarmCoverageQuery,
+  noRouteProjectEdits,
+  recordRouteProjectChange,
+  routeProjectsEdited,
   configuredSlackChannel,
   metricRuleCoverageEnvironment,
   routeProjectsLabel,
@@ -284,5 +290,102 @@ describe('metric rule coverage environment', () => {
 
   it("a rule a deployment's config declares carries that environment", () => {
     expect(metricRuleCoverageEnvironment({ environment_id: 31 })).toBe(31)
+  })
+})
+
+describe('route project edits', () => {
+  const p = (project_id: number, environment_id: number | null = null) => ({
+    project_id,
+    environment_id,
+  })
+
+  it('applies the user ticks over the saved projects, not over the ones first loaded', () => {
+    // Saved [1, 2]; the user ticks 3; another operator removed 2 meanwhile.
+    const saved = [p(1), p(2)]
+    const edits = recordRouteProjectChange(
+      saved,
+      noRouteProjectEdits(),
+      saved,
+      [...saved, p(3)]
+    )
+    const refetched = [p(1)]
+    const projects = applyRouteProjectEdits(refetched, edits)
+    expect(projects).toEqual([p(1), p(3)])
+    expect(
+      routeUpdateBody(
+        { project_filter: true, projects: refetched, sources: [] },
+        { project_filter: true, projects, sources: [] }
+      )
+    ).toEqual({ projects: [p(1), p(3)] })
+  })
+
+  it('keeps an untick when the route is refetched', () => {
+    const saved = [p(1), p(2, 20)]
+    const edits = recordRouteProjectChange(
+      saved,
+      noRouteProjectEdits(),
+      saved,
+      [p(1)]
+    )
+    expect(applyRouteProjectEdits([p(1), p(2, 20), p(4)], edits)).toEqual([
+      p(1),
+      p(4),
+    ])
+  })
+
+  it('forgets a tick undone, so the saved filter stands', () => {
+    const saved = [p(1)]
+    const ticked = recordRouteProjectChange(
+      saved,
+      noRouteProjectEdits(),
+      saved,
+      [p(1), p(2)]
+    )
+    const undone = recordRouteProjectChange(saved, ticked, [p(1), p(2)], [p(1)])
+    expect(routeProjectsEdited(undone)).toBe(false)
+    // A route whose projects were all deleted keeps its filter too.
+    const none = recordRouteProjectChange([], noRouteProjectEdits(), [], [p(5)])
+    expect(
+      routeProjectsEdited(recordRouteProjectChange([], none, [p(5)], []))
+    ).toBe(true)
+  })
+
+  it('treats All projects as dropping every saved row, later ones included', () => {
+    const saved = [p(1)]
+    const cleared = recordRouteProjectChange(
+      saved,
+      noRouteProjectEdits(),
+      saved,
+      []
+    )
+    expect(applyRouteProjectEdits([p(1), p(2)], cleared)).toEqual([])
+    const narrowed = recordRouteProjectChange(saved, cleared, [], [p(3)])
+    expect(applyRouteProjectEdits([p(1), p(2)], narrowed)).toEqual([p(3)])
+  })
+
+  it('names the projects the user cannot see', () => {
+    expect(
+      routeProjectsLabel(true, [p(1)], (id) => `project ${id}`, true)
+    ).toBe('project 1, and projects you cannot access')
+    expect(routeProjectsLabel(true, [p(1)], (id) => `project ${id}`)).toBe(
+      'project 1'
+    )
+  })
+})
+
+describe('alarm coverage queries', () => {
+  it('asks about a cron alarm as it is sent: its project and source', () => {
+    expect(cronAlarmCoverageQuery(4)).toEqual({
+      severity: 'warning',
+      project_id: 4,
+      source: 'cron_monitor',
+    })
+  })
+
+  it('asks about a WAL archiving alarm as a critical metric alert', () => {
+    expect(WAL_ALARM_COVERAGE_QUERY).toEqual({
+      severity: 'critical',
+      source: 'metric_alert',
+    })
   })
 })

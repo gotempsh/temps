@@ -81,16 +81,20 @@ export const routeSourcesLabel = (sources: readonly string[]) =>
 export const routeProjectsLabel = (
   projectFilter: boolean,
   projects: readonly NotificationRouteProject[],
-  projectName: (projectId: number) => string
+  projectName: (projectId: number) => string,
+  // The route also forwards projects the user cannot access, left out of `projects`.
+  hasHiddenProjects = false
 ) => {
   if (!projectFilter) return 'All projects'
   if (projects.length === 0) return 'No projects left'
   const names = [...new Set(projects.map((row) => row.project_id))].map(
     projectName
   )
-  return names.length > 2
-    ? `${names.slice(0, 2).join(', ')} +${names.length - 2}`
-    : names.join(', ')
+  const shown =
+    names.length > 2
+      ? `${names.slice(0, 2).join(', ')} +${names.length - 2}`
+      : names.join(', ')
+  return hasHiddenProjects ? `${shown}, and projects you cannot access` : shown
 }
 
 export const toggleSource = (
@@ -209,6 +213,71 @@ export const applyProviderToggles = (
   return [...kept, ...added]
 }
 
+// The user's own project changes on a route: rows ticked (true) or unticked (false), keyed like
+// `routeProjectKey`, and whether they chose "All projects", which drops every saved row.
+export type RouteProjectEdits = {
+  cleared: boolean
+  toggles: Record<string, boolean>
+}
+
+export const noRouteProjectEdits = (): RouteProjectEdits => ({
+  cleared: false,
+  toggles: {},
+})
+
+const routeProjectFromKey = (key: string): NotificationRouteProject => {
+  const [projectId, environmentId] = key.split(':')
+  return {
+    project_id: Number(projectId),
+    environment_id: environmentId === '*' ? null : Number(environmentId),
+  }
+}
+
+// The projects a form shows: the saved ones (none after "All projects") with the user's own ticks
+// and unticks applied, so a refetch that adds or removes another operator's project still shows
+// through, and a save does not put back a project another operator removed meanwhile.
+export const applyRouteProjectEdits = (
+  saved: readonly NotificationRouteProject[],
+  edits: RouteProjectEdits
+): NotificationRouteProject[] => {
+  const base = edits.cleared ? [] : saved
+  const kept = base.filter(
+    (row) => edits.toggles[routeProjectKey(row)] !== false
+  )
+  const keptKeys = new Set(kept.map(routeProjectKey))
+  const added = Object.entries(edits.toggles)
+    .filter(([key, checked]) => checked && !keptKeys.has(key))
+    .map(([key]) => routeProjectFromKey(key))
+  return [...kept, ...added]
+}
+
+// Records a change of the shown projects from `current` to `next` as ticks and unticks against
+// the saved rows. A tick that puts a row back as it is saved is forgotten, so ticking a project
+// and unticking it again changes nothing. An empty `next` is "All projects".
+export const recordRouteProjectChange = (
+  saved: readonly NotificationRouteProject[],
+  edits: RouteProjectEdits,
+  current: readonly NotificationRouteProject[],
+  next: readonly NotificationRouteProject[]
+): RouteProjectEdits => {
+  if (next.length === 0) return { cleared: true, toggles: {} }
+  const savedKeys = new Set(edits.cleared ? [] : saved.map(routeProjectKey))
+  const currentKeys = new Set(current.map(routeProjectKey))
+  const nextKeys = new Set(next.map(routeProjectKey))
+  const toggles = { ...edits.toggles }
+  const set = (key: string, checked: boolean) => {
+    if (checked === savedKeys.has(key)) delete toggles[key]
+    else toggles[key] = checked
+  }
+  for (const key of currentKeys) if (!nextKeys.has(key)) set(key, false)
+  for (const key of nextKeys) if (!currentKeys.has(key)) set(key, true)
+  return { cleared: edits.cleared, toggles }
+}
+
+// Whether the user changed the projects at all, so the saved filter state stands otherwise.
+export const routeProjectsEdited = (edits: RouteProjectEdits) =>
+  edits.cleared || Object.keys(edits.toggles).length > 0
+
 // Applies a form edit and keeps only the fields it actually changed. The form shows
 // `{ ...saved, ...changes }`, so a refetch of the saved route (another operator narrowed it
 // meanwhile) still shows through every field this user left alone, and a later save of the
@@ -284,3 +353,19 @@ export function environmentsToCheck<T>(environments: T[]): {
   const checked = environments.slice(0, MAX_ENVIRONMENT_COVERAGE_CHECKS)
   return { checked, unchecked: environments.length - checked.length }
 }
+
+// What a cron monitor's missed or failed check-in alarm carries, so coverage counts only the
+// routes that deliver it: the monitor's project, the cron monitor source, warning severity.
+export const cronAlarmCoverageQuery = (projectId: number) =>
+  coverageQuery({
+    severity: 'warning',
+    projectId,
+    source: 'cron_monitor',
+  })
+
+// What a database's WAL archiving alarm carries: a critical metric alert. Its project is the
+// service's, which this page does not know, so routes filtered by project still count.
+export const WAL_ALARM_COVERAGE_QUERY = coverageQuery({
+  severity: 'critical',
+  source: 'metric_alert',
+})

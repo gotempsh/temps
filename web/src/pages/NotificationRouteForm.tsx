@@ -17,13 +17,19 @@ import type {
 import {
   applyDraftEdit,
   applyProviderToggles,
+  applyRouteProjectEdits,
   configuredSlackChannel,
+  noRouteProjectEdits,
+  recordRouteProjectChange,
+  routeProjectsEdited,
+  type RouteProjectEdits,
   routeCreateBody,
   routeUpdateBody,
   severities,
   severityLabels,
   severityRangeLabel,
 } from '@/components/monitoring/notificationRouteUtils'
+import { Callout } from '@temps-sdk/ds'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -78,13 +84,17 @@ type RouteDraft = {
   sources: string[]
 }
 
-// The user's own edits to one route: changed fields, and destinations ticked
-// (true) or unticked (false). Kept with the id of the route they were made
-// on, so they never carry over to another route the page moves to.
+// The user's own edits to one route: changed fields, destinations ticked
+// (true) or unticked (false), and projects ticked or unticked the same way.
+// Kept with the id of the route they were made on, so they never carry over
+// to another route the page moves to.
 type RouteDraftEdits = {
   routeId: number
-  changes: Partial<Omit<RouteDraft, 'provider_ids'>>
+  changes: Partial<
+    Omit<RouteDraft, 'provider_ids' | 'projects' | 'project_filter'>
+  >
   providerToggles: Record<number, boolean>
+  projectEdits: RouteProjectEdits
 }
 
 type RouteFieldErrors = {
@@ -152,12 +162,18 @@ export function NotificationRouteForm() {
     routeId,
     changes: {},
     providerToggles: {},
+    projectEdits: noRouteProjectEdits(),
   })
   const [fieldErrors, setFieldErrors] = useState<RouteFieldErrors>({})
   const editsOf = (edits: RouteDraftEdits): RouteDraftEdits =>
     edits.routeId === routeId
       ? edits
-      : { routeId, changes: {}, providerToggles: {} }
+      : {
+          routeId,
+          changes: {},
+          providerToggles: {},
+          projectEdits: noRouteProjectEdits(),
+        }
   // Edits made on another route (the page moved from one route to the next)
   // do not apply to this one.
   const currentEdits = editsOf(draftEdits)
@@ -177,6 +193,10 @@ export function NotificationRouteForm() {
         : emptyDraft(),
     [route]
   )
+  const draftProjects = applyRouteProjectEdits(
+    baseDraft.projects,
+    currentEdits.projectEdits
+  )
   const draft: RouteDraft = {
     ...baseDraft,
     ...currentEdits.changes,
@@ -184,17 +204,39 @@ export function NotificationRouteForm() {
       baseDraft.provider_ids,
       currentEdits.providerToggles
     ),
+    projects: draftProjects,
+    project_filter: routeProjectsEdited(currentEdits.projectEdits)
+      ? draftProjects.length > 0
+      : baseDraft.project_filter,
   }
+  // The route also forwards projects this user cannot access: the server
+  // refuses their save, so the form says so instead of offering one.
+  const partial = Boolean(route?.has_hidden_projects)
   const setDraft = (update: (current: RouteDraft) => RouteDraft) => {
     setDraftEdits((current) => {
       const edits = editsOf(current)
-      // Destinations change only through their own ticks, below.
-      const { provider_ids: _providerIds, ...changes } = applyDraftEdit(
-        baseDraft,
-        edits.changes,
-        update
-      )
+      // Destinations and projects change only through their own ticks, below.
+      const {
+        provider_ids: _providerIds,
+        projects: _projects,
+        project_filter: _projectFilter,
+        ...changes
+      } = applyDraftEdit(baseDraft, edits.changes, update)
       return { ...edits, changes }
+    })
+  }
+  const changeProjects = (next: NotificationRouteProject[]) => {
+    setDraftEdits((current) => {
+      const edits = editsOf(current)
+      return {
+        ...edits,
+        projectEdits: recordRouteProjectChange(
+          baseDraft.projects,
+          edits.projectEdits,
+          applyRouteProjectEdits(baseDraft.projects, edits.projectEdits),
+          next
+        ),
+      }
     })
   }
 
@@ -256,6 +298,7 @@ export function NotificationRouteForm() {
 
   const save = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (partial) return
     // Report every missing field at once, each next to its own control.
     const errors: RouteFieldErrors = {}
     if (!draft.name.trim()) {
@@ -354,6 +397,12 @@ export function NotificationRouteForm() {
               ) : undefined
             }
           />
+          {partial && (
+            <Callout tone="warning" title="Only part of this route is shown">
+              It also forwards projects you cannot access, so you cannot save
+              it.
+            </Callout>
+          )}
           {routeError && route && (
             <ReadFailure
               resource="Notification route"
@@ -481,13 +530,7 @@ export function NotificationRouteForm() {
                     draft.project_filter && draft.projects.length === 0
                   }
                   disabled={isLoading}
-                  onProjectsChange={(projects) =>
-                    setDraft((current) => ({
-                      ...current,
-                      projects,
-                      project_filter: projects.length > 0,
-                    }))
-                  }
+                  onProjectsChange={changeProjects}
                   onSourcesChange={(sources) =>
                     setDraft((current) => ({ ...current, sources }))
                   }
@@ -653,7 +696,7 @@ export function NotificationRouteForm() {
                 <Button
                   type="submit"
                   className="sm:min-w-36"
-                  disabled={isLoading || isSaving}
+                  disabled={isLoading || isSaving || partial}
                 >
                   {isSaving ? 'Saving…' : isEditing ? 'Save' : 'Create route'}
                 </Button>

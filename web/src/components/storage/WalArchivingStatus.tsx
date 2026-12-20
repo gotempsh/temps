@@ -17,6 +17,7 @@ import type {
   PostgresWalHealth,
 } from '@/api/client/types.gen'
 import { Button } from '@/components/ui/button'
+import { WAL_ALARM_COVERAGE_QUERY } from '@/components/monitoring/notificationRouteUtils'
 import { TimeAgo } from '@/components/utils/TimeAgo'
 import { problemDetail, problemSetupPath } from '@/lib/api-problem'
 import { locationPath, withReturnTo } from '@/lib/safe-return-to'
@@ -66,8 +67,10 @@ export function WalArchivingStatus(props: Props) {
 function WalArchivingStatusForService({ serviceId, snapshot }: Props) {
   const location = useLocation()
   const coverage = useQuery({
+    // WAL archiving alarms are critical metric alerts; a route for another
+    // kind of notification (uptime only) does not deliver them.
     ...getNotificationDeliveryCoverageOptions({
-      query: { severity: 'critical' },
+      query: WAL_ALARM_COVERAGE_QUERY,
     }),
     retry: false,
   })

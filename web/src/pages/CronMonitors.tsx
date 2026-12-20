@@ -15,6 +15,7 @@ import {
 } from 'react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { CalendarCheck, Clock3 } from 'lucide-react'
+import { cronAlarmCoverageQuery } from '@/components/monitoring/notificationRouteUtils'
 import {
   Button,
   Callout,
@@ -120,8 +121,11 @@ function Setup({
   monitor?: CronMonitorView
 }) {
   const coverage = useQuery({
+    // What a missed or failed check-in alarm carries: this project, the
+    // cron monitor source, warning severity. A route for another project or
+    // another kind of notification does not deliver it.
     ...getNotificationDeliveryCoverageOptions({
-      query: { severity: 'warning' },
+      query: cronAlarmCoverageQuery(project.id),
     }),
     retry: false,
   })

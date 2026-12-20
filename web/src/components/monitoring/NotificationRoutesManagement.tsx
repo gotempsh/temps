@@ -219,7 +219,8 @@ export function NotificationRoutesManagement({
                       {routeProjectsLabel(
                         route.project_filter,
                         route.projects,
-                        projectName
+                        projectName,
+                        route.has_hidden_projects
                       )}
                     </Badge>
                     <Badge variant="outline">
