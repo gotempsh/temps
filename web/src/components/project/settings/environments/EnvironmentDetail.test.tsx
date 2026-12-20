@@ -523,3 +523,56 @@ test('a read of the environment that predates the exec switch does not undo it',
   await waitFor(() => expect(client.isFetching({ queryKey: key })).toBe(0))
   expect(exec().getAttribute('aria-checked')).toBe('true')
 })
+
+test('a failed refresh after a save keeps the settings and an unsaved edit', async () => {
+  let stored = {
+    ...environment,
+    deployment_config: {
+      ...environment.deployment_config,
+      containerExecEnabled: false,
+    },
+  } as EnvironmentResponse
+  let reads = 0
+  mockApi({
+    // The read after the save fails.
+    'GET /projects/3/environments/7': () => {
+      reads += 1
+      return reads === 1
+        ? jsonResponse(stored)
+        : jsonResponse({ title: 'Unavailable' }, 503)
+    },
+    'PUT /projects/3/environments/7/settings': async (request) => {
+      const body = (await request.json()) as Settings
+      stored = {
+        ...stored,
+        deployment_config: {
+          ...stored.deployment_config,
+          containerExecEnabled: body.container_exec_enabled,
+        },
+      } as EnvironmentResponse
+      return jsonResponse(stored)
+    },
+  })
+  const view = renderDetail(stored, newClient(), true)
+  const cpu = () => view.getByPlaceholderText('e.g., 0.1') as HTMLInputElement
+  await waitFor(() => expect(cpu()).toBeTruthy())
+  fireEvent.change(cpu(), { target: { value: '2' } })
+
+  await act(async () => {
+    fireEvent.click(view.getByRole('switch', { name: 'Allow container exec' }))
+  })
+  await waitFor(() => expect(reads).toBe(2))
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  })
+
+  // The settings stay, with the edit not saved yet.
+  expect(view.queryByText('Error loading environment')).toBeNull()
+  expect(cpu().value).toBe('2')
+  expect(view.getByText(/Couldn.t refresh this environment/)).toBeTruthy()
+  expect(
+    view
+      .getByRole('switch', { name: 'Allow container exec' })
+      .getAttribute('aria-checked')
+  ).toBe('true')
+})

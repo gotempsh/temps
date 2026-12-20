@@ -259,7 +259,9 @@ export function EnvironmentDetail({
     return <EnvironmentDetailSkeleton />
   }
 
-  if (environmentError) {
+  // Only when there is nothing to show: a refresh that fails after a save
+  // must not unmount the settings and lose what is being edited.
+  if (environmentError && !environment) {
     return (
       <ErrorAlert
         title="Error loading environment"
@@ -298,6 +300,12 @@ export function EnvironmentDetail({
   return (
     <div className="space-y-6">
       {verificationDialog}
+      {environmentError && (
+        <p role="status" className="text-sm text-muted-foreground">
+          Couldn&apos;t refresh this environment ({environmentError.message}).
+          Showing the last copy loaded.
+        </p>
+      )}
       <EnvironmentConfigurationCard
         project={project}
         environment={environment}

@@ -96,7 +96,9 @@ export function EnvironmentDashboard({
     staleTime: 30_000,
   })
 
-  if (environmentError) {
+  // Only when there is nothing to show: a refresh that fails after a save
+  // keeps the loaded environment, and any unsaved edit, on screen.
+  if (environmentError && !environment) {
     return (
       <div>
         <ErrorAlert
