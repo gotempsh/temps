@@ -943,6 +943,14 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        // Agent keys and phase 2 reference these tables, so they come off first.
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager)
+            .await
+            .unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&manager)
             .await
