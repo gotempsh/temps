@@ -12,6 +12,7 @@ import {
   waitFor,
 } from '@testing-library/react'
 import { Toaster, toast } from 'sonner'
+import { getApiKeyQueryKey } from '@/api/client/@tanstack/react-query.gen'
 import { createAppQueryClient } from '@/test/app-query-client'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
@@ -40,8 +41,7 @@ const KEY = {
   last_used_at: null,
 }
 
-function renderPage() {
-  const client = createAppQueryClient()
+function renderPage(client = createAppQueryClient()) {
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={['/settings/keys/1/edit']}>
@@ -230,5 +230,35 @@ test('allowed networks with a typo are refused before anything is sent', async (
   ).toBeTruthy()
   expect(api.called('PATCH', '/api-keys/1')).toBe(false)
   expect(view.queryByText('API key list')).toBeNull()
+  api.restore()
+})
+
+test('a key already in the cache fills the form, so a rename keeps its networks and state', async () => {
+  const restricted = {
+    ...KEY,
+    is_active: false,
+    expires_at: null,
+    allowed_cidrs: ['203.0.113.0/24'],
+  }
+  let sent: Record<string, unknown> | null = null
+  const api = mockApi({
+    'GET /api-keys/1': () => jsonResponse(restricted),
+    'PATCH /api-keys/1': async (request) => {
+      sent = (await request.json()) as Record<string, unknown>
+      return jsonResponse({ ...restricted, name: 'renamed-key' })
+    },
+  })
+  // Opened from the detail page: the key is cached before the form mounts.
+  const client = createAppQueryClient()
+  client.setQueryData(getApiKeyQueryKey({ path: { id: 1 } }), restricted)
+  const view = renderPage(client)
+  await rename(view, 'renamed-key')
+
+  expect(await view.findByText('API key updated successfully')).toBeTruthy()
+  expect(sent).not.toBeNull()
+  expect(sent!.name).toBe('renamed-key')
+  expect(sent!.is_active, 'an inactive key stays inactive').toBe(false)
+  // An untouched list is not sent, so the stored restriction stays.
+  expect(sent!.allowed_cidrs).toBeUndefined()
   api.restore()
 })

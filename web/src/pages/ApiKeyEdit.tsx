@@ -75,7 +75,10 @@ export default function ApiKeyEdit() {
   })
   const { data: apiKey, isLoading, error: apiKeyError } = apiKeyQuery
 
-  const [loadedApiKey, setLoadedApiKey] = useState(apiKey)
+  // Starts unset, so a key already in the cache on the first render still
+  // fills the form: otherwise a save would send the empty defaults (no
+  // allowed networks, active) as if the user had chosen them.
+  const [loadedApiKey, setLoadedApiKey] = useState<typeof apiKey>(undefined)
   if (apiKey !== loadedApiKey) {
     setLoadedApiKey(apiKey)
     if (apiKey) {
