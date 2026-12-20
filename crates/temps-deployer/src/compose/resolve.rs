@@ -318,7 +318,9 @@ impl ComposeExecutor {
     ) -> Result<ResolvedComposeConfiguration, ComposeError> {
         let variables = Self::interpolation_variables(input)?;
         let result = self.resolve_configuration_inner(input, &variables).await;
-        result.map_err(|error| Self::redact_variable_values(error, &variables))
+        result.map_err(|error| {
+            self.explain_host_policy(Self::redact_variable_values(error, &variables))
+        })
     }
 
     async fn resolve_configuration_inner(
@@ -590,7 +592,9 @@ impl ComposeExecutor {
             })
         }
         .await;
-        result.map_err(|error| Self::redact_variable_values(error, &variables))
+        result.map_err(|error| {
+            self.explain_host_policy(Self::redact_variable_values(error, &variables))
+        })
     }
 
     /// [`Self::check_configuration`] on in-memory files, as a typed report.
@@ -639,11 +643,11 @@ impl ComposeExecutor {
             && Path::new(&compose_file).parent().is_none_or(|parent| {
                 std::fs::create_dir_all(workspace.path().join(parent)).is_ok()
             });
-        let executor = ComposeExecutor {
-            policy: request.policy.clone(),
-            policy_authoritative: true,
-            ..self.clone_for_check()
-        };
+        // Through the builder, not a struct literal, so this host's pins are
+        // applied to the requested policy here as for a deployment.
+        let executor = self
+            .clone_for_check()
+            .with_security_policy(request.policy.clone());
         let result = if parent_ok {
             match Self::write_reference_files(workspace.path(), &request.reference_files) {
                 Ok(()) => executor.check_configuration(&input).await,
@@ -750,6 +754,9 @@ impl ComposeExecutor {
             docker: self.docker.clone(),
             data_dir: self.data_dir.clone(),
             policy: self.policy.clone(),
+            requested_policy: self.requested_policy.clone(),
+            host_policy: self.host_policy.clone(),
+            host_name: self.host_name.clone(),
             policy_authoritative: self.policy_authoritative,
             published_host_ip: self.published_host_ip,
             node_hosts: self.node_hosts.clone(),

@@ -372,7 +372,13 @@ impl ContainerOperations for RemoteContainerOperations {
             .deployer
             .exec_command(container_id, command, Some(timeout_seconds))
             .await
-            .map_err(|error| self.operation_error(container_id, "exec", error))?;
+            .map_err(|error| match error {
+                // ADR-133: the worker's own host policy denies exec there.
+                temps_deployer::DeployerError::HostPolicyDenied { source } => {
+                    DeploymentError::HostPolicyDenied { source }
+                }
+                error => self.operation_error(container_id, "exec", error),
+            })?;
         Ok(ContainerExecResult {
             exit_code: result.exit_code,
             stdout: result.stdout,
@@ -396,6 +402,26 @@ impl ContainerOperations for RemoteContainerOperations {
         )
         .await;
     }
+}
+
+/// The refusal of a worker's host policy (ADR-133) in a failed terminal
+/// handshake, as the sentence to show the operator.
+fn worker_host_policy_refusal(error: &tokio_tungstenite::tungstenite::Error) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Refused {
+        host_policy_denied: temps_host_policy::HostPolicyDenialBody,
+    }
+    let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+        return None;
+    };
+    if response.status() != axum::http::StatusCode::FORBIDDEN {
+        return None;
+    }
+    let refused: Refused = serde_json::from_slice(response.body().as_deref()?).ok()?;
+    refused
+        .host_policy_denied
+        .into_denied()
+        .map(|denied| denied.to_string())
 }
 
 async fn serve_remote_terminal(
@@ -433,6 +459,15 @@ async fn serve_remote_terminal(
             Ok(connection) => connection,
             Err(error) => {
                 error!(url = %agent_ws_url, %error, "Agent terminal connection failed");
+                // ADR-133: a worker whose own host policy denies exec says
+                // so; the terminal shows the reason instead of just closing.
+                if let Some(reason) = worker_host_policy_refusal(&error) {
+                    let _ = browser_socket
+                        .send(Message::Binary(
+                            format!("\r\n{reason}\r\n").into_bytes().into(),
+                        ))
+                        .await;
+                }
                 let _ = browser_socket.close().await;
                 return;
             }
@@ -633,6 +668,27 @@ struct TerminalControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-133: a worker that refuses a terminal because of its host policy
+    /// is reported with its reason; any other failed handshake is not.
+    #[test]
+    fn a_worker_host_policy_refusal_is_read_from_the_terminal_handshake() {
+        let refusal = |status: u16, body: &str| {
+            let response = tokio_tungstenite::tungstenite::http::Response::builder()
+                .status(status)
+                .body(Some(body.as_bytes().to_vec()))
+                .unwrap();
+            worker_host_policy_refusal(&tokio_tungstenite::tungstenite::Error::Http(Box::new(
+                response,
+            )))
+        };
+        let body = r#"{"success":false,"error":"x","host_policy_denied":{"capability":"container_exec","node":"worker-1"}}"#;
+        let reason = refusal(403, body).expect("the refusal is reported");
+        assert!(reason.contains("worker-1"), "{reason}");
+        assert!(reason.contains("container_exec"), "{reason}");
+        assert_eq!(refusal(403, r#"{"success":false,"error":"no"}"#), None);
+        assert_eq!(refusal(401, body), None);
+    }
 
     fn local_operations(docker: bollard::Docker) -> LocalContainerOperations {
         let docker = Arc::new(docker);

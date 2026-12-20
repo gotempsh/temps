@@ -647,6 +647,9 @@ struct AgentResponse<T> {
     success: bool,
     data: Option<T>,
     error: Option<String>,
+    /// Set when the worker's own host policy refused the request (ADR-133).
+    #[serde(default)]
+    host_policy_denied: Option<temps_host_policy::HostPolicyDenialBody>,
 }
 
 /// Deploys containers to a remote node by calling its agent HTTP API.
@@ -1073,6 +1076,16 @@ impl RemoteNodeDeployer {
             ))
         })?;
 
+        // ADR-133: the worker's own host policy refused. Kept typed, so the
+        // caller answers with the same 403 a control plane refusal gives.
+        if let Some(source) = body
+            .host_policy_denied
+            .clone()
+            .and_then(temps_host_policy::HostPolicyDenialBody::into_denied)
+        {
+            return Err(DeployerError::HostPolicyDenied { source });
+        }
+
         if status == reqwest::StatusCode::NOT_FOUND {
             if let Some(container_id) = missing_container_id {
                 return Err(DeployerError::ContainerNotFound(format!(
@@ -1200,6 +1213,16 @@ impl RemoteNodeDeployer {
                 self.node_name, url, e
             ))
         })?;
+
+        // ADR-133: the worker's own host policy refused. Kept typed, so the
+        // caller answers with the same 403 a control plane refusal gives.
+        if let Some(source) = body
+            .host_policy_denied
+            .clone()
+            .and_then(temps_host_policy::HostPolicyDenialBody::into_denied)
+        {
+            return Err(DeployerError::HostPolicyDenied { source });
+        }
 
         if status == reqwest::StatusCode::NOT_FOUND {
             if let Some(container_id) = missing_container_id {

@@ -21,6 +21,39 @@ pub struct NodeArchitectureChangedAudit {
     pub to: String,
 }
 
+/// A worker's host policy file changed (ADR-133 §9): what the node refuses
+/// whatever the API is asked is now different. Carries the names in full;
+/// the policy holds no secrets.
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeHostPolicyChangedAudit {
+    pub context: AuditContext,
+    pub node_id: i32,
+    pub node_name: String,
+    pub current: temps_host_policy::HostPolicyAdvertisement,
+    #[serde(flatten)]
+    pub changes: temps_host_policy::HostPolicyDiff,
+}
+
+/// The control plane's own host policy file changed since the policy last
+/// recorded for it (ADR-133 §9). Written at startup; `current` is what this
+/// process refuses from now on.
+#[derive(Debug, Clone, Serialize)]
+pub struct ControlPlaneHostPolicyChangedAudit {
+    pub context: AuditContext,
+    pub node: String,
+    pub current: temps_host_policy::HostPolicyAdvertisement,
+    #[serde(flatten)]
+    pub changes: temps_host_policy::HostPolicyDiff,
+}
+
+/// The audit actor of a change no user made: the server reading its own file.
+pub const CONTROL_PLANE_HOST_POLICY_AGENT: &str = "temps-serve/host-policy";
+/// Operation type of [`NodeHostPolicyChangedAudit`].
+pub const NODE_HOST_POLICY_CHANGED: &str = "NODE_HOST_POLICY_CHANGED";
+/// Operation type of [`ControlPlaneHostPolicyChangedAudit`]. Also how the
+/// policy last recorded for the control plane is found again.
+pub const CONTROL_PLANE_HOST_POLICY_CHANGED: &str = "CONTROL_PLANE_HOST_POLICY_CHANGED";
+
 /// A node asked for other scheduling labels than the ones it has (ADR-124).
 ///
 /// Nothing changes until an operator approves them. Either someone ran
@@ -364,6 +397,11 @@ macro_rules! impl_audit_operation {
 }
 
 impl_audit_operation!(NodeArchitectureChangedAudit, "NODE_ARCHITECTURE_CHANGED");
+impl_audit_operation!(NodeHostPolicyChangedAudit, NODE_HOST_POLICY_CHANGED);
+impl_audit_operation!(
+    ControlPlaneHostPolicyChangedAudit,
+    CONTROL_PLANE_HOST_POLICY_CHANGED
+);
 impl_audit_operation!(NodeLabelsRequestedAudit, "NODE_LABELS_REQUESTED");
 impl_audit_operation!(NodeLabelsChangedAudit, "NODE_LABELS_CHANGED");
 impl_audit_operation!(

@@ -905,11 +905,48 @@ pub struct ArchitectureChange {
     pub to: String,
 }
 
+/// A worker's host policy changed between two heartbeats (ADR-133 §9): its
+/// operator edited the file and restarted the agent, or something else now
+/// speaks as the node. Reported for the audit log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeHostPolicyChange {
+    pub node_id: i32,
+    pub node_name: String,
+    /// What the node advertises now.
+    pub current: temps_host_policy::HostPolicyAdvertisement,
+    pub changes: temps_host_policy::HostPolicyDiff,
+}
+
+/// The change in a node's advertised host policy from `previous` to
+/// `current` capacity, or `None` when it did not change or the node does not
+/// report one. A node's first report counts as a change from "denies
+/// nothing" only when it denies something.
+pub fn host_policy_change(
+    node_id: i32,
+    node_name: &str,
+    previous: &serde_json::Value,
+    current: &serde_json::Value,
+) -> Option<NodeHostPolicyChange> {
+    let now = temps_host_policy::HostPolicyAdvertisement::from_capacity(current)?;
+    let before =
+        temps_host_policy::HostPolicyAdvertisement::from_capacity(previous).unwrap_or_default();
+    let changes = now.changes_since(&before);
+    (!changes.is_empty()).then(|| NodeHostPolicyChange {
+        node_id,
+        node_name: node_name.to_string(),
+        current: now,
+        changes,
+    })
+}
+
 /// What a heartbeat changed, or asks to change, that decides where work is placed. Reported by the
 /// node itself, so the caller audits it.
 #[derive(Debug, Clone, Default)]
 pub struct HeartbeatChanges {
     pub architecture: Option<ArchitectureChange>,
+    /// The node's host policy differs from the one it last advertised
+    /// (ADR-133 §9). `None` when it is unchanged, or the node reports none.
+    pub host_policy: Option<NodeHostPolicyChange>,
     /// The change of labels the node newly asks for (ADR-124). `None` when it
     /// asks for none, or for the one already waiting.
     pub label_request: Option<super::node_label_changes::NodeLabelChanges>,
@@ -2191,6 +2228,8 @@ impl NodeService {
                 );
             }
         }
+        let host_policy_change =
+            host_policy_change(node_id, &node.name, &node.capacity, &resolved_capacity);
         active.capacity = Set(resolved_capacity);
         // Only a node that was "offline" (reconnecting) changes status here, and
         // `write_heartbeat` decides to what. Managed states like "draining" and
@@ -2395,6 +2434,7 @@ impl NodeService {
         }
         Ok(HeartbeatChanges {
             architecture: architecture_change,
+            host_policy: host_policy_change,
             label_request,
             labels_pending,
             labels_refused,

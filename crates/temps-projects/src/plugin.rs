@@ -63,15 +63,23 @@ impl TempsPlugin for ProjectsPlugin {
             .spawn(queue_service.clone());
 
             // Create ProjectService
-            let project_service = Arc::new(ProjectService::new(
-                db.clone(),
-                queue_service,
-                config_service,
-                external_service_manager,
-                git_provider_manager,
-                environment_service,
-                encryption_service,
-            ));
+            // ADR-133: the host policy file is loaded before any plugin runs,
+            // so a missing registration is a wiring bug, not "no restrictions".
+            let host_policy = temps_host_policy::LocalHostPolicy::control_plane(
+                context.require_service::<temps_host_policy::HostPolicy>(),
+            );
+            let project_service = Arc::new(
+                ProjectService::new(
+                    db.clone(),
+                    queue_service,
+                    config_service,
+                    external_service_manager,
+                    git_provider_manager,
+                    environment_service,
+                    encryption_service,
+                )
+                .with_host_policy(host_policy),
+            );
             if let Some(slot) =
                 context.get_service::<temps_core::environment_address::EnvironmentAddressSlot>()
             {

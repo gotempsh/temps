@@ -585,6 +585,8 @@ impl From<crate::services::services::DeploymentError> for Problem {
                     .with_title("Deployment Number Allocation Failed")
                     .with_detail(err.to_string())
             }
+            // ADR-133: the typed 403 naming the capability and the machine.
+            DeploymentError::HostPolicyDenied { source } => source.into(),
             DeploymentError::Other(msg) => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Internal Server Error")
                 .with_detail(msg),
@@ -4119,7 +4121,7 @@ pub(crate) mod tests {
     }
 
     /// Helper to create a mock AuthContext for testing
-    fn create_test_auth_context() -> temps_auth::AuthContext {
+    pub(crate) fn create_test_auth_context() -> temps_auth::AuthContext {
         create_test_auth_context_for_role(temps_auth::Role::Admin)
     }
 
@@ -5229,6 +5231,21 @@ pub(crate) mod tests {
         db: Arc<sea_orm::DatabaseConnection>,
         temp_dir: std::path::PathBuf,
     ) -> Arc<AppState> {
+        create_test_app_state_with_host_policy(
+            db,
+            temp_dir,
+            temps_host_policy::LocalHostPolicy::unrestricted(),
+        )
+        .await
+    }
+
+    /// [`create_test_app_state_for_http`] on a server with this host policy
+    /// (ADR-133).
+    pub(crate) async fn create_test_app_state_with_host_policy(
+        db: Arc<sea_orm::DatabaseConnection>,
+        temp_dir: std::path::PathBuf,
+        host_policy: temps_host_policy::LocalHostPolicy,
+    ) -> Arc<AppState> {
         let log_service = Arc::new(LogService::new(temp_dir.clone()));
         let docker = Arc::new(
             bollard::Docker::connect_with_local_defaults().expect("Failed to connect to Docker"),
@@ -5275,6 +5292,7 @@ pub(crate) mod tests {
             deployer,
             Arc::new(MockImageBuilder),
             encryption_service.clone(),
+            host_policy.clone(),
         ));
 
         let deployment_token_service = Arc::new(
@@ -5381,6 +5399,7 @@ pub(crate) mod tests {
                 )
                 .expect("CI dispatch service"),
             ),
+            host_policy,
         ));
 
         let failure_report_service = Arc::new(

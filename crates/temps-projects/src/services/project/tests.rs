@@ -16,12 +16,12 @@ use temps_core::{JobQueue, QueueError};
 use temps_entities::preset::Preset;
 use temps_test_utils::TestDatabase;
 // Mock JobQueue for testing
-pub(super) struct MockJobQueue {
+pub(crate) struct MockJobQueue {
     jobs: Arc<Mutex<Vec<Job>>>,
 }
 
 impl MockJobQueue {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             jobs: Arc::new(Mutex::new(Vec::new())),
         }
@@ -45,7 +45,7 @@ impl JobQueue for MockJobQueue {
 }
 
 // Helper function to create test services
-pub(super) async fn create_test_services(
+pub(crate) async fn create_test_services(
     db: Arc<temps_database::DbConnection>,
     mock_queue: Arc<MockJobQueue>,
 ) -> ProjectService {

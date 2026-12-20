@@ -275,6 +275,11 @@ pub struct BinarySelfUpdater {
     /// `temps serve --disable-self-update` or `TEMPS_DISABLE_SELF_UPDATE`. A hard, API-proof off switch: unlike
     /// the settings toggle, nothing reachable over HTTP can clear it.
     disabled_by_flag: bool,
+    /// This machine's host policy (ADR-133). When it denies `self_update`,
+    /// the binary is never replaced from the console, whatever the settings
+    /// say: this updater is the execution site, so it refuses even a caller
+    /// that did not pass through the handler's check.
+    host_policy: temps_host_policy::LocalHostPolicy,
     supervisor: SupervisorKind,
     /// The unit's `Restart=` setting when `supervisor` is systemd and it could
     /// be read. `None` keeps the automatic restart: the non-zero exit status
@@ -329,6 +334,7 @@ impl BinarySelfUpdater {
     pub fn new(
         data_dir: PathBuf,
         disabled_by_flag: bool,
+        host_policy: temps_host_policy::LocalHostPolicy,
         topology_caveat: Option<String>,
         update_status: Arc<UpdateStatusSlot>,
         database_url: String,
@@ -361,6 +367,7 @@ impl BinarySelfUpdater {
             binary_path,
             data_dir,
             disabled_by_flag,
+            host_policy,
             supervisor,
             systemd_restart,
             topology_caveat,
@@ -800,6 +807,14 @@ impl BinarySelfUpdater {
     /// because "you turned this off" is the honest answer even on a host that
     /// also happens to be unsupervised.
     fn find_blocker(&self, policy: &SelfUpdatePolicy) -> Option<(SelfUpdateBlocker, String)> {
+        // First: like the flag, a host policy is a decision made on the
+        // machine, and no other blocker can be cleared while it stands.
+        if let Err(denied) = self
+            .host_policy
+            .ensure_allowed(temps_host_policy::HostCapability::SelfUpdate)
+        {
+            return Some((SelfUpdateBlocker::DisabledByHostPolicy, denied.to_string()));
+        }
         if self.disabled_by_flag {
             return Some((
                 SelfUpdateBlocker::DisabledByFlag,

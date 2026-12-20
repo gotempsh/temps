@@ -349,7 +349,10 @@ compose_exceptions = ["privileged", "docker_socket", "capabilities", "devices", 
             &HostPolicySource::DefaultAbsent(default_path)
         );
         // Identical in effect to a process that reads no file at all.
-        assert_eq!(policy.compose_pins(), HostPolicy::unrestricted().compose_pins());
+        assert_eq!(
+            policy.compose_pins(),
+            HostPolicy::unrestricted().compose_pins()
+        );
         assert_eq!(policy.denied_capabilities().count(), 0);
     }
 
@@ -357,9 +360,7 @@ compose_exceptions = ["privileged", "docker_socket", "capabilities", "devices", 
     fn default_path_present_is_loaded_under_the_same_rules() {
         let (_dir, path) = write_policy(FULL, 0o600);
         let policy = HostPolicy::load_from(None, &path).unwrap();
-        assert!(policy
-            .compose_pins()
-            .pins(ComposeSecurityCheck::Privileged));
+        assert!(policy.compose_pins().pins(ComposeSecurityCheck::Privileged));
         assert_eq!(policy.source(), &HostPolicySource::File(path.clone()));
 
         // A broken default file refuses to start too: it is not skipped.
@@ -392,9 +393,7 @@ compose_exceptions = ["privileged", "docker_socket", "capabilities", "devices", 
         let (_default_dir, default_path) = write_policy(FULL, 0o600);
         let policy = HostPolicy::load_from(Some(&explicit), &default_path).unwrap();
         assert!(policy.compose_pins().pins(ComposeSecurityCheck::Extends));
-        assert!(!policy
-            .compose_pins()
-            .pins(ComposeSecurityCheck::Privileged));
+        assert!(!policy.compose_pins().pins(ComposeSecurityCheck::Privileged));
     }
 
     #[cfg(unix)]

@@ -254,6 +254,28 @@ impl DeploymentService {
 
     /// Resolve every operation for a container runtime once, based on the
     /// persisted node placement. Callers do not need local/remote branches.
+    /// The operations that open an exec session or terminal in a container
+    /// on `node_id`, after this control plane's host policy (ADR-133).
+    ///
+    /// The one way exec and terminal reach a container: the control plane
+    /// relays every session, to its own Docker or to a worker, so a host
+    /// policy here that denies `container_exec` refuses them all. A worker
+    /// whose own file denies it refuses as well, at its exec endpoint.
+    pub async fn container_exec_operations(
+        &self,
+        node_id: Option<i32>,
+    ) -> Result<Arc<dyn ContainerOperations>, DeploymentError> {
+        self.ensure_container_exec_allowed()?;
+        self.container_operations_for_node(node_id).await
+    }
+
+    /// Refuse when this control plane's host policy denies `container_exec`.
+    pub fn ensure_container_exec_allowed(&self) -> Result<(), DeploymentError> {
+        self.host_policy
+            .ensure_allowed(temps_host_policy::HostCapability::ContainerExec)
+            .map_err(|source| DeploymentError::HostPolicyDenied { source })
+    }
+
     pub async fn container_operations_for_node(
         &self,
         node_id: Option<i32>,

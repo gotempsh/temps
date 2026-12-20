@@ -68,8 +68,26 @@ impl ProjectService {
             acknowledged,
             expected_policy,
             acknowledge_legacy_migration,
+            &self.host_policy,
         )
         .await
+    }
+
+    /// Apply this control plane's host policy file (ADR-133). Called once,
+    /// when the service is built.
+    pub fn with_host_policy(mut self, host_policy: temps_host_policy::LocalHostPolicy) -> Self {
+        self.host_policy = host_policy;
+        self
+    }
+
+    /// What this server's host policy does to `stored`: the checks it pins
+    /// and the stored exceptions that stopped applying.
+    pub fn compose_security_host_report(
+        &self,
+        stored: &temps_entities::compose_security::ComposeSecurityPolicy,
+        catalog: impl IntoIterator<Item = temps_entities::compose_security::ComposeSecurityCheck>,
+    ) -> super::compose_security::ComposeHostPolicyReport {
+        super::compose_security::host_policy_report(&self.host_policy, stored, catalog)
     }
 
     pub async fn update_project(

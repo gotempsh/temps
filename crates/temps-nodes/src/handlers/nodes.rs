@@ -945,6 +945,7 @@ pub struct ClusterDnsStatusResponse {
         crate::handlers::node_pairings::create_node_pairing,
         crate::handlers::node_pairings::list_node_pairings,
         crate::handlers::node_pairings::cancel_node_pairing,
+        crate::handlers::host_policy::get_host_policy,
         crate::handlers::node_ssh::node_ssh_host_key,
         crate::handlers::node_ssh::create_node_ssh_enrollment,
         crate::handlers::node_ssh::list_node_ssh_enrollments,
@@ -1019,6 +1020,9 @@ pub struct ClusterDnsStatusResponse {
         crate::handlers::node_pairings::CreateNodePairingResponse,
         crate::handlers::node_pairings::NodePairingResponse,
         crate::handlers::node_pairings::NodePairingListResponse,
+        crate::handlers::host_policy::HostPolicyResponse,
+        crate::handlers::host_policy::HostPolicyMachineResponse,
+        crate::handlers::host_policy::HostCapabilityStatusResponse,
         crate::handlers::node_ssh::SshHostKeyRequest,
         crate::handlers::node_ssh::SshHostKeyResponse,
         crate::handlers::node_ssh::SshCredentials,
@@ -1082,6 +1086,11 @@ pub fn configure_admin_routes() -> Router<Arc<NodeAdminState>> {
             get(admin_get_node_build_limits).put(admin_set_node_build_limits),
         )
         .route("/internal/nodes", get(admin_list_nodes))
+        // ADR-133: what each machine's host policy file refuses, read-only.
+        .route(
+            "/host-policy",
+            get(crate::handlers::host_policy::get_host_policy),
+        )
         .route(
             "/internal/nodes/{node_id}",
             get(admin_get_node).delete(admin_remove_node),
@@ -2931,6 +2940,33 @@ async fn node_heartbeat(
             node_name: change.node_name,
             from: change.from,
             to: change.to,
+        };
+        if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+            error!("Failed to create audit log: {}", e);
+        }
+    }
+
+    // ADR-133 §9: a worker that refuses something different now. Not a
+    // guarantee (whoever edits the file can edit this too), but it puts the
+    // change in front of the other administrators.
+    if let Some(change) = changes.host_policy {
+        info!(
+            node_id,
+            node_name = %change.node_name,
+            added = ?change.changes.added_capabilities,
+            removed = ?change.changes.removed_capabilities,
+            "Node's host policy changed"
+        );
+        let audit = crate::handlers::audit::NodeHostPolicyChangedAudit {
+            context: AuditContext {
+                user_id: 0,
+                ip_address: Some(addr.ip().to_string()),
+                user_agent: format!("temps-agent/node-{}", change.node_id),
+            },
+            node_id: change.node_id,
+            node_name: change.node_name,
+            current: change.current,
+            changes: change.changes,
         };
         if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
             error!("Failed to create audit log: {}", e);

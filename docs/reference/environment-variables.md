@@ -50,3 +50,49 @@ These are not bootstrap config and not per-tenant: each entry says why it is hos
 | `TEMPS_DOCKER_SOCKET_PROJECTS` | unset (**no project gets the socket**) | No -- comma-separated **project slugs** this host grants `/var/run/docker.sock` to, e.g. `node-daemon,infra-agent` (ADR 079, formerly 045). Read once at startup by each process that can create a container: `temps serve` for local placement, `temps agent` on every worker. A named project's containers get exactly one extra bind, `/var/run/docker.sock:/var/run/docker.sock`; `cap_drop: ALL`, `no-new-privileges`, the PID limit and the read-only secrets mount are unchanged, and the container is never `privileged`. **A granted project is root-equivalent on every host that grants it** -- it can read every other tenant's volumes and start any container. It exists for operator-owned infrastructure services (a per-host node daemon, a runner, a local registry mirror) that need the engine and should still get image builds, blue/green rollout with health gating, routing and logs; granting it to a tenant application removes the isolation boundary on that host. Deliberately host-level rather than an API setting: which projects may hold root on *this machine* is a decision for whoever has a shell on it, and any account or token that could flip it would be one step from the host. Slugs match exactly -- no case folding or prefixes -- so a near miss fails closed. Applies to the **image deployment path only**: the compose executor's deny-list (`privileged`, `use_api_socket`, `cap_add`, `devices`, absolute host-path binds) is unchanged. **Set it in two places for a worker-hosted grant**: on the **control plane**, where it *declares* that the project requires the socket and creates the placement gate, and on the **host** that will run it, where it decides whether that host provides the socket. A node's heartbeat advertisement only narrows which hosts a declared project may run on -- it can never create the requirement, or one compromised worker could make itself the sole eligible placement for any project it names (advertisements outside the declared set are ignored and logged). A declared project is only scheduled on hosts advertising the grant, fails with an actionable error rather than landing somewhere that would start it without the socket, and fails the deployment if the executing host then reports it did not mount it. Moving a granted slug is restricted to instance admins in both directions, and additionally requires a recently MFA-verified session when the admin has MFA enrolled (a `428 STEP_UP_REQUIRED` the console turns into a verification prompt) -- creating a project with it or renaming one onto it (which would take host root), and renaming a project away from it (which revokes that service's access and frees the slug for the next taker) -- since the slug is what decides host root. Every deployment that receives the mount is audited (from the executing host's self-report, so it is not tamper-evident against a compromise of that host; the deployer also logs `event="docker_socket_mounted"` locally). Pair it with `--private-address`/`TEMPS_AGENT_PRIVATE_ADDRESS` below so the granted service's own port is published on the private address only. Restart the server/agent to change. |
 | `--private-address` / `TEMPS_AGENT_PRIVATE_ADDRESS` (`temps agent` only) | from `agent.json`, written by `temps join` | No -- this worker's private/underlay address, and therefore the **only** address its published container ports bind to (never `0.0.0.0`). Must match the node's registered `nodes.private_address`, since that's what the control-plane proxy dials. Validated as an IP literal at startup with reserved ranges rejected -- loopback, link-local/metadata, multicast, broadcast and `0.0.0.0` itself -- so an override cannot silently reproduce all-interface exposure; a `host:port` form is accepted and normalised to the bare IP. The effective value is logged at `info` on every boot. This is the companion control to the socket grant above: a granted project's own API is root-equivalent on that host, so pin its published port to the WireGuard/overlay address only the control plane reaches. Registration deliberately permits a public IP here for WireGuard-less direct-mode nodes, which the agent warns about -- do not combine that with a socket grant. Restart the agent to change. |
 | `TEMPS_TRAEFIK_DISCOVERY_NETWORK` | the Temps workload network (`temps`) | No -- Docker network whose containers are watched when the variable above is enabled. Defaults to the network Temps' own workloads run on, which is the one the proxy can reach; point it at an existing stack's network (e.g. `myapp_default`) to adopt that stack. Restart the server to change. |
+
+## The host policy file (not a variable)
+
+Host-level **denials** do not get a variable. They go in the host policy file
+([ADR-133](../adr/133-host-policy-file.md)), which `temps serve` and
+`temps agent` read once at startup from `--host-policy <path>`, or from
+`/etc/temps/host-policy.toml` when the flag is absent. There is no
+`TEMPS_HOST_POLICY` variable and none should be added: the path is a flag, like
+`--license-path`, and the content is a file an operator reviews and
+distributes with their own tooling.
+
+```toml
+version = 1
+
+[deny]
+# Capabilities this machine refuses outright.
+capabilities = ["container_exec", "self_update"]
+# Compose security checks no project may disable on this machine.
+# Names are the `ComposeSecurityCheck` values; "all" pins every check.
+compose_exceptions = ["privileged", "docker_socket", "host_network"]
+```
+
+| Rule | Behaviour |
+|---|---|
+| Who can change it | Someone with a shell on that machine. Temps never writes the file and no API or remote CLI command edits it. |
+| When a change applies | At the next restart of that process. |
+| No file at the default path | No restrictions, as on every install without one. |
+| `--host-policy` names a missing file, the file is unreadable, not valid TOML, has no `version` or a newer one, an unknown key, an unknown or not-yet-enforced capability, an unknown Compose check, or is writable by group or others | The process refuses to start and names the cause. |
+| Checking an edit first | `temps host-policy check [--host-policy <path>]` applies the same rules and prints the effective policy. |
+| Per host | Each worker reads its own file. A check a worker pins stays enforced there even if the control plane sends an exception for it. |
+
+What it does today: a pinned check cannot be disabled for a project on that
+machine. `PUT /projects/{id}/compose-security` answers `400` naming the check
+when the control plane's own file pins it, a stored exception for a pinned
+check stays in the database and stops applying, and the project's Compose
+security settings show both. `deny.capabilities` refuses `container_exec`,
+`node_ssh_enrollment` and `self_update` with a `403` of code
+`host_policy_denied` naming the capability and the machine. The catalog is in
+`crates/temps-host-policy/src/policy.rs`; `sandboxes` and `external_plugins`
+are in it but not enforced yet, so a file that names one refuses to start
+rather than load a line that would deny nothing. Settings → Nodes shows each
+machine's policy (`GET /host-policy`), and a change to it is audit-logged.
+
+When adding a host-level denial, add it to that catalog with its handler and
+execution-site checks. Do not add a `TEMPS_DISABLE_*` variable:
+`TEMPS_DISABLE_SELF_UPDATE` above is not a precedent.

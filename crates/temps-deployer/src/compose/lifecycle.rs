@@ -89,7 +89,7 @@ impl ComposeExecutor {
                 );
             }
         }
-        result
+        result.map_err(|error| self.explain_host_policy(error))
     }
 
     async fn prepare_and_pull_generation_inner(

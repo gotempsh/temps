@@ -176,6 +176,10 @@ pub struct ComposeHostState {
     /// This node's `/etc/hosts` entries for app services (its PostgreSQL HA
     /// primary endpoint).
     node_hosts: Option<temps_workload::HostsSource>,
+    /// What this worker refuses whatever the control plane sends (ADR-133).
+    /// Every executor built here carries it, so the exception list in a
+    /// Compose spec is cut down to what this machine's own file allows.
+    host_policy: temps_host_policy::LocalHostPolicy,
 }
 
 impl ComposeHostState {
@@ -183,6 +187,7 @@ impl ComposeHostState {
         docker: Option<bollard::Docker>,
         data_dir: PathBuf,
         host_bind_address: crate::network_sync::SharedBindAddress,
+        host_policy: temps_host_policy::LocalHostPolicy,
     ) -> Self {
         Self {
             docker: docker.map(Arc::new),
@@ -190,6 +195,7 @@ impl ComposeHostState {
             host_bind_address,
             prepared: tokio::sync::Mutex::new(HashMap::new()),
             node_hosts: None,
+            host_policy,
         }
     }
 
@@ -272,7 +278,10 @@ impl ComposeHostState {
                 "this agent has no Docker connection, so it cannot run Compose stacks".into(),
             )
         })?;
-        let mut executor = ComposeExecutor::new(docker, self.data_dir.clone());
+        // ADR-133: the worker is the execution site, so it applies its own
+        // pins here, before a spec's policy is ever attached.
+        let mut executor = ComposeExecutor::new(docker, self.data_dir.clone())
+            .with_host_policy(self.host_policy.policy().clone(), self.host_policy.node());
         if let Some(hosts) = &self.node_hosts {
             executor = executor.with_node_hosts(hosts.clone());
         }
@@ -288,6 +297,36 @@ impl ComposeHostState {
                 .map_err(|error| AgentComposeError::Invalid(error.to_string())),
             None => Ok(executor),
         }
+    }
+
+    /// The executor that prepares a stack under `policy`, the project's
+    /// exception list as the control plane sent it.
+    ///
+    /// [`Self::executor`] already carries this worker's host policy, so the
+    /// checks its file pins stay enforced whatever the spec says (ADR-133):
+    /// a control plane cannot make this machine honour an exception its own
+    /// operator has pinned.
+    fn executor_for_spec(
+        &self,
+        project: &str,
+        policy: &temps_host_policy::ComposeSecurityPolicy,
+    ) -> Result<ComposeExecutor, AgentComposeError> {
+        let executor = self.executor()?.with_security_policy(policy.clone());
+        let refused = executor.pinned_exceptions();
+        if !refused.is_empty() {
+            tracing::warn!(
+                project = %project,
+                node = %self.host_policy.node(),
+                checks = %refused
+                    .iter()
+                    .map(|check| check.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                "Compose spec carries security exceptions this host's policy pins; they are \
+                 not applied here"
+            );
+        }
+        Ok(executor)
     }
 
     /// Log the services whose volumes are in a checkout that is gone.
@@ -725,8 +764,7 @@ pub async fn prepare(
         None
     };
 
-    let executor = state.executor()?.with_security_policy(spec.policy.clone());
-    let executor = Arc::new(executor);
+    let executor = Arc::new(state.executor_for_spec(&project, &spec.policy)?);
     let (tx, rx) = tokio::sync::mpsc::channel::<ComposeHostEvent>(64);
     let request = spec.to_request(repo_dir.clone(), Some(output_sink(tx.clone())));
     let task_state = state.clone();
@@ -1267,7 +1305,78 @@ mod tests {
             None,
             data_dir.to_path_buf(),
             Arc::new(std::sync::RwLock::new("10.20.0.5".to_string())),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         )
+    }
+
+    /// A worker with a Docker client that is never dialled: preparing an
+    /// executor and validating a file touch no daemon.
+    fn worker(
+        data_dir: &Path,
+        host_policy: temps_host_policy::LocalHostPolicy,
+    ) -> ComposeHostState {
+        let docker = bollard::Docker::connect_with_http(
+            "http://127.0.0.1:1",
+            1,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .unwrap();
+        ComposeHostState::new(
+            Some(docker),
+            data_dir.to_path_buf(),
+            Arc::new(std::sync::RwLock::new("10.20.0.5".to_string())),
+            host_policy,
+        )
+    }
+
+    /// ADR-133: the worker computes the effective policy itself. A spec whose
+    /// policy disables `privileged` is refused on a worker whose file pins
+    /// that check, and the same spec passes on a worker with no file.
+    #[test]
+    fn a_worker_that_pins_privileged_refuses_a_spec_that_disables_it() {
+        use temps_host_policy::{ComposeSecurityCheck, ComposeSecurityPolicy};
+
+        const STACK: &str = "services:\n  web:\n    image: nginx\n    privileged: true\n";
+        // What the control plane sends: the project's stored exception.
+        let spec_policy = ComposeSecurityPolicy {
+            disabled_checks: [ComposeSecurityCheck::Privileged].into_iter().collect(),
+        };
+        let data = tempfile::tempdir().unwrap();
+
+        let no_file = worker(
+            data.path(),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
+        );
+        no_file
+            .executor_for_spec("temps-1-2", &spec_policy)
+            .unwrap()
+            .preflight_validate(STACK, None)
+            .expect("with no host policy file the spec's exception applies");
+
+        let pinned = worker(
+            data.path(),
+            temps_host_policy::LocalHostPolicy::new(
+                Arc::new(temps_host_policy::HostPolicy::from_denials(
+                    [],
+                    temps_host_policy::ComposePins::Checks(
+                        [ComposeSecurityCheck::Privileged].into_iter().collect(),
+                    ),
+                )),
+                "worker-1",
+            ),
+        );
+        let executor = pinned.executor_for_spec("temps-1-2", &spec_policy).unwrap();
+        assert_eq!(
+            executor.pinned_exceptions(),
+            vec![ComposeSecurityCheck::Privileged]
+        );
+        let error = executor.preflight_validate(STACK, None).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("check=privileged"), "{message}");
+        assert!(
+            message.contains("the host policy on worker-1 pins that check"),
+            "{message}"
+        );
     }
 
     /// Lifecycle commands run from a generation's files while it is on disk,

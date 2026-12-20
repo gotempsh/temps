@@ -153,6 +153,7 @@ impl Harness {
             runtime.clone(),
             runtime,
             encryption,
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         ));
         let resource_executor = Arc::new(super::super::ResourceExecutor::new(
             external_services,

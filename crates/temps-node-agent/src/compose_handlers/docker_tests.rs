@@ -55,6 +55,7 @@ impl Worker {
             Some(docker),
             data_dir.path().to_path_buf(),
             Arc::new(std::sync::RwLock::new("127.0.0.1".to_string())),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         );
         let app = axum::Router::new()
             .route(COMPOSE_PREPARE_PATH, axum::routing::post(prepare))

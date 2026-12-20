@@ -32,6 +32,8 @@ mod diagnostics;
 mod exec;
 mod files;
 mod fs_confinement;
+#[cfg(test)]
+mod host_policy_tests;
 mod lifecycle;
 mod normalize;
 mod overrides;
@@ -528,10 +530,26 @@ pub struct PreparedComposeDeploy {
     pub has_materialized_secrets: bool,
 }
 
+/// The words that mark a rejection already explained by
+/// [`ComposeExecutor::explain_host_policy`].
+const HOST_POLICY_EXPLANATION_MARKER: &str = "the host policy on";
+
 /// Docker Compose deployment executor.
 #[derive(Debug, Clone)]
 pub struct ComposeExecutor {
+    /// The policy every check reads: the project's exceptions minus the checks
+    /// this host pins (ADR-133). Only [`Self::apply_host_policy`] writes it, so
+    /// no path can install an exception the host refuses.
     policy: temps_entities::compose_security::ComposeSecurityPolicy,
+    /// The exceptions the project asked for, before this host's pins.
+    requested_policy: temps_entities::compose_security::ComposeSecurityPolicy,
+    /// What this machine refuses whatever the project's policy says. The
+    /// executor is the execution site for Compose: it computes the effective
+    /// policy itself, so a control plane cannot make a worker honour an
+    /// exception the worker's own file pins.
+    host_policy: Arc<temps_host_policy::HostPolicy>,
+    /// This machine's name in a refusal: `control-plane`, or the worker's.
+    host_name: String,
     policy_authoritative: bool,
     /// The process-wide Docker client, which may be unavailable on a
     /// control-plane node that runs no local workloads. Every method that
@@ -593,13 +611,83 @@ impl ComposeExecutor {
     }
 
     /// Immutable deployment-scoped grants, loaded by the workflow from administrator settings.
+    ///
+    /// The exceptions this host pins are removed before any check reads the
+    /// policy, whoever supplied it.
     pub fn with_security_policy(
         mut self,
         policy: temps_entities::compose_security::ComposeSecurityPolicy,
     ) -> Self {
-        self.policy = policy;
+        self.requested_policy = policy;
         self.policy_authoritative = true;
+        self.apply_host_policy();
         self
+    }
+
+    /// This machine's host policy (ADR-133) and the name it is refused under.
+    ///
+    /// Every process that runs Compose stacks sets this from the file it
+    /// loaded at startup. The order relative to [`Self::with_security_policy`]
+    /// does not matter: the effective policy is recomputed by both.
+    pub fn with_host_policy(
+        mut self,
+        host_policy: Arc<temps_host_policy::HostPolicy>,
+        host_name: impl Into<String>,
+    ) -> Self {
+        self.host_policy = host_policy;
+        self.host_name = host_name.into();
+        self.apply_host_policy();
+        self
+    }
+
+    /// Recompute the policy the checks read: what the project asked for,
+    /// minus every check this host pins.
+    fn apply_host_policy(&mut self) {
+        self.policy = self
+            .host_policy
+            .effective_compose_policy(&self.requested_policy);
+    }
+
+    /// The exceptions the project's policy carries that this host refuses to
+    /// apply, sorted.
+    pub fn pinned_exceptions(&self) -> Vec<PolicyCheck> {
+        self.host_policy.pinned_exceptions(&self.requested_policy)
+    }
+
+    /// Say why a check was enforced when the project has an exception for it.
+    ///
+    /// Without this, a project whose stored exception stopped applying fails
+    /// with the ordinary rejection, and the settings page still shows the
+    /// exception as granted: the two disagree with no explanation.
+    pub(crate) fn explain_host_policy(&self, error: ComposeError) -> ComposeError {
+        match error {
+            ComposeError::SecurityPolicyViolation {
+                check: Some(check),
+                service,
+                field,
+                reason,
+            } if self.host_policy.compose_pins().pins(check)
+                && !self.requested_policy.enforced(check)
+                // Entry points nest (a check runs the preflight), so the
+                // sentence is added once.
+                && !reason.contains(HOST_POLICY_EXPLANATION_MARKER) =>
+            {
+                ComposeError::SecurityPolicyViolation {
+                    check: Some(check),
+                    service,
+                    field,
+                    reason: format!(
+                        "{reason}. This project has an exception for `{}`, but \
+                         {HOST_POLICY_EXPLANATION_MARKER} {} pins that check, so the exception \
+                         does not apply there. {}",
+                        check.as_str(),
+                        self.host_name,
+                        temps_host_policy::HOST_POLICY_CHANGE_INSTRUCTIONS.trim_end_matches('.'),
+                    ),
+                }
+            }
+            other => other,
+        }
     }
 
     fn enforced(&self, check: PolicyCheck) -> bool {
@@ -671,6 +759,9 @@ impl ComposeExecutor {
             docker,
             data_dir,
             policy: Default::default(),
+            requested_policy: Default::default(),
+            host_policy: Arc::new(temps_host_policy::HostPolicy::unrestricted()),
+            host_name: temps_core::docker_socket_grant::CONTROL_PLANE_NODE_NAME.to_string(),
             policy_authoritative: false,
             published_host_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             node_hosts: None,

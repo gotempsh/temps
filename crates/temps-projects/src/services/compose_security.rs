@@ -7,8 +7,9 @@ use sea_orm::{
 };
 use temps_core::problemdetails::Problem;
 use temps_entities::{
-    compose_security::ComposeSecurityPolicy, compose_security_legacy_migrations,
-    compose_security_policies, compose_security_policy_changes, projects,
+    compose_security::{ComposeSecurityCheck, ComposeSecurityPolicy},
+    compose_security_legacy_migrations, compose_security_policies, compose_security_policy_changes,
+    projects,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -21,6 +22,14 @@ pub enum ComposeSecurityError {
     NotCompose { project_id: i32 },
     #[error("Explicit risk acknowledgement is required to disable Compose security checks for project {project_id}")]
     AcknowledgementRequired { project_id: i32 },
+    /// The control plane's own host policy file pins a check the request
+    /// asked to disable (ADR-133). Nothing is stored.
+    #[error("Compose security settings for project {project_id} were not saved: {source}")]
+    PinnedByHostPolicy {
+        project_id: i32,
+        #[source]
+        source: temps_host_policy::PinnedComposeException,
+    },
     #[error("Failed to {operation} Compose security settings for project {project_id}: {source}")]
     Database {
         project_id: i32,
@@ -31,11 +40,18 @@ pub enum ComposeSecurityError {
 }
 impl From<ComposeSecurityError> for Problem {
     fn from(error: ComposeSecurityError) -> Self {
+        let error = match error {
+            // The refusal keeps its own type, code and list of checks, so a
+            // client can show which switch the server will not accept.
+            ComposeSecurityError::PinnedByHostPolicy { source, .. } => return source.into(),
+            other => other,
+        };
         let status = match &error {
             ComposeSecurityError::Conflict { .. } => StatusCode::CONFLICT,
             ComposeSecurityError::NotFound { .. } => StatusCode::NOT_FOUND,
             ComposeSecurityError::NotCompose { .. }
-            | ComposeSecurityError::AcknowledgementRequired { .. } => StatusCode::BAD_REQUEST,
+            | ComposeSecurityError::AcknowledgementRequired { .. }
+            | ComposeSecurityError::PinnedByHostPolicy { .. } => StatusCode::BAD_REQUEST,
             ComposeSecurityError::Database { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         };
         temps_core::problemdetails::new(status)
@@ -90,6 +106,10 @@ pub async fn read(
         .unwrap_or_default())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one guarded write: the editor's snapshot, the requested policy and each acknowledgement are separate inputs a caller must not be able to confuse"
+)]
 pub async fn update(
     db: &temps_database::DbConnection,
     project_id: i32,
@@ -98,6 +118,7 @@ pub async fn update(
     acknowledged: bool,
     expected_policy: ComposeSecurityPolicy,
     acknowledge_legacy_migration: bool,
+    host_policy: &temps_host_policy::LocalHostPolicy,
 ) -> Result<ComposeSecurityPolicy, ComposeSecurityError> {
     let tx = db
         .begin()
@@ -121,6 +142,13 @@ pub async fn update(
         .map_err(|e| db_error(project_id, "read previous", e))?
         .map(|row| row.policy)
         .unwrap_or_default();
+    // ADR-133: an exception this server's own host policy file pins is never
+    // stored, whoever asks and whatever was stored before. Removing other
+    // exceptions stays possible: the request only has to leave the pinned
+    // ones out.
+    host_policy
+        .ensure_exceptions_storable(&policy)
+        .map_err(|source| ComposeSecurityError::PinnedByHostPolicy { project_id, source })?;
     if previous != expected_policy {
         return Err(ComposeSecurityError::Conflict { project_id });
     }
@@ -174,6 +202,46 @@ pub async fn update(
     Ok(previous)
 }
 
+/// What the control plane's own host policy file does to a project's Compose
+/// security settings (ADR-133): the checks it pins, and the stored exceptions
+/// that no longer apply because of it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComposeHostPolicyReport {
+    /// Checks this server pins, in catalog order. An exception for one of
+    /// them is refused at save time and ignored at deploy time.
+    pub pinned_checks: Vec<ComposeSecurityCheck>,
+    /// Exceptions stored for the project whose check is now pinned. They stay
+    /// in the database and stop applying.
+    pub inactive_exceptions: Vec<ComposeSecurityCheck>,
+    /// Why, and how to change it. `None` when nothing is pinned.
+    pub notice: Option<String>,
+}
+
+/// Compare a project's stored policy with this server's host policy.
+pub fn host_policy_report(
+    host_policy: &temps_host_policy::LocalHostPolicy,
+    stored: &ComposeSecurityPolicy,
+    catalog: impl IntoIterator<Item = ComposeSecurityCheck>,
+) -> ComposeHostPolicyReport {
+    let pins = host_policy.policy().compose_pins();
+    let pinned_checks: Vec<ComposeSecurityCheck> = catalog
+        .into_iter()
+        .filter(|check| pins.pins(*check))
+        .collect();
+    let notice = (!pinned_checks.is_empty()).then(|| {
+        format!(
+            "Pinned by the host policy on {}. {}",
+            host_policy.node(),
+            temps_host_policy::HOST_POLICY_CHANGE_INSTRUCTIONS
+        )
+    });
+    ComposeHostPolicyReport {
+        pinned_checks,
+        inactive_exceptions: host_policy.policy().pinned_exceptions(stored),
+        notice,
+    }
+}
+
 pub async fn legacy_migration_pending(
     db: &temps_database::DbConnection,
     project_id: i32,
@@ -192,7 +260,18 @@ mod tests {
     use super::*;
     use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult, Value};
     use std::collections::BTreeMap;
-    use temps_entities::compose_security::ComposeSecurityCheck;
+    use std::sync::Arc;
+    use temps_host_policy::{ComposePins, HostPolicy, LocalHostPolicy};
+
+    fn no_file() -> LocalHostPolicy {
+        LocalHostPolicy::unrestricted()
+    }
+    fn pinning(checks: &[ComposeSecurityCheck]) -> LocalHostPolicy {
+        LocalHostPolicy::control_plane(Arc::new(HostPolicy::from_denials(
+            [],
+            ComposePins::Checks(checks.iter().copied().collect()),
+        )))
+    }
 
     fn project(preset: &str) -> BTreeMap<&'static str, Value> {
         BTreeMap::from([("id", 7.into()), ("preset", preset.into())])
@@ -280,7 +359,8 @@ mod tests {
                 granted(),
                 false,
                 ComposeSecurityPolicy::default(),
-                false
+                false,
+                &no_file()
             )
             .await,
             Err(ComposeSecurityError::AcknowledgementRequired { project_id: 7 })
@@ -314,7 +394,8 @@ mod tests {
                 granted(),
                 true,
                 ComposeSecurityPolicy::default(),
-                false
+                false,
+                &no_file()
             )
             .await
             .unwrap(),
@@ -345,7 +426,8 @@ mod tests {
                 granted(),
                 true,
                 ComposeSecurityPolicy::default(),
-                false
+                false,
+                &no_file()
             )
             .await,
             Err(ComposeSecurityError::Database {
@@ -382,7 +464,8 @@ mod tests {
                 ComposeSecurityPolicy::default(),
                 false,
                 granted(),
-                false
+                false,
+                &no_file()
             )
             .await
             .unwrap(),
@@ -403,13 +486,183 @@ mod tests {
             .disabled_checks
             .insert(ComposeSecurityCheck::Extends);
         assert!(matches!(
-            update(&db, 7, 1, proposed, true, stale, false).await,
+            update(&db, 7, 1, proposed, true, stale, false, &no_file()).await,
             Err(ComposeSecurityError::Conflict { project_id: 7 })
         ));
         let log = format!("{:?}", db.into_transaction_log());
         assert!(log.contains("ROLLBACK"));
         assert!(!log.contains("INSERT"));
     }
+    #[tokio::test]
+    async fn an_exception_the_host_policy_pins_is_refused_naming_the_check_and_stores_nothing() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[project("docker-compose")]])
+            .append_query_results([Vec::<compose_security_policies::Model>::new()])
+            .into_connection();
+        let requested = ComposeSecurityPolicy {
+            disabled_checks: [
+                ComposeSecurityCheck::Privileged,
+                ComposeSecurityCheck::Extends,
+            ]
+            .into(),
+        };
+        let error = update(
+            &db,
+            7,
+            1,
+            requested,
+            true,
+            ComposeSecurityPolicy::default(),
+            false,
+            &pinning(&[ComposeSecurityCheck::Privileged]),
+        )
+        .await
+        .unwrap_err();
+        match &error {
+            ComposeSecurityError::PinnedByHostPolicy { project_id, source } => {
+                assert_eq!(*project_id, 7);
+                assert_eq!(source.checks, vec![ComposeSecurityCheck::Privileged]);
+                assert_eq!(source.node, "control-plane");
+            }
+            other => panic!("expected PinnedByHostPolicy, got {other:?}"),
+        }
+        let problem: Problem = error.into();
+        assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            problem.body["code"],
+            temps_host_policy::PINNED_COMPOSE_EXCEPTION_CODE
+        );
+        assert_eq!(problem.body["checks"], serde_json::json!(["privileged"]));
+        let detail = problem.body["detail"].as_str().unwrap();
+        assert!(detail.contains("`privileged`"), "{detail}");
+        assert!(!detail.contains("`extends`"), "{detail}");
+        let log = format!("{:?}", db.into_transaction_log());
+        assert!(log.contains("ROLLBACK"));
+        assert!(!log.contains("INSERT"));
+    }
+
+    #[tokio::test]
+    async fn the_same_request_is_stored_when_no_host_policy_pins_the_check() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[project("docker-compose")]])
+            .append_query_results([Vec::<compose_security_policies::Model>::new()])
+            .append_exec_results([
+                MockExecResult {
+                    last_insert_id: 7,
+                    rows_affected: 1,
+                },
+                MockExecResult {
+                    last_insert_id: 1,
+                    rows_affected: 1,
+                },
+            ])
+            .into_connection();
+        let requested = ComposeSecurityPolicy {
+            disabled_checks: [ComposeSecurityCheck::Privileged].into(),
+        };
+        // A host that pins a different check does not refuse this one.
+        update(
+            &db,
+            7,
+            1,
+            requested,
+            true,
+            ComposeSecurityPolicy::default(),
+            false,
+            &pinning(&[ComposeSecurityCheck::DockerSocket]),
+        )
+        .await
+        .unwrap();
+        assert!(format!("{:?}", db.into_transaction_log()).contains("COMMIT"));
+    }
+
+    #[tokio::test]
+    async fn a_stored_exception_that_is_now_pinned_can_still_be_removed() {
+        let stored = ComposeSecurityPolicy {
+            disabled_checks: [
+                ComposeSecurityCheck::Privileged,
+                ComposeSecurityCheck::Extends,
+            ]
+            .into(),
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[project("docker-compose")]])
+            .append_query_results([[row(stored.clone())]])
+            .append_exec_results([
+                MockExecResult {
+                    last_insert_id: 7,
+                    rows_affected: 1,
+                },
+                MockExecResult {
+                    last_insert_id: 1,
+                    rows_affected: 1,
+                },
+            ])
+            .into_connection();
+        let host = pinning(&[ComposeSecurityCheck::Privileged]);
+        // Keeping the pinned exception is refused...
+        assert!(host.ensure_exceptions_storable(&stored).is_err());
+        // ...and leaving it out saves the rest.
+        assert_eq!(
+            update(&db, 7, 1, granted(), false, stored.clone(), false, &host)
+                .await
+                .unwrap(),
+            stored
+        );
+    }
+
+    #[test]
+    fn the_report_lists_pinned_checks_and_stored_exceptions_that_stopped_applying() {
+        let catalog = [
+            ComposeSecurityCheck::Extends,
+            ComposeSecurityCheck::Privileged,
+            ComposeSecurityCheck::DockerSocket,
+        ];
+        let stored = ComposeSecurityPolicy {
+            disabled_checks: [
+                ComposeSecurityCheck::Privileged,
+                ComposeSecurityCheck::Extends,
+            ]
+            .into(),
+        };
+        // No file: nothing pinned, nothing inactive, no notice.
+        assert_eq!(
+            host_policy_report(&no_file(), &stored, catalog),
+            ComposeHostPolicyReport::default()
+        );
+        let report = host_policy_report(
+            &pinning(&[
+                ComposeSecurityCheck::Privileged,
+                ComposeSecurityCheck::DockerSocket,
+            ]),
+            &stored,
+            catalog,
+        );
+        assert_eq!(
+            report.pinned_checks,
+            vec![
+                ComposeSecurityCheck::Privileged,
+                ComposeSecurityCheck::DockerSocket
+            ]
+        );
+        assert_eq!(
+            report.inactive_exceptions,
+            vec![ComposeSecurityCheck::Privileged]
+        );
+        let notice = report.notice.unwrap();
+        assert!(notice.contains("control-plane"), "{notice}");
+        assert!(notice.contains("restart"), "{notice}");
+        // `all` pins the whole catalog.
+        let all = LocalHostPolicy::control_plane(Arc::new(HostPolicy::from_denials(
+            [],
+            ComposePins::All,
+        )));
+        assert_eq!(
+            host_policy_report(&all, &stored, catalog).pinned_checks,
+            catalog.to_vec()
+        );
+    }
+
     #[tokio::test]
     async fn durable_legacy_notice_reads_pending_completed_and_database_failure() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)

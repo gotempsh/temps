@@ -52,6 +52,7 @@ futures-util = { workspace = true }
 temps-database = { path = "../temps-database" }
 temps-deployer = { path = "../temps-deployer" }
 temps-deployment-logs = { path = "../temps-deployment-logs" }
+temps-host-policy = { path = "../temps-host-policy" }
 temps-environments = { path = "../temps-environments" }
 temps-test-utils = { path = "../temps-test-utils" }
 tempfile = { workspace = true }

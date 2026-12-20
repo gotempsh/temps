@@ -71,6 +71,13 @@ pub enum NodeSshEnrollmentError {
          for one to finish"
     )]
     TooManyRunning { running: u64, limit: u64 },
+    /// This control plane's host policy file denies `node_ssh_enrollment`
+    /// (ADR-133). Nothing is recorded and no connection is opened.
+    #[error("{source}")]
+    DeniedByHostPolicy {
+        #[source]
+        source: temps_host_policy::HostPolicyDenied,
+    },
 }
 
 fn database(operation: &'static str) -> impl FnOnce(DbErr) -> NodeSshEnrollmentError {
@@ -80,6 +87,13 @@ fn database(operation: &'static str) -> impl FnOnce(DbErr) -> NodeSshEnrollmentE
 /// Why an enrollment failed, as its row and the audit log show it.
 #[derive(Debug, thiserror::Error)]
 pub enum EnrollmentFailure {
+    /// This control plane's host policy file denies `node_ssh_enrollment`
+    /// (ADR-133): the job logs in to nothing.
+    #[error("{source}")]
+    DeniedByHostPolicy {
+        #[source]
+        source: temps_host_policy::HostPolicyDenied,
+    },
     #[error(
         "{error}{}",
         .pairing_report.as_deref().map(|why| format!("\nThe pairing reports: {why}")).unwrap_or_default()
@@ -170,6 +184,10 @@ pub struct NodeSshEnrollmentService {
     db: Arc<DatabaseConnection>,
     enrollment_tokens: Arc<temps_config::EnrollmentTokenService>,
     audit: Arc<dyn AuditLogger>,
+    /// This control plane's host policy (ADR-133). The service is the
+    /// execution site of `node_ssh_enrollment`: it refuses to record an
+    /// enrollment, and a job refuses to log in, when the file denies it.
+    host_policy: temps_host_policy::LocalHostPolicy,
 }
 
 impl NodeSshEnrollmentService {
@@ -177,12 +195,23 @@ impl NodeSshEnrollmentService {
         db: Arc<DatabaseConnection>,
         enrollment_tokens: Arc<temps_config::EnrollmentTokenService>,
         audit: Arc<dyn AuditLogger>,
+        host_policy: temps_host_policy::LocalHostPolicy,
     ) -> Self {
         Self {
             db,
             enrollment_tokens,
             audit,
+            host_policy,
         }
+    }
+
+    /// Refuse when this control plane's host policy denies adding a server
+    /// over SSH. The handler calls it before any other work; [`Self::create`]
+    /// and the job call it again.
+    pub fn ensure_allowed(&self) -> Result<(), NodeSshEnrollmentError> {
+        self.host_policy
+            .ensure_allowed(temps_host_policy::HostCapability::NodeSshEnrollment)
+            .map_err(|source| NodeSshEnrollmentError::DeniedByHostPolicy { source })
     }
 
     /// Enrollments running now, not counting those of processes that are
@@ -202,6 +231,7 @@ impl NodeSshEnrollmentService {
         &self,
         new: NewEnrollment,
     ) -> Result<node_ssh_enrollments::Model, NodeSshEnrollmentError> {
+        self.ensure_allowed()?;
         let txn = self
             .db
             .begin()
@@ -466,6 +496,11 @@ impl NodeSshEnrollmentService {
         request: Enrollment,
         progress: &Reporter,
     ) -> Result<(AgentMode, i32), EnrollmentFailure> {
+        // ADR-133: checked again where the login happens, so a job that did
+        // not come through the handler logs in to nothing either.
+        self.host_policy
+            .ensure_allowed(temps_host_policy::HostCapability::NodeSshEnrollment)
+            .map_err(|source| EnrollmentFailure::DeniedByHostPolicy { source })?;
         let db = self.db.as_ref();
         let started = chrono::Utc::now();
         // Bounded as a whole: each step has its own bound, but a hostile
@@ -984,8 +1019,10 @@ async fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::node_ssh::SshAuth;
     use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult, Value};
     use std::collections::BTreeMap;
+    use zeroize::Zeroizing;
 
     struct NoAudit;
 
@@ -1004,6 +1041,7 @@ mod tests {
             db.clone(),
             Arc::new(temps_config::EnrollmentTokenService::new(db)),
             Arc::new(NoAudit),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         )
     }
 
@@ -1035,6 +1073,71 @@ mod tests {
             pairing_id: 3,
             created_by_user_id: Some(1),
         }
+    }
+
+    fn denying_ssh_enrollment(db: Arc<DatabaseConnection>) -> NodeSshEnrollmentService {
+        NodeSshEnrollmentService::new(
+            db.clone(),
+            Arc::new(temps_config::EnrollmentTokenService::new(db)),
+            Arc::new(NoAudit),
+            temps_host_policy::LocalHostPolicy::control_plane(Arc::new(
+                temps_host_policy::HostPolicy::from_denials(
+                    [temps_host_policy::HostCapability::NodeSshEnrollment],
+                    temps_host_policy::ComposePins::default(),
+                ),
+            )),
+        )
+    }
+
+    /// ADR-133: the service is the execution site. With the capability
+    /// denied, `create` records nothing, and a job that reached `run` some
+    /// other way logs in to nothing: the address below is never dialled.
+    #[tokio::test]
+    async fn a_host_policy_that_denies_ssh_enrollment_records_nothing_and_logs_in_to_nothing() {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let service = denying_ssh_enrollment(db.clone());
+        assert!(matches!(
+            service.ensure_allowed(),
+            Err(NodeSshEnrollmentError::DeniedByHostPolicy { .. })
+        ));
+        let error = service.create(new_enrollment()).await.unwrap_err();
+        assert!(
+            matches!(&error, NodeSshEnrollmentError::DeniedByHostPolicy { source }
+                if source.capability == temps_host_policy::HostCapability::NodeSshEnrollment),
+            "{error}"
+        );
+
+        let (progress, _events, _queue) = reporter(8);
+        let failure = service
+            .run(
+                3,
+                Enrollment {
+                    address: "198.51.100.7:22".parse().unwrap(),
+                    user: "root".into(),
+                    auth: SshAuth::Password(Zeroizing::new("unused".into())),
+                    host_key_fingerprint: format!("SHA256:{}", "A".repeat(43)),
+                    pairing_code: Zeroizing::new("tpair1.unused".into()),
+                    pairing_timeout: Duration::from_secs(1),
+                },
+                &progress,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(failure, EnrollmentFailure::DeniedByHostPolicy { .. }),
+            "{failure}"
+        );
+        drop(service);
+        assert!(statements(db).is_empty());
+
+        // Without the file, the same service checks pass.
+        let allowed = service_unrestricted();
+        assert!(allowed.ensure_allowed().is_ok());
+    }
+
+    fn service_unrestricted() -> NodeSshEnrollmentService {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        service(db)
     }
 
     fn sample_model(id: i32) -> node_ssh_enrollments::Model {

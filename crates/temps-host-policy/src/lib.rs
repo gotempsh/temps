@@ -33,12 +33,12 @@ pub use temps_entities::compose_security::{ComposeSecurityCheck, ComposeSecurity
 
 pub use advertisement::{HostPolicyAdvertisement, HostPolicyDiff, NODE_CAPACITY_KEY};
 pub use error::{
-    HostPolicyDenialBody, HostPolicyDenied, HostPolicyError, PinnedComposeException, HOST_POLICY_DENIED_CODE,
-    HOST_POLICY_DENIED_PROBLEM_TYPE, PINNED_COMPOSE_EXCEPTION_CODE,
+    HostPolicyDenialBody, HostPolicyDenied, HostPolicyError, PinnedComposeException,
+    HOST_POLICY_DENIED_CODE, HOST_POLICY_DENIED_PROBLEM_TYPE, PINNED_COMPOSE_EXCEPTION_CODE,
     PINNED_COMPOSE_EXCEPTION_PROBLEM_TYPE,
 };
 pub use loader::{DEFAULT_HOST_POLICY_PATH, MAX_HOST_POLICY_FILE_BYTES, SUPPORTED_VERSION};
 pub use policy::{
-    ComposePins, HostCapability, HostPolicy, HostPolicySource, LocalHostPolicy,
-    ALL_COMPOSE_CHECKS, HOST_POLICY_CHANGE_INSTRUCTIONS,
+    ComposePins, HostCapability, HostPolicy, HostPolicySource, LocalHostPolicy, ALL_COMPOSE_CHECKS,
+    HOST_POLICY_CHANGE_INSTRUCTIONS,
 };

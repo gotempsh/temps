@@ -415,6 +415,9 @@ fn container_error_status(error: &temps_deployer::DeployerError) -> StatusCode {
         temps_deployer::DeployerError::ClusterDnsUnavailable { .. } => {
             StatusCode::SERVICE_UNAVAILABLE
         }
+        // Only the control plane's client builds this, from a worker's
+        // refusal; the agent's own refusals come from its host policy gate.
+        temps_deployer::DeployerError::HostPolicyDenied { .. } => StatusCode::FORBIDDEN,
     }
 }
 

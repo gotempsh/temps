@@ -25,6 +25,7 @@ pub(super) struct CoreServices {
     pub(super) dns_policy_slot: temps_dns::DnsPolicySlot,
     pub(super) update_status: Arc<temps_core::UpdateStatusSlot>,
     pub(super) self_updater: Arc<crate::commands::serve::self_update::BinarySelfUpdater>,
+    pub(super) host_policy: Arc<temps_host_policy::HostPolicy>,
     pub(super) traefik_discovery: Arc<temps_deployer::traefik_discovery::TraefikDiscoveryHandle>,
     pub(super) additional_templates: Vec<PathBuf>,
     pub(super) on_demand_waker: Option<Arc<dyn temps_core::OnDemandWaker>>,
@@ -63,6 +64,7 @@ pub(super) async fn register_core_services(
         dns_policy_slot,
         update_status,
         self_updater,
+        host_policy,
         traefik_discovery,
         additional_templates,
         on_demand_waker,
@@ -134,6 +136,11 @@ pub(super) async fn register_core_services(
     // Registered behind the trait so temps-config depends only on the
     // temps-core contract, never on the CLI crate that implements it.
     service_context.register_service(self_updater.clone() as Arc<dyn temps_core::SelfUpdater>);
+    // ADR-133: this machine's host policy, loaded from its file before the
+    // console started. Registered before any plugin runs, so each one
+    // resolves it with `require_service` and hands it to the services that
+    // perform a governed action. It is immutable; no plugin can replace it.
+    service_context.register_service(host_policy);
     // The version this binary was built as, so the commands the server
     // generates for a new worker (the pairing command) install the release
     // it runs, as the console's Add worker panel does.

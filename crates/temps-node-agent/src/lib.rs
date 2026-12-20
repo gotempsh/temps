@@ -28,6 +28,7 @@ pub mod edge_cache;
 mod exec_timeout;
 pub mod gate;
 pub mod handlers;
+mod host_policy_gate;
 pub mod internal_access;
 pub mod internal_proxy;
 pub mod internal_redirect;

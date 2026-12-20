@@ -35,4 +35,7 @@ pub struct NodeAdminState {
     /// Retires the cluster members of a node removed as gone for good
     /// (F-node-8).
     pub lost_node_members: Arc<dyn crate::services::hosted_services::LostNodeMembers>,
+    /// This control plane's host policy (ADR-133): what it refuses whatever
+    /// the API is asked, such as adding a server over SSH.
+    pub host_policy: temps_host_policy::LocalHostPolicy,
 }

@@ -127,6 +127,15 @@ impl ComposeExecutor {
         compose_content: &str,
         compose_override: Option<&str>,
     ) -> Result<(), ComposeError> {
+        self.preflight_validate_inner(compose_content, compose_override)
+            .map_err(|error| self.explain_host_policy(error))
+    }
+
+    fn preflight_validate_inner(
+        &self,
+        compose_content: &str,
+        compose_override: Option<&str>,
+    ) -> Result<(), ComposeError> {
         self.validate_compose_security_policy("compose file", compose_content)?;
         if let Some(override_content) = compose_override {
             self.validate_compose_security_policy("compose override", override_content)?;
@@ -144,6 +153,22 @@ impl ComposeExecutor {
     /// This runs before the old stack is torn down, while `deploy` repeats the
     /// checks immediately before build/up as defense against later changes.
     pub fn preflight_validate_filesystem(
+        &self,
+        project_dir: &Path,
+        compose_file: &str,
+        compose_content: &str,
+        compose_override: Option<&str>,
+    ) -> Result<(), ComposeError> {
+        self.preflight_validate_filesystem_inner(
+            project_dir,
+            compose_file,
+            compose_content,
+            compose_override,
+        )
+        .map_err(|error| self.explain_host_policy(error))
+    }
+
+    fn preflight_validate_filesystem_inner(
         &self,
         project_dir: &Path,
         compose_file: &str,

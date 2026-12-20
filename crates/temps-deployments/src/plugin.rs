@@ -333,6 +333,13 @@ impl TempsPlugin for DeploymentsPlugin {
             // point of use, so a control-plane process (no local daemon)
             // never panics here at registration.
             let docker_handle = context.require_service::<temps_core::DockerHandle>();
+            // ADR-133: what this machine refuses whatever the API is asked,
+            // loaded from its host policy file before the console started.
+            // Required: a deployment path built without it would apply
+            // exceptions and open exec sessions this host's operator denied.
+            let host_policy = temps_host_policy::LocalHostPolicy::control_plane(
+                context.require_service::<temps_host_policy::HostPolicy>(),
+            );
             // Whether this process may run containers itself. Absent in
             // embeddings that never register one, which keeps the historical
             // single-binary behaviour (see `LocalWorkloadPolicy::default`).
@@ -362,6 +369,7 @@ impl TempsPlugin for DeploymentsPlugin {
                 deployer.clone(),
                 image_builder.clone(),
                 encryption_service.clone(),
+                host_policy.clone(),
             ));
             // Wire telemetry for deploy-funnel events (rollback_triggered).
             deployment_service.set_telemetry(telemetry.clone());
@@ -700,7 +708,8 @@ impl TempsPlugin for DeploymentsPlugin {
                 let mut executor = temps_deployer::compose::ComposeExecutor::new(
                     docker,
                     config_service.data_dir(),
-                );
+                )
+                .with_host_policy(host_policy.policy().clone(), host_policy.node());
                 if let Some(hosts) = context.get_service::<temps_workload::HostsSource>() {
                     executor = executor.with_node_hosts(hosts.as_ref().clone());
                 }
@@ -737,6 +746,7 @@ impl TempsPlugin for DeploymentsPlugin {
                 capture_guard.clone(),
                 docker_handle,
                 context.require_service::<crate::services::ci_dispatch::CiDispatchService>(),
+                host_policy.clone(),
             ));
 
             // Wire SourceMapService for auto-capture during deployments (optional)
@@ -970,10 +980,15 @@ impl TempsPlugin for DeploymentsPlugin {
                     context.require_service::<sea_orm::DatabaseConnection>(),
                     context.require_service::<temps_core::EncryptionService>(),
                     context.require_service::<temps_git::GitProviderManager>(),
-                    Arc::new(temps_deployer::compose::ComposeExecutor::new_with_handle(
-                        context.require_service::<temps_core::DockerHandle>(),
-                        config_service.data_dir(),
-                    )),
+                    // With this server's host policy, so "Run compose check" and
+                    // the settings preview reject what a deployment here would.
+                    Arc::new(
+                        temps_deployer::compose::ComposeExecutor::new_with_handle(
+                            context.require_service::<temps_core::DockerHandle>(),
+                            config_service.data_dir(),
+                        )
+                        .with_host_policy(host_policy.policy().clone(), host_policy.node()),
+                    ),
                 )
                 .with_local_workloads_enabled(
                     temps_core::policy_or_default(
@@ -1044,6 +1059,36 @@ impl TempsPlugin for DeploymentsPlugin {
         context: &'a PluginContext,
     ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
         Box::pin(async move {
+            // ADR-133 §9: when this control plane's host policy file differs
+            // from the policy last recorded for it, say so in the audit log.
+            // In the background: it reads the audit log, and startup must not
+            // wait on that. A failure is logged and changes nothing else.
+            let recorder =
+                temps_nodes::services::host_policy_overview::HostPolicyOverviewService::new(
+                    context.require_service::<sea_orm::DatabaseConnection>(),
+                    temps_host_policy::LocalHostPolicy::control_plane(
+                        context.require_service::<temps_host_policy::HostPolicy>(),
+                    ),
+                    context.require_service::<dyn temps_core::AuditLogger>(),
+                );
+            tokio::spawn(async move {
+                match recorder.record_control_plane_policy().await {
+                    Ok(changes) if !changes.is_empty() => tracing::info!(
+                        added = ?changes.added_capabilities,
+                        removed = ?changes.removed_capabilities,
+                        added_compose_pins = ?changes.added_compose_pins,
+                        removed_compose_pins = ?changes.removed_compose_pins,
+                        "This control plane's host policy changed since it was last recorded; \
+                         recorded in the audit log"
+                    ),
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(
+                        %error,
+                        "Could not compare this control plane's host policy with the one last \
+                         recorded"
+                    ),
+                }
+            });
             let runtime_health =
                 context.require_service::<crate::services::runtime_health::RuntimeHealthService>();
             runtime_health
@@ -1486,6 +1531,11 @@ impl TempsPlugin for DeploymentsPlugin {
                 crate::services::lost_node_members::ManagedLostNodeMembers::new(
                     external_service_manager.clone(),
                 ),
+            ),
+            // ADR-133: adding a server over SSH runs on the control plane, so
+            // its own host policy file alone decides it.
+            host_policy: temps_host_policy::LocalHostPolicy::control_plane(
+                context.require_service::<temps_host_policy::HostPolicy>(),
             ),
         });
         let ci_admin_routes = handlers::ci_dispatch::admin_routes().with_state(Arc::new(

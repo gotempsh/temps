@@ -107,6 +107,21 @@ pub struct AgentCommand {
     #[arg(long, env = "TEMPS_NODE_ID")]
     pub node_id: Option<i32>,
 
+    /// Path of this machine's host policy file: the capabilities and Compose
+    /// security exceptions this worker refuses whatever the control plane
+    /// asks (ADR-133).
+    ///
+    /// Without the flag, /etc/temps/host-policy.toml is read if it exists and
+    /// its absence means no restrictions. With the flag, the file must exist.
+    /// A file this binary cannot understand in full stops the agent from
+    /// starting. The file is read once: a change takes effect at the next
+    /// restart. Test one first with `temps host-policy check`.
+    ///
+    /// A flag only, with no environment variable: the file itself is the one
+    /// place host-level denials live.
+    #[arg(long, value_name = "PATH")]
+    pub host_policy: Option<std::path::PathBuf>,
+
     /// Node labels for scheduling (comma-separated key=value pairs, e.g., "region=us-east,gpu=true").
     /// Overrides labels from saved config for the life of the process: `temps
     /// agent labels set` changes are then ignored. Sent in every heartbeat.
@@ -255,6 +270,10 @@ impl AgentCommand {
                 path.display()
             );
         }
+        // ADR-133: read once, before anything the policy governs exists. A
+        // file that cannot be understood in full stops the agent here.
+        let loaded_host_policy =
+            super::host_policy::load_for_process(self.host_policy.as_deref(), "temps agent")?;
         // A root agent writes its keys, lock and state in its data
         // directory: as for `temps join`, only one root controls.
         super::agent_labels::check_join_target(&agent_data_dir().join("agent.json")).map_err(
@@ -290,6 +309,11 @@ impl AgentCommand {
                 return Ok(());
             }
             let labels = self.labels_settings();
+            // This worker's policy, under the name the control plane knows it by.
+            let host_policy = temps_host_policy::LocalHostPolicy::new(
+                loaded_host_policy,
+                config.node_name.clone(),
+            );
 
             #[cfg(target_os = "macos")]
             if let Some(worker) = mac_worker.clone() {
@@ -612,6 +636,7 @@ impl AgentCommand {
                 temps_node_agent::server::AgentServerOptions {
                     state_stream: !disable_state_stream,
                     labels,
+                    host_policy: host_policy.clone(),
                     engines: temps_node_agent::server::AgentEngines {
                         service_runtime: Arc::new(
                             temps_providers::node_runtime::ProvidersNodeRuntime,

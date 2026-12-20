@@ -272,6 +272,12 @@ pub enum BuilderError {
 
 #[derive(Error, Debug)]
 pub enum DeployerError {
+    /// The worker's own host policy file refused the request (ADR-133).
+    #[error("{source}")]
+    HostPolicyDenied {
+        #[source]
+        source: temps_host_policy::HostPolicyDenied,
+    },
     #[error("Exec in container {container_id} failed: {reason}")]
     ExecFailed {
         container_id: String,

@@ -530,6 +530,11 @@ pub struct WorkflowExecutionService {
     /// The instance the runner routes also use: a CI build's output is masked
     /// with what this service registers there.
     ci_dispatch: Arc<crate::services::ci_dispatch::CiDispatchService>,
+    /// What the control plane refuses whatever a project's settings say
+    /// (ADR-133). Compose deployments read their effective security policy
+    /// through it: a stored exception for a check this file pins is not
+    /// applied here and is not sent to a worker.
+    host_policy: temps_host_policy::LocalHostPolicy,
     /// How long one container's stop and removal may take in a teardown. Always
     /// `CONTAINER_TEARDOWN_TIMEOUT_SECS` outside tests, which shorten it.
     container_teardown_timeout: std::time::Duration,
@@ -586,6 +591,7 @@ impl WorkflowExecutionService {
         capture_guard: Arc<crate::jobs::DeploymentCaptureGuard>,
         docker_handle: Arc<DockerHandle>,
         ci_dispatch: Arc<crate::services::ci_dispatch::CiDispatchService>,
+        host_policy: temps_host_policy::LocalHostPolicy,
     ) -> Self {
         Self {
             db,
@@ -603,6 +609,7 @@ impl WorkflowExecutionService {
             capture_guard,
             docker_handle,
             ci_dispatch,
+            host_policy,
             container_teardown_timeout: std::time::Duration::from_secs(
                 crate::jobs::mark_deployment_complete::CONTAINER_TEARDOWN_TIMEOUT_SECS,
             ),
@@ -4365,6 +4372,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         );
 
         // Service should be created successfully - compilation itself is the test
@@ -4400,6 +4408,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker_handle,
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         ))
     }
 
@@ -5308,6 +5317,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         );
 
         // Should fail with NoJobsFound error
@@ -5388,6 +5398,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         );
 
         // Capture telemetry so we can assert the deploy funnel events fire at
@@ -5469,6 +5480,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         );
         let telemetry = Arc::new(CapturingTelemetryReporter::default());
         service.set_telemetry(telemetry.clone());
@@ -5920,6 +5932,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         );
 
         let reread = |id: i32| {
@@ -6065,6 +6078,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         );
 
         let pass = service.remove_superseded_containers(0).await;
@@ -6147,6 +6161,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         );
 
         // Torn down with the newer deployment it read as serving.
@@ -6270,6 +6285,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         );
 
         let removed = service
@@ -6389,6 +6405,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         );
         service.container_teardown_timeout = std::time::Duration::from_secs(2);
 
@@ -6782,6 +6799,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         );
 
         // The sweep waits for a pause holding the lifecycle lock, and what it

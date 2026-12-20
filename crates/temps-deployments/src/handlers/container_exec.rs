@@ -5,7 +5,8 @@
 //!
 //! Provides one-shot exec (POST) and persistent terminal (WebSocket) access
 //! to running containers. Both require the `ContainersExec` permission and
-//! the project must have `container_exec_enabled` set to true.
+//! the project must have `container_exec_enabled` set to true. A host policy
+//! file that denies `container_exec` refuses both (ADR-133).
 
 use axum::{
     extract::{ws::WebSocketUpgrade, Path, State},
@@ -32,6 +33,14 @@ async fn verify_container_exec_access(
 ) -> Result<temps_entities::deployment_containers::Model, Problem> {
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
+
+    // ADR-133: a control plane whose host policy denies `container_exec`
+    // opens no session anywhere, since it relays every one. Refused before
+    // any lookup, with the typed 403 naming the capability and this server.
+    state
+        .deployment_service
+        .ensure_container_exec_allowed()
+        .map_err(Problem::from)?;
 
     // Verify the container belongs to this project/environment before using
     // the caller-supplied Docker ID against any Docker daemon. A DB lookup by
@@ -156,7 +165,7 @@ pub struct ExecResponse {
         (status = 200, description = "Command executed", body = ExecResponse),
         (status = 400, description = "Exec not enabled for this project"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or a host policy denies `container_exec` on this server or on the container's node (`code`: `host_policy_denied`)"),
         (status = 404, description = "Container not found"),
         (status = 500, description = "Exec failed")
     ),
@@ -189,7 +198,7 @@ pub async fn exec_command(
     let timeout = std::cmp::min(request.timeout_seconds.unwrap_or(30), 300);
     let operations = state
         .deployment_service
-        .container_operations_for_node(container_record.node_id)
+        .container_exec_operations(container_record.node_id)
         .await
         .map_err(Problem::from)?;
     let result = operations
@@ -231,7 +240,7 @@ pub async fn exec_command(
         (status = 101, description = "WebSocket connection established for terminal"),
         (status = 400, description = "Exec not enabled"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or this server's host policy denies `container_exec` (`code`: `host_policy_denied`)"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -267,7 +276,7 @@ pub async fn container_terminal(
 
     let operations = state
         .deployment_service
-        .container_operations_for_node(node_id)
+        .container_exec_operations(node_id)
         .await
         .map_err(Problem::from)?;
 
@@ -301,6 +310,76 @@ mod tests {
             check < first_await,
             "{name} must validate the Origin before its first await"
         );
+    }
+
+    /// POST an exec request as an administrator to a server with
+    /// `host_policy`, against a database with no containers.
+    async fn exec_as_admin(
+        db: std::sync::Arc<sea_orm::DatabaseConnection>,
+        host_policy: temps_host_policy::LocalHostPolicy,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        use tower::ServiceExt;
+        let temp_dir = std::env::temp_dir().join(format!("exec-policy-{}", uuid::Uuid::new_v4()));
+        let state = crate::handlers::deployments::tests::create_test_app_state_with_host_policy(
+            db,
+            temp_dir,
+            host_policy,
+        )
+        .await;
+        let app = axum::Router::new()
+            .route(
+                "/projects/{project_id}/environments/{environment_id}/containers/{container_id}/exec",
+                axum::routing::post(super::exec_command),
+            )
+            .with_state(state);
+        let mut request =
+            axum::http::Request::post("/projects/1/environments/2/containers/abc/exec")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"command":["id"]}"#))
+                .unwrap();
+        request
+            .extensions_mut()
+            .insert(crate::handlers::deployments::tests::create_test_auth_context());
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// ADR-133: with `container_exec` denied, the request is a typed 403 that
+    /// names the capability and this server, before the container is even
+    /// looked up. Without the file the same request passes the policy and
+    /// reaches the lookup (a 404 here: there is no such container).
+    #[tokio::test]
+    async fn a_host_policy_that_denies_container_exec_refuses_before_any_lookup() {
+        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            println!("Skipping exec host policy test: no test database");
+            return;
+        };
+        let denying = temps_host_policy::LocalHostPolicy::control_plane(std::sync::Arc::new(
+            temps_host_policy::HostPolicy::from_denials(
+                [temps_host_policy::HostCapability::ContainerExec],
+                temps_host_policy::ComposePins::default(),
+            ),
+        ));
+        let (status, body) = exec_as_admin(test_db.connection_arc(), denying).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "host_policy_denied");
+        assert_eq!(body["capability"], "container_exec");
+        assert_eq!(body["node"], "control-plane");
+
+        let (status, body) = exec_as_admin(
+            test_db.connection_arc(),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{body}");
+        assert_ne!(body["code"], "host_policy_denied");
     }
 
     /// Live mutual-TLS check of the terminal **WebSocket** transport (ADR-020

@@ -6,5 +6,5 @@ pub mod onboarding;
 pub mod plugin;
 pub mod private_ingress;
 
-pub use handler::{configure_routes, SettingsApiDoc, SettingsState};
+pub use handler::{configure_routes, ConsoleSelfUpdater, SettingsApiDoc, SettingsState};
 pub use plugin::ConfigPlugin;

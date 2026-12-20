@@ -23,7 +23,7 @@ pub(crate) mod service_definition;
 use clap::{Parser, Subcommand};
 use commands::{
     AgentCommand, ApiKeyCommand, BackfillCommand, BackupCommand, BuildCommand, DeployCommand,
-    DoctorCommand, DomainCommand, EdgeCommand, FirecrackerCommand, JoinCommand,
+    DoctorCommand, DomainCommand, EdgeCommand, FirecrackerCommand, HostPolicyCommand, JoinCommand,
     MicrosandboxCommand, MigrateCommand, NetworkCommand, NodeCommand, ProxyCommand,
     ResetPasswordCommand, SandboxCommand, ServeCommand, ServicesCommand, SetupCommand,
     UpgradeCommand,
@@ -111,6 +111,8 @@ pub enum Commands {
     Firecracker(FirecrackerCommand),
     /// Install and verify the experimental microsandbox microVM sandbox backend
     Microsandbox(MicrosandboxCommand),
+    /// Check the host policy file: what this machine refuses whatever the API is asked
+    HostPolicy(HostPolicyCommand),
 }
 
 /// The filter used when `RUST_LOG` is unset: `extra` directives first, then
@@ -337,6 +339,7 @@ pub fn dispatch_with_request_policy_gate(
         Commands::Sandbox(sandbox_cmd) => sandbox_cmd.execute(),
         Commands::Firecracker(firecracker_cmd) => firecracker_cmd.execute(),
         Commands::Microsandbox(microsandbox_cmd) => microsandbox_cmd.execute(),
+        Commands::HostPolicy(host_policy_cmd) => host_policy_cmd.execute(),
     }
 }
 

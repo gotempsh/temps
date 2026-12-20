@@ -66,10 +66,20 @@ pub struct SettingsState {
     /// meaningfully restart themselves (e.g. the standalone proxy) — the
     /// update endpoints then report the feature as unsupported here rather
     /// than pretending it is merely misconfigured.
-    pub self_updater: Option<Arc<dyn temps_core::SelfUpdater>>,
+    pub self_updater: Option<ConsoleSelfUpdater>,
     /// Last result of the background ClickHouse preflight probe. `None` when
     /// ClickHouse is not configured on this instance.
     pub clickhouse_health: Option<Arc<temps_clickhouse::ClickHouseHealth>>,
+}
+
+/// The updater of a process that owns the Temps binary, with that machine's
+/// host policy (ADR-133). The two come together: a process that can replace
+/// its binary has loaded a host policy file at startup, and the handler
+/// checks it before asking the updater to start.
+#[derive(Clone)]
+pub struct ConsoleSelfUpdater {
+    pub updater: Arc<dyn temps_core::SelfUpdater>,
+    pub host_policy: temps_host_policy::LocalHostPolicy,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -2319,7 +2329,7 @@ async fn check_for_update(
     // already see, so it sits with the rest of the settings reads.
     permission_guard!(auth, SettingsRead);
 
-    let Some(updater) = app_state.self_updater.as_ref() else {
+    let Some(updater) = app_state.self_updater.as_ref().map(|s| &s.updater) else {
         return Err(ErrorBuilder::new(StatusCode::NOT_IMPLEMENTED)
             .title("Update Checks Not Supported Here")
             .detail("This process does not track temps releases.")
@@ -2362,7 +2372,7 @@ async fn get_update_capability(
 
     let allowed = auth.has_permission(&temps_auth::Permission::PlatformUpdate);
 
-    let Some(updater) = app_state.self_updater.as_ref() else {
+    let Some(updater) = app_state.self_updater.as_ref().map(|s| &s.updater) else {
         return Ok(Json(updater_unavailable_response(allowed)));
     };
 
@@ -2418,7 +2428,7 @@ async fn get_update_capability(
     responses(
         (status = 202, description = "Update accepted; the server will restart", body = StartUpdateResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or this server's host policy denies `self_update` (`code`: `host_policy_denied`)", body = temps_core::ProblemDetails),
         (status = 409, description = "Update unavailable or already running", body = temps_core::ProblemDetails),
         (status = 501, description = "This process cannot apply updates", body = temps_core::ProblemDetails)
     ),
@@ -2435,7 +2445,7 @@ async fn start_update(
     // value, so it carries its own permission.
     permission_guard!(auth, PlatformUpdate);
 
-    let Some(updater) = app_state.self_updater.as_ref() else {
+    let Some(self_update) = app_state.self_updater.as_ref() else {
         return Err(ErrorBuilder::new(StatusCode::NOT_IMPLEMENTED)
             .title("Self-Update Not Supported Here")
             .detail(
@@ -2444,6 +2454,14 @@ async fn start_update(
             )
             .build());
     };
+    // ADR-133: a host whose policy file denies `self_update` never replaces
+    // its binary from the console. Refused here with the typed 403 naming the
+    // capability and the machine; the updater refuses again on its own.
+    self_update
+        .host_policy
+        .ensure_allowed(temps_host_policy::HostCapability::SelfUpdate)
+        .map_err(Problem::from)?;
+    let updater = &self_update.updater;
 
     let started = updater
         .start(
@@ -2514,9 +2532,9 @@ fn self_update_error_to_problem(error: temps_core::SelfUpdateError) -> Problem {
             .build();
     };
     let title = match blocker {
-        SelfUpdateBlocker::DisabledByFlag | SelfUpdateBlocker::DisabledBySetting => {
-            "Self-Update Disabled"
-        }
+        SelfUpdateBlocker::DisabledByFlag
+        | SelfUpdateBlocker::DisabledByHostPolicy
+        | SelfUpdateBlocker::DisabledBySetting => "Self-Update Disabled",
         SelfUpdateBlocker::InProgress => "Update Already Running",
         SelfUpdateBlocker::NotSupported => "Self-Update Not Supported Here",
         SelfUpdateBlocker::BinaryNotWritable => "Binary Not Writable",
@@ -4954,6 +4972,9 @@ async fn get_public_ingress_status(
 }
 
 #[cfg(test)]
+mod self_update_host_policy_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -6080,7 +6101,7 @@ mod tests {
 
     // ── ADR-042 §6.3 review, Finding 2: the bulk-activation money guard ──
 
-    fn guard_principal(role: temps_auth::Role) -> temps_auth::AuthContext {
+    pub(super) fn guard_principal(role: temps_auth::Role) -> temps_auth::AuthContext {
         temps_auth::AuthContext::new_session(rotation_test_user(false), role)
     }
 
@@ -8134,7 +8155,7 @@ mod tests {
 
     // ── authentication through the router ───────────────────────────────
 
-    struct NoopAuditLogger;
+    pub(super) struct NoopAuditLogger;
 
     #[temps_core::async_trait::async_trait]
     impl AuditLogger for NoopAuditLogger {
@@ -8172,7 +8193,7 @@ mod tests {
         configure_routes().with_state(settings_test_state(db, Arc::new(NoopAuditLogger)))
     }
 
-    fn settings_test_state(
+    pub(super) fn settings_test_state(
         db: Arc<sea_orm::DatabaseConnection>,
         audit: Arc<dyn AuditLogger>,
     ) -> Arc<SettingsState> {

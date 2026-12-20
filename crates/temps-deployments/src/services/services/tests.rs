@@ -914,6 +914,7 @@ pub(super) fn create_deployment_service_for_test_with(
         deployer,
         image_builder: Arc::new(NoopImageBuilder),
         encryption_service: create_test_encryption_service(),
+        host_policy: temps_host_policy::LocalHostPolicy::unrestricted(),
         telemetry: std::sync::OnceLock::new(),
         environment_addresses: std::sync::OnceLock::new(),
         env_resolver: std::sync::OnceLock::new(),
@@ -1004,6 +1005,7 @@ pub(crate) fn create_cleanup_service_for_test(
         deployer,
         image_builder: Arc::new(NoopImageBuilder),
         encryption_service: create_test_encryption_service(),
+        host_policy: temps_host_policy::LocalHostPolicy::unrestricted(),
         telemetry: std::sync::OnceLock::new(),
         environment_addresses: std::sync::OnceLock::new(),
         env_resolver: std::sync::OnceLock::new(),
@@ -4278,6 +4280,7 @@ fn create_deployment_service_for_rebuild(
         deployer,
         image_builder: Arc::new(NoopImageBuilder),
         encryption_service: create_test_encryption_service(),
+        host_policy: temps_host_policy::LocalHostPolicy::unrestricted(),
         telemetry: std::sync::OnceLock::new(),
         environment_addresses: std::sync::OnceLock::new(),
         env_resolver: std::sync::OnceLock::new(),
@@ -7694,4 +7697,46 @@ async fn teardown_records_each_replica_as_soon_as_it_stops(
         .ok_or("deployment row")?;
     assert_eq!(deployment.state, "stopped");
     Ok(())
+}
+
+/// ADR-133: the service is the execution site for `container_exec`. While
+/// this server's host policy denies it, the exec operations are never handed
+/// out, for the local Docker or for any worker; without the policy the same
+/// call gets past it (and fails, or not, for its own reasons).
+#[tokio::test]
+async fn the_exec_operations_are_refused_by_the_service_while_the_host_policy_denies_them() {
+    let db =
+        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection());
+    let mut service = create_deployment_service_for_test(db);
+    service.host_policy = temps_host_policy::LocalHostPolicy::control_plane(Arc::new(
+        temps_host_policy::HostPolicy::from_denials(
+            [temps_host_policy::HostCapability::ContainerExec],
+            temps_host_policy::ComposePins::default(),
+        ),
+    ));
+    for node in [None, Some(4)] {
+        let refusal = match service.container_exec_operations(node).await {
+            Err(error) => error,
+            Ok(_) => panic!("exec operations handed out on node {node:?}"),
+        };
+        assert!(
+            matches!(
+                &refusal,
+                DeploymentError::HostPolicyDenied { source }
+                    if source.capability == temps_host_policy::HostCapability::ContainerExec
+                        && source.node == "control-plane"
+            ),
+            "{refusal}"
+        );
+    }
+
+    service.host_policy = temps_host_policy::LocalHostPolicy::unrestricted();
+    for node in [None, Some(4)] {
+        if let Err(error) = service.container_exec_operations(node).await {
+            assert!(
+                !matches!(error, DeploymentError::HostPolicyDenied { .. }),
+                "refused on node {node:?} without a host policy: {error}"
+            );
+        }
+    }
 }

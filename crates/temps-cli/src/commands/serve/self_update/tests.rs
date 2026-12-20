@@ -182,6 +182,7 @@ fn updater(dir: &Path, disabled_by_flag: bool, supervisor: SupervisorKind) -> Bi
         binary_path: dir.join("temps"),
         data_dir: dir.to_path_buf(),
         disabled_by_flag,
+        host_policy: temps_host_policy::LocalHostPolicy::unrestricted(),
         supervisor,
         systemd_restart: None,
         topology_caveat: None,
@@ -236,6 +237,59 @@ fn test_flag_wins_over_settings_toggle() {
     let dir = temp_dir("flag-wins");
     let cap = updater(&dir, true, SupervisorKind::Systemd).capability(&policy(false));
     assert_eq!(cap.blocker, Some(SelfUpdateBlocker::DisabledByFlag));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An updater on a host whose policy file denies `self_update` (ADR-133).
+fn denied_by_host_policy(dir: &Path) -> BinarySelfUpdater {
+    let mut updater = updater(dir, false, SupervisorKind::Systemd);
+    updater.host_policy = temps_host_policy::LocalHostPolicy::control_plane(Arc::new(
+        temps_host_policy::HostPolicy::from_denials(
+            [temps_host_policy::HostCapability::SelfUpdate],
+            temps_host_policy::ComposePins::default(),
+        ),
+    ));
+    updater
+}
+
+#[test]
+fn test_host_policy_blocks_and_wins_over_the_flag_and_the_setting() {
+    let dir = temp_dir("host-policy");
+    // Everything else allows it: the host policy alone blocks.
+    let cap = denied_by_host_policy(&dir).capability(&policy(true));
+    assert!(!cap.can_apply);
+    assert_eq!(cap.blocker, Some(SelfUpdateBlocker::DisabledByHostPolicy));
+    let reason = cap.reason.unwrap();
+    assert!(reason.contains("self_update"), "{reason}");
+    assert!(reason.contains("control-plane"), "{reason}");
+    assert!(reason.contains("host policy"), "{reason}");
+
+    // With the flag and the setting off too, the host policy is reported:
+    // it is the one no setting and no restart without editing the file clears.
+    let mut both = denied_by_host_policy(&dir);
+    both.disabled_by_flag = true;
+    assert_eq!(
+        both.capability(&policy(false)).blocker,
+        Some(SelfUpdateBlocker::DisabledByHostPolicy)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The updater is the execution site: a caller that skipped the handler's
+/// check is still refused, and the same updater without the file starts.
+#[test]
+fn test_start_refused_by_host_policy_and_allowed_without_it() {
+    let dir = temp_dir("host-policy-start");
+    let err = denied_by_host_policy(&dir)
+        .start(None, Some(1), &policy(true))
+        .expect_err("must refuse when the host policy denies self_update");
+    assert_eq!(err.blocker(), Some(SelfUpdateBlocker::DisabledByHostPolicy));
+    assert_eq!(
+        updater(&dir, false, SupervisorKind::Systemd)
+            .capability(&policy(true))
+            .blocker,
+        None
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

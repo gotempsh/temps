@@ -78,6 +78,10 @@ pub enum SelfUpdateBlocker {
     /// The operator started the server with `--disable-self-update`. Deliberate
     /// and NOT overridable from the API — see the module docs on the two levels.
     DisabledByFlag,
+    /// This machine's host policy file denies `self_update` (ADR-133). Like
+    /// the flag, nothing reachable over HTTP clears it: an operator edits the
+    /// file on the host and restarts Temps.
+    DisabledByHostPolicy,
     /// Turned off in Settings (`self_update.enabled = false`). An admin can turn
     /// it back on in the UI.
     DisabledBySetting,

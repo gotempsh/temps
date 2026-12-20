@@ -641,6 +641,7 @@ pub mod admin_test_support {
                 dns_encryption_service,
             )),
             lost_node_members: Arc::new(RecordingLostNodeMembers::default()),
+            host_policy: temps_host_policy::LocalHostPolicy::unrestricted(),
         })
     }
 

@@ -417,6 +417,22 @@ pub struct ServeCommand {
     )]
     pub disable_self_update: bool,
 
+    /// Path of this machine's host policy file: the capabilities and Compose
+    /// security exceptions it refuses whatever the API is asked (ADR-133).
+    ///
+    /// Without the flag, /etc/temps/host-policy.toml is read if it exists and
+    /// its absence means no restrictions. With the flag, the file must exist.
+    /// A file this binary cannot understand in full (a parse error, an unknown
+    /// key, capability or Compose check, a newer `version`, or one that group
+    /// or others can write) stops the server from starting. The file is read
+    /// once: a change takes effect at the next restart. Test one first with
+    /// `temps host-policy check`.
+    ///
+    /// A flag only, with no environment variable: the file itself is the one
+    /// place host-level denials live.
+    #[arg(long, value_name = "PATH")]
+    pub host_policy: Option<PathBuf>,
+
     /// Before applying pending database migrations, dump the database to
     /// `<data dir>/backups/pre-migration/` so you can roll back to the
     /// previous release, and refuse to migrate if that dump fails.
@@ -575,6 +591,12 @@ impl ServeCommand {
         ip_gate_builder: Option<crate::commands::proxy::FallibleProjectIpGateBuilder>,
         request_policy_gate_builder: Option<crate::commands::proxy::RequestPolicyGateBuilder>,
     ) -> anyhow::Result<()> {
+        // ADR-133: read once, before anything the policy governs exists. A
+        // file that cannot be understood in full stops the server here.
+        let host_policy = crate::commands::host_policy::load_for_process(
+            self.host_policy.as_deref(),
+            "temps serve",
+        )?;
         // Only this process's own sources: the server never adopts another
         // service definition's URL. Missing, this lists what was checked.
         let database_url = crate::database_url_source::resolve_database_url(
@@ -1258,6 +1280,7 @@ impl ServeCommand {
         let self_updater = Arc::new(self_update::BinarySelfUpdater::new(
             serve_config.data_dir.clone(),
             self.disable_self_update,
+            temps_host_policy::LocalHostPolicy::control_plane(host_policy.clone()),
             self_update_caveat,
             update_status.clone(),
             database_url.clone(),
@@ -1763,6 +1786,7 @@ impl ServeCommand {
             dns_policy_slot: dns_policy_slot.clone(),
             update_status,
             self_updater,
+            host_policy: host_policy.clone(),
             traefik_discovery: traefik_discovery_handle,
             external_plugin_registry,
             profile: self.profile,

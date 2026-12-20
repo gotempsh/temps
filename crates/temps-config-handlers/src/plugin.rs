@@ -128,7 +128,16 @@ impl TempsPlugin for ConfigPlugin {
 
         // Same optionality as the slot above, for the same reason: only a host
         // that owns the binary and the process lifecycle registers an updater.
-        let self_updater = context.get_service::<dyn temps_core::SelfUpdater>();
+        // ADR-133: such a host also loaded its host policy file before any
+        // plugin ran, so it is required alongside the updater.
+        let self_updater = context
+            .get_service::<dyn temps_core::SelfUpdater>()
+            .map(|updater| crate::handler::ConsoleSelfUpdater {
+                updater,
+                host_policy: temps_host_policy::LocalHostPolicy::control_plane(
+                    context.require_service::<temps_host_policy::HostPolicy>(),
+                ),
+            });
 
         // Present only when ClickHouse is configured (see `register_services`).
         let clickhouse_health = context.get_service::<temps_clickhouse::ClickHouseHealth>();

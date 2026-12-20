@@ -20,6 +20,39 @@ pub struct ComposeSecurityResponse {
     pub checks: Vec<ComposeSecurityCheckDefinition>,
     pub can_edit: bool,
     pub legacy_migration_pending: bool,
+    /// Checks this server's host policy file pins. An exception for one of
+    /// them cannot be saved, by anyone, through the API. Empty when the
+    /// server has no host policy.
+    pub host_pinned_checks: Vec<ComposeSecurityCheck>,
+    /// Saved exceptions that stopped applying because this server's host
+    /// policy now pins their check. They are still stored; the next
+    /// deployment that needs one is refused.
+    pub inactive_exceptions: Vec<ComposeSecurityCheck>,
+    /// Why checks are pinned and how to change it. Absent when none are.
+    pub host_policy_notice: Option<String>,
+}
+
+impl ComposeSecurityResponse {
+    fn new(
+        state: &AppState,
+        policy: ComposeSecurityPolicy,
+        can_edit: bool,
+        legacy_migration_pending: bool,
+    ) -> Self {
+        let checks = ComposeSecurityCheck::catalog();
+        let report = state
+            .project_service
+            .compose_security_host_report(&policy, checks.iter().map(|check| check.id));
+        Self {
+            policy,
+            checks,
+            can_edit,
+            legacy_migration_pending,
+            host_pinned_checks: report.pinned_checks,
+            inactive_exceptions: report.inactive_exceptions,
+            host_policy_notice: report.notice,
+        }
+    }
 }
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -44,20 +77,21 @@ pub async fn get_compose_security(
     project_permission_guard!(auth, ProjectsRead, id, state.project_access_checker);
     project_scope_guard!(auth, id);
     let policy = state.project_service.compose_security_policy(id).await?;
-    Ok(Json(ComposeSecurityResponse {
+    let legacy_migration_pending = state
+        .project_service
+        .compose_security_legacy_migration_pending(id)
+        .await?;
+    Ok(Json(ComposeSecurityResponse::new(
+        &state,
         policy,
-        legacy_migration_pending: state
-            .project_service
-            .compose_security_legacy_migration_pending(id)
-            .await?,
-        checks: ComposeSecurityCheck::catalog(),
-        can_edit: auth.is_admin() && auth.has_permission(&temps_auth::Permission::ProjectsWrite),
-    }))
+        auth.is_admin() && auth.has_permission(&temps_auth::Permission::ProjectsWrite),
+        legacy_migration_pending,
+    )))
 }
 
 #[utoipa::path(put, path = "/projects/{id}/compose-security", tag = "Projects",
     params(("id" = i32, Path, description = "Project ID")), request_body = UpdateComposeSecurityRequest,
-    responses((status = 200, body = ComposeSecurityResponse), (status = 400, description = "Invalid settings or missing acknowledgement"), (status = 409, description = "Policy changed; refresh before retrying"), (status = 403, description = "Instance administrator required"), (status = 404, description = "Project not found")))]
+    responses((status = 200, body = ComposeSecurityResponse), (status = 400, description = "Invalid settings, missing acknowledgement, or an exception for a check this server's host policy pins (`code`: `host_policy_compose_check_pinned`, with the `checks` refused)"), (status = 409, description = "Policy changed; refresh before retrying"), (status = 403, description = "Instance administrator required"), (status = 404, description = "Project not found")))]
 pub async fn update_compose_security(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i32>,
@@ -91,15 +125,16 @@ pub async fn update_compose_security(
     if let Err(error) = state.audit_service.create_audit_log(&event).await {
         tracing::error!(project_id = id, actor = auth.user_id(), %error, "Failed to record Compose security policy audit event");
     }
-    Ok(Json(ComposeSecurityResponse {
-        policy: request.policy,
-        legacy_migration_pending: state
-            .project_service
-            .compose_security_legacy_migration_pending(id)
-            .await?,
-        checks: ComposeSecurityCheck::catalog(),
-        can_edit: true,
-    }))
+    let legacy_migration_pending = state
+        .project_service
+        .compose_security_legacy_migration_pending(id)
+        .await?;
+    Ok(Json(ComposeSecurityResponse::new(
+        &state,
+        request.policy,
+        true,
+        legacy_migration_pending,
+    )))
 }
 
 fn require_policy_admin(auth: &temps_auth::AuthContext) -> Result<(), Problem> {

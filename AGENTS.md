@@ -82,6 +82,17 @@ audit-logged like any other write (`TEMPS_ADMIN_EMAIL`/`TEMPS_ADMIN_PASSWORD_FIL
 behaviour, and it is never the durable home of the value. The bar for anything
 else is "this can only ever have one value per running process"; almost nothing
 meets it, so before adding `TEMPS_FOO_BAR` ask whether `entity.foo_bar` would do.
+
+One more exception exists, and it is a file, not a variable: the **host policy
+file** ([ADR-133](./docs/adr/133-host-policy-file.md), `--host-policy <path>`,
+default `/etc/temps/host-policy.toml`). It lists what one machine refuses
+whatever the API is asked, and it is deliberately not a column, because a
+restriction an administrator can lift through the API does not survive a stolen
+administrator credential. It only denies, is read once at startup by
+`temps serve` and `temps agent`, and is never written by Temps. A new
+host-level *denial* is a new entry in that file's catalog
+(`crates/temps-host-policy`), never a new environment variable and never a
+column. Anything that grants, tunes or enables is still a column.
 Enforced: `std::env::{var, var_os}` are `disallowed-methods`; a legitimate read
 needs `#[allow(clippy::disallowed_methods, reason = "bootstrap: ...")]` on the
 narrowest item. Existing variables and their justification:
