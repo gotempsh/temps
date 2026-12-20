@@ -20,10 +20,12 @@ use serde_json::Value;
 /// instance.
 pub const ADMINISTRATOR_ROLES: &[&str] = &["admin", "platform_admin"];
 
-/// Permissions only [`ADMINISTRATOR_ROLES`] hold. A key or account given one
-/// of them through a custom permission list administers the instance as
-/// much as one given the role (`temps-authz` checks that no other role holds
-/// them).
+/// Permissions that make a holder an administrator in effect: they
+/// administer the instance or let it give anyone an administrator role. A key
+/// given one through a custom permission list is reported like a key given
+/// the role. Other permissions only administrators hold are not listed: they
+/// widen what a key reaches without making it an administrator. `temps-authz`
+/// checks that only [`ADMINISTRATOR_ROLES`] hold these.
 pub const ADMINISTRATOR_PERMISSIONS: &[&str] = &["system:admin", "users:manage"];
 
 /// Longest rendered value of one detail, in characters. A longer value is cut
@@ -175,7 +177,8 @@ pub const SECURITY_EVENT_RULES: &[SecurityEventRule] = &[
         key: "administrator_api_key_created",
         label: "Administrator API key created",
         description: "An API key is created with an administrator role, or with \
-                      custom permissions that only administrators hold.",
+                      the system:admin or users:manage permission, which let it \
+                      administer the instance or give anyone an administrator role.",
         severity: SecurityEventSeverity::Critical,
         operations: &[op(
             "API_KEY_CREATED",
