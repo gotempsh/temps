@@ -207,13 +207,16 @@ async fn setup_e2e_as_full(
 )> {
     let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(db) => db,
-        Err(e) => {
+        // Only a missing container runtime skips: a failed migration or any
+        // other setup error must fail the test rather than pass it unrun.
+        Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
             println!(
                 "Docker/TestDatabase not available, skipping E2E test: {}",
                 e
             );
             return None;
         }
+        Err(e) => panic!("E2E test database setup failed: {e}"),
     };
 
     let db = test_db.db.clone();
@@ -738,7 +741,23 @@ async fn project_key_reads_no_telemetry_of_a_neighbour_project() {
     let own_trace_id = [0x0A; 16];
     let other_trace_id = [0x0B; 16];
     let own_trace = error_trace(&own_trace_id, "own-app");
-    let other_trace = error_trace(&other_trace_id, "neighbour-app");
+    // The neighbour's telemetry names its environment, so the environment
+    // filter would select it in the neighbour's own project.
+    let production = || temps_otel::proto::common::v1::KeyValue {
+        key: "deployment.environment".into(),
+        value: Some(temps_otel::proto::common::v1::AnyValue {
+            value: Some(
+                temps_otel::proto::common::v1::any_value::Value::StringValue("production".into()),
+            ),
+        }),
+    };
+    let mut other_trace = error_trace(&other_trace_id, "neighbour-app");
+    other_trace.resource_spans[0]
+        .resource
+        .as_mut()
+        .unwrap()
+        .attributes
+        .push(production());
     ingest(project_id, "/otel/v1/traces", own_trace.encode_to_vec()).await;
     ingest(other, "/otel/v1/traces", other_trace.encode_to_vec()).await;
 
@@ -748,30 +767,27 @@ async fn project_key_reads_no_telemetry_of_a_neighbour_project() {
         build_logs_request("own-app", "own project log", 17).encode_to_vec(),
     )
     .await;
-    // The neighbour's log names its environment, so the environment filter
-    // would select it in the neighbour's own project.
     let mut other_logs = build_logs_request("neighbour-app", "neighbour project log", 17);
     other_logs.resource_logs[0]
         .resource
         .as_mut()
         .unwrap()
         .attributes
-        .push(temps_otel::proto::common::v1::KeyValue {
-            key: "deployment.environment".into(),
-            value: Some(temps_otel::proto::common::v1::AnyValue {
-                value: Some(
-                    temps_otel::proto::common::v1::any_value::Value::StringValue(
-                        "production".into(),
-                    ),
-                ),
-            }),
-        });
+        .push(production());
     ingest(other, "/otel/v1/logs", other_logs.encode_to_vec()).await;
 
     ingest(
         project_id,
         "/otel/v1/metrics",
         build_metrics_request("own-app").encode_to_vec(),
+    )
+    .await;
+    // The neighbour sends the same metric as the key's project, and one only
+    // it has.
+    ingest(
+        other,
+        "/otel/v1/metrics",
+        build_metrics_request("neighbour-app").encode_to_vec(),
     )
     .await;
     let mut other_metrics = build_metrics_request("neighbour-app");
