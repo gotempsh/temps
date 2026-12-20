@@ -65,7 +65,23 @@ fn parse_entry(entry: &str) -> Result<IpNet, AllowedCidrsError> {
         invalid("expected an IP address or an IPv4/IPv6 CIDR such as 203.0.113.0/24")
     })?;
     // `203.0.113.7/24` names the network 203.0.113.0/24; store it as such.
-    Ok(net.trunc())
+    Ok(canonical_net(net.trunc()))
+}
+
+/// A network of IPv4-mapped addresses (`::ffff:203.0.113.0/120`) is the IPv4
+/// network it maps (`203.0.113.0/24`): sources are compared in canonical form
+/// ([`canonical_ip`]), so the IPv6 spelling would never match one.
+fn canonical_net(net: IpNet) -> IpNet {
+    let IpNet::V6(v6) = net else {
+        return net;
+    };
+    let Some(prefix) = v6.prefix_len().checked_sub(96) else {
+        return net;
+    };
+    match v6.addr().to_ipv4_mapped() {
+        Some(v4) => IpNet::new(IpAddr::V4(v4), prefix).map_or(net, |mapped| mapped.trunc()),
+        None => net,
+    }
 }
 
 /// Validates a requested list and returns it in canonical form, sorted and
@@ -110,7 +126,7 @@ impl AllowedSources {
         Self(stored.map(|entries| {
             entries
                 .iter()
-                .filter_map(|entry| entry.parse::<IpNet>().ok())
+                .filter_map(|entry| entry.parse::<IpNet>().ok().map(canonical_net))
                 .collect()
         }))
     }
@@ -166,6 +182,24 @@ mod tests {
                 "203.0.113.0/24",
                 "2001:db8::/32",
             ]))
+        );
+    }
+
+    #[test]
+    fn an_ipv4_mapped_network_is_stored_as_the_ipv4_network_it_maps() {
+        let stored = normalize_allowed_cidrs(&list(&["::ffff:203.0.113.0/120", "::ffff:0:0/96"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored, list(&["0.0.0.0/0", "203.0.113.0/24"]));
+
+        let sources = AllowedSources::from_stored(Some(&stored[1..]));
+        assert!(sources.allows(ip("203.0.113.5")));
+        assert!(sources.allows(ip("::ffff:203.0.113.5")));
+        assert!(!sources.allows(ip("203.0.114.5")));
+        // A network wider than the mapped range is not a mapped network.
+        assert_eq!(
+            normalize_allowed_cidrs(&list(&["::/64"])).unwrap(),
+            Some(list(&["::/64"]))
         );
     }
 
