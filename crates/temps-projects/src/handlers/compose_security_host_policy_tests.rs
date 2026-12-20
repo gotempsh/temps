@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! `GET` and `PUT /projects/{id}/compose-security` on a server with a host
-//! policy file (ADR-133), driven through the router.
+//! policy file (ADR-135), driven through the router.
 
 use super::AppState;
 use crate::services::project::tests::{create_test_services, MockJobQueue};

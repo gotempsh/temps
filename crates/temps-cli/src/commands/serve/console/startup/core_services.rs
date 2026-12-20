@@ -136,7 +136,7 @@ pub(super) async fn register_core_services(
     // Registered behind the trait so temps-config depends only on the
     // temps-core contract, never on the CLI crate that implements it.
     service_context.register_service(self_updater.clone() as Arc<dyn temps_core::SelfUpdater>);
-    // ADR-133: this machine's host policy, loaded from its file before the
+    // ADR-135: this machine's host policy, loaded from its file before the
     // console started. Registered before any plugin runs, so each one
     // resolves it with `require_service` and hands it to the services that
     // perform a governed action. It is immutable; no plugin can replace it.

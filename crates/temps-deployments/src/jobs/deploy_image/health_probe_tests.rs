@@ -513,7 +513,7 @@ async fn health_probe_tcp_confirmation_accepts_a_banner_and_honors_deadlines() {
     .is_ok());
 }
 
-/// ADR-133: an exec probe on a worker whose host policy denies
+/// ADR-135: an exec probe on a worker whose host policy denies
 /// `container_exec` fails at once with that reason, not a generic runtime
 /// error pointing at the job log.
 #[tokio::test]

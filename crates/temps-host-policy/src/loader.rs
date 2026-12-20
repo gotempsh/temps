@@ -358,7 +358,7 @@ compose_exceptions = ["privileged", "docker_socket", "capabilities", "devices", 
         HostPolicy::parse(Path::new("/etc/temps/host-policy.toml"), text)
     }
 
-    // --- The loading table (ADR-133 §2), one test per row ---
+    // --- The loading table (ADR-135 §2), one test per row ---
 
     #[test]
     fn default_path_absent_means_no_restrictions() {
@@ -665,12 +665,12 @@ compose_exceptions = ["privileged", "docker_socket", "capabilities", "devices", 
 
     // --- Format ---
 
-    /// The example in ADR-133 §3 is what operators copy: it must load as
+    /// The example in ADR-135 §3 is what operators copy: it must load as
     /// written.
     #[test]
     fn the_adr_format_example_loads_as_written() {
-        let adr = include_str!("../../../docs/adr/133-host-policy-file.md");
-        let format = &adr[adr.find("### 3. Format").expect("ADR-133 has §3")..];
+        let adr = include_str!("../../../docs/adr/135-host-policy-file.md");
+        let format = &adr[adr.find("### 3. Format").expect("ADR-135 has §3")..];
         let start = format.find("```toml\n").expect("§3 has a TOML example") + "```toml\n".len();
         let example = &format[start..start + format[start..].find("```").unwrap()];
         let policy = parse(example).unwrap();

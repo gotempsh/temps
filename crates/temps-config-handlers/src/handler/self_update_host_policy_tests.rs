@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! `POST /settings/update` on a server whose host policy file denies
-//! `self_update` (ADR-133), driven through the router.
+//! `self_update` (ADR-135), driven through the router.
 
 use super::tests::{guard_principal, settings_test_state, NoopAuditLogger};
 use super::*;

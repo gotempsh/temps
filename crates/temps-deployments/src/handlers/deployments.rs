@@ -585,7 +585,7 @@ impl From<crate::services::services::DeploymentError> for Problem {
                     .with_title("Deployment Number Allocation Failed")
                     .with_detail(err.to_string())
             }
-            // ADR-133: the typed 403 naming the capability and the machine.
+            // ADR-135: the typed 403 naming the capability and the machine.
             DeploymentError::HostPolicyDenied { source } => source.into(),
             DeploymentError::Other(msg) => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Internal Server Error")
@@ -5240,7 +5240,7 @@ pub(crate) mod tests {
     }
 
     /// [`create_test_app_state_for_http`] on a server with this host policy
-    /// (ADR-133).
+    /// (ADR-135).
     pub(crate) async fn create_test_app_state_with_host_policy(
         db: Arc<sea_orm::DatabaseConnection>,
         temp_dir: std::path::PathBuf,

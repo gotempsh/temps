@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The executor is where a project's Compose exceptions meet this host's
-//! policy file (ADR-133): the host's pins win, whoever supplied the project's
+//! policy file (ADR-135): the host's pins win, whoever supplied the project's
 //! policy and in whatever order the two were set.
 
 use std::collections::BTreeSet;

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
- * How the server's host policy file (ADR-133) affects one Compose check.
+ * How the server's host policy file (ADR-135) affects one Compose check.
  *
  * - `free`: the project decides.
  * - `pinned`: the host policy keeps it enforced; no exception can be saved.

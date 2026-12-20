@@ -18,7 +18,7 @@ zeroize = { workspace = true }
 temps-auth = { path = "../temps-auth" }
 temps-config = { path = "../temps-config" }
 temps-core = { path = "../temps-core" }
-# This server's host policy (ADR-133): refuses adding a server over SSH when it is denied.
+# This server's host policy (ADR-135): refuses adding a server over SSH when it is denied.
 temps-host-policy = { path = "../temps-host-policy" }
 temps-database = { path = "../temps-database" }
 temps-deployer = { path = "../temps-deployer" }

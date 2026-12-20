@@ -359,7 +359,7 @@ fn enrollment_problem(error: NodeSshEnrollmentError) -> Problem {
                      once); wait for one to finish."
                 ))
         }
-        // ADR-133: the typed refusal, naming the capability and this server.
+        // ADR-135: the typed refusal, naming the capability and this server.
         NodeSshEnrollmentError::DeniedByHostPolicy { source } => source.into(),
     }
 }
@@ -600,7 +600,7 @@ pub async fn node_ssh_host_key(
     Json(request): Json<SshHostKeyRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
-    // ADR-133: reading the host key is the first step of adding a server
+    // ADR-135: reading the host key is the first step of adding a server
     // over SSH, so a host policy that denies it refuses this too, before any
     // step-up is asked for or any connection opened.
     state
@@ -694,7 +694,7 @@ pub async fn create_node_ssh_enrollment(
     Json(request): Json<CreateSshEnrollmentRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
-    // ADR-133: before step-up, a pairing or any connection.
+    // ADR-135: before step-up, a pairing or any connection.
     state
         .enrollments
         .ensure_allowed()
@@ -1457,7 +1457,7 @@ mod tests {
         );
     }
 
-    /// ADR-133: a host policy that denies `node_ssh_enrollment` refuses both
+    /// ADR-135: a host policy that denies `node_ssh_enrollment` refuses both
     /// steps with the typed 403, before step-up, a pairing, a connection or
     /// an audit record; the same requests succeed without it (above).
     #[tokio::test]

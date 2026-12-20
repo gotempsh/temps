@@ -84,7 +84,7 @@ else is "this can only ever have one value per running process"; almost nothing
 meets it, so before adding `TEMPS_FOO_BAR` ask whether `entity.foo_bar` would do.
 
 One more exception exists, and it is a file, not a variable: the **host policy
-file** ([ADR-133](./docs/adr/133-host-policy-file.md), `--host-policy <path>`,
+file** ([ADR-135](./docs/adr/135-host-policy-file.md), `--host-policy <path>`,
 default `/etc/temps/host-policy.toml`). It lists what one machine refuses
 whatever the API is asked, and it is deliberately not a column, because a
 restriction an administrator can lift through the API does not survive a stolen

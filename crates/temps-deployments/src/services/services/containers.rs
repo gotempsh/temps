@@ -255,7 +255,7 @@ impl DeploymentService {
     /// Resolve every operation for a container runtime once, based on the
     /// persisted node placement. Callers do not need local/remote branches.
     /// The operations that open an exec session or terminal in a container
-    /// on `node_id`, after this control plane's host policy (ADR-133).
+    /// on `node_id`, after this control plane's host policy (ADR-135).
     ///
     /// The one way exec and terminal reach a container: the control plane
     /// relays every session, to its own Docker or to a worker, so a host

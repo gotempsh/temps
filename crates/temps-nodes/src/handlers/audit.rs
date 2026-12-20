@@ -21,7 +21,7 @@ pub struct NodeArchitectureChangedAudit {
     pub to: String,
 }
 
-/// A worker's host policy file changed (ADR-133 §9): what the node refuses
+/// A worker's host policy file changed (ADR-135 §9): what the node refuses
 /// whatever the API is asked is now different. Carries the names in full;
 /// the policy holds no secrets.
 #[derive(Debug, Clone, Serialize)]
@@ -35,7 +35,7 @@ pub struct NodeHostPolicyChangedAudit {
 }
 
 /// The control plane's own host policy file changed since the policy last
-/// recorded for it (ADR-133 §9). Written at startup; `current` is what this
+/// recorded for it (ADR-135 §9). Written at startup; `current` is what this
 /// process refuses from now on.
 #[derive(Debug, Clone, Serialize)]
 pub struct ControlPlaneHostPolicyChangedAudit {

@@ -531,7 +531,7 @@ pub struct WorkflowExecutionService {
     /// with what this service registers there.
     ci_dispatch: Arc<crate::services::ci_dispatch::CiDispatchService>,
     /// What the control plane refuses whatever a project's settings say
-    /// (ADR-133). Compose deployments read their effective security policy
+    /// (ADR-135). Compose deployments read their effective security policy
     /// through it: a stored exception for a check this file pins is not
     /// applied here and is not sent to a worker.
     host_policy: temps_host_policy::LocalHostPolicy,

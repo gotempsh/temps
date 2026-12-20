@@ -31,7 +31,7 @@ capabilities = ["container_exec"]
 compose_exceptions = ["privileged", "docker_socket"]`
 
 /**
- * What each machine's host policy file refuses (ADR-133). Read-only: the
+ * What each machine's host policy file refuses (ADR-135). Read-only: the
  * file is edited on the machine and takes effect when Temps restarts there,
  * so a stolen administrator credential cannot lift it from here either.
  */

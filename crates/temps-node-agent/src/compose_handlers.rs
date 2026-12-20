@@ -176,7 +176,7 @@ pub struct ComposeHostState {
     /// This node's `/etc/hosts` entries for app services (its PostgreSQL HA
     /// primary endpoint).
     node_hosts: Option<temps_workload::HostsSource>,
-    /// What this worker refuses whatever the control plane sends (ADR-133).
+    /// What this worker refuses whatever the control plane sends (ADR-135).
     /// Every executor built here carries it, so the exception list in a
     /// Compose spec is cut down to what this machine's own file allows.
     host_policy: temps_host_policy::LocalHostPolicy,
@@ -278,7 +278,7 @@ impl ComposeHostState {
                 "this agent has no Docker connection, so it cannot run Compose stacks".into(),
             )
         })?;
-        // ADR-133: the worker is the execution site, so it applies its own
+        // ADR-135: the worker is the execution site, so it applies its own
         // pins here, before a spec's policy is ever attached.
         let mut executor = ComposeExecutor::new(docker, self.data_dir.clone())
             .with_host_policy(self.host_policy.policy().clone(), self.host_policy.node());
@@ -303,7 +303,7 @@ impl ComposeHostState {
     /// exception list as the control plane sent it.
     ///
     /// [`Self::executor`] already carries this worker's host policy, so the
-    /// checks its file pins stay enforced whatever the spec says (ADR-133):
+    /// checks its file pins stay enforced whatever the spec says (ADR-135):
     /// a control plane cannot make this machine honour an exception its own
     /// operator has pinned.
     fn executor_for_spec(
@@ -1329,7 +1329,7 @@ mod tests {
         )
     }
 
-    /// ADR-133: the worker computes the effective policy itself. A spec whose
+    /// ADR-135: the worker computes the effective policy itself. A spec whose
     /// policy disables `privileged` is refused on a worker whose file pins
     /// that check, and the same spec passes on a worker with no file.
     #[test]

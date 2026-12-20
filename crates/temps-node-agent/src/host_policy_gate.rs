@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! This worker's host policy (ADR-133) on the agent routes that perform a
+//! This worker's host policy (ADR-135) on the agent routes that perform a
 //! governed action.
 //!
 //! The control plane checks its own policy before it asks a worker for

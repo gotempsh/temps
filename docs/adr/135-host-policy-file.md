@@ -1,4 +1,4 @@
-# ADR-133: A host policy file that denies capabilities the API cannot restore
+# ADR-135: A host policy file that denies capabilities the API cannot restore
 
 **Status:** Proposed
 **Date:** 2026-12-19

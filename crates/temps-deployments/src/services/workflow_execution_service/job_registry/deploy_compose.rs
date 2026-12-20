@@ -141,7 +141,7 @@ impl FromJobRecord for DeployComposeJob {
         // Where the stack lives: its pinned home, or (first
         // deployment) the node its Target Nodes / Label Selectors
         // choose. See `services::compose_placement`.
-        // ADR-133: a stored exception for a check the control plane's host
+        // ADR-135: a stored exception for a check the control plane's host
         // policy pins stays in the database and stops applying. It is not
         // sent to a worker either; the worker then removes what its own file
         // pins on top.

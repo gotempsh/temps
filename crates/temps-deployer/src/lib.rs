@@ -272,7 +272,7 @@ pub enum BuilderError {
 
 #[derive(Error, Debug)]
 pub enum DeployerError {
-    /// The worker's own host policy file refused the request (ADR-133).
+    /// The worker's own host policy file refused the request (ADR-135).
     #[error("{source}")]
     HostPolicyDenied {
         #[source]

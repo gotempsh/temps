@@ -172,7 +172,7 @@ pub struct DeploymentService {
     docker_handle: Arc<temps_core::DockerHandle>,
     deployer: Arc<dyn temps_deployer::ContainerDeployer>,
     encryption_service: Arc<temps_core::EncryptionService>,
-    /// This control plane's host policy (ADR-133). Every exec session and
+    /// This control plane's host policy (ADR-135). Every exec session and
     /// terminal is opened through this service, locally or by asking a
     /// worker, so a control plane that denies `container_exec` opens none.
     host_policy: temps_host_policy::LocalHostPolicy,

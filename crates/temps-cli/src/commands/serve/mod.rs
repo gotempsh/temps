@@ -418,7 +418,7 @@ pub struct ServeCommand {
     pub disable_self_update: bool,
 
     /// Path of this machine's host policy file: the capabilities and Compose
-    /// security exceptions it refuses whatever the API is asked (ADR-133).
+    /// security exceptions it refuses whatever the API is asked (ADR-135).
     ///
     /// Without the flag, /etc/temps/host-policy.toml is read if it exists and
     /// its absence means no restrictions. With the flag, the file must exist.
@@ -591,7 +591,7 @@ impl ServeCommand {
         ip_gate_builder: Option<crate::commands::proxy::FallibleProjectIpGateBuilder>,
         request_policy_gate_builder: Option<crate::commands::proxy::RequestPolicyGateBuilder>,
     ) -> anyhow::Result<()> {
-        // ADR-133: read once, before anything the policy governs exists. A
+        // ADR-135: read once, before anything the policy governs exists. A
         // file that cannot be understood in full stops the server here.
         let host_policy = crate::commands::host_policy::load_for_process(
             self.host_policy.as_deref(),

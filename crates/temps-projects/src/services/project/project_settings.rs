@@ -73,7 +73,7 @@ impl ProjectService {
         .await
     }
 
-    /// Apply this control plane's host policy file (ADR-133). Called once,
+    /// Apply this control plane's host policy file (ADR-135). Called once,
     /// when the service is built.
     pub fn with_host_policy(mut self, host_policy: temps_host_policy::LocalHostPolicy) -> Self {
         self.host_policy = host_policy;

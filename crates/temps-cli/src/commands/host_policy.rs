@@ -3,7 +3,7 @@
 
 //! `temps host-policy`: check a host policy file before restarting on it.
 //!
-//! The host policy file (ADR-133) lists what this machine refuses whatever
+//! The host policy file (ADR-135) lists what this machine refuses whatever
 //! the API is asked. `temps serve` and `temps agent` read it once at startup
 //! and refuse to start on a file they cannot understand in full, so an
 //! operator needs a way to test an edit first. `temps host-policy check`

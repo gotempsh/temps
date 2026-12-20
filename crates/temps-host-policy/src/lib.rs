@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The host policy file (ADR-133): what one machine refuses to do, whatever
+//! The host policy file (ADR-135): what one machine refuses to do, whatever
 //! the API is asked.
 //!
 //! Every other control in Temps is a column an instance administrator can

@@ -128,7 +128,7 @@ impl TempsPlugin for ConfigPlugin {
 
         // Same optionality as the slot above, for the same reason: only a host
         // that owns the binary and the process lifecycle registers an updater.
-        // ADR-133: such a host also loaded its host policy file before any
+        // ADR-135: such a host also loaded its host policy file before any
         // plugin ran, so it is required alongside the updater.
         let self_updater = context
             .get_service::<dyn temps_core::SelfUpdater>()

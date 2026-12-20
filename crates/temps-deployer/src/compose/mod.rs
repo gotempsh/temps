@@ -538,7 +538,7 @@ const HOST_POLICY_EXPLANATION_MARKER: &str = "the host policy on";
 #[derive(Debug, Clone)]
 pub struct ComposeExecutor {
     /// The policy every check reads: the project's exceptions minus the checks
-    /// this host pins (ADR-133). Only [`Self::apply_host_policy`] writes it, so
+    /// this host pins (ADR-135). Only [`Self::apply_host_policy`] writes it, so
     /// no path can install an exception the host refuses.
     policy: temps_entities::compose_security::ComposeSecurityPolicy,
     /// The exceptions the project asked for, before this host's pins.
@@ -624,7 +624,7 @@ impl ComposeExecutor {
         self
     }
 
-    /// This machine's host policy (ADR-133) and the name it is refused under.
+    /// This machine's host policy (ADR-135) and the name it is refused under.
     ///
     /// Every process that runs Compose stacks sets this from the file it
     /// loaded at startup. The order relative to [`Self::with_security_policy`]

@@ -15,7 +15,7 @@ homepage.workspace = true
 temps-config = { path = "../temps-config" }
 temps-auth = { path = "../temps-auth" }
 temps-core = { path = "../temps-core" }
-# This server's host policy (ADR-133): refuses `self_update` when it is denied.
+# This server's host policy (ADR-135): refuses `self_update` when it is denied.
 temps-host-policy = { path = "../temps-host-policy" }
 temps-clickhouse = { path = "../temps-clickhouse" }
 serde = { workspace = true }

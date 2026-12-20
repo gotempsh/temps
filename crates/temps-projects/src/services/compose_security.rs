@@ -23,7 +23,7 @@ pub enum ComposeSecurityError {
     #[error("Explicit risk acknowledgement is required to disable Compose security checks for project {project_id}")]
     AcknowledgementRequired { project_id: i32 },
     /// The control plane's own host policy file pins a check the request
-    /// asked to disable (ADR-133). Nothing is stored.
+    /// asked to disable (ADR-135). Nothing is stored.
     #[error("Compose security settings for project {project_id} were not saved: {source}")]
     PinnedByHostPolicy {
         project_id: i32,
@@ -142,7 +142,7 @@ pub async fn update(
         .map_err(|e| db_error(project_id, "read previous", e))?
         .map(|row| row.policy)
         .unwrap_or_default();
-    // ADR-133: an exception this server's own host policy file pins is never
+    // ADR-135: an exception this server's own host policy file pins is never
     // stored, whoever asks and whatever was stored before. Removing other
     // exceptions stays possible: the request only has to leave the pinned
     // ones out.
@@ -203,7 +203,7 @@ pub async fn update(
 }
 
 /// What the control plane's own host policy file does to a project's Compose
-/// security settings (ADR-133): the checks it pins, and the stored exceptions
+/// security settings (ADR-135): the checks it pins, and the stored exceptions
 /// that no longer apply because of it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ComposeHostPolicyReport {

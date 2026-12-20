@@ -184,7 +184,7 @@ pub struct ProjectService {
     /// tests exercise the claim rule against an explicit grant without
     /// mutating process-global environment state.
     docker_socket_grant: temps_core::docker_socket_grant::DockerSocketGrant,
-    /// This control plane's own host policy file (ADR-133), loaded once at
+    /// This control plane's own host policy file (ADR-135), loaded once at
     /// startup. Unrestricted until [`Self::with_host_policy`] is called, which
     /// the plugin always does.
     host_policy: temps_host_policy::LocalHostPolicy,

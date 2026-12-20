@@ -373,7 +373,7 @@ impl ContainerOperations for RemoteContainerOperations {
             .exec_command(container_id, command, Some(timeout_seconds))
             .await
             .map_err(|error| match error {
-                // ADR-133: the worker's own host policy denies exec there.
+                // ADR-135: the worker's own host policy denies exec there.
                 temps_deployer::DeployerError::HostPolicyDenied { source } => {
                     DeploymentError::HostPolicyDenied { source }
                 }
@@ -411,7 +411,7 @@ impl ContainerOperations for RemoteContainerOperations {
 const WORKER_TERMINAL_REFUSED: &str = "The worker refused to open this terminal (403). If its \
      host policy denies container_exec, Settings → Nodes → Host policy shows which machines do.";
 
-/// The refusal of a worker's host policy (ADR-133) in a failed terminal
+/// The refusal of a worker's host policy (ADR-135) in a failed terminal
 /// handshake, as the sentence to show the operator.
 fn worker_host_policy_refusal(error: &tokio_tungstenite::tungstenite::Error) -> Option<String> {
     #[derive(serde::Deserialize)]
@@ -468,7 +468,7 @@ async fn serve_remote_terminal(
             Ok(connection) => connection,
             Err(error) => {
                 error!(url = %agent_ws_url, %error, "Agent terminal connection failed");
-                // ADR-133: a worker whose own host policy denies exec says
+                // ADR-135: a worker whose own host policy denies exec says
                 // so; the terminal shows the reason instead of just closing.
                 if let Some(reason) = worker_host_policy_refusal(&error) {
                     let _ = browser_socket
@@ -678,7 +678,7 @@ struct TerminalControl {
 mod tests {
     use super::*;
 
-    /// ADR-133: a worker that refuses a terminal because of its host policy
+    /// ADR-135: a worker that refuses a terminal because of its host policy
     /// is reported with its reason; any other failed handshake is not.
     #[test]
     fn a_worker_host_policy_refusal_is_read_from_the_terminal_handshake() {

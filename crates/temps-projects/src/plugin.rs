@@ -63,7 +63,7 @@ impl TempsPlugin for ProjectsPlugin {
             .spawn(queue_service.clone());
 
             // Create ProjectService
-            // ADR-133: the host policy file is loaded before any plugin runs,
+            // ADR-135: the host policy file is loaded before any plugin runs,
             // so a missing registration is a wiring bug, not "no restrictions".
             let host_policy = temps_host_policy::LocalHostPolicy::control_plane(
                 context.require_service::<temps_host_policy::HostPolicy>(),

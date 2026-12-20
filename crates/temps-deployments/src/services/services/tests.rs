@@ -7699,7 +7699,7 @@ async fn teardown_records_each_replica_as_soon_as_it_stops(
     Ok(())
 }
 
-/// ADR-133: the service is the execution site for `container_exec`. While
+/// ADR-135: the service is the execution site for `container_exec`. While
 /// this server's host policy denies it, the exec operations are never handed
 /// out, for the local Docker or for any worker; without the policy the same
 /// call gets past it (and fails, or not, for its own reasons).

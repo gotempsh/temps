@@ -275,7 +275,7 @@ pub struct BinarySelfUpdater {
     /// `temps serve --disable-self-update` or `TEMPS_DISABLE_SELF_UPDATE`. A hard, API-proof off switch: unlike
     /// the settings toggle, nothing reachable over HTTP can clear it.
     disabled_by_flag: bool,
-    /// This machine's host policy (ADR-133). When it denies `self_update`,
+    /// This machine's host policy (ADR-135). When it denies `self_update`,
     /// the binary is never replaced from the console, whatever the settings
     /// say: this updater is the execution site, so it refuses even a caller
     /// that did not pass through the handler's check.

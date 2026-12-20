@@ -1086,7 +1086,7 @@ pub fn configure_admin_routes() -> Router<Arc<NodeAdminState>> {
             get(admin_get_node_build_limits).put(admin_set_node_build_limits),
         )
         .route("/internal/nodes", get(admin_list_nodes))
-        // ADR-133: what each machine's host policy file refuses, read-only.
+        // ADR-135: what each machine's host policy file refuses, read-only.
         .route(
             "/host-policy",
             get(crate::handlers::host_policy::get_host_policy),
@@ -2946,7 +2946,7 @@ async fn node_heartbeat(
         }
     }
 
-    // ADR-133 §9: a worker that refuses something different now. Not a
+    // ADR-135 §9: a worker that refuses something different now. Not a
     // guarantee (whoever edits the file can edit this too), but it puts the
     // change in front of the other administrators.
     if let Some(change) = changes.host_policy {

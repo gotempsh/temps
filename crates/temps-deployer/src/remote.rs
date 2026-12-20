@@ -647,7 +647,7 @@ struct AgentResponse<T> {
     success: bool,
     data: Option<T>,
     error: Option<String>,
-    /// Set when the worker's own host policy refused the request (ADR-133).
+    /// Set when the worker's own host policy refused the request (ADR-135).
     #[serde(default)]
     host_policy_denied: Option<temps_host_policy::HostPolicyDenialBody>,
 }
@@ -1076,7 +1076,7 @@ impl RemoteNodeDeployer {
             ))
         })?;
 
-        // ADR-133: the worker's own host policy refused. Kept typed, so the
+        // ADR-135: the worker's own host policy refused. Kept typed, so the
         // caller answers with the same 403 a control plane refusal gives.
         if let Some(source) = body
             .host_policy_denied
@@ -1214,7 +1214,7 @@ impl RemoteNodeDeployer {
             ))
         })?;
 
-        // ADR-133: the worker's own host policy refused. Kept typed, so the
+        // ADR-135: the worker's own host policy refused. Kept typed, so the
         // caller answers with the same 403 a control plane refusal gives.
         if let Some(source) = body
             .host_policy_denied
@@ -5068,7 +5068,7 @@ mod tests {
         server.abort();
     }
 
-    /// ADR-133: a worker that denies `container_exec` refuses exec health
+    /// ADR-135: a worker that denies `container_exec` refuses exec health
     /// probes too. The probe fails with the typed refusal naming the worker
     /// and the capability, not a generic exec error.
     #[tokio::test]

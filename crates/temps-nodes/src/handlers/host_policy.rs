@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! `GET /host-policy`: what each machine's host policy file refuses
-//! (ADR-133), read-only.
+//! (ADR-135), read-only.
 //!
 //! There is no write route, by design: the file is changed by someone with a
 //! shell on the machine, and an API that could change it would be governed

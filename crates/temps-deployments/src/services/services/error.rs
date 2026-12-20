@@ -181,7 +181,7 @@ pub enum DeploymentError {
         image: String,
     },
 
-    /// A host policy file denies the action (ADR-133): this control plane's
+    /// A host policy file denies the action (ADR-135): this control plane's
     /// own, or the worker's that was asked to perform it.
     #[error("{source}")]
     HostPolicyDenied {

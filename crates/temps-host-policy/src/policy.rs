@@ -20,7 +20,7 @@ pub const HOST_POLICY_CHANGE_INSTRUCTIONS: &str =
 /// including checks a later release adds.
 pub const ALL_COMPOSE_CHECKS: &str = "all";
 
-/// A capability a host can refuse outright (ADR-133, version 1 catalog).
+/// A capability a host can refuse outright (ADR-135, version 1 catalog).
 ///
 /// Each has one execution site. Adding one is a new variant here, its two
 /// checks (handler and execution site) and nothing else: the file format does

@@ -61,14 +61,14 @@ pub struct SharedNetwork {
 }
 
 /// Every route that runs a command inside a container, behind this worker's
-/// own `container_exec` decision (ADR-133), whatever the control plane asks.
+/// own `container_exec` decision (ADR-135), whatever the control plane asks.
 ///
 /// The deployment probe route is one of them: it runs whatever command it is
 /// sent, so a worker that denies exec refuses exec health checks too, and a
 /// deployment on it needs an HTTP, TCP or process check instead. Grouping the
 /// routes under one `route_layer` keeps a new exec route from being added
 /// without the gate. The managed-service exec route is not in this group yet;
-/// see ADR-133 "Not implemented".
+/// see ADR-135 "Not implemented".
 fn container_exec_routes(
     exec_gate: crate::host_policy_gate::HostPolicyGate,
 ) -> Router<Arc<AgentState>> {
@@ -273,7 +273,7 @@ pub fn build_router(
             "/agent/services/{name}/status",
             get(service_handlers::service_status),
         )
-        // Not behind the container_exec gate (ADR-133 "Not implemented"):
+        // Not behind the container_exec gate (ADR-135 "Not implemented"):
         // managed-service maintenance runs here, and nothing the worker can
         // check yet proves which containers are managed services.
         .route("/agent/services/exec", post(service_handlers::service_exec))
@@ -822,7 +822,7 @@ fn spawn_heartbeat_loop(
             last_beat = Some(tokio::time::Instant::now());
 
             let mut capacity = capacity_sampler.sample().await;
-            // ADR-133: this worker's effective denials, for the control
+            // ADR-135: this worker's effective denials, for the control
             // plane's views. Information only: this agent enforces its own
             // file whatever the control plane believes about it.
             host_policy_advertisement.write_to(&mut capacity);
@@ -1538,7 +1538,7 @@ pub struct AgentServerOptions {
     /// Where the reported labels come from, and whether they are reloaded
     /// from `agent.json` (ADR-091). The default reloads nothing.
     pub labels: crate::labels::LabelsSettings,
-    /// What this worker refuses whatever the control plane asks (ADR-133),
+    /// What this worker refuses whatever the control plane asks (ADR-135),
     /// loaded by the binary from this machine's host policy file before the
     /// agent starts. The agent enforces it at each execution site and
     /// advertises it in its heartbeat.
@@ -2207,7 +2207,7 @@ pub(crate) mod tests {
                 origin: crate::labels::LabelsOrigin::AgentJson,
                 data_dir: Some(dir.path().to_path_buf()),
             },
-            // ADR-133: what this worker's host policy denies rides in every beat.
+            // ADR-135: what this worker's host policy denies rides in every beat.
             temps_host_policy::HostPolicyAdvertisement {
                 denied_capabilities: vec!["container_exec".into()],
                 pinned_compose_checks: vec!["privileged".into()],
@@ -2245,7 +2245,7 @@ pub(crate) mod tests {
         // Sent early, not at the next 30-second tick.
         assert!(beats.len() > first_beats);
         assert_eq!(beats.last().unwrap()["labels"], wanted);
-        // Every beat advertises the host policy in `capacity` (ADR-133).
+        // Every beat advertises the host policy in `capacity` (ADR-135).
         for beat in beats.iter() {
             assert_eq!(
                 beat["capacity"]["host_policy"],
@@ -2986,7 +2986,7 @@ pub(crate) mod tests {
             );
         }
 
-        // The managed-service exec route stays outside the gate (ADR-133 "Not
+        // The managed-service exec route stays outside the gate (ADR-135 "Not
         // implemented"): refusing it would turn backup tool detection into a
         // silent fallback to logical dumps. Pinned so it is not regrouped.
         let response = denying

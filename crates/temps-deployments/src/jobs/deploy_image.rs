@@ -1428,7 +1428,7 @@ async fn wait_for_non_http_probe_observing(
                             // those in the authorized log, never in a persisted reason.
                             // A host policy refusal holds only the machine and the
                             // capability, and is the one cause the operator must act
-                            // on elsewhere, so it is stated (ADR-133).
+                            // on elsewhere, so it is stated (ADR-135).
                             let reason = match &error {
                                 temps_deployer::DeployerError::ExecTimeout { .. } => {
                                     "timeout; candidate requires stop-only cleanup".to_string()

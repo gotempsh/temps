@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! A worker's effective denials as it advertises them in its heartbeat
-//! `capacity` (ADR-133 §6).
+//! `capacity` (ADR-135 §6).
 //!
 //! The advertisement is information for the control plane's views, never a
 //! source of enforcement: the worker enforces its own file, and nothing the
@@ -58,7 +58,7 @@ impl HostPolicyAdvertisement {
     }
 
     /// What changed from `previous` to `self`, for the policy-changed audit
-    /// event (ADR-133 §9). Every list is sorted.
+    /// event (ADR-135 §9). Every list is sorted.
     pub fn changes_since(&self, previous: &Self) -> HostPolicyDiff {
         fn added(now: &[String], before: &[String]) -> Vec<String> {
             let mut out: Vec<String> = now

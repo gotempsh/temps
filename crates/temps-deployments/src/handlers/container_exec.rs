@@ -6,7 +6,7 @@
 //! Provides one-shot exec (POST) and persistent terminal (WebSocket) access
 //! to running containers. Both require the `ContainersExec` permission and
 //! the project must have `container_exec_enabled` set to true. A host policy
-//! file that denies `container_exec` refuses both (ADR-133).
+//! file that denies `container_exec` refuses both (ADR-135).
 
 use axum::{
     extract::{ws::WebSocketUpgrade, Path, State},
@@ -34,7 +34,7 @@ async fn verify_container_exec_access(
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
 
-    // ADR-133: a control plane whose host policy denies `container_exec`
+    // ADR-135: a control plane whose host policy denies `container_exec`
     // opens no session anywhere, since it relays every one. Refused before
     // any lookup, with the typed 403 naming the capability and this server.
     state
@@ -351,7 +351,7 @@ mod tests {
         )
     }
 
-    /// ADR-133: with `container_exec` denied, the request is a typed 403 that
+    /// ADR-135: with `container_exec` denied, the request is a typed 403 that
     /// names the capability and this server, before the container is even
     /// looked up. Without the file the same request passes the policy and
     /// reaches the lookup (a 404 here: there is no such container).

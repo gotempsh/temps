@@ -333,7 +333,7 @@ impl TempsPlugin for DeploymentsPlugin {
             // point of use, so a control-plane process (no local daemon)
             // never panics here at registration.
             let docker_handle = context.require_service::<temps_core::DockerHandle>();
-            // ADR-133: what this machine refuses whatever the API is asked,
+            // ADR-135: what this machine refuses whatever the API is asked,
             // loaded from its host policy file before the console started.
             // Required: a deployment path built without it would apply
             // exceptions and open exec sessions this host's operator denied.
@@ -1059,7 +1059,7 @@ impl TempsPlugin for DeploymentsPlugin {
         context: &'a PluginContext,
     ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
         Box::pin(async move {
-            // ADR-133 §9: when this control plane's host policy file differs
+            // ADR-135 §9: when this control plane's host policy file differs
             // from the policy last recorded for it, say so in the audit log.
             // In the background: it reads the audit log, and startup must not
             // wait on that. A failure is logged and changes nothing else.
@@ -1532,7 +1532,7 @@ impl TempsPlugin for DeploymentsPlugin {
                     external_service_manager.clone(),
                 ),
             ),
-            // ADR-133: adding a server over SSH runs on the control plane, so
+            // ADR-135: adding a server over SSH runs on the control plane, so
             // its own host policy file alone decides it.
             host_policy: temps_host_policy::LocalHostPolicy::control_plane(
                 context.require_service::<temps_host_policy::HostPolicy>(),

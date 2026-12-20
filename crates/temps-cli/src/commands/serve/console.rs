@@ -2166,7 +2166,7 @@ pub struct ConsoleApiParams {
     /// resolved exactly once per process; registered below for ConfigPlugin's
     /// `GET/POST /settings/update`.
     pub self_updater: Arc<crate::commands::serve::self_update::BinarySelfUpdater>,
-    /// What this machine refuses whatever the API is asked (ADR-133). Loaded
+    /// What this machine refuses whatever the API is asked (ADR-135). Loaded
     /// once by the caller (`commands/serve/mod.rs`) from the host policy file,
     /// before anything it governs is built, and registered below so every
     /// plugin resolves the same immutable policy and passes it to the

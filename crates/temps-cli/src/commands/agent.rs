@@ -109,7 +109,7 @@ pub struct AgentCommand {
 
     /// Path of this machine's host policy file: the capabilities and Compose
     /// security exceptions this worker refuses whatever the control plane
-    /// asks (ADR-133).
+    /// asks (ADR-135).
     ///
     /// Without the flag, /etc/temps/host-policy.toml is read if it exists and
     /// its absence means no restrictions. With the flag, the file must exist.
@@ -270,7 +270,7 @@ impl AgentCommand {
                 path.display()
             );
         }
-        // ADR-133: read once, before anything the policy governs exists. A
+        // ADR-135: read once, before anything the policy governs exists. A
         // file that cannot be understood in full stops the agent here.
         let loaded_host_policy =
             super::host_policy::load_for_process(self.host_policy.as_deref(), "temps agent")?;

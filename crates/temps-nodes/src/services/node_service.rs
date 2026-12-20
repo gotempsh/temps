@@ -905,7 +905,7 @@ pub struct ArchitectureChange {
     pub to: String,
 }
 
-/// A worker's host policy changed between two heartbeats (ADR-133 §9): its
+/// A worker's host policy changed between two heartbeats (ADR-135 §9): its
 /// operator edited the file and restarted the agent, or something else now
 /// speaks as the node. Reported for the audit log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -945,7 +945,7 @@ pub fn host_policy_change(
 pub struct HeartbeatChanges {
     pub architecture: Option<ArchitectureChange>,
     /// The node's host policy differs from the one it last advertised
-    /// (ADR-133 §9). `None` when it is unchanged, or the node reports none.
+    /// (ADR-135 §9). `None` when it is unchanged, or the node reports none.
     pub host_policy: Option<NodeHostPolicyChange>,
     /// The change of labels the node newly asks for (ADR-124). `None` when it
     /// asks for none, or for the one already waiting.
@@ -10140,7 +10140,7 @@ mod host_policy_change_tests {
         json!({ "cpu_cores": 2, "host_policy": { "denied_capabilities": denied, "pinned_compose_checks": [] } })
     }
 
-    /// ADR-133 §9: a first advertisement is compared with "denies nothing",
+    /// ADR-135 §9: a first advertisement is compared with "denies nothing",
     /// like the control plane's first start; later ones with the previous
     /// heartbeat. A node that reports nothing is never a change.
     #[test]

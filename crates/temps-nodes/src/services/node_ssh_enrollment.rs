@@ -72,7 +72,7 @@ pub enum NodeSshEnrollmentError {
     )]
     TooManyRunning { running: u64, limit: u64 },
     /// This control plane's host policy file denies `node_ssh_enrollment`
-    /// (ADR-133). Nothing is recorded and no connection is opened.
+    /// (ADR-135). Nothing is recorded and no connection is opened.
     #[error("{source}")]
     DeniedByHostPolicy {
         #[source]
@@ -88,7 +88,7 @@ fn database(operation: &'static str) -> impl FnOnce(DbErr) -> NodeSshEnrollmentE
 #[derive(Debug, thiserror::Error)]
 pub enum EnrollmentFailure {
     /// This control plane's host policy file denies `node_ssh_enrollment`
-    /// (ADR-133): the job logs in to nothing.
+    /// (ADR-135): the job logs in to nothing.
     #[error("{source}")]
     DeniedByHostPolicy {
         #[source]
@@ -184,7 +184,7 @@ pub struct NodeSshEnrollmentService {
     db: Arc<DatabaseConnection>,
     enrollment_tokens: Arc<temps_config::EnrollmentTokenService>,
     audit: Arc<dyn AuditLogger>,
-    /// This control plane's host policy (ADR-133). The service is the
+    /// This control plane's host policy (ADR-135). The service is the
     /// execution site of `node_ssh_enrollment`: it refuses to record an
     /// enrollment, and a job refuses to log in, when the file denies it.
     host_policy: temps_host_policy::LocalHostPolicy,
@@ -496,7 +496,7 @@ impl NodeSshEnrollmentService {
         request: Enrollment,
         progress: &Reporter,
     ) -> Result<(AgentMode, i32), EnrollmentFailure> {
-        // ADR-133: checked again where the login happens, so a job that did
+        // ADR-135: checked again where the login happens, so a job that did
         // not come through the handler logs in to nothing either.
         self.host_policy
             .ensure_allowed(temps_host_policy::HostCapability::NodeSshEnrollment)
@@ -1089,7 +1089,7 @@ mod tests {
         )
     }
 
-    /// ADR-133: the service is the execution site. With the capability
+    /// ADR-135: the service is the execution site. With the capability
     /// denied, `create` records nothing, and a job that reached `run` some
     /// other way logs in to nothing: the address below is never dialled.
     #[tokio::test]

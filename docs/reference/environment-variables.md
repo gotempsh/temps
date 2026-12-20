@@ -54,7 +54,7 @@ These are not bootstrap config and not per-tenant: each entry says why it is hos
 ## The host policy file (not a variable)
 
 Host-level **denials** do not get a variable. They go in the host policy file
-([ADR-133](../adr/133-host-policy-file.md)), which `temps serve` and
+([ADR-135](../adr/135-host-policy-file.md)), which `temps serve` and
 `temps agent` read once at startup from `--host-policy <path>`, or from
 `/etc/temps/host-policy.toml` when the flag is absent. There is no
 `TEMPS_HOST_POLICY` variable and none should be added: the path is a flag, like

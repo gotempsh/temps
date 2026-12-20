@@ -240,7 +240,7 @@ fn test_flag_wins_over_settings_toggle() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An updater on a host whose policy file denies `self_update` (ADR-133).
+/// An updater on a host whose policy file denies `self_update` (ADR-135).
 fn denied_by_host_policy(dir: &Path) -> BinarySelfUpdater {
     let mut updater = updater(dir, false, SupervisorKind::Systemd);
     updater.host_policy = temps_host_policy::LocalHostPolicy::control_plane(Arc::new(

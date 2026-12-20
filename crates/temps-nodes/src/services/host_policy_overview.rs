@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! What each machine's host policy file refuses (ADR-133), for the console
+//! What each machine's host policy file refuses (ADR-135), for the console
 //! and the CLI, and the audit event when the control plane's own file
 //! changed.
 //!
@@ -187,7 +187,7 @@ impl HostPolicyOverviewService {
     }
 
     /// Compare the control plane's policy with the one last recorded for it
-    /// and, when they differ, write the audit event (ADR-133 §9). Returns
+    /// and, when they differ, write the audit event (ADR-135 §9). Returns
     /// what changed; an empty diff writes nothing. With nothing recorded yet,
     /// the previous policy is "denies nothing", so an install without a file
     /// never writes an event.

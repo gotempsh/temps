@@ -73,7 +73,7 @@ pub struct SettingsState {
 }
 
 /// The updater of a process that owns the Temps binary, with that machine's
-/// host policy (ADR-133). The two come together: a process that can replace
+/// host policy (ADR-135). The two come together: a process that can replace
 /// its binary has loaded a host policy file at startup, and the handler
 /// checks it before asking the updater to start.
 #[derive(Clone)]
@@ -2454,7 +2454,7 @@ async fn start_update(
             )
             .build());
     };
-    // ADR-133: a host whose policy file denies `self_update` never replaces
+    // ADR-135: a host whose policy file denies `self_update` never replaces
     // its binary from the console. Refused here with the typed 403 naming the
     // capability and the machine; the updater refuses again on its own.
     self_update
