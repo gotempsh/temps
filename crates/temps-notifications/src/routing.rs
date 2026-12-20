@@ -639,11 +639,12 @@ impl NotificationRoutingService {
         Ok(())
     }
 
-    /// Enabled routes whose severity range contains `severity`, paired with
-    /// the enabled providers those routes deliver to.
+    /// Enabled routes whose severity range contains any of `severities`,
+    /// paired with the enabled providers those routes deliver to, each
+    /// provider once.
     async fn routed_providers(
         &self,
-        severity: NotificationSeverity,
+        severities: &[NotificationSeverity],
     ) -> Result<(Vec<i32>, Vec<notification_providers::Model>), NotificationRouteError> {
         let routes = notification_routes::Entity::find()
             .filter(notification_routes::Column::Enabled.eq(true))
@@ -662,7 +663,9 @@ impl NotificationRoutingService {
                 let maximum = NotificationSeverity::from_str(&route.max_severity);
                 match (minimum, maximum) {
                     (Some(minimum), Some(maximum))
-                        if severity >= minimum && severity <= maximum =>
+                        if severities
+                            .iter()
+                            .any(|severity| *severity >= minimum && *severity <= maximum) =>
                     {
                         Some(route.id)
                     }
@@ -703,7 +706,16 @@ impl NotificationRoutingService {
         &self,
         severity: NotificationSeverity,
     ) -> Result<Vec<notification_providers::Model>, NotificationRouteError> {
-        self.routed_providers(severity)
+        self.resolve_provider_models_for_any(&[severity]).await
+    }
+
+    /// The enabled providers a notification at any of `severities` would
+    /// reach, each once even when several of its routes match.
+    pub async fn resolve_provider_models_for_any(
+        &self,
+        severities: &[NotificationSeverity],
+    ) -> Result<Vec<notification_providers::Model>, NotificationRouteError> {
+        self.routed_providers(severities)
             .await
             .map(|(_, providers)| providers)
     }
@@ -715,7 +727,7 @@ impl NotificationRoutingService {
         &self,
         severity: NotificationSeverity,
     ) -> Result<NotificationRouteCoverage, NotificationRouteError> {
-        let (route_ids, providers) = self.routed_providers(severity).await?;
+        let (route_ids, providers) = self.routed_providers(&[severity]).await?;
         let any_provider_configured = notification_providers::Entity::find()
             .filter(notification_providers::Column::ProviderType.ne("cloud"))
             .count(self.db.as_ref())
@@ -893,6 +905,72 @@ mod tests {
             NotificationRoutingService::validate_severity_range("critical", "warning"),
             Err(NotificationRouteError::InvalidSeverityRange { .. })
         ));
+    }
+
+    /// Destinations for several severities are the union of their routes,
+    /// with a provider on two matching routes listed once.
+    #[tokio::test]
+    async fn providers_for_several_severities_are_each_listed_once() {
+        let test_db = routing_test_database_or_skip!();
+        let now = Utc::now();
+        let mut providers = Vec::new();
+        for name in ["Team channel", "On-call pager", "Info feed"] {
+            providers.push(
+                notification_providers::ActiveModel {
+                    name: Set(name.to_string()),
+                    provider_type: Set("slack".to_string()),
+                    config: Set("test-config".to_string()),
+                    enabled: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(test_db.db.as_ref())
+                .await
+                .expect("provider should insert"),
+            );
+        }
+        let (team, on_call, info) = (&providers[0], &providers[1], &providers[2]);
+        let service = NotificationRoutingService::new(test_db.connection_arc());
+        for (name, min, max, provider_ids) in [
+            ("Warnings", "warning", "warning", vec![team.id]),
+            (
+                "Escalations",
+                "warning",
+                "critical",
+                vec![team.id, on_call.id],
+            ),
+            ("Information", "info", "info", vec![info.id]),
+        ] {
+            service
+                .create(CreateNotificationRoute {
+                    name: name.to_string(),
+                    enabled: true,
+                    min_severity: min.to_string(),
+                    max_severity: max.to_string(),
+                    provider_ids,
+                })
+                .await
+                .expect("route should create");
+        }
+
+        let mut ids: Vec<i32> = service
+            .resolve_provider_models_for_any(&[
+                NotificationSeverity::Warning,
+                NotificationSeverity::Critical,
+            ])
+            .await
+            .expect("routing should resolve")
+            .into_iter()
+            .map(|provider| provider.id)
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![team.id, on_call.id]);
+        assert!(service
+            .resolve_provider_models_for_any(&[])
+            .await
+            .expect("routing should resolve")
+            .is_empty());
     }
 
     #[tokio::test]

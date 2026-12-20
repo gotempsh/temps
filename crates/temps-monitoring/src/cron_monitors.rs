@@ -1054,9 +1054,17 @@ impl CronMonitorService {
                         // Guarded by the severity read, so a concurrent change
                         // is not announced twice. The announced list starts
                         // with the old severity for an alarm that predates it.
-                        let changed=tx.execute(sql(&format!("UPDATE alarms SET severity=$3,metadata=jsonb_set(COALESCE(metadata,'{{}}'::jsonb),'{{{key}}}',COALESCE(metadata->'{key}',jsonb_build_array(severity))||to_jsonb($3::text)),updated_at=now() WHERE id=$1 AND project_id=$2 AND alarm_type='cron_job_failed' AND status IN ('firing','acknowledged') AND severity=$4",key=crate::ANNOUNCED_SEVERITIES),vec![id.into(),monitor.project_id.into(),severity.as_str().into(),active.into()])).await?.rows_affected();
-                        if changed > 0 {
-                            escalated.push((id, self.failure_alarm_request(&monitor, severity).await?));
+                        // A silenced alarm takes the new severity but is not
+                        // announced at it: the operator muted this failure,
+                        // and routes that never heard of it must not hear of
+                        // its recovery either.
+                        let changed=tx.query_one(sql(&format!("UPDATE alarms SET severity=$3,metadata=jsonb_set(COALESCE(metadata,'{{}}'::jsonb),'{{{key}}}',COALESCE(metadata->'{key}',jsonb_build_array(severity))||CASE WHEN silenced_until>now() THEN '[]'::jsonb ELSE jsonb_build_array($3::text) END),updated_at=now() WHERE id=$1 AND project_id=$2 AND alarm_type='cron_job_failed' AND status IN ('firing','acknowledged') AND severity=$4 RETURNING COALESCE(silenced_until>now(),false) AS silenced",key=crate::ANNOUNCED_SEVERITIES),vec![id.into(),monitor.project_id.into(),severity.as_str().into(),active.into()])).await?;
+                        match changed {
+                            Some(row) if row.try_get::<bool>("", "silenced")? => {
+                                tracing::info!(alarm_id = id, project_id = monitor.project_id, monitor_id = monitor.id, severity = severity.as_str(), "Cron failure alarm raised while silenced; not announced");
+                            }
+                            Some(_) => escalated.push((id, self.failure_alarm_request(&monitor, severity).await?)),
+                            None => {}
                         }
                     }
                 }
@@ -1650,6 +1658,71 @@ mod tests {
                 .map(|sent| sent.severity.clone())
                 .collect::<Vec<_>>(),
             vec![Some("warning".to_string()), Some("critical".to_string())]
+        );
+    }
+    /// A silenced alarm that an SDK check-in raises takes the new severity
+    /// but pages no one at it, and its recovery stays on the routes that
+    /// heard of the failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn raising_a_silenced_alarm_pages_no_one() {
+        let Some((db, project)) = severity_project("Synthetic silenced escalation").await else {
+            return;
+        };
+        let service = CronMonitorService::new(db.connection_arc());
+        let sent = Arc::new(Recorded::default());
+        let alarms = crate::AlarmService::new(db.connection_arc(), sent.clone(), Arc::new(Queue));
+        let now = severity_epoch();
+        let check_in = |id: char, status: &'static str, severity: &'static str, minutes: i64| {
+            let service = &service;
+            async move {
+                service
+                    .ingest_at(
+                        project,
+                        None,
+                        None,
+                        vec![severity_check_in(
+                            "synthetic-silenced",
+                            id,
+                            status,
+                            Some(severity),
+                        )],
+                        now + Duration::minutes(minutes),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        check_in('a', "error", "warning", 0).await;
+        service.sync_alarms(&alarms).await.unwrap();
+        assert_eq!(sent.severities(), vec![Some("warning".to_string())]);
+        let (open, _) = alarms
+            .list_alarms(Some(project), crate::AlarmFilters::default(), 1, 20)
+            .await
+            .unwrap();
+        alarms
+            .silence_alarm(open[0].id, Some(project), Duration::hours(1))
+            .await
+            .unwrap();
+
+        check_in('b', "error", "critical", 5).await;
+        service.sync_alarms(&alarms).await.unwrap();
+        assert_eq!(sent.all().len(), 1, "a silenced alarm pages no one");
+        let (open, total) = alarms
+            .list_alarms(Some(project), crate::AlarmFilters::default(), 1, 20)
+            .await
+            .unwrap();
+        assert_eq!(total, 1, "{open:?}");
+        assert_eq!(open[0].severity, "critical", "it still shows its severity");
+
+        check_in('c', "ok", "critical", 10).await;
+        service.sync_alarms(&alarms).await.unwrap();
+        let recoveries: Vec<_> = sent.all().into_iter().skip(1).collect();
+        assert_eq!(recoveries.len(), 1, "{recoveries:?}");
+        assert!(recoveries[0].title.starts_with("Resolved: "));
+        assert_eq!(
+            recoveries[0].severity.as_deref(),
+            Some("warning"),
+            "the critical routes never heard of this failure"
         );
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

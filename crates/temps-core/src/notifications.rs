@@ -39,6 +39,33 @@ pub trait NotificationService: Send + Sync {
         self.send_notification(notification).await.map(|()| true)
     }
 
+    /// Send `notification` once to every destination that a notification at
+    /// any of `severities` would reach, so a destination on a route covering
+    /// several of them hears it once. It keeps its own `severity` for
+    /// rendering and the backoff key. Used for a recovery that must reach
+    /// every route its failure was announced on (an alarm raised from
+    /// `warning` to `critical` while open).
+    ///
+    /// Default impl, for a service that cannot resolve destinations: one
+    /// send per severity, which may repeat at a destination but misses none.
+    async fn send_notification_routed_at(
+        &self,
+        notification: NotificationData,
+        severities: &[String],
+    ) -> Result<(), NotificationError> {
+        if severities.is_empty() {
+            return self.send_notification(notification).await;
+        }
+        for severity in severities {
+            self.send_notification(NotificationData {
+                severity: Some(severity.clone()),
+                ..notification.clone()
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Send a one-to-one transactional email to the exact recipients in
     /// `message.to`.
     ///
