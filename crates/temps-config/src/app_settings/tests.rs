@@ -1446,3 +1446,29 @@ fn malformed_settings_preserve_platform_identity_choice() {
         assert!(!settings.expose_platform_identity());
     }
 }
+
+#[test]
+fn session_lifetime_defaults_to_seven_days_for_legacy_rows() {
+    let parsed: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(parsed.session_lifetime_hours, 168);
+    assert_eq!(AppSettings::default().session_lifetime_hours, 168);
+}
+
+#[test]
+fn session_lifetime_is_validated_and_clamped() {
+    let mut s = AppSettings {
+        session_lifetime_hours: 12,
+        ..Default::default()
+    };
+    assert!(s.validate_session_lifetime().is_ok());
+    assert_eq!(s.effective_session_lifetime_hours(), 12);
+
+    s.session_lifetime_hours = 0;
+    let message = s.validate_session_lifetime().unwrap_err();
+    assert!(message.contains("session_lifetime_hours"), "{message}");
+    assert_eq!(s.effective_session_lifetime_hours(), 1);
+
+    s.session_lifetime_hours = 100_000;
+    assert!(s.validate_session_lifetime().is_err());
+    assert_eq!(s.effective_session_lifetime_hours(), 90 * 24);
+}

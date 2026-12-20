@@ -692,8 +692,13 @@ pub struct AppSettingsResponse {
     pub setup_complete: bool,
 
     /// When enabled, Admin-role accounts without MFA enrolled are rejected
-    /// at password login (bherila/temps#32). SSO/OIDC logins are unaffected.
+    /// at password login (bherila/temps#32), and must enrol before an
+    /// SSO/OIDC sign-in issues them a session.
     pub require_mfa_for_admins: bool,
+
+    /// How long a console session lasts after sign-in, in hours (1 to 2160,
+    /// default 168). Applies to sessions issued after a change.
+    pub session_lifetime_hours: u32,
 
     /// On-demand (lazy) HTTP-01 TLS issuance (ADR-018). No sensitive content,
     /// passed through as-is so operators can see whether on-demand
@@ -1403,6 +1408,7 @@ impl From<AppSettings> for AppSettingsResponse {
             trusted_private_networks: settings.trusted_private_networks,
             setup_complete: settings.setup_complete,
             require_mfa_for_admins: settings.require_mfa_for_admins,
+            session_lifetime_hours: settings.session_lifetime_hours,
             on_demand_tls: settings.on_demand_tls,
             cluster_dns: settings.cluster_dns,
             build_limits: settings.build_limits,
@@ -4001,6 +4007,13 @@ async fn update_settings(
                 error.path(),
                 error.inner()
             ))
+            .build()
+    })?;
+    settings.validate_session_lifetime().map_err(|message| {
+        ErrorBuilder::new(StatusCode::BAD_REQUEST)
+            .title("Invalid Settings Payload")
+            .detail(format!("{message}. Nothing was saved."))
+            .value("field", "session_lifetime_hours")
             .build()
     })?;
 
@@ -8551,6 +8564,81 @@ mod tests {
             stored.external_url, snapshot.external_url,
             "nothing of the late save landed"
         );
+    }
+
+    /// The session lifetime is saved within its range and refused outside
+    /// it, with nothing written.
+    #[tokio::test]
+    async fn the_session_lifetime_is_saved_in_range_and_refused_outside_it() {
+        use tower::ServiceExt;
+        if !temps_test_utils::docker_available().await {
+            eprintln!("Skipping session lifetime settings test: Docker unavailable");
+            return;
+        }
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .expect("test database");
+        let state = settings_test_state(test_db.connection_arc(), Arc::new(NoopAuditLogger));
+        let call = |method: &str, body: Option<serde_json::Value>| {
+            let state = state.clone();
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri("/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(guard_principal(temps_auth::Role::Admin))
+                .extension(RequestMetadata {
+                    ip_address: "127.0.0.1".to_string(),
+                    user_agent: "test".to_string(),
+                    headers: Default::default(),
+                    visitor_id_cookie: None,
+                    session_id_cookie: None,
+                    base_url: "http://localhost".to_string(),
+                    scheme: "http".to_string(),
+                    host: "localhost".to_string(),
+                    is_secure: false,
+                })
+                .body(match body {
+                    Some(body) => axum::body::Body::from(body.to_string()),
+                    None => axum::body::Body::empty(),
+                })
+                .unwrap();
+            async move {
+                let response = configure_routes()
+                    .with_state(state)
+                    .oneshot(request)
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                (status, body)
+            }
+        };
+
+        let (status, initial) = call("GET", None).await;
+        assert_eq!(status, StatusCode::OK, "{initial}");
+        assert_eq!(initial["session_lifetime_hours"], 168, "{initial}");
+
+        let (status, refused) = call(
+            "PUT",
+            Some(serde_json::json!({ "session_lifetime_hours": 0 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["field"], "session_lifetime_hours", "{refused}");
+        let (_, after_refusal) = call("GET", None).await;
+        assert_eq!(after_refusal["session_lifetime_hours"], 168);
+
+        let (status, saved) = call(
+            "PUT",
+            Some(serde_json::json!({ "session_lifetime_hours": 12 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let (_, after_save) = call("GET", None).await;
+        assert_eq!(after_save["session_lifetime_hours"], 12);
     }
 
     #[tokio::test]

@@ -337,18 +337,27 @@ pub struct AppSettings {
     pub setup_complete: bool,
 
     /// When `true`, any user holding the `Admin` role must have MFA enrolled
-    /// (`users.mfa_enabled = true`) to complete a **password** login. Users
-    /// without MFA enrolled are rejected with a typed error instructing them
-    /// to enroll before retrying. This only gates the password-login path
-    /// (`AuthService::login`) -- SSO/OIDC logins are handled by a separate
-    /// code path (`OidcService::resolve_user` + `oidc_handler`) and are
-    /// intentionally unaffected, since federating identity to a
-    /// properly-hardened IdP is itself an acceptable alternative to local
-    /// TOTP MFA. Modeled as a settings row (not an env var) per CLAUDE.md so
-    /// an operator can flip it at runtime via the Settings API without
+    /// (`users.mfa_enabled = true`) to sign in. A **password** login without
+    /// it is refused (enrolment there would let a stolen password claim the
+    /// second factor). An **SSO/OIDC** login without it does not get a
+    /// session: the callback opens a pending challenge from which the
+    /// administrator enrols (`POST /auth/mfa-enrollment`) and confirms with a
+    /// code (`POST /auth/verify-mfa`) before the session is issued, so the
+    /// sign-in can be used for nothing else until then. Defaults to off.
+    /// Modeled as a settings row (not an env var) per CLAUDE.md so an
+    /// operator can flip it at runtime via the Settings API without
     /// restarting the binary.
     #[serde(default)]
     pub require_mfa_for_admins: bool,
+
+    /// How long a console session lasts after sign-in, in hours. Applies to
+    /// sessions issued after a change; existing sessions keep the expiry
+    /// they were issued with. Defaults to 168 (7 days). Values outside
+    /// [`SESSION_LIFETIME_HOURS_MIN`]..=[`SESSION_LIFETIME_HOURS_MAX`] are
+    /// refused by the settings API and clamped on read
+    /// ([`AppSettings::effective_session_lifetime_hours`]).
+    #[serde(default = "default_session_lifetime_hours")]
+    pub session_lifetime_hours: u32,
 
     /// Share verified external-plugin installation counts with the official
     /// registry. Defaults to off; each plugin receives an unlinkable ID.
@@ -2589,6 +2598,42 @@ impl Default for MonitoringSettings {
 }
 
 const DEFAULT_LOCAL_DOMAIN: &str = "localho.st";
+/// Console session lifetime when none is configured: 7 days.
+pub const DEFAULT_SESSION_LIFETIME_HOURS: u32 = 168;
+/// Shortest configurable console session: one hour.
+pub const SESSION_LIFETIME_HOURS_MIN: u32 = 1;
+/// Longest configurable console session: 90 days.
+pub const SESSION_LIFETIME_HOURS_MAX: u32 = 90 * 24;
+
+fn default_session_lifetime_hours() -> u32 {
+    DEFAULT_SESSION_LIFETIME_HOURS
+}
+
+impl AppSettings {
+    /// [`AppSettings::session_lifetime_hours`] within its allowed range, so a
+    /// hand-edited row cannot issue sessions that never expire or expire at
+    /// once.
+    pub fn effective_session_lifetime_hours(&self) -> u32 {
+        self.session_lifetime_hours
+            .clamp(SESSION_LIFETIME_HOURS_MIN, SESSION_LIFETIME_HOURS_MAX)
+    }
+
+    /// Refuse a session lifetime outside its allowed range, naming it.
+    pub fn validate_session_lifetime(&self) -> Result<(), String> {
+        if (SESSION_LIFETIME_HOURS_MIN..=SESSION_LIFETIME_HOURS_MAX)
+            .contains(&self.session_lifetime_hours)
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "session_lifetime_hours must be between {SESSION_LIFETIME_HOURS_MIN} and \
+                 {SESSION_LIFETIME_HOURS_MAX}; got {}",
+                self.session_lifetime_hours
+            ))
+        }
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -2656,6 +2701,7 @@ impl Default for AppSettings {
             shield: ShieldSettings::default(),
             setup_complete: false,
             require_mfa_for_admins: false,
+            session_lifetime_hours: DEFAULT_SESSION_LIFETIME_HOURS,
             plugin_installation_reporting_enabled: false,
             anonymous_telemetry_enabled: None,
             self_update: None,
