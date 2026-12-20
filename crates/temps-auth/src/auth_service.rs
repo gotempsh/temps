@@ -1686,9 +1686,10 @@ async fn spend_mfa_challenge(
 /// Take a shared lock on the provider that issued a single sign-on
 /// challenge, before anything else in the transaction is locked. The
 /// challenge row is read without a lock just to learn its origin, which is
-/// set when the challenge is issued and never changes; a challenge that is
-/// missing, expired or not from single sign-on locks nothing here, and
-/// [`spend_challenge`] reports it as before.
+/// set when the challenge is issued and never changes. A missing challenge
+/// is reported here as [`MfaChallengeError::InvalidOrExpiredSession`], what
+/// [`spend_challenge`] would report; one that is not from single sign-on
+/// locks nothing, and [`spend_challenge`] still checks expiry and the rest.
 async fn lock_challenge_provider(
     transaction: &sea_orm::DatabaseTransaction,
     session_token: &str,
@@ -1705,7 +1706,8 @@ async fn lock_challenge_provider(
             user_id: None,
             source,
         })?
-        .and_then(|pending| pending.mfa_pending_origin);
+        .ok_or(MfaChallengeError::InvalidOrExpiredSession)?
+        .mfa_pending_origin;
     let Some(provider_id) = origin
         .as_deref()
         .and_then(|origin| origin.strip_prefix("oidc:"))
