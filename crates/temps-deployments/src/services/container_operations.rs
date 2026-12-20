@@ -404,6 +404,12 @@ impl ContainerOperations for RemoteContainerOperations {
     }
 }
 
+/// Shown when a worker refused the terminal but its body was not received
+/// with the handshake (the client keeps only the bytes read with the
+/// headers), so the reason cannot be named.
+const WORKER_TERMINAL_REFUSED: &str = "The worker refused to open this terminal (403). If its \
+     host policy denies container_exec, Settings → Nodes → Host policy shows which machines do.";
+
 /// The refusal of a worker's host policy (ADR-133) in a failed terminal
 /// handshake, as the sentence to show the operator.
 fn worker_host_policy_refusal(error: &tokio_tungstenite::tungstenite::Error) -> Option<String> {
@@ -417,7 +423,11 @@ fn worker_host_policy_refusal(error: &tokio_tungstenite::tungstenite::Error) -> 
     if response.status() != axum::http::StatusCode::FORBIDDEN {
         return None;
     }
-    let refused: Refused = serde_json::from_slice(response.body().as_deref()?).ok()?;
+    let body = match response.body().as_deref() {
+        Some(body) if !body.is_empty() => body,
+        _ => return Some(WORKER_TERMINAL_REFUSED.to_string()),
+    };
+    let refused: Refused = serde_json::from_slice(body).ok()?;
     refused
         .host_policy_denied
         .into_denied()
@@ -688,6 +698,20 @@ mod tests {
         assert!(reason.contains("container_exec"), "{reason}");
         assert_eq!(refusal(403, r#"{"success":false,"error":"no"}"#), None);
         assert_eq!(refusal(401, body), None);
+        // The body arrived after the headers and was not kept: the refusal
+        // is still shown, without a reason it cannot know.
+        assert_eq!(refusal(403, "").as_deref(), Some(WORKER_TERMINAL_REFUSED));
+        let without_body = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(403)
+            .body(None)
+            .unwrap();
+        assert_eq!(
+            worker_host_policy_refusal(&tokio_tungstenite::tungstenite::Error::Http(Box::new(
+                without_body
+            )))
+            .as_deref(),
+            Some(WORKER_TERMINAL_REFUSED)
+        );
     }
 
     fn local_operations(docker: bollard::Docker) -> LocalContainerOperations {
