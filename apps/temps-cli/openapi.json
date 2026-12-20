@@ -52202,7 +52202,8 @@
           "pending",
           "done",
           "absent",
-          "conflict"
+          "conflict",
+          "kept"
         ],
         "type": "string"
       },
@@ -96626,10 +96627,18 @@
               "null"
             ]
           },
+          "kept": {
+            "description": "Set when undo left the resource in place on purpose, with why and\nwhat the user can do about it; it was not removed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "label": {
             "type": "string"
           },
           "ok": {
+            "description": "The resource is settled: removed, put back, or kept on purpose.",
             "type": "boolean"
           },
           "resource": {
