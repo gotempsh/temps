@@ -529,7 +529,10 @@ mod tests {
             .collect();
         assert_eq!(
             always_on,
-            vec![NOTIFICATION_SETTINGS_RULE_KEY, NOTIFICATION_CHANNELS_RULE_KEY]
+            vec![
+                NOTIFICATION_SETTINGS_RULE_KEY,
+                NOTIFICATION_CHANNELS_RULE_KEY
+            ]
         );
     }
 

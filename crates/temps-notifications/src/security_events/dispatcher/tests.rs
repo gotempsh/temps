@@ -14,9 +14,8 @@ use temps_core::notifications::{
 use temps_core::retry::RetryConfig;
 use temps_core::security_events::{
     security_event_rule, security_operation, NOTIFICATION_CHANNELS_RULE_KEY,
-    NOTIFICATION_SETTINGS_OPERATION,
-    NOTIFICATION_SETTINGS_RULE_KEY, SECOND_FACTOR_SIGN_IN_OPERATION, SECURITY_EVENT_RULES,
-    SIGN_IN_OPERATION,
+    NOTIFICATION_SETTINGS_OPERATION, NOTIFICATION_SETTINGS_RULE_KEY,
+    SECOND_FACTOR_SIGN_IN_OPERATION, SECURITY_EVENT_RULES, SIGN_IN_OPERATION,
 };
 use temps_core::{AuditEventTap, AuditLogger, AuditOperation, AuditedEvent, AuditedNetwork};
 use temps_entities::security_notification_settings;
