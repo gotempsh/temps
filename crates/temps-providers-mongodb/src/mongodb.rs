@@ -628,7 +628,10 @@ impl MongodbService {
             })?;
 
         let mut host_config = bollard::models::HostConfig {
-            port_bindings: Some(crate::utils::local_port_binding("27017/tcp", &config.port)),
+            port_bindings: Some(crate::utils::local_port_binding(
+                MONGODB_CONTAINER_PORT,
+                &config.port,
+            )),
             mounts: Some(vec![bollard::models::Mount {
                 target: Some("/data/db".to_string()),
                 source: Some(volume_name),
@@ -1899,6 +1902,10 @@ impl MongodbService {
 /// Internal port used by MongoDB inside the container
 const MONGODB_INTERNAL_PORT: &str = "27017";
 
+/// The port MongoDB listens on inside its container; the host port the
+/// service is configured with is published to it.
+const MONGODB_CONTAINER_PORT: &str = "27017/tcp";
+
 /// Build the `MONGODB_URL` exposed to user containers.
 ///
 /// `authSource=admin` is always set because Temps provisions the connection
@@ -2886,15 +2893,24 @@ impl ExternalService for MongodbService {
                     Err(e) => return Err(e.into()),
                 }
                 *self.config.write().await = Some(config);
-            } else if let Some(drift) = crate::env_overrides::container_drift(
-                docker,
-                &container_name,
-                &config.env_overrides,
-            )
-            .await
-            {
+            } else if let Some(drift) = super::drift_reasons([
+                crate::env_overrides::container_drift(
+                    docker,
+                    &container_name,
+                    &config.env_overrides,
+                )
+                .await,
+                // An edited host port is applied the same way, so the service
+                // answers on the port it reports (#2454).
+                super::port_util::container_host_port_drift(
+                    docker,
+                    &container_name,
+                    &[(MONGODB_CONTAINER_PORT, &config.port)],
+                )
+                .await,
+            ]) {
                 info!(
-                    "MongoDB container {} has environment drift ({}); recreating it (data volume preserved)",
+                    "MongoDB container {} has configuration drift ({}); recreating it (data volume preserved)",
                     container_name, drift
                 );
                 let recreated = super::recreate_guard::recreate_preserving_data(
@@ -2904,7 +2920,7 @@ impl ExternalService for MongodbService {
                         service_name: &self.name,
                         container_name: &container_name,
                         replacement: self.replacement_storage(),
-                        operation: "applying its environment overrides",
+                        operation: "applying its current configuration",
                     },
                     || self.create_container_once(docker, &config, &limits),
                 )

@@ -113,22 +113,13 @@ pub(super) async fn register_plugins<R: PluginRegistrar>(
     Ok(())
 }
 
-/// Register the built-in plugins and return the names this profile skipped.
-///
-/// This function is the startup order: a plugin resolves services registered
-/// before it, so a row or statement must stay after what it depends on. To add
-/// a plugin that needs no startup inputs, add a row at the point its
-/// dependencies are met.
-async fn register_builtin_plugins<R: PluginRegistrar>(
+/// Configuration, the managed control plane, telemetry and the job queue:
+/// what every later plugin may require.
+fn register_foundation_plugins<R: PluginRegistrar>(
     plugin_manager: &mut R,
     config: &Arc<ServerConfig>,
-    db: &Arc<DbConnection>,
     queue: Arc<dyn temps_core::JobQueue>,
-    local_workloads: bool,
-    external_plugin_registry: temps_external_plugins::catalog::RegistryConfig,
-) -> anyhow::Result<Vec<&'static str>> {
-    let mut skipped_plugins: Vec<&'static str> = Vec::new();
-
+) {
     // Provides configuration services.
     plugin_manager.register_plugin(Box::new(ConfigPlugin::new(config.clone())));
 
@@ -154,6 +145,25 @@ async fn register_builtin_plugins<R: PluginRegistrar>(
 
     // Registers the pre-created job queue into the service context.
     plugin_manager.register_plugin(Box::new(QueuePlugin::new(queue)));
+}
+
+/// Register the built-in plugins and return the names this profile skipped.
+///
+/// This function is the startup order: a plugin resolves services registered
+/// before it, so a row or statement must stay after what it depends on. To add
+/// a plugin that needs no startup inputs, add a row at the point its
+/// dependencies are met.
+async fn register_builtin_plugins<R: PluginRegistrar>(
+    plugin_manager: &mut R,
+    config: &Arc<ServerConfig>,
+    db: &Arc<DbConnection>,
+    queue: Arc<dyn temps_core::JobQueue>,
+    local_workloads: bool,
+    external_plugin_registry: temps_external_plugins::catalog::RegistryConfig,
+) -> anyhow::Result<Vec<&'static str>> {
+    let mut skipped_plugins: Vec<&'static str> = Vec::new();
+
+    register_foundation_plugins(plugin_manager, config, queue);
 
     // Provides logging services (no dependencies).
     //
@@ -215,6 +225,9 @@ async fn register_builtin_plugins<R: PluginRegistrar>(
         // Must follow EmailPlugin: tracking uses the email schema/services for
         // recipient correlation and domain-scoped bounce suppression.
         || Box::new(temps_email_tracking::EmailTrackingPlugin::new()),
+        // Receiving through SES. Follows EmailPlugin for ProviderService and
+        // precedes WebhooksPlugin, which announces `email.received`.
+        || Box::new(temps_email_inbound::EmailInboundPlugin::new()),
         // Webhook delivery and management (depends on database and encryption).
         || Box::new(WebhooksPlugin::new()),
         // External service management (depends on database and encryption).
@@ -525,6 +538,7 @@ mod tests {
         "domains",
         "email",
         "email-tracking",
+        "email-inbound",
         "webhooks",
         "providers",
         "kv",

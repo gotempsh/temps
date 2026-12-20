@@ -561,6 +561,7 @@ pub async fn update_email_provider(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Provider not found"),
+        (status = 409, description = "A domain of this provider still receives mail; remove receiving for it first"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -582,12 +583,24 @@ pub async fn delete_email_provider(
         not_found().detail("Provider not found").build()
     })?;
 
-    state.provider_service.delete(id).await.map_err(|e| {
-        error!("Failed to delete email provider: {}", e);
-        internal_server_error()
-            .detail("Failed to delete provider")
-            .build()
-    })?;
+    state
+        .provider_service
+        .delete(id)
+        .await
+        .map_err(|e| match e {
+            crate::EmailError::ReceivingStillConfigured { .. } => {
+                temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
+                    .title("Receiving Still Configured")
+                    .detail(e.to_string())
+                    .build()
+            }
+            other => {
+                error!("Failed to delete email provider {id}: {other}");
+                internal_server_error()
+                    .detail("Failed to delete provider")
+                    .build()
+            }
+        })?;
 
     // Create audit log
     let audit = EmailProviderDeletedAudit {

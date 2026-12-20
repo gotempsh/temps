@@ -27,6 +27,16 @@ use super::traits::{
 };
 use crate::errors::EmailError;
 
+/// Ceiling on a whole SMTP session: connect, greeting, EHLO, STARTTLS, AUTH,
+/// MAIL/RCPT/DATA and the final reply.
+///
+/// lettre applies its own builder timeout to the TCP connect only — the SMTP
+/// banner is read in `AsyncSmtpConnection::connect_impl` with no deadline, so a
+/// relay that completes the handshake and then stays silent would otherwise
+/// stall the caller forever. This is the deadline that actually bounds the
+/// session; the builder timeout below only shortens the connect phase.
+pub(crate) const SMTP_OPERATION_TIMEOUT_SECONDS: u64 = 30;
+
 /// SMTP TLS mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, Default)]
 #[serde(rename_all = "lowercase")]
@@ -66,6 +76,10 @@ pub struct SmtpCredentials {
 pub struct SmtpProvider {
     transport: AsyncSmtpTransport<Tokio1Executor>,
     host: String,
+    /// `host:port`, kept so a timeout can name the endpoint it gave up on.
+    endpoint: String,
+    /// Deadline for one whole SMTP session (`SMTP_OPERATION_TIMEOUT_SECONDS`).
+    session_timeout: std::time::Duration,
 }
 
 impl SmtpProvider {
@@ -75,11 +89,13 @@ impl SmtpProvider {
         // Loosen TLS on loopback for local testing (mirrors temps-notifications).
         let is_loopback = host == "localhost" || host == "127.0.0.1" || host == "::1";
         let allow_invalid = credentials.accept_invalid_certs || is_loopback;
+        let session_timeout = std::time::Duration::from_secs(SMTP_OPERATION_TIMEOUT_SECONDS);
 
         let transport = match credentials.encryption {
             SmtpEncryption::None => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&host)
                 .port(credentials.port)
                 .credentials_opt(credentials)
+                .timeout(Some(session_timeout))
                 .build(),
             SmtpEncryption::Starttls => {
                 let tls = TlsParametersBuilder::new(host.clone())
@@ -96,6 +112,7 @@ impl SmtpProvider {
                     .port(credentials.port)
                     .tls(lettre::transport::smtp::client::Tls::Required(tls))
                     .credentials_opt(credentials)
+                    .timeout(Some(session_timeout))
                     .build()
             }
             SmtpEncryption::Tls => {
@@ -113,11 +130,18 @@ impl SmtpProvider {
                     .port(credentials.port)
                     .tls(lettre::transport::smtp::client::Tls::Wrapper(tls))
                     .credentials_opt(credentials)
+                    .timeout(Some(session_timeout))
                     .build()
             }
         };
 
-        Ok(Self { transport, host })
+        let endpoint = format!("{}:{}", host, credentials.port);
+        Ok(Self {
+            transport,
+            host,
+            endpoint,
+            session_timeout,
+        })
     }
 
     /// Host the provider is configured to relay through (used for logging).
@@ -344,7 +368,25 @@ impl EmailProvider for SmtpProvider {
             .map(|s| s.trim_matches(|c: char| c == '<' || c == '>').to_string())
             .unwrap_or_else(|| format!("smtp-{}", uuid::Uuid::new_v4()));
 
-        self.transport.send(message).await.map_err(|e| {
+        let session = tokio::time::timeout(self.session_timeout, self.transport.send(message))
+            .await
+            .map_err(|_elapsed| {
+                error!(
+                    endpoint = %self.endpoint,
+                    timeout_secs = self.session_timeout.as_secs(),
+                    "SMTP session exceeded its deadline; giving up and closing the connection"
+                );
+                EmailError::ProviderTimeout {
+                    provider: "smtp".to_string(),
+                    operation: format!(
+                        "sending a message through the SMTP relay {}; the relay accepted the \
+                         connection but did not reply in time, check the port and the TLS mode",
+                        self.endpoint
+                    ),
+                    timeout_secs: self.session_timeout.as_secs(),
+                }
+            })?;
+        session.map_err(|e| {
             error!("Failed to send email via SMTP: {}", e);
             classify_smtp_send_error(&e)
         })?;
@@ -573,5 +615,83 @@ mod tests {
             EmailError::Smtp(message) => assert!(message.contains("not allowed")),
             other => panic!("expected protected-header error, got {other:?}"),
         }
+    }
+
+    /// A relay that completes the TCP handshake and then never writes a
+    /// greeting must not stall the caller forever. lettre only applies its
+    /// builder timeout to the TCP connect, so the SMTP banner read in
+    /// `AsyncSmtpConnection::connect_impl` has no deadline of its own.
+    #[tokio::test]
+    async fn send_times_out_when_the_relay_never_sends_a_greeting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback listener");
+        let port = listener.local_addr().expect("local addr").port();
+
+        // Accept the connection and hold it open without ever writing.
+        let accepted = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            // Keep the socket alive for longer than the provider's budget.
+            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            drop(stream);
+        });
+
+        let mut provider = SmtpProvider::new(&SmtpCredentials {
+            host: "127.0.0.1".to_string(),
+            port,
+            username: None,
+            password: None,
+            encryption: SmtpEncryption::None,
+            accept_invalid_certs: true,
+        })
+        .expect("build the SMTP transport");
+        assert_eq!(
+            provider.session_timeout.as_secs(),
+            SMTP_OPERATION_TIMEOUT_SECONDS,
+            "a provider built from stored credentials must carry the session deadline"
+        );
+        // Shorten the deadline so the test does not wait the full production
+        // budget; the code path is the same.
+        provider.session_timeout = std::time::Duration::from_secs(1);
+
+        let request = SendEmailRequest {
+            from: "sender@example.com".to_string(),
+            from_name: None,
+            to: vec!["recipient@example.net".to_string()],
+            cc: None,
+            bcc: None,
+            reply_to: None,
+            subject: "subject".to_string(),
+            html: None,
+            text: Some("body".to_string()),
+            headers: None,
+        };
+
+        // Generous guard: the provider's own ceiling is far below this, so a
+        // provider that honours it returns long before the guard fires.
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            provider.send(&request),
+        )
+        .await
+        .expect("SmtpProvider::send must return on its own, not hang until the test guard fires");
+
+        match outcome {
+            Err(EmailError::ProviderTimeout {
+                provider: ref provider_name,
+                ref operation,
+                timeout_secs,
+            }) => {
+                assert_eq!(provider_name, "smtp");
+                assert_eq!(timeout_secs, 1);
+                assert!(
+                    operation.contains("127.0.0.1") && operation.contains(&port.to_string()),
+                    "the timeout must name the host and port it gave up on, got {operation:?}"
+                );
+            }
+            other => panic!("expected a typed SMTP timeout, got {other:?}"),
+        }
+
+        accepted.abort();
     }
 }

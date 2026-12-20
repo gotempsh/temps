@@ -150,7 +150,7 @@ impl LogIngestKeyService {
         page: u64,
         page_size: u64,
     ) -> Result<(Vec<Model>, u64), LogAggregatorError> {
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page(Some(page));
         let page_size = page_size.clamp(1, 100);
         let paginator = Entity::find()
             .filter(Column::ProjectId.eq(project_id))
@@ -184,6 +184,12 @@ impl LogIngestKeyService {
                 message: format!("A log ingest key needs a name of 1 to {MAX_NAME_LEN} characters"),
             });
         }
+        // Named by position and code point, never echoed raw.
+        temps_core::names::check_printable("name", &name).map_err(|error| {
+            LogAggregatorError::Validation {
+                message: error.to_string(),
+            }
+        })?;
         let default_service = match new.default_service.as_deref().map(str::trim) {
             None | Some("") => DEFAULT_INGEST_SERVICE.to_string(),
             Some(raw) => sanitize_service(raw).ok_or_else(|| LogAggregatorError::Validation {
@@ -566,7 +572,12 @@ mod tests {
         let service = LogIngestKeyService::new(Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
         ));
-        for (name, service_label) in [("", None), ("ok", Some("///"))] {
+        for (name, service_label) in [
+            ("", None),
+            ("ok", Some("///")),
+            ("edge\nproxy", None),
+            ("edge \u{202E}yxorp", None),
+        ] {
             let error = service
                 .create(
                     7,

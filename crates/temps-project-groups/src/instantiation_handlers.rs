@@ -193,7 +193,9 @@ impl From<InstantiationError> for Problem {
                 | TemplateEnvironmentError::MissingRequired { .. }
                 | TemplateEnvironmentError::UnsupportedGenerator { .. }
                 | TemplateEnvironmentError::AlreadyConfigured { .. }
-                | TemplateEnvironmentError::Unknown { .. } => {
+                | TemplateEnvironmentError::Unknown { .. }
+                | TemplateEnvironmentError::InvalidName { .. }
+                | TemplateEnvironmentError::SecretWithoutValue { .. } => {
                     instantiation_problem(StatusCode::BAD_REQUEST, "Invalid Variables", &error)
                 }
             },
@@ -910,7 +912,7 @@ pub async fn list_instantiations(
             .map(|model| state.engine.describe(model))
             .collect(),
         total,
-        page: page.max(1),
+        page: temps_core::pagination::clamp_page(Some(page)),
         per_page,
     }))
 }

@@ -14,6 +14,8 @@ import {
   parseResourceUpdate,
   parseReplicaCount,
   generateSecretRequest,
+  formatCronRunStatus,
+  formatCronRunDuration,
 } from './index.js'
 import { runWithApi } from '../../lib/mock-api.js'
 import { MAX_CPU_MILLICORES } from '../../lib/cpu.js'
@@ -631,5 +633,157 @@ describe('vars list --show-values', () => {
       ['API_URL', null],
       ['DB_PASSWORD', null],
     ])
+  })
+})
+
+// #2463: nothing could turn container exec on, so every exec and terminal
+// request was refused. `environments container-exec` reads and writes the
+// environment's `container_exec_enabled` setting.
+describe('environments container-exec', () => {
+  const environment = (enabled: boolean) => ({
+    id: 7, slug: 'production', name: 'Production',
+    deployment_config: { containerExecEnabled: enabled },
+  })
+
+  test('--enable sends container_exec_enabled: true to the settings endpoint', async () => {
+    const run = await runWithApi(registerEnvironmentsCommands,
+      ['environments', 'container-exec', 'production', '-p', 'app', '--enable', '--json'],
+      {
+        'GET /projects/by-slug/app': { id: 4, slug: 'app' },
+        'GET /projects/4/environments': [environment(false)],
+        'PUT /projects/4/environments/7/settings': environment(true),
+      })
+    expect(run.error).toBeUndefined()
+    expect(run.exitCode).toBe(0)
+    const sent = run.bodies.find(b => b.request === 'PUT /projects/4/environments/7/settings')
+    expect(sent?.body).toEqual({ container_exec_enabled: true })
+    expect(JSON.parse(run.stdout)).toEqual({ environment: 'production', container_exec_enabled: true })
+  })
+
+  test('--disable sends container_exec_enabled: false', async () => {
+    const run = await runWithApi(registerEnvironmentsCommands,
+      ['environments', 'container-exec', 'production', '-p', 'app', '--disable', '--json'],
+      {
+        'GET /projects/by-slug/app': { id: 4, slug: 'app' },
+        'GET /projects/4/environments': [environment(true)],
+        'PUT /projects/4/environments/7/settings': environment(false),
+      })
+    expect(run.exitCode).toBe(0)
+    const sent = run.bodies.find(b => b.request === 'PUT /projects/4/environments/7/settings')
+    expect(sent?.body).toEqual({ container_exec_enabled: false })
+  })
+
+  // The server takes both permissions whenever the field is sent, turning it
+  // off included, so --disable documents them as --enable does.
+  test('--enable and --disable both name the permissions they need', () => {
+    const program = new Command()
+    registerEnvironmentsCommands(program)
+    const command = program.commands
+      .find(c => c.name() === 'environments')
+      ?.commands.find(c => c.name() === 'container-exec')
+    for (const flag of ['--enable', '--disable']) {
+      const description = command?.options.find(o => o.long === flag)?.description ?? ''
+      expect(description).toContain('environments:write')
+      expect(description).toContain('containers:exec')
+    }
+  })
+
+  test('a numeric --project is the project ID, not a slug to look up', async () => {
+    const run = await runWithApi(registerEnvironmentsCommands,
+      ['environments', 'container-exec', 'production', '--project', '4', '--enable', '--json'],
+      {
+        'GET /projects/4/environments': [environment(false)],
+        'PUT /projects/4/environments/7/settings': environment(true),
+      })
+    expect(run.error).toBeUndefined()
+    expect(run.exitCode).toBe(0)
+    expect(run.requests.some(r => r.startsWith('GET /projects/by-slug/'))).toBe(false)
+    const sent = run.bodies.find(b => b.request === 'PUT /projects/4/environments/7/settings')
+    expect(sent?.body).toEqual({ container_exec_enabled: true })
+  })
+
+  test('without a flag it only reads the setting', async () => {
+    const run = await runWithApi(registerEnvironmentsCommands,
+      ['environments', 'container-exec', 'production', '-p', 'app', '--json'],
+      {
+        'GET /projects/by-slug/app': { id: 4, slug: 'app' },
+        'GET /projects/4/environments': [environment(false)],
+      })
+    expect(run.exitCode).toBe(0)
+    expect(run.requests.some(r => r.startsWith('PUT '))).toBe(false)
+    expect(JSON.parse(run.stdout)).toEqual({ environment: 'production', container_exec_enabled: false })
+  })
+
+  test('a refusal from the server fails the command with its reason', async () => {
+    const run = await runWithApi(registerEnvironmentsCommands,
+      ['environments', 'container-exec', 'production', '-p', 'app', '--enable'],
+      {
+        'GET /projects/by-slug/app': { id: 4, slug: 'app' },
+        'GET /projects/4/environments': [environment(false)],
+        'PUT /projects/4/environments/7/settings': new Response(
+          JSON.stringify({ title: 'Insufficient Permissions', detail: 'containers:exec is required', status: 403 }),
+          { status: 403, headers: { 'content-type': 'application/problem+json' } }
+        ),
+      })
+    expect(run.error?.message).toContain('containers:exec')
+  })
+
+  test('--enable and --disable together are refused before any request', async () => {
+    const run = await runWithApi(registerEnvironmentsCommands,
+      ['environments', 'container-exec', 'production', '-p', 'app', '--enable', '--disable'],
+      {})
+    expect(run.requests).toEqual([])
+    expect(`${run.stdout}\n${run.stderr}`).toContain('Pass only one of --enable or --disable')
+  })
+})
+
+describe('cron execution history', () => {
+  test('a call still waiting for its answer shows running, not status 0 and 0ms', () => {
+    const running = { state: 'running', status_code: 0, response_time_ms: 0 } as const
+    expect(formatCronRunStatus(running)).toBe('running')
+    expect(formatCronRunDuration(running)).toBe('-')
+  })
+
+  test('an answered call shows its status code and duration', () => {
+    const answered = { state: 'failed', status_code: 503, response_time_ms: 42 } as const
+    expect(formatCronRunStatus(answered)).toBe('503')
+    expect(formatCronRunDuration(answered)).toBe('42ms')
+    expect(formatCronRunStatus({ state: 'succeeded', status_code: 204, response_time_ms: 7 })).toBe('204')
+  })
+
+  test('a skipped occurrence and a call that never got an answer show their state', () => {
+    const skipped = { state: 'skipped', status_code: 0, response_time_ms: 0 } as const
+    expect(formatCronRunStatus(skipped)).toBe('skipped')
+    expect(formatCronRunDuration(skipped)).toBe('-')
+    expect(formatCronRunStatus({ state: 'failed', status_code: 0, response_time_ms: 0 })).toBe('failed')
+  })
+})
+
+// #2538: a numeric --project is the project ID for every environments
+// subcommand, as the help text says, not a slug lookup for "4".
+describe('numeric --project on environments subcommands', () => {
+  const environment = { id: 7, slug: 'production', name: 'Production', deployment_config: {} }
+  const routes = {
+    'GET /projects/4/environments': [environment],
+    'GET /projects/4/env-vars': [],
+    'POST /projects/4/environments': environment,
+    'DELETE /projects/4/environments/7': {},
+    'GET /projects/4/environments/7/crons': [],
+  }
+
+  test.each([
+    ['list', ['environments', 'list', '--project', '4', '--json']],
+    ['create', ['environments', 'create', '--project', '4', '--name', 'staging', '--branch', 'staging']],
+    ['vars list', ['environments', 'vars', '--project', '4', 'list', '--json']],
+    ['vars export', ['environments', 'vars', '--project', '4', 'export']],
+    ['resources', ['environments', 'resources', 'production', '--project', '4']],
+    ['timeouts', ['environments', 'timeouts', 'production', '--project', '4']],
+    ['force-https', ['environments', 'force-https', 'production', '--project', '4']],
+    ['scale', ['environments', 'scale', '--project', '4', '--json']],
+    ['crons list', ['environments', 'crons', '--project', '4', '-e', 'production', 'list', '--json']],
+  ])('%s resolves --project 4 without a slug lookup', async (_name, argv) => {
+    const run = await runWithApi(registerEnvironmentsCommands, argv, routes)
+    expect(run.requests.some(r => r.startsWith('GET /projects/by-slug/'))).toBe(false)
+    expect(run.requests.some(r => r.startsWith('GET /projects/4/') || r.startsWith('POST /projects/4/'))).toBe(true)
   })
 })

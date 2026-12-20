@@ -930,7 +930,8 @@ pub async fn list_error_groups(
     permission_guard!(auth, ErrorTrackingRead);
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
-    let page = query.page;
+    // The page the service serves, so the response reports that one.
+    let page = temps_core::pagination::clamp_page(Some(query.page));
     let page_size = query.page_size.clamp(1, 100);
     let refine = crate::services::types::GroupListRefinement {
         assignee: query
@@ -1137,7 +1138,7 @@ pub async fn list_error_events(
     permission_guard!(auth, ErrorTrackingRead);
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
-    let page = query.page.max(1);
+    let page = temps_core::pagination::clamp_page(Some(query.page));
     let page_size = query.page_size.clamp(1, 100);
 
     let (events, total_count) = state

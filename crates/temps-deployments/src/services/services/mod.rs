@@ -97,7 +97,7 @@ pub use domains::ComposePublicUrlContext;
 pub use error::DeploymentError;
 pub use failover_recovery::RecoveryPlacement;
 pub use failover_return::{CapacityRestore, ReturnedReplica};
-pub use queries::RepoReference;
+pub use queries::{is_uploaded_source, RepoReference, SourceUploadRequestMatch};
 pub use redeploy::{RedeploySource, MAX_REDEPLOY_PLAN_BATCH};
 pub(crate) use route_confirm::wait_for_separate_proxies;
 pub use route_confirm::{PROXY_ROUTE_APPLY_TIMEOUT, ROUTE_REMOVAL_CONFIRM_TIMEOUT};
@@ -141,6 +141,7 @@ pub(crate) async fn insert_deployment_with_generation_lock(
 }
 
 struct PipelineTriggerOptions {
+    caller: temps_core::docker_socket_grant::DeployCaller,
     branch: Option<String>,
     tag: Option<String>,
     commit: Option<String>,

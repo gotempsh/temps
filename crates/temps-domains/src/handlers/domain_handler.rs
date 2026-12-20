@@ -910,7 +910,8 @@ async fn get_domain_by_host(
     post,
     path = "/domains/{domain}/provision",
     responses(
-        (status = 200, description = "Certificate provisioning initiated", body = ProvisionResponse),
+        (status = 200, description = "Certificate provisioned (`type: complete`), or provisioning failed (`type: error`)", body = ProvisionResponse),
+        (status = 202, description = "HTTP-01 challenge started and waiting for validation (`type: pending`). Finalize the domain's order to validate it and issue the certificate", body = ProvisionResponse),
         (status = 400, description = "Bad request - account email or challenge is invalid"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Domain permission denied or a user account is required"),
@@ -1083,12 +1084,31 @@ async fn provision_domain(
         auth.user_id()
     );
 
+    // The order goes through `DomainService`, which stores it in
+    // `acme_orders` as a renewal's is: finalizing it (`POST
+    // /domains/{id}/order/finalize`, the console's "Verify & finalize") reads
+    // that row. `TlsService::provision_certificate` kept the challenge alone,
+    // which nothing could finish.
     let result = match app_state
-        .tls_service
-        .provision_certificate(&domain, user_email)
+        .domain_service
+        .request_challenge(&domain, user_email)
         .await
     {
-        Ok(certificate) => {
+        // Issued at once (the CA still held a valid authorization).
+        Ok(challenge) if challenge.status == "completed" => {
+            let issued = app_state
+                .domain_service
+                .get_domain(&domain)
+                .await?
+                .ok_or_else(|| {
+                    ErrorBuilder::new(StatusCode::NOT_FOUND)
+                        .title("Domain not found")
+                        .detail(format!(
+                            "Domain {} was removed while its certificate was issued",
+                            domain
+                        ))
+                        .build()
+                })?;
             info!("Certificate successfully provisioned for {}", domain);
             app_state.telemetry.report(
                 temps_core::telemetry::TelemetryEvent::new(
@@ -1097,52 +1117,50 @@ async fn provision_domain(
                 .with("success", true)
                 .with(
                     "verification_method",
-                    crate::domain_service::verification_method_label(
-                        &certificate.verification_method,
-                    ),
+                    crate::domain_service::verification_method_label(&issued.verification_method),
                 )
-                .with("is_wildcard", certificate.is_wildcard),
+                .with("is_wildcard", issued.is_wildcard),
             );
             Ok((
                 StatusCode::OK,
-                Json(ProvisionResponse::Complete(DomainResponse::from(
-                    certificate,
-                ))),
+                Json(ProvisionResponse::Complete(DomainResponse::from(issued))),
             ))
         }
-        Err(TlsError::Provider(crate::tls::ProviderError::ChallengeFailed(msg))) => {
+        // The challenge is started and the CA has yet to validate it: the
+        // normal answer to a first call. The proxy serves an HTTP-01 token,
+        // so there is nothing to add to DNS; an order that went out as DNS-01
+        // (its settings changed meanwhile) lists its TXT records.
+        Ok(challenge) => {
             info!(
-                "HTTP challenge requires manual intervention for {}: {}",
-                domain, msg
+                "{} challenge pending for {}; finalize its order once the CA can reach it",
+                challenge.challenge_type, domain
             );
-
-            let challenge_response = DomainChallengeResponse {
-                domain: domain.clone(),
-                txt_records: vec![TxtRecord {
-                    name: format!("_acme-challenge.{}", domain),
-                    value: "HTTP challenge - see domain validation instructions".to_string(),
-                }],
-                status: "pending_http".to_string(),
+            let status = if challenge.challenge_type == "http-01" {
+                "challenge_requested".to_string()
+            } else {
+                challenge.status
             };
-
+            let challenge_response = DomainChallengeResponse {
+                domain: challenge.domain,
+                txt_records: challenge
+                    .txt_records
+                    .into_iter()
+                    .map(|record| TxtRecord {
+                        name: record.name,
+                        value: record.value,
+                    })
+                    .collect(),
+                status,
+            };
             Ok((
                 StatusCode::ACCEPTED,
                 Json(ProvisionResponse::Pending(challenge_response)),
             ))
         }
+        // `DomainService` recorded the failure on the domain and reported
+        // its `ssl_certificate_failed` event.
         Err(e) => {
             error!("Failed to provision certificate for {}: {}", domain, e);
-            // DNS-01 failures are reported by DomainService; this HTTP-01 path
-            // goes through TlsService directly, so report it here.
-            app_state.telemetry.report(
-                temps_core::telemetry::TelemetryEvent::new(
-                    temps_core::telemetry::TelemetryEventKind::SslCertificateFailed,
-                )
-                .with("stage", "provision")
-                .with("verification_method", "http-01")
-                .with("is_wildcard", domain.starts_with("*."))
-                .with_failure_from_message(&e.to_string()),
-            );
             Ok((
                 StatusCode::OK,
                 Json(ProvisionResponse::Error(DomainError {
@@ -1790,7 +1808,7 @@ pub struct ListDomainsParams {
 
 impl ListDomainsParams {
     pub fn normalize(&self) -> (u64, u64) {
-        let page = self.page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(self.page);
         let page_size = self.page_size.unwrap_or(20).clamp(1, 100);
         (page, page_size)
     }
@@ -2096,7 +2114,7 @@ pub struct ListRenewalAttemptsParams {
 
 impl ListRenewalAttemptsParams {
     pub fn normalize(&self) -> (u64, u64) {
-        let page = self.page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(self.page);
         let page_size = self.page_size.unwrap_or(20).clamp(1, 100);
         (page, page_size)
     }
@@ -3831,7 +3849,7 @@ pub struct ListOnDemandCertsParams {
 
 impl ListOnDemandCertsParams {
     pub fn normalize(&self) -> (u64, u64) {
-        let page = self.page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(self.page);
         let page_size = self.page_size.unwrap_or(20).clamp(1, 100);
         (page, page_size)
     }

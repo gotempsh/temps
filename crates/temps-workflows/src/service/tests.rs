@@ -441,3 +441,11 @@ async fn cancelling_a_parent_cancels_its_child_and_cancelling_a_child_wakes_its_
     let parent = h.run(parent.id).await;
     assert_eq!(parent.status, "completed");
 }
+
+#[test]
+fn page_bounds_clamps_a_huge_page_so_its_offset_still_binds() {
+    let (page, page_size) = page_bounds(Some(i64::MAX as u64), Some(u64::MAX));
+    assert_eq!(page, temps_core::config::MAX_PAGE);
+    assert_eq!(page_size, MAX_PAGE_SIZE);
+    assert!(i64::try_from((page - 1) * page_size).is_ok());
+}

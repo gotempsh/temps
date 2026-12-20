@@ -6,9 +6,10 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import * as tty from 'node:tty'
 import { requireAuth } from '../../config/store.js'
-import { requireProjectSlug } from '../../config/resolve-project.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { applyEnvVariables, envImportRequests } from '../../lib/env-var-import.js'
 import { parseEnvFile } from '../../lib/env-file.js'
+import { resolveProjectFlag } from '../../lib/project-id.js'
 import {
   getEnvironments,
   createEnvironment,
@@ -19,7 +20,6 @@ import {
   updateEnvironmentVariable,
   updateEnvironmentSettings,
   getEnvironmentVariableValue,
-  getProjectBySlug,
   getEnvironmentCrons,
   getCronById,
   getCronExecutions,
@@ -205,6 +205,16 @@ export function registerEnvironmentsCommands(program: Command): void {
     .option('--json', 'Output in JSON format')
     .action(forceHttpsCmd)
 
+  // Container exec (terminal) subcommand
+  environments
+    .command('container-exec <environment>')
+    .description('View, allow or refuse running commands and terminals in an environment\'s containers')
+    .option('-p, --project <project>', 'Project slug or ID')
+    .option('--enable', 'Allow the container exec and terminal API (needs environments:write and containers:exec)')
+    .option('--disable', 'Refuse exec and terminal sessions in this environment, the default (needs environments:write and containers:exec)')
+    .option('--json', 'Output in JSON format')
+    .action(containerExecCmd)
+
   // Scale subcommand
   environments
     .command('scale')
@@ -261,30 +271,15 @@ export function registerEnvironmentsCommands(program: Command): void {
     })
 }
 
-async function getProjectId(projectSlug: string): Promise<number> {
-  const { data, error } = await getProjectBySlug({
-    client,
-    path: { slug: projectSlug },
-  })
-  if (error || !data) {
-    throw new Error(`Project "${projectSlug}" not found`)
-  }
-  return data.id
-}
-
 async function listEnvironments(options: { project?: string; json?: boolean }): Promise<void> {
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(options.project)
+  const resolved = await resolveProjectFlag(options.project)
   const project = resolved.slug
 
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(project)} (from ${resolved.source})`)
-  }
-
   const environments = await withSpinner('Fetching environments...', async () => {
-    const projectId = await getProjectId(project)
+    const projectId = resolved.id
     const { data, error } = await getEnvironments({
       client,
       path: { project_id: projectId },
@@ -319,10 +314,7 @@ async function createEnvironmentCmd(
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(options.project)
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(resolved.slug)} (from ${resolved.source})`)
-  }
+  const resolved = await resolveProjectFlag(options.project)
 
   const name = options.name ?? await promptText({
     message: 'Environment name',
@@ -336,7 +328,7 @@ async function createEnvironmentCmd(
   })
 
   const environment = await withSpinner('Creating environment...', async () => {
-    const projectId = await getProjectId(resolved.slug)
+    const projectId = resolved.id
     const { data, error } = await createEnvironment({
       client,
       path: { project_id: projectId },
@@ -364,10 +356,7 @@ async function deleteEnvironmentCmd(
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(options.project)
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(resolved.slug)} (from ${resolved.source})`)
-  }
+  const resolved = await resolveProjectFlag(options.project)
 
   if (environment === 'production') {
     failure('Cannot delete production environment')
@@ -386,7 +375,7 @@ async function deleteEnvironmentCmd(
   }
 
   await withSpinner('Deleting environment...', async () => {
-    const projectId = await getProjectId(resolved.slug)
+    const projectId = resolved.id
     const { error } = await deleteEnvironment({
       client,
       path: { project_id: projectId, env_id: environment as unknown as number },
@@ -406,14 +395,11 @@ async function listEnvVars(
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(projectFlag)
+  const resolved = await resolveProjectFlag(projectFlag)
   const project = resolved.slug
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(project)} (from ${resolved.source})`)
-  }
 
   const [projectId, vars, environments] = await withSpinner('Fetching environment variables...', async () => {
-    const projectId = await getProjectId(project)
+    const projectId = resolved.id
 
     const [varsResult, envsResult] = await Promise.all([
       getEnvironmentVariables({
@@ -562,15 +548,12 @@ async function getEnvVar(
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(projectFlag)
+  const resolved = await resolveProjectFlag(projectFlag)
   const project = resolved.slug
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(project)} (from ${resolved.source})`)
-  }
 
   let projectId!: number
   const [vars, environments] = await withSpinner(`Fetching ${key}...`, async () => {
-    projectId = await getProjectId(project)
+    projectId = resolved.id
 
     const [varsResult, envsResult] = await Promise.all([
       getEnvironmentVariables({
@@ -738,15 +721,12 @@ async function setEnvVar(
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(projectFlag)
+  const resolved = await resolveProjectFlag(projectFlag)
   const project = resolved.slug
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(project)} (from ${resolved.source})`)
-  }
 
   // Get environments first
   const [existingVars, envs] = await withSpinner('Fetching environments...', async () => {
-    const projectId = await getProjectId(project)
+    const projectId = resolved.id
 
     const [varsResult, envsResult] = await Promise.all([
       getEnvironmentVariables({
@@ -817,7 +797,7 @@ async function setEnvVar(
     }
   }
 
-  const projectId = await getProjectId(project)
+  const projectId = resolved.id
   const includeInPreview = resolvePreviewInclusion(options.preview, options.update, existingVar?.include_in_preview)
 
   let saved: EnvironmentVariableResponse | undefined
@@ -918,9 +898,10 @@ async function deleteEnvVar(
   await requireAuth()
   await setupClient()
 
-  const [vars, environments] = await withSpinner('Fetching variables...', async () => {
-    const projectId = await getProjectId(project)
+  const resolved = await resolveProjectFlag(project)
+  const projectId = resolved.id
 
+  const [vars, environments] = await withSpinner('Fetching variables...', async () => {
     const [varsResult, envsResult] = await Promise.all([
       getEnvironmentVariables({
         client,
@@ -1001,8 +982,6 @@ async function deleteEnvVar(
     }
   }
 
-  const projectId = await getProjectId(project)
-
   await withSpinner(`Deleting ${key}...`, async () => {
     const { error } = await deleteEnvironmentVariable({
       client,
@@ -1021,6 +1000,9 @@ async function importEnvVars(
 ): Promise<void> {
   await requireAuth()
   await setupClient()
+
+  const resolved = await resolveProjectFlag(project)
+  const projectId = resolved.id
 
   // Default to .env in current directory
   const filePath = file ?? '.env'
@@ -1045,8 +1027,6 @@ async function importEnvVars(
 
   // Get environments
   const [existingVars, envs] = await withSpinner('Fetching environments...', async () => {
-    const projectId = await getProjectId(project)
-
     const [varsResult, envsResult] = await Promise.all([
       getEnvironmentVariables({
         client,
@@ -1097,56 +1077,24 @@ async function importEnvVars(
     })
     environmentIds = selected
   }
-
-  const projectId = await getProjectId(project)
-  let created = 0
-  let updated = 0
-  let skipped = 0
-  let failed = 0
-
-  for (const [key, value] of Object.entries(variables)) {
-    const existing = existingVars.find(v => v.key === key)
-
-    if (existing) {
-      if (options.overwrite) {
-        try {
-          await updateEnvironmentVariable({
-            client,
-            path: { project_id: projectId, var_id: existing.id },
-            body: {
-              key,
-              value,
-              environment_ids: environmentIds,
-              include_in_preview: true,
-            },
-          })
-          updated++
-        } catch (e) {
-          failure(`Failed to update ${key}: ${getErrorMessage(e)}`)
-          failed++
-        }
-      } else {
-        skipped++
-      }
-    } else {
-      try {
-        await createEnvironmentVariable({
-          client,
-          path: { project_id: projectId },
-          body: {
-            key,
-            value,
-            environment_ids: environmentIds,
-            include_in_preview: true,
-          },
-        })
-        created++
-      } catch (e) {
-        failure(`Failed to create ${key}: ${getErrorMessage(e)}`)
-        failed++
-      }
-    }
+  if (environmentIds.length === 0) {
+    // Nothing selected would make every variable project-wide, inherited
+    // by every non-preview environment.
+    errorOutput('No environment selected. Select at least one environment to import into.')
+    return
   }
+
+  const { created, updated, skipped, failed } = await applyEnvVariables(
+    variables,
+    existingVars,
+    Boolean(options.overwrite),
+    envs.filter(environment => environmentIds.includes(environment.id)),
+    envImportRequests(projectId, {
+      create: request => createEnvironmentVariable({ client, ...request }),
+      update: request => updateEnvironmentVariable({ client, ...request }),
+    }),
+    failure,
+  )
 
   newline()
   const summary = `${created} created, ${updated} updated, ${skipped} skipped`
@@ -1202,9 +1150,9 @@ async function exportEnvVars(
   await requireAuth()
   await setupClient()
 
-  const [projectId, vars, environments] = await withSpinner('Fetching environment variables...', async () => {
-    const projectId = await getProjectId(project)
+  const projectId = (await resolveProjectFlag(project)).id
 
+  const [vars, environments] = await withSpinner('Fetching environment variables...', async () => {
     const [varsResult, envsResult] = await Promise.all([
       getEnvironmentVariables({
         client,
@@ -1219,7 +1167,7 @@ async function exportEnvVars(
     if (varsResult.error) throw new Error(getErrorMessage(varsResult.error))
     if (envsResult.error) throw new Error(getErrorMessage(envsResult.error))
 
-    return [projectId, varsResult.data ?? [], envsResult.data ?? []] as const
+    return [varsResult.data ?? [], envsResult.data ?? []] as const
   })
 
   let filteredVars = vars
@@ -1400,8 +1348,8 @@ async function resourcesCmd(environment: string, options: ResourcesOptions): Pro
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(options.project)
-  const projectId = await getProjectId(resolved.slug)
+  const resolved = await resolveProjectFlag(options.project)
+  const projectId = resolved.id
 
   // Find environment by slug
   const envs = await withSpinner('Fetching environments...', async () => {
@@ -1549,8 +1497,8 @@ async function timeoutsCmd(environment: string, options: TimeoutsOptions): Promi
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(options.project)
-  const projectId = await getProjectId(resolved.slug)
+  const resolved = await resolveProjectFlag(options.project)
+  const projectId = resolved.id
 
   const envs = await withSpinner('Fetching environments...', async () => {
     const { data, error } = await getEnvironments({
@@ -1707,13 +1655,9 @@ async function forceHttpsCmd(environment: string, options: ForceHttpsOptions): P
     return
   }
 
-  const resolved = await requireProjectSlug(options.project)
+  const resolved = await resolveProjectFlag(options.project)
 
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(resolved.slug)} (from ${resolved.source})`)
-  }
-
-  const projectId = await getProjectId(resolved.slug)
+  const projectId = resolved.id
 
   const envs = await withSpinner('Fetching environments...', async () => {
     const { data, error } = await getEnvironments({
@@ -1791,6 +1735,96 @@ async function forceHttpsCmd(environment: string, options: ForceHttpsOptions): P
   newline()
 }
 
+// ============ Container Exec Command ============
+
+interface ContainerExecOptions {
+  project?: string
+  enable?: boolean
+  disable?: boolean
+  json?: boolean
+}
+
+export function describeContainerExec(enabled: boolean | null | undefined): string {
+  return enabled === true
+    ? colors.warning('allowed (exec and terminal sessions open a shell in the containers)')
+    : colors.muted('refused')
+}
+
+async function containerExecCmd(environment: string, options: ContainerExecOptions): Promise<void> {
+  if (options.enable && options.disable) {
+    errorOutput('Pass only one of --enable or --disable')
+    return
+  }
+
+  await requireAuth()
+  await setupClient()
+
+  // `--project 4` is the project with ID 4, not a slug lookup for "4".
+  const resolved = await resolveProjectFlag(options.project)
+  const projectId = resolved.id
+
+  const envs = await withSpinner('Fetching environments...', async () => {
+    const { data, error } = await getEnvironments({
+      client,
+      path: { project_id: projectId },
+    })
+    if (error) throw new Error(getErrorMessage(error))
+    return data ?? []
+  })
+
+  const targetEnv = envs.find(
+    e => e.slug === environment || e.name.toLowerCase() === environment.toLowerCase()
+  )
+  if (!targetEnv) {
+    errorOutput(`Environment "${environment}" not found`)
+    info(`Available environments: ${envs.map(e => e.slug).join(', ')}`)
+    return
+  }
+
+  if (!options.enable && !options.disable) {
+    const enabled = targetEnv.deployment_config?.containerExecEnabled ?? false
+    if (options.json) {
+      json({ environment: targetEnv.slug, container_exec_enabled: enabled })
+      return
+    }
+    newline()
+    header(`${icons.folder} Container exec for ${resolved.slug}/${targetEnv.slug}`)
+    newline()
+    keyValue('Exec and terminal', describeContainerExec(enabled))
+    newline()
+    info('Set it with --enable or --disable')
+    newline()
+    return
+  }
+
+  const nextValue = options.enable === true
+  const updatedEnv = await withSpinner('Updating container exec...', async () => {
+    const { data, error } = await updateEnvironmentSettings({
+      client,
+      path: { project_id: projectId, env_id: targetEnv.id },
+      body: { container_exec_enabled: nextValue },
+    })
+    if (error) throw new Error(getErrorMessage(error))
+    return data
+  })
+  const enabled = updatedEnv?.deployment_config?.containerExecEnabled ?? nextValue
+
+  if (options.json) {
+    json({ environment: updatedEnv?.slug ?? targetEnv.slug, container_exec_enabled: enabled })
+    return
+  }
+
+  newline()
+  success(`Container exec ${enabled ? 'allowed' : 'refused'} for ${resolved.slug}/${targetEnv.slug}`)
+  newline()
+  keyValue('Exec and terminal', describeContainerExec(enabled))
+  if (enabled) {
+    newline()
+    info(`Containers of this environment now accept ${colors.muted('POST /api/projects/{id}/environments/{env}/containers/{container_id}/exec')} and the terminal WebSocket`)
+  }
+  newline()
+}
+
 // ============ Scale Command ============
 
 /** Validate a --replicas value. Zero is allowed (scale to nothing); negative
@@ -1837,14 +1871,10 @@ async function scaleCmd(
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(options.project)
-
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(resolved.slug)} (from ${resolved.source})`)
-  }
+  const resolved = await resolveProjectFlag(options.project)
 
   const environment = options.environment
-  const projectId = await getProjectId(resolved.slug)
+  const projectId = resolved.id
 
   // Find environment by slug
   const envs = await withSpinner('Fetching environments...', async () => {
@@ -1949,8 +1979,10 @@ async function listCrons(
   await requireAuth()
   await setupClient()
 
+  const resolved = await resolveProjectFlag(project)
+  const projectId = resolved.id
+
   const cronsList = await withSpinner('Fetching cron jobs...', async () => {
-    const projectId = await getProjectId(project)
     const envId = await resolveEnvironmentId(projectId, environment)
 
     const { data, error } = await getEnvironmentCrons({
@@ -1995,6 +2027,9 @@ async function showCron(
   await requireAuth()
   await setupClient()
 
+  const resolved = await resolveProjectFlag(project)
+  const projectId = resolved.id
+
   const cronId = parseInt(options.id, 10)
   if (isNaN(cronId)) {
     errorOutput('Cron job ID must be a number')
@@ -2002,7 +2037,6 @@ async function showCron(
   }
 
   const cron = await withSpinner('Fetching cron job...', async () => {
-    const projectId = await getProjectId(project)
     const envId = await resolveEnvironmentId(projectId, environment)
 
     const { data, error } = await getCronById({
@@ -2046,6 +2080,9 @@ async function listCronExecutions(
   await requireAuth()
   await setupClient()
 
+  const resolved = await resolveProjectFlag(project)
+  const projectId = resolved.id
+
   const cronId = parseInt(options.id, 10)
   if (isNaN(cronId)) {
     errorOutput('Cron job ID must be a number')
@@ -2056,7 +2093,6 @@ async function listCronExecutions(
   const perPage = options.perPage ? parseInt(options.perPage, 10) : undefined
 
   const executions = await withSpinner('Fetching cron executions...', async () => {
-    const projectId = await getProjectId(project)
     const envId = await resolveEnvironmentId(projectId, environment)
 
     const { data, error } = await getCronExecutions({
@@ -2086,8 +2122,11 @@ async function listCronExecutions(
     { header: 'ID', key: 'id', color: (v) => colors.muted(String(v)) },
     {
       header: 'Status',
-      accessor: (e) => String(e.status_code),
+      accessor: formatCronRunStatus,
       color: (v) => {
+        if (v === 'running') return colors.warning(v)
+        if (v === 'skipped') return colors.muted(v)
+        if (v === 'failed') return colors.error(v)
         const code = parseInt(v, 10)
         if (code >= 200 && code < 300) return colors.success(v)
         if (code >= 400) return colors.error(v)
@@ -2097,7 +2136,7 @@ async function listCronExecutions(
     { header: 'URL', key: 'url', color: (v) => colors.primary(v) },
     {
       header: 'Response Time',
-      accessor: (e) => `${e.response_time_ms}ms`,
+      accessor: formatCronRunDuration,
     },
     { header: 'Executed At', key: 'executed_at' },
     {
@@ -2109,6 +2148,26 @@ async function listCronExecutions(
 
   printTable(executions, columns, { style: 'minimal' })
   newline()
+}
+
+type CronRun = Pick<CronExecutionInfo, 'state' | 'status_code' | 'response_time_ms'>
+
+/**
+ * What the Status column says about one cron run. A call still waiting for its
+ * answer and a skipped occurrence have no status code (the API sends 0), so
+ * they show their state instead; a run that failed without an answer shows
+ * `failed` rather than a status of 0.
+ */
+export function formatCronRunStatus(e: CronRun): string {
+  if (e.state === 'running' || e.state === 'skipped') return e.state
+  if (e.status_code > 0) return String(e.status_code)
+  return e.state
+}
+
+/** How long the run took, or `-` while it has no answer yet or was never made. */
+export function formatCronRunDuration(e: CronRun): string {
+  if (e.state === 'running' || e.state === 'skipped') return '-'
+  return `${e.response_time_ms}ms`
 }
 
 // Helper function to parse .env file content

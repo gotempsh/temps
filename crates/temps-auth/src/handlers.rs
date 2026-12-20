@@ -45,6 +45,8 @@ use crate::types::{
 };
 use temps_core::problemdetails::{new as problem_new, Problem};
 
+mod user_problem;
+
 const MAX_LOGIN_EMAIL_BYTES: usize = 254;
 
 fn bounded_audit_identity(identity: &str) -> String {
@@ -1845,135 +1847,6 @@ pub async fn verify_email(
     }
 }
 
-impl From<UserServiceError> for Problem {
-    fn from(err: UserServiceError) -> Self {
-        match err {
-            UserServiceError::DatabaseConnection(msg) => {
-                error!("Database connection error: {}", msg);
-                problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Database connection error")
-                    .with_detail(msg)
-            }
-            UserServiceError::Database { reason } => problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Database error")
-                .with_detail(reason),
-            UserServiceError::NotFound(msg) => problem_new(StatusCode::NOT_FOUND)
-                .with_title("User not found")
-                .with_detail(msg),
-            UserServiceError::RoleNotFound(msg) => problem_new(StatusCode::NOT_FOUND)
-                .with_title("Role not found")
-                .with_detail(msg),
-            UserServiceError::Mfa(msg) => problem_new(StatusCode::BAD_REQUEST)
-                .with_title("MFA error")
-                .with_detail(msg),
-            UserServiceError::InvalidMfaCode => problem_new(StatusCode::BAD_REQUEST)
-                .with_title("Invalid MFA code")
-                .with_detail("The provided MFA code is invalid"),
-            UserServiceError::MfaNotSetup(user_id) => problem_new(StatusCode::BAD_REQUEST)
-                .with_title("MFA not setup")
-                .with_detail(format!("MFA is not setup for user {}", user_id)),
-            UserServiceError::MfaAlreadyEnabled(user_id) => problem_new(StatusCode::CONFLICT)
-                .with_title("MFA already enabled")
-                .with_detail(format!(
-                    "MFA is already enabled for user {}. Disable it with current MFA verification before setting it up again.",
-                    user_id
-                )),
-            UserServiceError::AlreadyDeleted(user_id) => problem_new(StatusCode::BAD_REQUEST)
-                .with_title("User already deleted")
-                .with_detail(format!("User {} is already deleted", user_id)),
-            UserServiceError::NotDeleted(user_id) => problem_new(StatusCode::BAD_REQUEST)
-                .with_title("User not deleted")
-                .with_detail(format!("User {} is not deleted", user_id)),
-            UserServiceError::RoleAlreadyAssigned(role, user_id) => {
-                problem_new(StatusCode::BAD_REQUEST)
-                    .with_title("Role already assigned")
-                    .with_detail(format!(
-                        "Role {} is already assigned to user {}",
-                        role, user_id
-                    ))
-            }
-            UserServiceError::RoleNotAssigned(role, user_id) => {
-                problem_new(StatusCode::BAD_REQUEST)
-                    .with_title("Role not assigned")
-                    .with_detail(format!("Role {} is not assigned to user {}", role, user_id))
-            }
-            UserServiceError::Validation(msg) => problem_new(StatusCode::BAD_REQUEST)
-                .with_title("Validation error")
-                .with_detail(msg),
-            UserServiceError::EmailTaken { .. } => problem_new(StatusCode::CONFLICT)
-                .with_title("Email already in use")
-                .with_detail(err.to_string()),
-            UserServiceError::Encryption(msg) => {
-                error!("Encryption error: {}", msg);
-                problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Internal Error")
-                    .with_detail("An unexpected error occurred. Please try again.")
-            }
-            UserServiceError::Io(e) => {
-                error!("IO error: {}", e);
-                problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Internal Error")
-                    .with_detail("An unexpected error occurred. Please try again.")
-            }
-            UserServiceError::Serialization(e) => {
-                error!("Serialization error: {}", e);
-                problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Internal Error")
-                    .with_detail("An unexpected error occurred. Please try again.")
-            }
-            UserServiceError::Internal(msg) => {
-                error!("Internal error: {}", msg);
-                problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Internal Error")
-                    .with_detail("An unexpected error occurred. Please try again.")
-            }
-            UserServiceError::CurrentPasswordRequired { .. } => {
-                problem_new(StatusCode::BAD_REQUEST)
-                    .with_title("Current Password Required")
-                    .with_detail("Provide your current password to enroll MFA.")
-            }
-            UserServiceError::InvalidCurrentPassword { .. } => {
-                problem_new(StatusCode::UNAUTHORIZED)
-                    .with_title("Invalid Current Password")
-                    .with_detail("The current password you entered is incorrect.")
-            }
-            UserServiceError::MfaLocked {
-                retry_after_seconds,
-                ..
-            } => mfa_locked_problem(retry_after_seconds),
-            e @ UserServiceError::IngressGrantRevocation { .. } => {
-                let message = e.to_string();
-                error!("{}", message);
-                problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Access Revocation Failed")
-                    .with_detail(message)
-            }
-            UserServiceError::PasswordResetOnDeletedUser { user_id } => {
-                problem_new(StatusCode::CONFLICT)
-                    .with_title("User Deleted")
-                    .with_detail(format!(
-                        "User {} is deleted. Restore the user before resetting their password.",
-                        user_id
-                    ))
-            }
-            UserServiceError::MfaResetOnDeletedUser { user_id } => {
-                problem_new(StatusCode::CONFLICT)
-                    .with_title("User Deleted")
-                    .with_detail(format!(
-                        "User {} is deleted. Restore the user before resetting their MFA.",
-                        user_id
-                    ))
-            }
-            UserServiceError::MfaNotEnrolled { user_id } => problem_new(StatusCode::CONFLICT)
-                .with_title("MFA Not Enrolled")
-                .with_detail(format!(
-                    "User {} has no multi-factor authentication enrolled, so there is nothing to reset.",
-                    user_id
-                )),
-        }
-    }
-}
-
 #[derive(OpenApi)]
 #[openapi(
     paths(
@@ -2461,7 +2334,8 @@ async fn remove_role(
     responses(
         (status = 200, description = "User updated successfully", body = RouteUserWithRoles),
         (status = 401, description = "Unauthorized"),
-        (status = 400, description = "Invalid input"),
+        (status = 400, description = "Invalid input, including an email that is not a valid address"),
+        (status = 409, description = "Another account already uses that email address"),
         (status = 500, description = "Internal server error")
     ),
     security(
@@ -2520,7 +2394,8 @@ async fn update_self(
         target_user_id: auth.user_id(),
         username: updated_user.user.name.clone(),
         new_values: UpdatedFields {
-            email: update_req.email,
+            // The address as stored (validated and lowercased), not as typed.
+            email: update_req.email.map(|_| updated_user.user.email.clone()),
             name: update_req.name,
         },
     };
@@ -2544,7 +2419,8 @@ async fn update_self(
         (status = 404, description = "User not found"),
         (status = 403, description = "Forbidden - Non-admin attempt"),
         (status = 401, description = "Unauthorized"),
-        (status = 400, description = "Invalid input"),
+        (status = 400, description = "Invalid input, including an email that is not a valid address"),
+        (status = 409, description = "Another account already uses that email address"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -2608,7 +2484,8 @@ async fn update_user(
         target_user_id: user_id,
         username: updated_user.user.name.clone(),
         new_values: UpdatedFields {
-            email: update_req.email,
+            // The address as stored (validated and lowercased), not as typed.
+            email: update_req.email.map(|_| updated_user.user.email.clone()),
             name: username,
         },
     };
@@ -2628,6 +2505,7 @@ async fn update_user(
         (status = 200, description = "User restored successfully", body = RouteUserWithRoles),
         (status = 404, description = "User not found"),
         (status = 400, description = "User is not deleted"),
+        (status = 409, description = "The user's original email now belongs to another account, or cannot be recovered"),
         (status = 403, description = "Forbidden - Non-admin attempt"),
         (status = 401, description = "Unauthorized"),
         (status = 500, description = "Internal server error")
@@ -4934,6 +4812,76 @@ mod tests {
             )
             .await;
             assert!(status.is_client_error(), "unknown field: {status}");
+        }
+
+        /// #2448 through the real routes: an email another account holds, in
+        /// any case, is a 409 Problem naming the address on both
+        /// `PATCH /users/{id}` and `PATCH /users/me`, and a malformed one is
+        /// a 400. Neither is the 500 "Database error" the unique-index
+        /// violation used to produce, and neither changes the stored rows.
+        #[tokio::test]
+        async fn an_email_update_answers_409_when_taken_and_400_when_invalid() {
+            use sea_orm::EntityTrait;
+            let Some(test_db) = test_db().await else {
+                return;
+            };
+            let db = test_db.db.clone();
+            let state = auth_state(db.clone());
+            let app = router(state.clone(), db.clone());
+            let admin =
+                insert_user(&db, &format!("admin-{}@example.com", uuid::Uuid::new_v4())).await;
+            make_admin(&state, &db, admin.id).await;
+            let admin_cookie = session_cookie(&state, admin.id).await;
+            let holder =
+                insert_user(&db, &format!("holder-{}@example.com", uuid::Uuid::new_v4())).await;
+            let target =
+                insert_user(&db, &format!("target-{}@example.com", uuid::Uuid::new_v4())).await;
+            let uri = format!("/users/{}", target.id);
+
+            for (path, email) in [
+                (uri.as_str(), holder.email.clone()),
+                (uri.as_str(), holder.email.to_uppercase()),
+                // The admin changing their own address.
+                ("/users/me", holder.email.clone()),
+            ] {
+                let (status, body) = send(
+                    &app,
+                    "PATCH",
+                    path,
+                    Some(("cookie", &admin_cookie)),
+                    Some(serde_json::json!({ "email": email })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CONFLICT, "{path} {email}: {body}");
+                assert_eq!(body["title"], "Email already in use", "{body}");
+                assert!(
+                    body["detail"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains(&holder.email),
+                    "the detail names the address: {body}"
+                );
+            }
+
+            let (status, body) = send(
+                &app,
+                "PATCH",
+                &uri,
+                Some(("cookie", &admin_cookie)),
+                Some(serde_json::json!({ "email": "not an email" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["title"], "Validation error", "{body}");
+
+            for (user, label) in [(&holder, "holder"), (&target, "target"), (&admin, "admin")] {
+                let stored = users::Entity::find_by_id(user.id)
+                    .one(db.as_ref())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored.email, user.email, "the {label}'s email is unchanged");
+            }
         }
 
         #[tokio::test]

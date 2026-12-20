@@ -56,6 +56,15 @@ impl GitProviderManager {
         // Get the provider service
         let provider_service = self.get_provider_service(connection.provider_id).await?;
 
+        // A generic Git host has no API to look a commit up. Say so before
+        // its credentials are checked: a public repository on one has none,
+        // and "no access token" would read as a failed lookup.
+        if matches!(provider_service.provider_type(), GitProviderType::Generic) {
+            return Err(GitProviderManagerError::ProviderError(
+                GitProviderError::NotImplemented,
+            ));
+        }
+
         // Get access token (with automatic refresh if needed)
         let access_token = self
             .validate_and_refresh_connection_token(connection_id)
@@ -104,6 +113,13 @@ impl GitProviderManager {
     /// Bitbucket (cloud or self-hosted) each answer with their own clone URL,
     /// so a caller that needs "where would a deployment clone this from"
     /// gets the same answer the deploy pipeline acts on.
+    ///
+    /// The answer is used only when the provider says it is `owner/name`
+    /// (its `full_name`, compared without case as providers resolve it). A
+    /// caller that authorizes the URL as that repository's also checks the
+    /// URL against the provider's repository root, which it has. An answer for
+    /// another one -- a renamed repository the provider redirected to, or a
+    /// self-hosted server's mistake -- is refused rather than cloned.
     pub async fn repository_clone_url(
         &self,
         connection_id: i32,
@@ -124,6 +140,18 @@ impl GitProviderManager {
                 name,
             )
             .await?;
+        let requested = format!("{owner}/{name}");
+        if !repository.full_name.eq_ignore_ascii_case(&requested) {
+            return Err(GitProviderManagerError::RepositoryOperation {
+                connection_id,
+                repository: requested,
+                operation: "confirm the repository",
+                reason: format!(
+                    "the provider answered with repository {}; update the project's repository if it was renamed or moved",
+                    repository.full_name
+                ),
+            });
+        }
         Ok(repository.clone_url)
     }
 
@@ -370,6 +398,57 @@ mod tests {
         manager
     }
 
+    /// A public repository on a generic Git host has no access token, and
+    /// the host no API to look a commit up: the lookup says it cannot be
+    /// done, not that the credentials are missing, so a named commit is
+    /// deployed as given rather than refused.
+    #[tokio::test]
+    async fn a_commit_lookup_on_a_generic_host_without_a_token_is_not_implemented() {
+        use crate::services::generic_provider::GenericProvider;
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        // Only the connection is read; no token is ever asked for.
+        let connection = connection_fixture(11, None);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[connection]])
+                .into_connection(),
+        );
+        let manager = GitProviderManager::new(
+            db.clone(),
+            Arc::new(
+                temps_core::EncryptionService::new(
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                )
+                .expect("test encryption key should be valid"),
+            ),
+            Arc::new(MockJobQueue) as Arc<dyn JobQueue>,
+            create_test_config_service(db),
+            Arc::new(temps_core::NoopAuditLogger),
+        );
+        let generic: Arc<dyn GitProviderService> = Arc::new(GenericProvider::new(
+            None,
+            AuthMethod::OAuth {
+                client_id: String::new(),
+                client_secret: String::new(),
+                redirect_uri: String::new(),
+            },
+        ));
+        manager.providers_cache.write().await.insert(7, generic);
+
+        let error = manager
+            .get_commit_info(11, "owner", "repository", "deadbeef")
+            .await
+            .expect_err("a generic host cannot look a commit up");
+        assert!(
+            matches!(
+                error,
+                GitProviderManagerError::ProviderError(GitProviderError::NotImplemented)
+            ),
+            "{error:?}"
+        );
+    }
+
     #[tokio::test]
     async fn repository_clone_url_is_the_url_the_provider_reports() {
         let mut server = mockito::Server::new_async().await;
@@ -415,6 +494,68 @@ mod tests {
             clone_url,
             "https://git.example.test/example-owner/example-repository.git"
         );
+        repository.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn repository_clone_url_refuses_an_answer_for_another_repository() {
+        let mut server = mockito::Server::new_async().await;
+        // The provider answers for another repository (a rename it redirected
+        // to, or a server's mistake): its URL must not be taken as the one
+        // asked for.
+        let repository = server
+            .mock("GET", "/repos/example-owner/example-repository")
+            .match_header("authorization", "Bearer test-access-token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::json!({
+                    "id": 1,
+                    "name": "example-repository",
+                    "full_name": "example-owner/renamed-repository",
+                    "owner": { "login": "example-owner" },
+                    "description": null,
+                    "private": true,
+                    "default_branch": "main",
+                    "clone_url": "https://git.example.test/example-owner/example-repository.git",
+                    "ssh_url": "git@git.example.test:example-owner/example-repository.git",
+                    "html_url": "https://git.example.test/example-owner/example-repository",
+                    "language": null,
+                    "size": 0,
+                    "stargazers_count": 0,
+                    "forks_count": 0,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "pushed_at": null
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let manager = mock_manager_with_provider(&server).await;
+
+        let error = manager
+            .repository_clone_url(11, "example-owner", "example-repository")
+            .await
+            .expect_err("an answer for another repository is not this one's clone URL");
+
+        match &error {
+            GitProviderManagerError::RepositoryOperation {
+                connection_id,
+                repository,
+                operation,
+                reason,
+            } => {
+                assert_eq!(*connection_id, 11);
+                assert_eq!(repository, "example-owner/example-repository");
+                assert_eq!(*operation, "confirm the repository");
+                assert!(
+                    reason.contains("example-owner/renamed-repository"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected RepositoryOperation, got {other:?}"),
+        }
         repository.assert_async().await;
     }
 

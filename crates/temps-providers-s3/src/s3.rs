@@ -25,6 +25,10 @@ use tracing::{debug, error, info, warn};
 
 use crate::utils::ensure_network_exists;
 
+/// The port the legacy MinIO server listens on inside its container; the host
+/// port the service is configured with is published to it.
+const MINIO_API_CONTAINER_PORT: &str = "9000/tcp";
+
 use super::{
     ExternalService, HealthProbeResult, SensitiveValues, ServiceConfig, ServiceResourceLimits,
     ServiceType,
@@ -771,11 +775,32 @@ echo '[restore] complete'"#;
                 .unwrap_or_default();
 
             if existing_image == config.docker_image {
+                // Same image: an edited host port still calls for a new
+                // container, so the service answers on the port it reports
+                // (#2454).
+                let drift = super::port_util::container_host_port_drift(
+                    docker,
+                    &container_name,
+                    &[(MINIO_API_CONTAINER_PORT, &config.port)],
+                )
+                .await;
+                let Some(drift) = drift else {
+                    info!(
+                        "Container {} already exists with same image",
+                        container_name
+                    );
+                    return Ok(());
+                };
                 info!(
-                    "Container {} already exists with same image",
-                    container_name
+                    "Container {} has host port drift ({}), recreating it; its data volume is kept",
+                    container_name, drift
                 );
-                return Ok(());
+                return super::keep_original_when_untouched(
+                    self.recreate_container_guarded(docker, config, resource_limits, kind)
+                        .await,
+                    &self.name,
+                    &container_name,
+                );
             }
 
             info!(
@@ -862,7 +887,10 @@ echo '[restore] complete'"#;
             )])),
         });
         let mut host_config = bollard::models::HostConfig {
-            port_bindings: Some(crate::utils::local_port_binding("9000/tcp", &config.port)),
+            port_bindings: Some(crate::utils::local_port_binding(
+                MINIO_API_CONTAINER_PORT,
+                &config.port,
+            )),
             // Add volume mount
             mounts: Some(vec![bollard::models::Mount {
                 target: Some("/data".to_string()),
@@ -882,7 +910,7 @@ echo '[restore] complete'"#;
         let container_config = bollard::models::ContainerCreateBody {
             image: Some(config.docker_image.to_string()),
             networking_config,
-            exposed_ports: Some(Vec::from(["9000/tcp".to_string()])),
+            exposed_ports: Some(Vec::from([MINIO_API_CONTAINER_PORT.to_string()])),
             env: Some(server_spec.env),
             labels: Some(
                 container_labels

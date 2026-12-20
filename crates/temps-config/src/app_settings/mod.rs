@@ -12,6 +12,7 @@ use utoipa::ToSchema;
 
 mod env_migration;
 mod error_ingest;
+mod ip_names;
 mod on_demand_zone;
 mod otel_backup;
 #[cfg(test)]
@@ -24,6 +25,7 @@ pub use env_migration::{
     ENV_MIGRATION_LEDGER_KEY,
 };
 pub use error_ingest::ErrorIngestSettings;
+pub use ip_names::respelled_in_zone;
 pub use on_demand_zone::{zone_admits, OnDemandZoneUnavailable};
 pub use otel_backup::{
     BackupExecutorSettings, OtelIngestSettings, OtelIngestSettingsError, OtelS3ArchiveSettings,
@@ -1783,7 +1785,7 @@ pub struct PreviewGatewaySettings {
     /// Docker image reference. Empty follows this Temps release's digest;
     /// a nonempty value is an explicit operator pin.
     #[schema(
-        example = "ghcr.io/gotempsh/temps-preview-gateway@sha256:02d5cdd382c3285d569032e84321d5ce8fc089372a3f08651119f6eda8cb1448"
+        example = "ghcr.io/gotempsh/temps-preview-gateway@sha256:b056d295c95489fd8d7fbaedec01aba51006f4161d80b0108b1d72ff58ce225a"
     )]
     pub image: String,
     /// Host port to publish the gateway on (always bound to 127.0.0.1).

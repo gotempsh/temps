@@ -106,6 +106,12 @@
       ]
     },
     {
+      "reason": "Amazon SNS delivery of received mail and of the subscription confirmation: AWS calls it for a receiving domain's topic and each request is verified by its SNS signature, never by a Temps credential. Operators read received mail through `temps email-inbound messages`.",
+      "entries": [
+        "POST /t/webhook/ses-inbound"
+      ]
+    },
+    {
       "reason": "Browser sign-in redirects (OIDC login start, cloud login and callback, email verification link): each answers with a redirect that only a browser following it can complete.",
       "entries": [
         "GET /auth/oidc/callback",
@@ -145,6 +151,13 @@
       "reason": "Inbound webhook receiver called by the external system that a workflow subscribes to, authenticated by its webhook secret.",
       "entries": [
         "POST /agents/webhook/{webhook_id}"
+      ]
+    },
+    {
+      "reason": "Anthropic's own Messages API, forwarded unread for Anthropic SDKs and Claude Code (`ANTHROPIC_BASE_URL`): its body is Anthropic's request format, which no CLI flags describe. `/ai/v1/messages` answers JSON or a stream by `stream` and is not generated into the CLI client (`openapi-ts.config.ts` excludes it). The CLI calls models through `temps ai gateway chat-completions`.",
+      "entries": [
+        "POST /ai/v1/messages",
+        "POST /ai/v1/messages/count_tokens"
       ]
     },
     {

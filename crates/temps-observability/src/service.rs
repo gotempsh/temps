@@ -438,24 +438,7 @@ impl ObservabilityService {
         &self,
         filters: &EventFilters,
     ) -> Result<Vec<ObservabilityEvent>, ObservabilityError> {
-        let query = TraceQuery {
-            project_id: filters.project_id,
-            start_time: filters.from,
-            end_time: filters.to,
-            // environment_id is intentionally NOT passed: the pre-storage
-            // implementation never filtered spans by environment (otel_spans
-            // has no env column; TimescaleDB resolves it via a deployments
-            // join and ClickHouse can't resolve it at all), so passing it
-            // would make the two backends disagree. Deployment scoping covers
-            // the common case.
-            deployment_id: filters.deployment_id,
-            name_pattern: filters.search.clone(),
-            // Roots only by default (one row per trace); a name search widens
-            // to all spans so child-span names are discoverable.
-            root_only: filters.search.is_none(),
-            limit: Some(filters.limit),
-            ..Default::default()
-        };
+        let query = span_query(filters);
         let rows = self.otel.query_spans(query).await.map_err(|source| {
             ObservabilityError::TraceStore {
                 project_id: filters.project_id,
@@ -489,6 +472,30 @@ impl ObservabilityService {
             .await
             .map_err(|source| ObservabilityError::TraceStore { project_id, source })?;
         Ok(spans.into_iter().find(|s| s.span_id == span_id))
+    }
+}
+
+/// The span-store query behind the feed's spans: the page's project, window,
+/// deployment, environment and name search.
+///
+/// The environment is passed through, so the production feed does not show
+/// staging's spans: every local backend resolves it (the environment's
+/// deployments, or the span's environment label), and a window Temps Cloud
+/// serves refuses it with a typed error the handler answers as a 400, rather
+/// than returning every environment's spans as if they matched.
+fn span_query(filters: &EventFilters) -> TraceQuery {
+    TraceQuery {
+        project_id: filters.project_id,
+        start_time: filters.from,
+        end_time: filters.to,
+        environment_id: filters.environment_id,
+        deployment_id: filters.deployment_id,
+        name_pattern: filters.search.clone(),
+        // Roots only by default (one row per trace); a name search widens
+        // to all spans so child-span names are discoverable.
+        root_only: filters.search.is_none(),
+        limit: Some(filters.limit),
+        ..Default::default()
     }
 }
 
@@ -650,6 +657,29 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use serde_json::json;
+
+    /// The feed's spans are the selected environment's: before, the
+    /// environment was dropped, and the production feed showed staging's
+    /// spans (and a window Temps Cloud serves answered unfiltered instead of
+    /// refusing).
+    #[test]
+    fn the_span_query_keeps_the_selected_environment() {
+        let filters = EventFilters {
+            project_id: 7,
+            kinds: std::collections::HashSet::from([crate::types::EventKind::Span]),
+            from: None,
+            to: None,
+            deployment_id: None,
+            environment_id: Some(3),
+            search: None,
+            limit: 50,
+            hide_bots: None,
+        };
+        let query = span_query(&filters);
+        assert_eq!(query.project_id, 7);
+        assert_eq!(query.environment_id, Some(3));
+        assert!(query.root_only);
+    }
 
     fn proxy_log_model() -> proxy_logs::Model {
         proxy_logs::Model {

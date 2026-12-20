@@ -108,6 +108,9 @@ pub const EXCLUDED_DATA_TABLES: &[&str] = &[
     // Uptime / AI-gateway samples (hypertables)
     "status_checks",
     "ai_usage_logs",
+    // Vault access log (hypertable, 30-day retention): the schema is kept,
+    // the per-request history is not.
+    "vault_access_events",
 ];
 
 // ── Dependencies ─────────────────────────────────────────────────────────────
@@ -782,6 +785,11 @@ mod tests {
     use testcontainers::{core::WaitFor, runners::AsyncRunner, GenericImage, ImageExt};
 
     use super::{resolve_excluded_data, EXCLUDED_DATA_TABLES};
+
+    #[test]
+    fn the_vault_access_log_is_backed_up_as_schema_only() {
+        assert!(EXCLUDED_DATA_TABLES.contains(&"vault_access_events"));
+    }
 
     /// `true` when a Docker daemon answers on the local defaults. Kept apart
     /// from container startup so an image or startup problem surfaces as a

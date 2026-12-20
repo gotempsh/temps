@@ -66,6 +66,50 @@ pub(crate) fn normalize_user_email(email: &str) -> Option<String> {
     Some(normalized)
 }
 
+const DELETED_EMAIL_PREFIX: &str = "deleted_";
+
+/// The email a soft-deleted user is stored under:
+/// `deleted_<unix seconds>_<original email>`. Rewriting it frees the original
+/// address (`users.email` is unique) while keeping it recoverable by
+/// [`original_email_of_deleted_user`].
+///
+/// Every email a deleted user is given goes through here: the delete itself
+/// and an administrator's edit of the deleted account
+/// ([`update_user`](UserService::update_user)). A deleted row therefore always
+/// carries exactly one layer, and restore never has to guess from an
+/// address's contents whether the delete wrote it.
+fn deleted_user_email(deleted_at_unix: i64, email: &str) -> String {
+    format!("{DELETED_EMAIL_PREFIX}{deleted_at_unix}_{email}")
+}
+
+/// The email a soft-deleted user held before deletion, read back from the
+/// value [`delete_user`](UserService::delete_user) stored.
+///
+/// `deleted_at_unix` is the row's `deleted_at` in unix seconds. Every value
+/// [`deleted_user_email`] writes carries exactly those seconds (the delete
+/// stamps both from one clock reading, and an edit of the deleted account
+/// reuses `deleted_at`), so a `deleted_<digits>_` layer is removed only when
+/// its digits match: that is the proof the delete wrote it. Exactly one
+/// layer is removed. Any other stored value was written by an older release,
+/// which let an administrator set a plain address on a deleted account, and
+/// is kept as it is when it is a usable address, even one shaped like
+/// `deleted_<digits>_<email>`. Either way the address is normalized as every
+/// address written now is (an older release stored `Alice@example.test` as
+/// given, and sign-in looks the lowercase form up). Anything that is not a
+/// usable address is `None`: the original cannot be told apart, and guessing
+/// could hand the account an address that is not its own.
+fn original_email_of_deleted_user(stored: &str, deleted_at_unix: i64) -> Option<String> {
+    if let Some((timestamp, original)) = stored
+        .strip_prefix(DELETED_EMAIL_PREFIX)
+        .and_then(|rest| rest.split_once('_'))
+    {
+        if timestamp == deleted_at_unix.to_string() {
+            return normalize_user_email(original);
+        }
+    }
+    normalize_user_email(stored)
+}
+
 /// Result of [`clear_mfa_enrollment`].
 #[derive(Debug, Clone)]
 pub struct ClearedMfaEnrollment {
@@ -153,6 +197,14 @@ pub enum UserServiceError {
     #[error("User {0} is not deleted")]
     NotDeleted(i32),
 
+    #[error("Cannot restore user {user_id}: their email {email} is now used by another account")]
+    RestoreEmailTaken { user_id: i32, email: String },
+
+    #[error(
+        "Cannot restore user {user_id}: the original email cannot be recovered from the stored value {stored_email}"
+    )]
+    RestoreEmailUnrecoverable { user_id: i32, stored_email: String },
+
     #[error("Role {0} already assigned to user {1}")]
     RoleAlreadyAssigned(String, i32),
 
@@ -164,6 +216,19 @@ pub enum UserServiceError {
 
     #[error("A user with email {email} already exists")]
     EmailTaken { email: String },
+
+    /// The requested address is free, but a deleted account stores it as
+    /// `deleted_<unix seconds>_<email>`, and another account already holds
+    /// exactly that value as its own address.
+    #[error(
+        "Cannot set email {email} on deleted user {user_id}: a deleted account stores it as \
+         {stored_email}, which another account already uses as its address"
+    )]
+    DeletedEmailEncodingTaken {
+        user_id: i32,
+        email: String,
+        stored_email: String,
+    },
 
     #[error("Encryption error: {0}")]
     Encryption(String),
@@ -904,6 +969,16 @@ impl UserService {
             }
         }
 
+        // The unique index compares case-sensitively; an account an older
+        // release stored as `Someone@…` must still block `someone@…`.
+        if let Some(holder) = other_user_with_email(&transaction, None, &email).await? {
+            warn!(
+                holder_user_id = holder.id,
+                "Refusing to create user: another account already holds the email"
+            );
+            return Err(UserServiceError::EmailTaken { email });
+        }
+
         // Create the user and all role assignments atomically. If any write
         // fails, dropping the uncommitted transaction rolls back every write.
         let new_user = temps_entities::users::ActiveModel {
@@ -963,9 +1038,16 @@ impl UserService {
         &self,
         user_id: i32,
     ) -> Result<temps_entities::users::Model, UserServiceError> {
-        // Check if user exists and isn't already deleted
+        // The soft delete and the revocation of the user's Temps-login
+        // ingress grants commit together: a deleted user must not keep
+        // opening protected environments on a cookie minted earlier. The row
+        // lock, the one `update_user` and `restore_user` take, makes the
+        // address encoded below the one the row holds when the delete
+        // commits, not one a concurrent edit has since replaced.
+        let transaction = self.db.begin().await?;
         let user = temps_entities::users::Entity::find_by_id(user_id)
-            .one(self.db.as_ref())
+            .lock_exclusive()
+            .one(&transaction)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
 
@@ -975,17 +1057,12 @@ impl UserService {
 
         // Soft delete the user by setting deleted_at and changing email to prevent duplicates
         let now = Utc::now();
-        let unix_epoch = now.timestamp();
-        let deleted_email = format!("deleted_{}_{}", unix_epoch, user.email);
+        let deleted_email = deleted_user_email(now.timestamp(), &user.email);
 
         let mut user_update: temps_entities::users::ActiveModel = user.into();
         user_update.deleted_at = Set(Some(now));
         user_update.email = Set(deleted_email);
 
-        // The soft delete and the revocation of the user's Temps-login
-        // ingress grants commit together: a deleted user must not keep
-        // opening protected environments on a cookie minted earlier.
-        let transaction = self.db.begin().await?;
         let deleted_user = user_update.update(&transaction).await?;
         let revoked = crate::ingress_grants::revoke_for_user(&transaction, user_id)
             .await
@@ -1053,45 +1130,148 @@ impl UserService {
         Ok(())
     }
 
+    /// Change a user's email, name, or both.
+    ///
+    /// A new email goes through the same gate as
+    /// [`create_user`](Self::create_user): [`normalize_user_email`] validates
+    /// and lowercases it, so `PATCH` can no longer store a value that `POST`
+    /// would have rejected. An address another account already holds, in any
+    /// letter case, is [`UserServiceError::EmailTaken`] (409), not the raw
+    /// unique-index violation that used to surface as a 500.
+    ///
+    /// An email identical to the stored one is not a change: the console's
+    /// edit forms send the email with every save, and an account an older
+    /// release stored with an unnormalized address (mixed case, or sharing an
+    /// address with another account in a different case) must stay editable
+    /// without its address being rewritten or refused. Such rows are left
+    /// exactly as they are until someone changes the address on purpose.
+    ///
+    /// A new email for a soft-deleted user is stored the way
+    /// [`delete_user`](Self::delete_user) stores theirs,
+    /// `deleted_<unix seconds>_<email>`, so [`restore_user`](Self::restore_user)
+    /// gives the account exactly that address and never mistakes an
+    /// administrator's address for one the delete encoded. When another
+    /// account already holds that encoded value as its own address the edit
+    /// is [`UserServiceError::DeletedEmailEncodingTaken`] (409), not
+    /// `EmailTaken`: the requested address itself is free.
     pub async fn update_user(
         &self,
         user_id: i32,
         email_p: Option<String>,
         name_p: Option<String>,
     ) -> Result<UserWithRoles, UserServiceError> {
-        // First check if user exists
+        // The same rule `create_user` applies to a new username, checked
+        // before touching the database.
+        let name = name_p
+            .map(|name| {
+                let name = name.trim().to_string();
+                let name_chars = name.chars().count();
+                if !(1..=MAX_USER_NAME_CHARS).contains(&name_chars)
+                    || name.chars().any(char::is_control)
+                {
+                    return Err(UserServiceError::Validation(format!(
+                        "Username for user {user_id} must contain between 1 and \
+                         {MAX_USER_NAME_CHARS} characters"
+                    )));
+                }
+                Ok(name)
+            })
+            .transpose()?;
+
+        // The row lock serializes this with a concurrent edit of the same
+        // user; the unique index settles a race with another account claiming
+        // the address between the check below and the write (every address
+        // written from now on is lowercase, so the index sees the collision).
+        let transaction = self.db.begin().await?;
         let existing_user = temps_entities::users::Entity::find_by_id(user_id)
-            .one(self.db.as_ref())
+            .lock_exclusive()
+            .one(&transaction)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
 
-        // Update the user with new values
-        let mut user_update: temps_entities::users::ActiveModel = existing_user.into();
-
-        if let Some(email) = email_p {
-            user_update.email = Set(email);
-        }
-        if let Some(name) = name_p {
-            // The same rule `create_user` applies to a new username.
-            let name = name.trim().to_string();
-            let name_chars = name.chars().count();
-            if !(1..=MAX_USER_NAME_CHARS).contains(&name_chars)
-                || name.chars().any(char::is_control)
-            {
-                return Err(UserServiceError::Validation(format!(
-                    "Username for user {user_id} must contain between 1 and \
-                     {MAX_USER_NAME_CHARS} characters"
-                )));
+        let email = match email_p {
+            Some(requested) if requested != existing_user.email => {
+                let email = normalize_user_email(&requested).ok_or_else(|| {
+                    UserServiceError::Validation(format!(
+                        "Cannot update user {user_id}: {requested:?} is not a valid email address"
+                    ))
+                })?;
+                if let Some(holder) =
+                    other_user_with_email(&transaction, Some(user_id), &email).await?
+                {
+                    warn!(
+                        user_id,
+                        holder_user_id = holder.id,
+                        "Refusing to update user email: another account already holds it"
+                    );
+                    return Err(UserServiceError::EmailTaken { email });
+                }
+                Some(email)
             }
+            // Unchanged: keep the stored value byte for byte.
+            _ => None,
+        };
+
+        // A deleted account keeps its address encoded, so the new one stays
+        // free until a restore checks and claims it, and restore reads back
+        // exactly this address, even one that itself starts `deleted_<n>_`.
+        let is_deleted = existing_user.deleted_at.is_some();
+        let stored_email = email.as_ref().map(|email| match existing_user.deleted_at {
+            Some(deleted_at) => deleted_user_email(deleted_at.timestamp(), email),
+            None => email.clone(),
+        });
+
+        // The encoded form is what the unique index sees for a deleted
+        // account, and an active account may legitimately hold an address of
+        // that shape. That is not the requested address being taken (it was
+        // checked above), so say what actually collides.
+        let encoding_taken =
+            |email: &str, stored_email: &str| UserServiceError::DeletedEmailEncodingTaken {
+                user_id,
+                email: email.to_string(),
+                stored_email: stored_email.to_string(),
+            };
+        if let (true, Some(email), Some(stored_email)) = (is_deleted, &email, &stored_email) {
+            if let Some(holder) =
+                other_user_with_email(&transaction, Some(user_id), stored_email).await?
+            {
+                warn!(
+                    user_id,
+                    holder_user_id = holder.id,
+                    "Refusing to update deleted user's email: its stored form belongs to another account"
+                );
+                return Err(encoding_taken(email, stored_email));
+            }
+        }
+
+        let mut user_update: temps_entities::users::ActiveModel = existing_user.into();
+        if let Some(stored_email) = &stored_email {
+            user_update.email = Set(stored_email.clone());
+        }
+        if let Some(name) = name {
             user_update.name = Set(name);
         }
 
-        let updated_user = user_update.update(self.db.as_ref()).await?;
+        let updated_user = user_update.update(&transaction).await.map_err(|error| {
+            // The index is the backstop for a claim that lands between the
+            // check and this write. For a deleted account it only ever sees
+            // the encoded form.
+            match (&email, &stored_email) {
+                (Some(email), Some(stored_email)) if is_deleted => {
+                    match email_taken_or(error, stored_email) {
+                        UserServiceError::EmailTaken { .. } => encoding_taken(email, stored_email),
+                        other => other,
+                    }
+                }
+                (Some(email), _) => email_taken_or(error, email),
+                _ => error.into(),
+            }
+        })?;
 
-        // Get user with roles
-        let user_with_roles = self.get_user_with_roles(updated_user.id).await?;
+        let user_with_roles = user_with_roles_in(&transaction, updated_user.id).await?;
+        transaction.commit().await?;
 
-        info!("Updated user {}", user_id);
+        info!(user_id, email_changed = email.is_some(), "Updated user");
         Ok(user_with_roles)
     }
 
@@ -1202,27 +1382,71 @@ impl UserService {
         Ok(cleared)
     }
 
+    /// Undo [`delete_user`](Self::delete_user): clear `deleted_at` and put
+    /// back the email the user held before deletion, so they can sign in with
+    /// it again.
+    ///
+    /// The delete freed that address, so another account may hold it now.
+    /// Restore then refuses with [`UserServiceError::RestoreEmailTaken`] and
+    /// changes nothing: the other account keeps its address. An administrator
+    /// can give the deleted user a different email and restore again.
     pub async fn restore_user(&self, user_id: i32) -> Result<UserWithRoles, UserServiceError> {
-        // Check if user exists and is deleted
+        // The row lock serializes this with a concurrent delete or restore of
+        // the same user; the unique index on `users.email` settles a race
+        // with another account claiming the address.
+        let transaction = self.db.begin().await?;
         let user = temps_entities::users::Entity::find_by_id(user_id)
-            .one(self.db.as_ref())
+            .lock_exclusive()
+            .one(&transaction)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
 
-        if user.deleted_at.is_none() {
+        let Some(deleted_at) = user.deleted_at else {
             return Err(UserServiceError::NotDeleted(user_id));
+        };
+
+        let Some(email) = original_email_of_deleted_user(&user.email, deleted_at.timestamp())
+        else {
+            warn!(
+                user_id,
+                stored_email = %user.email,
+                "Refusing to restore user: the original email cannot be recovered"
+            );
+            return Err(UserServiceError::RestoreEmailUnrecoverable {
+                user_id,
+                stored_email: user.email,
+            });
+        };
+
+        // Compared case-insensitively: sign-in lowercases the address it
+        // looks up, so two accounts differing only in case would share it.
+        if let Some(holder) = other_user_with_email(&transaction, Some(user_id), &email).await? {
+            warn!(
+                user_id,
+                holder_user_id = holder.id,
+                email = %email,
+                "Refusing to restore user: their email now belongs to another account"
+            );
+            return Err(UserServiceError::RestoreEmailTaken { user_id, email });
         }
 
-        // Restore the user by setting deleted_at to null
         let mut user_update: temps_entities::users::ActiveModel = user.into();
         user_update.deleted_at = Set(None);
+        user_update.email = Set(email.clone());
+        user_update.updated_at = Set(Utc::now());
+        user_update.update(&transaction).await.map_err(|error| {
+            match email_taken_or(error, &email) {
+                UserServiceError::EmailTaken { email } => {
+                    UserServiceError::RestoreEmailTaken { user_id, email }
+                }
+                other => other,
+            }
+        })?;
 
-        let updated_user = user_update.update(self.db.as_ref()).await?;
+        let user_with_roles = user_with_roles_in(&transaction, user_id).await?;
+        transaction.commit().await?;
 
-        // Get user with roles
-        let user_with_roles = self.get_user_with_roles(updated_user.id).await?;
-
-        info!("Restored user {}", user_id);
+        info!(user_id, email = %email, "Restored user with their original email");
         Ok(user_with_roles)
     }
 
@@ -1544,6 +1768,38 @@ fn email_taken_or(error: sea_orm::DbErr, email: &str) -> UserServiceError {
     }
 }
 
+/// The account other than `except_user_id` that already holds `email`,
+/// compared case-insensitively.
+///
+/// `users.email` is unique, but only case-sensitively: `idx_users_email_unique`
+/// indexes the column itself, not `lower(email)`. Every address written now is
+/// lowercase, but an older release stored addresses as given, so a row may
+/// hold `Someone@example.com` and the index would still accept
+/// `someone@example.com` beside it. An address is therefore refused when any
+/// other row holds it in any case.
+///
+/// Soft-deleted rows are included on purpose: `delete_user` and an edit of a
+/// deleted account store their address as `deleted_<unix seconds>_<email>`,
+/// so a deleted account holds a plain address only when an older release
+/// wrote it, and such a row would leave two accounts claiming it once
+/// restored.
+async fn other_user_with_email<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    except_user_id: Option<i32>,
+    email: &str,
+) -> Result<Option<temps_entities::users::Model>, UserServiceError> {
+    let mut query = temps_entities::users::Entity::find().filter(
+        sea_orm::sea_query::Expr::expr(sea_orm::sea_query::Func::lower(
+            sea_orm::sea_query::Expr::col(temps_entities::users::Column::Email),
+        ))
+        .eq(email.to_lowercase()),
+    );
+    if let Some(user_id) = except_user_id {
+        query = query.filter(temps_entities::users::Column::Id.ne(user_id));
+    }
+    Ok(query.one(conn).await?)
+}
+
 /// A user and every role they hold, read through `conn` (the pool or an
 /// open transaction). One query for every role, not one per assignment.
 async fn user_with_roles_in<C: sea_orm::ConnectionTrait>(
@@ -1829,6 +2085,8 @@ mod tests {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![role(RoleType::User)]])
+                // No other account holds the address in any case.
+                .append_query_results([Vec::<temps_entities::users::Model>::new()])
                 .append_query_results([vec![new_user]])
                 .append_query_errors([DbErr::Custom(
                     "simulated role assignment failure".to_string(),
@@ -1872,6 +2130,8 @@ mod tests {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![role(RoleType::User)]])
+                // No other account holds the address in any case.
+                .append_query_results([Vec::<temps_entities::users::Model>::new()])
                 .append_query_results([vec![new_user.clone()]])
                 .append_query_results([vec![temps_entities::user_roles::Model {
                     id: 1,
@@ -1906,13 +2166,25 @@ mod tests {
             .iter()
             .flat_map(|transaction| transaction.statements())
             .collect();
+        // Role resolution and the any-case email check read before the
+        // account is written; nothing reads after it.
+        let insert_at = statements
+            .iter()
+            .position(|statement| statement.sql.starts_with("INSERT INTO \"users\""))
+            .expect("the account is inserted");
         assert_eq!(
-            statements
+            statements[..insert_at]
                 .iter()
                 .filter(|statement| statement.sql.starts_with("SELECT"))
                 .count(),
-            1,
-            "only role resolution may read during account creation"
+            2,
+            "role resolution and the email check are the only reads"
+        );
+        assert!(
+            !statements[insert_at..]
+                .iter()
+                .any(|statement| statement.sql.starts_with("SELECT")),
+            "no read after the account is written"
         );
     }
 
@@ -2549,5 +2821,839 @@ mod tests {
             )
             .await
             .expect("encrypted seed must verify"));
+    }
+
+    #[test]
+    fn a_deleted_users_original_email_is_read_back_from_the_stored_value() {
+        const DELETED_AT: i64 = 1_765_000_000;
+        let stored = deleted_user_email(DELETED_AT, "alice@example.test");
+        assert_eq!(stored, "deleted_1765000000_alice@example.test");
+        assert_eq!(
+            original_email_of_deleted_user(&stored, DELETED_AT).as_deref(),
+            Some("alice@example.test")
+        );
+
+        // Only the layer one delete added is removed.
+        assert_eq!(
+            original_email_of_deleted_user("deleted_2_deleted_1_bob@example.test", 2).as_deref(),
+            Some("deleted_1_bob@example.test")
+        );
+
+        // An address that was never rewritten (an administrator set it on the
+        // deleted account) is kept as it is, even one starting `deleted_`.
+        assert_eq!(
+            original_email_of_deleted_user("carol@example.test", DELETED_AT).as_deref(),
+            Some("carol@example.test")
+        );
+        assert_eq!(
+            original_email_of_deleted_user("deleted_dan@example.test", DELETED_AT).as_deref(),
+            Some("deleted_dan@example.test")
+        );
+        // Including one shaped exactly like the delete's layer: its digits are
+        // not the row's deletion time, so the delete did not write it.
+        assert_eq!(
+            original_email_of_deleted_user("deleted_123_grace@example.test", DELETED_AT).as_deref(),
+            Some("deleted_123_grace@example.test")
+        );
+        // One an older release stored as given comes back the way every
+        // address is written now, with or without the delete's layer: sign-in
+        // looks up the lowercase form.
+        assert_eq!(
+            original_email_of_deleted_user("Erin@Example.test", DELETED_AT).as_deref(),
+            Some("erin@example.test")
+        );
+        assert_eq!(
+            original_email_of_deleted_user("deleted_1765000000_Frank@Example.test", DELETED_AT)
+                .as_deref(),
+            Some("frank@example.test")
+        );
+
+        // Not a usable address once the delete's layer is removed, or no
+        // usable address at all: nothing to recover.
+        for unrecoverable in [
+            "deleted_1765000000_",
+            "deleted_1765000000_not an email",
+            "deleted_1765000000_@example.test",
+            "deleted_123_",
+            "deleted_12a_x",
+            "deleted_",
+            "not an email",
+            "",
+        ] {
+            assert_eq!(
+                original_email_of_deleted_user(unrecoverable, DELETED_AT),
+                None,
+                "{unrecoverable:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn restoring_a_deleted_user_puts_back_their_original_email() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
+        service.initialize_roles().await.unwrap();
+        let created = service
+            .create_user(
+                "Restored".to_string(),
+                "restored@example.test".to_string(),
+                Some("Password123!".to_string()),
+                vec![RoleType::User],
+                false,
+            )
+            .await
+            .unwrap();
+        let user_id = created.user.id;
+
+        let deleted = service.delete_user(user_id).await.unwrap();
+        assert_ne!(deleted.email, "restored@example.test");
+
+        let restored = service.restore_user(user_id).await.unwrap();
+        assert_eq!(restored.user.email, "restored@example.test");
+        assert!(restored.user.deleted_at.is_none());
+        assert_eq!(restored.roles.len(), 1, "roles survive the round trip");
+
+        let stored = temps_entities::users::Entity::find_by_id(user_id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.email, "restored@example.test");
+        assert!(stored.deleted_at.is_none());
+
+        // The address is the account's again: a new account cannot take it.
+        let duplicate = service
+            .create_user(
+                "Other".to_string(),
+                "restored@example.test".to_string(),
+                Some("Password123!".to_string()),
+                vec![RoleType::User],
+                false,
+            )
+            .await;
+        assert!(
+            matches!(&duplicate, Err(UserServiceError::EmailTaken { email }) if email == "restored@example.test"),
+            "{duplicate:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_is_refused_when_another_account_took_the_email() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
+        service.initialize_roles().await.unwrap();
+        let original = service
+            .create_user(
+                "Original".to_string(),
+                "shared@example.test".to_string(),
+                Some("Password123!".to_string()),
+                vec![RoleType::User],
+                false,
+            )
+            .await
+            .unwrap();
+        let deleted = service.delete_user(original.user.id).await.unwrap();
+
+        // The delete freed the address, and a new account claimed it.
+        let newcomer = service
+            .create_user(
+                "Newcomer".to_string(),
+                "shared@example.test".to_string(),
+                Some("Password123!".to_string()),
+                vec![RoleType::User],
+                false,
+            )
+            .await
+            .unwrap();
+
+        let newcomer_before = temps_entities::users::Entity::find_by_id(newcomer.user.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let result = service.restore_user(original.user.id).await;
+        assert!(
+            matches!(
+                &result,
+                Err(UserServiceError::RestoreEmailTaken { user_id, email })
+                    if *user_id == original.user.id && email == "shared@example.test"
+            ),
+            "{result:?}"
+        );
+        let message = result
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(message.contains(&original.user.id.to_string()), "{message}");
+        assert!(message.contains("shared@example.test"), "{message}");
+
+        // Neither account changed.
+        let still_deleted = temps_entities::users::Entity::find_by_id(original.user.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_deleted, deleted);
+        let newcomer_after = temps_entities::users::Entity::find_by_id(newcomer.user.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(newcomer_after, newcomer_before);
+        assert_eq!(newcomer_after.email, "shared@example.test");
+    }
+
+    #[tokio::test]
+    async fn restore_is_refused_when_the_original_email_cannot_be_recovered() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
+        let deleted = temps_entities::users::ActiveModel {
+            email: Set("deleted_123_".to_string()),
+            name: Set("Unrecoverable".to_string()),
+            email_verified: Set(true),
+            mfa_enabled: Set(false),
+            deleted_at: Set(Some(Utc::now())),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+
+        let result = service.restore_user(deleted.id).await;
+        assert!(
+            matches!(
+                &result,
+                Err(UserServiceError::RestoreEmailUnrecoverable { user_id, stored_email })
+                    if *user_id == deleted.id && stored_email == "deleted_123_"
+            ),
+            "{result:?}"
+        );
+        let unchanged = temps_entities::users::Entity::find_by_id(deleted.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged, deleted);
+    }
+
+    #[tokio::test]
+    async fn restore_keeps_a_legacy_plain_address_shaped_like_the_deletion_marker() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
+        // An older release let an administrator set a plain address on a
+        // deleted account; this one happens to look like the delete's layer,
+        // but its digits are not the row's deletion time.
+        let legacy = "deleted_123_legacy@example.test";
+        let deleted = temps_entities::users::ActiveModel {
+            email: Set(legacy.to_string()),
+            name: Set("Legacy".to_string()),
+            email_verified: Set(true),
+            mfa_enabled: Set(false),
+            deleted_at: Set(Some(Utc::now())),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+
+        let restored = service.restore_user(deleted.id).await.unwrap();
+
+        assert!(restored.user.deleted_at.is_none());
+        assert_eq!(restored.user.email, legacy, "not stripped to legacy@...");
+    }
+
+    #[tokio::test]
+    async fn restore_is_refused_when_another_account_holds_the_email_in_another_case() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
+        // An older release stored addresses as given, so a live account may
+        // hold the restored user's address in another case, which the
+        // case-sensitive unique index would let both rows keep.
+        let holder = temps_entities::users::ActiveModel {
+            email: Set("Shared@Example.test".to_string()),
+            name: Set("Holder".to_string()),
+            email_verified: Set(true),
+            mfa_enabled: Set(false),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+        let deleted_at = Utc::now();
+        let deleted = temps_entities::users::ActiveModel {
+            email: Set(deleted_user_email(
+                deleted_at.timestamp(),
+                "shared@example.test",
+            )),
+            name: Set("Deleted".to_string()),
+            email_verified: Set(true),
+            mfa_enabled: Set(false),
+            deleted_at: Set(Some(deleted_at)),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+
+        let result = service.restore_user(deleted.id).await;
+        assert!(
+            matches!(
+                &result,
+                Err(UserServiceError::RestoreEmailTaken { user_id, email })
+                    if *user_id == deleted.id && email == "shared@example.test"
+            ),
+            "{result:?}"
+        );
+        for untouched in [&holder, &deleted] {
+            let stored = temps_entities::users::Entity::find_by_id(untouched.id)
+                .one(db.db.as_ref())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&stored, untouched);
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_gives_back_the_email_an_administrator_set_on_the_deleted_account() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
+        service.initialize_roles().await.unwrap();
+        let mut restored_emails = Vec::new();
+        // The second address has the delete's own shape: restore must give it
+        // back as the administrator typed it, not strip it to `alice@...`.
+        for (name, replacement) in [
+            ("Renamed", "renamed@example.test"),
+            ("Marker", "deleted_123_alice@example.test"),
+        ] {
+            let created = service
+                .create_user(
+                    name.to_string(),
+                    format!("{}-before@example.test", name.to_lowercase()),
+                    Some("Password123!".to_string()),
+                    vec![RoleType::User],
+                    false,
+                )
+                .await
+                .unwrap();
+            let user_id = created.user.id;
+            service.delete_user(user_id).await.unwrap();
+
+            let edited = service
+                .update_user(user_id, Some(replacement.to_string()), None)
+                .await
+                .unwrap();
+            assert!(edited.user.deleted_at.is_some());
+            assert_ne!(
+                edited.user.email, replacement,
+                "a deleted account does not hold the plain address"
+            );
+
+            let restored = service.restore_user(user_id).await.unwrap();
+            assert!(restored.user.deleted_at.is_none());
+            restored_emails.push(restored.user.email);
+        }
+        assert_eq!(
+            restored_emails,
+            ["renamed@example.test", "deleted_123_alice@example.test"]
+        );
+    }
+
+    #[tokio::test]
+    async fn editing_a_deleted_account_reports_a_collision_of_its_stored_form_accurately() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        let deleted_id = create_account(&service, "Gone", "gone@example.test").await;
+        service.delete_user(deleted_id).await.unwrap();
+        let deleted_at = stored_user(&db, deleted_id)
+            .await
+            .deleted_at
+            .expect("the account is deleted");
+        let encoded = deleted_user_email(deleted_at.timestamp(), "alice@example.test");
+        // An active account may hold an address of the delete's own shape.
+        let holder_id = create_account(&service, "Holder", &encoded).await;
+        let before = stored_user(&db, deleted_id).await;
+
+        let error = service
+            .update_user(deleted_id, Some("alice@example.test".to_string()), None)
+            .await
+            .expect_err("the stored form collides with the active account");
+
+        assert!(
+            matches!(
+                &error,
+                UserServiceError::DeletedEmailEncodingTaken { user_id, email, stored_email }
+                    if *user_id == deleted_id
+                        && email == "alice@example.test"
+                        && *stored_email == encoded
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            stored_user(&db, deleted_id).await,
+            before,
+            "nothing written"
+        );
+        assert_eq!(stored_user(&db, holder_id).await.email, encoded);
+
+        // The deleted account still comes back with its own address, and the
+        // requested one was free all along.
+        let restored = service.restore_user(deleted_id).await.unwrap();
+        assert_eq!(restored.user.email, "gone@example.test");
+        let edited = service
+            .update_user(deleted_id, Some("alice@example.test".to_string()), None)
+            .await
+            .unwrap();
+        assert_eq!(edited.user.email, "alice@example.test");
+    }
+
+    #[tokio::test]
+    async fn delete_encodes_the_email_a_concurrent_edit_committed() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = std::sync::Arc::new(UserService::new(
+            db.db.clone(),
+            crate::mfa_guard::test_support::encryption(),
+        ));
+        service.initialize_roles().await.unwrap();
+        let created = service
+            .create_user(
+                "Racer".to_string(),
+                "old@example.test".to_string(),
+                Some("Password123!".to_string()),
+                vec![RoleType::User],
+                false,
+            )
+            .await
+            .unwrap();
+        let user_id = created.user.id;
+
+        // An edit holds the row lock, as `update_user` does, while the delete
+        // starts; the edit commits only after the delete is waiting.
+        let edit = db.db.begin().await.unwrap();
+        let locked = temps_entities::users::Entity::find_by_id(user_id)
+            .lock_exclusive()
+            .one(&edit)
+            .await
+            .unwrap()
+            .unwrap();
+        let delete = tokio::spawn({
+            let service = service.clone();
+            async move { service.delete_user(user_id).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let mut changed: temps_entities::users::ActiveModel = locked.into();
+        changed.email = Set("new@example.test".to_string());
+        changed.update(&edit).await.unwrap();
+        edit.commit().await.unwrap();
+
+        let deleted = delete.await.unwrap().unwrap();
+        let deleted_at = deleted.deleted_at.expect("the account is deleted");
+        assert_eq!(
+            original_email_of_deleted_user(&deleted.email, deleted_at.timestamp()).as_deref(),
+            Some("new@example.test"),
+            "stored {:?}",
+            deleted.email
+        );
+        let restored = service.restore_user(user_id).await.unwrap();
+        assert_eq!(restored.user.email, "new@example.test");
+    }
+
+    /// A database for the email-update and restore tests, or `None` when no
+    /// container runtime or external PostgreSQL is available.
+    async fn email_update_db() -> Option<temps_test_utils::TestDatabase> {
+        match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => Some(db),
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Database not available, skipping test: {error}");
+                None
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        }
+    }
+
+    async fn user_service_with_roles(db: &temps_test_utils::TestDatabase) -> UserService {
+        let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
+        service.initialize_roles().await.unwrap();
+        service
+    }
+
+    async fn create_account(service: &UserService, name: &str, email: &str) -> i32 {
+        service
+            .create_user(
+                name.to_string(),
+                email.to_string(),
+                Some("Password123!".to_string()),
+                vec![RoleType::User],
+                false,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("creating {email} failed: {error:?}"))
+            .user
+            .id
+    }
+
+    async fn stored_user(
+        db: &temps_test_utils::TestDatabase,
+        user_id: i32,
+    ) -> temps_entities::users::Model {
+        temps_entities::users::Entity::find_by_id(user_id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .expect("user still exists")
+    }
+
+    /// Reproduces #2448: `PATCH /api/users/{id}` (and `/users/me`, which
+    /// shares this method) answered a taken address with the raw unique-index
+    /// violation as a 500 "Database error".
+    #[tokio::test]
+    async fn updating_a_user_email_to_one_another_account_holds_is_reported_as_taken() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        let holder = create_account(&service, "Holder", "holder@example.test").await;
+        let mover = create_account(&service, "Mover", "mover@example.test").await;
+
+        let holder_before = stored_user(&db, holder).await;
+        let mover_before = stored_user(&db, mover).await;
+
+        let result = service
+            .update_user(mover, Some("holder@example.test".to_string()), None)
+            .await;
+
+        assert!(
+            matches!(
+                &result,
+                Err(UserServiceError::EmailTaken { email }) if email == "holder@example.test"
+            ),
+            "a taken address must be reported as taken, not as a database error: {result:?}"
+        );
+
+        // Neither account changed: the holder keeps its address, and the
+        // refused update left the mover exactly as it was.
+        assert_eq!(stored_user(&db, holder).await, holder_before);
+        assert_eq!(stored_user(&db, mover).await, mover_before);
+    }
+
+    /// Reproduces #2448 step 3: an address differing only in case used to be
+    /// accepted, leaving two accounts competing for one login (sign-in looks
+    /// the address up lowercased).
+    #[tokio::test]
+    async fn updating_a_user_email_to_a_case_variant_of_another_account_is_refused() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        let holder = create_account(&service, "Holder", "holder@example.test").await;
+        let mover = create_account(&service, "Mover", "mover@example.test").await;
+
+        let holder_before = stored_user(&db, holder).await;
+        let mover_before = stored_user(&db, mover).await;
+
+        for variant in ["HOLDER@example.test", "Holder@Example.Test"] {
+            let result = service
+                .update_user(mover, Some(variant.to_string()), None)
+                .await;
+            assert!(
+                matches!(&result, Err(UserServiceError::EmailTaken { .. })),
+                "{variant} differs from an existing address only in case: {result:?}"
+            );
+        }
+
+        assert_eq!(stored_user(&db, holder).await, holder_before);
+        assert_eq!(stored_user(&db, mover).await, mover_before);
+    }
+
+    /// Reproduces #2448: the update path performed no email validation at
+    /// all, so a non-address string was stored happily.
+    #[tokio::test]
+    async fn updating_a_user_email_to_an_invalid_address_is_a_validation_error() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        let user_id = create_account(&service, "Mover", "mover@example.test").await;
+        let before = stored_user(&db, user_id).await;
+
+        for invalid in [
+            "not an email",
+            "no-at-sign.example.test",
+            "missing@tld",
+            "@example.test",
+            "trailing@example.test.",
+            "",
+            "   ",
+        ] {
+            let result = service
+                .update_user(user_id, Some(invalid.to_string()), None)
+                .await;
+            assert!(
+                matches!(&result, Err(UserServiceError::Validation(_))),
+                "{invalid:?} is not a valid address: {result:?}"
+            );
+        }
+
+        assert_eq!(
+            stored_user(&db, user_id).await,
+            before,
+            "a rejected address must not be written"
+        );
+    }
+
+    /// The happy path still works, and stores the address the way
+    /// `create_user` would: trimmed and lowercased, so sign-in finds it.
+    #[tokio::test]
+    async fn updating_a_user_email_normalizes_it_the_way_create_does() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        let user_id = create_account(&service, "Mover", "mover@example.test").await;
+
+        let updated = service
+            .update_user(
+                user_id,
+                Some("  New.Address@Example.Test  ".to_string()),
+                None,
+            )
+            .await
+            .expect("a valid address is accepted");
+
+        assert_eq!(updated.user.email, "new.address@example.test");
+        assert_eq!(
+            stored_user(&db, user_id).await.email,
+            "new.address@example.test"
+        );
+        assert_eq!(updated.roles.len(), 1, "roles survive the update");
+
+        // Re-stating the account's own address in another case is not a
+        // conflict with itself.
+        let same = service
+            .update_user(user_id, Some("NEW.ADDRESS@EXAMPLE.TEST".to_string()), None)
+            .await
+            .expect("an account may restate its own address");
+        assert_eq!(same.user.email, "new.address@example.test");
+    }
+
+    /// A row an older release left behind, written straight to the table:
+    /// `create_user` and `update_user` normalize, so this is the only way to
+    /// reproduce one.
+    async fn insert_legacy_account(
+        db: &temps_test_utils::TestDatabase,
+        name: &str,
+        email: &str,
+    ) -> i32 {
+        temps_entities::users::ActiveModel {
+            name: Set(name.to_string()),
+            email: Set(email.to_string()),
+            deleted_at: Set(None),
+            mfa_enabled: Set(false),
+            email_verified: Set(false),
+            must_change_password: Set(false),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap_or_else(|error| panic!("inserting legacy {email} failed: {error:?}"))
+        .id
+    }
+
+    /// Accounts that already differ only in case predate this validation:
+    /// `idx_users_email_unique` indexes `email`, not `lower(email)`, so the
+    /// old update path could store both. They are **left exactly as they
+    /// are**: nothing merges, renames or deletes one of them, and no migration
+    /// is added that would fail on them. An operator finds them with
+    /// `SELECT lower(email) FROM users GROUP BY 1 HAVING count(*) > 1`.
+    ///
+    /// What the new code does with them: edits that keep the email (the
+    /// console resends it with every save) still work and keep the stored
+    /// value byte for byte, a case-only change onto the other row's address
+    /// is refused, and no third account can join them on that address.
+    #[tokio::test]
+    async fn accounts_that_already_differ_only_by_case_are_left_untouched() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+
+        let lower = create_account(&service, "Lower", "shared@example.test").await;
+        let upper = insert_legacy_account(&db, "Upper", "SHARED@example.test").await;
+        let lower_before = stored_user(&db, lower).await;
+
+        // A name-only edit, with and without the unchanged email resent.
+        service
+            .update_user(upper, None, Some("Upper Renamed".to_string()))
+            .await
+            .expect("an edit that does not touch the email still works");
+        service
+            .update_user(
+                upper,
+                Some("SHARED@example.test".to_string()),
+                Some("Upper Renamed Again".to_string()),
+            )
+            .await
+            .expect("resending the stored email unchanged is not an email change");
+        let upper_after = stored_user(&db, upper).await;
+        assert_eq!(
+            upper_after.email, "SHARED@example.test",
+            "the stored address is left exactly as it was"
+        );
+        assert_eq!(upper_after.name, "Upper Renamed Again");
+
+        // Moving the mixed-case row onto its twin's exact address is a
+        // collision, not a normalization: refused, nothing written.
+        let result = service
+            .update_user(upper, Some("shared@example.test".to_string()), None)
+            .await;
+        assert!(
+            matches!(&result, Err(UserServiceError::EmailTaken { email }) if email == "shared@example.test"),
+            "{result:?}"
+        );
+        assert_eq!(stored_user(&db, upper).await, upper_after);
+
+        // The other row is untouched by all of it.
+        assert_eq!(stored_user(&db, lower).await, lower_before);
+
+        // And a third account cannot join them, by update or by create.
+        let third = create_account(&service, "Third", "third@example.test").await;
+        let result = service
+            .update_user(third, Some("Shared@Example.Test".to_string()), None)
+            .await;
+        assert!(
+            matches!(&result, Err(UserServiceError::EmailTaken { .. })),
+            "a third case variant must be refused: {result:?}"
+        );
+        assert_eq!(stored_user(&db, third).await.email, "third@example.test");
+    }
+
+    /// A lone account the old update path stored with capitals (sign-in
+    /// matches the lowercased address exactly, so it cannot sign in with a
+    /// password) can now be corrected by setting the same address in lower
+    /// case: no other account holds it, so it is not a conflict.
+    #[tokio::test]
+    async fn a_lone_mixed_case_address_can_be_corrected_to_lower_case() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        let solo = insert_legacy_account(&db, "Solo", "Solo@Example.test").await;
+
+        let updated = service
+            .update_user(solo, Some("solo@example.test".to_string()), None)
+            .await
+            .expect("an address only this account holds is free for it to take");
+        assert_eq!(updated.user.email, "solo@example.test");
+        assert_eq!(stored_user(&db, solo).await.email, "solo@example.test");
+    }
+
+    /// Reproduces the create side of #2448's case problem: `create_user`
+    /// lowercases, and the case-sensitive unique index let a new account sit
+    /// beside an older one stored as `Someone@…`.
+    #[tokio::test]
+    async fn creating_a_user_whose_email_an_older_account_holds_in_another_case_is_refused() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        let legacy = insert_legacy_account(&db, "Legacy", "Legacy@Example.test").await;
+        let legacy_before = stored_user(&db, legacy).await;
+
+        let result = service
+            .create_user(
+                "Newcomer".to_string(),
+                "legacy@example.test".to_string(),
+                Some("Password123!".to_string()),
+                vec![RoleType::User],
+                false,
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(UserServiceError::EmailTaken { email }) if email == "legacy@example.test"),
+            "{result:?}"
+        );
+        assert_eq!(stored_user(&db, legacy).await, legacy_before);
+        let created = temps_entities::users::Entity::find()
+            .filter(temps_entities::users::Column::Email.eq("legacy@example.test"))
+            .all(db.db.as_ref())
+            .await
+            .unwrap();
+        assert!(
+            created.is_empty(),
+            "no second account was created: {created:?}"
+        );
+    }
+
+    /// The neighbour: an account that shares nothing with the address being
+    /// set is untouched by the check, and an update that legitimately moves
+    /// onto a *freed* address still succeeds.
+    #[tokio::test]
+    async fn an_unrelated_account_is_untouched_by_an_email_update() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        let bystander = create_account(&service, "Bystander", "bystander@example.test").await;
+        let mover = create_account(&service, "Mover", "mover@example.test").await;
+        let bystander_before = stored_user(&db, bystander).await;
+
+        service
+            .update_user(mover, Some("moved@example.test".to_string()), None)
+            .await
+            .expect("an unused address is free to take");
+
+        assert_eq!(
+            stored_user(&db, bystander).await,
+            bystander_before,
+            "an unrelated account must not be touched"
+        );
+        assert_eq!(stored_user(&db, mover).await.email, "moved@example.test");
+
+        // The address the mover left is free for the bystander to take.
+        service
+            .update_user(bystander, Some("mover@example.test".to_string()), None)
+            .await
+            .expect("a released address can be claimed");
+        assert_eq!(
+            stored_user(&db, bystander).await.email,
+            "mover@example.test"
+        );
+    }
+
+    /// A missing user is still a not-found, and the email is validated before
+    /// the lookup only in the sense that both answers stay distinguishable.
+    #[tokio::test]
+    async fn updating_a_missing_user_is_not_found() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+
+        let result = service
+            .update_user(987_654, Some("ghost@example.test".to_string()), None)
+            .await;
+        assert!(
+            matches!(&result, Err(UserServiceError::NotFound(message)) if message.contains("987654")),
+            "{result:?}"
+        );
     }
 }

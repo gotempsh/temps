@@ -17,6 +17,20 @@ pub struct PreparedBinding {
     claims: SessionClaims,
 }
 
+/// Labels the data plane copies into every audit event of this binding as
+/// `label.<key>`. A refused request that matched no rule carries no grant, and
+/// its scope names only the project, so these are what tell the access log
+/// which sandbox, and which run of it, made the request.
+pub const SANDBOX_LABEL: &str = "sandbox_id";
+pub const RUNTIME_LABEL: &str = "runtime_id";
+
+fn binding_labels(target: &BindingTarget) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (SANDBOX_LABEL.to_owned(), target.sandbox_id.to_string()),
+        (RUNTIME_LABEL.to_owned(), target.incarnation_id.to_string()),
+    ])
+}
+
 impl PreparedBinding {
     pub fn prepare(
         requests: Vec<PrepareSession>,
@@ -71,7 +85,7 @@ impl PreparedBinding {
             rules,
             ttl,
             None,
-            BTreeMap::new(),
+            binding_labels(&target),
             now,
             86400,
         )

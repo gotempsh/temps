@@ -262,7 +262,8 @@ fn validate_localhost_name_with(
     lower_host: &str,
     trusted: &[IpNet],
 ) -> Result<(), UrlValidationError> {
-    if lower_host == "localhost" || lower_host.ends_with(".localhost") {
+    let host = lower_host.trim_end_matches('.');
+    if host == "localhost" || host.ends_with(".localhost") {
         let loopback_trusted = trusted.iter().any(|net| {
             net.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST))
                 || net.contains(&IpAddr::V6(Ipv6Addr::LOCALHOST))
@@ -377,16 +378,8 @@ pub fn validate_loopback_or_private_url(url: &str) -> Result<Url, UrlValidationE
 
     if let Some(host) = parsed.host() {
         match host {
-            url::Host::Ipv4(ip) => {
-                if !(ip.is_loopback() || ip.is_private()) {
-                    return Err(UrlValidationError::NotLocalOrPrivate);
-                }
-            }
-            url::Host::Ipv6(ip) => {
-                if !(ip.is_loopback() || is_unique_local_ipv6(&ip)) {
-                    return Err(UrlValidationError::NotLocalOrPrivate);
-                }
-            }
+            url::Host::Ipv4(ip) => validate_loopback_or_private_ip(IpAddr::V4(ip))?,
+            url::Host::Ipv6(ip) => validate_loopback_or_private_ip(IpAddr::V6(ip))?,
             url::Host::Domain(_domain) => {
                 // A hostname isn't inherently unsafe -- only its resolved
                 // IP is. Full validation happens in the async resolver;
@@ -423,13 +416,7 @@ pub async fn validate_loopback_or_private_domain_async(
 
     let mut has_valid_ip = false;
     for addr in addrs {
-        let is_local_or_private = match addr.ip() {
-            IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
-            IpAddr::V6(ip) => ip.is_loopback() || is_unique_local_ipv6(&ip),
-        };
-        if !is_local_or_private {
-            return Err(UrlValidationError::NotLocalOrPrivate);
-        }
+        validate_loopback_or_private_ip(addr.ip())?;
         has_valid_ip = true;
     }
 
@@ -439,6 +426,30 @@ pub async fn validate_loopback_or_private_domain_async(
         ));
     }
 
+    Ok(())
+}
+
+fn validate_loopback_or_private_ip(ip: IpAddr) -> Result<(), UrlValidationError> {
+    match ip {
+        IpAddr::V4(v4) => {
+            if is_cloud_metadata_ipv4(&v4) {
+                return Err(UrlValidationError::CloudMetadata);
+            }
+            if !(v4.is_loopback() || v4.is_private()) {
+                return Err(UrlValidationError::NotLocalOrPrivate);
+            }
+        }
+        IpAddr::V6(v6) => {
+            if is_cloud_metadata_ipv6(&v6)
+                || v6.to_ipv4().is_some_and(|v4| is_cloud_metadata_ipv4(&v4))
+            {
+                return Err(UrlValidationError::CloudMetadata);
+            }
+            if !(v6.is_loopback() || is_unique_local_ipv6(&v6)) {
+                return Err(UrlValidationError::NotLocalOrPrivate);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -725,39 +736,63 @@ pub fn validate_external_database_url(url: &str) -> Result<Url, UrlValidationErr
         return Err(UrlValidationError::InvalidScheme);
     }
 
+    // PostgreSQL libpq connection URIs allow `host` and `hostaddr` query
+    // parameters to override the URI authority (including redirecting to
+    // loopback or a Unix domain socket such as `/var/run/postgresql`).
+    if matches!(parsed.scheme(), "postgres" | "postgresql") {
+        for (key, _) in parsed.query_pairs() {
+            if key.eq_ignore_ascii_case("host") || key.eq_ignore_ascii_case("hostaddr") {
+                return Err(UrlValidationError::InvalidFormat(
+                    "database URL must not override host via query parameters".to_string(),
+                ));
+            }
+        }
+    }
+
     // NOTE: do not use `parsed.host()` here. The `url` crate only parses hosts
     // into `Host::Ipv4`/`Host::Ipv6` for *special* schemes (http, https, ws,
     // wss, ftp, file). Database schemes are not special, so
-    // `postgres://u:p@127.0.0.1/app` yields `Host::Domain("127.0.0.1")` and an
-    // IP-shaped host would sail straight past the domain branch. Parse the
-    // host string as an address ourselves.
-    let Some(host) = parsed.host_str() else {
+    // `postgres://u:p@127.0.0.1/app` yields `Host::Domain("127.0.0.1")` and
+    // shorthand/percent-encoded forms would sail straight past a naive check.
+    let Some(raw_host) = parsed.host_str() else {
         return Err(UrlValidationError::InvalidFormat(
             "database URL must have a valid host".to_string(),
         ));
     };
 
-    // `[::1]` — strip the brackets the URL form requires before parsing.
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-
     let trusted = trusted_private_networks();
-    match bare.parse::<IpAddr>() {
-        Ok(ip) => validate_outbound_ip_with(ip, &trusted)?,
-        Err(_) => {
-            let lower = bare.to_lowercase();
-            if lower.is_empty() {
-                return Err(UrlValidationError::InvalidFormat(
-                    "database URL must have a valid host".to_string(),
-                ));
-            }
-            validate_localhost_name_with(&lower, &trusted)?;
+    match parse_database_host(raw_host)? {
+        url::Host::Ipv4(ip) => validate_outbound_ip_with(IpAddr::V4(ip), &trusted)?,
+        url::Host::Ipv6(ip) => validate_outbound_ip_with(IpAddr::V6(ip), &trusted)?,
+        url::Host::Domain(domain) => {
+            validate_localhost_name_with(&domain.to_lowercase(), &trusted)?;
         }
     }
 
     Ok(parsed)
+}
+
+fn parse_database_host(raw_host: &str) -> Result<url::Host<String>, UrlValidationError> {
+    if raw_host.is_empty() {
+        return Err(UrlValidationError::InvalidFormat(
+            "database URL must have a valid host".to_string(),
+        ));
+    }
+    // `url::Host::parse` runs the WHATWG special-scheme host parser, so
+    // non-canonical IPv4 literals (`127.1`, `0x7f000001`, `2130706433`,
+    // `0177.0.0.1`) and percent-encoded hosts (`%31%32%37.0.0.1`, `%6cocalhost`)
+    // in non-special database schemes are normalized the same way as HTTP(S).
+    let host = url::Host::parse(raw_host).map_err(|e| {
+        UrlValidationError::InvalidFormat(format!("database URL has an invalid host: {e}"))
+    })?;
+    if let url::Host::Domain(ref domain) = host {
+        if domain.is_empty() || domain.contains(',') {
+            return Err(UrlValidationError::InvalidFormat(
+                "database URL must specify a single host".to_string(),
+            ));
+        }
+    }
+    Ok(host)
 }
 
 /// Redact the userinfo portion of a URL so it is safe to include in
@@ -824,21 +859,17 @@ pub async fn validate_domain_async(domain: &str) -> Result<(), UrlValidationErro
 pub async fn validate_external_database_url_async(url: &str) -> Result<Url, UrlValidationError> {
     let parsed = validate_external_database_url(url)?;
 
-    let Some(host) = parsed.host_str() else {
+    let Some(raw_host) = parsed.host_str() else {
         return Err(UrlValidationError::InvalidFormat(
             "database URL must have a valid host".to_string(),
         ));
     };
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
 
     // A literal was already fully validated above; only a name needs resolving.
-    if bare.parse::<IpAddr>().is_err() {
+    if let url::Host::Domain(domain) = parse_database_host(raw_host)? {
         // Port is irrelevant to the address check — `resolve_and_validate_domain`
         // needs one only to form a socket address.
-        resolve_and_validate_domain(bare, parsed.port().unwrap_or(443)).await?;
+        resolve_and_validate_domain(&domain, parsed.port().unwrap_or(443)).await?;
     }
 
     Ok(parsed)
@@ -921,12 +952,58 @@ mod database_url_tests {
             "mongodb+srv://u:p@cluster.example.com/app",
             "redis://u:p@cache.example.com:6379",
             "postgres://u:p@93.184.216.34:5432/app",
+            "postgres://u:p@db.example.com:5432/app?sslmode=require&connect_timeout=10",
         ] {
             assert!(
                 validate_external_database_url(url).is_ok(),
                 "{url} must be accepted"
             );
         }
+    }
+
+    #[test]
+    fn rejects_obfuscated_and_overridden_internal_targets() {
+        for url in [
+            // Non-canonical IPv4 literals accepted by libc/libpq getaddrinfo
+            "postgres://u:p@127.1:5432/app",
+            "postgres://u:p@2130706433:5432/app",
+            "postgres://u:p@0x7f000001:5432/app",
+            "postgres://u:p@0177.0.0.1:5432/app",
+            "postgres://u:p@127.0.0.1.:5432/app",
+            "postgres://u:p@0xa9fea9fe:5432/app",
+            "postgres://u:p@10.1:5432/app",
+            "mysql://u:p@0:3306/app",
+            // Percent-encoded hosts in non-special schemes
+            "postgres://u:p@%31%32%37.0.0.1:5432/app",
+            "postgres://u:p@%6cocalhost:5432/app",
+            // Trailing-dot localhost FQDNs
+            "postgres://u:p@localhost.:5432/app",
+            "postgres://u:p@db.localhost.:5432/app",
+            // Multi-host authority smuggling (raw and percent-encoded comma)
+            "postgres://u:p@db.example.com,127.0.0.1/app",
+            "postgres://u:p@db.example.com%2c127.0.0.1/app",
+            "mongodb://u:p@db.example.com,127.0.0.1/app",
+            // libpq host/hostaddr query parameter overrides
+            "postgres://u:p@db.example.com:5432/app?host=127.0.0.1",
+            "postgres://u:p@db.example.com:5432/app?hostaddr=127.0.0.1",
+            "postgresql://u:p@db.example.com:5432/app?host=/var/run/postgresql",
+            "postgres://u:p@db.example.com:5432/app?%68ost=127.0.0.1",
+            "postgres://u:p@db.example.com:5432/app?HOST=169.254.169.254",
+        ] {
+            assert!(
+                validate_external_database_url(url).is_err(),
+                "{url} must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn async_database_url_rejects_query_host_override() {
+        assert!(super::validate_external_database_url_async(
+            "postgres://u:p@example.com:5432/app?host=127.0.0.1"
+        )
+        .await
+        .is_err());
     }
 
     /// Non-database schemes must not slip through — `file://` would make the
@@ -989,6 +1066,66 @@ mod tests {
         // though this validator's whole point is to allow "local" addresses.
         assert!(validate_loopback_or_private_url("http://169.254.169.254").is_err());
         assert!(validate_loopback_or_private_url("http://169.254.1.1").is_err());
+    }
+
+    #[test]
+    fn test_loopback_or_private_rejects_ipv6_cloud_metadata() {
+        for url in [
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://[fd20:ce::254]/computeMetadata/v1/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        ] {
+            assert!(
+                matches!(
+                    validate_loopback_or_private_url(url),
+                    Err(UrlValidationError::CloudMetadata)
+                ),
+                "{url} must be rejected as cloud metadata"
+            );
+        }
+        for raw in [
+            "fd00:ec2::254",
+            "fd20:ce::254",
+            "169.254.169.254",
+            "100.100.100.200",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(
+                matches!(
+                    validate_loopback_or_private_ip(ip),
+                    Err(UrlValidationError::CloudMetadata)
+                ),
+                "{raw} must be rejected as cloud metadata"
+            );
+        }
+        // Ordinary IPv6 ULA remains allowed.
+        assert!(validate_loopback_or_private_url("http://[fd12:3456::1]:8055").is_ok());
+    }
+
+    #[test]
+    fn test_block_trailing_dot_localhost_fqdn() {
+        for url in [
+            "http://localhost./secret",
+            "http://sub.localhost.:8080/hook",
+            "https://localhost../hook",
+        ] {
+            assert!(
+                matches!(
+                    validate_external_url_with(url, &[]),
+                    Err(UrlValidationError::LoopbackIp)
+                ),
+                "{url} must be rejected as loopback"
+            );
+        }
+        assert!(matches!(
+            validate_git_url("https://localhost./org/repo.git"),
+            Err(UrlValidationError::LoopbackIp)
+        ));
+        // Ordinary FQDN with trailing dot stays allowed.
+        assert!(validate_external_url_with("https://example.com./hook", &[]).is_ok());
+        // Trusted loopback still allows trailing-dot localhost.
+        let trusted = vec!["127.0.0.0/8".parse::<IpNet>().unwrap()];
+        assert!(validate_external_url_with("http://localhost.:9000/", &trusted).is_ok());
     }
 
     #[test]

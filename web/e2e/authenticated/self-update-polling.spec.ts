@@ -45,6 +45,15 @@ for (const outcome of [
           outcome.status === 'installed_pending_restart'
             ? 'manual'
             : 'automatic',
+        // No supervisor, so no socket handoff: this install installs the
+        // binary and waits for the operator (ADR-130).
+        update_path:
+          outcome.status === 'installed_pending_restart'
+            ? 'install'
+            : 'restart',
+        update_path_reason:
+          'No process supervisor was detected, so nothing would adopt the second process the handoff starts.',
+        handoff_blocker: 'supervisor_cannot_follow',
         supervisor: 'none',
         last_attempt: started
           ? {

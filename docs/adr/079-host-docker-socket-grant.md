@@ -258,6 +258,34 @@ fail-closed default, or `InstanceAdmin`) from `Platform` -- Temps' own
 failover/drain-reschedule code, which carries no attacker-chosen image or
 command and is deliberately exempt.
 
+A Git provider push has no deployment authority on a granted project, even
+when automatic deployment is enabled. An instance administrator must trigger
+deployment explicitly. The queue carries the caller established at submission
+and the processor checks it before creating work. The same holds for a manual
+request from anyone else, an AI agent's preview push included.
+
+A refused request is not dropped silently. For each environment the push
+would have deployed (after the usual branch matching and automatic-deploy
+setting), the processor records a deployment of that commit directly in the
+`failed` state, with no jobs, whose reason says it was not deployed because
+the request did not come from an instance administrator, names the grant, and
+says to ask an admin to deploy it. The person who pushed sees it in the
+project's deployment history and gets the usual deployment-failed
+notifications. The record is marked refused in its `context_vars`
+(`"refused": "instance_admin_required"`). It bypasses the generation fence,
+and the route promotion check skips marked rows, so it never supersedes a
+deployment an administrator has in flight and never becomes the environment's
+current deployment; it leaves the project's last-deployment time alone. The
+lookup for an earlier refusal of the same commit and the insert run in one
+transaction under the environment's generation lock, so a redelivered webhook,
+even one arriving at the same moment, records nothing new and sends no second
+notification.
+
+Git requests queued before this change carry no caller and are treated as
+coming from a project writer: they still deploy ordinary projects, and on a
+granted project they are recorded as refused like a push. Resubmit them as an
+administrator after upgrading the processors.
+
 The predicate is enforced at the two chokepoints every deployment-creation
 and exec path is structurally required to pass through --
 `WorkflowPlanner::create_deployment_jobs` (before any job row is written)

@@ -53,6 +53,11 @@ impl From<crate::services::env_var_service::EnvVarError> for Problem {
             EnvVarError::InvalidInput(msg) => {
                 temps_core::error_builder::bad_request().detail(msg).build()
             }
+            EnvVarError::InvalidKey { ref source, .. } => temps_core::error_builder::bad_request()
+                .title("Invalid environment variable name")
+                .detail(source.to_string())
+                .value("field", source.field())
+                .build(),
             EnvVarError::DatabaseConnectionError(msg) => {
                 temps_core::error_builder::internal_server_error()
                     .detail(msg)
@@ -1625,6 +1630,8 @@ fn settings_change_granted_runtime(settings: &UpdateEnvironmentSettingsRequest) 
     request_body = UpdateEnvironmentSettingsRequest,
     responses(
         (status = 200, description = "Environment settings updated successfully", body = EnvironmentResponse),
+        (status = 401, description = "Missing or invalid authentication"),
+        (status = 403, description = "Missing environments:write, or containers:exec when container_exec_enabled is sent"),
         (status = 404, description = "Project or environment not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -1648,6 +1655,15 @@ pub async fn update_environment_settings(
         state.project_access_checker
     );
     project_scope_guard!(auth, project_id);
+    // Turning container exec on opens a shell in every container of the
+    // environment, so changing it takes the permission that using it takes
+    // (#2463). `environments:write` alone lets a project member tune the
+    // environment, not grant themselves a shell the operator withheld. The
+    // check runs whenever the field is present, an explicit `null` included,
+    // so a caller without the permission cannot send it at all.
+    if settings.container_exec_enabled.is_some() {
+        permission_guard!(auth, ContainersExec);
+    }
     // ADR 045: `branch` is the environment-scoped twin of the project-level
     // `main_branch` field `update_project_settings_as` already gates, and
     // `automatic_deploy`/`protected` together arm the same push-deploy
@@ -1747,6 +1763,8 @@ pub async fn update_environment_settings(
         force_https: settings.force_https,
         load_balancing: settings.load_balancing,
         build_location: settings.build_location,
+        // An explicit `null` changed nothing, so it is not recorded as a change.
+        container_exec_enabled: settings.container_exec_enabled.flatten(),
     };
 
     let audit_event = EnvironmentSettingsUpdatedAudit {
@@ -3916,7 +3934,7 @@ mod tests {
             }
         }
 
-        fn app(
+        pub(super) fn app(
             db: Arc<temps_database::DbConnection>,
             audit: Arc<RecordingAuditLogger>,
             project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
@@ -3958,7 +3976,7 @@ mod tests {
 
         /// A database that fails every query: the guard tests prove the
         /// request is refused before anything is read or written.
-        fn untouchable_db() -> Arc<temps_database::DbConnection> {
+        pub(super) fn untouchable_db() -> Arc<temps_database::DbConnection> {
             Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection())
         }
 
@@ -4003,7 +4021,7 @@ mod tests {
             (status, headers, body)
         }
 
-        fn is_problem(headers: &HeaderMap) -> bool {
+        pub(super) fn is_problem(headers: &HeaderMap) -> bool {
             headers
                 .get(axum::http::header::CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok())
@@ -4171,7 +4189,7 @@ mod tests {
             assert!(audit.serialized_operations.lock().unwrap().is_empty());
         }
 
-        async fn test_database() -> Option<TestDatabase> {
+        pub(super) async fn test_database() -> Option<TestDatabase> {
             match TestDatabase::with_migrations().await {
                 Ok(database) => Some(database),
                 Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
@@ -4182,7 +4200,7 @@ mod tests {
             }
         }
 
-        async fn insert_project(test_db: &TestDatabase) -> i32 {
+        pub(super) async fn insert_project(test_db: &TestDatabase) -> i32 {
             projects::ActiveModel {
                 name: Set("Shop".to_string()),
                 slug: Set("shop".to_string()),
@@ -4483,6 +4501,312 @@ mod tests {
             let (_, _, body) = get_json(app, &uri, reader()).await;
             assert_eq!(body["items"].as_array().unwrap().len(), 1);
             assert_eq!(body["items"][0]["key"], "FIRST_TOKEN");
+        }
+    }
+
+    /// #2463: `PUT /projects/{project_id}/environments/{env_id}/settings`
+    /// with `container_exec_enabled`, through the router. Nothing could turn
+    /// container exec on, so the terminal refused every request; switching it
+    /// on opens a shell in the environment's containers, so it takes
+    /// `containers:exec` on top of `environments:write` and is audit-logged.
+    mod container_exec_setting_route {
+        use super::dismiss_secret_suggestion_route::{
+            app, insert_project, is_problem, test_database, untouchable_db,
+        };
+        use super::*;
+        use axum::body::Body;
+        use axum::http::{HeaderMap, Request};
+        use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+        use temps_entities::environments;
+        use temps_test_utils::TestDatabase;
+        use tower::ServiceExt;
+
+        async fn put_settings(
+            app: axum::Router,
+            project_id: i32,
+            env_id: i32,
+            body: serde_json::Value,
+            auth: Option<temps_auth::AuthContext>,
+        ) -> (StatusCode, HeaderMap, serde_json::Value) {
+            let mut request = Request::builder()
+                .method("PUT")
+                .uri(format!(
+                    "/projects/{project_id}/environments/{env_id}/settings"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            request.extensions_mut().insert(RequestMetadata {
+                ip_address: "127.0.0.1".to_string(),
+                user_agent: "container-exec-setting-test".to_string(),
+                headers: HeaderMap::new(),
+                visitor_id_cookie: None,
+                session_id_cookie: None,
+                base_url: "https://cp.example.test".to_string(),
+                scheme: "https".to_string(),
+                host: "cp.example.test".to_string(),
+                is_secure: true,
+            });
+            if let Some(auth) = auth {
+                request.extensions_mut().insert(auth);
+            }
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = if bytes.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_slice(&bytes).unwrap()
+            };
+            (status, headers, body)
+        }
+
+        async fn insert_environment(test_db: &TestDatabase, project_id: i32) -> i32 {
+            environments::ActiveModel {
+                project_id: Set(project_id),
+                name: Set("production".to_string()),
+                slug: Set("production".to_string()),
+                host: Set("production.shop.example.test".to_string()),
+                subdomain: Set("shop-production".to_string()),
+                upstreams: Set(temps_entities::upstream_config::UpstreamList::default()),
+                created_at: Set(chrono::Utc::now()),
+                updated_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            }
+            .insert(test_db.connection())
+            .await
+            .unwrap()
+            .id
+        }
+
+        async fn stored_exec_setting(test_db: &TestDatabase, env_id: i32) -> bool {
+            environments::Entity::find_by_id(env_id)
+                .one(test_db.connection())
+                .await
+                .unwrap()
+                .expect("environment row")
+                .deployment_config
+                .is_some_and(|config| config.container_exec_enabled)
+        }
+
+        #[tokio::test]
+        async fn without_a_token_it_is_401() {
+            let audit = Arc::new(RecordingAuditLogger::default());
+            let (status, _, _) = put_settings(
+                app(untouchable_db(), audit.clone(), None),
+                3,
+                4,
+                serde_json::json!({ "container_exec_enabled": true }),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(audit.serialized_operations.lock().unwrap().is_empty());
+        }
+
+        /// A `user` may edit the environment's settings but holds no
+        /// `containers:exec`, so it cannot give itself a shell. Refused before
+        /// anything is read or written.
+        #[tokio::test]
+        async fn an_environment_writer_without_containers_exec_cannot_turn_it_on() {
+            let audit = Arc::new(RecordingAuditLogger::default());
+            let user = test_auth_context(temps_auth::Role::User);
+            assert!(user.has_permission(&temps_auth::Permission::EnvironmentsWrite));
+
+            let (status, headers, body) = put_settings(
+                app(untouchable_db(), audit.clone(), None),
+                3,
+                4,
+                serde_json::json!({ "container_exec_enabled": true }),
+                Some(user),
+            )
+            .await;
+
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(is_problem(&headers), "403 must be Problem Details");
+            assert!(
+                body.to_string().contains("containers:exec")
+                    || body.to_string().contains("ContainersExec"),
+                "the refusal names the missing permission: {body}"
+            );
+            assert!(audit.serialized_operations.lock().unwrap().is_empty());
+        }
+
+        /// An explicit `null` is the field being sent, so it takes
+        /// `containers:exec` like a value does. It used to deserialize as
+        /// "absent", skip the check, and save the other settings beside it.
+        #[tokio::test]
+        async fn sending_null_without_containers_exec_is_refused() {
+            let audit = Arc::new(RecordingAuditLogger::default());
+            let user = test_auth_context(temps_auth::Role::User);
+            assert!(user.has_permission(&temps_auth::Permission::EnvironmentsWrite));
+            assert!(!user.has_permission(&temps_auth::Permission::ContainersExec));
+
+            let (status, headers, body) = put_settings(
+                app(untouchable_db(), audit.clone(), None),
+                3,
+                4,
+                serde_json::json!({
+                    "container_exec_enabled": null,
+                    "session_recording_enabled": true,
+                }),
+                Some(user),
+            )
+            .await;
+
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(is_problem(&headers), "403 must be Problem Details");
+            assert!(
+                body.to_string().contains("containers:exec")
+                    || body.to_string().contains("ContainersExec"),
+                "the refusal names the missing permission: {body}"
+            );
+            assert!(audit.serialized_operations.lock().unwrap().is_empty());
+        }
+
+        /// With `containers:exec`, a `null` is accepted and changes nothing:
+        /// exec stays on, and the audit entry records no exec change.
+        #[tokio::test]
+        async fn sending_null_with_containers_exec_leaves_the_setting_unchanged() {
+            let Some(test_db) = test_database().await else {
+                return;
+            };
+            let project_id = insert_project(&test_db).await;
+            let env_id = insert_environment(&test_db, project_id).await;
+            let admin = test_auth_context(temps_auth::Role::Admin);
+            assert!(admin.has_permission(&temps_auth::Permission::ContainersExec));
+            let audit = Arc::new(RecordingAuditLogger::default());
+
+            let (status, _, body) = put_settings(
+                app(test_db.connection_arc(), audit.clone(), None),
+                project_id,
+                env_id,
+                serde_json::json!({ "container_exec_enabled": true }),
+                Some(admin.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(stored_exec_setting(&test_db, env_id).await);
+
+            let (status, _, body) = put_settings(
+                app(test_db.connection_arc(), audit.clone(), None),
+                project_id,
+                env_id,
+                serde_json::json!({ "container_exec_enabled": null }),
+                Some(admin),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["deployment_config"]["containerExecEnabled"], true);
+            assert!(
+                stored_exec_setting(&test_db, env_id).await,
+                "null must not turn exec off"
+            );
+
+            let operations = audit.serialized_operations.lock().unwrap().clone();
+            let recorded: Vec<serde_json::Value> = operations
+                .iter()
+                .filter(|(operation, _)| operation == "ENVIRONMENT_SETTINGS_UPDATED")
+                .map(|(_, data)| {
+                    serde_json::from_str::<serde_json::Value>(data).unwrap()["updated_settings"]
+                        ["container_exec_enabled"]
+                        .clone()
+                })
+                .collect();
+            assert_eq!(
+                recorded,
+                vec![serde_json::json!(true), serde_json::Value::Null],
+                "the null write records no exec change"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_admin_turns_container_exec_on_and_off_and_each_change_is_audited() {
+            let Some(test_db) = test_database().await else {
+                return;
+            };
+            let project_id = insert_project(&test_db).await;
+            let env_id = insert_environment(&test_db, project_id).await;
+            assert!(
+                !stored_exec_setting(&test_db, env_id).await,
+                "off by default"
+            );
+            let audit = Arc::new(RecordingAuditLogger::default());
+
+            let (status, _, body) = put_settings(
+                app(test_db.connection_arc(), audit.clone(), None),
+                project_id,
+                env_id,
+                serde_json::json!({ "container_exec_enabled": true }),
+                Some(test_auth_context(temps_auth::Role::Admin)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["deployment_config"]["containerExecEnabled"], true);
+            assert!(stored_exec_setting(&test_db, env_id).await);
+
+            let (status, _, body) = put_settings(
+                app(test_db.connection_arc(), audit.clone(), None),
+                project_id,
+                env_id,
+                serde_json::json!({ "container_exec_enabled": false }),
+                Some(test_auth_context(temps_auth::Role::Admin)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(!stored_exec_setting(&test_db, env_id).await);
+
+            let operations = audit.serialized_operations.lock().unwrap().clone();
+            let recorded: Vec<serde_json::Value> = operations
+                .iter()
+                .filter(|(operation, _)| operation == "ENVIRONMENT_SETTINGS_UPDATED")
+                .map(|(_, data)| {
+                    serde_json::from_str::<serde_json::Value>(data).unwrap()["updated_settings"]
+                        ["container_exec_enabled"]
+                        .clone()
+                })
+                .collect();
+            assert_eq!(
+                recorded,
+                vec![serde_json::json!(true), serde_json::json!(false)]
+            );
+        }
+
+        /// A settings save that does not mention exec leaves it as it was and
+        /// needs no `containers:exec`: the console resends the other fields
+        /// on every save.
+        #[tokio::test]
+        async fn other_settings_saves_leave_container_exec_untouched() {
+            let Some(test_db) = test_database().await else {
+                return;
+            };
+            let project_id = insert_project(&test_db).await;
+            let env_id = insert_environment(&test_db, project_id).await;
+            let audit = Arc::new(RecordingAuditLogger::default());
+            let (status, _, body) = put_settings(
+                app(test_db.connection_arc(), audit.clone(), None),
+                project_id,
+                env_id,
+                serde_json::json!({ "container_exec_enabled": true }),
+                Some(test_auth_context(temps_auth::Role::Admin)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+
+            let (status, _, body) = put_settings(
+                app(test_db.connection_arc(), audit.clone(), None),
+                project_id,
+                env_id,
+                serde_json::json!({ "session_recording_enabled": true }),
+                Some(test_auth_context(temps_auth::Role::User)),
+            )
+            .await;
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(stored_exec_setting(&test_db, env_id).await);
         }
     }
 }

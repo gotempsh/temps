@@ -355,7 +355,7 @@ pub struct PageQuery {
 /// `(page, page_size)` clamped: page from 1, size 1 to 100, default 20.
 pub(crate) fn normalize_pagination(page: Option<u64>, page_size: Option<u64>) -> (u64, u64) {
     (
-        page.unwrap_or(1).max(1),
+        temps_core::pagination::clamp_page(page),
         page_size.unwrap_or(20).clamp(1, 100),
     )
 }

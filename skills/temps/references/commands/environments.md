@@ -13,6 +13,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`environments resources`](#environments-resources)
 - [`environments timeouts`](#environments-timeouts)
 - [`environments force-https`](#environments-force-https)
+- [`environments container-exec`](#environments-container-exec)
 - [`environments scale`](#environments-scale)
 - [`environments placement`](#environments-placement)
 - [`environments isolation`](#environments-isolation)
@@ -41,6 +42,7 @@ Manage environments and environment variables
 - `resources` - View or set CPU/memory resources for an environment
 - `timeouts` - View or set upstream request/idle timeouts for an environment
 - `force-https` - View or set the HTTP to HTTPS redirect override for an environment
+- `container-exec` - View, allow or refuse running commands and terminals in an environment's containers
 - `scale` - View or set the number of replicas for an environment
 - `placement` - Where the scheduler would run an environment's replicas, and why
 - `isolation` - How an environment's replicas are isolated: a container (process) or a Firecracker microVM (micro_vm). Honoured only for environments whose deployments run on the workload plane
@@ -249,6 +251,21 @@ View or set the HTTP to HTTPS redirect override for an environment
 | `--inherit` | Clear the override and follow the proxy default | - | No |
 | `--json` | Output in JSON format | - | No |
 
+### `environments container-exec`
+
+View, allow or refuse running commands and terminals in an environment's containers
+
+**Usage:** `environments container-exec <environment> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--enable` | Allow the container exec and terminal API (needs environments:write and containers:exec) | - | No |
+| `--disable` | Refuse exec and terminal sessions in this environment, the default (needs environments:write and containers:exec) | - | No |
+| `--json` | Output in JSON format | - | No |
+
 ### `environments scale`
 
 View or set the number of replicas for an environment
@@ -282,7 +299,7 @@ Show the nodes each replica would run on now, the eligible nodes ranked, and the
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments placement recommend`
@@ -295,7 +312,7 @@ Recommend target nodes from where the environment actually ran (recommended, nev
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--window-days <days>` | How many days of history to consider (1-90, default 7) | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -318,7 +335,7 @@ Show the isolation and whether it takes effect
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments isolation set`
@@ -331,7 +348,7 @@ Set the isolation: process or micro_vm (a microVM replica only runs on a node th
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `environments volumes`
@@ -357,7 +374,7 @@ List the environment's volumes, newest first
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--page <page>` | Page number (default 1) | - | No |
 | `--page-size <size>` | Results per page (default 20, max 100) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -372,7 +389,7 @@ Create a volume (attach it to mount it)
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `-n, --name <name>` | Volume name: 2-64 characters of a-z, 0-9, "_", "." or "-" | - | Yes |
 | `--size-mb <mb>` | Size in MB, when the backend supports a size | - | No |
 | `--retain` | Keep the data when the volume is deleted | - | No |
@@ -388,7 +405,7 @@ Show whether the next deploy mounts the attached volumes, and what to fix if not
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments volumes attach`
@@ -401,7 +418,7 @@ Mount a volume (id or name) into every replica at --mount-path
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--mount-path <path>` | Absolute path inside each replica | - | Yes |
 | `--read-only` | Mount it read-only | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -416,7 +433,7 @@ Stop mounting a volume (id or name); its data is kept
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments volumes rm` (alias: `delete`)
@@ -431,7 +448,7 @@ Delete a volume (id or name), and its data unless it was created with --retain
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation (alias for --force) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -459,7 +476,7 @@ Show the login requirement and whether the proxy enforces it now
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments ingress set`
@@ -472,7 +489,7 @@ Require visitors to sign in to Temps, or stop requiring it
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--require-login` | Require sign-in only when ingress mode is enforce. Check login_enforced in JSON output or Enforced now in text output | - | No |
 | `--no-require-login` | Visitors do not need to sign in | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -536,7 +553,7 @@ Show or set whether the environment's deployments record their outbound connecti
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--on` | Record outbound connections | - | No |
 | `--off` | Stop recording | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -551,7 +568,7 @@ List the outbound connections a recording environment's deployments made, newest
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--page <n>` | Page number (default 1) | - | No |
 | `--per-page <n>` | Records per page (default 20, max 100) | - | No |
 | `--outcome <outcome>` | Only allowed, refused or failed connections | - | No |
@@ -986,6 +1003,8 @@ Change any setting of one environment (by its numeric ID); flags left out keep t
 | `--no-performance-metrics-enabled` | Set performance_metrics_enabled to false | - | No |
 | `--session-recording-enabled` | Record visitor sessions | - | No |
 | `--no-session-recording-enabled` | Set session_recording_enabled to false | - | No |
+| `--container-exec-enabled` | Allow commands and terminals in the containers (needs containers:exec) | - | No |
+| `--no-container-exec-enabled` | Set container_exec_enabled to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |

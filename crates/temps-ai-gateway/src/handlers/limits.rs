@@ -250,7 +250,7 @@ async fn get_limits_overview(
 ) -> Result<impl IntoResponse, Problem> {
     require_limits_reader(&auth)?;
 
-    let page = query.page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page(query.page);
     let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
     let instance = app_state
         .limits_service
@@ -329,7 +329,10 @@ pub(crate) async fn read_project_limits(
         .limits_service
         .effective_limits(project_id)
         .await?;
-    let month_spend_microcents = app_state.limits_service.month_spend(project_id).await?;
+    let month_spend_microcents = app_state
+        .limits_service
+        .reported_month_spend(project_id)
+        .await?;
     Ok(ProjectLimitsResponse {
         project_id,
         stored: stored.into(),

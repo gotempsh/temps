@@ -578,6 +578,11 @@ mod tests {
             fetch_once(&config, &shield, None).await.unwrap(),
             Fetched::NotServed
         );
+        *plane.answer.lock().unwrap() = Answer::Forbidden;
+        assert_eq!(
+            fetch_once(&config, &shield, None).await.unwrap(),
+            Fetched::NotServed
+        );
         *plane.answer.lock().unwrap() = Answer::Failing;
         assert!(fetch_once(&config, &shield, None).await.is_err());
         assert_eq!(shield.revision(), 0);

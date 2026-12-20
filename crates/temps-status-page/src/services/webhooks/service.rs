@@ -148,7 +148,7 @@ impl StatusPageWebhookService {
         page: u64,
         page_size: u64,
     ) -> Result<StatusPageWebhookListResponse, WebhookError> {
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page(Some(page));
         let page_size = page_size.clamp(1, 100);
         self.ensure_page(status_page_id).await?;
         let paginator = status_page_webhooks::Entity::find()

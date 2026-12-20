@@ -140,6 +140,7 @@ LAYERS: dict[str, str] = {
     "temps-domains": "domain",
     "temps-email": "domain",
     "temps-email-tracking": "domain",
+    "temps-email-inbound": "domain",
     "temps-environments": "domain",
     "temps-external-plugins": "domain",
     "temps-flags": "domain",

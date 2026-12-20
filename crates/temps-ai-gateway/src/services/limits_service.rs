@@ -57,6 +57,9 @@ const SPEND_CACHE_TTL: Duration = Duration::from_secs(5);
 /// When a caller refused only because the rest of the budget is held by running
 /// requests should try again.
 const HELD_RETRY_AFTER_SECS: u64 = 5;
+/// How long a client is told to wait while usage of the project's earlier
+/// requests waits to be written: about one replay of the waiting rows.
+const UNRECORDED_RETRY_AFTER_SECS: u64 = 30;
 const INSTANCE_SCOPE: &str = "instance";
 
 // ============================================================================
@@ -333,9 +336,12 @@ impl AiLimitsService {
     /// reservation is settled or dropped; `expected_cost` (in microcents) is
     /// only awaited then.
     ///
-    /// A failure to read the configured limits or the spend total never takes
-    /// the gateway down: it is logged and the rate limit (which needs no I/O)
-    /// still applies with the built-in default.
+    /// When the configured limits cannot be read, an operator-funded request is
+    /// refused with [`AiGatewayError::LimitsUnavailable`]: whether a budget
+    /// applies is unknown, so it cannot be let through uncounted. A
+    /// caller-funded one gets the built-in default rate limit (which needs no
+    /// I/O). A failure to read the spend total allows the request unless the
+    /// project has usage rows waiting to be written.
     pub(crate) async fn enforce(
         &self,
         project_id: i32,
@@ -344,11 +350,23 @@ impl AiLimitsService {
     ) -> Result<Option<BudgetReservation>, AiGatewayError> {
         let limits = match self.effective_limits(project_id).await {
             Ok(limits) => limits,
+            // Without its limits, a request on the operator's key cannot be
+            // checked against the project's budget, so it is refused rather
+            // than let through uncounted.
+            Err(limits_error) if !caller_funded => {
+                error!(
+                    project_id,
+                    error = %limits_error,
+                    "Could not load AI gateway limits; refusing the operator-funded request"
+                );
+                return Err(self.limits_unavailable(project_id));
+            }
             Err(limits_error) => {
                 error!(
                     project_id,
                     error = %limits_error,
-                    "Could not load AI gateway limits; applying the built-in default"
+                    "Could not load AI gateway limits; applying the built-in rate limit to the \
+                     caller-funded request"
                 );
                 resolve(None, None)
             }
@@ -366,11 +384,14 @@ impl AiLimitsService {
                     drop(self.hold(project_id, limit, 0)?);
                     budget = Some(limit);
                 }
-                Err(spend_error) => warn!(
-                    project_id,
-                    error = %spend_error,
-                    "Could not read AI spend for budget check; allowing the request"
-                ),
+                Err(spend_error) => {
+                    self.refuse_while_unrecorded(project_id)?;
+                    warn!(
+                        project_id,
+                        error = %spend_error,
+                        "Could not read AI spend for budget check; allowing the request"
+                    );
+                }
             }
         }
 
@@ -392,6 +413,28 @@ impl AiLimitsService {
                 self.hold(project_id, budget, expected).map(Some)
             }
             None => Ok(None),
+        }
+    }
+
+    fn limits_unavailable(&self, project_id: i32) -> AiGatewayError {
+        AiGatewayError::LimitsUnavailable {
+            project_id,
+            awaiting_rows: self.ledger.awaiting_rows_of(project_id),
+            retry_after_secs: UNRECORDED_RETRY_AFTER_SECS,
+        }
+    }
+
+    /// A project whose spend cannot be read is let through, except while
+    /// usage of its paid requests waits to be written: the spend it would be
+    /// let through on is then known to be short.
+    fn refuse_while_unrecorded(&self, project_id: i32) -> Result<(), AiGatewayError> {
+        match self.ledger.awaiting_rows_of(project_id) {
+            0 => Ok(()),
+            awaiting_rows => Err(AiGatewayError::UsageUnrecorded {
+                project_id,
+                awaiting_rows,
+                retry_after_secs: UNRECORDED_RETRY_AFTER_SECS,
+            }),
         }
     }
 
@@ -417,6 +460,11 @@ impl AiLimitsService {
                     held_microcents: held,
                     retry_after_secs: HELD_RETRY_AFTER_SECS,
                 },
+                Refused::Unrecorded { awaiting_rows } => AiGatewayError::UsageUnrecorded {
+                    project_id,
+                    awaiting_rows,
+                    retry_after_secs: UNRECORDED_RETRY_AFTER_SECS,
+                },
             })
     }
 
@@ -437,15 +485,16 @@ impl AiLimitsService {
                 error!(
                     project_id,
                     error = %limits_error,
-                    "Could not load AI gateway limits; holding no budget for the request"
+                    "Could not load AI gateway limits; refusing the operator-funded request"
                 );
-                None
+                return Err(self.limits_unavailable(project_id));
             }
         };
         let Some(budget) = budget else {
             return Ok(None);
         };
         if let Err(spend_error) = self.month_spend(project_id).await {
+            self.refuse_while_unrecorded(project_id)?;
             warn!(
                 project_id,
                 error = %spend_error,
@@ -471,9 +520,25 @@ impl AiLimitsService {
         request: &R,
         generates: bool,
     ) -> Result<Option<BudgetReservation>, AiGatewayError> {
-        let expected_cost = async {
+        self.enforce_sized_request(gateway, project_id, byok, model, || {
             let body = serde_json::to_value(request).unwrap_or_default();
-            let expected = ExpectedTokens::of_request(&body, generates);
+            ExpectedTokens::of_request(&body, generates)
+        })
+        .await
+    }
+
+    /// [`Self::enforce_request`] for a request sized by `size`, which runs
+    /// only when a budget applies.
+    pub(crate) async fn enforce_sized_request(
+        &self,
+        gateway: &GatewayService,
+        project_id: i32,
+        byok: &ByokOverride,
+        model: &str,
+        size: impl FnOnce() -> ExpectedTokens,
+    ) -> Result<Option<BudgetReservation>, AiGatewayError> {
+        let expected_cost = async {
+            let expected = size();
             // A request no provider can be resolved for is priced as a model no
             // price covers; it fails right after, releasing what it held.
             let provider = gateway
@@ -486,6 +551,12 @@ impl AiLimitsService {
         };
         self.enforce(project_id, byok.is_caller_funded(), expected_cost)
             .await
+    }
+
+    /// A project's `(recorded, reserved, settled)` spend in the ledger.
+    #[cfg(test)]
+    pub(crate) fn ledger_spend(&self, project_id: i32) -> (i64, i64, i64) {
+        self.ledger.spend_of(project_id)
     }
 
     /// Limits that apply to `project_id` after inheritance.
@@ -572,6 +643,20 @@ impl AiLimitsService {
             })
     }
 
+    /// Queue again the usage rows an earlier run kept because the database
+    /// refused them, holding their cost against each project's budget again,
+    /// and start writing them. Called once at startup; returns how many.
+    pub fn resume_unwritten_usage(&self) -> usize {
+        self.usage_service.resume_unwritten(&self.ledger)
+    }
+
+    /// What the limits view reports as spent this month: the usage rows,
+    /// plus the cost of paid requests whose rows wait to be written.
+    pub async fn reported_month_spend(&self, project_id: i32) -> Result<i64, AiGatewayError> {
+        let recorded = self.month_spend(project_id).await?;
+        Ok(recorded.saturating_add(self.ledger.unrecorded_of(project_id)))
+    }
+
     /// Stored (un-inherited) limits for a scope, if the scope has a row.
     pub async fn get_settings(
         &self,
@@ -592,7 +677,7 @@ impl AiLimitsService {
         page: u64,
         page_size: u64,
     ) -> Result<(Vec<(i32, LimitSettings)>, u64), AiGatewayError> {
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page(Some(page));
         let page_size = page_size.clamp(1, 100);
         // A reset clears both columns but keeps the row; a row that sets
         // nothing is not an override, so it must not be listed (or counted).
@@ -950,22 +1035,51 @@ mod tests {
             }
             other => panic!("expected RateLimited, got {other:?}"),
         }
-        // Another project is untouched by project 7's exhaustion.
-        // (Its limits are not mocked, so it falls back to the built-in default.)
-        service.enforce(8, false, no_cost()).await.unwrap();
+        // Another project is untouched by project 7's exhaustion. (Its limits
+        // are not mocked, so a request on the caller's own key falls back to
+        // the built-in default rate.)
+        service.enforce(8, true, no_cost()).await.unwrap();
     }
 
     #[tokio::test]
-    async fn enforce_applies_the_default_when_limits_cannot_be_loaded() {
-        // An empty mock fails the config query; the limiter must still run.
+    async fn enforce_applies_the_default_rate_when_limits_cannot_be_loaded() {
+        // An empty mock fails the config query; the limiter must still run
+        // for requests on the caller's own key.
         let service = service_with(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
         for _ in 0..DEFAULT_MAX_REQUESTS_PER_MINUTE {
-            service.enforce(3, false, no_cost()).await.unwrap();
+            service.enforce(3, true, no_cost()).await.unwrap();
         }
         assert!(matches!(
-            service.enforce(3, false, no_cost()).await.unwrap_err(),
+            service.enforce(3, true, no_cost()).await.unwrap_err(),
             AiGatewayError::RateLimited { project_id: 3, .. }
         ));
+    }
+
+    /// Without its limits, whether the project's budget allows a request on
+    /// the operator's key is unknown: it is refused, not let through
+    /// uncounted.
+    #[tokio::test]
+    async fn operator_funded_requests_are_refused_while_limits_cannot_be_loaded() {
+        let service = service_with(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let unavailable = |error: AiGatewayError| match error {
+            AiGatewayError::LimitsUnavailable {
+                project_id,
+                retry_after_secs,
+                ..
+            } => {
+                assert_eq!(project_id, 3);
+                assert_eq!(retry_after_secs, UNRECORDED_RETRY_AFTER_SECS);
+            }
+            other => panic!("expected LimitsUnavailable, got {other:?}"),
+        };
+        unavailable(service.enforce(3, false, no_cost()).await.unwrap_err());
+        unavailable(
+            service
+                .hold_request(3, "anthropic", "claude-opus-5-5", 1, 1)
+                .await
+                .unwrap_err(),
+        );
+        assert!(service.enforce(3, true, no_cost()).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1054,6 +1168,60 @@ mod tests {
             "spend".to_string(),
             sea_orm::Value::BigInt(Some(spend)),
         )])
+    }
+
+    #[tokio::test]
+    async fn paid_requests_wait_while_a_paid_reply_has_no_usage_row_even_if_spend_cannot_be_read() {
+        let service = service_with(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![config_row("project:4", Some(0), Some(1_000_000))]])
+                .append_query_results([vec![spend_row(0)]])
+                // Then the database refuses every read.
+                .into_connection(),
+        );
+        let reservation = service
+            .enforce(4, false, async { 10 })
+            .await
+            .unwrap()
+            .expect("a budget applies");
+        // The reply's row could not be written: its cost waits to be.
+        let unrecorded = reservation.keep_unrecorded(500);
+
+        let refused = |error: AiGatewayError| match error {
+            AiGatewayError::UsageUnrecorded {
+                project_id,
+                awaiting_rows,
+                retry_after_secs,
+            } => {
+                assert_eq!((project_id, awaiting_rows), (4, 1));
+                assert_eq!(retry_after_secs, UNRECORDED_RETRY_AFTER_SECS);
+            }
+            other => panic!("expected UsageUnrecorded, got {other:?}"),
+        };
+        refused(service.enforce(4, false, no_cost()).await.unwrap_err());
+        // The limits view counts what the rows are missing.
+        assert_eq!(service.reported_month_spend(4).await.unwrap(), 500);
+
+        // The spend can no longer be read, which on its own lets a request
+        // through; with a row known to be missing it must not.
+        service.spend_cache.invalidate(&4).await;
+        refused(service.enforce(4, false, no_cost()).await.unwrap_err());
+        refused(
+            service
+                .hold_request(4, "anthropic", "claude-opus-5-5", 1, 1)
+                .await
+                .unwrap_err(),
+        );
+        // Callers paying with their own key are not held back.
+        assert!(service.enforce(4, true, no_cost()).await.unwrap().is_none());
+
+        // Once the row is written, requests are let through again.
+        unrecorded.written(500);
+        assert!(service
+            .enforce(4, false, no_cost())
+            .await
+            .unwrap()
+            .is_none());
     }
 
     /// Room for one request, thirty at once: one is admitted, the rest wait for

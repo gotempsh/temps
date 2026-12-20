@@ -1861,6 +1861,19 @@ WHERE project.id = $2
                             .add(deployments::Column::Id.gt(deployment.id)),
                     ),
             )
+            // A Git push refused because only an instance administrator may
+            // deploy the project is recorded as a deployment marked refused.
+            // It never ran, so it must not stop the administrator's
+            // deployment from taking the route. Any other newer deployment,
+            // failed or not, still counts.
+            .filter(sea_orm::sea_query::Expr::cust(
+                crate::services::job_processor::not_refused_for_instance_admin_sql(),
+            ))
+            // Nor does a source upload kept as failed because it could not
+            // be planned or queued: it never started either.
+            .filter(sea_orm::sea_query::Expr::cust(
+                crate::services::uploaded_source::not_never_started_sql(),
+            ))
             .order_by_desc(deployments::Column::CreatedAt)
             .order_by_desc(deployments::Column::Id)
             .one(transaction)
@@ -4166,6 +4179,209 @@ mod teardown_tests {
             .unwrap()
             .unwrap();
         assert_eq!(newer.state, "pending");
+    }
+
+    /// Fixture database, skipping only where no container can be started for
+    /// it: a database that cannot be set up is a failure, not a pass.
+    async fn fixture_database_or_skip() -> Option<TestDatabase> {
+        match TestDatabase::with_migrations().await {
+            Ok(db) => Some(db),
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker not available, skipping");
+                None
+            }
+            Err(error) => panic!("fixture database: {error}"),
+        }
+    }
+
+    /// Mark `deployment_id` as a Git push refused for want of an instance
+    /// administrator, as the job processor records it.
+    async fn mark_refused_for_instance_admin(db: &Arc<DbConnection>, deployment_id: i32) {
+        let mut marker = serde_json::Map::new();
+        marker.insert(
+            crate::services::job_processor::REFUSED_DEPLOYMENT_CONTEXT_KEY.to_string(),
+            serde_json::Value::String(
+                crate::services::job_processor::REFUSED_INSTANCE_ADMIN_REQUIRED.to_string(),
+            ),
+        );
+        deployments::Entity::update_many()
+            .col_expr(
+                deployments::Column::ContextVars,
+                sea_orm::sea_query::Expr::value(serde_json::Value::Object(marker)),
+            )
+            .filter(deployments::Column::Id.eq(deployment_id))
+            .exec(db.as_ref())
+            .await
+            .expect("mark the deployment refused");
+    }
+
+    /// A newer deployment marked as a refused Git push to a project only an
+    /// instance administrator may deploy never ran and must not stop a
+    /// running deployment from taking the route.
+    #[tokio::test]
+    async fn test_promote_if_latest_ignores_a_newer_refused_git_deployment() {
+        let Some(test_db) = fixture_database_or_skip().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, environment) = seed_project_env(&db).await;
+        let running =
+            insert_deployment(&db, project.id, environment.id, "admin-deploy", "running").await;
+        let refused =
+            insert_deployment(&db, project.id, environment.id, "refused-push", "failed").await;
+        mark_refused_for_instance_admin(&db, refused.id).await;
+        let job = make_job(db.clone(), running.id, Arc::new(RecordingDeployer::new()));
+
+        assert!(job
+            .promote_if_latest(running.id)
+            .await
+            .expect("promotion check"));
+
+        let environment = environments::Entity::find_by_id(environment.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            environment.current_deployment_id,
+            Some(running.id),
+            "the running deployment takes the route despite the refused push {}",
+            refused.id
+        );
+        let running = deployments::Entity::find_by_id(running.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(running.state, "running");
+    }
+
+    /// A source upload kept as failed because it could not be planned or
+    /// queued never started. It must not stop an earlier deployment, still
+    /// building when the upload came in, from taking the route once it
+    /// finishes.
+    #[tokio::test]
+    async fn test_promote_if_latest_ignores_a_newer_source_upload_that_never_started() {
+        let Some(test_db) = fixture_database_or_skip().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, environment) = seed_project_env(&db).await;
+        let building =
+            insert_deployment(&db, project.id, environment.id, "still-building", "running").await;
+        let upload =
+            insert_deployment(&db, project.id, environment.id, "kept-upload", "pending").await;
+        let mut kept: deployments::ActiveModel = upload.into();
+        kept.upload_request_id = Set(Some("upload-attempt-1".to_string()));
+        let upload = kept
+            .update(db.as_ref())
+            .await
+            .expect("set upload_request_id");
+        let temp_dir = std::env::temp_dir().join(format!("kept_upload_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let (queue, _receiver) = temps_queue::BroadcastQueueService::create_broadcast_channel(100);
+        let executor = crate::services::workflow_execution_service::tests::service_publishing_to(
+            db.clone(),
+            Arc::new(queue) as Arc<dyn temps_core::JobQueue>,
+        )
+        .await
+        .expect("workflow executor");
+        crate::services::uploaded_source::abandon_uploaded_source(
+            &db,
+            &Arc::new(temps_deployment_logs::LogService::new(temp_dir.clone())),
+            &executor,
+            &upload,
+            0,
+            &temp_dir.join("never-written.zip"),
+            "Queueing the deployment failed: queue closed".to_string(),
+        )
+        .await;
+        std::fs::remove_dir_all(&temp_dir).ok();
+        let upload = deployments::Entity::find_by_id(upload.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .expect("the upload is kept");
+        assert_eq!(upload.state, "failed");
+
+        let job = make_job(db.clone(), building.id, Arc::new(RecordingDeployer::new()));
+        assert!(
+            job.promote_if_latest(building.id)
+                .await
+                .expect("promotion check"),
+            "the kept upload {} never started and supersedes nothing",
+            upload.id
+        );
+        let environment = environments::Entity::find_by_id(environment.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(environment.current_deployment_id, Some(building.id));
+    }
+
+    /// Only the refusal marker exempts a newer deployment. A newer failed
+    /// deployment without it (a rollback or promotion that failed before
+    /// planning jobs) still supersedes a running one, and newer pending work
+    /// still wins over a running deployment even when a refusal sits between
+    /// them.
+    #[tokio::test]
+    async fn test_promote_if_latest_still_yields_to_newer_unmarked_or_pending_work() {
+        let Some(test_db) = fixture_database_or_skip().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, environment) = seed_project_env(&db).await;
+
+        // An unmarked failed deployment with no jobs supersedes.
+        let first =
+            insert_deployment(&db, project.id, environment.id, "first-running", "running").await;
+        let unmarked =
+            insert_deployment(&db, project.id, environment.id, "failed-rollback", "failed").await;
+        let first_job = make_job(db.clone(), first.id, Arc::new(RecordingDeployer::new()));
+        assert!(
+            !first_job
+                .promote_if_latest(first.id)
+                .await
+                .expect("promotion check behind an unmarked failure"),
+            "a newer unmarked failed deployment {} must still supersede",
+            unmarked.id
+        );
+
+        // Newer pending work wins even with a refusal before it.
+        let second =
+            insert_deployment(&db, project.id, environment.id, "second-running", "running").await;
+        let refused =
+            insert_deployment(&db, project.id, environment.id, "refused-push", "failed").await;
+        mark_refused_for_instance_admin(&db, refused.id).await;
+        let pending =
+            insert_deployment(&db, project.id, environment.id, "newer-pending", "pending").await;
+        let second_job = make_job(db.clone(), second.id, Arc::new(RecordingDeployer::new()));
+        assert!(
+            !second_job
+                .promote_if_latest(second.id)
+                .await
+                .expect("promotion check behind pending work"),
+            "newer pending deployment {} must still win",
+            pending.id
+        );
+
+        let environment = environments::Entity::find_by_id(environment.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(environment.current_deployment_id, None);
+        for superseded in [first.id, second.id] {
+            let row = deployments::Entity::find_by_id(superseded)
+                .one(db.as_ref())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, "stopped", "deployment {superseded}");
+        }
     }
 
     #[tokio::test]
