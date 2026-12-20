@@ -46,6 +46,7 @@ import {
   type LibraryExample,
 } from '@/lib/plain-http-setup'
 
+import { IdentityModeGate } from '../IdentityModeGate'
 import { useCookielessTracker } from '../use-cookieless-tracker'
 import { findSignal, useIngestSetup } from './use-ingest-setup'
 
@@ -504,25 +505,30 @@ export function PlainHttpSetupView({
   )
 }
 
-/** The plain HTTP option of a setup flow, loading its own setup. */
+/**
+ * The plain HTTP option of a setup flow, loading its own setup and, for
+ * analytics and session replay, the project's identity mode: their code and
+ * prompt wait for the saved mode instead of assuming one.
+ */
 export function PlainHttpSetup({
   project,
   signal,
   environmentId,
   credentialValue,
   showCredentialStep,
-  cookieless,
 }: {
   project: ProjectRef
   signal: IngestSignalName
   environmentId?: number
   credentialValue?: string
   showCredentialStep?: boolean
-  /** See `PlainHttpSetupView`. */
-  cookieless?: boolean
 }) {
   const query = useIngestSetup(project.id, environmentId)
   const setup = findSignal(query.data, signal)
+  const identity = useCookielessTracker(
+    project.id,
+    dependsOnIdentityMode(signal)
+  )
 
   if (query.isPending) {
     return (
@@ -569,14 +575,16 @@ export function PlainHttpSetup({
           </AlertDescription>
         </Alert>
       )}
-      <PlainHttpSetupView
-        project={project}
-        setup={setup}
-        origin={window.location.origin}
-        credentialValue={credentialValue}
-        showCredentialStep={showCredentialStep}
-        cookieless={cookieless}
-      />
+      <IdentityModeGate identity={identity}>
+        <PlainHttpSetupView
+          project={project}
+          setup={setup}
+          origin={window.location.origin}
+          credentialValue={credentialValue}
+          showCredentialStep={showCredentialStep}
+          cookieless={identity.cookieless}
+        />
+      </IdentityModeGate>
     </div>
   )
 }

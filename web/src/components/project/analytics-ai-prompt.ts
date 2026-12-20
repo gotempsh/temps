@@ -43,15 +43,24 @@ const PROVIDER_OPTIONS = `- \`basePath\`: where the tracker sends its data (defa
 - \`cookieless\`: store nothing on the device (no visitor or session id)`
 
 /**
+ * The command that runs the Temps skill for analytics, carrying the
+ * project's identity mode: the copyable command in the setup wizard and the
+ * one in the hand-off prompt are the same text.
+ */
+export function analyticsSkillCommand(cookieless: boolean): string {
+  return cookieless
+    ? '/temps add analytics with the cookieless prop on TempsAnalyticsProvider'
+    : '/temps add analytics'
+}
+
+/**
  * How to run the Temps skill. The skill does not know the project's identity
  * mode and installs the default, persistent tracker, so a cookieless
  * project's prompt tells it, and never lets the agent skip the setup below,
  * which carries the `cookieless` prop.
  */
 function skillSection(cookieless: boolean): string {
-  const invoke = cookieless
-    ? '/temps add analytics with the cookieless prop on TempsAnalyticsProvider'
-    : '/temps add analytics'
+  const invoke = analyticsSkillCommand(cookieless)
   const after = cookieless
     ? 'This project is cookieless. Left to its defaults the skill installs a tracker that stores a visitor id, so after it runs, compare its code with the Setup below: every `TempsAnalyticsProvider` passes `cookieless`, and nothing stores a visitor or session id (no cookie, localStorage or sessionStorage).'
     : 'If the skill is already installed, just run `/temps add analytics` and skip the manual steps below.'

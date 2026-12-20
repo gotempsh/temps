@@ -43,13 +43,14 @@ import {
 } from '@/api/client/@tanstack/react-query.gen'
 import { useAnalyticsCheck } from './use-analytics-check'
 import { withCookielessTracker } from './analytics-tracker-snippets'
+import { IdentityModeGate } from './IdentityModeGate'
 import { useCookielessTracker } from './use-cookieless-tracker'
 import {
   sdkFrameworkSetups,
   type SdkFrameworkId,
   type SdkFrameworkSetup,
 } from './analytics-framework-setups'
-import { analyticsAiPrompt } from './analytics-ai-prompt'
+import { analyticsAiPrompt, analyticsSkillCommand } from './analytics-ai-prompt'
 import { AnalyticsIngestKey, ProjectResponse } from '@/api/client/types.gen'
 import { AiAgentsDetail } from '@/components/analytics/AiAgentsDetail'
 import { VisitorGlobePage } from '@/components/analytics/VisitorGlobe'
@@ -1446,7 +1447,8 @@ function AnalyticsSetup({ project }: ProjectAnalyticsProps) {
   )
   const [selectedPackageManager, setSelectedPackageManager] =
     React.useState('npm')
-  const { cookieless } = useCookielessTracker(project.id)
+  const identity = useCookielessTracker(project.id)
+  const { cookieless } = identity
 
   // Package manager commands
   const getInstallCommand = (basePackage: string) => {
@@ -1618,172 +1620,178 @@ function AnalyticsSetup({ project }: ProjectAnalyticsProps) {
 
       {wizardStep === 'install' && (
         <div className="space-y-6">
-          <div className="flex items-center justify-between gap-3 rounded-lg border bg-card p-4">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="rounded-md bg-muted p-2">
-                {(selectedFrameworkData?.icon || ReactIcon)()}
-              </div>
-              <div className="min-w-0">
-                <p className="font-medium leading-none">
-                  {selectedFrameworkData.name}
-                </p>
-                {selectedFrameworkData.description && (
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    {selectedFrameworkData.description}
+          {/* Every snippet, prompt and command below depends on the saved
+              identity mode; none is built from the cookieless fallback. */}
+          <IdentityModeGate identity={identity}>
+            <div className="flex items-center justify-between gap-3 rounded-lg border bg-card p-4">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="rounded-md bg-muted p-2">
+                  {(selectedFrameworkData?.icon || ReactIcon)()}
+                </div>
+                <div className="min-w-0">
+                  <p className="font-medium leading-none">
+                    {selectedFrameworkData.name}
                   </p>
-                )}
+                  {selectedFrameworkData.description && (
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      {selectedFrameworkData.description}
+                    </p>
+                  )}
+                </div>
               </div>
+              {/* The plain HTTP view carries its own prompt. */}
+              {!isPlainHttp && !isExternal && (
+                <CopyButton
+                  value={getAnalyticsAiPrompt()}
+                  className="shrink-0 rounded-md border border-border px-3 py-1.5 text-xs font-medium"
+                >
+                  {HAND_OFF_LABEL}
+                </CopyButton>
+              )}
             </div>
-            {/* The plain HTTP view carries its own prompt. */}
-            {!isPlainHttp && !isExternal && (
-              <CopyButton
-                value={getAnalyticsAiPrompt()}
-                className="shrink-0 rounded-md border border-border px-3 py-1.5 text-xs font-medium"
-              >
-                {HAND_OFF_LABEL}
-              </CopyButton>
-            )}
-          </div>
 
-          {isPlainHttp ? (
-            <>
-              <IngestKeySetup project={project} />
-              {/* The key card above already shows the key. */}
-              <PlainHttpSetup
-                project={project}
-                signal="analytics"
-                showCredentialStep={false}
-                cookieless={cookieless}
-              />
-              <PlainHttpSetup
-                project={project}
-                signal="session_replay"
-                showCredentialStep={false}
-                cookieless={cookieless}
-              />
-            </>
-          ) : isExternal ? (
-            <>
-              {project.hosting !== 'external' && (
-                <MarkExternalNotice project={project} />
-              )}
-              <IngestKeySetup project={project} />
-            </>
-          ) : (
-            <>
-              <div className="rounded-lg border border-primary/30 bg-primary/5 p-4">
-                <div className="flex items-start gap-3">
-                  <Terminal className="mt-0.5 size-4 shrink-0 text-primary" />
-                  <div className="min-w-0 space-y-2">
-                    <div>
-                      <p className="text-sm font-medium">
-                        Using an AI coding CLI? Run the Temps skill.
-                      </p>
-                      <p className="mt-1 text-xs text-muted-foreground">
-                        Works with Claude Code, OpenCode, Codex, and any CLI
-                        that supports skills. The{' '}
-                        <code className="rounded bg-muted px-1 py-0.5 text-[11px]">
-                          temps
-                        </code>{' '}
-                        skill detects your framework and wires analytics for
-                        you.
-                      </p>
-                    </div>
-                    <div className="space-y-1.5">
-                      <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                        1. Install the skill (one-time)
-                      </p>
-                      <CodeBlock
-                        language="bash"
-                        code={`npx skills add https://github.com/gotempsh/temps --skill temps`}
-                        showCopy
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                        2. Invoke it in your CLI
-                      </p>
-                      <CodeBlock
-                        language="bash"
-                        code={`/temps add analytics`}
-                        showCopy
-                      />
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {selectedFrameworkData.packageName && (
-                <div className="space-y-3">
-                  <div className="flex items-center gap-2">
-                    <Terminal className="size-4 text-muted-foreground" />
-                    <h3 className="text-sm font-medium">1. Install the SDK</h3>
-                  </div>
-                  <div className="flex gap-1 rounded-lg border border-border bg-muted p-1 w-fit">
-                    {['npm', 'yarn', 'pnpm', 'bun'].map((pm) => {
-                      const isSelected = selectedPackageManager === pm
-                      return (
-                        <button
-                          key={pm}
-                          type="button"
-                          onClick={() => setSelectedPackageManager(pm)}
-                          className={cn(
-                            'rounded-md px-3 py-1 text-xs font-medium transition-colors',
-                            isSelected
-                              ? 'bg-background text-foreground shadow-sm'
-                              : 'text-muted-foreground hover:text-foreground'
-                          )}
-                          aria-pressed={isSelected}
-                        >
-                          {pm}
-                        </button>
-                      )
-                    })}
-                  </div>
-                  <CodeBlock
-                    language="bash"
-                    code={getInstallCommand(selectedFrameworkData.packageName)}
-                    showCopy
-                  />
-                </div>
-              )}
-
-              <div className="space-y-3">
-                <div className="flex items-center gap-2">
-                  <FileCode className="size-4 text-muted-foreground" />
-                  <h3 className="text-sm font-medium">
-                    {selectedFrameworkData.packageName ? '2' : '1'}. Wrap your
-                    app with the provider
-                  </h3>
-                </div>
-                <CodeBlock
-                  language={
-                    selectedFrameworkData.id.includes('next')
-                      ? 'typescript'
-                      : 'javascript'
-                  }
-                  code={selectedFrameworkData.setupCode}
-                  showCopy
+            {isPlainHttp ? (
+              <>
+                <IngestKeySetup project={project} />
+                {/* The key card above already shows the key. */}
+                <PlainHttpSetup
+                  project={project}
+                  signal="analytics"
+                  showCredentialStep={false}
                 />
-              </div>
+                <PlainHttpSetup
+                  project={project}
+                  signal="session_replay"
+                  showCredentialStep={false}
+                />
+              </>
+            ) : isExternal ? (
+              <>
+                {project.hosting !== 'external' && (
+                  <MarkExternalNotice project={project} />
+                )}
+                <IngestKeySetup project={project} />
+              </>
+            ) : (
+              <>
+                <div className="rounded-lg border border-primary/30 bg-primary/5 p-4">
+                  <div className="flex items-start gap-3">
+                    <Terminal className="mt-0.5 size-4 shrink-0 text-primary" />
+                    <div className="min-w-0 space-y-2">
+                      <div>
+                        <p className="text-sm font-medium">
+                          Using an AI coding CLI? Run the Temps skill.
+                        </p>
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          Works with Claude Code, OpenCode, Codex, and any CLI
+                          that supports skills. The{' '}
+                          <code className="rounded bg-muted px-1 py-0.5 text-[11px]">
+                            temps
+                          </code>{' '}
+                          skill detects your framework and wires analytics for
+                          you.
+                        </p>
+                      </div>
+                      <div className="space-y-1.5">
+                        <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                          1. Install the skill (one-time)
+                        </p>
+                        <CodeBlock
+                          language="bash"
+                          code={`npx skills add https://github.com/gotempsh/temps --skill temps`}
+                          showCopy
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                          2. Invoke it in your CLI
+                        </p>
+                        <CodeBlock
+                          language="bash"
+                          code={analyticsSkillCommand(cookieless)}
+                          showCopy
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
 
-              {selectedFrameworkData.envExample && (
+                {selectedFrameworkData.packageName && (
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-2">
+                      <Terminal className="size-4 text-muted-foreground" />
+                      <h3 className="text-sm font-medium">
+                        1. Install the SDK
+                      </h3>
+                    </div>
+                    <div className="flex gap-1 rounded-lg border border-border bg-muted p-1 w-fit">
+                      {['npm', 'yarn', 'pnpm', 'bun'].map((pm) => {
+                        const isSelected = selectedPackageManager === pm
+                        return (
+                          <button
+                            key={pm}
+                            type="button"
+                            onClick={() => setSelectedPackageManager(pm)}
+                            className={cn(
+                              'rounded-md px-3 py-1 text-xs font-medium transition-colors',
+                              isSelected
+                                ? 'bg-background text-foreground shadow-sm'
+                                : 'text-muted-foreground hover:text-foreground'
+                            )}
+                            aria-pressed={isSelected}
+                          >
+                            {pm}
+                          </button>
+                        )
+                      })}
+                    </div>
+                    <CodeBlock
+                      language="bash"
+                      code={getInstallCommand(
+                        selectedFrameworkData.packageName
+                      )}
+                      showCopy
+                    />
+                  </div>
+                )}
+
                 <div className="space-y-3">
                   <div className="flex items-center gap-2">
                     <FileCode className="size-4 text-muted-foreground" />
                     <h3 className="text-sm font-medium">
-                      3. Environment variables
+                      {selectedFrameworkData.packageName ? '2' : '1'}. Wrap your
+                      app with the provider
                     </h3>
                   </div>
                   <CodeBlock
-                    language="bash"
-                    code={selectedFrameworkData.envExample}
+                    language={
+                      selectedFrameworkData.id.includes('next')
+                        ? 'typescript'
+                        : 'javascript'
+                    }
+                    code={selectedFrameworkData.setupCode}
                     showCopy
                   />
                 </div>
-              )}
-            </>
-          )}
+
+                {selectedFrameworkData.envExample && (
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-2">
+                      <FileCode className="size-4 text-muted-foreground" />
+                      <h3 className="text-sm font-medium">
+                        3. Environment variables
+                      </h3>
+                    </div>
+                    <CodeBlock
+                      language="bash"
+                      code={selectedFrameworkData.envExample}
+                      showCopy
+                    />
+                  </div>
+                )}
+              </>
+            )}
+          </IdentityModeGate>
 
           <div className="flex items-center justify-between gap-3 pt-2">
             <Button variant="ghost" onClick={() => setWizardStep('framework')}>

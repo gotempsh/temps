@@ -1,0 +1,124 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { afterEach, expect, mock, test } from 'bun:test'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MemoryRouter } from 'react-router'
+import type { ProjectResponse } from '@/api/client'
+import { installBrowserWindow } from '@/test/dom'
+import { jsonResponse, mockApi } from '@/test/fetch-mock'
+
+// The globe pulls in three.js, which the test runner cannot load.
+mock.module('@/components/analytics/EarthGlobe', () => ({
+  EarthGlobe: () => null,
+}))
+const { ProjectAnalytics } = await import('./ProjectAnalytics')
+
+installBrowserWindow()
+afterEach(cleanup)
+
+const project = { id: 17, slug: 'demo', name: 'Demo' } as ProjectResponse
+
+type IdentityAnswer = 'pending' | 'failed' | 'persistent' | 'cookieless'
+
+/**
+ * The analytics setup wizard on its install step, with the project's
+ * identity read answering `identity`.
+ */
+async function installStep(identity: IdentityAnswer) {
+  const api = mockApi({
+    'GET /projects/17/has-events': () => jsonResponse({ has_events: false }),
+    'GET /projects/17/analytics/identity': () => {
+      if (identity === 'pending') return new Promise<Response>(() => {})
+      if (identity === 'failed') {
+        return jsonResponse({ title: 'Identity read failed' }, 500)
+      }
+      return jsonResponse({
+        accept_browser_identify: true,
+        limitations: [],
+        mode: identity,
+        project_id: 17,
+        updated_at: '2026-01-01T00:00:00Z',
+      })
+    },
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const view = render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={['/setup']}>
+        <ProjectAnalytics project={project} />
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: /Continue/ }))
+  })
+  return { view, api }
+}
+
+test('the install step waits for the identity mode instead of assuming one', async () => {
+  const { view, api } = await installStep('pending')
+  try {
+    await waitFor(() =>
+      expect(view.queryByTestId('identity-mode-loading')).not.toBeNull()
+    )
+    const html = view.container.innerHTML
+    expect(html).not.toContain('TempsAnalyticsProvider')
+    expect(html).not.toContain('/temps add analytics')
+    expect(view.queryByRole('button', { name: 'Hand off to agent' })).toBeNull()
+  } finally {
+    api.restore()
+  }
+})
+
+test('a failed identity read says so with a Retry, and hands out no setup', async () => {
+  const { view, api } = await installStep('failed')
+  try {
+    await waitFor(() =>
+      expect(view.queryByTestId('identity-mode-failed')).not.toBeNull()
+    )
+    expect(view.getByRole('button', { name: 'Retry' })).not.toBeNull()
+    const html = view.container.innerHTML
+    expect(html).not.toContain('TempsAnalyticsProvider')
+    expect(html).not.toContain('/temps add analytics')
+  } finally {
+    api.restore()
+  }
+})
+
+test('the skill command carries the project’s identity mode', async () => {
+  const cookieless = await installStep('cookieless')
+  try {
+    await waitFor(() =>
+      expect(cookieless.view.container.innerHTML).toContain(
+        '/temps add analytics with the cookieless prop on TempsAnalyticsProvider'
+      )
+    )
+  } finally {
+    cookieless.api.restore()
+    cleanup()
+  }
+
+  const persistent = await installStep('persistent')
+  try {
+    await waitFor(() =>
+      expect(persistent.view.container.innerHTML).toContain(
+        '/temps add analytics'
+      )
+    )
+    const html = persistent.view.container.innerHTML
+    expect(html).not.toContain('with the cookieless prop')
+    expect(html).not.toMatch(/TempsAnalyticsProvider[^&]*cookieless/)
+  } finally {
+    persistent.api.restore()
+  }
+})

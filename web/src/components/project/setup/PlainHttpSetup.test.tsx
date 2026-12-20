@@ -6,6 +6,7 @@ import { cleanup, fireEvent, render as mount } from '@testing-library/react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
+import { getAnalyticsIdentitySettingsOptions } from '@/api/client/@tanstack/react-query.gen'
 import { ingestSetupFixture, signalFixture } from '@/lib/ingest-setup.fixture'
 import { installBrowserWindow } from '@/test/dom'
 import {
@@ -411,4 +412,68 @@ test('the prompt waits for the identity mode before it can be copied', () => {
     <CopySetupPromptButton project={project} signal="logs" />
   )
   expect(logs).not.toContain('disabled=""')
+})
+
+/** `PlainHttpSetup` with the ingest setup loaded and the identity read in `state`. */
+function plainHttpWithIdentity(
+  signal: 'analytics' | 'session_replay',
+  state: 'pending' | 'failed' | 'persistent'
+): string {
+  const client = ingestSetupClient({
+    kind: 'loaded',
+    data: ingestSetupFixture(),
+  })
+  const identity = getAnalyticsIdentitySettingsOptions({
+    path: { project_id: project.id },
+  })
+  if (state === 'persistent') {
+    client.setQueryDefaults(identity.queryKey, { staleTime: Infinity })
+    client.setQueryData(identity.queryKey, {
+      accept_browser_identify: true,
+      limitations: [],
+      mode: 'persistent',
+      project_id: project.id,
+      updated_at: '2026-01-01T00:00:00Z',
+    })
+  } else if (state === 'failed') {
+    client
+      .getQueryCache()
+      .build(client, { queryKey: identity.queryKey })
+      .setState({
+        status: 'error',
+        data: undefined,
+        error: { detail: 'identity read failed' } as never,
+        errorUpdatedAt: Date.now(),
+        fetchStatus: 'idle',
+      })
+  }
+  return renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <PlainHttpSetup project={project} signal={signal} />
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+}
+
+// Built from the cookieless fallback, a persistent project would be handed
+// code that sends no ids and a prompt saying replay is unavailable.
+test('analytics and replay setup wait for the identity mode, then follow it', () => {
+  for (const signal of ['analytics', 'session_replay'] as const) {
+    const pending = plainHttpWithIdentity(signal, 'pending')
+    expect(pending).toContain('data-testid="identity-mode-loading"')
+    expect(pending).not.toContain(`plain-http-${signal}`)
+    expect(pending).not.toContain('Hand off to agent')
+
+    const failed = plainHttpWithIdentity(signal, 'failed')
+    expect(failed).toContain(
+      'Could not load the project&#x27;s visitor identity'
+    )
+    expect(failed).toContain('Retry')
+    expect(failed).not.toContain(`plain-http-${signal}`)
+  }
+  const replay = plainHttpWithIdentity('session_replay', 'persistent')
+  expect(replay).toContain('plain-http-session_replay')
+  expect(replay).not.toContain('session replay is off')
+  expect(replay).toContain('enableSessionRecording')
 })
