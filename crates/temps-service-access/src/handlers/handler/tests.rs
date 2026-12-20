@@ -67,16 +67,30 @@ fn test_metadata() -> RequestMetadata {
 }
 
 fn state(db: MockDatabase, audit: Arc<Audit>) -> Arc<AccessAppState> {
-    state_with_db(Arc::new(db.into_connection()), audit)
+    // A mock database answers only the queries a test lists, so it starts
+    // with the foundation copy known to be complete.
+    state_for(Arc::new(db.into_connection()), audit, true)
 }
 fn state_with_db(db: Arc<sea_orm::DatabaseConnection>, audit: Arc<Audit>) -> Arc<AccessAppState> {
+    state_for(db, audit, false)
+}
+fn state_for(
+    db: Arc<sea_orm::DatabaseConnection>,
+    audit: Arc<Audit>,
+    copied: bool,
+) -> Arc<AccessAppState> {
     let encryption = Arc::new(temps_core::EncryptionService::new(&"ab".repeat(32)).unwrap());
     let db_for_log = db.clone();
-    let service = Arc::new(ServiceAccessService::new(
+    let service = ServiceAccessService::new(
         db.clone(),
         encryption.clone(),
         Arc::new(UnavailableTokenlessBroker),
-    ));
+    );
+    let service = Arc::new(if copied {
+        service.assume_foundation_copied()
+    } else {
+        service
+    });
     let coordinator = Arc::new(crate::coordinator::ServiceAccessCoordinator::new(
         db,
         encryption,
@@ -374,7 +388,7 @@ async fn problem_mapping_never_leaks_database_sources() {
 async fn create_returns_masked_service_and_audits_only_metadata() {
     use std::collections::BTreeMap;
     let now = chrono::Utc::now();
-    let model = temps_entities::sandbox_access_services::Model {
+    let model = temps_entities::access_services::Model {
         retired_at: None,
         id: "svc_test".into(),
         project_id: Some(7),
@@ -420,9 +434,7 @@ async fn create_returns_masked_service_and_audits_only_metadata() {
 }
 
 use chrono::{Duration, Utc};
-use temps_entities::{
-    sandbox_access_services as services, sandbox_service_grants as grants, sandboxes,
-};
+use temps_entities::{access_grants as grants, access_services as services, sandboxes};
 
 fn policy() -> SandboxAccessPolicy {
     SandboxAccessPolicy {
@@ -464,6 +476,7 @@ fn grant() -> grants::Model {
         created_at: now,
         expires_at: now + Duration::seconds(60),
         revoked_at: None,
+        access_consumer_id: Some("consumer_sandbox_42".into()),
     }
 }
 fn sandbox() -> sandboxes::Model {
@@ -500,6 +513,20 @@ async fn management_routes_return_typed_success_and_audit_each_write() {
     use std::collections::BTreeMap;
     let project = || BTreeMap::from([("id".to_string(), sea_orm::Value::Int(Some(7)))]);
     let count = || BTreeMap::from([("num_items".to_string(), sea_orm::Value::BigInt(Some(1)))]);
+    let revision = || {
+        BTreeMap::from([
+            ("service_id".to_string(), sea_orm::Value::from("svc_test")),
+            ("revision".to_string(), sea_orm::Value::from(1_i32)),
+            ("policy".to_string(), sea_orm::Value::from(row().policy)),
+        ])
+    };
+    let consumer = || temps_entities::access_consumers::Model {
+        id: "consumer_sandbox_42".into(),
+        kind: "sandbox".into(),
+        sandbox_id: Some(42),
+        api_key_id: None,
+        created_at: Utc::now(),
+    };
     let mut updated = row();
     updated.version = 2;
     let mut revoked = grant();
@@ -533,6 +560,7 @@ async fn management_routes_return_typed_success_and_audit_each_write() {
                 .append_query_results([vec![sandbox()]])
                 .append_query_results([vec![count()]])
                 .append_query_results([vec![(grant(), row())]])
+                .append_query_results([vec![revision()]])
                 .append_query_results([Vec::<BTreeMap<String, sea_orm::Value>>::new()]),
             200,
             false,
@@ -542,6 +570,7 @@ async fn management_routes_return_typed_success_and_audit_each_write() {
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![row()]])
                 .append_query_results([vec![sandbox()]])
+                .append_query_results([vec![consumer()]])
                 .append_query_results([vec![grant()]]),
             201,
             true,
@@ -552,7 +581,8 @@ async fn management_routes_return_typed_success_and_audit_each_write() {
                 .append_query_results([vec![sandbox()]])
                 .append_query_results([vec![grant()]])
                 .append_query_results([vec![row()]])
-                .append_query_results([vec![revoked]]),
+                .append_query_results([vec![revoked]])
+                .append_query_results([vec![revision()]]),
             200,
             true,
         ),
@@ -582,6 +612,49 @@ async fn management_routes_return_typed_success_and_audit_each_write() {
         }
         assert_eq!(audit.0.lock().unwrap().len(), usize::from(writes));
     }
+}
+
+/// A revocation commits before its policy is decoded for the response, so a
+/// grant whose recorded and copied policies are both unreadable is still
+/// audited, and its error is answered as Problem Details.
+#[tokio::test]
+async fn a_committed_revoke_is_audited_even_when_its_policy_is_unreadable() {
+    use std::collections::BTreeMap;
+    let malformed = serde_json::json!({ "origin": 7 });
+    let mut stored = grant();
+    stored.policy_snapshot = malformed.clone();
+    let mut revoked = stored.clone();
+    revoked.version = 2;
+    revoked.revoked_at = Some(Utc::now());
+    let revision = BTreeMap::from([
+        ("service_id".to_string(), sea_orm::Value::from("svc_test")),
+        ("revision".to_string(), sea_orm::Value::from(1_i32)),
+        ("policy".to_string(), sea_orm::Value::from(malformed)),
+    ]);
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![sandbox()]])
+        .append_query_results([vec![stored]])
+        .append_query_results([vec![row()]])
+        .append_query_results([vec![revoked]])
+        .append_query_results([vec![revision]]);
+    let audit = Arc::new(Audit::default());
+    let (method, path, body) = routes()[6];
+    let response = send(
+        method,
+        path,
+        body,
+        Some(AuthContext::new_session(test_user(), Role::Admin)),
+        state(db, audit.clone()),
+    )
+    .await;
+    assert_eq!(response.status().as_u16(), 500, "{method} {path}");
+    let logged = audit.0.lock().unwrap().clone();
+    assert_eq!(logged.len(), 1, "the committed revocation is audited");
+    assert!(
+        logged[0].contains("SANDBOX_SERVICE_GRANT_REVOKED"),
+        "{logged:?}"
+    );
+    assert!(logged[0].contains("grant_test"), "{logged:?}");
 }
 
 struct ProjectPermissions {
@@ -948,7 +1021,7 @@ async fn postgres_approval_route_is_fresh_scoped_idempotent_and_audited() {
         }
     }
     assert_eq!(
-        temps_entities::sandbox_service_grants::Entity::find()
+        temps_entities::access_grants::Entity::find()
             .count(db.as_ref())
             .await
             .unwrap(),

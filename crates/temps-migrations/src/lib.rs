@@ -21,11 +21,17 @@ pub use error_tracking_backfill::{
     index_unnumbered_error_groups, release_order_batch, short_id_batch, Batch,
     UNNUMBERED_GROUPS_INDEX,
 };
+mod access_consumer_backfill;
+pub use access_consumer_backfill::{
+    backfill_access_consumer_references, backfill_access_consumer_references_until,
+    AccessConsumerBackfillSummary,
+};
 mod general_vault_backfill;
 pub use general_vault_backfill::backfill_legacy_vault_links;
 mod access_foundation_backfill;
 pub use access_foundation_backfill::{
-    backfill_access_foundation, backfill_access_foundation_until, AccessFoundationBackfillSummary,
+    access_foundation_copy_pending, backfill_access_foundation, backfill_access_foundation_until,
+    AccessFoundationBackfillSummary,
 };
 mod vault_audit_backfill;
 pub use vault_audit_backfill::{backfill_vault_audit_attribution, VaultAuditBackfillSummary};
@@ -118,4 +124,12 @@ pub use migration::m20261105_000001_project_data_purges::{
 
 pub use migration::m20261113_000002_general_access_vaults::{
     GENERAL_VAULT_CONSUMER_INDEXES, GENERAL_VAULT_MIGRATION,
+};
+
+/// The access data model references' constraints: the foreign keys added
+/// once the foundation copy is complete, and every constraint
+/// `temps_schema::run_access_data_model_backfill_until` validates then.
+pub use migration::m20261221_000002_access_data_model_references::{
+    add_post_copy_foreign_keys, unrecorded_references, PostCopyForeignKeys, UnrecordedReferences,
+    ACCESS_REFERENCE_CONSTRAINTS, POST_COPY_FOREIGN_KEYS, UNRECORDED_LISTED,
 };
