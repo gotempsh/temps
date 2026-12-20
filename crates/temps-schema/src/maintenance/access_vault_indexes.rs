@@ -148,9 +148,11 @@ where
             elapsed: started.elapsed(),
         });
     }
+    // ADR-131 phase 2's references point at rows the foundation copy writes,
+    // so they are validated after that copy, by the access data model
+    // backfill. The agent keys checks read only the row they are on.
     for &(constraint, table) in CONSTRAINTS
         .iter()
-        .chain(temps_migrations::ACCESS_REFERENCE_CONSTRAINTS)
         .chain(temps_migrations::VAULT_AGENT_CONSTRAINTS)
     {
         sqlx::query(&format!(
@@ -327,10 +329,37 @@ mod tests {
             .map(|c| c.0)
             .collect();
         let unvalidated: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace WHERE n.nspname=current_schema() AND c.conname=ANY($1) AND NOT c.convalidated").bind(&constraints).fetch_one(&mut *connection).await.unwrap();
-        assert_eq!(unvalidated, constraints.len() as i64);
+        // Phase 2's foreign keys are added only after the foundation copy.
+        let added_later = temps_migrations::POST_COPY_FOREIGN_KEYS.len();
+        assert_eq!(unvalidated, (constraints.len() - added_later) as i64);
         build(&mut connection, &|_| {}).await.unwrap();
         build(&mut connection, &|_| {}).await.unwrap();
-        let validated: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace WHERE n.nspname=current_schema() AND c.conname=ANY($1) AND c.convalidated").bind(&constraints).fetch_one(&mut *connection).await.unwrap();
+        let validated_sql = "SELECT count(*) FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace WHERE n.nspname=current_schema() AND c.conname=ANY($1) AND c.convalidated";
+        let validated: i64 = sqlx::query_scalar(validated_sql)
+            .bind(&constraints)
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        // Phase 2's references wait for the foundation copy, which has not run.
+        let references = temps_migrations::ACCESS_REFERENCE_CONSTRAINTS.len();
+        assert_eq!(validated, (constraints.len() - references) as i64);
+        assert!(
+            temps_migrations::access_foundation_copy_pending(db.as_ref())
+                .await
+                .unwrap()
+        );
+        let summary = crate::run_access_data_model_backfill_until(db.as_ref(), &|| false)
+            .await
+            .unwrap();
+        assert!(
+            summary.foundation.complete && summary.references_validated,
+            "{summary:?}"
+        );
+        let validated: i64 = sqlx::query_scalar(validated_sql)
+            .bind(&constraints)
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
         assert_eq!(validated, constraints.len() as i64);
         let valid=sqlx::query_scalar::<_,i64>("SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relname=ANY($1) AND i.indisvalid").bind(&names).fetch_one(&mut *connection).await.unwrap();
         assert_eq!(valid, INDEXES.len() as i64);

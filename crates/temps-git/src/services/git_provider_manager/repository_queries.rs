@@ -113,6 +113,13 @@ impl GitProviderManager {
     /// Bitbucket (cloud or self-hosted) each answer with their own clone URL,
     /// so a caller that needs "where would a deployment clone this from"
     /// gets the same answer the deploy pipeline acts on.
+    ///
+    /// The answer is used only when the provider says it is `owner/name`
+    /// (its `full_name`, compared without case as providers resolve it). A
+    /// caller that authorizes the URL as that repository's also checks the
+    /// URL against the provider's repository root, which it has. An answer for
+    /// another one -- a renamed repository the provider redirected to, or a
+    /// self-hosted server's mistake -- is refused rather than cloned.
     pub async fn repository_clone_url(
         &self,
         connection_id: i32,
@@ -133,6 +140,18 @@ impl GitProviderManager {
                 name,
             )
             .await?;
+        let requested = format!("{owner}/{name}");
+        if !repository.full_name.eq_ignore_ascii_case(&requested) {
+            return Err(GitProviderManagerError::RepositoryOperation {
+                connection_id,
+                repository: requested,
+                operation: "confirm the repository",
+                reason: format!(
+                    "the provider answered with repository {}; update the project's repository if it was renamed or moved",
+                    repository.full_name
+                ),
+            });
+        }
         Ok(repository.clone_url)
     }
 
@@ -475,6 +494,68 @@ mod tests {
             clone_url,
             "https://git.example.test/example-owner/example-repository.git"
         );
+        repository.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn repository_clone_url_refuses_an_answer_for_another_repository() {
+        let mut server = mockito::Server::new_async().await;
+        // The provider answers for another repository (a rename it redirected
+        // to, or a server's mistake): its URL must not be taken as the one
+        // asked for.
+        let repository = server
+            .mock("GET", "/repos/example-owner/example-repository")
+            .match_header("authorization", "Bearer test-access-token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::json!({
+                    "id": 1,
+                    "name": "example-repository",
+                    "full_name": "example-owner/renamed-repository",
+                    "owner": { "login": "example-owner" },
+                    "description": null,
+                    "private": true,
+                    "default_branch": "main",
+                    "clone_url": "https://git.example.test/example-owner/example-repository.git",
+                    "ssh_url": "git@git.example.test:example-owner/example-repository.git",
+                    "html_url": "https://git.example.test/example-owner/example-repository",
+                    "language": null,
+                    "size": 0,
+                    "stargazers_count": 0,
+                    "forks_count": 0,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "pushed_at": null
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let manager = mock_manager_with_provider(&server).await;
+
+        let error = manager
+            .repository_clone_url(11, "example-owner", "example-repository")
+            .await
+            .expect_err("an answer for another repository is not this one's clone URL");
+
+        match &error {
+            GitProviderManagerError::RepositoryOperation {
+                connection_id,
+                repository,
+                operation,
+                reason,
+            } => {
+                assert_eq!(*connection_id, 11);
+                assert_eq!(repository, "example-owner/example-repository");
+                assert_eq!(*operation, "confirm the repository");
+                assert!(
+                    reason.contains("example-owner/renamed-repository"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected RepositoryOperation, got {other:?}"),
+        }
         repository.assert_async().await;
     }
 

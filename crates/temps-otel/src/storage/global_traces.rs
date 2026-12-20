@@ -14,6 +14,7 @@ use futures::{Stream, TryStreamExt};
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, StreamTrait};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, pin::Pin, sync::Arc};
+use temps_core::escape::escape_like;
 use utoipa::ToSchema;
 
 mod local_clickhouse;
@@ -485,6 +486,32 @@ pub(crate) async fn cloud_lifetime_candidate_count(
     .map_err(storage)
 }
 
+/// How many traces the Cloud trace summaries for `q` hold: the very query
+/// the summary page reads ([`build`], with `q.summaries` set), counted, so the
+/// page and its total apply one predicate. A trace-level status or duration
+/// filter, say, keeps a trace whose root is `OK` but a child failed out of
+/// both, where a span-level count would have kept it in the total.
+pub(crate) async fn cloud_trace_count(
+    client: &clickhouse::Client,
+    q: &GlobalTraceQuery,
+    refs: &BTreeMap<i32, String>,
+) -> StorageResult<u64> {
+    if q.scopes.is_empty() {
+        return Ok(0);
+    }
+    let sql = build(q, Dialect::Cloud, refs)?;
+    let count_sql = format!("SELECT count() FROM ({})", sql.body);
+    temps_cloud_client::query::within_query_budget(
+        ch_query(client, &count_sql, &sql.binds).fetch_one::<u64>(),
+    )
+    .await
+    .map_err(|error| OtelError::Storage {
+        message: format!("Temps Cloud trace count exceeded its wall-clock budget: {error}"),
+        kind: StorageErrorKind::ClickHouseTimeout,
+    })?
+    .map_err(storage)
+}
+
 pub(crate) async fn trace_summary_rebuild_pending(db: &DatabaseConnection) -> StorageResult<bool> {
     let state_exists = db
         .query_one(Statement::from_string(
@@ -579,7 +606,17 @@ fn build(
         "deployment_environment"
     };
     let kind = if cloud { "span_kind" } else { "kind" };
-    let attrs = if cloud { "'{}'" } else { "attributes::text" };
+    // A Cloud span row carries the attributes Cloud holds (the allowlisted
+    // ones; the routing layer re-applies the current allowlist). Summary rows
+    // drop them, so they are not serialized there. Qualified, because the
+    // projection aliases this as `attributes`.
+    let attrs = if !cloud {
+        "attributes::text"
+    } else if q.summaries {
+        "'{}'"
+    } else {
+        "toJSONString(telemetry_spans.attributes)"
+    };
     let events = if cloud { "'[]'" } else { "events::text" };
     let message = if cloud { "''" } else { "status_message" };
     let table = if cloud {
@@ -594,8 +631,13 @@ fn build(
             predicates.push(format!("{column} = {}", bind(Bind::Text(v.clone()))));
         }
     }
+    // `%` and `_` in the pattern are literal, as in the span list and the
+    // trace count, or a summary page and its total would disagree.
     if let Some(v) = &f.name_pattern {
-        predicates.push(format!("name ILIKE {}", bind(Bind::Text(format!("%{v}%")))));
+        predicates.push(format!(
+            "name ILIKE {}",
+            bind(Bind::Text(format!("%{}%", escape_like(v))))
+        ));
     }
     if let Some(v) = f.deployment_id {
         if cloud {
@@ -613,13 +655,21 @@ fn build(
     if let Some(attrs) = &f.attributes {
         for (k, v) in attrs {
             if cloud {
-                return Err(invalid(
-                    "Attribute filters are unavailable for Cloud traces",
+                // Cloud keeps attributes as a Map, whose lookup gives `''`
+                // for a missing key: the key must be present too, as with
+                // `->>`, which is NULL for one. Qualified, because the
+                // projection aliases a constant as `attributes`.
+                let present = bind(Bind::Text(k.clone()));
+                let key = bind(Bind::Text(k.clone()));
+                let value = bind(Bind::Text(v.clone()));
+                predicates.push(format!(
+                    "(mapContains(telemetry_spans.attributes, {present}) AND telemetry_spans.attributes[{key}] = {value})"
                 ));
+            } else {
+                let key = bind(Bind::Text(k.clone()));
+                let value = bind(Bind::Text(v.clone()));
+                predicates.push(format!("attributes->>{key} = {value}"));
             }
-            let key = bind(Bind::Text(k.clone()));
-            let value = bind(Bind::Text(v.clone()));
-            predicates.push(format!("attributes->>{key} = {value}"));
         }
     }
     let projection = format!("SELECT {project} AS project_id, trace_id, span_id, COALESCE(parent_span_id, '') AS parent_span_id, name, service_name, COALESCE({env}, '') AS environment, {kind} AS kind, upper(status_code) AS status, {ts} AS start_ms, duration_ms AS duration, {attrs} AS attributes, {events} AS events, {message} AS status_message FROM {table} WHERE {}", predicates.join(" AND "));
@@ -1037,6 +1087,32 @@ mod tests {
             .contains("window_span.start_time <= $3::timestamptz"));
         assert!(ordered(&sql, &q).contains("ORDER BY start_ms ASC"));
         assert!(ordered(&sql, &q).ends_with("LIMIT 20 OFFSET 800"));
+    }
+
+    /// A name filter's `_` and `%` are literal on Cloud and Postgres, as in
+    /// the trace count: before, `get_user` also matched `getXuser` in the
+    /// summaries but not in their total.
+    #[test]
+    fn a_name_filter_matches_wildcard_characters_literally() {
+        let mut q = query();
+        q.filter.name_pattern = Some("get_user%".into());
+        q.scopes = vec![TraceReadScope {
+            project_id: 1,
+            from: DateTime::from_timestamp_millis(1000).unwrap(),
+            to: DateTime::from_timestamp_millis(2000).unwrap(),
+            cloud: true,
+            window_clamped_at: None,
+        }];
+        let refs = BTreeMap::from([(1, "project-a".to_string())]);
+        for dialect in [Dialect::Cloud, Dialect::Postgres] {
+            let sql = build(&q, dialect, &refs).unwrap();
+            assert!(
+                sql.binds
+                    .iter()
+                    .any(|b| matches!(b, Bind::Text(v) if v == r"%get\_user\%%")),
+                "the pattern is bound escaped"
+            );
+        }
     }
 
     #[test]

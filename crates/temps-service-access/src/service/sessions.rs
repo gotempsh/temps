@@ -177,7 +177,9 @@ impl ServiceAccessService {
         }
         // What the session approves is the recorded revision of the pinned
         // version, which never changes, not the live bundle row.
-        let revision = Self::bundle_revision(&tx, &bundle.id, bundle.version, project_id).await?;
+        let revision = self
+            .bundle_revision(&tx, &bundle.id, bundle.version, project_id)
+            .await?;
         if request.ttl_seconds > revision.row.ttl_seconds.unwrap_or(bundle.ttl_seconds) {
             return Err(invalid(
                 "ttl_seconds",
@@ -234,7 +236,7 @@ impl ServiceAccessService {
                 ))
             })
             .collect::<Result<Vec<_>, AccessError>>()?;
-        let consumer = Self::sandbox_consumer(&tx, sandbox.id, project_id).await?;
+        let consumer = self.sandbox_consumer(&tx, sandbox.id, project_id).await?;
         let grant_ids = self
             .authorize_locked_grants(
                 &tx,
@@ -430,12 +432,13 @@ impl ServiceAccessService {
             .all(self.db.as_ref())
             .await
             .map_err(|e| AccessError::database("read session grants", project_id, e))?;
-        let policies = Self::grant_policies(
-            self.db.as_ref(),
-            &rows.iter().map(|(grant, _)| grant).collect::<Vec<_>>(),
-            project_id,
-        )
-        .await?;
+        let policies = self
+            .grant_policies(
+                self.db.as_ref(),
+                &rows.iter().map(|(grant, _)| grant).collect::<Vec<_>>(),
+                project_id,
+            )
+            .await?;
         let mut grants = rows
             .into_iter()
             .map(|(grant, service)| {

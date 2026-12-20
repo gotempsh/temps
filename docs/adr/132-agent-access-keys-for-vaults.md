@@ -53,7 +53,15 @@ An agent key is a Temps API key, like a project-scoped one:
   covers `tkv_` and `bundle_id`.
 - **Role:** `vault_launcher`. It grants exactly one permission, starting and
   ending access sessions of its own bundle, and nothing else on the API.
-  Every other handler refuses it through the normal `permission_guard!`.
+- **Confined in the authentication layer, not by each handler.** The
+  `bundle_id` scope is a key scope of its own, with a deny-by-default
+  allowlist of methods and routes: the three session endpoints (§3). The
+  shared authentication layer checks it before any handler runs and answers
+  403 for every other route, including the ones any authenticated key can
+  call today (`/user/me`, `/platform/version`, the API key handlers that
+  check only for a signed-in caller). A new route is closed to agent keys
+  until it is added to the list. `permission_guard!` stays as a second
+  check, not the boundary.
 - **Everything else is the existing API key:**
   - hash-only storage, shown once with `Cache-Control: no-store`;
   - `expires_at`, `last_used_at` and revoke (not rotate: see "Phase 2 as built");
@@ -84,7 +92,17 @@ A key starts ordinary ADR-103 access sessions:
   renewed;
 - the CLI renews a session before it expires; a renewal is refused once the
   key is revoked or expired;
-- revoking the key revokes its live sessions in the same transaction.
+- renewing or ending a session requires it to belong to the calling key's
+  consumer: two keys of the same bundle cannot renew or end each other's
+  sessions;
+- revoking the key revokes its live sessions in the same transaction, and so
+  does deleting it from the API keys list, which is a revocation too;
+- moving the key's expiry earlier, which the key update allows, cuts every
+  live session of the key to the new expiry in the same transaction, ending
+  the ones already past it, and their proxy bindings with them. An update
+  keeps the scope's rules: the expiry cannot be cleared or set more than 90
+  days ahead, and only an admin can change it, as only an admin can issue
+  the key.
 
 So revocation, expiry and bundle pinning behave exactly as they do for
 sandboxes, through the same code.
@@ -116,7 +134,13 @@ machine:
 1. starts a session with the key;
 2. opens a proxy on `127.0.0.1` with a random password made up for this run;
 3. starts the command with:
-   - `HTTPS_PROXY` pointing at that port, password included (HTTPS only; see "Phase 2 as built");
+   - `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY`, and their lowercase forms,
+     pointing at that port, password included: many clients read the
+     lowercase form first, so an inherited `https_proxy` would otherwise win;
+   - `NO_PROXY` and `no_proxy` replaced by loopback only (`127.0.0.1,localhost,::1`):
+     an inherited bypass list (`no_proxy=*`, or a list naming an upstream)
+     would send the request, placeholder and all, straight to the upstream,
+     where it fails, instead of through the proxy;
    - `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and `REQUESTS_CA_BUNDLE` pointing
      at a file of the system roots plus the Temps CA;
    - the placeholders the session returned (`ANTHROPIC_API_KEY=<placeholder>`);
@@ -182,13 +206,20 @@ starts or renews, not per request.
 ### 4. Access log: keep the events the data plane already emits
 
 `HostAudit` is replaced by a shipper that writes each `AuditEvent` to a new
-hypertable, `vault_access_events`, for sandboxes and agents alike:
+hypertable, `vault_access_events`, for sandboxes and agents alike. The
+shipper runs in the control plane's data plane, which serves every agent
+session (its proxy listener is on the control plane node, §3) and the
+sandboxes the control plane hosts. A sandbox on a worker node keeps
+`HostAudit` in phase 1, which logs a count and stores nothing, so its
+requests are neither in the log nor in the alarm counts; its log view says
+so instead of showing an empty list. Shipping the worker's events to the
+control plane is a later phase ([Implementation phases](#implementation-phases)).
 
 | Column | From |
 |---|---|
 | `at`, `event_id`, `action`, `outcome` | The event as emitted |
 | `grant_id` | The event's `rule:<id>` target, which names the grant |
-| `session_id`, `consumer_id`, `sandbox_id`, `service_id`, `vault_id`, `project_id` | The grant, looked up by the shipper: the data plane does not set the vault, and its target is the rule, not the upstream host |
+| `session_id`, `consumer_id`, `sandbox_id`, `service_id`, `vault_id`, `project_id` | The grant, looked up by the shipper: the data plane does not set the vault, and its target is the rule, not the upstream host. A refusal no rule matched has no grant; it takes these from the binding's trusted labels (§5) |
 | `method`, `host`, `path`, `status`, `duration_ms` | The event's details; the host is the upstream it reached, and the path is redacted (below) |
 | `detail` | An allowlist of the other details (the reason, request and credential IDs, rate-limit figures) |
 
@@ -198,21 +229,25 @@ API key deletes its consumer row, so the name and the issuer are also kept
 in `access_consumer_attributions` (§7), which has no foreign key: events of a
 deleted key still say whose they were.
 
-- **Paths are redacted before they are stored.** Tokenless event details
-  carry no header, body or query string, but a path segment can carry a
-  secret (`/v1/<token>/...`). The shipper keeps a segment only when it is at
-  most 24 characters of lower-case ASCII letters, digits, `.`, `-` and `_`,
-  holds at least one letter or digit and at most 4 digits, and does not
-  start with a common credential prefix (`sk-`, `ghp_`, `xox`, ...): `v1`,
-  `messages`, `chat` and `completions` are kept. Every other segment is
-  stored as `*`, and tests cover each rule. UUIDs, numbers of more than
-  four digits, and anything mixed-case or longer than 24 characters never
-  reach the table. Anything else that fits the rule is kept as written,
-  whatever it means: a model name, a resource slug, a short number such as
-  `1234`, or a secret that happens to be at most 24 lower-case letters with
-  no known prefix. That is the price of a path an operator can read, and
-  the log is readable only by admins, like the vault itself. An allowlist
-  of known routes per provider would close that gap and is left for later.
+- **Paths are redacted before they are stored, by an allowlist.** Tokenless
+  event details carry no header, body or query string, but a path segment
+  can carry a secret (`/v1/<token>/...`), and a secret can be short, lower
+  case or all digits (a 12-letter webhook token, `1234`), so no rule about
+  what a segment looks like can tell it apart. Nor does appearing in a
+  rule: a rule can name a secret literally (a webhook's path is its
+  credential). So every segment is stored as `*` unless an admin marked the
+  rule that matched as safe to log (`log_path`, a per-rule flag, off by
+  default, audit-logged like any policy edit); then the shipper keeps the
+  rule's literal segments, `v1` and `messages` from `/v1/messages`, and
+  still masks what the rule matched with a wildcard. A request no rule
+  matched has every segment masked. The rule that matched is stored either
+  way, so the log still says which endpoint was called. The same applies to
+  the free text of an event: a refusal reason is stored as its reason code,
+  and any path or value it quotes is masked the same way. The redaction the
+  phase 1 access log already ships (by the shape of a segment) is replaced
+  by this one in the same change, and tests cover short lower-case
+  credentials, numeric secrets and credentials inside refusal reasons. The
+  log is readable only by admins, like the vault and its policies.
 
 - The data plane already batches events. The shipper inserts each batch in
   one statement through a bounded channel, with `ON CONFLICT (event_id, at)
@@ -239,6 +274,17 @@ The shipper keeps per-consumer and per-service counters in memory over a
 
 Both resolve after a window below the threshold. Key expiry needs no alarm:
 the API keys page already shows expiry.
+
+A refused request that no rule matched has no grant to look its consumer,
+session or vault up by. Like a sandbox's binding, an agent session's proxy
+binding carries trusted consumer, session, vault and project labels, set by
+Temps from the session when it creates the binding and never taken from the
+request. The shipper attributes such a refusal to its consumer and its
+session's vault, so it appears in the vault's log and counts toward
+`VaultAccessDenied` like any other. A sandbox's binding spans every session
+of the sandbox, which can be from several vaults, so it carries no vault
+label: such a refusal is stored with no `vault_id` and shows on the sandbox's
+log, not a vault's.
 
 ### 6. Console
 
@@ -338,11 +384,15 @@ key's consumer, kept after the key is deleted:
 ```sql
 consumer_id text        PRIMARY KEY,  -- consumer_api_key_<id>, no foreign key
 name        text        NOT NULL,     -- the key's name, updated on rename
-issued_by   integer,                  -- api_keys.created_by_user_id
+issued_by   integer,                  -- COALESCE(created_by_user_id, user_id) at issue
 recorded_at timestamptz NOT NULL DEFAULT now()
 ```
 
-A trigger on `api_keys` writes it when a `tkv_` key is inserted or renamed.
+A trigger on `api_keys` writes it when a `tkv_` key is inserted, recording
+as the issuer the user who created the key, or its owner when no creator is
+recorded. A rename updates only the name: the issuer recorded at issue is
+never changed, and the row stays as it was when the key or the issuing user
+is deleted.
 The access log reads the live key first and this row when the key is gone.
 
 **Changed: `api_keys`**
@@ -397,7 +447,8 @@ in registry order, so a one-step rollback must find it last.
   injection and sessions are reused.
 - The agent's machine needs only the Temps CLI, which `bunx` runs without an
   install, and Temps controls both ends of the protocol.
-- Brokered requests are logged, for sandboxes too. Logging is best effort:
+- Brokered requests are logged, for the sandboxes the control plane hosts
+  too; a worker's sandboxes follow with worker delivery (phase 3). Logging is best effort:
   when the shipper's channel is full it drops the batch (counted in a metric
   and logged) rather than slow the proxy, so the log can miss requests under
   saturation.
@@ -424,6 +475,10 @@ in registry order, so a one-step rollback must find it last.
    - the session endpoints and the proxy listener;
    - `temps vault run` in the CLI;
    - the console flow.
+3. **Worker delivery:** a worker node's data plane ships its events to the
+   control plane's log (through the node agent's existing authenticated
+   channel, bounded and dropping under saturation like the shipper), so the
+   log and the alarms cover sandboxes on workers too.
 
 ### Phase 2 as built
 
@@ -531,27 +586,44 @@ Where the implementation differs from the text above, and why:
 ## Required verification before acceptance
 
 - **Keys:**
-  - a `tkv_` key is refused by every API route except starting and ending
-    its own bundle's sessions;
-  - it cannot start a session from another bundle;
+  - a `tkv_` key is refused by every API route except starting, renewing
+    and ending its own bundle's sessions, by the authentication layer's
+    allowlist, including `/user/me`, `/platform/version` and the API key
+    handlers;
+  - it cannot start a session from another bundle, and of two keys on the
+    same bundle neither can renew or end the other's sessions;
   - the prefix and scope must agree, and the database rejects `bundle_id`
     combined with another scope;
   - issuing one without an expiry, or with more than 90 days, is refused;
   - it is issued only by an admin.
 - **Sessions:**
-  - revoking the key ends its live sessions and refuses renewal;
+  - revoking the key, or deleting it from the API keys list, ends its live
+    sessions and refuses renewal;
+  - moving the key's expiry earlier shortens or ends its live sessions and
+    their bindings; an update cannot clear the expiry or set it more than 90
+    days ahead;
   - the bundle version is pinned.
 - **CLI:** `temps vault run` works end to end against Temps, with a streamed
   model response:
   - the child process is never given the key or the session token, in its
     environment or arguments;
   - the session renews before expiry and ends when the command exits or is
-    interrupted.
+    interrupted;
+  - with an inherited lowercase `https_proxy` and `no_proxy=*`, the child's
+    requests still go through the local proxy.
 - **Public listener:** it refuses requests without a live session token, and
   sandbox placeholders.
 - **Access log:**
   - rows are written for sandbox and agent requests;
-  - no header, body, query string or secret material is stored;
+  - no header, body, query string or secret material is stored: a path is
+    fully masked unless its rule is marked `log_path`, and then keeps only
+    that rule's literal segments, with tests for a rule that names a secret
+    literally, short lower-case credentials, numeric secrets and
+    credentials inside refusal reasons;
+  - a refused request that no rule matched is attributed to its agent
+    consumer through the binding's labels and counts toward the alarm;
+  - a deleted key's events keep its name and the issuer recorded at issue
+    (`COALESCE(created_by_user_id, user_id)`), unchanged by renames;
   - a full channel drops events with the metric and never blocks the proxy.
 - **Alerts:** each one fires and resolves.
 - **Clients and checks:** regenerate both OpenAPI clients, and run the Rust,

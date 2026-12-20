@@ -375,7 +375,9 @@ impl ServiceAccessService {
                 "the sandbox would exceed 16 active grants; revoke grants before adding more",
             ));
         }
-        let consumer = Self::known_consumer(tx, consumer, sandbox.id, project_id).await?;
+        let consumer = self
+            .known_consumer(tx, consumer, sandbox.id, project_id)
+            .await?;
         // PostgreSQL retains microseconds. Use the same precision for the
         // initial receipt and persisted grants so consent replays are exact.
         let now = issued_at.trunc_subsecs(6);

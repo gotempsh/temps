@@ -28,6 +28,11 @@ pub struct GrantResolution {
     pub service_name: Option<String>,
     pub session_id: Option<String>,
     pub vault_id: Option<String>,
+    /// The session holding the grant came through a vault linked to the
+    /// sandbox itself, not to its project. Project members may not be able
+    /// to see that vault or sandbox, so its alarms are not raised on the
+    /// project.
+    pub sandbox_link: bool,
 }
 
 /// One row per grant. `access_sessions.grant_ids` has no index, which is why
@@ -36,12 +41,43 @@ pub struct GrantResolution {
 const RESOLVE_GRANTS: &str = "SELECT DISTINCT ON (g.id) g.id AS grant_id, \
      COALESCE(g.access_consumer_id, 'consumer_sandbox_' || g.sandbox_id) AS consumer_id, \
      g.sandbox_id, COALESCE(g.project_id, s.project_id) AS project_id, g.service_id, \
-     svc.name AS service_name, s.id AS session_id, s.vault_id \
+     svc.name AS service_name, s.id AS session_id, s.vault_id, \
+     l.sandbox_id IS NOT NULL AS sandbox_link \
      FROM access_grants g \
      LEFT JOIN access_sessions s ON g.id = ANY(s.grant_ids) \
+     LEFT JOIN access_vault_links l ON l.id = s.link_id \
      LEFT JOIN access_services svc ON svc.id = g.service_id \
      WHERE g.id = ANY($1) \
      ORDER BY g.id, s.created_at DESC NULLS LAST";
+
+#[derive(FromQueryResult)]
+struct LinkedSandbox {
+    sandbox_id: i32,
+}
+
+/// Which of `sandbox_ids` have a vault linked to the sandbox itself (a live
+/// link, not one to its project). Their refusals raise system alarms: most
+/// refusals name no grant, so the grant cannot say how the vault is linked.
+pub async fn sandboxes_with_own_vault<C: ConnectionTrait>(
+    db: &C,
+    sandbox_ids: Vec<i32>,
+) -> Result<HashSet<i32>, AccessLogError> {
+    let count = sandbox_ids.len();
+    Ok(
+        LinkedSandbox::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT DISTINCT sandbox_id FROM access_vault_links \
+         WHERE sandbox_id = ANY($1) AND revoked_at IS NULL",
+            [sandbox_ids.into()],
+        ))
+        .all(db)
+        .await
+        .map_err(|source| AccessLogError::SandboxLinks { count, source })?
+        .into_iter()
+        .map(|row| row.sandbox_id)
+        .collect(),
+    )
+}
 
 #[derive(Default)]
 pub struct GrantCache {
@@ -52,6 +88,17 @@ impl GrantCache {
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// The cached resolutions of `grant_ids`; nothing is queried.
+    pub fn cached<'a>(
+        &self,
+        grant_ids: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, GrantResolution> {
+        grant_ids
+            .into_iter()
+            .filter_map(|id| self.entries.get(id).map(|row| (id.to_owned(), row.clone())))
+            .collect()
     }
 
     /// Resolves `grant_ids`, querying only those not cached. A grant the

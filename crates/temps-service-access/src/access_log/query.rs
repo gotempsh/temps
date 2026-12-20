@@ -183,10 +183,10 @@ impl AccessLogService {
             filter: describe.clone(),
             source,
         };
-        let (where_sql, mut values) = filter.sql();
+        let (events, mut values) = filter.sql();
         let total = Count::find_by_statement(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            format!("SELECT COUNT(*) AS total FROM vault_access_events e {where_sql}"),
+            format!("SELECT COUNT(*) AS total FROM {events}"),
             values.clone(),
         ))
         .one(self.db.as_ref())
@@ -204,13 +204,13 @@ impl AccessLogService {
                  ca.name AS api_key_name, iu.name AS api_key_issuer_name, e.session_id, \
                  e.grant_id, e.service_id, svc.name AS service_name, e.vault_id, \
                  v.name AS vault_name, e.method, e.host, e.path, e.status, e.duration_ms, e.detail \
-                 FROM vault_access_events e \
+                 FROM {events} \
                  LEFT JOIN sandboxes sb ON sb.id = e.sandbox_id \
                  LEFT JOIN access_consumer_attributions ca ON ca.consumer_id = e.consumer_id \
                  LEFT JOIN users iu ON iu.id = ca.issued_by \
                  LEFT JOIN sandbox_access_services svc ON svc.id = e.service_id \
                  LEFT JOIN access_vaults v ON v.id = e.vault_id \
-                 {where_sql} ORDER BY e.at DESC, e.event_id DESC LIMIT ${limit} OFFSET ${}",
+                 ORDER BY e.at DESC, e.event_id DESC LIMIT ${limit} OFFSET ${}",
                 limit + 1
             ),
             values,
@@ -228,6 +228,14 @@ impl AccessLogService {
             total,
         })
     }
+}
+
+/// The events a query matches, as [`Filter::sql`] builds them, to check
+/// how they are read.
+#[cfg(test)]
+pub(super) fn events_sql(query: &VaultAccessEventQuery) -> (String, Vec<Value>) {
+    #[allow(clippy::unwrap_used, reason = "tests pass valid filters")]
+    Filter::new(query).unwrap().sql()
 }
 
 /// A validated filter. Every value is bound, never spliced into SQL.
@@ -277,6 +285,11 @@ impl<'a> Filter<'a> {
         })
     }
 
+    /// The matching events, as a `FROM` item aliased `e`, and its values.
+    /// A scoped view reads the scope's rows and the gap rows as two
+    /// branches of a `UNION ALL`, so each can use its own index (the
+    /// scope's `(…, at DESC)` index and the partial index on gap rows)
+    /// rather than an `OR` that scans the whole history.
     fn sql(&self) -> (String, Vec<Value>) {
         let mut values: Vec<Value> = Vec::new();
         let mut placeholder = |value: Value| {
@@ -300,13 +313,6 @@ impl<'a> Filter<'a> {
             scope.push(format!("e.consumer_id = {}", placeholder(id.into())));
         }
         let mut clauses = Vec::new();
-        if !scope.is_empty() {
-            clauses.push(format!(
-                "(({}) OR e.action = {})",
-                scope.join(" AND "),
-                placeholder(DROPPED_ACTION.into())
-            ));
-        }
         if let Some(outcome) = self.outcome {
             clauses.push(format!(
                 "e.outcome = {}",
@@ -319,12 +325,19 @@ impl<'a> Filter<'a> {
         if let Some(until) = self.until {
             clauses.push(format!("e.at < {}", placeholder(until.into())));
         }
-        let where_sql = if clauses.is_empty() {
-            String::new()
+        let and_clauses: String = clauses.iter().map(|c| format!(" AND {c}")).collect();
+        let events = if scope.is_empty() {
+            format!("(SELECT * FROM vault_access_events e WHERE TRUE{and_clauses}) e")
         } else {
-            format!("WHERE {}", clauses.join(" AND "))
+            let dropped = placeholder(DROPPED_ACTION.into());
+            format!(
+                "(SELECT * FROM vault_access_events e WHERE {} AND e.action <> {dropped}{and_clauses} \
+                 UNION ALL \
+                 SELECT * FROM vault_access_events e WHERE e.action = {dropped}{and_clauses}) e",
+                scope.join(" AND ")
+            )
         };
-        (where_sql, values)
+        (events, values)
     }
 
     /// For error messages: which filters were set, never their values'

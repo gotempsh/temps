@@ -9,6 +9,19 @@ use temps_database::DbConnection;
 use temps_proxy::{ProxyShutdownKind, ProxyShutdownSignal};
 use tracing::{debug, error, info, warn};
 
+/// Release `drain` and wait, up to [`temps_core::SHUTDOWN_DRAIN_TIMEOUT`],
+/// for its holders to finish the unit of work under way.
+pub(crate) async fn drain_before_shutdown(drain: &ReleaseSignal) {
+    let outstanding = drain.release(temps_core::SHUTDOWN_DRAIN_TIMEOUT).await;
+    if !outstanding.is_empty() {
+        warn!(
+            ?outstanding,
+            timeout_secs = temps_core::SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+            "Shutting down while these tasks are still finishing their work"
+        );
+    }
+}
+
 /// Shutdown signal implementation for Ctrl+C with resource cleanup and timeout
 pub struct CtrlCShutdownSignal {
     cleanup_timeout: Duration,
@@ -18,6 +31,9 @@ pub struct CtrlCShutdownSignal {
     /// a successor instead of closing them (ADR-130). Never fired on a process
     /// that cannot hand over, where this signal simply stays pending.
     hand_over_public_listeners: ReleaseSignal,
+    /// Released on Ctrl+C before cleanup, so tasks that hold it finish the
+    /// unit of work under way ([`temps_core::HandoffGates::drain`]).
+    drain: ReleaseSignal,
 }
 
 impl CtrlCShutdownSignal {
@@ -26,12 +42,14 @@ impl CtrlCShutdownSignal {
         db: Arc<DbConnection>,
         data_dir: PathBuf,
         hand_over_public_listeners: ReleaseSignal,
+        drain: ReleaseSignal,
     ) -> Self {
         Self {
             cleanup_timeout,
             db,
             data_dir,
             hand_over_public_listeners,
+            drain,
         }
     }
 
@@ -157,6 +175,7 @@ impl ProxyShutdownSignal for CtrlCShutdownSignal {
         let db = Arc::clone(&self.db);
         let data_dir = self.data_dir.clone();
         let hand_over = self.hand_over_public_listeners.clone();
+        let drain = self.drain.clone();
 
         Box::pin(async move {
             // Two ways out, and they are opposites: Ctrl+C (or SIGINT) closes
@@ -198,10 +217,16 @@ impl ProxyShutdownSignal for CtrlCShutdownSignal {
                 }
             }
             info!("Received Ctrl+C, initiating graceful shutdown...");
+            drain_before_shutdown(&drain).await;
 
             // Create a new instance for cleanup since we moved into the async block
-            let cleanup_handler =
-                CtrlCShutdownSignal::new(cleanup_timeout, db, data_dir, ReleaseSignal::pending());
+            let cleanup_handler = CtrlCShutdownSignal::new(
+                cleanup_timeout,
+                db,
+                data_dir,
+                ReleaseSignal::pending(),
+                ReleaseSignal::pending(),
+            );
             cleanup_handler.cleanup_resources().await;
 
             // The proxy exits right after this future resolves, so queued

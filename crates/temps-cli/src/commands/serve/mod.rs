@@ -98,56 +98,82 @@ fn resolve_independent_proxy_gates(
     Ok((project_ip_gate, request_policy_gate))
 }
 
-/// Fills the consumer reference of sessions and grants older than ADR-131
-/// phase 2, in committed batches, retrying until it completes. Readers derive
-/// it from the sandbox meanwhile, so this only has to finish eventually.
+/// Copies the access data that predates the access data model foundation
+/// (ADR-131) into its tables, then fills the consumer reference of older
+/// sessions and grants and validates phase 2's references, each step once the
+/// one before is complete, in committed batches, retrying until it all
+/// completes. Readers derive a session's or grant's consumer from its sandbox
+/// until its reference is filled.
 ///
 /// Sequenced by the handoff like the other maintenance tasks: a successor does
-/// not write before it is released. It is not dropped at handover, which could
-/// leave a batch's `COMMIT` in flight after the hold is gone; it watches the
-/// stop signal and returns between batches, so the hold lasts until the batch
-/// under way has committed or rolled back.
-fn access_consumer_backfill(
+/// not write before it is released. It is not dropped at handover or at a
+/// plain shutdown, which could leave a batch's `COMMIT` in flight after the
+/// hold is gone; it watches both the handover's stop signal and the
+/// shutdown's drain signal and returns between batches (cancelling a
+/// constraint validation under way), so each hold lasts until the
+/// transaction under way has committed or rolled back.
+fn access_foundation_backfill(
     gates: &temps_core::HandoffGates,
     db: Arc<sea_orm::DatabaseConnection>,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
-    const NAME: &str = "access consumer reference backfill";
+    const NAME: &str = "access data model backfill";
     let stop = gates.stop.clone();
+    let drain = gates.drain.clone();
     self_update::handoff::gated(gates, NAME, async move {
-        let stopping = || stop.is_fired();
+        let _drain_hold = drain.hold(NAME);
+        let stopping = || stop.is_fired() || drain.is_fired();
         let mut retry_delay = POST_MIGRATION_INDEX_INITIAL_RETRY;
         loop {
-            match temps_schema::run_access_consumer_backfill_until(db.as_ref(), &stopping).await {
+            match temps_schema::run_access_data_model_backfill_until(db.as_ref(), &stopping).await {
                 Ok(summary) => {
-                    if summary.sessions > 0 || summary.grants > 0 {
+                    let foundation = summary.foundation;
+                    if foundation.batches > 0 {
                         tracing::info!(
-                            batches = summary.batches,
-                            sessions = summary.sessions,
-                            grants = summary.grants,
-                            stopped = summary.stopped,
+                            batches = foundation.batches,
+                            rows = foundation.rows,
+                            complete = foundation.complete,
+                            "Copied existing access consumers, revisions and vault members into \
+                             the access data model"
+                        );
+                    }
+                    if let Some(consumers) = summary
+                        .consumers
+                        .filter(|consumers| consumers.sessions > 0 || consumers.grants > 0)
+                    {
+                        tracing::info!(
+                            batches = consumers.batches,
+                            sessions = consumers.sessions,
+                            grants = consumers.grants,
                             "Filled the consumer reference of existing access sessions and grants"
                         );
                     }
                     if summary.stopped {
                         tracing::info!(
                             task = NAME,
-                            "Stopped between batches so the new version can take it over"
+                            "Stopped between transactions so the new version can take it over, \
+                             or this process can shut down"
+                        );
+                    } else if !summary.references_validated {
+                        tracing::info!(
+                            task = NAME,
+                            "The access data model copy started again meanwhile; the next start finishes it"
                         );
                     }
                     return;
                 }
                 Err(e) => {
-                    if stop.is_fired() {
+                    if stopping() {
                         return;
                     }
                     tracing::warn!(
                         retry_in = ?retry_delay,
                         error = %e,
-                        "Access consumer reference backfill failed; retrying"
+                        "Access data model backfill failed; retrying"
                     );
                     tokio::select! {
                         () = tokio::time::sleep(retry_delay) => {}
                         () = stop.wait() => return,
+                        () = drain.wait() => return,
                     }
                     retry_delay = next_post_migration_index_retry(retry_delay);
                 }
@@ -1156,7 +1182,7 @@ impl ServeCommand {
                 },
             ));
 
-            rt.spawn(access_consumer_backfill(&handoff_gates, db.clone()));
+            rt.spawn(access_foundation_backfill(&handoff_gates, db.clone()));
 
             let backfill_db = db.clone();
             rt.spawn(self_update::handoff::scoped(
@@ -2650,16 +2676,15 @@ mod server_database_tests {
 #[cfg(test)]
 mod post_migration_tests {
     use super::*;
-    use sea_orm::ConnectionTrait;
 
     #[tokio::test]
-    async fn the_access_consumer_backfill_waits_for_release_and_stops_at_handover() {
+    async fn the_access_foundation_backfill_waits_for_release_and_stops_at_handover() {
         // Every query fails, so the backfill alone would retry forever.
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
         );
         let gates = temps_core::HandoffGates::successor();
-        let task = tokio::spawn(access_consumer_backfill(&gates, db));
+        let task = tokio::spawn(access_foundation_backfill(&gates, db));
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(
             gates.stop.outstanding().is_empty(),
@@ -2670,7 +2695,7 @@ mod post_migration_tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_eq!(
             gates.stop.outstanding(),
-            ["access consumer reference backfill"],
+            ["access data model backfill"],
             "once released it runs, and a handover waits for it"
         );
         gates.stop.fire();
@@ -2684,10 +2709,36 @@ mod post_migration_tests {
         );
     }
 
+    /// A plain shutdown (Ctrl+C, no successor) drains the backfill too: its
+    /// hold makes the shutdown wait, and the drain signal stops it, so the
+    /// process never exits with a batch's `COMMIT` in flight.
+    #[tokio::test]
+    async fn a_plain_shutdown_waits_for_the_access_foundation_backfill_to_stop() {
+        // Every query fails, so the backfill alone would retry forever.
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let gates = temps_core::HandoffGates::standalone();
+        let task = tokio::spawn(access_foundation_backfill(&gates, db));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            gates.drain.outstanding(),
+            ["access data model backfill"],
+            "a shutdown waits for it"
+        );
+        let outstanding = gates.drain.release(std::time::Duration::from_secs(5)).await;
+        assert!(outstanding.is_empty(), "it stopped: {outstanding:?}");
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("the backfill returned")
+            .unwrap();
+        assert!(!gates.stop.is_fired(), "no handover was involved");
+    }
+
     /// Stopped before it starts a batch, the backfill returns on its own
     /// without touching the database: it is never dropped mid-batch.
     #[tokio::test]
-    async fn the_access_consumer_backfill_returns_between_batches_at_handover() {
+    async fn the_access_foundation_backfill_returns_between_batches_at_handover() {
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
                 .append_query_results([vec![std::collections::BTreeMap::from([(
@@ -2698,7 +2749,7 @@ mod post_migration_tests {
         );
         let gates = temps_core::HandoffGates::successor();
         gates.stop.fire();
-        let task = tokio::spawn(access_consumer_backfill(&gates, db.clone()));
+        let task = tokio::spawn(access_foundation_backfill(&gates, db.clone()));
         gates.start.fire();
         tokio::time::timeout(std::time::Duration::from_secs(5), task)
             .await
@@ -2708,6 +2759,7 @@ mod post_migration_tests {
         let log = format!("{:?}", Arc::try_unwrap(db).unwrap().into_transaction_log());
         assert!(!log.contains("BEGIN"), "no batch was started: {log}");
     }
+    use sea_orm::ConnectionTrait;
 
     #[test]
     fn index_retry_backoff_grows_and_caps() {

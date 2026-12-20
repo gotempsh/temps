@@ -7,7 +7,8 @@
 //! Counters cover a 5-minute tumbling window. An alarm fires the moment a
 //! counter reaches its threshold, once per type and project for as long as
 //! the problem lasts: a window still over the threshold keeps the open alarm
-//! instead of raising another one (and another notification). An alarm this
+//! unless an operator resolved it. The alarm worker checks that state once
+//! per breaching scope each window, off the writer's path. An alarm this
 //! writer fired is resolved after a full window in which no key of its type
 //! and project reached the threshold, acknowledged or not. A fire that never
 //! reached the alarm service is forgotten ([`AlertWindow::forget`]), so the
@@ -16,7 +17,7 @@
 //! window tries again. Alarms still open from before a restart are tracked
 //! the same way.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, Utc};
 use temps_alarms::alarm_service::{
@@ -70,6 +71,8 @@ struct AlertKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AlertAction {
     Fire(FireVaultAlarm),
+    /// Raise only if the previously tracked alarm has been resolved.
+    Recheck(FireVaultAlarm),
     Resolve {
         alarm: VaultAlarm,
         project_id: Option<i32>,
@@ -80,7 +83,7 @@ impl AlertAction {
     /// The (type, project) the change is about.
     pub fn key(&self) -> (VaultAlarm, Option<i32>) {
         match self {
-            Self::Fire(fire) => fire.key(),
+            Self::Fire(fire) | Self::Recheck(fire) => fire.key(),
             Self::Resolve { alarm, project_id } => (*alarm, *project_id),
         }
     }
@@ -185,6 +188,14 @@ impl FireVaultAlarm {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum Breach {
+    /// Extra late events for a threshold already reached last window keep
+    /// the alarm open, but must not consume this window's first check.
+    CarriedOver,
+    Checked,
+}
+
 pub struct AlertWindow {
     started: DateTime<Utc>,
     counts: HashMap<(VaultAlarm, AlertKey), u32>,
@@ -192,7 +203,7 @@ pub struct AlertWindow {
     /// grant could not be looked up in time) still add to.
     previous: HashMap<(VaultAlarm, AlertKey), u32>,
     /// (alarm, project) that reached a threshold in the current window.
-    over: HashSet<(VaultAlarm, Option<i32>)>,
+    over: HashMap<(VaultAlarm, Option<i32>), Breach>,
     /// Alarms this writer fired, or found open, and has not resolved, with
     /// the raise that owns each ([`FireVaultAlarm::attempt`], 0 for one found
     /// open). Not capped: it holds at most one entry per alarm type and
@@ -211,7 +222,7 @@ impl AlertWindow {
             started: now,
             counts: HashMap::new(),
             previous: HashMap::new(),
-            over: HashSet::new(),
+            over: HashMap::new(),
             firing: HashMap::new(),
             attempts: 0,
             uncounted: 0,
@@ -242,13 +253,25 @@ impl AlertWindow {
     }
 
     /// The alarm and key an event counts toward, if any.
+    /// The project an event's alarm is raised on. One about a vault linked
+    /// to the sandbox itself is a system alarm, which only an administrator
+    /// can read: project members may not see that sandbox or vault, and the
+    /// alarm names both.
+    fn alarm_scope(event: &StoredEvent) -> Option<i32> {
+        if event.sandbox_link {
+            None
+        } else {
+            event.project_id
+        }
+    }
+
     fn counted(event: &StoredEvent) -> Option<(VaultAlarm, AlertKey)> {
         if event.event.is_refusal() {
             event.consumer_id.clone().map(|consumer| {
                 (
                     VaultAlarm::AccessDenied,
                     AlertKey {
-                        project_id: event.project_id,
+                        project_id: Self::alarm_scope(event),
                         subject: consumer,
                     },
                 )
@@ -258,7 +281,7 @@ impl AlertWindow {
                 (
                     VaultAlarm::CredentialRejected,
                     AlertKey {
-                        project_id: event.project_id,
+                        project_id: Self::alarm_scope(event),
                         subject: service,
                     },
                 )
@@ -297,7 +320,6 @@ impl AlertWindow {
         *count = count.saturating_add(1);
         let count = *count;
         if count == alarm.threshold() {
-            self.over.insert((alarm, key.project_id));
             actions.extend(self.raise(alarm, key, event, count));
         }
         actions
@@ -325,18 +347,20 @@ impl AlertWindow {
             let count = self.previous.entry(counter).or_insert(0);
             *count = count.saturating_add(1);
             let count = *count;
-            if count >= alarm.threshold() {
-                self.over.insert((alarm, key.project_id));
-            }
             if count == alarm.threshold() {
                 actions.extend(self.raise(alarm, key, event, count));
+            } else if count > alarm.threshold() {
+                self.over
+                    .entry((alarm, key.project_id))
+                    .or_insert(Breach::CarriedOver);
             }
         }
         actions
     }
 
-    /// Raises an alarm unless it is already open: it then stays as it is
-    /// until a quiet window resolves it, rather than a new alarm every window.
+    /// Recheck a tracked alarm on the first breach in each window. Other
+    /// subjects in that scope share the check. A failed raise that has
+    /// already been forgotten may still retry for a different subject.
     fn raise(
         &mut self,
         alarm: VaultAlarm,
@@ -344,14 +368,15 @@ impl AlertWindow {
         event: &StoredEvent,
         count: u32,
     ) -> Option<AlertAction> {
-        let std::collections::hash_map::Entry::Vacant(open) =
-            self.firing.entry((alarm, key.project_id))
-        else {
+        let scope = (alarm, key.project_id);
+        let previous = self.over.insert(scope, Breach::Checked);
+        let tracked = self.firing.contains_key(&scope);
+        if tracked && previous == Some(Breach::Checked) {
             return None;
-        };
+        }
         self.attempts += 1;
-        open.insert(self.attempts);
-        Some(AlertAction::Fire(FireVaultAlarm {
+        self.firing.insert(scope, self.attempts);
+        let fire = FireVaultAlarm {
             alarm,
             project_id: key.project_id,
             subject: key.subject,
@@ -364,7 +389,12 @@ impl AlertWindow {
             },
             count,
             attempt: self.attempts,
-        }))
+        };
+        Some(if tracked {
+            AlertAction::Recheck(fire)
+        } else {
+            AlertAction::Fire(fire)
+        })
     }
 
     /// Ends the window if it is over: resolves the alarms this writer fired
@@ -381,7 +411,7 @@ impl AlertWindow {
         let resolved: Vec<_> = self
             .firing
             .keys()
-            .filter(|key| idle_window_passed || !self.over.contains(*key))
+            .filter(|key| idle_window_passed || !self.over.contains_key(*key))
             .copied()
             .collect();
         for key in &resolved {
@@ -455,6 +485,17 @@ pub trait AlarmSink: Send + Sync {
         alarm_type: AlarmType,
         limit: u64,
     ) -> Result<Vec<Option<i32>>, AlarmError>;
+    /// A truncated list cannot prove that the alarm is absent. The database
+    /// sink overrides this with a lookup restricted to the exact scope.
+    async fn is_open(
+        &self,
+        project_id: Option<i32>,
+        alarm_type: AlarmType,
+    ) -> Result<bool, AlarmError> {
+        let limit = super::writer::MAX_OPEN_ALARMS_READ;
+        let open = self.open_projects(alarm_type, limit).await?;
+        Ok(open.len() as u64 >= limit || open.contains(&project_id))
+    }
     /// Closes one alarm by its ID, if it is still open.
     async fn close(&self, alarm_id: i32, project_id: Option<i32>) -> Result<(), AlarmError>;
 }
@@ -481,6 +522,14 @@ impl AlarmSink for AlarmService {
         limit: u64,
     ) -> Result<Vec<Option<i32>>, AlarmError> {
         self.open_project_alarm_scopes(alarm_type, limit).await
+    }
+
+    async fn is_open(
+        &self,
+        project_id: Option<i32>,
+        alarm_type: AlarmType,
+    ) -> Result<bool, AlarmError> {
+        self.has_open_project_alarm(project_id, alarm_type).await
     }
 
     async fn close(&self, alarm_id: i32, project_id: Option<i32>) -> Result<(), AlarmError> {

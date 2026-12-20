@@ -140,6 +140,7 @@ fn resolution() -> GrantResolution {
         service_name: Some("Model API".into()),
         session_id: Some("session_1".into()),
         vault_id: Some("vault_1".into()),
+        sandbox_link: false,
     }
 }
 
@@ -214,7 +215,7 @@ fn fires(actions: &[AlertAction]) -> Vec<(VaultAlarm, u32)> {
         .iter()
         .filter_map(|action| match action {
             AlertAction::Fire(fire) => Some((fire.alarm, fire.count)),
-            AlertAction::Resolve { .. } => None,
+            AlertAction::Resolve { .. } | AlertAction::Recheck(_) => None,
         })
         .collect()
 }
@@ -289,7 +290,10 @@ fn a_window_still_over_the_threshold_keeps_the_open_alarm_without_raising_anothe
             actions.extend(window.observe(&refused, second));
         }
     }
-    assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(actions.len(), 12);
+    assert!(actions
+        .iter()
+        .all(|action| matches!(action, AlertAction::Recheck(_))));
     assert_eq!(window.firing(), 1);
     // Nothing at all for two windows: resolved on the next tick.
     let resolved = window.rotate(second + Duration::seconds(3 * ALERT_WINDOW_SECS));
@@ -432,6 +436,80 @@ impl AlarmSink for RecordingAlarms {
 }
 
 #[tokio::test]
+async fn manual_resolution_during_a_continuing_breach_allows_a_new_alarm() {
+    let start = Utc::now();
+    let mut window = AlertWindow::new(start);
+    let mut alarms = RecordingAlarms::default();
+    let mut denied = stored(proxy_event("proxy.deny", AuditOutcome::Denied));
+    let mut rejected = stored(brokered("proxy.response").detail("status", "401"));
+    rejected.project_id = None;
+    for n in 0..3 {
+        let now = start + Duration::seconds(n * ALERT_WINDOW_SECS);
+        if n == 1 {
+            alarms.open = vec![
+                (AlarmType::VaultAccessDenied, Some(7)),
+                (AlarmType::VaultCredentialRejected, None),
+            ];
+        } else if n == 2 {
+            // Both alarms were resolved by hand. A different sandbox and
+            // service now reach the thresholds in the same scopes.
+            alarms.open.clear();
+            denied.consumer_id = Some("consumer_sandbox_99".into());
+            rejected.service_id = Some("svc_other".into());
+        }
+        for (event, threshold) in [(&denied, DENIED_THRESHOLD), (&rejected, REJECTED_THRESHOLD)] {
+            for _ in 0..threshold {
+                for action in window.observe(event, now) {
+                    assert_eq!(apply_alarm(&alarms, action, now).await, None);
+                }
+            }
+        }
+        assert_eq!(
+            alarms.fired.lock().unwrap().len(),
+            if n == 2 { 4 } else { 2 }
+        );
+    }
+    let fired = alarms.fired.lock().unwrap();
+    assert_eq!(
+        fired[2].metadata.as_ref().unwrap()["consumer_id"],
+        "consumer_sandbox_99"
+    );
+    assert_eq!(
+        fired[3].metadata.as_ref().unwrap()["access_service_id"],
+        "svc_other"
+    );
+    assert!(alarms.resolved.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_late_extra_rejection_does_not_suppress_the_next_windows_recheck() {
+    let start = Utc::now();
+    let mut window = AlertWindow::new(start);
+    let rejected = stored(brokered("proxy.response").detail("status", "401"));
+    for _ in 0..REJECTED_THRESHOLD {
+        window.count(&rejected);
+    }
+    let next = start + Duration::seconds(ALERT_WINDOW_SECS);
+    assert!(window.rotate(next).is_empty());
+    assert!(window.observe_previous_window([&rejected]).is_empty());
+    let checks: Vec<_> = (0..REJECTED_THRESHOLD)
+        .flat_map(|_| window.count(&rejected))
+        .collect();
+    assert!(matches!(checks.as_slice(), [AlertAction::Recheck(_)]));
+    // A failed read must preserve tracking and retry on the next breach.
+    for action in checks {
+        assert_eq!(apply_alarm(&FailingAlarms, action, next).await, None);
+    }
+    assert!(window
+        .rotate(next + Duration::seconds(ALERT_WINDOW_SECS))
+        .is_empty());
+    let actions: Vec<_> = (0..REJECTED_THRESHOLD)
+        .flat_map(|_| window.count(&rejected))
+        .collect();
+    assert!(matches!(actions.as_slice(), [AlertAction::Recheck(_)]));
+}
+
+#[tokio::test]
 async fn alert_actions_fire_and_resolve_by_project_and_type() {
     let alarms = RecordingAlarms::default();
     let mut window = AlertWindow::new(Utc::now());
@@ -562,6 +640,18 @@ async fn a_change_the_alarm_queue_cannot_take_is_tried_again_later() {
         1,
         "the dropped fire can be raised again"
     );
+    let mut rejected = stored(brokered("proxy.response").detail("status", "401"));
+    rejected.project_id = Some(8);
+    let actions: Vec<_> = (0..REJECTED_THRESHOLD)
+        .flat_map(|_| writer.window.count(&rejected))
+        .collect();
+    assert!(matches!(actions.as_slice(), [AlertAction::Recheck(_)]));
+    writer.queue_alarms(actions);
+    assert_eq!(
+        writer.window.firing(),
+        1,
+        "a dropped check preserves tracking"
+    );
 }
 
 #[tokio::test]
@@ -579,7 +669,13 @@ async fn alarms_open_before_a_restart_are_tracked_closed_when_quiet_and_not_rais
     // Still refusing after the restart: no second alarm.
     let refused = stored(proxy_event("proxy.deny", AuditOutcome::Denied));
     for _ in 0..DENIED_THRESHOLD {
-        assert!(writer.window.observe(&refused, start).is_empty());
+        for action in writer.window.observe(&refused, start) {
+            assert!(matches!(action, AlertAction::Recheck(_)));
+            assert_eq!(
+                apply_alarm(writer.alarms.as_ref(), action, start).await,
+                None
+            );
+        }
     }
     // Quiet for a whole window: closed.
     let next = start + Duration::seconds(ALERT_WINDOW_SECS);
@@ -1557,7 +1653,15 @@ async fn held_alarms_are_raised_when_their_type_cannot_be_read_in_time() {
     let (mut writer, _, mut alarm_rx, _feedback) = writer_with_queue(mock_db(), 4);
     writer.alarms = Arc::new(FailingAlarms);
     writer.start_open_alarms_read();
-    writer.queue_alarms(vec![fire(VaultAlarm::AccessDenied, Some(7))]);
+    let refused = stored(proxy_event("proxy.deny", AuditOutcome::Denied));
+    let start = writer.window.started();
+    for at in [start, start + Duration::seconds(ALERT_WINDOW_SECS)] {
+        let actions = (0..DENIED_THRESHOLD)
+            .flat_map(|_| writer.window.observe(&refused, at))
+            .collect();
+        writer.queue_alarms(actions);
+    }
+    assert_eq!(writer.open_alarms.held.len(), 1);
     settle().await;
     writer.retry_open_alarms().await;
     assert!(
@@ -1567,7 +1671,11 @@ async fn held_alarms_are_raised_when_their_type_cannot_be_read_in_time() {
 
     tokio::time::advance(super::writer::OPEN_ALARMS_HOLD).await;
     writer.retry_open_alarms().await;
-    assert!(alarm_rx.try_recv().is_ok(), "raised rather than never");
+    let Ok(AlertAction::Fire(held)) = alarm_rx.try_recv() else {
+        panic!("expected the held alarm to be raised");
+    };
+    assert_eq!(held.attempt, 2, "the current attempt owns the held raise");
+    assert!(alarm_rx.try_recv().is_err());
     // From now on alarms of that type go straight to the queue.
     writer.queue_alarms(vec![fire(VaultAlarm::AccessDenied, Some(8))]);
     assert!(alarm_rx.try_recv().is_ok());
@@ -2035,7 +2143,19 @@ fn grant_row() -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
         ("service_name", Some("Model API".to_owned()).into()),
         ("session_id", Some("session_1".to_owned()).into()),
         ("vault_id", Some("vault_1".to_owned()).into()),
+        ("sandbox_link", false.into()),
     ])
+}
+
+fn no_rows() -> Vec<std::collections::BTreeMap<&'static str, sea_orm::Value>> {
+    Vec::new()
+}
+
+fn linked_sandbox(id: i32) -> Vec<std::collections::BTreeMap<&'static str, sea_orm::Value>> {
+    vec![std::collections::BTreeMap::from([(
+        "sandbox_id",
+        sea_orm::Value::from(id),
+    )])]
 }
 
 fn inserted(rows: u64) -> sea_orm::MockExecResult {
@@ -2061,10 +2181,10 @@ async fn rejections_stored_while_grants_cannot_be_looked_up_still_raise_their_al
     let db = Arc::new(
         sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
             // The batch's lookup fails, then the first retry; the next works.
-            .append_query_errors([
-                sea_orm::DbErr::Custom("database unavailable".into()),
-                sea_orm::DbErr::Custom("database unavailable".into()),
-            ])
+            // The later refusal's sandbox has no vault linked to it.
+            .append_query_errors([sea_orm::DbErr::Custom("database unavailable".into())])
+            .append_query_results([no_rows()])
+            .append_query_errors([sea_orm::DbErr::Custom("database unavailable".into())])
             .append_query_results([vec![grant_row()]])
             .append_exec_results([inserted(REJECTED_THRESHOLD as u64), inserted(1)])
             .into_connection(),
@@ -2388,6 +2508,7 @@ async fn the_event_that_brings_a_window_to_the_threshold_counts_before_it_closes
                 .collect(),
         )
         .await;
+    assert!(matches!(alarm_rx.try_recv(), Ok(AlertAction::Recheck(_))));
     assert!(
         alarm_rx.try_recv().is_err(),
         "the window was over the threshold: its alarm is not resolved"
@@ -2428,5 +2549,351 @@ async fn a_deleted_agent_key_is_still_named_in_the_log() {
     assert_eq!(event.consumer_id.as_deref(), Some("consumer_api_key_77"));
     assert_eq!(event.api_key_name.as_deref(), Some("laptop agent"));
     assert_eq!(event.api_key_issuer_name.as_deref(), Some("Log user"));
+    test.cleanup().await;
+}
+
+#[test]
+fn alarms_about_a_vault_linked_to_the_sandbox_itself_are_system_alarms() {
+    let raised = |sandbox_link: bool| {
+        let grants = HashMap::from([(
+            grant_of_rule(),
+            GrantResolution {
+                sandbox_link,
+                ..resolution()
+            },
+        )]);
+        let resolve =
+            |event: AuditEvent| StoredEvent::resolve(AccessEvent::from_audit(&event), &grants);
+        let refused =
+            resolve(proxy_event("proxy.deny", AuditOutcome::Denied).target(format!("rule:{RULE}")));
+        let rejected = resolve(brokered("proxy.response").detail("status", "401"));
+        let mut window = AlertWindow::new(Utc::now());
+        let mut requests = Vec::new();
+        for (event, threshold) in [
+            (&refused, DENIED_THRESHOLD),
+            (&rejected, REJECTED_THRESHOLD),
+        ] {
+            for _ in 0..threshold {
+                for action in window.count(event) {
+                    let AlertAction::Fire(fire) = action else {
+                        panic!("unexpected {action:?}");
+                    };
+                    requests.push(fire.request());
+                }
+            }
+        }
+        // The access log rows keep the sandbox's project either way.
+        assert_eq!(
+            (refused.project_id, rejected.project_id),
+            (Some(7), Some(7))
+        );
+        requests
+    };
+
+    let linked = raised(true);
+    assert_eq!(linked.len(), 2);
+    assert!(
+        linked.iter().all(|request| request.project_id.is_none()),
+        "only an administrator can read them: {linked:?}"
+    );
+    let shared = raised(false);
+    assert_eq!(shared.len(), 2);
+    assert!(
+        shared.iter().all(|request| request.project_id == Some(7)),
+        "a vault linked to the project alarms the project: {shared:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_grant_through_a_vault_linked_to_its_sandbox_is_resolved_as_such() {
+    let Some(mut test) = database().await else {
+        return;
+    };
+    let db = test.connection_arc();
+    // `seed` links the vault to sandbox 42 itself.
+    seed(db.as_ref()).await;
+    db.execute_unprepared(
+        "INSERT INTO sandbox_service_grants(id,service_id,sandbox_id,service_version,policy_snapshot,created_by,expires_at) \
+         VALUES('grant_unsessioned','svc_model',42,1,'{}',9701,now()+interval '60 seconds')",
+    )
+    .await
+    .unwrap();
+    let grants = GrantCache::default()
+        .resolve(
+            db.as_ref(),
+            [grant_of_rule(), "grant_unsessioned".to_owned()],
+        )
+        .await
+        .unwrap();
+    assert!(grants[&grant_of_rule()].sandbox_link);
+    assert!(
+        !grants["grant_unsessioned"].sandbox_link,
+        "a grant held by no session came through no vault link"
+    );
+    test.cleanup().await;
+}
+
+/// A scoped view reads its gap rows through their partial index, and its
+/// own rows through the scope's index, never by scanning the history.
+#[tokio::test]
+async fn scoped_access_log_views_read_through_indexes() {
+    use sea_orm::TransactionTrait;
+    let Some(mut test) = database().await else {
+        return;
+    };
+    let db = test.connection_arc();
+    seed(db.as_ref()).await;
+    let (mut writer, dropped, _alarms) = writer(db.clone());
+    let mut events: Vec<AccessEvent> = (0..50)
+        .map(|_| AccessEvent::from_audit(&brokered("proxy.inject")))
+        .collect();
+    writer.flush(&mut events).await;
+    dropped.add_for_tests(3);
+    writer.flush(&mut Vec::new()).await;
+
+    let service = AccessLogService::new(db.clone());
+    for query in [
+        VaultAccessEventQuery {
+            sandbox_id: Some("sbx_log".into()),
+            ..Default::default()
+        },
+        VaultAccessEventQuery {
+            vault_id: Some("vault_1".into()),
+            outcome: Some("success".into()),
+            ..Default::default()
+        },
+        VaultAccessEventQuery {
+            consumer_id: Some("consumer_sandbox_42".into()),
+            ..Default::default()
+        },
+    ] {
+        let listed = service.list(query.clone()).await.unwrap();
+        let gaps = listed
+            .items
+            .iter()
+            .filter(|item| item.action == DROPPED_ACTION)
+            .count();
+        if query.outcome.is_none() {
+            assert_eq!((listed.total, gaps), (51, 1), "{query:?}");
+        } else {
+            assert_eq!((listed.total, gaps), (50, 0), "{query:?}");
+        }
+
+        let (events, values) = super::query::events_sql(&query);
+        let txn = db.begin().await.unwrap();
+        txn.execute_unprepared("SET LOCAL enable_seqscan = off")
+            .await
+            .unwrap();
+        let plan: Vec<String> = txn
+            .query_all(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                format!("EXPLAIN SELECT e.at FROM {events} ORDER BY e.at DESC LIMIT 20"),
+                values,
+            ))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get_by_index::<String>(0).unwrap())
+            .collect();
+        let plan = plan.join("\n");
+        assert!(!plan.contains("Seq Scan"), "{query:?}\n{plan}");
+        if query.outcome.is_none() {
+            assert!(plan.contains("gaps_at"), "{query:?}\n{plan}");
+        }
+        txn.rollback().await.unwrap();
+    }
+    test.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_failed_grant_lookup_still_resolves_the_grants_already_cached() {
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![grant_row()]])
+            .append_query_errors([sea_orm::DbErr::Custom("database unavailable".into())])
+            .append_exec_results([inserted(1), inserted(REJECTED_THRESHOLD as u64 + 1)])
+            .into_connection(),
+    );
+    let (mut writer, _, mut alarm_rx) = writer(db);
+    // The grant is looked up, and cached.
+    writer
+        .flush(&mut vec![AccessEvent::from_audit(&brokered(
+            "proxy.inject",
+        ))])
+        .await;
+
+    // The next lookup fails: the cached grant still resolves its
+    // rejections, and only the one of a grant never looked up waits.
+    let mut batch = rejections(Utc::now());
+    let other = Uuid::new_v4();
+    batch.push(AccessEvent::from_audit(
+        &brokered("proxy.response")
+            .target(format!("rule:{other}"))
+            .detail("status", "401"),
+    ));
+    writer.flush(&mut batch).await;
+    let Ok(AlertAction::Fire(fire)) = alarm_rx.try_recv() else {
+        panic!("the cached grant's rejections raise their alarm");
+    };
+    assert_eq!(fire.subject, "svc_model");
+    assert_eq!(writer.unresolved_rejections.events.len(), 1);
+    assert_eq!(
+        writer.unresolved_rejections.events[0].grant_id,
+        event::grant_id_of_target(&format!("rule:{other}"))
+    );
+}
+
+/// Raises that never finish, counting how many are in flight at once.
+#[derive(Default)]
+struct PilingAlarms {
+    started: std::sync::atomic::AtomicUsize,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+struct InFlight(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl AlarmSink for PilingAlarms {
+    async fn fire(&self, _: FireAlarmRequest) -> Result<Option<i32>, AlarmError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.started.fetch_add(1, SeqCst);
+        let now = self.in_flight.fetch_add(1, SeqCst) + 1;
+        self.peak.fetch_max(now, SeqCst);
+        let _in_flight = InFlight(Arc::clone(&self.in_flight));
+        std::future::pending().await
+    }
+    async fn resolve(
+        &self,
+        _: Option<i32>,
+        _: AlarmType,
+        _: chrono::DateTime<Utc>,
+    ) -> Result<Vec<i32>, AlarmError> {
+        Ok(Vec::new())
+    }
+    async fn open_projects(&self, _: AlarmType, _: u64) -> Result<Vec<Option<i32>>, AlarmError> {
+        Ok(Vec::new())
+    }
+    async fn close(&self, _: i32, _: Option<i32>) -> Result<(), AlarmError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn hung_alarm_changes_are_capped_and_given_up_after_a_deadline() {
+    use super::writer::{ALARM_WORK_DEADLINE, MAX_ALARM_CHANGES};
+    use std::sync::atomic::Ordering::SeqCst;
+    let alarms = Arc::new(PilingAlarms::default());
+    let changes = MAX_ALARM_CHANGES * 2 + 1;
+    let (tx, rx) = mpsc::channel(changes);
+    for project in 0..changes {
+        tx.send(fire(VaultAlarm::AccessDenied, Some(project as i32)))
+            .await
+            .unwrap();
+    }
+    drop(tx);
+    let loop_task = tokio::spawn(run_alarms(rx, alarms.clone(), mock_db(), Arc::default()));
+
+    tokio::time::sleep(ALARM_WORK_DEADLINE / 2).await;
+    assert_eq!(
+        alarms.started.load(SeqCst),
+        MAX_ALARM_CHANGES,
+        "the rest wait"
+    );
+    assert_eq!(alarms.in_flight.load(SeqCst), MAX_ALARM_CHANGES);
+
+    // Each round is given up at the deadline, making room for the next.
+    tokio::time::sleep(ALARM_WORK_DEADLINE * 3).await;
+    assert_eq!(alarms.started.load(SeqCst), changes);
+    assert_eq!(alarms.in_flight.load(SeqCst), 0, "none left hanging");
+    assert_eq!(alarms.peak.load(SeqCst), MAX_ALARM_CHANGES);
+    loop_task.await.unwrap();
+}
+
+/// Most refusals name no grant (no rule matched, a grant expired or was
+/// removed), so whether the sandbox has a vault linked to it directly is
+/// looked up by sandbox. Then every refusal of it, with or without a grant,
+/// counts toward one system alarm.
+#[tokio::test]
+async fn refusals_of_a_sandbox_with_its_own_vault_raise_a_system_alarm() {
+    let raised = |links: Result<Vec<_>, ()>, with_grant: bool| async move {
+        let mut db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres);
+        if with_grant {
+            db = db.append_query_results([vec![grant_row()]]);
+        }
+        db = match links {
+            Ok(rows) => db.append_query_results([rows]),
+            Err(()) => {
+                db.append_query_errors([sea_orm::DbErr::Custom("database unavailable".into())])
+            }
+        };
+        let db = Arc::new(
+            db.append_exec_results([inserted(DENIED_THRESHOLD as u64)])
+                .into_connection(),
+        );
+        let (mut writer, _, mut alarm_rx) = writer(db);
+        // Half name the grant they were refused under, half name none.
+        let mut batch: Vec<AccessEvent> = (0..DENIED_THRESHOLD)
+            .map(|n| {
+                let refused = proxy_event("proxy.deny", AuditOutcome::Denied);
+                let refused = if with_grant && n % 2 == 0 {
+                    refused.target(format!("rule:{RULE}"))
+                } else {
+                    refused
+                };
+                AccessEvent::from_audit(&refused)
+            })
+            .collect();
+        writer.flush(&mut batch).await;
+        let Ok(AlertAction::Fire(fire)) = alarm_rx.try_recv() else {
+            panic!("all {DENIED_THRESHOLD} refusals count toward one alarm");
+        };
+        assert!(alarm_rx.try_recv().is_err());
+        fire.request().project_id
+    };
+
+    assert_eq!(
+        raised(Ok(linked_sandbox(42)), false).await,
+        None,
+        "refusals naming no grant, from a sandbox with its own vault"
+    );
+    assert_eq!(raised(Ok(linked_sandbox(42)), true).await, None);
+    assert_eq!(
+        raised(Err(()), false).await,
+        None,
+        "links unknown: only an administrator sees the alarm"
+    );
+    assert_eq!(
+        raised(Ok(no_rows()), false).await,
+        Some(7),
+        "a sandbox whose vaults are linked to its project alarms the project"
+    );
+}
+
+#[tokio::test]
+async fn a_sandbox_with_a_live_vault_link_of_its_own_is_found() {
+    let Some(mut test) = database().await else {
+        return;
+    };
+    let db = test.connection_arc();
+    // `seed` links the vault to sandbox 42, not 43.
+    seed(db.as_ref()).await;
+    let linked = super::resolve::sandboxes_with_own_vault(db.as_ref(), vec![42, 43])
+        .await
+        .unwrap();
+    assert_eq!(linked, std::collections::HashSet::from([42]));
+    db.execute_unprepared("UPDATE access_vault_links SET revoked_at = now() WHERE id = 'link_1'")
+        .await
+        .unwrap();
+    let linked = super::resolve::sandboxes_with_own_vault(db.as_ref(), vec![42, 43])
+        .await
+        .unwrap();
+    assert!(linked.is_empty(), "a revoked link no longer counts");
     test.cleanup().await;
 }

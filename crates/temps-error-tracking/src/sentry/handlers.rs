@@ -2272,6 +2272,7 @@ mod tests {
             workload: None,
             workload_in_any_project: false,
             project_id,
+            environment_id: None,
             attribute_filter: None,
             severity: None,
             service_name: None,

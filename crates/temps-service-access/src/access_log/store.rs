@@ -31,6 +31,10 @@ pub struct StoredEvent {
     pub service_id: Option<String>,
     pub service_name: Option<String>,
     pub vault_id: Option<String>,
+    /// Through a vault linked to the sandbox itself
+    /// ([`GrantResolution::sandbox_link`]), or a refusal by a sandbox that
+    /// has one: its alarms are system alarms.
+    pub sandbox_link: bool,
 }
 
 impl StoredEvent {
@@ -52,6 +56,7 @@ impl StoredEvent {
             service_id: grant.map(|g| g.service_id.clone()),
             service_name: grant.and_then(|g| g.service_name.clone()),
             vault_id: grant.and_then(|g| g.vault_id.clone()),
+            sandbox_link: grant.is_some_and(|g| g.sandbox_link),
             event,
         }
     }

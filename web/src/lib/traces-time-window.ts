@@ -24,6 +24,23 @@ export function computeTracesTimeWindow(
   return { startTime: range.from, endTime: range.to }
 }
 
+/**
+ * Whether recomputing `timeRange` on Refresh gives a different window than
+ * `current`: a relative range re-anchors on `now`, a custom range does not.
+ * When it does not, the query key does not change either, so the caller must
+ * re-request the query itself.
+ */
+export function windowMovesOnRefresh(
+  timeRange: TracesTimeRange,
+  current: TracesTimeWindow,
+  now: Date = new Date()
+): boolean {
+  const next = computeTracesTimeWindow(timeRange, now)
+  return (
+    next.startTime !== current.startTime || next.endTime !== current.endTime
+  )
+}
+
 /** Keep timestamp partition pruning even when filtering by an exact trace ID. */
 export function tracesListTimeBounds(
   _traceIdSearch: string | undefined,
