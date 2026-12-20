@@ -37028,8 +37028,11 @@ export type ResetUserSsoLinkResponse = {
     identities_removed: number;
     /**
      * The user's next sign-in links an identity again if it completes
-     * before this instant. A user without a privileged role can also link
-     * after it; one with a privileged role needs another reset.
+     * before this instant (an hour after the reset). After it, a sign-in
+     * still links by email, except into an account with a privileged role
+     * through a provider that confirms admin access
+     * (`confirm_privileged_roles`, other than the Temps Cloud one): that one
+     * needs another reset, or the user allowing the link themselves.
      */
     link_allowed_until: string;
     /**
@@ -61693,7 +61696,7 @@ export type StartSsoMfaEnrollmentErrors = {
      */
     401: unknown;
     /**
-     * The challenge was not opened by single sign-on
+     * The challenge was not opened by single sign-on, or the request came from another origin
      */
     403: unknown;
     /**

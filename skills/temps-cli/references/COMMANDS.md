@@ -7451,11 +7451,11 @@ Sso link commands
 
 **Subcommands:**
 
-- `reset` - Unlink the identities a user signs in with through single sign-on and end their sessions, so their next sign-in links an identity again (admin only)
+- `reset` - Unlink the identities a user signs in with through single sign-on and end their sessions, so their next sign-in links an identity again (admin only). The next sign-in must come within an hour to link an admin account through a provider that confirms admin access, so reset when the user is ready to sign in
 
 #### `users sso-link reset`
 
-Unlink the identities a user signs in with through single sign-on and end their sessions, so their next sign-in links an identity again (admin only)
+Unlink the identities a user signs in with through single sign-on and end their sessions, so their next sign-in links an identity again (admin only). The next sign-in must come within an hour to link an admin account through a provider that confirms admin access, so reset when the user is ready to sign in
 
 **Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
@@ -7475,7 +7475,7 @@ Role requests commands
 **Subcommands:**
 
 - `list` - List privileged roles single sign-on asked for and is holding for an administrator to confirm
-- `confirm` - Grant the privileged role a user's single sign-on asked for
+- `confirm` - Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, and removing one also revokes their ingress login grants
 - `dismiss` - Dismiss a user's pending role request; they keep the role they hold
 
 #### `users role-requests list`
@@ -7492,7 +7492,9 @@ List privileged roles single sign-on asked for and is holding for an administrat
 
 #### `users role-requests confirm`
 
-Grant the privileged role a user's single sign-on asked for
+Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, and removing one also revokes their ingress login grants
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `users role-requests confirm <user-id> [options]`
 

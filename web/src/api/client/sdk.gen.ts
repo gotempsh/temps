@@ -17852,10 +17852,12 @@ export const getOwnSsoLink = <ThrowOnError extends boolean = false>(options?: Op
  * account.
  *
  * Signing in through a provider links an identity to an account that has the
- * same email, except when the account holds a privileged role: then the
+ * same email. The exception is an account that holds a privileged role,
+ * signing in through a provider that confirms admin access
+ * (`confirm_privileged_roles`; the Temps Cloud provider is exempt): then the
  * account holder decides first, here, from a session they are already signed
- * in to. The decision stays open for an hour and is spent by the first link.
- * It removes nothing and ends no session.
+ * in to. The decision stays open for an hour and is spent by the first link,
+ * through any provider. It removes nothing and ends no session.
  */
 export const allowOwnSsoLink = <ThrowOnError extends boolean = false>(options?: Options<AllowOwnSsoLinkData, ThrowOnError>): RequestResult<AllowOwnSsoLinkResponses, AllowOwnSsoLinkErrors, ThrowOnError> => (options?.client ?? client).post<AllowOwnSsoLinkResponses, AllowOwnSsoLinkErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -17983,8 +17985,9 @@ export const revokeUserSessions = <ThrowOnError extends boolean = false>(options
  *
  * For a user whose identity at the provider was replaced: the identities
  * linked to their account are removed, every session they have is revoked,
- * and their next sign-in links an identity again. Their password, second
- * factor, roles and API keys are left alone.
+ * a pending first-login password change is cancelled, and their next
+ * sign-in links an identity again if it completes within the hour. Their
+ * password, second factor, roles and API keys are left alone.
  *
  * Gated exactly like `DELETE /users/{user_id}/mfa`: `users:manage`, not on
  * yourself, and a recent step-up for an MFA-enrolled administrator.

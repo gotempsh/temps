@@ -90,7 +90,7 @@ export function registerUsersEndpoints(program: Command): void {
 
   endpoint(group, resetUserSsoLink, {
     name: "sso-link reset",
-    description: "Unlink the identities a user signs in with through single sign-on and end their sessions, so their next sign-in links an identity again (admin only)",
+    description: "Unlink the identities a user signs in with through single sign-on and end their sessions, so their next sign-in links an identity again (admin only). The next sign-in must come within an hour to link an admin account through a provider that confirms admin access, so reset when the user is ready to sign in",
     path: { user_id: 'int' },
     confirm: "This unlinks the user's single sign-on identities and signs them out.",
   })
@@ -103,9 +103,9 @@ export function registerUsersEndpoints(program: Command): void {
 
   endpoint(group, confirmSsoRoleElevation, {
     name: "role-requests confirm",
-    description: "Grant the privileged role a user's single sign-on asked for",
+    description: "Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, and removing one also revokes their ingress login grants",
     path: { user_id: 'int' },
-    confirm: "This grants the requested privileged role.",
+    confirm: "This grants the requested privileged role and removes every other role the user holds, revoking their ingress login grants.",
   })
 
   endpoint(group, dismissSsoRoleElevation, {

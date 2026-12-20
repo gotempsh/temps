@@ -44,6 +44,7 @@ describe('command safety notes', () => {
       'rollback',
       'services remove',
       'users reset-password',
+      'users role-requests confirm',
     ]) {
       expect(commands.has(name), name).toBe(true)
       expect(isPersonRun(name), name).toBe(true)

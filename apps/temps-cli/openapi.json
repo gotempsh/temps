@@ -76881,7 +76881,7 @@
             "type": "integer"
           },
           "link_allowed_until": {
-            "description": "The user's next sign-in links an identity again if it completes\nbefore this instant. A user without a privileged role can also link\nafter it; one with a privileged role needs another reset.",
+            "description": "The user's next sign-in links an identity again if it completes\nbefore this instant (an hour after the reset). After it, a sign-in\nstill links by email, except into an account with a privileged role\nthrough a provider that confirms admin access\n(`confirm_privileged_roles`, other than the Temps Cloud one): that one\nneeds another reset, or the user allowing the link themselves.",
             "example": "2026-01-15T11:30:00Z",
             "format": "date-time",
             "type": "string"
@@ -126339,7 +126339,7 @@
             "description": "No live pending single sign-on challenge"
           },
           "403": {
-            "description": "The challenge was not opened by single sign-on"
+            "description": "The challenge was not opened by single sign-on, or the request came from another origin"
           },
           "409": {
             "description": "The user already has a second factor, or does not need one"
@@ -221709,7 +221709,7 @@
     },
     "/users/me/sso-link/allow": {
       "post": {
-        "description": "Signing in through a provider links an identity to an account that has the\nsame email, except when the account holds a privileged role: then the\naccount holder decides first, here, from a session they are already signed\nin to. The decision stays open for an hour and is spent by the first link.\nIt removes nothing and ends no session.",
+        "description": "Signing in through a provider links an identity to an account that has the\nsame email. The exception is an account that holds a privileged role,\nsigning in through a provider that confirms admin access\n(`confirm_privileged_roles`; the Temps Cloud provider is exempt): then the\naccount holder decides first, here, from a session they are already signed\nin to. The decision stays open for an hour and is spent by the first link,\nthrough any provider. It removes nothing and ends no session.",
         "operationId": "allow_own_sso_link",
         "responses": {
           "200": {
@@ -222299,7 +222299,7 @@
     },
     "/users/{user_id}/sso-link": {
       "delete": {
-        "description": "For a user whose identity at the provider was replaced: the identities\nlinked to their account are removed, every session they have is revoked,\nand their next sign-in links an identity again. Their password, second\nfactor, roles and API keys are left alone.\n\nGated exactly like `DELETE /users/{user_id}/mfa`: `users:manage`, not on\nyourself, and a recent step-up for an MFA-enrolled administrator.",
+        "description": "For a user whose identity at the provider was replaced: the identities\nlinked to their account are removed, every session they have is revoked,\na pending first-login password change is cancelled, and their next\nsign-in links an identity again if it completes within the hour. Their\npassword, second factor, roles and API keys are left alone.\n\nGated exactly like `DELETE /users/{user_id}/mfa`: `users:manage`, not on\nyourself, and a recent step-up for an MFA-enrolled administrator.",
         "operationId": "reset_user_sso_link",
         "parameters": [
           {

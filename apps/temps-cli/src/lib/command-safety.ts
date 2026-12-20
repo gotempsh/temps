@@ -55,6 +55,9 @@ const ALSO_DESTRUCTIVE = new Set([
   // Every call replaces the whole list, so it revokes what it does not repeat.
   'plugin grants set',
   'services recreate-from-workload-spec',
+  // Replaces the user's roles with the requested one: every other role goes,
+  // and with a removed role their ingress login grants.
+  'users role-requests confirm',
 ])
 
 /** Safe as they are; destructive with the flag. */
