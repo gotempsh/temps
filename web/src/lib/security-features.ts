@@ -183,6 +183,47 @@ export const needsRateLimitChoice = (form: SecurityFormValues) =>
   form.headers.state === 'inherit' && form.rateLimiting.state === 'instance'
 
 /**
+ * Which features `form` changes from `baseline` in what would be stored. A
+ * value behind a switch that stores nothing (a limit typed, then the switch
+ * put back on Inherit) is no change.
+ */
+function securityChanges(
+  baseline: SecurityFormValues,
+  form: SecurityFormValues
+): { headers: boolean; rateLimiting: boolean } {
+  return {
+    headers: !same(
+      headersConfig(form.headers),
+      headersConfig(baseline.headers)
+    ),
+    rateLimiting:
+      form.rateLimiting.state !== baseline.rateLimiting.state ||
+      !same(
+        rateLimitConfig(form.rateLimiting),
+        rateLimitConfig(baseline.rateLimiting)
+      ),
+  }
+}
+
+/**
+ * `form` with each feature it does not change in what would be stored put
+ * back as `baseline` has it, so values left behind a switch are not taken
+ * for edits when the form is rebased on a newer copy.
+ */
+export function withoutHiddenEdits(
+  baseline: SecurityFormValues,
+  form: SecurityFormValues
+): SecurityFormValues {
+  const changes = securityChanges(baseline, form)
+  return {
+    headers: changes.headers ? form.headers : baseline.headers,
+    rateLimiting: changes.rateLimiting
+      ? form.rateLimiting
+      : baseline.rateLimiting,
+  }
+}
+
+/**
  * Whether going back to "not set" drops the older shared switch at `level`.
  *
  * A shared `false` has to go: it turns a level's headers off even with none
@@ -210,10 +251,8 @@ export function securityToPayload(
 ): SecurityConfig | undefined {
   const headers = headersConfig(form.headers)
   const rateLimiting = rateLimitConfig(form.rateLimiting)
-  const headersChanged = !same(headers, headersConfig(baseline.headers))
-  const rateLimitChanged =
-    form.rateLimiting.state !== baseline.rateLimiting.state ||
-    !same(rateLimiting, rateLimitConfig(baseline.rateLimiting))
+  const { headers: headersChanged, rateLimiting: rateLimitChanged } =
+    securityChanges(baseline, form)
   if (!headersChanged && !rateLimitChanged) return undefined
 
   const next: SecurityConfig = { ...stored }

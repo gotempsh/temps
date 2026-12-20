@@ -495,6 +495,40 @@ test('a limit typed and cleared again leaves nothing to save', () => {
   expect(view.getByText('All changes saved')).toBeTruthy()
 })
 
+test('a limit left behind Inherit does not ride along with one set elsewhere', async () => {
+  const sent: unknown[] = []
+  mockApi({
+    // Another operator turned rate limiting on at 20 a minute meanwhile.
+    'POST /projects/7/settings': async (request) =>
+      jsonResponse({
+        ...withSecurity({
+          rateLimiting: { enabled: true, maxRequestsPerMinute: 20 },
+        }),
+        ...(await request.json()),
+      }),
+    'PATCH /projects/7/deployment-config': async (request) => {
+      const { security } = await request.json()
+      sent.push(security)
+      return jsonResponse(withSecurity(security))
+    },
+  })
+  const view = renderSettings()
+  const minute = () =>
+    view.getByLabelText('Max requests per minute') as HTMLInputElement
+
+  choose(view, LIMITS, 'On')
+  fireEvent.change(minute(), { target: { value: '30' } })
+  choose(view, LIMITS, 'Inherit from global')
+  fireEvent.click(view.getByRole('switch', { name: SCANNING }))
+  clickSave(view)
+
+  await waitFor(() => expect(shown(view, LIMITS)).toBe('On'))
+  expect(minute().value).toBe('20')
+  await waitFor(() => expect(view.getByText('All changes saved')).toBeTruthy())
+  // Only scanning was changed: rate limiting is not saved at all.
+  expect(sent).toEqual([])
+})
+
 test('switching to another project shows its own switches', () => {
   const view = renderSettings(
     withSecurity({

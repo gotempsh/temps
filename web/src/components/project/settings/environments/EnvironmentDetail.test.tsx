@@ -62,7 +62,9 @@ const newClient = () =>
 
 function renderDetail(
   initialEnvironment: EnvironmentResponse,
-  client: QueryClient = newClient()
+  client: QueryClient = newClient(),
+  /** Read the environment from the server, as a reopened page does. */
+  fetched = false
 ) {
   return render(
     <QueryClientProvider client={client}>
@@ -79,7 +81,7 @@ function renderDetail(
           <EnvironmentDetail
             project={project}
             environmentId={initialEnvironment.id}
-            initialEnvironment={initialEnvironment}
+            initialEnvironment={fetched ? undefined : initialEnvironment}
           />
         </MemoryRouter>
       </AuthContext.Provider>
@@ -462,4 +464,62 @@ test('a configuration answer shows container exec turned on elsewhere', async ()
   saveConfiguration(view)
   await waitFor(() => expect(sent).toHaveLength(1))
   await waitFor(() => expect(exec().getAttribute('aria-checked')).toBe('true'))
+})
+
+test('a read of the environment that predates the exec switch does not undo it', async () => {
+  let stored = {
+    ...environment,
+    updated_at: '2026-01-01T00:00:00Z',
+    deployment_config: {
+      ...environment.deployment_config,
+      containerExecEnabled: false,
+    },
+  } as EnvironmentResponse
+  const staleRead = held()
+  let reads = 0
+  mockApi({
+    'GET /projects/3/environments/7': async () => {
+      reads += 1
+      const copy = stored
+      // The second read starts before the switch and answers after it.
+      if (reads === 2) await staleRead.pending
+      return jsonResponse(copy)
+    },
+    'PUT /projects/3/environments/7/settings': async (request) => {
+      const body = (await request.json()) as Settings
+      stored = {
+        ...stored,
+        updated_at: '2026-01-01T00:00:01Z',
+        deployment_config: {
+          ...stored.deployment_config,
+          containerExecEnabled: body.container_exec_enabled,
+        },
+      } as EnvironmentResponse
+      return jsonResponse(stored)
+    },
+  })
+  const client = newClient()
+  const view = renderDetail(stored, client, true)
+  const exec = () => view.getByRole('switch', { name: 'Allow container exec' })
+  await waitFor(() => expect(exec().getAttribute('aria-checked')).toBe('false'))
+
+  // The page reads the environment again; the switch is used meanwhile.
+  const key = getEnvironmentQueryKey({ path: { project_id: 3, env_id: 7 } })
+  void client.refetchQueries({ queryKey: key })
+  await waitFor(() => expect(reads).toBe(2))
+  await act(async () => {
+    fireEvent.click(exec())
+  })
+  await waitFor(() => expect(exec().getAttribute('aria-checked')).toBe('true'))
+
+  await act(async () => {
+    staleRead.release()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  })
+  // The older read, answered last, is not stored over the switch's answer.
+  expect(exec().getAttribute('aria-checked')).toBe('true')
+  // A read asked for after the save settles it.
+  await waitFor(() => expect(reads).toBeGreaterThanOrEqual(3))
+  await waitFor(() => expect(client.isFetching({ queryKey: key })).toBe(0))
+  expect(exec().getAttribute('aria-checked')).toBe('true')
 })

@@ -274,11 +274,15 @@ export function EnvironmentDetail({
   // saved value instead of the one from before. Two cards save the same
   // record and their answers can arrive in either order: the newest copy
   // wins, for every field, and one older than the cached copy is not stored.
-  const storeSavedEnvironment = (updated: EnvironmentResponse) => {
-    queryClient.setQueryData<EnvironmentResponse>(
-      getEnvironmentQueryKey({ path: environmentPath }),
-      (cached) => (!cached || supersedes(updated, cached) ? updated : cached)
+  // A read of the environment still on its way may predate the save, so it
+  // is cancelled first, and a new one is asked for once the copy is stored.
+  const storeSavedEnvironment = async (updated: EnvironmentResponse) => {
+    const detailKey = getEnvironmentQueryKey({ path: environmentPath })
+    await queryClient.cancelQueries({ queryKey: detailKey })
+    queryClient.setQueryData<EnvironmentResponse>(detailKey, (cached) =>
+      !cached || supersedes(updated, cached) ? updated : cached
     )
+    queryClient.invalidateQueries({ queryKey: detailKey })
     queryClient.invalidateQueries({
       queryKey: queryKeyPrefix(getEnvironmentsQueryKey, {
         path: { project_id: project.id },

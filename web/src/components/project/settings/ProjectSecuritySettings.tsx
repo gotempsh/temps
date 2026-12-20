@@ -38,6 +38,7 @@ import { rebaseDraft, supersedes } from '@/lib/server-draft'
 import {
   securityToForm,
   securityToPayload,
+  withoutHiddenEdits,
   type SecurityFormValues,
 } from '@/lib/security-features'
 import { useCallback, useEffect, useRef } from 'react'
@@ -121,7 +122,15 @@ export function ProjectSecuritySettings({
   const takeServerCopy = useCallback(
     (source: ProjectResponse, reference: FormData) => {
       const fresh = projectToForm(source)
-      const edited = rebaseDraft(getValues(), reference, fresh)
+      const current = getValues()
+      const edited = rebaseDraft(
+        {
+          ...current,
+          security: withoutHiddenEdits(reference.security, current.security),
+        },
+        reference,
+        fresh
+      )
       server.current = { source, baseline: fresh }
       reset(fresh)
       reset(edited, { keepDefaultValues: true })
@@ -207,7 +216,7 @@ export function ProjectSecuritySettings({
       const newest =
         syncedProjectId.current === projectId ? server.current : submittedFrom
       const edited = rebaseDraft(
-        data.security,
+        withoutHiddenEdits(submittedFrom.baseline.security, data.security),
         submittedFrom.baseline.security,
         newest.baseline.security
       )
