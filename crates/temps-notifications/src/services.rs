@@ -1356,34 +1356,31 @@ impl NotificationProvider for TempsCloudProvider {
     }
 }
 
-impl EmailProvider {
-    async fn get_admin_users(&self) -> Result<Vec<users::Model>> {
-        let db = self.db.as_ref();
+/// The users with the administrator role.
+async fn admin_users(db: &DatabaseConnection) -> Result<Vec<users::Model>> {
+    // First get the admin role
+    let admin_role = roles::Entity::find()
+        .filter(roles::Column::Name.eq(RoleType::Admin.as_str()))
+        .one(db)
+        .await
+        .map_err(|e| {
+            error!("Failed to get admin role: {}", e);
+            NotificationError::database("get admin role")(e)
+        })?
+        .ok_or(NotificationError::AdminRoleNotFound)?;
 
-        // First get the admin role
-        let admin_role = roles::Entity::find()
-            .filter(roles::Column::Name.eq(RoleType::Admin.as_str()))
-            .one(db)
-            .await
-            .map_err(|e| {
-                error!("Failed to get admin role: {}", e);
-                NotificationError::database("get admin role")(e)
-            })?
-            .ok_or(NotificationError::AdminRoleNotFound)?;
+    // Then get all users with admin role through user_roles join
+    let admin_users = users::Entity::find()
+        .join(JoinType::InnerJoin, users::Relation::UserRoles.def())
+        .filter(user_roles::Column::RoleId.eq(admin_role.id))
+        .all(db)
+        .await
+        .map_err(|e| {
+            error!("Failed to get admin users: {}", e);
+            NotificationError::database("get admin users")(e)
+        })?;
 
-        // Then get all users with admin role through user_roles join
-        let admin_users = users::Entity::find()
-            .join(JoinType::InnerJoin, users::Relation::UserRoles.def())
-            .filter(user_roles::Column::RoleId.eq(admin_role.id))
-            .all(db)
-            .await
-            .map_err(|e| {
-                error!("Failed to get admin users: {}", e);
-                NotificationError::database("get admin users")(e)
-            })?;
-
-        Ok(admin_users)
-    }
+    Ok(admin_users)
 }
 
 impl EmailProvider {
@@ -1516,14 +1513,7 @@ impl EmailProvider {
     /// The email addresses of the administrators, which every notification
     /// this provider sends also goes to. Empty when they cannot be read.
     async fn admin_emails(&self) -> Vec<String> {
-        match self.get_admin_users().await {
-            Ok(admin_users) => admin_users
-                .into_iter()
-                .map(|user| user.email)
-                .filter(|email| !email.trim().is_empty())
-                .collect(),
-            Err(_) => Vec::new(),
-        }
+        admin_addresses(&self.db).await
     }
 
     /// Send `notification` to exactly `recipients`: not the configured
@@ -2402,6 +2392,37 @@ fn mailbox_address(value: &str) -> String {
         Ok(mailbox) => mailbox.email.to_string().to_ascii_lowercase(),
         Err(_) => value.trim().to_ascii_lowercase(),
     }
+}
+
+/// The email addresses of the administrators, which every email provider
+/// also writes to. Empty when they cannot be read.
+async fn admin_addresses(db: &DatabaseConnection) -> Vec<String> {
+    match admin_users(db).await {
+        Ok(admin_users) => admin_users
+            .into_iter()
+            .map(|user| user.email)
+            .filter(|email| !email.trim().is_empty())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// `administrators` without the ones a departed email provider lists among
+/// the recipients it takes away: that provider's own notice already tells
+/// them, so the administrators' notice would reach them twice.
+fn administrators_not_listed(
+    administrators: Vec<String>,
+    destinations: &[DepartedDestination],
+) -> Vec<String> {
+    let listed: std::collections::HashSet<String> = destinations
+        .iter()
+        .filter(|destination| destination.provider.provider_type == "email")
+        .flat_map(|destination| recipients(&destination.config))
+        .collect();
+    administrators
+        .into_iter()
+        .filter(|administrator| !listed.contains(&mailbox_address(administrator)))
+        .collect()
 }
 
 /// The mailboxes in `config`'s `to_addresses`; see [`mailbox_address`].
@@ -3880,13 +3901,18 @@ impl NotificationService {
         } else {
             Vec::new()
         };
+        let administrators = if carriers.is_empty() {
+            Vec::new()
+        } else {
+            administrators_not_listed(admin_addresses(&self.db).await, &destinations)
+        };
         let (told, _) = futures::future::join(
             futures::future::join_all(
                 destinations
                     .iter()
                     .map(|destination| self.tell_one_departed(destination, notification)),
             ),
-            self.tell_administrators_departed(&carriers, notification),
+            self.tell_administrators_departed(&carriers, administrators, notification),
         )
         .await;
         told.into_iter().filter(|told| *told).count()
@@ -3953,18 +3979,22 @@ impl NotificationService {
         }
     }
 
-    /// Tell each administrator once, through the first of `carriers` (email
-    /// providers the change removed) that accepts a message to them: an
-    /// administrator one server refuses is tried on the next. Returns how
+    /// Tell each of `administrators` once, through the first of `carriers`
+    /// (email providers the change removed) that accepts a message to them:
+    /// an administrator one server refuses is tried on the next. Returns how
     /// many were told.
     async fn tell_administrators_departed(
         &self,
         carriers: &[&DepartedDestination],
+        administrators: Vec<String>,
         notification: &Notification,
     ) -> usize {
-        let mut pending: Option<Vec<String>> = None;
+        let mut remaining = administrators;
         let mut told = 0;
         for carrier in carriers {
+            if remaining.is_empty() {
+                break;
+            }
             let email = match self
                 .email_from_config(carrier.provider.id, &carrier.config)
                 .await
@@ -3979,14 +4009,8 @@ impl NotificationService {
                     continue;
                 }
             };
-            if pending.is_none() {
-                pending = Some(email.admin_emails().await);
-            }
-            let Some(remaining) = pending.as_mut() else {
-                continue;
-            };
             let mut refused = Vec::new();
-            for administrator in std::mem::take(remaining) {
+            for administrator in std::mem::take(&mut remaining) {
                 match email
                     .send_only_to(notification, vec![administrator.clone()])
                     .await
@@ -3995,12 +4019,9 @@ impl NotificationService {
                     Err(_) => refused.push(administrator),
                 }
             }
-            *remaining = refused;
-            if remaining.is_empty() {
-                break;
-            }
+            remaining = refused;
         }
-        if let Some(remaining) = pending.filter(|remaining| !remaining.is_empty()) {
+        if !remaining.is_empty() {
             warn!(
                 administrators = remaining.len(),
                 "some administrators could not be told that a channel change took away their last email destination"
@@ -5576,6 +5597,106 @@ mod tests {
         assert_eq!(*delivered.lock().unwrap(), vec!["gone@example.test"]);
     }
 
+    /// A departed email provider as [`NotificationService::departed_since`]
+    /// returns it: SMTP on `port` of this machine, telling `to`.
+    fn departed_email(id: i32, port: u16, to: &[&str]) -> DepartedDestination {
+        let now = Utc::now();
+        DepartedDestination {
+            provider: notification_providers::Model {
+                id,
+                name: format!("Removed {id}"),
+                provider_type: "email".to_string(),
+                config: String::new(),
+                enabled: true,
+                created_at: now,
+                updated_at: now,
+            },
+            config: serde_json::json!({
+                "smtp_host": "127.0.0.1",
+                "smtp_port": port,
+                "username": null,
+                "password": null,
+                "from_address": "temps@example.test",
+                "from_name": null,
+                "to_addresses": to,
+                "tls_mode": "None",
+                "starttls_required": false,
+                "accept_invalid_certs": false,
+            }),
+            gone: true,
+        }
+    }
+
+    /// An administrator a departed email provider lists among the
+    /// recipients it takes away is told by that provider's own notice, not a
+    /// second time as an administrator; display names and case do not hide
+    /// the match, and other administrators are still told.
+    #[test]
+    fn an_administrator_a_departed_provider_lists_is_told_once() {
+        let destinations = vec![
+            departed_email(1, 25, &["Lead <LEAD@example.test>"]),
+            DepartedDestination {
+                provider: notification_providers::Model {
+                    provider_type: "webhook".to_string(),
+                    ..departed_email(2, 25, &[]).provider
+                },
+                config: serde_json::json!({
+                    "url": "https://hooks.example.test/a",
+                    "to_addresses": ["other@example.test"],
+                }),
+                gone: true,
+            },
+        ];
+
+        let administrators = administrators_not_listed(
+            vec![
+                "lead@example.test".to_string(),
+                "other@example.test".to_string(),
+                "root@example.test".to_string(),
+            ],
+            &destinations,
+        );
+
+        // Only email providers send to `to_addresses`.
+        assert_eq!(
+            administrators,
+            vec!["other@example.test", "root@example.test"]
+        );
+    }
+
+    /// An administrator the first removed email provider cannot deliver to
+    /// is told through the next one; each administrator is told once.
+    #[tokio::test]
+    async fn an_administrator_one_removed_provider_cannot_reach_is_told_through_the_next() {
+        let service = NotificationService::new(
+            Arc::new(MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection()),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "departed-administrators-test",
+            )),
+        );
+        let unreachable = departed_email(1, refused_smtp_port().await, &[]);
+        let (port, delivered) = start_recording_smtp_server().await;
+        let reachable = departed_email(2, port, &[]);
+        let also_reachable = departed_email(3, port, &[]);
+        let notice = Notification::new("Notification channel changed or removed", "Notice");
+
+        let told = service
+            .tell_administrators_departed(
+                &[&unreachable, &reachable, &also_reachable],
+                vec![
+                    "admin@example.test".to_string(),
+                    "root@example.test".to_string(),
+                ],
+                &notice,
+            )
+            .await;
+
+        assert_eq!(told, 2);
+        let mut recipients = delivered.lock().unwrap().clone();
+        recipients.sort();
+        assert_eq!(recipients, vec!["admin@example.test", "root@example.test"]);
+    }
+
     /// An administrator with `email`: every email provider also writes to
     /// them.
     async fn store_admin(db: &DatabaseConnection, email: &str) {
@@ -5637,6 +5758,9 @@ mod tests {
         let routing = NotificationRoutingService::new(db.clone());
         let (port, delivered) = start_recording_smtp_server().await;
         store_admin(&db, "admin@example.test").await;
+        // An administrator who is also a listed recipient of a removed
+        // provider.
+        store_admin(&db, "Kept@example.test").await;
         let moved = store_email_provider(&service, &db, "Moved", port, "old@example.test").await;
         let kept = store_email_provider(&service, &db, "Kept", port, "kept@example.test").await;
         let route = routing
@@ -5697,7 +5821,8 @@ mod tests {
 
         // No email provider reaches the administrators any more, so they
         // are told too, once; while one still did (the steps above) they
-        // were not.
+        // were not. The administrator the removed provider lists is told by
+        // it alone.
         assert_eq!(told, 2);
         let mut recipients = delivered.lock().unwrap().clone();
         recipients.sort();

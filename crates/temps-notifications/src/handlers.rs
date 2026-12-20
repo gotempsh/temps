@@ -3053,6 +3053,48 @@ mod tests {
         ))
     }
 
+    /// A channel change waits for the one in progress to work out what it
+    /// took away before taking its own snapshot, so the two cannot be
+    /// reported as each other.
+    #[tokio::test]
+    async fn a_channel_change_waits_for_the_one_in_progress() {
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection();
+        let db = Arc::new(db);
+        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+            "notification-channel-lock-test",
+        ));
+        let notification_service =
+            Arc::new(NotificationService::new(db.clone(), encryption_service));
+        let state = Arc::new(NotificationState::new(
+            notification_service.clone(),
+            Arc::new(NotificationRoutingService::new(db.clone())),
+            Arc::new(NotificationPreferencesService::new(db.clone())),
+            Arc::new(DigestService::new(db.clone(), notification_service.clone())),
+            Arc::new(RecordingAuditLogger::default()),
+        ));
+
+        let in_progress = notification_service.lock_channel_changes().await;
+        let mut waiting = Box::pin(delete_notification_provider(
+            State(state),
+            Path(9),
+            RequireAuth(test_auth_context()),
+            Extension(test_request_metadata()),
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut waiting)
+                .await
+                .is_err(),
+            "a channel change must wait while another holds the lock"
+        );
+
+        drop(in_progress);
+        // It goes ahead once the lock is free (here into a database that
+        // answers nothing, so it fails; what matters is that it ran).
+        let _outcome = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("the channel change runs once the lock is released");
+    }
+
     async fn test_endpoint_response(db: MockDatabase) -> (StatusCode, serde_json::Value) {
         let response = test_notification_provider(
             State(state_over(db)),
