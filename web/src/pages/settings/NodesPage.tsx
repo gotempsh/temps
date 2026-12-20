@@ -1839,6 +1839,7 @@ function ClusterTrustCard() {
 // ── Main Page ──
 
 export function NodesPage() {
+  const queryClient = useQueryClient()
   const { setBreadcrumbs } = useBreadcrumbs()
   const {
     data,
@@ -1899,11 +1900,13 @@ export function NodesPage() {
 
   // This list polls, so it is the first thing in the console to learn that a
   // worker finished `temps join` (or dropped out). Re-read the capability
-  // whenever the roster changes so this page — and the banner every other
-  // page renders from the same cache entry — stops contradicting it.
+  // and where roles run whenever the roster changes so this page — and the
+  // banner every other page renders from the same cache entry — stops
+  // contradicting it.
   useEffect(() => {
     invalidateCapability()
-  }, [nodeCount, invalidateCapability])
+    void queryClient.invalidateQueries({ queryKey: getTopologyQueryKey() })
+  }, [nodeCount, invalidateCapability, queryClient])
 
   useEffect(() => {
     setBreadcrumbs([{ label: 'Worker nodes' }])

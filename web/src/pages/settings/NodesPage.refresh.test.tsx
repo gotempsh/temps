@@ -14,6 +14,7 @@ import { MemoryRouter } from 'react-router'
 import { BreadcrumbProvider } from '@/contexts/BreadcrumbContext'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
+import { adminListNodesQueryKey } from '@/api/client/@tanstack/react-query.gen'
 import { NodesPage } from './NodesPage'
 
 installBrowserWindow()
@@ -55,4 +56,55 @@ test('Refresh also reloads the mesh and cluster network shown with the nodes', a
     expect(reads('/nodes/wireguard')).toBe(2)
     expect(reads('/settings/cluster-network')).toBe(2)
   })
+})
+
+test('a worker joining while the page is open re-reads where roles run', async () => {
+  let nodes: unknown[] = []
+  const api = mockApi({
+    'GET /internal/nodes': () => jsonResponse({ nodes, total: nodes.length }),
+    'GET /nodes/wireguard': () =>
+      jsonResponse({ state: 'disabled', nodes: [] }),
+    'GET /settings/cluster-network': () => jsonResponse({}),
+  })
+  const reads = (path: string) =>
+    api.calls.filter((call) => call.method === 'GET' && call.path === path)
+      .length
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  })
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter>
+        <BreadcrumbProvider>
+          <NodesPage />
+        </BreadcrumbProvider>
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+  await waitFor(() => expect(reads('/platform/topology')).toBeGreaterThan(0))
+  const before = reads('/platform/topology')
+
+  // The roster poll sees a worker that finished joining.
+  nodes = [
+    {
+      id: 2,
+      name: 'worker-a',
+      role: 'worker',
+      status: 'active',
+      address: '10.0.0.2',
+      private_address: '10.0.0.2',
+      created_at: '2026-01-01T00:00:00Z',
+      last_heartbeat: '2026-01-01T00:00:00Z',
+      capacity: {},
+      labels: {},
+      build_limits: {},
+      public_ingress_enabled: false,
+      public_ingress_unsupported_reasons: [],
+    },
+  ]
+  await queryClient.invalidateQueries({ queryKey: adminListNodesQueryKey() })
+
+  await waitFor(() =>
+    expect(reads('/platform/topology')).toBeGreaterThan(before)
+  )
 })
