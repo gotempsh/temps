@@ -2138,7 +2138,7 @@ struct ImportedDomainRow {
 /// capitals. An existing row is replaced only with
 /// `force`; a new row is stored under the canonical name, as `POST /domains`
 /// stores it, so the two never hold one hostname under two spellings.
-async fn store_imported_certificate<C: sea_orm::ConnectionTrait>(
+async fn store_imported_certificate<C: sea_orm::ConnectionTrait + sea_orm::TransactionTrait>(
     db: &C,
     requested: &str,
     force: bool,
@@ -2164,8 +2164,26 @@ async fn store_imported_certificate<C: sea_orm::ConnectionTrait>(
         );
 
         let id = existing_domain.id;
-        let domain = existing_domain.domain.clone();
+        // A legacy row stored with other capitals takes the canonical name
+        // in the same update, so every consumer that matches a name exactly
+        // finds the certificate under the name it is asked for.
+        let txn = db.begin().await?;
+        let renamed = temps_domains::take_canonical_name(&txn, &existing_domain)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to rename domain '{}' to its lowercase form: {}",
+                    existing_domain.domain,
+                    e
+                )
+            })?;
+        let domain = renamed
+            .clone()
+            .unwrap_or_else(|| existing_domain.domain.clone());
         let mut domain_update: domains::ActiveModel = existing_domain.into();
+        if let Some(canonical) = renamed {
+            domain_update.domain = Set(canonical);
+        }
         domain_update.certificate = Set(Some(certificate_pem.to_string()));
         domain_update.private_key = Set(Some(encrypted_private_key));
         domain_update.expiration_time = Set(Some(expiration_time));
@@ -2176,7 +2194,8 @@ async fn store_imported_certificate<C: sea_orm::ConnectionTrait>(
         domain_update.verification_method = Set("manual".to_string());
         domain_update.updated_at = Set(Utc::now());
 
-        domain_update.update(db).await?;
+        domain_update.update(&txn).await?;
+        txn.commit().await?;
         return Ok(ImportedDomainRow {
             id,
             domain,
@@ -2320,6 +2339,8 @@ mod tests {
     /// same rule.
     #[tokio::test]
     async fn a_certificate_imported_onto_a_legacy_row_is_served_by_the_proxy() {
+        use sea_orm::EntityTrait;
+
         let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(db) => db,
             Err(error)
@@ -2336,6 +2357,18 @@ mod tests {
             status: Set("pending".to_string()),
             is_wildcard: Set(false),
             verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        // An ACME certificate an earlier order stored under its spelling.
+        temps_entities::tls_acme_certificates::ActiveModel {
+            domain: Set("Legacy.Example.TEST".to_string()),
+            certificate: Set("old acme cert".to_string()),
+            private_key: Set("old acme key".to_string()),
+            expires_at: Set(Utc::now() + chrono::Duration::days(10)),
+            issued_at: Set(Utc::now()),
             ..Default::default()
         }
         .insert(db)
@@ -2365,6 +2398,24 @@ mod tests {
         .unwrap();
         assert_eq!(imported.id, legacy.id, "the legacy row is the one updated");
         assert!(!imported.created);
+        // It takes the canonical name with the certificate, so consumers
+        // that match a name exactly find it: one row, spelled in lowercase.
+        assert_eq!(imported.domain, "legacy.example.test");
+        let rows = domains::Entity::find().all(db).await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].id, legacy.id);
+        assert_eq!(rows[0].domain, "legacy.example.test");
+        assert_eq!(rows[0].verification_method, "manual");
+        // Its ACME certificates move with it, so deleting the row later
+        // still removes them.
+        let acme: Vec<String> = temps_entities::tls_acme_certificates::Entity::find()
+            .all(db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.domain)
+            .collect();
+        assert_eq!(acme, vec!["legacy.example.test"]);
 
         let loader =
             temps_proxy::tls_cert_loader::CertificateLoader::new(test_db.db.clone(), encryption);

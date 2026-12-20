@@ -1737,33 +1737,32 @@ impl DomainService {
     }
 
     /// Delete the `domains` row a caller created itself, and nothing else:
-    /// the row with id `domain_id` (or, for a caller that never kept the id,
-    /// the row stored with exactly `name`), together with the certificates
-    /// stored under that row's exact name.
+    /// the row with id `domain_id`, together with the certificates stored
+    /// under that row's exact name. A primary key is never reused, so a row
+    /// someone created later under any spelling of `name` is never reached;
+    /// a caller that never kept the id cannot prove which row it made and
+    /// must not call this.
     ///
-    /// A primary key is never reused, so a row someone created later under
-    /// any spelling of `name` is never reached. The row is left alone, and
-    /// [`CreatedDomainRemoval::Replaced`] says why, when it is no longer the
-    /// one the caller made: its name changed, or it now holds an imported
-    /// certificate (`verification_method = manual`), which replaced the one
-    /// the caller ordered. A row already gone is
-    /// [`CreatedDomainRemoval::AlreadyGone`].
+    /// The row is left alone, and [`CreatedDomainRemoval::Replaced`] says
+    /// why, when it is no longer the one the caller made: its name changed,
+    /// or it now holds an imported certificate (`verification_method =
+    /// manual`), which replaced the one the caller ordered. The row is read
+    /// `FOR UPDATE` and deleted only while it still matches what was read,
+    /// so an import committing at the same moment either lands first and
+    /// is seen, or waits and finds the row gone; it is never deleted after
+    /// it landed. A row already gone is [`CreatedDomainRemoval::AlreadyGone`].
     pub async fn delete_created_domain(
         &self,
-        domain_id: Option<i32>,
+        domain_id: i32,
         name: &str,
     ) -> Result<CreatedDomainRemoval, DomainServiceError> {
+        use sea_orm::QuerySelect;
         let txn = self.db.begin().await?;
-        let row = match domain_id {
-            Some(id) => domains::Entity::find_by_id(id).one(&txn).await?,
-            None => {
-                domains::Entity::find()
-                    .filter(domains::Column::Domain.eq(name))
-                    .one(&txn)
-                    .await?
-            }
-        };
-        let Some(row) = row else {
+        let Some(row) = domains::Entity::find_by_id(domain_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+        else {
             return Ok(CreatedDomainRemoval::AlreadyGone);
         };
         if normalize_domain_name(&row.domain) != normalize_domain_name(name) {
@@ -1781,7 +1780,21 @@ impl DomainService {
                 ),
             });
         }
-        domains::Entity::delete_by_id(row.id).exec(&txn).await?;
+        // The guard travels with the delete too: whatever wrote the row
+        // since it was read leaves it in place.
+        let deleted = domains::Entity::delete_many()
+            .filter(domains::Column::Id.eq(row.id))
+            .filter(domains::Column::Domain.eq(row.domain.as_str()))
+            .filter(domains::Column::VerificationMethod.ne("manual"))
+            .filter(domains::Column::UpdatedAt.eq(row.updated_at))
+            .exec(&txn)
+            .await?;
+        if deleted.rows_affected == 0 {
+            return Ok(CreatedDomainRemoval::Replaced {
+                domain_id: row.id,
+                reason: format!("{} changed while undo was removing it", row.domain),
+            });
+        }
         tls_acme_certificates::Entity::delete_many()
             .filter(tls_acme_certificates::Column::Domain.eq(row.domain.as_str()))
             .exec(&txn)
@@ -2214,10 +2227,14 @@ impl DomainService {
             return Ok(covered);
         }
 
+        // Names are compared in their canonical form: a row an earlier
+        // version stored with capitals (`App.Example.COM`) serves the
+        // lowercase host too (`domains::find_by_name`), so it covers it.
         // Chunked so a large route table never builds an unbounded IN list.
         for chunk in hostnames.chunks(500) {
+            let canonical: Vec<String> = chunk.iter().map(|h| normalize_domain_name(h)).collect();
             let mut candidates: Vec<String> = Vec::with_capacity(chunk.len() * 3);
-            for host in chunk {
+            for host in &canonical {
                 candidates.push(host.clone());
                 candidates.extend(wildcard_parent(host));
                 candidates.extend(domains::base_name_wildcard(host));
@@ -2228,32 +2245,36 @@ impl DomainService {
             let served: std::collections::HashSet<String> = domains::Entity::find()
                 .select_only()
                 .column(domains::Column::Domain)
-                .filter(domains::Column::Domain.is_in(candidates))
+                .filter(
+                    Expr::expr(Func::lower(Expr::col(domains::Column::Domain))).is_in(candidates),
+                )
                 .filter(domains::Column::Certificate.is_not_null())
                 .filter(domains::Column::PrivateKey.is_not_null())
                 .into_tuple::<String>()
                 .all(self.db.as_ref())
                 .await?
                 .into_iter()
+                .map(|name| normalize_domain_name(&name))
                 .collect();
 
             // Hosts only a base-name wildcard could cover, by that wildcard.
-            let mut by_base_name: Vec<(&String, String)> = Vec::new();
-            for host in chunk {
+            let mut by_base_name: Vec<(&String, &String, String)> = Vec::new();
+            for (requested, host) in chunk.iter().zip(&canonical) {
                 let by_wildcard = wildcard_parent(host).is_some_and(|w| served.contains(&w));
                 if served.contains(host) || by_wildcard {
-                    covered.insert(host.clone());
+                    covered.insert(requested.clone());
                 } else if let Some(wildcard) =
                     domains::base_name_wildcard(host).filter(|w| served.contains(w))
                 {
-                    by_base_name.push((host, wildcard));
+                    by_base_name.push((requested, host, wildcard));
                 }
             }
             if by_base_name.is_empty() {
                 continue;
             }
 
-            let mut wildcards: Vec<String> = by_base_name.iter().map(|(_, w)| w.clone()).collect();
+            let mut wildcards: Vec<String> =
+                by_base_name.iter().map(|(_, _, w)| w.clone()).collect();
             wildcards.sort();
             wildcards.dedup();
             // Only an unexpired certificate covers the base name: an expired
@@ -2265,7 +2286,9 @@ impl DomainService {
                 .column(domains::Column::Domain)
                 .column(domains::Column::Certificate)
                 .column(domains::Column::ExpirationTime)
-                .filter(domains::Column::Domain.is_in(wildcards))
+                .filter(
+                    Expr::expr(Func::lower(Expr::col(domains::Column::Domain))).is_in(wildcards),
+                )
                 .filter(domains::Column::Certificate.is_not_null())
                 .filter(domains::Column::PrivateKey.is_not_null())
                 .into_tuple::<(String, String, Option<DateTime<Utc>>)>()
@@ -2273,14 +2296,14 @@ impl DomainService {
                 .await?
                 .into_iter()
                 .filter(|(_, _, expires)| expires.is_some_and(|at| at > now))
-                .map(|(domain, pem, _)| (domain, pem))
+                .map(|(domain, pem, _)| (normalize_domain_name(&domain), pem))
                 .collect();
-            for (host, wildcard) in by_base_name {
+            for (requested, host, wildcard) in by_base_name {
                 let lists_host = certificates.get(&wildcard).is_some_and(|pem| {
                     temps_core::certificate_names::pem_leaf_lists_dns_name(pem, host)
                 });
                 if lists_host {
-                    covered.insert(host.clone());
+                    covered.insert(requested.clone());
                 }
             }
         }
@@ -2306,11 +2329,11 @@ impl DomainService {
             )));
         }
 
-        match domains::Entity::find()
-            .filter(domains::Column::Domain.eq(hostname))
-            .one(self.db.as_ref())
-            .await?
-        {
+        // The row the name means under any spelling (`find_by_name`): a
+        // legacy row stored with capitals is this host's record, so a
+        // lowercase row is never created next to it, where it would be
+        // preferred over the legacy row and shadow its certificate.
+        match find_domain_row_by_name(self.db.as_ref(), hostname).await? {
             Some(existing) => {
                 // If the domain already has an active certificate, don't re-issue.
                 // This prevents burning LE rate limits when concurrent TLS handshakes
@@ -2352,7 +2375,7 @@ impl DomainService {
             }
             None => {
                 let new_domain = domains::ActiveModel {
-                    domain: Set(hostname.to_string()),
+                    domain: Set(normalize_domain_name(hostname)),
                     status: Set("on_demand_issuing".to_string()),
                     is_wildcard: Set(false),
                     verification_method: Set("http-01".to_string()),
@@ -2812,6 +2835,39 @@ pub async fn find_domain_row_by_name<C: sea_orm::ConnectionTrait>(
             )))
         }
     }
+}
+
+/// Give `row`, a row an import is about to overwrite, its canonical name
+/// when an earlier version stored it with other capitals: returns that name
+/// for the caller to write in the same update (`None` when it already has
+/// it), and moves the ACME certificates stored under the old spelling with
+/// it, so deleting the row later still removes them. Nothing is moved onto a
+/// name that already has its own.
+///
+/// [`find_domain_row_by_name`] returns a legacy row only when no row holds
+/// the canonical name, so the rename collides with nothing; a row created
+/// under it meanwhile makes the update fail on the unique name. Run it in
+/// the caller's transaction, with the update.
+///
+/// Every consumer that matches a name exactly (on-demand coverage, the
+/// proxy's redirect check, an edge node's certificate store) then finds the
+/// imported certificate under the name it is asked for.
+pub async fn take_canonical_name<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    row: &domains::Model,
+) -> Result<Option<String>, DomainServiceError> {
+    let canonical = normalize_domain_name(&row.domain);
+    if canonical == row.domain {
+        return Ok(None);
+    }
+    db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DbBackend::Postgres,
+        "UPDATE tls_acme_certificates SET domain = $2 WHERE domain = $1 \
+         AND NOT EXISTS (SELECT 1 FROM tls_acme_certificates WHERE domain = $2)",
+        [row.domain.clone().into(), canonical.clone().into()],
+    ))
+    .await?;
+    Ok(Some(canonical))
 }
 
 /// The `domains` row a status read reports for `name`: what
@@ -4290,6 +4346,73 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    /// A row an earlier version stored with capitals serves the lowercase
+    /// host (the proxy finds it ignoring case), so it covers that host: an
+    /// exact legacy row and a legacy wildcard alike.
+    #[tokio::test]
+    async fn test_find_covered_hostnames_counts_legacy_mixed_case_rows() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::ImmediateCert).await
+        else {
+            return;
+        };
+        insert_served_cert(db.as_ref(), "App.Legacy.EXAMPLE.com", true).await;
+        insert_served_cert(db.as_ref(), "*.Apps.Example.COM", true).await;
+
+        let hosts: Vec<String> = ["app.legacy.example.com", "web.apps.example.com"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let covered = service
+            .find_covered_hostnames(&hosts)
+            .await
+            .expect("coverage query should succeed");
+        assert!(covered.contains("app.legacy.example.com"), "{covered:?}");
+        assert!(covered.contains("web.apps.example.com"), "{covered:?}");
+    }
+
+    async fn rows_named(db: &DatabaseConnection, name: &str) -> Vec<domains::Model> {
+        domains::Entity::find()
+            .filter(Expr::expr(Func::lower(Expr::col(domains::Column::Domain))).eq(name))
+            .all(db)
+            .await
+            .expect("query rows")
+    }
+
+    /// On-demand pre-provisioning of a host whose certificate sits on a
+    /// legacy mixed-case row orders nothing and creates no empty lowercase
+    /// row, which the proxy would prefer over the legacy row, shadowing its
+    /// certificate.
+    #[tokio::test]
+    async fn test_on_demand_creates_no_row_beside_a_legacy_mixed_case_certificate() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::ImmediateCert).await
+        else {
+            return;
+        };
+        insert_served_cert(db.as_ref(), "Legacy.Example.COM", true).await;
+        service
+            .provision_on_demand(
+                "legacy.example.com",
+                "ops@example.com",
+                &TestBudget::unlimited(),
+            )
+            .await
+            .expect("an already covered host needs nothing");
+        let rows = rows_named(db.as_ref(), "legacy.example.com").await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].domain, "Legacy.Example.COM");
+
+        // The recheck right before an order goes by the same rule.
+        let err = service
+            .begin_on_demand_issuing("legacy.example.com")
+            .await
+            .expect_err("the legacy row's certificate is active");
+        assert!(
+            matches!(err, DomainServiceError::CertificateAlreadyActive(_)),
+            "got {err:?}"
+        );
+        assert_eq!(rows_named(db.as_ref(), "legacy.example.com").await.len(), 1);
     }
 
     /// Seed a served row whose certificate lists `names`, valid for 60 days.

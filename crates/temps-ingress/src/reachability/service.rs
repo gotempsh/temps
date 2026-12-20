@@ -3400,16 +3400,26 @@ impl LiveOps {
     }
 }
 
-/// Undo a run's certificate record: delete the `domains` row the run created
-/// (by its id, or for an older journal without one, the row stored with
-/// exactly `host`) and its certificates, never a row created later under
-/// any spelling of the name, and never one whose certificate was replaced by
-/// an import since.
+/// Undo a run's certificate record: delete the `domains` row the run created,
+/// by its id, and its certificates; never a row created later under any
+/// spelling of the name, and never one whose certificate was replaced by an
+/// import since. A journal written before the id was kept cannot say which
+/// row the run made, and a name proves nothing (the row may have been
+/// deleted and re-created by someone else since), so that row is kept and
+/// undo says so.
 pub(crate) async fn delete_run_certificate(
     domains: &DomainService,
     host: &str,
     domain_id: Option<i32>,
 ) -> Result<(), String> {
+    let Some(domain_id) = domain_id else {
+        return Err(format!(
+            "Temps left the certificate record for {host}: this setup was recorded before \
+             Temps kept the id of the record it creates, so it cannot tell its own record \
+             from one created later under the same name. Delete it from Domains if you no \
+             longer need it."
+        ));
+    };
     match domains
         .delete_created_domain(domain_id, host)
         .await
@@ -3521,16 +3531,11 @@ impl RunOps for LiveOps {
                     },
                     after: after.clone(),
                 }),
-            // The row `start_certificate` creates, under the canonical name.
-            Intent::Certificate { domain } => domains::Entity::find()
-                .filter(domains::Column::Domain.eq(temps_domains::normalize_domain_name(domain)))
-                .one(db)
-                .await
-                .map_err(text)?
-                .map(|row| RunResource::Certificate {
-                    domain: domain.clone(),
-                    domain_id: Some(row.id),
-                }),
+            // Never looked up by name: only the id `start_certificate`
+            // returns proves which row a run made (run.rs `look`).
+            Intent::Certificate { .. } => {
+                return Err("A certificate record is known only by the id its run kept.".to_string())
+            }
             // Looked up in the provider's account (cloudflare/run.rs `look`).
             Intent::AccessApp { .. } => {
                 return Err("Access apps are looked up by Cloudflare.".to_string())
@@ -5122,17 +5127,128 @@ mod tests {
         assert!(kept.contains("imported"), "{kept}");
         assert!(row_exists(db, imported.id).await);
 
-        // A journal written before ids were kept deletes only the row stored
-        // with exactly its name.
+        // A journal written before ids were kept cannot prove which row its
+        // run made: undo keeps it and says so.
         let old = domain_row("Old.Example.TEST").insert(db).await.unwrap();
-        delete_run_certificate(&domains_service, "old.example.test", None)
+        let kept = delete_run_certificate(&domains_service, "Old.Example.TEST", None)
             .await
-            .expect("no row has exactly that name");
+            .unwrap_err();
+        assert!(kept.contains("cannot tell"), "{kept}");
         assert!(row_exists(db, old.id).await);
-        delete_run_certificate(&domains_service, "Old.Example.TEST", None)
+    }
+
+    /// The neighbour of an undo without a recorded id: the run's row was
+    /// deleted, and an operator re-created the name (now stored in
+    /// lowercase). The old journal names the host exactly as the
+    /// replacement is stored, yet undo keeps the replacement and its
+    /// certificate.
+    #[tokio::test]
+    async fn undo_without_an_id_keeps_a_recreated_replacement() {
+        let Some((test_db, domains_service)) =
+            domains_test_service("reachability undo without an id").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let original = domain_row("App.Example.TEST").insert(db).await.unwrap();
+        domains::Entity::delete_by_id(original.id)
+            .exec(db)
             .await
-            .expect("the row named exactly so is the run's");
-        assert!(!row_exists(db, old.id).await);
+            .unwrap();
+        let replacement = domains_service
+            .create_domain("App.Example.TEST", "http-01")
+            .await
+            .expect("the name is free again");
+        assert_eq!(replacement.domain, "app.example.test");
+        acme_certificate("app.example.test")
+            .insert(db)
+            .await
+            .unwrap();
+
+        for spelling in ["App.Example.TEST", "app.example.test"] {
+            let kept = delete_run_certificate(&domains_service, spelling, None)
+                .await
+                .unwrap_err();
+            assert!(kept.contains("cannot tell"), "{kept}");
+        }
+        assert!(row_exists(db, replacement.id).await);
+        assert_eq!(certificate_names(db).await, vec!["app.example.test"]);
+    }
+
+    /// An import committing while undo removes the run's row: undo either
+    /// sees the imported certificate, or deletes nothing that changed since
+    /// it read the row. Here the import holds the row when undo starts, and
+    /// commits while undo waits for it; the imported certificate and key
+    /// survive and undo says why it kept them.
+    #[tokio::test]
+    async fn undo_never_deletes_a_certificate_imported_while_it_runs() {
+        use sea_orm::{
+            ActiveModelTrait, ActiveValue::Set, ConnectionTrait, Statement, TransactionTrait,
+        };
+
+        let Some((test_db, domains_service)) =
+            domains_test_service("reachability undo racing an import").await
+        else {
+            return;
+        };
+        let domains_service = Arc::new(domains_service);
+        let db = test_db.db.clone();
+        let created = domain_row("race.example.test")
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+
+        // The import, holding the row's lock until it commits.
+        let import = db.begin().await.unwrap();
+        let mut active: domains::ActiveModel = created.clone().into();
+        active.verification_method = Set("manual".to_string());
+        active.status = Set("active".to_string());
+        active.certificate = Set(Some("IMPORTED CERT".to_string()));
+        active.private_key = Set(Some("IMPORTED KEY".to_string()));
+        active.updated_at = Set(chrono::Utc::now());
+        active.update(&import).await.unwrap();
+
+        let undo = {
+            let domains_service = domains_service.clone();
+            let id = created.id;
+            tokio::spawn(async move {
+                delete_run_certificate(&domains_service, "race.example.test", Some(id)).await
+            })
+        };
+        // Wait until undo is blocked on the row the import holds, so the
+        // import commits between undo reading the row and deleting it.
+        let mut blocked = false;
+        for _ in 0..200 {
+            let waiting = db
+                .query_one(Statement::from_string(
+                    db.get_database_backend(),
+                    "SELECT count(*)::int4 AS n FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                     AND query ILIKE '%domains%'",
+                ))
+                .await
+                .unwrap()
+                .and_then(|row| row.try_get::<i32>("", "n").ok())
+                .unwrap_or(0);
+            if waiting > 0 {
+                blocked = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(blocked, "undo never waited for the importing transaction");
+        import.commit().await.unwrap();
+
+        let kept = undo.await.unwrap().unwrap_err();
+        assert!(kept.contains("imported"), "{kept}");
+        let row = domains::Entity::find_by_id(created.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .expect("the imported row survives");
+        assert_eq!(row.verification_method, "manual");
+        assert_eq!(row.certificate.as_deref(), Some("IMPORTED CERT"));
+        assert_eq!(row.private_key.as_deref(), Some("IMPORTED KEY"));
     }
 
     /// A host whose only registration is a legacy row stored with capitals

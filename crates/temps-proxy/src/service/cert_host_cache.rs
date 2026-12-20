@@ -96,7 +96,13 @@ impl CertHostCache {
         let mut wildcard = HashSet::new();
 
         for row in rows {
-            if let Some(base) = row.domain.strip_prefix("*.") {
+            // Keyed by the canonical name, as the TLS loader resolves a host
+            // to a row ignoring case (`domains::find_by_name`): a row an
+            // earlier version stored with capitals still answers for the
+            // lowercase host. Normalized here, once per refresh, so the
+            // per-request lookup stays a plain set probe.
+            let name = domains::normalize_name(&row.domain);
+            if let Some(base) = name.strip_prefix("*.") {
                 // The TLS loader serves a wildcard's base name from it when
                 // the certificate lists that name (`example.com` from
                 // `*.example.com`), so the redirect must agree. Parsed here,
@@ -106,9 +112,9 @@ impl CertHostCache {
                 }) {
                     exact.insert(base.to_string());
                 }
-                wildcard.insert(row.domain);
+                wildcard.insert(name);
             } else {
-                exact.insert(row.domain);
+                exact.insert(name);
             }
         }
 
@@ -297,6 +303,25 @@ mod tests {
         assert!(cache.has_cert_for_host("example.com"));
         // Wildcard entry matches subdomain.
         assert!(cache.has_cert_for_host("api.example.com"));
+    }
+
+    /// A row an earlier version stored with capitals serves the lowercase
+    /// host over TLS, so it turns the HTTPS redirect on for that host too,
+    /// exact and wildcard alike.
+    #[tokio::test]
+    async fn test_refresh_keys_legacy_mixed_case_rows_by_their_lowercase_name() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![
+                cert_domain("App.Example.TEST"),
+                cert_domain("*.Apps.Example.TEST."),
+            ]])
+            .into_connection();
+
+        let cache = CertHostCache::new(Arc::new(db));
+        cache.refresh().await.expect("refresh should succeed");
+
+        assert!(cache.has_cert_for_host("app.example.test"));
+        assert!(cache.has_cert_for_host("web.apps.example.test"));
     }
 
     /// After a second refresh with updated data, the old snapshot is fully

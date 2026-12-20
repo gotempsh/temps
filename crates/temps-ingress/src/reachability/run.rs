@@ -989,6 +989,15 @@ async fn look(ops: &dyn RunOps, run_id: i32, intent: &Intent) -> Result<Found, S
             None => Found::Missing,
             Some(current) => Found::Changed(policy_text(current)),
         }),
+        // Nothing in a `domains` row says which request created it, so a
+        // row found under the name proves nothing: another operator's
+        // request can create it between this run recording its intent and
+        // its own create being refused as a duplicate. Adopting that row
+        // would have undo delete someone else's record. A run whose create
+        // failed, or was interrupted before it could record the row's id,
+        // made nothing it can show; a row it did make is kept, and a resume
+        // renews it in place like any record the address already had.
+        Intent::Certificate { .. } => Ok(Found::Missing),
         other => Ok(match ops.find(other).await? {
             Some(resource) => Found::Made(Box::new(resource)),
             None => Found::Missing,
@@ -5077,6 +5086,82 @@ mod tests {
                 ops.calls()
             );
         }
+    }
+
+    /// A create refused because another request stored the same name in
+    /// the meantime made nothing: the run must not adopt that request's row
+    /// as its own, so its auto-undo never deletes it.
+    #[tokio::test]
+    async fn a_refused_certificate_create_never_adopts_a_competing_row() {
+        let ops = Fake {
+            reachable: true,
+            fail: vec!["start_certificate"],
+            ..Default::default()
+        };
+        let address = "myapp.example.com";
+        // What a lookup by name would find: the row another operator's
+        // request created after the run recorded its intent.
+        ops.exists(
+            &Intent::Certificate {
+                domain: address.into(),
+            },
+            RunResource::Certificate {
+                domain: address.into(),
+                domain_id: Some(91),
+            },
+        );
+        let input = RunInput {
+            option: PlanOptionKind::DirectManualDns,
+            steps: steps(&[StepKind::IssueCertificate]),
+            new_tunnel: None,
+            token: None,
+            direct: Some(("edge-1".into(), "203.0.113.5".parse().expect("ip"))),
+            direct_on_worker: Some(true),
+            acme_email: Some("ops@example.com".into()),
+            ..token_input()
+        };
+        let record = execute(&input, &ops, &Saved::default(), timing()).await;
+        assert_eq!(record.state, RunState::Failed, "{:?}", record.error);
+        assert!(
+            !record
+                .created()
+                .iter()
+                .any(|r| matches!(r, RunResource::Certificate { .. })),
+            "{:?}",
+            record.created()
+        );
+        assert!(
+            !ops.calls()
+                .iter()
+                .any(|c| c.starts_with("delete_certificate")),
+            "the failed run's undo deleted another request's row: {:?}",
+            ops.calls()
+        );
+    }
+
+    /// A run interrupted after recording its intent to create a
+    /// certificate record, but before recording the row's id, cannot show
+    /// which row it made: recovery records nothing made, whatever row a
+    /// lookup by name would find.
+    #[tokio::test]
+    async fn a_pending_certificate_resolves_to_nothing_made() {
+        let ops = Fake::default();
+        let intent = Intent::Certificate {
+            domain: "myapp.example.com".into(),
+        };
+        ops.exists(
+            &intent,
+            RunResource::Certificate {
+                domain: "myapp.example.com".into(),
+                domain_id: Some(91),
+            },
+        );
+        let now = chrono::Utc::now();
+        let mut entry = JournalEntry::pending(intent.key(7), intent, now);
+        let resolution = resolve_pending(&mut entry, &ops, 7, now).await;
+        assert_eq!(resolution, Resolution::Absent);
+        assert_eq!(entry.state, JournalState::Absent);
+        assert_eq!(entry.resource, None);
     }
 
     /// An address whose own certificate record covers nothing (expired, or

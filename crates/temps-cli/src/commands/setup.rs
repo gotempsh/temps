@@ -1309,6 +1309,7 @@ async fn import_external_certificate(
     expiration_time: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<domains::Model> {
     use chrono::Utc;
+    use sea_orm::TransactionTrait;
 
     let is_wildcard = domain.starts_with("*.");
 
@@ -1326,8 +1327,14 @@ async fn import_external_certificate(
         .map_err(|e| anyhow::anyhow!("Failed to look up domain {}: {}", domain, e))?;
 
     if let Some(existing_domain) = existing {
-        // Update existing domain
+        // A legacy row stored with other capitals takes the canonical name
+        // in the same update (`take_canonical_name`).
+        let txn = db.begin().await?;
+        let renamed = temps_domains::take_canonical_name(&txn, &existing_domain).await?;
         let mut domain_update: domains::ActiveModel = existing_domain.into();
+        if let Some(canonical) = renamed {
+            domain_update.domain = Set(canonical);
+        }
         domain_update.certificate = Set(Some(certificate_pem.to_string()));
         domain_update.private_key = Set(Some(encrypted_private_key));
         domain_update.expiration_time = Set(Some(expiration_time));
@@ -1338,7 +1345,8 @@ async fn import_external_certificate(
         domain_update.verification_method = Set("manual".to_string());
         domain_update.updated_at = Set(Utc::now());
 
-        let updated = domain_update.update(db).await?;
+        let updated = domain_update.update(&txn).await?;
+        txn.commit().await?;
         Ok(updated)
     } else {
         // Create new domain
@@ -3488,11 +3496,12 @@ mod tests {
 
         assert_eq!(imported.id, legacy.id);
         assert_eq!(imported.status, "active");
-        assert_eq!(
-            domains::Entity::find().all(db).await.unwrap().len(),
-            1,
-            "no second row for the same DNS name"
-        );
+        // The row takes the canonical name with the certificate, so the
+        // consumers that match a name exactly find it under that name.
+        assert_eq!(imported.domain, "*.example.com");
+        let rows = domains::Entity::find().all(db).await.unwrap();
+        assert_eq!(rows.len(), 1, "no second row for the same DNS name");
+        assert_eq!(rows[0].domain, "*.example.com");
     }
 
     fn parse_setup(extra_args: &[&str]) -> Box<SetupCommand> {

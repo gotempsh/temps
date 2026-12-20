@@ -786,8 +786,8 @@ pub enum RunResource {
     /// The `domains` row the run created for `domain`. Undo deletes the row
     /// with id `domain_id` and nothing else, so a row created later under
     /// any spelling of the name is never removed. `None` only in journals
-    /// written before the id was kept; undo then deletes the row stored with
-    /// exactly `domain`.
+    /// written before the id was kept; undo then keeps the row, since a name
+    /// alone cannot prove which row the run made.
     Certificate {
         domain: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

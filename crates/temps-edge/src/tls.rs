@@ -68,6 +68,15 @@ impl Default for EdgeCertStore {
     }
 }
 
+/// The key a certificate is stored and looked up under: the name in its
+/// canonical form, lowercase without a trailing dot, as the origin stores a
+/// domain (`temps_entities::domains::normalize_name`). A row an earlier
+/// version stored with capitals is synced under its own spelling, and SNI
+/// is matched ignoring case, so both sides meet at this form.
+fn store_key(name: &str) -> String {
+    name.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
 /// First 12 characters of a fingerprint for log lines, or all of it when
 /// it is shorter (the value comes from the origin and is not validated).
 fn short_fingerprint(fingerprint: &str) -> &str {
@@ -98,7 +107,7 @@ impl EdgeCertStore {
                 .iter()
                 .filter(|b| {
                     store
-                        .get(&b.domain)
+                        .get(&store_key(&b.domain))
                         .map(|existing| existing.fingerprint != b.fingerprint)
                         .unwrap_or(true)
                 })
@@ -147,10 +156,11 @@ impl EdgeCertStore {
                         certs_der.len(),
                         short_fingerprint(&bundle.fingerprint)
                     );
+                    let key = store_key(&bundle.domain);
                     parsed.push((
-                        bundle.domain.clone(),
+                        key.clone(),
                         Arc::new(CertEntry::new(
-                            &bundle.domain,
+                            &key,
                             certs_der,
                             key_der,
                             bundle.fingerprint.clone(),
@@ -185,6 +195,15 @@ impl EdgeCertStore {
     /// order as the control plane's proxy
     /// (`temps_entities::domains::wildcard_covering`, `base_name_wildcard`).
     fn lookup(&self, sni: &str) -> Option<Arc<CertEntry>> {
+        // Keys are stored lowercase. A client that sends capitals in its SNI
+        // is rare, so only then is a lowercase copy made.
+        let lowered;
+        let sni = if sni.bytes().any(|b| b.is_ascii_uppercase()) {
+            lowered = sni.to_ascii_lowercase();
+            lowered.as_str()
+        } else {
+            sni
+        };
         let store = self.inner.load();
 
         // Exact match
@@ -468,6 +487,53 @@ mod tests {
         insert_for_test(&store, "example.com", "exact");
 
         assert_eq!(store.lookup("example.com").unwrap().fingerprint, "exact");
+    }
+
+    /// A bundle synced under a legacy mixed-case name, as a row stored with
+    /// capitals is exported, serves the lowercase SNI, and a client sending
+    /// capitals finds it too.
+    #[test]
+    fn test_a_mixed_case_bundle_serves_lowercase_sni() {
+        use base64::Engine as _;
+
+        let secret = temps_core::ecies::generate_x25519_static_secret().unwrap();
+        let public = x25519_dalek::PublicKey::from(&secret);
+        let engine = base64::engine::general_purpose::STANDARD;
+        let private_b64 = engine.encode(secret.as_bytes());
+        let public_b64 = engine.encode(public.as_bytes());
+
+        let sans = ["app.example.test".to_string()];
+        let ca = temps_core::node_pki::generate_cluster_ca().unwrap();
+        let csr = temps_core::node_pki::generate_node_keypair_csr(&sans[0], &sans).unwrap();
+        let leaf =
+            temps_core::node_pki::sign_node_csr(&ca.cert_pem, &ca.key_pem, &csr.csr_pem, &sans)
+                .unwrap();
+        let payload = format!("{}\n{}", leaf.cert_pem, csr.key_pem);
+        let session = temps_core::ecies::EncryptionSession::new(&public_b64).unwrap();
+        let bundle = session.encrypt(payload.as_bytes()).unwrap();
+        let certificates = EdgeCertificates {
+            ephemeral_public_key: session.ephemeral_public_key().to_string(),
+            bundles: vec![EdgeCertBundle {
+                domain: "App.Example.TEST".to_string(),
+                ciphertext: bundle.ciphertext,
+                nonce: bundle.nonce,
+                fingerprint: "fp-legacy".to_string(),
+            }],
+        };
+
+        let store = EdgeCertStore::new();
+        assert_eq!(store.update_from_sync(&certificates, &private_b64), 1);
+        assert_eq!(store.domains(), vec!["app.example.test".to_string()]);
+        assert_eq!(
+            store.lookup("app.example.test").unwrap().fingerprint,
+            "fp-legacy"
+        );
+        assert_eq!(
+            store.lookup("APP.example.test").unwrap().fingerprint,
+            "fp-legacy"
+        );
+        // The same bundle synced again is recognised as unchanged.
+        assert_eq!(store.update_from_sync(&certificates, &private_b64), 0);
     }
 
     #[test]
