@@ -2065,14 +2065,26 @@ async fn turning_approvals_on_needs_only_one_pooled_connection() {
         .into();
     admin.mfa_enabled = Set(true);
     admin.update(setup.as_ref()).await.expect("enrol a factor");
-    let role = temps_entities::roles::Entity::find()
+    // Migrations do not seed roles; the first boot does.
+    let existing = temps_entities::roles::Entity::find()
         .filter(
             temps_entities::roles::Column::Name.eq(temps_entities::types::RoleType::Admin.as_str()),
         )
         .one(setup.as_ref())
         .await
-        .expect("read roles")
-        .expect("the admin role is seeded");
+        .expect("read roles");
+    let role = match existing {
+        Some(role) => role,
+        None => temps_entities::roles::ActiveModel {
+            name: Set(temps_entities::types::RoleType::Admin.as_str().to_string()),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(setup.as_ref())
+        .await
+        .expect("create the admin role"),
+    };
     temps_entities::user_roles::ActiveModel {
         user_id: Set(other),
         role_id: Set(role.id),
