@@ -392,7 +392,9 @@ pub(crate) fn image_precondition(
 /// A command as the approval details show it. Details are stored and listed
 /// apart from the encrypted request, so they never carry a value a command
 /// line may hold (a password after a flag, a token in an argument): the
-/// program and the flag names are shown, every value is masked.
+/// program and the flag names are shown, every value is masked. A short
+/// option longer than one letter (`-pS3cret`) may carry its value attached,
+/// so only its first letter is shown.
 fn shown_command(command: &[String]) -> String {
     let mut parts = command.iter();
     let Some(program) = parts.next() else {
@@ -401,7 +403,11 @@ fn shown_command(command: &[String]) -> String {
     std::iter::once(program.clone())
         .chain(parts.map(|part| match part.split_once('=') {
             Some((flag, _)) if flag.starts_with('-') => format!("{flag}=***"),
-            None if part.starts_with('-') => part.clone(),
+            None if part.starts_with("--") => part.clone(),
+            None if part.starts_with('-') && part.chars().count() <= 2 => part.clone(),
+            None if part.starts_with('-') => {
+                format!("{}***", part.chars().take(2).collect::<String>())
+            }
             _ => "***".to_string(),
         }))
         .collect::<Vec<_>>()
@@ -645,13 +651,20 @@ mod tests {
         let details = image_details(
             &image_request(serde_json::json!({
                 "image_ref": "registry.example.test/cache:7",
-                "command": ["cache-server", "--requirepass", "example-password", "--token=tok-example", "-v"],
+                "command": ["cache-server", "--requirepass", "example-password", "--token=tok-example", "-v", "-pS3cretValue"],
             })),
             None,
         );
         let command = details[1].value.as_str();
-        assert_eq!(command, "cache-server --requirepass *** --token=*** -v");
-        assert!(!command.contains("example-password") && !command.contains("tok-example"));
+        assert_eq!(
+            command,
+            "cache-server --requirepass *** --token=*** -v -p***"
+        );
+        assert!(
+            !command.contains("example-password")
+                && !command.contains("tok-example")
+                && !command.contains("S3cret")
+        );
     }
 
     #[test]
