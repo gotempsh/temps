@@ -2595,6 +2595,7 @@ mod tests {
             "ingress_mode",
             "workload_mode",
             "egress_recording",
+            "credential_delivery",
         ]
         .map(|column| format!(r#""environments"."{column}""#))
         .join(", ");
