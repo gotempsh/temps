@@ -36,7 +36,7 @@ describe('platform extras', () => {
       database: 'local_address' as const,
       public_proxy: 'separate_process' as const,
     },
-    proxies: [{ hostname: 'plane-1', on_control_plane_machine: true, holds_key_material: true }],
+    proxies: [{ hostname: 'plane-1', shares_control_plane_host_name: true, holds_key_material: true }],
     workers: { total: 3, active: 2, applications: 2, builders: 1, edges: 0, public_ingress: 1 },
     docs_url: 'https://temps.sh/docs/multi-node#trust-boundaries',
   }
@@ -49,18 +49,18 @@ describe('platform extras', () => {
       ['Installation key', 'data directory'],
       ['Database', 'local address'],
       ['Public proxy', 'separate process'],
-      ['Proxy plane-1', 'on the control plane machine, holds the installation key'],
+      ['Proxy plane-1', 'same host name as the control plane, holds the installation key'],
       ['Worker nodes', '3 (2 active): 2 for applications, 1 builders, 0 edges, 1 with public ingress'],
       ['Documented layouts', 'https://temps.sh/docs/multi-node#trust-boundaries'],
     ])
   })
 
-  test('topologyRows does not guess where a proxy runs when its machine is unknown', () => {
+  test('topologyRows does not guess where a proxy runs when no host name was compared', () => {
     const rows = topologyRows({
       ...topology,
-      proxies: [{ hostname: 'front-1', on_control_plane_machine: null, holds_key_material: true }],
+      proxies: [{ hostname: 'front-1', shares_control_plane_host_name: null, holds_key_material: true }],
     })
-    expect(rows).toContainEqual(['Proxy front-1', 'machine unknown, holds the installation key'])
+    expect(rows).toContainEqual(['Proxy front-1', 'host name not compared, holds the installation key'])
   })
 
   test('platform topology prints the server sentence and the rows', async () => {

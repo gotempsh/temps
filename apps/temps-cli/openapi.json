@@ -72541,8 +72541,8 @@
             "description": "The host name the process reported.",
             "type": "string"
           },
-          "on_control_plane_machine": {
-            "description": "Whether that is the control plane's host name. `None` when the\ncontrol plane's own host name is unknown.",
+          "shares_control_plane_host_name": {
+            "description": "Whether it reported the same host name as the control plane. `None`\nwhen the control plane's own host name is unknown. A host name is not\na machine identity (two machines can share one, and containers on one\nmachine report different ones), so this is never taken as proof that\nthe proxy runs on the control plane's machine.",
             "type": [
               "boolean",
               "null"

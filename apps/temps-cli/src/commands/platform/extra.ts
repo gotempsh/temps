@@ -67,12 +67,13 @@ export function topologyRows(status: TopologyStatus): [string, string][] {
     ['Public proxy', words(plane.public_proxy)],
   ]
   for (const proxy of status.proxies) {
+    // A host name is not a machine identity: report what was observed.
     const where =
-      proxy.on_control_plane_machine === true
-        ? 'on the control plane machine'
-        : proxy.on_control_plane_machine === false
-          ? 'on its own machine'
-          : 'machine unknown'
+      proxy.shares_control_plane_host_name === true
+        ? 'same host name as the control plane'
+        : proxy.shares_control_plane_host_name === false
+          ? 'another host name than the control plane'
+          : 'host name not compared'
     const key = proxy.holds_key_material ? 'holds the installation key' : 'no installation key'
     rows.push([`Proxy ${proxy.hostname}`, `${where}, ${key}`])
   }

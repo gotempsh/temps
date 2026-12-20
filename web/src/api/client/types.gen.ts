@@ -34771,10 +34771,13 @@ export type ProxyMachine = {
      */
     hostname: string;
     /**
-     * Whether that is the control plane's host name. `None` when the
-     * control plane's own host name is unknown.
+     * Whether it reported the same host name as the control plane. `None`
+     * when the control plane's own host name is unknown. A host name is not
+     * a machine identity (two machines can share one, and containers on one
+     * machine report different ones), so this is never taken as proof that
+     * the proxy runs on the control plane's machine.
      */
-    on_control_plane_machine?: boolean | null;
+    shares_control_plane_host_name?: boolean | null;
 };
 
 /**

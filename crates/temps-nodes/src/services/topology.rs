@@ -55,9 +55,11 @@ pub enum TopologyError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TopologyLayout {
-    /// One machine runs everything.
+    /// Applications and builds run only on the control plane's machine. An
+    /// edge may have joined; it runs no workloads.
     SingleHost,
-    /// Worker nodes have joined, and the control plane runs workloads too.
+    /// Workers that run applications or builds have joined, and the control
+    /// plane runs workloads too.
     WorkersAndControlPlane,
     /// The control plane runs no workloads (`--profile control-plane`).
     SeparateWorkloads,
@@ -138,9 +140,12 @@ pub struct ControlPlaneMachine {
 pub struct ProxyMachine {
     /// The host name the process reported.
     pub hostname: String,
-    /// Whether that is the control plane's host name. `None` when the
-    /// control plane's own host name is unknown.
-    pub on_control_plane_machine: Option<bool>,
+    /// Whether it reported the same host name as the control plane. `None`
+    /// when the control plane's own host name is unknown. A host name is not
+    /// a machine identity (two machines can share one, and containers on one
+    /// machine report different ones), so this is never taken as proof that
+    /// the proxy runs on the control plane's machine.
+    pub shares_control_plane_host_name: Option<bool>,
     /// A separate proxy reads the database and the installation key like the
     /// control plane does, so its machine holds them too.
     pub holds_key_material: bool,
@@ -311,7 +316,10 @@ fn describe(
     proxy_hosts: Vec<String>,
 ) -> TopologyStatus {
     let shared = policy.local_workloads_enabled();
-    let layout = match (shared, workers.total) {
+    // Edges run no workloads, so only workers that take applications or
+    // builds change where workloads run.
+    let workload_workers = workers.applications + workers.builders;
+    let layout = match (shared, workload_workers) {
         (false, _) => TopologyLayout::SeparateWorkloads,
         (true, 0) => TopologyLayout::SingleHost,
         (true, _) => TopologyLayout::WorkersAndControlPlane,
@@ -320,7 +328,8 @@ fn describe(
     let proxies: Vec<ProxyMachine> = proxy_hosts
         .into_iter()
         .map(|proxy_host| ProxyMachine {
-            on_control_plane_machine: hostname.map(|own| own.eq_ignore_ascii_case(&proxy_host)),
+            shares_control_plane_host_name: hostname
+                .map(|own| own.eq_ignore_ascii_case(&proxy_host)),
             hostname: proxy_host,
             holds_key_material: true,
         })
@@ -348,11 +357,9 @@ fn describe(
         TopologyRole::PublicIngest,
         TopologyRole::KeyMaterial,
     ];
-    let proxy_on_this_machine = public_proxy == PublicProxyPlacement::InProcess
-        || proxies
-            .iter()
-            .any(|proxy| proxy.on_control_plane_machine == Some(true));
-    if proxy_on_this_machine {
+    // Only the in-process proxy is known to be on this machine. Where a
+    // separate proxy runs cannot be established from what it reports.
+    if public_proxy == PublicProxyPlacement::InProcess {
         roles.push(TopologyRole::PublicProxy);
     }
     if database == DatabaseLocation::LocalAddress {
@@ -365,7 +372,7 @@ fn describe(
 
     TopologyStatus {
         layout,
-        summary: summary(layout, workers.total),
+        summary: summary(layout, &workers),
         workloads_share_control_plane: shared,
         profile: policy.profile().to_string(),
         control_plane: ControlPlaneMachine {
@@ -380,26 +387,51 @@ fn describe(
     }
 }
 
-fn summary(layout: TopologyLayout, workers: u32) -> String {
-    let nodes = if workers == 1 {
-        "1 worker node".to_string()
+fn nodes(count: u32, kind: &str) -> String {
+    if count == 1 {
+        format!("1 {kind} node")
     } else {
-        format!("{workers} worker nodes")
-    };
-    match layout {
-        TopologyLayout::SingleHost => "Applications and builds run on the same machine as the \
-             console, the database credentials and the installation key."
-            .to_string(),
-        TopologyLayout::WorkersAndControlPlane => format!(
-            "Applications and builds run on {nodes} and also on the control plane, the machine \
-             that holds the database credentials and the installation key."
+        format!("{count} {kind} nodes")
+    }
+}
+
+/// One sentence on where applications and builds run, counting only the
+/// workers that can take them: edges run neither, and build-only nodes run
+/// builds and never applications.
+fn summary(layout: TopologyLayout, workers: &WorkerRoles) -> String {
+    const HOLDS: &str = "the database credentials and the installation key";
+    let apps = nodes(workers.applications, "worker");
+    let builds = nodes(workers.builders, "build");
+    match (layout, workers.applications, workers.builders) {
+        (TopologyLayout::SingleHost, _, _) => {
+            format!("Applications and builds run on the same machine as the console, {HOLDS}.")
+        }
+        (TopologyLayout::WorkersAndControlPlane, 0, _) => format!(
+            "Applications run on the control plane, the machine that holds {HOLDS}; builds run \
+             on {builds} and can also run there."
         ),
-        TopologyLayout::SeparateWorkloads if workers == 0 => "This control plane runs no \
-             applications or builds, and no worker node has joined yet to run them."
+        (TopologyLayout::WorkersAndControlPlane, _, 0) => format!(
+            "Applications and builds run on {apps} and also on the control plane, the machine \
+             that holds {HOLDS}."
+        ),
+        (TopologyLayout::WorkersAndControlPlane, _, _) => format!(
+            "Applications run on {apps}, builds on {builds} or those workers, and both can also \
+             run on the control plane, the machine that holds {HOLDS}."
+        ),
+        (TopologyLayout::SeparateWorkloads, 0, 0) => "This control plane runs no applications \
+             or builds, and no worker node that can run them has joined yet."
             .to_string(),
-        TopologyLayout::SeparateWorkloads => format!(
-            "Applications and builds run on {nodes}, never on the control plane, which holds \
-             the database credentials and the installation key."
+        (TopologyLayout::SeparateWorkloads, 0, _) => format!(
+            "Builds run on {builds}, and no worker node that runs applications has joined yet; \
+             neither runs on the control plane, which holds {HOLDS}."
+        ),
+        (TopologyLayout::SeparateWorkloads, _, 0) => format!(
+            "Applications and builds run on {apps}, never on the control plane, which holds \
+             {HOLDS}."
+        ),
+        (TopologyLayout::SeparateWorkloads, _, _) => format!(
+            "Applications run on {apps}, builds on {builds} or those workers, and neither on \
+             the control plane, which holds {HOLDS}."
         ),
     }
 }
@@ -539,6 +571,113 @@ mod tests {
         );
     }
 
+    fn edge() -> NodeRoleRow {
+        row(
+            "worker",
+            "active",
+            serde_json::json!({ "temps.sh/role": "edge" }),
+            true,
+        )
+    }
+
+    fn builder() -> NodeRoleRow {
+        row(
+            "worker",
+            "active",
+            serde_json::json!({ "temps.sh/role": "builder" }),
+            false,
+        )
+    }
+
+    #[test]
+    fn an_edge_alone_is_not_a_place_where_workloads_run() {
+        let separate = describe(
+            &LocalWorkloadPolicy::control_plane(false),
+            Some(&process(true)),
+            count_workers(&[edge()]),
+            Vec::new(),
+        );
+        assert_eq!(separate.layout, TopologyLayout::SeparateWorkloads);
+        assert_eq!(
+            separate.summary,
+            "This control plane runs no applications or builds, and no worker node that can \
+             run them has joined yet."
+        );
+
+        let full = describe(
+            &LocalWorkloadPolicy::full(true),
+            Some(&process(true)),
+            count_workers(&[edge()]),
+            Vec::new(),
+        );
+        assert_eq!(full.layout, TopologyLayout::SingleHost);
+        assert_eq!(full.workers.edges, 1);
+        assert_eq!(
+            full.summary,
+            "Applications and builds run on the same machine as the console, the database \
+             credentials and the installation key."
+        );
+    }
+
+    #[test]
+    fn a_build_node_runs_builds_and_never_applications() {
+        let separate = describe(
+            &LocalWorkloadPolicy::control_plane(false),
+            Some(&process(true)),
+            count_workers(&[builder(), edge()]),
+            Vec::new(),
+        );
+        assert_eq!(
+            separate.summary,
+            "Builds run on 1 build node, and no worker node that runs applications has joined \
+             yet; neither runs on the control plane, which holds the database credentials and \
+             the installation key."
+        );
+
+        let full = describe(
+            &LocalWorkloadPolicy::full(true),
+            Some(&process(true)),
+            count_workers(&[builder()]),
+            Vec::new(),
+        );
+        assert_eq!(full.layout, TopologyLayout::WorkersAndControlPlane);
+        assert_eq!(
+            full.summary,
+            "Applications run on the control plane, the machine that holds the database \
+             credentials and the installation key; builds run on 1 build node and can also run \
+             there."
+        );
+    }
+
+    #[test]
+    fn workers_and_build_nodes_are_named_apart() {
+        let separate = describe(
+            &LocalWorkloadPolicy::control_plane(false),
+            Some(&process(true)),
+            count_workers(&[worker(), worker(), builder(), edge()]),
+            Vec::new(),
+        );
+        assert_eq!(
+            separate.summary,
+            "Applications run on 2 worker nodes, builds on 1 build node or those workers, and \
+             neither on the control plane, which holds the database credentials and the \
+             installation key."
+        );
+
+        let full = describe(
+            &LocalWorkloadPolicy::full(true),
+            Some(&process(true)),
+            count_workers(&[worker(), builder(), builder()]),
+            Vec::new(),
+        );
+        assert_eq!(
+            full.summary,
+            "Applications run on 1 worker node, builds on 2 build nodes or those workers, and \
+             both can also run on the control plane, the machine that holds the database \
+             credentials and the installation key."
+        );
+    }
+
     #[test]
     fn a_control_plane_without_workers_says_nothing_can_run_yet() {
         let status = describe(
@@ -550,8 +689,8 @@ mod tests {
         assert_eq!(status.layout, TopologyLayout::SeparateWorkloads);
         assert_eq!(
             status.summary,
-            "This control plane runs no applications or builds, and no worker node has joined \
-             yet to run them."
+            "This control plane runs no applications or builds, and no worker node that can \
+             run them has joined yet."
         );
     }
 
@@ -603,25 +742,31 @@ mod tests {
             status.proxies,
             vec![ProxyMachine {
                 hostname: "front-1".to_string(),
-                on_control_plane_machine: Some(false),
+                shares_control_plane_host_name: Some(false),
                 holds_key_material: true,
             }]
         );
     }
 
     #[test]
-    fn a_separate_proxy_on_the_control_plane_machine_is_this_machines_role() {
+    fn a_matching_host_name_is_reported_but_never_taken_as_the_same_machine() {
         let status = describe(
             &LocalWorkloadPolicy::full(true),
             Some(&process(false)),
             WorkerRoles::default(),
             vec!["PLANE-1".to_string()],
         );
-        assert_eq!(status.proxies[0].on_control_plane_machine, Some(true));
-        assert!(status
+        assert_eq!(status.proxies[0].shares_control_plane_host_name, Some(true));
+        // Two machines can share a host name, so the proxy is not claimed as
+        // a role of the control plane's machine.
+        assert!(!status
             .control_plane
             .roles
             .contains(&TopologyRole::PublicProxy));
+        assert_eq!(
+            status.control_plane.public_proxy,
+            PublicProxyPlacement::SeparateProcess
+        );
     }
 
     #[test]
@@ -682,8 +827,8 @@ mod tests {
             status.control_plane.database,
             DatabaseLocation::OtherAddress
         );
-        // Without this machine's name the proxy is on neither side.
-        assert_eq!(status.proxies[0].on_control_plane_machine, None);
+        // Without this machine's name nothing is compared.
+        assert_eq!(status.proxies[0].shares_control_plane_host_name, None);
         assert!(!status
             .control_plane
             .roles
@@ -733,8 +878,11 @@ mod tests {
             PublicProxyPlacement::SeparateProcess
         );
         assert_eq!(status.proxies.len(), 2);
-        assert_eq!(status.proxies[0].on_control_plane_machine, Some(false));
-        assert_eq!(status.proxies[1].on_control_plane_machine, Some(true));
+        assert_eq!(
+            status.proxies[0].shares_control_plane_host_name,
+            Some(false)
+        );
+        assert_eq!(status.proxies[1].shares_control_plane_host_name, Some(true));
     }
 
     #[tokio::test]
