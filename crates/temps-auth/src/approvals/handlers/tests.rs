@@ -147,6 +147,7 @@ fn request_row(id: i32, requested_by: i32, status: &str) -> approval_requests::M
                 br#"{"name":"shop","environment_variables":[{"key":"TOKEN","value":"s3cret"}]}"#,
             )
             .expect("test body encrypts"),
+        precondition: None,
         decided_by: None,
         decision_note: None,
         result_status: None,
@@ -504,6 +505,11 @@ async fn turning_approvals_off_once_on_waits_for_a_second_person() {
     assert_eq!(held[0].required_permission, "approvals:write");
     assert_eq!(held[0].request.method, Method::PUT);
     assert_eq!(held[0].request.uri, "/approvals/settings");
+    // Approved later, it only applies over the settings it was asked against.
+    assert_eq!(
+        held[0].precondition,
+        Some(temps_core::state_fingerprint(&(true, 24, 24)))
+    );
     // Nothing was saved.
     assert!(!app.statements().contains("INSERT"));
 }
@@ -587,6 +593,40 @@ async fn an_approved_settings_change_is_saved() {
     assert!(app
         .statements()
         .contains(r#"INSERT INTO "approval_settings""#));
+}
+
+#[tokio::test]
+async fn an_approved_settings_change_over_settings_changed_since_is_refused() {
+    // Asked while the enrolment age was 1 hour; it is 24 now. Saving the
+    // stored body would quietly set it back.
+    let db = mock().append_query_results([vec![settings_row(true)]]);
+    let app = app_with(db, SensitiveActionDecision::RequireApproval);
+    let approved = ApprovedChange::new(1, "change_approval_settings".to_string())
+        .with_precondition(Some(temps_core::state_fingerprint(&(true, 1, 24))));
+    let mut request = Request::builder()
+        .method(Method::PUT)
+        .uri("/approvals/settings")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(settings_body(false, 1, 24).to_string()))
+        .expect("a valid request");
+    request.extensions_mut().insert(admin());
+    request.extensions_mut().insert(approved.clone());
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("the router answers");
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("the body reads");
+    let problem: serde_json::Value = serde_json::from_slice(&body).expect("a JSON problem");
+    assert_eq!(problem["error_code"], "APPROVED_CHANGE_STALE");
+    assert!(!approved.was_claimed());
+    assert!(!app.statements().contains("INSERT"));
 }
 
 // -- requests ------------------------------------------------------------------
@@ -908,6 +948,14 @@ fn every_approval_error_maps_to_its_status_and_code() {
         ),
         (
             ApprovalError::ApproverIsRequester {
+                request_id: 1,
+                user_id: 2,
+            },
+            StatusCode::FORBIDDEN,
+            Some("APPROVER_IS_REQUESTER"),
+        ),
+        (
+            ApprovalError::ApproverCreatedCredential {
                 request_id: 1,
                 user_id: 2,
             },

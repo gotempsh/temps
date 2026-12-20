@@ -107,6 +107,12 @@ impl From<ApprovalError> for Problem {
                 .detail(detail)
                 .value("error_code", "APPROVER_IS_REQUESTER")
                 .build(),
+            // Creating the credential that asked is asking, for this rule.
+            ApprovalError::ApproverCreatedCredential { .. } => forbidden()
+                .title("A Second Person Must Decide")
+                .detail(detail)
+                .value("error_code", "APPROVER_IS_REQUESTER")
+                .build(),
             ApprovalError::SessionRequired { .. } => forbidden()
                 .title("Browser Session Required")
                 .detail(detail)
@@ -356,6 +362,13 @@ pub async fn update_approval_settings(
                             ),
                         ),
                     ],
+                    // The request sets every field: approved against other
+                    // settings than the current ones, it would undo a change.
+                    precondition: Some(temps_core::state_fingerprint(&(
+                        current.enabled,
+                        current.approver_mfa_min_age_hours,
+                        current.request_ttl_hours,
+                    ))),
                     request: held,
                 },
             )

@@ -223,6 +223,14 @@ fn git_source(branch: &str) -> ProjectSource {
     }
 }
 
+fn project(source: ProjectSource, state: &str) -> CurrentProject {
+    CurrentProject {
+        name: "shop".to_string(),
+        source,
+        state: state.to_string(),
+    }
+}
+
 fn code(problem: &Problem) -> Option<&str> {
     problem
         .body
@@ -301,7 +309,7 @@ async fn with_approvals_off_a_change_of_source_is_let_through_without_reading_th
                 PROJECT,
                 || async {
                     panic!("with approvals off the handler makes no extra read")
-                        as Result<(String, ProjectSource), Problem>
+                        as Result<CurrentProject, Problem>
                 },
                 |_| panic!("with approvals off the sources are not compared"),
             )
@@ -472,7 +480,7 @@ async fn with_approvals_on_a_change_of_source_is_held_showing_what_changes() {
     let problem = change_project_source(
         call(&gate, &auth, &metadata(), request.clone()),
         PROJECT,
-        || async { Ok(("shop".to_string(), git_source("main"))) },
+        || async { Ok(project(git_source("main"), "v1")) },
         |current| ProjectSource {
             branch: "release".to_string(),
             repo_name: "another-repository".to_string(),
@@ -491,6 +499,7 @@ async fn with_approvals_on_a_change_of_source_is_held_showing_what_changes() {
     assert_eq!(recorded[0].required_permission, "projects:write");
     assert_eq!(recorded[0].summary, "Changing the source of project 'shop'");
     assert_eq!(recorded[0].request, request);
+    assert_eq!(recorded[0].precondition.as_deref(), Some("v1"));
     let details: Vec<(&str, &str)> = recorded[0]
         .details
         .iter()
@@ -524,7 +533,7 @@ async fn with_approvals_on_an_update_that_leaves_the_source_alone_is_not_held() 
             held(Method::PUT, "/api/projects/5", "{}"),
         ),
         PROJECT,
-        || async { Ok(("shop".to_string(), git_source("main"))) },
+        || async { Ok(project(git_source("main"), "v1")) },
         Clone::clone,
     )
     .await
@@ -593,7 +602,7 @@ async fn each_part_of_the_source_counts_as_a_change() {
                 held(Method::PUT, "/api/projects/5", "{}"),
             ),
             PROJECT,
-            || async { Ok(("shop".to_string(), source)) },
+            || async { Ok(project(source, "v1")) },
             |_| wanted,
         )
         .await;
@@ -648,7 +657,7 @@ async fn an_approved_change_of_source_runs_once_even_if_the_source_already_match
             held: held(Method::POST, "/api/projects/5/git", "{}"),
         },
         PROJECT,
-        || async { Ok(("shop".to_string(), git_source("main"))) },
+        || async { Ok(project(git_source("main"), "v1")) },
         Clone::clone,
     )
     .await
@@ -932,4 +941,99 @@ async fn a_pinned_pipeline_shows_its_commit() {
         .details
         .iter()
         .any(|detail| detail.label == "Commit" && detail.value == "0123abcd"));
+}
+
+#[tokio::test]
+async fn an_approved_change_of_source_is_refused_when_the_project_changed_while_it_waited() {
+    // The held request writes every setting it carries: replayed over a
+    // project someone has changed since, it would undo their change.
+    let (gate, recorded) = default_gate(Some(true), 0);
+    let auth = AuthContext::new_persisted_session(user(true), Role::Admin, 11);
+    let approved = ApprovedChange::new(1, "change_project_source".to_string())
+        .with_precondition(Some("v1".to_string()));
+
+    let problem = change_project_source(
+        GateCall {
+            gate: &gate,
+            auth: &auth,
+            metadata: &metadata(),
+            approved: Some(&approved),
+            held: held(Method::PUT, "/api/projects/5", "{}"),
+        },
+        PROJECT,
+        || async { Ok(project(git_source("main"), "v2")) },
+        |current| ProjectSource {
+            branch: "release".to_string(),
+            ..current.clone()
+        },
+    )
+    .await
+    .expect_err("the project moved on");
+
+    assert_eq!(problem.status_code, StatusCode::CONFLICT);
+    assert_eq!(code(&problem), Some("APPROVED_CHANGE_STALE"));
+    assert!(!approved.was_claimed());
+    assert!(recorded.all().is_empty());
+}
+
+#[tokio::test]
+async fn an_approved_change_of_source_runs_when_the_project_is_as_it_was_held() {
+    let (gate, _) = default_gate(Some(true), 0);
+    let auth = AuthContext::new_persisted_session(user(true), Role::Admin, 11);
+    let approved = ApprovedChange::new(1, "change_project_source".to_string())
+        .with_precondition(Some("v1".to_string()));
+
+    change_project_source(
+        GateCall {
+            gate: &gate,
+            auth: &auth,
+            metadata: &metadata(),
+            approved: Some(&approved),
+            held: held(Method::PUT, "/api/projects/5", "{}"),
+        },
+        PROJECT,
+        || async { Ok(project(git_source("main"), "v1")) },
+        |current| ProjectSource {
+            branch: "release".to_string(),
+            ..current.clone()
+        },
+    )
+    .await
+    .expect("unchanged since it was held");
+
+    assert!(approved.was_claimed());
+}
+
+#[test]
+fn a_project_state_follows_its_settings_and_ignores_its_bookkeeping() {
+    let base = serde_json::json!({
+        "id": 5,
+        "main_branch": "main",
+        "attack_mode": false,
+        "updated_at": "2026-01-01T00:00:00Z",
+        "last_deployment": null,
+        "github_webhook_id": null,
+        "gitlab_webhook_id": null,
+        "git_provider_type": "github",
+    });
+    let held = settings_state(base.clone());
+
+    let mut deployed = base.clone();
+    deployed["updated_at"] = "2026-02-01T00:00:00Z".into();
+    deployed["last_deployment"] = "2026-02-01T00:00:00Z".into();
+    deployed["github_webhook_id"] = 77.into();
+    deployed["git_provider_type"] = serde_json::Value::Null;
+    assert_eq!(
+        settings_state(deployed),
+        held,
+        "bookkeeping is not a setting"
+    );
+
+    let mut renamed_branch = base.clone();
+    renamed_branch["main_branch"] = "release".into();
+    assert_ne!(settings_state(renamed_branch), held);
+
+    let mut attacked = base;
+    attacked["attack_mode"] = true.into();
+    assert_ne!(settings_state(attacked), held);
 }

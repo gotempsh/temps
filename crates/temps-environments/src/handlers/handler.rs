@@ -1728,12 +1728,9 @@ pub async fn update_environment_settings(
         metadata: &metadata,
         approved: approved.as_deref(),
         held,
+        precondition: super::approval_gates::settings_fingerprint(&environment),
     };
-    if super::approval_gates::removes_protection_gate(
-        approved.as_deref(),
-        environment.protected,
-        settings.protected,
-    ) {
+    if super::approval_gates::removes_protection_gate(environment.protected, settings.protected) {
         super::approval_gates::environment_protection(
             gate_call,
             super::approval_gates::ProtectionTarget {

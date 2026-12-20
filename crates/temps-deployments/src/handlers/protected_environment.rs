@@ -119,6 +119,9 @@ pub(crate) async fn require(
                 ),
                 details: target.details,
                 request: held,
+                // A deployment adds to the environment; it overwrites no
+                // settings, so a later change does not make it stale.
+                precondition: None,
             },
         )
         .await
@@ -153,6 +156,10 @@ pub(crate) enum Upload {
     Source,
     /// A `docker save` image tarball.
     ImageTarball,
+    /// An image a plugin built on this host's daemon (`claim_local`). Only
+    /// the plugin's own verified call may claim it, and a replay by the
+    /// approver is not that call.
+    LocalImageClaim,
 }
 
 /// [`require_unheld`] for an upload handler, naming the request that can be
@@ -169,7 +176,7 @@ pub(crate) async fn refuse_upload(
             "Deploy the project's repository with POST /projects/{project_id}/trigger-pipeline, \
              or a pushed image with POST /projects/{project_id}/environments/{environment_id}/deploy/image"
         ),
-        Upload::ImageTarball => format!(
+        Upload::ImageTarball | Upload::LocalImageClaim => format!(
             "Push the image to a registry and deploy it with \
              POST /projects/{project_id}/environments/{environment_id}/deploy/image"
         ),
@@ -669,6 +676,13 @@ mod tests {
                 "project_scope_guard!(auth, project_id);",
                 ".deploy(&environment, details, held)",
                 "resolve_deploy_image(",
+            ),
+            (
+                remote,
+                "pub async fn deploy_from_image(",
+                "authorize_local_image_claim(",
+                "Upload::LocalImageClaim",
+                ".deploy(&environment, details, held)",
             ),
             (
                 remote,

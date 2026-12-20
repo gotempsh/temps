@@ -59,6 +59,10 @@ pub struct Model {
     pub request_digest: String,
     /// The stored request's body, encrypted with `EncryptionService`.
     pub request_body_encrypted: String,
+    /// A fingerprint of the target's state the request was held against,
+    /// when its body overwrites more than the approved change; the approved
+    /// request is refused if the target no longer matches.
+    pub precondition: Option<String>,
     /// Who approved or rejected it.
     pub decided_by: Option<i32>,
     /// The approver's note on a rejection, if they left one.

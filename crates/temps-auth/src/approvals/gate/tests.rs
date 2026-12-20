@@ -61,6 +61,7 @@ fn submission() -> ApprovalSubmission {
         summary: "Creating project 'shop'".to_string(),
         details: vec![ApprovalDetail::new("Name", "shop")],
         request: held(),
+        precondition: None,
     }
 }
 
@@ -253,6 +254,53 @@ async fn an_approved_change_passes_its_gate_once_without_asking_the_policy_again
         .expect_err("used");
     assert_eq!(problem.status_code, StatusCode::CONFLICT);
     assert_eq!(error_code(&problem), Some("APPROVED_CHANGE_MISMATCH"));
+    assert!(harness.approvals.recorded().is_empty());
+}
+
+#[tokio::test]
+async fn an_approval_held_against_another_state_than_the_current_one_is_refused() {
+    let harness = harness(SensitiveActionDecision::RequireApproval);
+    let auth = session_of(APPROVER, Role::Admin);
+    let now = |state: &str| {
+        let state = state.to_string();
+        move || ApprovalSubmission {
+            precondition: Some(state),
+            ..submission()
+        }
+    };
+
+    let stale = ApprovedChange::new(41, "create_project".to_string())
+        .with_precondition(Some("before".to_string()));
+    let problem = harness
+        .gate
+        .require(
+            &auth,
+            &metadata(),
+            Some(&stale),
+            SensitiveAction::CreateProject,
+            now("after"),
+        )
+        .await
+        .expect_err("the target changed while the request waited");
+    assert_eq!(problem.status_code, StatusCode::CONFLICT);
+    assert_eq!(error_code(&problem), Some("APPROVED_CHANGE_STALE"));
+    assert_eq!(problem.body["action"], "create_project");
+    assert!(!stale.was_claimed());
+
+    let current = ApprovedChange::new(42, "create_project".to_string())
+        .with_precondition(Some("before".to_string()));
+    harness
+        .gate
+        .require(
+            &auth,
+            &metadata(),
+            Some(&current),
+            SensitiveAction::CreateProject,
+            now("before"),
+        )
+        .await
+        .expect("unchanged since it was held");
+    assert!(current.was_claimed());
     assert!(harness.approvals.recorded().is_empty());
 }
 
@@ -565,6 +613,7 @@ async fn rename(
                 summary: format!("Renaming to '{}'", value.name),
                 details: Vec::new(),
                 request,
+                precondition: None,
             },
         )
         .await?;

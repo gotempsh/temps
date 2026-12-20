@@ -21,7 +21,9 @@ use temps_core::{
     ApprovedChange, ChangeApprovalError, ChangeApprovals, ChangeRequestTicket, ChangeRequesterKind,
     EncryptionService, NewChangeRequest, ReplayableRequest, MAX_HELD_REQUEST_BYTES,
 };
-use temps_entities::{approval_requests, sessions, user_mfa_enrollments, users};
+use temps_entities::{
+    api_keys, approval_requests, deployment_tokens, sessions, user_mfa_enrollments, users,
+};
 
 use super::error::ApprovalError;
 use super::replay::{run_approved_request, ApprovalReplayHandle, ReplayOutcome};
@@ -137,6 +139,35 @@ pub struct ApprovalRequestView {
     pub request: approval_requests::Model,
     pub requester: Option<ApprovalPerson>,
     pub decided_by: Option<ApprovalPerson>,
+    /// What the credential that asked says about who stands behind it.
+    pub credential: RequestCredential,
+}
+
+/// The credential a request was made with, as it is now. A deployment token
+/// has no account of its own and an API key may have been made for another
+/// account, but each records who created it: that person stands behind the
+/// request as much as the requester does, and may not approve it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestCredential {
+    /// The account that created the credential, when it records one.
+    pub created_by: Option<i32>,
+    /// The credential was deleted, deactivated or expired since it asked, so
+    /// nobody stands behind the request any more.
+    pub revoked: bool,
+}
+
+/// A credential that no longer exists.
+const GONE: RequestCredential = RequestCredential {
+    created_by: None,
+    revoked: true,
+};
+
+impl ApprovalRequestView {
+    /// Whether `user_id` asked for this request, or created the credential
+    /// that did.
+    pub fn stands_behind(&self, user_id: i32) -> bool {
+        self.request.requested_by == Some(user_id) || self.credential.created_by == Some(user_id)
+    }
 }
 
 /// One page of requests.
@@ -214,6 +245,13 @@ impl ApprovalService {
             .filter(approval_requests::Column::ExpiresAt.gt(now))
             .filter(approval_requests::Column::Action.eq(action))
             .filter(approval_requests::Column::RequestDigest.eq(digest.as_str()))
+            .filter(match &request.precondition {
+                // Asked against another state of the target: its own request.
+                Some(precondition) => {
+                    approval_requests::Column::Precondition.eq(precondition.as_str())
+                }
+                None => approval_requests::Column::Precondition.is_null(),
+            })
             .filter(same_requester.clone())
             .one(self.db.as_ref())
             .await
@@ -271,6 +309,7 @@ impl ApprovalService {
             request_uri: Set(request.request.uri),
             request_digest: Set(digest),
             request_body_encrypted: Set(body_encrypted),
+            precondition: Set(request.precondition),
             expires_at: Set(now + Duration::hours(i64::from(settings.request_ttl_hours))),
             created_at: Set(now),
             ..Default::default()
@@ -481,7 +520,8 @@ impl ApprovalService {
             "Approval request approved; running the stored request"
         );
 
-        let approved = ApprovedChange::new(request_id, row.action.clone());
+        let approved = ApprovedChange::new(request_id, row.action.clone())
+            .with_precondition(row.precondition.clone());
         let outcome = match tokio::time::timeout(
             RUN_TIMEOUT,
             run_approved_request(router, &stored, approver.clone(), approved),
@@ -535,6 +575,13 @@ impl ApprovalService {
         let row = self.pending_request(request_id).await?;
         if row.requested_by == Some(approver_id) {
             return Err(ApprovalError::ApproverIsRequester {
+                request_id,
+                user_id: approver_id,
+            });
+        }
+        // A request whose credential was revoked can still be rejected.
+        if self.request_credential(&row).await?.created_by == Some(approver_id) {
+            return Err(ApprovalError::ApproverCreatedCredential {
                 request_id,
                 user_id: approver_id,
             });
@@ -666,14 +713,31 @@ impl ApprovalService {
         Ok(row)
     }
 
-    /// The approver is never the requester, and a request whose requesting
-    /// account is gone has nobody standing behind it.
+    /// The approver is never the requester nor the creator of the credential
+    /// that asked, and a request whose requesting account or credential is
+    /// gone has nobody standing behind it.
     async fn ensure_not_requester(
         &self,
         row: &approval_requests::Model,
         approver_id: i32,
     ) -> Result<(), ApprovalError> {
         let request_id = row.id;
+        if row.requested_by == Some(approver_id) {
+            return Err(ApprovalError::ApproverIsRequester {
+                request_id,
+                user_id: approver_id,
+            });
+        }
+        let credential = self.request_credential(row).await?;
+        if credential.created_by == Some(approver_id) {
+            return Err(ApprovalError::ApproverCreatedCredential {
+                request_id,
+                user_id: approver_id,
+            });
+        }
+        if credential.revoked {
+            return Err(ApprovalError::RequesterGone { request_id });
+        }
         let Some(requested_by) = row.requested_by else {
             // Only a credential with no account asks without one. Any other
             // kind without an account lost it since asking.
@@ -685,12 +749,6 @@ impl ApprovalService {
                 Err(ApprovalError::RequesterGone { request_id })
             };
         };
-        if requested_by == approver_id {
-            return Err(ApprovalError::ApproverIsRequester {
-                request_id,
-                user_id: approver_id,
-            });
-        }
         let requester = users::Entity::find_by_id(requested_by)
             .one(self.db.as_ref())
             .await?;
@@ -698,6 +756,75 @@ impl ApprovalService {
             Some(user) if user.deleted_at.is_none() => Ok(()),
             Some(_) | None => Err(ApprovalError::RequesterGone { request_id }),
         }
+    }
+
+    async fn request_credential(
+        &self,
+        row: &approval_requests::Model,
+    ) -> Result<RequestCredential, ApprovalError> {
+        Ok(self
+            .request_credentials(std::slice::from_ref(row))
+            .await?
+            .remove(&row.id)
+            .unwrap_or_default())
+    }
+
+    /// The credentials `rows` were asked with, by request id: one query per
+    /// kind of credential, none when no row was asked with a credential that
+    /// records its creator.
+    async fn request_credentials(
+        &self,
+        rows: &[approval_requests::Model],
+    ) -> Result<HashMap<i32, RequestCredential>, ApprovalError> {
+        let credential_of = |kind: ChangeRequesterKind| -> Vec<(i32, i32)> {
+            rows.iter()
+                .filter(|row| row.requester_kind == kind.as_str())
+                .filter_map(|row| row.requester_credential_id.map(|id| (row.id, id)))
+                .collect()
+        };
+        let tokens = credential_of(ChangeRequesterKind::DeploymentToken);
+        let keys = credential_of(ChangeRequesterKind::ApiKey);
+        let now = Utc::now();
+        let mut found: HashMap<i32, RequestCredential> = HashMap::new();
+        if !tokens.is_empty() {
+            let current: HashMap<i32, RequestCredential> = deployment_tokens::Entity::find()
+                .filter(deployment_tokens::Column::Id.is_in(tokens.iter().map(|(_, id)| *id)))
+                .all(self.db.as_ref())
+                .await?
+                .into_iter()
+                .map(|token| {
+                    let expired = token.expires_at.is_some_and(|at| at <= now);
+                    let credential = RequestCredential {
+                        created_by: token.created_by,
+                        revoked: !token.is_active || expired,
+                    };
+                    (token.id, credential)
+                })
+                .collect();
+            found.extend(tokens.iter().map(|(request_id, token_id)| {
+                (*request_id, current.get(token_id).copied().unwrap_or(GONE))
+            }));
+        }
+        if !keys.is_empty() {
+            let current: HashMap<i32, RequestCredential> = api_keys::Entity::find()
+                .filter(api_keys::Column::Id.is_in(keys.iter().map(|(_, id)| *id)))
+                .all(self.db.as_ref())
+                .await?
+                .into_iter()
+                .map(|key| {
+                    let expired = key.expires_at.is_some_and(|at| at <= now);
+                    let credential = RequestCredential {
+                        created_by: key.created_by_user_id,
+                        revoked: !key.is_active || expired,
+                    };
+                    (key.id, credential)
+                })
+                .collect();
+            found.extend(keys.iter().map(|(request_id, key_id)| {
+                (*request_id, current.get(key_id).copied().unwrap_or(GONE))
+            }));
+        }
+        Ok(found)
     }
 
     /// The approver's second factor: enrolled in Temps, long enough ago, and
@@ -870,11 +997,13 @@ impl ApprovalService {
                 })
                 .collect()
         };
+        let credentials = self.request_credentials(&rows).await?;
         Ok(rows
             .into_iter()
             .map(|row| ApprovalRequestView {
                 requester: row.requested_by.and_then(|id| people.get(&id).cloned()),
                 decided_by: row.decided_by.and_then(|id| people.get(&id).cloned()),
+                credential: credentials.get(&row.id).copied().unwrap_or_default(),
                 request: row,
             })
             .collect())

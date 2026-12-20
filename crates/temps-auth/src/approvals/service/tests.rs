@@ -71,6 +71,7 @@ fn request_row(
         request_body_encrypted: encryption()
             .encrypt(STORED_BODY)
             .expect("test body encrypts"),
+        precondition: None,
         decided_by: None,
         decision_note: None,
         result_status: None,
@@ -79,6 +80,66 @@ fn request_row(
         created_at: now - Duration::minutes(5),
         decided_at: None,
         finished_at: None,
+    }
+}
+
+/// A request asked with a credential rather than a session.
+fn asked_with(
+    kind: ChangeRequesterKind,
+    requested_by: Option<i32>,
+    credential_id: i32,
+) -> approval_requests::Model {
+    let mut row = request_row(41, requested_by, ApprovalStatus::Pending);
+    row.requester_kind = kind.as_str().to_string();
+    row.requester_credential_id = Some(credential_id);
+    row
+}
+
+fn deployment_token(
+    id: i32,
+    created_by: Option<i32>,
+    is_active: bool,
+) -> temps_entities::deployment_tokens::Model {
+    let now = Utc::now();
+    temps_entities::deployment_tokens::Model {
+        id,
+        project_id: 5,
+        environment_id: None,
+        deployment_id: None,
+        name: "pipeline".to_string(),
+        token_hash: "hash".to_string(),
+        token_prefix: "dt_abcde".to_string(),
+        encrypted_token: None,
+        permissions: None,
+        is_active,
+        expires_at: None,
+        last_used_at: None,
+        created_at: now,
+        updated_at: now,
+        created_by,
+        sandbox_id: None,
+    }
+}
+
+fn api_key(id: i32, user_id: i32, created_by: Option<i32>) -> temps_entities::api_keys::Model {
+    let now = Utc::now();
+    temps_entities::api_keys::Model {
+        id,
+        name: "automation".to_string(),
+        key_hash: "hash".to_string(),
+        key_prefix: "tk_abcde".to_string(),
+        user_id,
+        created_by_user_id: created_by,
+        role_type: "admin".to_string(),
+        permissions: None,
+        is_active: true,
+        expires_at: None,
+        last_used_at: None,
+        created_at: now,
+        updated_at: now,
+        service_id: None,
+        project_id: None,
+        environment_id: None,
     }
 }
 
@@ -151,6 +212,8 @@ struct Seen {
     content_type: Option<String>,
     acting_user: Option<i32>,
     approved: Option<(i32, String)>,
+    /// The state the approval was held against, as the replayed handler sees it.
+    precondition: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -189,6 +252,11 @@ fn recording_router(recorder: &Recorder, status: StatusCode, body: &'static str)
                     .extensions
                     .get::<ApprovedChange>()
                     .map(|approved| (approved.request_id(), approved.action().to_string())),
+                precondition: parts
+                    .extensions
+                    .get::<ApprovedChange>()
+                    .and_then(ApprovedChange::precondition)
+                    .map(str::to_string),
             });
             (status, body)
         }
@@ -257,6 +325,7 @@ fn new_request(body: &'static [u8]) -> NewChangeRequest {
             uri: "/api/projects".to_string(),
             body: Bytes::from_static(body),
         },
+        precondition: None,
     }
 }
 
@@ -444,11 +513,35 @@ async fn an_approval_runs_the_stored_request_unchanged_as_the_approver() {
             content_type: Some("application/json".to_string()),
             acting_user: Some(APPROVER),
             approved: Some((41, "create_project".to_string())),
+            precondition: None,
         }]
     );
     let log = statements(service, db);
     assert!(log.contains("executing"), "{log}");
     assert!(log.contains("executed"), "{log}");
+}
+
+#[tokio::test]
+async fn an_approval_hands_the_handler_the_state_the_request_was_held_against() {
+    // The replayed handler compares it with the target as it is now and
+    // refuses a change that would overwrite something done since.
+    let recorder = Recorder::default();
+    let mut held = pending(41);
+    held.precondition = Some("state-when-held".to_string());
+    let mut executed = held.clone();
+    executed.status = ApprovalStatus::Executed.as_str().to_string();
+    executed.decided_by = Some(APPROVER);
+    let db = eligible_approver(mock(), held)
+        .append_exec_results([updated(1), updated(1)])
+        .append_query_results([vec![executed]])
+        .append_query_results([vec![user(REQUESTER, false), user(APPROVER, true)]]);
+    let (service, _db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    service.approve(41, &approver()).await.expect("approved");
+
+    let seen = recorder.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].precondition.as_deref(), Some("state-when-held"));
 }
 
 #[tokio::test]
@@ -735,6 +828,8 @@ async fn a_request_from_a_credential_without_an_account_can_be_approved() {
     from_token.requester_credential_id = Some(9);
     let db = mock()
         .append_query_results([vec![from_token.clone()]])
+        // The token is still active, and someone else created it.
+        .append_query_results([vec![deployment_token(9, Some(REQUESTER), true)]])
         // No requester lookup: there is no account to look up.
         .append_query_results([vec![user(APPROVER, true)]])
         .append_query_results([vec![enrollment(APPROVER, 48)]])
@@ -742,7 +837,8 @@ async fn a_request_from_a_credential_without_an_account_can_be_approved() {
         .append_query_results([vec![verified_session()]])
         .append_exec_results([updated(1), updated(1)])
         .append_query_results([vec![from_token]])
-        .append_query_results([none::<users::Model>()]);
+        // Nobody to name; the token is read again for the view.
+        .append_query_results([vec![deployment_token(9, Some(REQUESTER), true)]]);
     let (service, _db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
 
     service.approve(41, &approver()).await.expect("approved");
@@ -765,6 +861,167 @@ async fn a_user_request_that_lost_its_account_cannot_be_approved() {
         ApprovalError::RequesterGone { request_id: 41 }
     ));
     assert_nothing_ran(&recorder, service, db);
+}
+
+#[tokio::test]
+async fn whoever_created_the_token_that_asked_cannot_approve_or_reject() {
+    // A token acts for the person who created it: letting them approve what
+    // it asked for would let one person do both halves.
+    let recorder = Recorder::default();
+    let db = mock()
+        .append_query_results([vec![asked_with(
+            ChangeRequesterKind::DeploymentToken,
+            None,
+            9,
+        )]])
+        .append_query_results([vec![deployment_token(9, Some(APPROVER), true)]]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service.approve(41, &approver()).await.expect_err("refused");
+
+    assert!(
+        matches!(
+            error,
+            ApprovalError::ApproverCreatedCredential {
+                request_id: 41,
+                user_id: APPROVER
+            }
+        ),
+        "{error:?}"
+    );
+    let log = statements(service, db);
+    assert!(log.contains(r#"FROM "deployment_tokens""#), "{log}");
+    assert!(!log.contains("UPDATE"), "{log}");
+    assert!(recorder.seen().is_empty());
+
+    let db = mock()
+        .append_query_results([vec![asked_with(
+            ChangeRequesterKind::DeploymentToken,
+            None,
+            9,
+        )]])
+        .append_query_results([vec![deployment_token(9, Some(APPROVER), true)]]);
+    let (service, db) = service_with(db, None);
+
+    let error = service
+        .reject(41, &approver(), None)
+        .await
+        .expect_err("refused");
+
+    assert!(matches!(
+        error,
+        ApprovalError::ApproverCreatedCredential {
+            request_id: 41,
+            user_id: APPROVER
+        }
+    ));
+    assert!(!statements(service, db).contains("UPDATE"));
+}
+
+#[tokio::test]
+async fn whoever_issued_the_api_key_that_asked_cannot_approve() {
+    // The key belongs to the requester, but the approver issued it for them.
+    let recorder = Recorder::default();
+    let db = mock()
+        .append_query_results([vec![asked_with(
+            ChangeRequesterKind::ApiKey,
+            Some(REQUESTER),
+            5,
+        )]])
+        .append_query_results([vec![api_key(5, REQUESTER, Some(APPROVER))]]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service.approve(41, &approver()).await.expect_err("refused");
+
+    assert!(
+        matches!(
+            error,
+            ApprovalError::ApproverCreatedCredential {
+                request_id: 41,
+                user_id: APPROVER
+            }
+        ),
+        "{error:?}"
+    );
+    assert_nothing_ran(&recorder, service, db);
+}
+
+#[tokio::test]
+async fn a_request_from_a_revoked_expired_or_deleted_credential_cannot_be_approved() {
+    // Revoking the credential withdraws what it asked for.
+    fn deactivated_token(db: MockDatabase) -> MockDatabase {
+        db.append_query_results([vec![deployment_token(9, Some(REQUESTER), false)]])
+    }
+    fn expired_token(db: MockDatabase) -> MockDatabase {
+        let mut expired = deployment_token(9, Some(REQUESTER), true);
+        expired.expires_at = Some(Utc::now() - Duration::minutes(1));
+        db.append_query_results([vec![expired]])
+    }
+    fn deleted_token(db: MockDatabase) -> MockDatabase {
+        db.append_query_results([none::<temps_entities::deployment_tokens::Model>()])
+    }
+    fn deactivated_key(db: MockDatabase) -> MockDatabase {
+        let mut key = api_key(5, REQUESTER, None);
+        key.is_active = false;
+        db.append_query_results([vec![key]])
+    }
+    let token_request = || asked_with(ChangeRequesterKind::DeploymentToken, None, 9);
+    let key_request = || asked_with(ChangeRequesterKind::ApiKey, Some(REQUESTER), 5);
+    type WithCredential = fn(MockDatabase) -> MockDatabase;
+    let cases: [(&str, approval_requests::Model, WithCredential); 4] = [
+        ("a deactivated token", token_request(), deactivated_token),
+        ("an expired token", token_request(), expired_token),
+        ("a deleted token", token_request(), deleted_token),
+        ("a deactivated API key", key_request(), deactivated_key),
+    ];
+    for (what, row, credential) in cases {
+        let recorder = Recorder::default();
+        let db = credential(mock().append_query_results([vec![row]]));
+        let (service, db) =
+            service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+        let error = service.approve(41, &approver()).await.expect_err(what);
+
+        assert!(
+            matches!(error, ApprovalError::RequesterGone { request_id: 41 }),
+            "{what}: {error:?}"
+        );
+        assert_nothing_ran(&recorder, service, db);
+    }
+}
+
+#[test]
+fn whoever_stands_behind_a_request_is_not_offered_to_decide_it() {
+    let viewer = ApprovalViewer {
+        user_id: Some(APPROVER),
+        can_decide: true,
+    };
+    let view = |requested_by: Option<i32>, credential: RequestCredential| ApprovalRequestView {
+        request: request_row(41, requested_by, ApprovalStatus::Pending),
+        requester: None,
+        decided_by: None,
+        credential,
+    };
+    let offered = |view: ApprovalRequestView| {
+        crate::approvals::types::ApprovalRequestResponse::new(view, viewer).can_decide
+    };
+
+    assert!(offered(view(Some(REQUESTER), RequestCredential::default())));
+    assert!(!offered(view(Some(APPROVER), RequestCredential::default())));
+    assert!(!offered(view(
+        None,
+        RequestCredential {
+            created_by: Some(APPROVER),
+            revoked: false,
+        }
+    )));
+    assert!(!offered(view(
+        None,
+        RequestCredential {
+            created_by: Some(REQUESTER),
+            revoked: true,
+        }
+    )));
 }
 
 #[tokio::test]

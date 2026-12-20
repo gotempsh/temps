@@ -64,10 +64,16 @@ pub enum ApprovalError {
     MissingPermission { request_id: i32, permission: String },
 
     #[error(
-        "The account that asked for approval request {request_id} no longer exists, so the \
-         request cannot be approved"
+        "The account or credential that asked for approval request {request_id} no longer \
+         exists or was revoked, so the request cannot be approved"
     )]
     RequesterGone { request_id: i32 },
+
+    #[error(
+        "User {user_id} created the credential that asked for approval request {request_id}, \
+         so someone else must decide it"
+    )]
+    ApproverCreatedCredential { request_id: i32, user_id: i32 },
 
     #[error("Only the account that asked for approval request {request_id} can cancel it")]
     NotRequester { request_id: i32 },

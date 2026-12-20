@@ -138,6 +138,19 @@ server-side request extension; a client cannot supply it.
 Nothing the requester sends after the request was held changes what runs. A
 later, different request is a new pending request with its own decision.
 
+Some held requests write a whole record rather than one field: a project
+update, an environment's settings, the approval settings. Replayed over a
+record someone changed while the request waited, such a request would
+quietly undo that change. Those gates store a **precondition** with the
+request: a SHA-256 fingerprint of the fields the request writes, as they
+were when it was held (bookkeeping such as `updated_at` or the last
+deployment time is left out). The replayed request carries the fingerprint
+in its `ApprovedChange` marker, and the gate compares it with the record as
+it is now. A mismatch answers `409 APPROVED_CHANGE_STALE`, the marker is not
+claimed and nothing is written; the requester asks again against the current
+state. Requests that create something, or that carry their whole subject
+(a Compose policy, a deployment), store no precondition.
+
 ### D6. Who can approve
 
 All of these hold at the moment of approval, checked against the database
@@ -145,7 +158,10 @@ and not against the session's cached copy:
 
 1. The approver is signed in with a browser session. API keys, CLI tokens and
    deployment tokens can request; they can never approve or reject.
-2. The approver is not the requester.
+2. The approver is not the requester, and did not create the credential that
+   asked: a deployment token records who created it, and an API key issued
+   for another user records who issued it. That person stands behind the
+   request as much as its owner does.
 3. The approver holds `approvals:write` and the permission the action itself
    needs.
 4. The approver has a Temps-local second factor, enrolled longer ago than
@@ -154,7 +170,9 @@ and not against the session's cached copy:
    An account whose enrolment time is unknown cannot approve.
 5. The approver's session passed step-up recently; otherwise the answer is
    the usual `428 STEP_UP_REQUIRED`.
-6. The requester's account still exists.
+6. The requester's account still exists, and the credential that asked is
+   still active and unexpired. Revoking a credential withdraws what it asked
+   for.
 
 A requester can cancel their own request. Rejecting needs the same session
 and separation as approving, without the second-factor age.
@@ -164,8 +182,9 @@ and separation as approving, without the second-factor age.
 administrator's.
 
 A request made by a deployment token, or by an unattended caller, has no
-account behind it. Rule 2 cannot bind a person to such a request; the
-approver is shown the kind of credential that asked.
+account behind it. Rule 2 binds the token's creator instead; an unattended
+caller binds nobody, and the approver is shown the kind of credential that
+asked. The list offers a decision only to someone these rules allow.
 
 ### D7. A held request answers `403`, and a path that cannot hold one refuses
 
@@ -235,7 +254,10 @@ Held and replayed, because each is a small JSON request or has no body:
 
 Refused, because an upload streams up to hundreds of megabytes that the
 record does not keep: `.../deploy/source` and `.../deploy/image-upload` to a
-protected environment, with a pointer to the request that can be held. The
+protected environment, with a pointer to the request that can be held. So is
+`.../deploy/image` with `claim_local`: only the plugin's own verified call
+may claim an image from the host's daemon, and a replay by the approver is
+not that call. The
 source-drop service, which deploys an AI application workspace or a
 sandbox's files, refuses a protected environment itself while approvals are
 on, so a path written later cannot go round the gate either.
@@ -289,7 +311,9 @@ asks through `ApprovalGate::require`.
 - The approver's permissions are the ones that count when the change runs,
   so a requester cannot use an approval to do what neither could do alone.
 - A change approved late runs against the present state. It can fail; it
-  cannot apply a stale read.
+  cannot apply a stale read, and a request that writes a whole record is
+  refused with `409 APPROVED_CHANGE_STALE` when that record changed while it
+  waited.
 
 ## Not decided here
 

@@ -1421,6 +1421,11 @@ pub async fn deploy_from_image(
     let environment = load_deployment_environment(&state, project_id, environment_id).await?;
 
     // ADR-136: held for a second person when the environment is protected.
+    // A local claim is refused instead: only the plugin's own call may make it.
+    if req.claim_local {
+        let claim = Upload::LocalImageClaim;
+        protected_environment::refuse_upload(&state, &auth, &environment, claim).await?;
+    }
     let gate = protected_environment::call(&state, &auth, &metadata, approved.as_deref());
     let details = protected_environment::image_details(&req);
     gate.deploy(&environment, details, held).await?;

@@ -41,6 +41,21 @@ pub struct ReplayableRequest {
     pub body: Bytes,
 }
 
+/// A fingerprint of `state` for [`NewChangeRequest::precondition`]: the
+/// SHA-256 of its JSON. Equal states give equal fingerprints; it reveals
+/// nothing of the values.
+pub fn state_fingerprint(state: &impl serde::Serialize) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    match serde_json::to_vec(state) {
+        Ok(json) => hasher.update(&json),
+        // Plain records always serialize; should one not, it compares by
+        // the error, which is the same for the same shape every time.
+        Err(error) => hasher.update(format!("unserializable: {error}").as_bytes()),
+    }
+    hex::encode(hasher.finalize())
+}
+
 /// One line of what a change will do, shown to the approver. Never a secret:
 /// the handler writes names and counts, not values.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +152,12 @@ pub struct NewChangeRequest {
     pub summary: String,
     pub details: Vec<ApprovalDetail>,
     pub request: ReplayableRequest,
+    /// A fingerprint of the target's state the request was made against,
+    /// when its body overwrites more than the change being approved (a
+    /// settings form sends every field). The approved request is refused if
+    /// the target no longer matches, so an approval never writes back a
+    /// stale snapshot over changes made while it waited.
+    pub precondition: Option<String>,
 }
 
 /// Receipt for a recorded request, returned to the requester.
@@ -215,6 +236,7 @@ impl ChangeApprovals for NoChangeApprovals {
 pub struct ApprovedChange {
     request_id: i32,
     action: String,
+    precondition: Option<String>,
     claimed: Arc<AtomicBool>,
 }
 
@@ -223,8 +245,20 @@ impl ApprovedChange {
         Self {
             request_id,
             action: action.into(),
+            precondition: None,
             claimed: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// The [`NewChangeRequest::precondition`] the request was recorded with.
+    pub fn with_precondition(mut self, precondition: Option<String>) -> Self {
+        self.precondition = precondition;
+        self
+    }
+
+    /// The fingerprint of the target's state when the request was held.
+    pub fn precondition(&self) -> Option<&str> {
+        self.precondition.as_deref()
     }
 
     pub fn request_id(&self) -> i32 {
@@ -255,6 +289,26 @@ impl ApprovedChange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_state_fingerprint_changes_with_any_value_and_only_then() {
+        let held = state_fingerprint(&(Some("main"), true, 3));
+        assert_eq!(held, state_fingerprint(&(Some("main"), true, 3)));
+        assert_ne!(held, state_fingerprint(&(Some("main"), false, 3)));
+        assert_ne!(held, state_fingerprint(&(Some("release"), true, 3)));
+        assert_ne!(held, state_fingerprint(&(None::<&str>, true, 3)));
+        // A digest, not the values.
+        assert_eq!(held.len(), 64);
+        assert!(!held.contains("main"));
+    }
+
+    #[test]
+    fn an_approved_change_carries_the_state_it_was_held_against() {
+        let approved = ApprovedChange::new(4, "create_project");
+        assert_eq!(approved.precondition(), None);
+        let approved = approved.with_precondition(Some("abc".to_string()));
+        assert_eq!(approved.precondition(), Some("abc"));
+    }
 
     #[test]
     fn an_approval_opens_its_own_action_once() {

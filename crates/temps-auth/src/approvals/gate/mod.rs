@@ -47,6 +47,9 @@ pub struct ApprovalSubmission {
     pub details: Vec<ApprovalDetail>,
     /// The request as it arrived, to run again on approval.
     pub request: ReplayableRequest,
+    /// See [`NewChangeRequest::precondition`]: a fingerprint of the state the
+    /// body overwrites, compared again when the approved request runs.
+    pub precondition: Option<String>,
 }
 
 /// The authorizer and the place approval requests are recorded, as one
@@ -102,6 +105,15 @@ impl ApprovalGate {
     {
         let action_name = action.as_str();
         if let Some(approved) = approved {
+            if approved.action() == action_name {
+                if let Some(held) = approved.precondition() {
+                    // Rebuilt only to read the target's state now.
+                    let now = submission().precondition;
+                    if now.as_deref() != Some(held) {
+                        return Err(stale_approved_change(approved, action_name));
+                    }
+                }
+            }
             return if approved.claim(action_name) {
                 Ok(())
             } else {
@@ -155,6 +167,7 @@ impl ApprovalGate {
                         summary: submission.summary,
                         details: submission.details,
                         request: submission.request,
+                        precondition: submission.precondition,
                     })
                     .await
                     .map_err(change_approval_problem)?;
@@ -241,6 +254,27 @@ pub fn approval_required_problem(ticket: &ChangeRequestTicket) -> Problem {
                 .expires_at
                 .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         )
+        .build()
+}
+
+/// The target changed after the request was held: running the approved body
+/// now would write back what it held over what changed since.
+fn stale_approved_change(approved: &ApprovedChange, action: &str) -> Problem {
+    tracing::warn!(
+        request_id = approved.request_id(),
+        action,
+        "An approved change was refused: its target changed after it was held"
+    );
+    temps_core::error_builder::conflict()
+        .title("Approved Change Is Out Of Date")
+        .detail(format!(
+            "Approval request {} was held against a state of its target that has changed \
+             since; nothing was applied. Make the change again so it can be approved as it \
+             stands now",
+            approved.request_id()
+        ))
+        .value("error_code", "APPROVED_CHANGE_STALE")
+        .value("action", action)
         .build()
 }
 

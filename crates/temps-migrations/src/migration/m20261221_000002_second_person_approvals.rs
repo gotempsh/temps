@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS approval_requests (
     request_uri text NOT NULL,
     request_digest text NOT NULL,
     request_body_encrypted text NOT NULL,
+    precondition text,
     decided_by integer REFERENCES users(id) ON DELETE SET NULL,
     decision_note text,
     result_status integer,

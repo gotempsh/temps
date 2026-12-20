@@ -15090,6 +15090,14 @@ INSERT INTO users(id,name,email,mfa_enabled,updated_at)
         .execute_unprepared("UPDATE approval_settings SET request_ttl_hours = 0")
         .await
         .is_err());
+    // A request held against a record keeps that record's fingerprint.
+    db.execute_unprepared(
+        "INSERT INTO approval_requests (action, requester_kind, required_permission, \
+         summary, request_method, request_uri, request_digest, request_body_encrypted, \
+         precondition, expires_at) VALUES ('change_project_source', 'api_key', \
+         'projects:write', 's', 'PUT', '/api/projects/1', 'd', 'b', 'fingerprint', now())",
+    )
+    .await?;
     assert!(
         db.execute_unprepared(
             "INSERT INTO approval_requests (action, status, requester_kind, required_permission, \

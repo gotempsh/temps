@@ -78,6 +78,9 @@ pub(super) async fn compose_security_policy(
                             disabled.join(", ")
                         },
                     )],
+                    // The policy body replaces the whole policy; there is
+                    // nothing else on the row for it to undo.
+                    precondition: None,
                     request: call.held,
                 }
             },
@@ -155,6 +158,9 @@ pub(super) async fn create_project(
                     required_permission: Permission::ProjectsCreate,
                     summary: format!("Creating project '{}'", project.name),
                     details,
+                    // A creation overwrites nothing that could change while
+                    // it waits.
+                    precondition: None,
                     request: call.held,
                 }
             },
@@ -202,6 +208,7 @@ pub(super) async fn create_project_from_template(
                         request.project_name, request.template_slug
                     ),
                     details,
+                    precondition: None,
                     request: call.held,
                 }
             },
@@ -268,14 +275,18 @@ pub(super) async fn change_project_source<L, Fut, W>(
 ) -> Result<(), Problem>
 where
     L: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<(String, ProjectSource), Problem>>,
+    Fut: std::future::Future<Output = Result<CurrentProject, Problem>>,
     W: FnOnce(&ProjectSource) -> ProjectSource,
 {
     let action = SensitiveAction::ChangeProjectSource { project_id };
     if call.approved.is_none() && call.gate.allows(call.auth, &action).await {
         return Ok(());
     }
-    let (project_name, current) = load_current().await?;
+    let CurrentProject {
+        name: project_name,
+        source: current,
+        state,
+    } = load_current().await?;
     let wanted = wanted(&current);
     if call.approved.is_none() && wanted == current {
         return Ok(());
@@ -309,6 +320,10 @@ where
                         ),
                     ),
                 ],
+                // These requests write every setting they carry, so an
+                // approval only stands for the project as it was when the
+                // request was held.
+                precondition: Some(state),
                 request: call.held,
             }
         })
@@ -363,6 +378,8 @@ pub(super) async fn deploy_to_protected_environment(
                         environment.name
                     ),
                     details,
+                    // A deployment overwrites no settings.
+                    precondition: None,
                     request: call.held,
                 }
             },
@@ -370,14 +387,52 @@ pub(super) async fn deploy_to_protected_environment(
         .await
 }
 
-/// The project's name and source, for [`change_project_source`].
+/// A project as [`change_project_source`] sees it.
+#[derive(Debug, Clone)]
+pub(super) struct CurrentProject {
+    pub name: String,
+    pub source: ProjectSource,
+    /// [`project_state`] of the project when it was read.
+    pub state: String,
+}
+
+/// Fingerprint of a project's settings: what the source-changing requests
+/// write. Bookkeeping that moves on its own (when it was last updated or
+/// deployed, the webhook Temps registered, the provider type resolved from
+/// the connection) is left out, so a deploy does not make an approval stale.
+pub(super) fn project_state(project: &crate::services::types::Project) -> String {
+    match serde_json::to_value(project) {
+        Ok(settings) => settings_state(settings),
+        Err(_) => temps_core::state_fingerprint(project),
+    }
+}
+
+fn settings_state(mut settings: serde_json::Value) -> String {
+    if let Some(fields) = settings.as_object_mut() {
+        for volatile in [
+            "updated_at",
+            "last_deployment",
+            "gitlab_webhook_id",
+            "github_webhook_id",
+            "git_provider_type",
+        ] {
+            fields.remove(volatile);
+        }
+    }
+    temps_core::state_fingerprint(&settings)
+}
+
+/// The project's name, source and settings, for [`change_project_source`].
 pub(super) async fn current_source(
     projects: &crate::services::ProjectService,
     project_id: i32,
-) -> Result<(String, ProjectSource), Problem> {
+) -> Result<CurrentProject, Problem> {
     let project = projects.get_project(project_id).await?;
-    let source = ProjectSource::of(&project);
-    Ok((project.name, source))
+    Ok(CurrentProject {
+        source: ProjectSource::of(&project),
+        state: project_state(&project),
+        name: project.name,
+    })
 }
 
 #[cfg(test)]

@@ -22,6 +22,25 @@ pub(super) struct BranchChange<'a> {
     pub metadata: &'a RequestMetadata,
     pub approved: Option<&'a ApprovedChange>,
     pub held: ReplayableRequest,
+    /// [`settings_fingerprint`] of the environment as it is now. The console
+    /// saves every setting at once, so an approved save is refused when any
+    /// of them changed while it waited, instead of writing the old values
+    /// back.
+    pub precondition: String,
+}
+
+/// What a settings save overwrites, as it is now: the columns
+/// `update_environment_settings` writes. Not the deployment or activity
+/// columns, which change on their own.
+pub(super) fn settings_fingerprint(environment: &temps_entities::environments::Model) -> String {
+    temps_core::state_fingerprint(&(
+        &environment.branch,
+        &environment.deployment_config,
+        environment.protected,
+        environment.attack_mode,
+        &environment.shield_mode,
+        environment.force_https,
+    ))
 }
 
 fn describe(branch: &Option<String>) -> String {
@@ -44,18 +63,18 @@ pub(super) struct BranchTarget<'a> {
 /// `wanted` is the request's `branch`: absent when the request leaves the
 /// branch alone, `Some(None)` when it clears the environment's own branch.
 /// A request that names the branch the environment already has changes
-/// nothing and is not asked about.
+/// nothing and is not asked about. A replayed approval always is, so it is
+/// used here or refused, never passed over.
 pub(super) async fn environment_branch(
     change: BranchChange<'_>,
     target: BranchTarget<'_>,
     wanted: Option<&Option<String>>,
 ) -> Result<(), Problem> {
-    let Some(wanted) = wanted else {
-        return Ok(());
-    };
-    if change.approved.is_none() && wanted == target.current {
+    let changes = wanted.is_some_and(|wanted| wanted != target.current);
+    if !changes && change.approved.is_none() {
         return Ok(());
     }
+    let wanted = wanted.unwrap_or(target.current);
     change
         .gate
         .require(
@@ -78,6 +97,7 @@ pub(super) async fn environment_branch(
                     format!("{} (now {})", describe(wanted), describe(target.current)),
                 )],
                 request: change.held,
+                precondition: Some(change.precondition),
             },
         )
         .await
@@ -122,6 +142,7 @@ pub(super) async fn environment_protection(
                 ),
                 details: protection_details(target.current_branch, branch),
                 request: change.held,
+                precondition: Some(change.precondition),
             },
         )
         .await
@@ -157,24 +178,11 @@ pub(super) struct ProtectionTarget<'a> {
 
 /// Which gate a settings save goes through. One request is one approval: a
 /// save that removes the protection is held as that, whatever else it
-/// changes, and a replayed request goes back through the gate it was
-/// approved at.
-pub(super) fn removes_protection_gate(
-    approved: Option<&ApprovedChange>,
-    currently_protected: bool,
-    wanted: Option<bool>,
-) -> bool {
-    match approved {
-        Some(approved) => {
-            approved.action()
-                == SensitiveAction::UnprotectEnvironment {
-                    project_id: 0,
-                    environment_id: 0,
-                }
-                .as_str()
-        }
-        None => currently_protected && wanted == Some(false),
-    }
+/// changes. Decided by the environment as it is now, for a replayed request
+/// too: a save approved as a branch change that would now remove protection
+/// reaches the protection gate, where that approval does not open it.
+pub(super) fn removes_protection_gate(currently_protected: bool, wanted: Option<bool>) -> bool {
+    currently_protected && wanted == Some(false)
 }
 
 #[cfg(test)]
@@ -310,6 +318,7 @@ mod tests {
                 metadata: &metadata(),
                 approved: None,
                 held: held(),
+                precondition: "v1".to_string(),
             },
             target(&current.map(str::to_string)),
             wanted,
@@ -402,6 +411,7 @@ mod tests {
                 metadata: &metadata(),
                 approved: Some(&approved),
                 held: held(),
+                precondition: "v1".to_string(),
             },
             target(&Some("main".to_string())),
             Some(&Some("release".to_string())),
@@ -428,6 +438,7 @@ mod tests {
                 metadata: &metadata(),
                 approved: None,
                 held: held(),
+                precondition: "v1".to_string(),
             },
             ProtectionTarget {
                 project_id: 5,
@@ -519,16 +530,76 @@ mod tests {
     }
 
     #[test]
-    fn a_save_goes_through_the_gate_it_was_approved_at() {
-        let unprotect = ApprovedChange::new(1, "unprotect_environment");
-        let branch = ApprovedChange::new(2, "change_project_source");
-        // Approved: the action decides, whatever the environment says now.
-        assert!(removes_protection_gate(Some(&unprotect), false, None));
-        assert!(!removes_protection_gate(Some(&branch), true, Some(false)));
-        // Not approved: only a save that turns protection off.
-        assert!(removes_protection_gate(None, true, Some(false)));
-        assert!(!removes_protection_gate(None, false, Some(false)));
-        assert!(!removes_protection_gate(None, true, Some(true)));
-        assert!(!removes_protection_gate(None, true, None));
+    fn only_a_save_that_turns_protection_off_now_goes_through_the_protection_gate() {
+        assert!(removes_protection_gate(true, Some(false)));
+        assert!(!removes_protection_gate(false, Some(false)));
+        assert!(!removes_protection_gate(true, Some(true)));
+        assert!(!removes_protection_gate(true, None));
+    }
+
+    #[tokio::test]
+    async fn a_held_save_records_the_state_it_was_made_against() {
+        let (_, recorded) = ask(
+            SensitiveActionDecision::RequireApproval,
+            Some("main"),
+            Some(&Some("release".to_string())),
+        )
+        .await;
+        assert_eq!(recorded[0].precondition.as_deref(), Some("v1"));
+    }
+
+    async fn replay_branch(
+        approved: &ApprovedChange,
+        precondition: &str,
+        wanted: Option<&Option<String>>,
+    ) -> Result<(), Problem> {
+        let (gate, _) = gate(SensitiveActionDecision::RequireApproval);
+        environment_branch(
+            BranchChange {
+                gate: &gate,
+                auth: &auth(),
+                metadata: &metadata(),
+                approved: Some(approved),
+                held: held(),
+                precondition: precondition.to_string(),
+            },
+            target(&Some("main".to_string())),
+            wanted,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn an_approved_save_is_refused_when_the_environment_changed_while_it_waited() {
+        // Held against "v1"; someone turned protection on (or changed any
+        // other setting) since, so the environment reads "v2" now.
+        let approved = ApprovedChange::new(1, "change_project_source")
+            .with_precondition(Some("v1".to_string()));
+        let problem = replay_branch(&approved, "v2", Some(&Some("release".to_string())))
+            .await
+            .expect_err("stale");
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["error_code"], "APPROVED_CHANGE_STALE");
+        assert!(!approved.was_claimed());
+
+        // Unchanged since: it runs.
+        let approved = ApprovedChange::new(2, "change_project_source")
+            .with_precondition(Some("v1".to_string()));
+        replay_branch(&approved, "v1", Some(&Some("release".to_string())))
+            .await
+            .expect("current");
+        assert!(approved.was_claimed());
+    }
+
+    #[tokio::test]
+    async fn an_approval_for_another_gate_is_refused_not_passed_over() {
+        // Approved as removing protection, but the environment is no longer
+        // protected, so the save reaches the branch gate without a branch.
+        let approved = ApprovedChange::new(1, "unprotect_environment");
+        let problem = replay_branch(&approved, "v1", None)
+            .await
+            .expect_err("mismatch");
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["error_code"], "APPROVED_CHANGE_MISMATCH");
     }
 }

@@ -166,7 +166,8 @@ pub struct ApprovalRequestResponse {
     pub decided_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     /// Whether the caller may approve or reject it: it is pending, they hold
-    /// `approvals:write` and they did not ask for it. Approving also needs a
+    /// `approvals:write`, they did not ask for it nor create the credential
+    /// that did, and that credential was not revoked. Approving also needs a
     /// second factor, which is checked when they try.
     pub can_decide: bool,
     /// Whether the caller asked for it and can still withdraw it.
@@ -175,6 +176,9 @@ pub struct ApprovalRequestResponse {
 
 impl ApprovalRequestResponse {
     pub fn new(view: ApprovalRequestView, viewer: ApprovalViewer) -> Self {
+        // Asking, or creating the credential that asked, rules out deciding.
+        let stands_behind = viewer.user_id.is_some_and(|id| view.stands_behind(id));
+        let credential_revoked = view.credential.revoked;
         let row = view.request;
         let status = ApprovalRequestStatus::from_stored(&row.status, row.id);
         let pending = status == ApprovalRequestStatus::Pending && row.expires_at > Utc::now();
@@ -215,7 +219,7 @@ impl ApprovalRequestResponse {
             created_at: row.created_at,
             decided_at: row.decided_at,
             finished_at: row.finished_at,
-            can_decide: pending && viewer.can_decide && !is_requester,
+            can_decide: pending && viewer.can_decide && !stands_behind && !credential_revoked,
             can_cancel: pending && is_requester,
         }
     }
