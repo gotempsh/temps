@@ -81,9 +81,9 @@ function HostPolicyOnboarding({ instructions }: { instructions: string }) {
   return (
     <div className="space-y-2 text-sm">
       <p>
-        No machine's host policy refuses anything, so nothing is refused beyond
-        permissions. To make a machine refuse terminal access and privileged
-        Compose services even to an administrator, create or edit{' '}
+        No host policy refuses anything on any machine, so nothing is refused
+        beyond permissions. To make a machine refuse terminal access and
+        privileged Compose services even to an administrator, create or edit{' '}
         <span className="font-mono">/etc/temps/host-policy.toml</span> there:
       </p>
       <pre className="whitespace-pre-wrap rounded border bg-muted/40 p-2 font-mono text-xs [overflow-wrap:anywhere]">
