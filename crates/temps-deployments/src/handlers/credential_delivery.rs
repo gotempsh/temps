@@ -26,6 +26,7 @@ use temps_entities::environment_credential_delivery::EnvironmentCredentialDelive
 use utoipa::{OpenApi, ToSchema};
 
 use crate::handlers::audit::EnvironmentCredentialDeliveryChangedAudit;
+use crate::handlers::lifecycle_task::run_to_completion;
 use crate::services::credential_delivery::{
     CredentialDeliveryError, CredentialDeliveryStatus, CredentialDeliveryUnsupported,
     EnvironmentCredentialDeliveryService,
@@ -180,31 +181,42 @@ pub async fn set_environment_credential_delivery(
         state.project_access_checker
     );
     project_scope_guard!(auth, project_id);
-    let (previous, status) = state
-        .service
-        .set_mode(project_id, environment_id, body.mode)
-        .await?;
 
+    // The change and its audit entry run on their own task: a client that
+    // disconnects after the mode is stored must not leave it unaudited.
     let user_id = auth.user_id();
-    let event = EnvironmentCredentialDeliveryChangedAudit {
-        context: temps_core::AuditContext {
-            user_id,
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
+    let status = run_to_completion(
+        format!(
+            "credential delivery change of environment {environment_id} in project {project_id}"
+        ),
+        async move {
+            let (previous, status) = state
+                .service
+                .set_mode(project_id, environment_id, body.mode)
+                .await?;
+            let event = EnvironmentCredentialDeliveryChangedAudit {
+                context: temps_core::AuditContext {
+                    user_id,
+                    ip_address: Some(metadata.ip_address.clone()),
+                    user_agent: metadata.user_agent.clone(),
+                },
+                project_id,
+                environment_id,
+                previous_mode: previous.as_str().to_string(),
+                mode: status.mode.as_str().to_string(),
+            };
+            if let Err(e) = state.audit_service.create_audit_log(&event).await {
+                tracing::error!(
+                    user_id,
+                    project_id,
+                    environment_id,
+                    "environment credential delivery: failed to write audit log: {e}"
+                );
+            }
+            Ok(status)
         },
-        project_id,
-        environment_id,
-        previous_mode: previous.as_str().to_string(),
-        mode: status.mode.as_str().to_string(),
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&event).await {
-        tracing::error!(
-            user_id,
-            project_id,
-            environment_id,
-            "environment credential delivery: failed to write audit log: {e}"
-        );
-    }
+    )
+    .await?;
     Ok(Json(status))
 }
 
@@ -322,6 +334,66 @@ mod tests {
 
     fn uri(project: i32, environment: i32) -> String {
         format!("/projects/{project}/environments/{environment}/credential-delivery")
+    }
+
+    /// Records an entry only once released, so a test can drop the request
+    /// while the audit write is still pending.
+    struct GatedAudit {
+        release: tokio::sync::Semaphore,
+        entries: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl temps_core::AuditLogger for GatedAudit {
+        async fn create_audit_log(
+            &self,
+            operation: &dyn temps_core::audit::AuditOperation,
+        ) -> temps_core::AuditResult<()> {
+            let entry = operation.operation_type();
+            let _permit = self.release.acquire().await;
+            self.entries.lock().unwrap().push(entry);
+            Ok(())
+        }
+    }
+
+    /// A client that disconnects after the mode is stored, while its audit
+    /// entry is being written, does not leave the change unaudited.
+    #[tokio::test]
+    async fn a_change_is_audited_even_when_the_client_leaves_first() {
+        let Some(f) = fixture().await else { return };
+        let audit = Arc::new(GatedAudit {
+            release: tokio::sync::Semaphore::new(0),
+            entries: Mutex::new(Vec::new()),
+        });
+        let app = routes().with_state(Arc::new(CredentialDeliveryAppState {
+            service: Arc::new(EnvironmentCredentialDeliveryService::new(
+                f.db.connection_arc(),
+            )),
+            audit_service: audit.clone(),
+            project_access_checker: None,
+        }));
+        let user = AuthContext::new_session(member(), Role::User);
+        let uri = uri(PROJECT, PRODUCTION);
+        let request = send(app, "PUT", &uri, Some(r#"{"mode":"file"}"#), Some(user));
+        // The client gives up while the audit write is held.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), request)
+                .await
+                .is_err(),
+            "the audit write is still held"
+        );
+        audit.release.add_permits(1);
+        for _ in 0..200 {
+            if !audit.entries.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *audit.entries.lock().unwrap(),
+            vec!["ENVIRONMENT_CREDENTIAL_DELIVERY_CHANGED".to_string()],
+            "the change was cut short with its request"
+        );
     }
 
     #[tokio::test]

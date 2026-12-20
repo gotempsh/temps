@@ -8,8 +8,8 @@ use axum::http::StatusCode;
 use temps_core::problemdetails::{self, Problem};
 use tracing::{error, warn};
 
-/// Run a container stop, pause, restart or teardown on its own task, and wait
-/// for it.
+/// Run a container stop, pause, restart or teardown, or any write that is
+/// followed by its audit entry, on its own task, and wait for it.
 ///
 /// These wait out the environment's stop timeout, which can be up to an hour.
 /// Axum drops a handler's future when the client disconnects (a proxy or CLI
@@ -17,9 +17,10 @@ use tracing::{error, warn};
 /// but still recorded as running, and no audit entry. On its own task the
 /// operation always runs to the end; dropping the `JoinHandle` detaches it
 /// rather than cancelling it.
-pub(crate) async fn run_to_completion<F>(operation: String, work: F) -> Result<(), Problem>
+pub(crate) async fn run_to_completion<F, T>(operation: String, work: F) -> Result<T, Problem>
 where
-    F: std::future::Future<Output = Result<(), Problem>> + Send + 'static,
+    F: std::future::Future<Output = Result<T, Problem>> + Send + 'static,
+    T: Send + 'static,
 {
     // Logged inside the task: once the client is gone, nobody else sees why
     // the operation failed.
@@ -36,7 +37,7 @@ where
                 operation = task_operation,
                 status = problem.status_code.as_u16(),
                 detail,
-                "Container lifecycle operation failed"
+                "Operation run to completion failed"
             );
         }
         result
@@ -44,7 +45,7 @@ where
     match task.await {
         Ok(result) => result,
         Err(join_error) => {
-            error!(operation, %join_error, "Container lifecycle task did not complete");
+            error!(operation, %join_error, "Operation run to completion did not complete");
             Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Operation Did Not Complete")
                 .with_detail(format!(
@@ -93,7 +94,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failure_reaches_the_caller_unchanged() {
-        let result = run_to_completion("pause of deployment 7".to_string(), async {
+        let result = run_to_completion::<_, ()>("pause of deployment 7".to_string(), async {
             Err(problemdetails::new(StatusCode::CONFLICT).with_title("Conflict"))
         })
         .await;
@@ -107,7 +108,7 @@ mod tests {
     /// not swallowed or turned into a success.
     #[tokio::test]
     async fn a_panicking_task_is_a_500_naming_the_operation() {
-        let result = run_to_completion("teardown of deployment 7".to_string(), async {
+        let result = run_to_completion::<_, ()>("teardown of deployment 7".to_string(), async {
             panic!("boom");
         })
         .await;
