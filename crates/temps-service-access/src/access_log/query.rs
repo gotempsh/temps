@@ -84,6 +84,29 @@ pub struct VaultAccessEventList {
     pub page: u64,
     pub page_size: u64,
     pub total: u64,
+    /// Whether the log records what this filter asks about, so an empty
+    /// list can be told apart from requests that are not recorded.
+    pub coverage: AccessLogCoverage,
+}
+
+/// What the access log records for a filter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AccessLogCoverage {
+    /// `false` when the filter names a sandbox whose requests are not
+    /// recorded (it runs on a worker node).
+    pub recorded: bool,
+    /// Why the requests are not recorded, when they are not.
+    pub reason: Option<String>,
+}
+
+/// Why a worker-hosted sandbox has no access log rows.
+pub const WORKER_SANDBOX_NOT_RECORDED: &str = "This sandbox runs on a worker node. Requests \
+    from sandboxes on worker nodes reach vault services but are not recorded in the access log \
+    yet; only sandboxes on the control plane are.";
+
+#[derive(FromQueryResult)]
+struct SandboxNode {
+    node_id: Option<i32>,
 }
 
 #[derive(FromQueryResult)]
@@ -221,11 +244,45 @@ impl AccessLogService {
         .into_iter()
         .map(VaultAccessEventResponse::from)
         .collect();
+        let coverage = match query.sandbox_id.as_deref() {
+            Some(public_id) => self.sandbox_coverage(public_id).await?,
+            None => AccessLogCoverage {
+                recorded: true,
+                reason: None,
+            },
+        };
         Ok(VaultAccessEventList {
             items,
             page,
             page_size,
             total,
+            coverage,
+        })
+    }
+
+    /// Requests of a sandbox on a worker node are not recorded yet (its
+    /// credential proxy runs there, and nothing ships its events here).
+    async fn sandbox_coverage(&self, public_id: &str) -> Result<AccessLogCoverage, AccessLogError> {
+        let node = SandboxNode::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT node_id FROM sandboxes WHERE public_id = $1",
+            [public_id.into()],
+        ))
+        .one(self.db.as_ref())
+        .await
+        .map_err(|source| AccessLogError::List {
+            filter: format!("sandbox {public_id} placement"),
+            source,
+        })?;
+        Ok(match node.and_then(|row| row.node_id) {
+            Some(_) => AccessLogCoverage {
+                recorded: false,
+                reason: Some(WORKER_SANDBOX_NOT_RECORDED.to_owned()),
+            },
+            None => AccessLogCoverage {
+                recorded: true,
+                reason: None,
+            },
         })
     }
 }

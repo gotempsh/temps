@@ -30,8 +30,8 @@ pub use event::{
     api_key_consumer_id, sandbox_consumer_id, AccessEvent, DETAIL_ALLOWLIST, DROPPED_ACTION,
 };
 pub use query::{
-    AccessLogService, VaultAccessEventList, VaultAccessEventQuery, VaultAccessEventResponse,
-    DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE,
+    AccessLogCoverage, AccessLogService, VaultAccessEventList, VaultAccessEventQuery,
+    VaultAccessEventResponse, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE,
 };
 pub use resolve::GRANT_CACHE_CAPACITY;
 pub use writer::{AccessLogRuntime, AccessLogShipper, DropCounter, CHANNEL_BATCHES};

@@ -1384,6 +1384,52 @@ async fn a_rule_marked_log_path_stores_only_its_literal_segments() {
     test.cleanup().await;
 }
 
+/// A sandbox on a worker node has no rows because nothing records them yet,
+/// and the list says so instead of reading as a sandbox that made no
+/// requests.
+#[tokio::test]
+async fn a_worker_sandbox_s_log_says_its_requests_are_not_recorded() {
+    let Some(mut test) = database().await else {
+        return;
+    };
+    let db = test.connection_arc();
+    seed(db.as_ref()).await;
+    db.execute_unprepared(
+        "INSERT INTO nodes (id, name, token_hash, address, private_address, role, status, \
+           labels, capacity, compute_cidr) VALUES (9702, 'log-worker', 'log-worker-hash', \
+           'http://127.0.0.1:9', '10.0.0.3', 'worker', 'active', '{}', '{}', '10.0.4.0/24'); \
+         UPDATE sandboxes SET node_id = 9702 WHERE id = 43",
+    )
+    .await
+    .unwrap();
+    let service = AccessLogService::new(db.clone());
+    let list = |sandbox: Option<&str>| {
+        service.list(VaultAccessEventQuery {
+            sandbox_id: sandbox.map(str::to_owned),
+            ..Default::default()
+        })
+    };
+
+    let worker = list(Some("sbx_other")).await.unwrap();
+    assert_eq!(worker.total, 0);
+    assert!(!worker.coverage.recorded);
+    assert!(
+        worker
+            .coverage
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("worker node")),
+        "{:?}",
+        worker.coverage
+    );
+    for recorded in [list(Some("sbx_log")).await, list(None).await] {
+        let recorded = recorded.unwrap();
+        assert!(recorded.coverage.recorded);
+        assert_eq!(recorded.coverage.reason, None);
+    }
+    test.cleanup().await;
+}
+
 #[tokio::test]
 async fn the_log_lists_newest_first_with_names_filters_and_pages() {
     let Some(mut test) = database().await else {
