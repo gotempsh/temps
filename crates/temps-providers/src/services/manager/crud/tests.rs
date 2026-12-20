@@ -4058,3 +4058,315 @@ async fn an_upgraded_container_that_keeps_running_is_not_reported_stopped() {
         "a failed inspection proves nothing"
     );
 }
+
+fn log_of(db: Arc<sea_orm::DatabaseConnection>) -> String {
+    format!(
+        "{:?}",
+        Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("the connection is still shared"))
+            .into_transaction_log()
+    )
+}
+
+fn fake_docker_manager(
+    db: Arc<sea_orm::DatabaseConnection>,
+    fake: &temps_docker_capture::FakeDocker,
+) -> ExternalServiceManager {
+    ExternalServiceManager::new(
+        db.clone(),
+        Arc::new(temps_core::EncryptionService::new_from_password(
+            "service-parameter-reveal-test",
+        )),
+        Arc::new(fake.docker()),
+        Arc::new(temps_dns::DnsRegistry::new(db)),
+    )
+}
+
+/// Review of #2555: a `PUT` that changed nothing still went through the
+/// apply, which stops the container and recreates it as one standalone
+/// server, a cluster included. Nothing differing from what is stored, the
+/// service is returned as it is: nothing is stopped, created or saved.
+#[tokio::test]
+async fn a_put_that_changes_nothing_returns_the_service_untouched() {
+    let fake = temps_docker_capture::FakeDocker::start()
+        .await
+        .expect("start the fake Docker API");
+    let mut cluster = encrypted_service_model(7, serde_json::json!({ "port": "5432" }));
+    cluster.topology = "cluster".to_string();
+    // Unchanged values sent back, as a read-modify-write client does.
+    let resent = HashMap::from([("port".to_string(), serde_json::json!(5432))]);
+    for (service, parameters) in [
+        (cluster.clone(), HashMap::new()),
+        (cluster.clone(), resent.clone()),
+        (
+            encrypted_service_model(7, serde_json::json!({ "port": "5432" })),
+            resent,
+        ),
+    ] {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(
+                    [Vec::<temps_entities::postgres_major_upgrades::Model>::new()],
+                )
+                .append_query_results([
+                    vec![service.clone()],
+                    Vec::new(),
+                    vec![service.clone()],
+                    vec![service.clone()],
+                ])
+                .append_query_results([Vec::<temps_entities::service_members::Model>::new()])
+                .append_query_results([vec![service.clone()]])
+                .into_connection(),
+        );
+        let manager = fake_docker_manager(db.clone(), &fake);
+        let info = manager
+            .update_service(
+                7,
+                UpdateExternalServiceRequest {
+                    name: None,
+                    parameters: parameters.clone(),
+                    docker_image: None,
+                },
+            )
+            .await
+            .expect("nothing to change is not an error");
+        assert_eq!(info.id, 7);
+        assert_eq!(info.topology, service.topology);
+        drop(manager);
+        let log = log_of(db);
+        assert!(
+            !log.contains("UPDATE"),
+            "nothing is saved for {parameters:?}: {log}"
+        );
+    }
+    assert!(
+        fake.calls().iter().all(|call| call.method == "GET"),
+        "nothing is stopped or created: {:?}",
+        fake.calls()
+    );
+}
+
+/// The apply recreates one standalone container: whatever calls it, a
+/// cluster is refused there, never recreated as an empty server beside its
+/// members (#2555 review).
+#[tokio::test]
+async fn the_apply_refuses_a_cluster_whoever_calls_it() {
+    let fake = temps_docker_capture::FakeDocker::start()
+        .await
+        .expect("start the fake Docker API");
+    let mut cluster = encrypted_service_model(7, serde_json::json!({ "port": "5432" }));
+    cluster.topology = "cluster".to_string();
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![cluster.clone()]])
+            .into_connection(),
+    );
+    let manager = fake_docker_manager(db.clone(), &fake);
+    let lock = manager.service_tls_locks.for_service(7).await;
+    let held = lock.lock().await;
+    let stored: HashMap<String, JsonValue> =
+        serde_json::from_value(serde_json::json!({ "port": "5432" })).unwrap();
+
+    let error = manager
+        .apply_saved_update(
+            7,
+            None,
+            &stored,
+            super::super::apply_rollback::OriginalSnapshot::Absent,
+            &held,
+        )
+        .await
+        .expect_err("a cluster never reaches the standalone apply");
+    match error {
+        ExternalServiceError::UpdateRefused { id, reason } => {
+            assert_eq!(id, 7);
+            assert!(reason.contains("cluster"), "{reason}");
+        }
+        other => panic!("expected UpdateRefused, got {other:?}"),
+    }
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+/// Review of #2555: the edit was classified from the merged parameters, so
+/// MinIO's own invalidation of its stored `server` kind with a new image
+/// read as a second edit, and an image-only `PUT` was refused. It is
+/// classified from what was submitted, runs as an upgrade, and the upgrade
+/// starts from the merged parameters: the stale `server` is not brought
+/// back, so the new image's own metadata decides the server it runs.
+#[tokio::test]
+async fn a_minio_image_only_put_runs_the_upgrade_without_the_stale_server_kind() {
+    const NEW_IMAGE: &str = "rustfs/rustfs:1.0.0-example";
+    let fake = temps_docker_capture::FakeDocker::start()
+        .await
+        .expect("start the fake Docker API");
+    // The new image says it is RustFS.
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        &format!("/images/{NEW_IMAGE}/json"),
+        200,
+        serde_json::json!({
+            "Id": "sha256:rustfs-example",
+            "Config": { "Env": ["RUSTFS_VOLUMES=/data"] },
+        }),
+    );
+    let mut service = encrypted_service_model(
+        7,
+        serde_json::json!({
+            "host": "localhost",
+            "port": "9000",
+            "docker_image": "minio/minio:RELEASE.2025-01-01T00-00-00Z",
+            "server": "minio",
+            "access_key": "AKIAEXAMPLE",
+            "secret_key": "s".repeat(40),
+        }),
+    );
+    service.name = "media".to_string();
+    service.service_type = "minio".to_string();
+    let no_upgrade = || Vec::<temps_entities::postgres_major_upgrades::Model>::new();
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([no_upgrade()])
+            .append_query_results([vec![service.clone()], Vec::new(), vec![service.clone()]])
+            .append_query_results([no_upgrade()])
+            .append_query_results([vec![service.clone()], Vec::new(), vec![service.clone()]])
+            .into_connection(),
+    );
+    let manager = fake_docker_manager(db.clone(), &fake);
+
+    let result = manager
+        .update_service(
+            7,
+            UpdateExternalServiceRequest {
+                name: None,
+                parameters: HashMap::new(),
+                docker_image: Some(NEW_IMAGE.to_string()),
+            },
+        )
+        .await;
+    // The fake daemon refuses to create the container; what matters is how
+    // far the upgrade got and what it asked for.
+    if let Err(ExternalServiceError::UpdateRefused { reason, .. }) = &result {
+        panic!("an image-only edit is not refused: {reason}");
+    }
+    let creates = fake.creates();
+    let env = creates
+        .last()
+        .map(|create| create.body["Env"].to_string())
+        .unwrap_or_else(|| panic!("the upgrade creates the container: {:?}", fake.calls()));
+    assert!(
+        env.contains("RUSTFS_ACCESS_KEY") && !env.contains("MINIO_ROOT_USER"),
+        "the new image runs as the server its metadata names, not the stale stored kind: {env}"
+    );
+}
+
+/// Review of #2555: a worker service is applied by stopping its container
+/// and asking its agent to create it again under the same name, which keeps
+/// the stopped container on its previous port, so a port edit there could
+/// never succeed and left the service stopped. It is refused before
+/// anything is saved or stopped.
+#[tokio::test]
+async fn a_worker_port_edit_is_refused_before_anything_is_saved_or_stopped() {
+    let mut worker = encrypted_service_model(7, serde_json::json!({ "port": "5432" }));
+    worker.node_id = Some(3);
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::postgres_major_upgrades::Model>::new()])
+            .append_query_results([vec![worker.clone()], Vec::new(), vec![worker.clone()]])
+            .into_connection(),
+    );
+    let manager = control_plane_manager_with_db(db.clone());
+
+    let error = manager
+        .update_service(
+            7,
+            UpdateExternalServiceRequest {
+                name: None,
+                parameters: HashMap::from([("port".to_string(), serde_json::json!("5433"))]),
+                docker_image: None,
+            },
+        )
+        .await
+        .expect_err("a worker port edit cannot be applied");
+    match error {
+        ExternalServiceError::UpdateRefused { id, reason } => {
+            assert_eq!(id, 7);
+            assert!(
+                reason.contains("worker node 3") && reason.contains("not supported yet"),
+                "{reason}"
+            );
+        }
+        other => panic!("expected UpdateRefused, got {other:?}"),
+    }
+    drop(manager);
+    let log = log_of(db);
+    assert!(!log.contains("UPDATE"), "nothing is saved: {log}");
+    assert!(
+        !log.contains("\"nodes\""),
+        "the worker's agent is never asked to stop anything: {log}"
+    );
+}
+
+/// Review of #2555: when the container an update replaces could not be read
+/// (an inspection error, a worker's status timing out), it was treated as
+/// absent: the update was saved, the container stopped, and a failure left
+/// nothing to roll back to. It is refused before anything is saved or
+/// stopped.
+#[tokio::test]
+async fn an_update_whose_original_cannot_be_read_saves_and_stops_nothing() {
+    let fake = temps_docker_capture::FakeDocker::start()
+        .await
+        .expect("start the fake Docker API");
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/containers/postgres-postgres-test/json",
+        500,
+        serde_json::json!({ "message": "daemon is busy" }),
+    );
+    let service = encrypted_service_model(
+        7,
+        serde_json::json!({ "port": "5432", "max_connections": "100" }),
+    );
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::postgres_major_upgrades::Model>::new()])
+            .append_query_results([vec![service.clone()], Vec::new(), vec![service.clone()]])
+            .into_connection(),
+    );
+    let manager = fake_docker_manager(db.clone(), &fake);
+
+    let error = manager
+        .update_service(
+            7,
+            UpdateExternalServiceRequest {
+                name: None,
+                parameters: HashMap::from([(
+                    "max_connections".to_string(),
+                    serde_json::json!("200"),
+                )]),
+                docker_image: None,
+            },
+        )
+        .await
+        .expect_err("the original cannot be read");
+    match error {
+        ExternalServiceError::UpdateRefused { id, reason } => {
+            assert_eq!(id, 7);
+            assert!(
+                reason.contains("daemon is busy")
+                    && reason.contains("Nothing was stopped or saved"),
+                "{reason}"
+            );
+        }
+        other => panic!("expected UpdateRefused, got {other:?}"),
+    }
+    drop(manager);
+    let log = log_of(db);
+    assert!(!log.contains("UPDATE"), "nothing is saved: {log}");
+    assert!(
+        fake.calls()
+            .iter()
+            .all(|call| !call.path.ends_with("/stop")),
+        "nothing is stopped: {:?}",
+        fake.calls()
+    );
+}

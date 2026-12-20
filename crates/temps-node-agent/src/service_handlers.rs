@@ -1985,8 +1985,7 @@ pub async fn runtime_env(
 
     // Service ports are published on this node's bind address only, so the
     // admin connection goes there, as the health probe's does.
-    let published_address =
-        service_connect_address(&state, service_port(&request.service_config.parameters)).await;
+    let reach = service_reach(&state, service_port(&request.service_config.parameters)).await;
 
     match state
         .service_runtime
@@ -1997,7 +1996,7 @@ pub async fn runtime_env(
             &request.project_slug,
             &request.environment_slug,
             docker,
-            published_address,
+            reach,
             postgres_login,
         )
         .await
@@ -2054,8 +2053,7 @@ pub async fn runtime_env_preview(
         )
         .into_response();
     };
-    let published_address =
-        service_connect_address(&state, service_port(&request.service_config.parameters)).await;
+    let reach = service_reach(&state, service_port(&request.service_config.parameters)).await;
     match state
         .service_runtime
         .preview_runtime_environment(
@@ -2065,7 +2063,7 @@ pub async fn runtime_env_preview(
             &request.project_slug,
             &request.environment_slug,
             docker,
-            published_address,
+            reach,
         )
         .await
     {
@@ -2124,6 +2122,8 @@ pub async fn revoke_s3_access(
         }
     };
 
+    // Reached like provisioning: this node's bind address, or its relay.
+    let reach = service_reach(&state, service_port(&request.service_config.parameters)).await;
     match state
         .service_runtime
         .revoke_runtime_environment(
@@ -2133,6 +2133,7 @@ pub async fn revoke_s3_access(
             &request.project_slug,
             &request.environment_slug,
             docker,
+            reach,
         )
         .await
     {
@@ -2194,12 +2195,11 @@ pub async fn health_probe(
     // This node publishes managed-service ports on its bind address only
     // (never on all interfaces), so the probe has to connect there rather than
     // to the loopback host the service was created with.
-    let published_address =
-        service_connect_address(&state, service_port(&request.service_config.parameters)).await;
+    let reach = service_reach(&state, service_port(&request.service_config.parameters)).await;
 
     match state
         .service_runtime
-        .probe_service_health(request.service_config, docker, published_address)
+        .probe_service_health(request.service_config, docker, reach)
         .await
     {
         Ok(result) => ok_response(RemoteHealthProbeResponse { result }).into_response(),
@@ -2244,32 +2244,55 @@ pub(crate) async fn service_connect_address(
     state: &AgentState,
     port: Option<u16>,
 ) -> Option<std::net::IpAddr> {
-    let published = published_probe_address(&state.host_bind_address());
-    relay_or_published(crate::mac_worker::loopback_relays(), published, port).await
+    service_reach(state, port).await.connect_address()
 }
 
+/// How an external-service operation on this node reaches the service's
+/// published `port`: the node's bind address, directly, or through the
+/// loopback relay a Mac worker puts in front of it. The endpoint check holds
+/// the container's binding to the bind address either way (the relay is
+/// this agent's own hop), while the client dials loopback through a relay
+/// (#2555 review).
+pub(crate) async fn service_reach(
+    state: &AgentState,
+    port: Option<u16>,
+) -> temps_service_protocol::PublishedReach {
+    let published = published_probe_address(&state.host_bind_address());
+    reach_for(crate::mac_worker::loopback_relays(), published, port).await
+}
+
+#[cfg(test)]
 async fn relay_or_published(
     relays: Option<&crate::mac_worker::LoopbackRelays>,
     published: Option<std::net::IpAddr>,
     port: Option<u16>,
 ) -> Option<std::net::IpAddr> {
+    reach_for(relays, published, port).await.connect_address()
+}
+
+async fn reach_for(
+    relays: Option<&crate::mac_worker::LoopbackRelays>,
+    published: Option<std::net::IpAddr>,
+    port: Option<u16>,
+) -> temps_service_protocol::PublishedReach {
+    use temps_service_protocol::PublishedReach;
     let (Some(relays), Some(address), Some(port)) = (relays, published, port) else {
-        return published;
+        return PublishedReach::direct(published);
     };
     if address.is_loopback() || address.is_unspecified() {
-        return published;
+        return PublishedReach::direct(published);
     }
     match relays
         .ensure(std::net::SocketAddr::new(address, port))
         .await
     {
-        Ok(()) => None,
+        Ok(()) => PublishedReach::relayed(address),
         Err(error) => {
             tracing::warn!(
                 %error,
                 "Connecting to the service's published address directly instead"
             );
-            published
+            PublishedReach::direct(published)
         }
     }
 }
@@ -3459,8 +3482,12 @@ mod health_probe_target_tests {
             .expect("an HTTP Docker client is built without connecting"),
         );
 
-        let result =
-            probe_service_health(config, docker, published_probe_address("10.42.0.22")).await;
+        let result = probe_service_health(
+            config,
+            docker,
+            temps_service_protocol::PublishedReach::direct(published_probe_address("10.42.0.22")),
+        )
+        .await;
 
         assert!(
             matches!(result, Err(ServiceHealthProbeError::Configuration(_))),
@@ -3503,6 +3530,11 @@ mod health_probe_target_tests {
             relay_or_published(Some(&relays), published, Some(port)).await,
             None
         );
+        // The endpoint check still holds the binding to the address the
+        // relay forwards to, while the client dials loopback.
+        let reach = super::reach_for(Some(&relays), published, Some(port)).await;
+        let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        assert_eq!(reach.reached_at(loopback), published.unwrap());
         // Without a relay registry (any other worker), or without a port to
         // relay, the published address is used as before.
         assert_eq!(

@@ -1020,6 +1020,20 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
         new_docker_image: String,
+        held: &TlsLockHeld<'_>,
+    ) -> Result<ExternalServiceInfo, ExternalServiceError> {
+        self.upgrade_service_from(service_id, new_docker_image, None, held)
+            .await
+    }
+
+    /// [`Self::upgrade_service_holding`] whose new configuration starts from
+    /// `edited` (an update's merged parameters) instead of the stored ones;
+    /// `None` starts from what is stored.
+    async fn upgrade_service_from(
+        &self,
+        service_id: i32,
+        new_docker_image: String,
+        edited: Option<HashMap<String, serde_json::Value>>,
         _held: &TlsLockHeld<'_>,
     ) -> Result<ExternalServiceInfo, ExternalServiceError> {
         info!(
@@ -1068,7 +1082,7 @@ impl ExternalServiceManager {
         };
 
         // Create new configuration with updated Docker image
-        let mut new_parameters = old_parameters.clone();
+        let mut new_parameters = edited.unwrap_or_else(|| old_parameters.clone());
         new_parameters.insert(
             "docker_image".to_string(),
             serde_json::Value::String(new_docker_image.clone()),
@@ -1465,8 +1479,14 @@ impl ExternalServiceManager {
                 reason,
             })?;
 
+        // What the caller asked to change: the submitted values that differ
+        // from what is stored. The edit is classified from these, never from
+        // the merged parameters, where an engine's own invalidation (MinIO
+        // drops the stored `server` kind with a new image) would read as a
+        // second edit (#2555 review).
+        let submitted_changes = submitted_changes(&update_params, &stored_params);
+
         // Merge the updates into the parameters read above
-        let previous_image = existing_params.get("docker_image").cloned();
         let previous_replica_set = existing_params.get("replica_set").cloned();
         strategy
             .merge_updates(&mut existing_params, update_params)
@@ -1490,14 +1510,17 @@ impl ExternalServiceManager {
             .name
             .as_deref()
             .is_some_and(|new_name| new_name != service.name);
-        let image_changed = existing_params.get("docker_image") != previous_image.as_ref();
-        let other_change = renamed || {
-            let mut edited = existing_params.clone();
-            let mut stored = stored_params.clone();
-            edited.remove("docker_image");
-            stored.remove("docker_image");
-            edited != stored
-        };
+        let env_changed = existing_params.get(crate::env_overrides::ENV_OVERRIDES_PARAMETER)
+            != stored_params.get(crate::env_overrides::ENV_OVERRIDES_PARAMETER);
+        let image_changed = submitted_changes.contains("docker_image");
+        let other_change =
+            renamed || env_changed || submitted_changes.iter().any(|key| key != "docker_image");
+        // Nothing differs from what is stored: the service is returned as it
+        // is, for every kind and topology, without stopping, recreating or
+        // saving anything (#2555 review).
+        if !image_changed && !other_change {
+            return Ok(self.get_service_info(service_id).await?);
+        }
         match update_preflight(&service, image_changed, other_change) {
             UpdatePreflight::Refuse(reason) => {
                 return Err(ExternalServiceError::UpdateRefused {
@@ -1512,6 +1535,9 @@ impl ExternalServiceManager {
             // image while answering 200. The upgrade refuses a worker and a
             // cluster, checks the data carries over, and records the image
             // only once the container runs it.
+            // The upgrade starts from the merged parameters, so what the
+            // engine's merge invalidated with the new image (MinIO's stored
+            // `server` kind) is not brought back from the stored ones.
             UpdatePreflight::Upgrade => {
                 let image = existing_params
                     .get("docker_image")
@@ -1519,7 +1545,7 @@ impl ExternalServiceManager {
                     .unwrap_or_default()
                     .to_string();
                 return self
-                    .upgrade_service_holding(service_id, image, held)
+                    .upgrade_service_from(service_id, image, Some(existing_params), held)
                     .await
                     .map_err(|error| {
                         if upgrade_was_saved(&error) {
@@ -1531,41 +1557,13 @@ impl ExternalServiceManager {
             }
             UpdatePreflight::Apply => {}
         }
-        // An imported service's container is the operator's: its port is
-        // the one that container publishes, never one Temps would have to
-        // recreate it on (#2555 review).
-        if let Some(port) =
-            parameter_strategies::changed_port_parameter(&stored_params, &existing_params)
-        {
-            self.ensure_imported_port_is_live(&service, &existing_params, port)
-                .await?;
-        }
-        if let Some(port) =
-            parameter_strategies::changed_port_parameter(&stored_params, &existing_params)
-        {
-            // So does an edited host port (#2454). Refused here, before it is
-            // saved, so an edit the container cannot take is reported as
-            // refused instead of stored and never applied.
-            self.ensure_recreate_keeps_data(
-                &service,
-                &existing_params,
-                &format!("changing its '{port}'"),
-            )
-            .await?;
-        }
-        // Enabling a MongoDB replica set also means a new container (the
-        // flag is on its command line): refuse before saving when the data
-        // would not come along, rather than report a setting that can't apply.
-        let replica_set_enabled = existing_params
-            .get("replica_set")
-            .and_then(|v| v.as_str())
-            .is_some_and(|v| !v.is_empty());
-        if replica_set_enabled
-            && existing_params.get("replica_set") != previous_replica_set.as_ref()
-        {
-            self.ensure_recreate_keeps_data(&service, &existing_params, "enabling its replica set")
-                .await?;
-        }
+        self.refuse_edits_that_cannot_apply(
+            &service,
+            &stored_params,
+            &existing_params,
+            previous_replica_set.as_ref(),
+        )
+        .await?;
 
         // Serialize and encrypt the merged parameters
         let encrypted_config = self.encrypt_parameters(&existing_params)?;
@@ -1641,6 +1639,17 @@ impl ExternalServiceManager {
             service_update.slug = Set(Some(new_slug));
         }
         service_update.updated_at = Set(Utc::now());
+        // The container the apply replaces, read before anything is saved:
+        // when it cannot be read, a failure could not be rolled back, so the
+        // update is refused with nothing saved or stopped (#2555 review).
+        let mut target = service.clone();
+        if let sea_orm::ActiveValue::Set(name) = &service_update.name {
+            target.name = name.clone();
+        }
+        let snapshot = self
+            .snapshot_before_apply(&target, &existing_params)
+            .await?;
+        snapshot.ensure_known(service_id, &service.name)?;
         // The save reserves the name and writes the row in one short
         // transaction, so a name taken since the check above is refused
         // before the original container is stopped.
@@ -1649,7 +1658,13 @@ impl ExternalServiceManager {
         // Saved: from here a failure leaves the new configuration stored,
         // except an edited host port that was not applied, which is set back.
         match self
-            .apply_saved_update(service_id, pre_rename_instance, &stored_params, held)
+            .apply_saved_update(
+                service_id,
+                pre_rename_instance,
+                &stored_params,
+                snapshot,
+                held,
+            )
             .await
         {
             Ok(info) => Ok(info),
@@ -1658,6 +1673,73 @@ impl ExternalServiceManager {
                     .await,
             )),
         }
+    }
+
+    /// Refuse, before anything is saved or stopped, an edit of `service` from
+    /// `stored_params` to `existing_params` that its container cannot take:
+    /// a port edit on a worker, a port an imported container does not
+    /// publish, or a recreate (a port, enabling a replica set) that would
+    /// not carry its data over.
+    async fn refuse_edits_that_cannot_apply(
+        &self,
+        service: &external_services::Model,
+        stored_params: &HashMap<String, serde_json::Value>,
+        existing_params: &HashMap<String, serde_json::Value>,
+        previous_replica_set: Option<&serde_json::Value>,
+    ) -> Result<(), ExternalServiceError> {
+        // A worker service is applied by stopping its container and asking
+        // its agent to create it again under the same name, which keeps the
+        // stopped container and its port: a port edit can never be applied
+        // there. Refused before anything is saved or stopped, until workers
+        // have a replacement flow (#2555 review).
+        if let (Some(node_id), Some(port)) = (
+            service.node_id,
+            parameter_strategies::changed_port_parameter(stored_params, existing_params),
+        ) {
+            return Err(ExternalServiceError::UpdateRefused {
+                id: service.id,
+                reason: format!(
+                    "service '{}' runs on worker node {node_id}, where changing its '{port}' is \
+                     not supported yet: its container would be kept on the previous port. \
+                     Nothing was changed",
+                    service.name
+                ),
+            });
+        }
+        // An imported service's container is the operator's: its port is
+        // the one that container publishes, never one Temps would have to
+        // recreate it on (#2555 review).
+        if let Some(port) =
+            parameter_strategies::changed_port_parameter(stored_params, existing_params)
+        {
+            self.ensure_imported_port_is_live(service, existing_params, port)
+                .await?;
+        }
+        if let Some(port) =
+            parameter_strategies::changed_port_parameter(stored_params, existing_params)
+        {
+            // So does an edited host port (#2454). Refused here, before it is
+            // saved, so an edit the container cannot take is reported as
+            // refused instead of stored and never applied.
+            self.ensure_recreate_keeps_data(
+                service,
+                existing_params,
+                &format!("changing its '{port}'"),
+            )
+            .await?;
+        }
+        // Enabling a MongoDB replica set also means a new container (the
+        // flag is on its command line): refuse before saving when the data
+        // would not come along, rather than report a setting that can't apply.
+        let replica_set_enabled = existing_params
+            .get("replica_set")
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| !v.is_empty());
+        if replica_set_enabled && existing_params.get("replica_set") != previous_replica_set {
+            self.ensure_recreate_keeps_data(service, existing_params, "enabling its replica set")
+                .await?;
+        }
+        Ok(())
     }
 
     /// Refuse an edit of host port parameter `parameter` of `service` to a
@@ -1841,8 +1923,24 @@ impl ExternalServiceManager {
         service_id: i32,
         pre_rename_instance: Option<Box<dyn ExternalService>>,
         stored_params: &HashMap<String, serde_json::Value>,
+        snapshot: super::apply_rollback::OriginalSnapshot,
         held: &TlsLockHeld<'_>,
     ) -> Result<ExternalServiceInfo, ExternalServiceError> {
+        // The apply stops and recreates one standalone container. A cluster
+        // has members instead, and must never reach it: the preflight
+        // refuses its edits, and this holds whatever calls it (#2555
+        // review).
+        let service = self.get_service(service_id).await?;
+        if service.topology != "standalone" {
+            return Err(ExternalServiceError::UpdateRefused {
+                id: service_id,
+                reason: format!(
+                    "service '{}' is a {} service: applying an edit recreates a single standalone \
+                     container, which would start an empty server beside its members",
+                    service.name, service.topology
+                ),
+            });
+        }
         let renamed = pre_rename_instance.is_some();
 
         if let Some(old_instance) = pre_rename_instance {
@@ -1863,7 +1961,7 @@ impl ExternalServiceManager {
         // Reinitialize the service (this will stop, remove, and recreate the container with new image)
         // A failure after the container is stopped puts the previous host
         // ports and the service's state back (#2555 review).
-        self.initialize_service_reverting(service_id, held, Some(stored_params))
+        self.initialize_service_reverting(service_id, held, Some(stored_params), Some(snapshot))
             .await?;
 
         self.get_service_info(service_id).await
@@ -2583,6 +2681,22 @@ pub(crate) fn stringify_numeric_ports(updates: &mut HashMap<String, serde_json::
             }
         }
     }
+}
+
+/// The keys of `submitted` whose values differ from what `stored` holds
+/// for them; a `null` for a parameter that is not stored changes nothing.
+fn submitted_changes(
+    submitted: &HashMap<String, serde_json::Value>,
+    stored: &HashMap<String, serde_json::Value>,
+) -> std::collections::BTreeSet<String> {
+    submitted
+        .iter()
+        .filter(|(key, value)| match stored.get(*key) {
+            Some(stored) => !same_parameter_value(stored, value),
+            None => !value.is_null(),
+        })
+        .map(|(key, _)| key.clone())
+        .collect()
 }
 
 fn same_parameter_value(stored: &serde_json::Value, sent: &serde_json::Value) -> bool {

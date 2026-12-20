@@ -28,6 +28,59 @@ pub use overlay_address::OverlayAddressHint;
 pub mod observation;
 pub use observation::{ObservationOrder, ObservationStamp};
 
+/// How an operation on a node reaches a service port that node publishes.
+/// Not sent over the wire: the agent builds it from its own configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PublishedReach {
+    /// The address the node publishes service ports on (its bind address),
+    /// when it is an IP.
+    pub bound: Option<IpAddr>,
+    /// The node's agent relays each service port from loopback to `bound`
+    /// (a Mac worker, whose bind address only the Docker app's VM has): the
+    /// operation connects to the service's stored loopback host, and the
+    /// relay forwards the connection to `bound`.
+    pub relayed: bool,
+}
+
+impl PublishedReach {
+    /// Connections go to `bound` directly.
+    pub fn direct(bound: Option<IpAddr>) -> Self {
+        Self {
+            bound,
+            relayed: false,
+        }
+    }
+
+    /// Connections go to loopback, relayed by the agent to `bound`.
+    pub fn relayed(bound: IpAddr) -> Self {
+        Self {
+            bound: Some(bound),
+            relayed: true,
+        }
+    }
+
+    /// Where an operation connects in place of the service's stored
+    /// loopback host; `None` keeps that host (a relay listens there).
+    pub fn connect_address(&self) -> Option<IpAddr> {
+        if self.relayed {
+            None
+        } else {
+            self.bound
+        }
+    }
+
+    /// The address a connection made to `dialled` reaches at the host that
+    /// publishes the port, which its binding must cover: the relay's
+    /// upstream for a relayed connection (the agent owns that hop),
+    /// otherwise the dialled address itself.
+    pub fn reached_at(&self, dialled: IpAddr) -> IpAddr {
+        match (self.relayed, self.bound) {
+            (true, Some(bound)) => bound,
+            _ => dialled,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ServiceConfig {
     pub name: String,
@@ -1494,7 +1547,7 @@ pub trait NodeServiceRuntime: Send + Sync {
         project_slug: &str,
         environment_slug: &str,
         docker: Arc<Docker>,
-        published_address: Option<IpAddr>,
+        reach: PublishedReach,
         postgres_login: Option<RuntimePostgresLogin>,
     ) -> Result<HashMap<String, String>, NodeServiceError>;
 
@@ -1514,10 +1567,15 @@ pub trait NodeServiceRuntime: Send + Sync {
         project_slug: &str,
         environment_slug: &str,
         docker: Arc<Docker>,
-        published_address: Option<IpAddr>,
+        reach: PublishedReach,
     ) -> Result<HashMap<String, String>, NodeServiceError>;
 
-    /// Revoke a project environment's managed S3 credentials.
+    /// Revoke a project environment's managed S3 credentials. `reach` is as
+    /// for [`Self::probe_service_health`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one argument per input of the revocation call; a struct would only rename them"
+    )]
     async fn revoke_runtime_environment(
         &self,
         name: String,
@@ -1526,16 +1584,18 @@ pub trait NodeServiceRuntime: Send + Sync {
         project_slug: &str,
         environment_slug: &str,
         docker: Arc<Docker>,
+        reach: PublishedReach,
     ) -> Result<(), NodeServiceError>;
 
-    /// Run the provider's own health probe for `config`. `published_address` is
-    /// where this node publishes service ports, from its own configuration and
-    /// never from the request.
+    /// Run the provider's own health probe for `config`. `reach` is how this
+    /// node's operations reach the ports it publishes (its bind address, and
+    /// whether its agent relays them from loopback), from its own
+    /// configuration and never from the request.
     async fn probe_service_health(
         &self,
         config: ServiceConfig,
         docker: Arc<Docker>,
-        published_address: Option<IpAddr>,
+        reach: PublishedReach,
     ) -> Result<HealthProbeResult, NodeServiceError>;
 
     /// Confirm that the service `config` describes is its own container on
@@ -1559,7 +1619,7 @@ pub trait NodeServiceRuntime: Send + Sync {
         &self,
         config: ServiceConfig,
         docker: Arc<Docker>,
-        published_address: Option<IpAddr>,
+        reach: PublishedReach,
     ) -> Result<RemoteWalHealthResponse, NodeServiceError>;
 
     /// Back up the service `request` names, which this node runs, with the

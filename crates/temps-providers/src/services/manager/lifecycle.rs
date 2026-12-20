@@ -70,7 +70,7 @@ impl ExternalServiceManager {
         service_id: i32,
         held: &TlsLockHeld<'_>,
     ) -> Result<(), ExternalServiceError> {
-        self.initialize_service_reverting(service_id, held, None)
+        self.initialize_service_reverting(service_id, held, None, None)
             .await
     }
 
@@ -79,11 +79,16 @@ impl ExternalServiceManager {
     /// after the container was stopped is rolled back
     /// ([`Self::roll_back_failed_apply`]): the host ports go back to
     /// `previous`, and the service back to the state it was in.
+    ///
+    /// `snapshot` is the service's container as an update read it before
+    /// saving ([`Self::snapshot_before_apply`]); `None` reads it here. When
+    /// it cannot be read, nothing is stopped (#2555 review).
     pub(super) async fn initialize_service_reverting(
         &self,
         service_id: i32,
         _held: &TlsLockHeld<'_>,
         previous: Option<&HashMap<String, serde_json::Value>>,
+        snapshot: Option<super::apply_rollback::OriginalSnapshot>,
     ) -> Result<(), ExternalServiceError> {
         info!("Initializing service: {}", service_id);
         self.ensure_no_active_upgrade(service_id).await?;
@@ -107,6 +112,7 @@ impl ExternalServiceManager {
                     &parameters,
                     &service_type_enum,
                     previous,
+                    snapshot,
                 )
                 .await;
         }
@@ -157,10 +163,17 @@ impl ExternalServiceManager {
 
         // What runs now, read before it is stopped: a failure below puts the
         // service back as it was, which for a running service means this
-        // container answering again (#2555 review).
-        let original = self
-            .original_before_apply(&config, service_instance.as_ref())
-            .await;
+        // container answering again. When it cannot be read, nothing is
+        // stopped (#2555 review).
+        let snapshot = match snapshot {
+            Some(snapshot) => snapshot,
+            None => {
+                self.original_before_apply(&config, service_instance.as_ref())
+                    .await
+            }
+        };
+        snapshot.ensure_known(service_id, &service.name)?;
+        let original = snapshot.into_original();
 
         // Stop existing container if running (important for upgrades)
         info!("Stopping existing container for service {}", service_id);
@@ -223,6 +236,10 @@ impl ExternalServiceManager {
     /// has its original container started again through the agent and
     /// confirmed by the agent's endpoint check, or its real state recorded
     /// (#2555 review).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the service, its node and what to put back after a failure are each distinct"
+    )]
     async fn initialize_service_remote(
         &self,
         service_id: i32,
@@ -231,6 +248,7 @@ impl ExternalServiceManager {
         parameters: &HashMap<String, serde_json::Value>,
         service_type: &ServiceType,
         previous: Option<&HashMap<String, serde_json::Value>>,
+        snapshot: Option<super::apply_rollback::OriginalSnapshot>,
     ) -> Result<(), ExternalServiceError> {
         info!(
             "Initializing service {} on remote node {}",
@@ -238,17 +256,7 @@ impl ExternalServiceManager {
         );
         let client = self.get_remote_client(node_id).await?;
 
-        // Flatten serde_json::Value parameters to strings for the builder
-        let mut string_params: HashMap<String, String> = parameters
-            .iter()
-            .map(|(k, v)| {
-                let s = match v {
-                    serde_json::Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                (k.clone(), s)
-            })
-            .collect();
+        let mut string_params = Self::string_parameters(parameters);
 
         let generated = remote_generated_secrets(service_type, &string_params);
         for (key, value) in &generated {
@@ -273,9 +281,15 @@ impl ExternalServiceManager {
         // the service back as it was (#2555 review).
         let container_name = create_params.name.clone();
         let was_stopped = service.status == "stopped";
-        let original = self
-            .original_on_worker(&client, node_id, &container_name)
-            .await;
+        let snapshot = match snapshot {
+            Some(snapshot) => snapshot,
+            None => {
+                self.original_on_worker(&client, node_id, &container_name)
+                    .await
+            }
+        };
+        snapshot.ensure_known(service_id, &service.name)?;
+        let original = snapshot.into_original();
 
         // Try to stop existing container first (ignore errors — may not exist)
         if let Err(e) = client.stop_service(&container_name).await {
@@ -285,7 +299,7 @@ impl ExternalServiceManager {
             );
         }
 
-        if let Err(error) = self
+        if let Err(failure) = self
             .create_on_worker_after_stop(
                 service_id,
                 node_id,
@@ -304,7 +318,7 @@ impl ExternalServiceManager {
                     original,
                     previous,
                     None,
-                    super::apply_rollback::ApplyFailure::Manager(error),
+                    failure,
                 )
                 .await);
         }
@@ -324,8 +338,82 @@ impl ExternalServiceManager {
         Ok(())
     }
 
+    /// The service's parameters as the text a worker's create request
+    /// carries.
+    pub(super) fn string_parameters(
+        parameters: &HashMap<String, serde_json::Value>,
+    ) -> HashMap<String, String> {
+        parameters
+            .iter()
+            .map(|(k, v)| {
+                let s = match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                (k.clone(), s)
+            })
+            .collect()
+    }
+
+    /// The container `service` runs in now, read before an update saves
+    /// `parameters` for it: what [`Self::initialize_service_reverting`]
+    /// would read before stopping it, on this host or through the agent of
+    /// its worker. Read before saving, so an update whose original cannot
+    /// be read changes nothing (#2555 review).
+    pub(super) async fn snapshot_before_apply(
+        &self,
+        service: &external_services::Model,
+        parameters: &HashMap<String, serde_json::Value>,
+    ) -> Result<super::apply_rollback::OriginalSnapshot, ExternalServiceError> {
+        let service_type = ServiceType::from_str(&service.service_type).map_err(|_| {
+            ExternalServiceError::InvalidServiceType {
+                id: service.id,
+                service_type: service.service_type.clone(),
+            }
+        })?;
+        if let Some(node_id) = service.node_id {
+            let container = self
+                .build_remote_create_params(
+                    service.id,
+                    &service.name,
+                    &service_type,
+                    &Self::string_parameters(parameters),
+                )?
+                .name;
+            return Ok(match self.get_remote_client(node_id).await {
+                Ok(client) => self.original_on_worker(&client, node_id, &container).await,
+                Err(client_error) => super::apply_rollback::OriginalSnapshot::Unavailable {
+                    container,
+                    reason: format!(
+                        "the agent of node {node_id} cannot be reached: {client_error}"
+                    ),
+                },
+            });
+        }
+        let instance = self.create_service_instance_for_parameters(
+            service.name.clone(),
+            service_type,
+            parameters,
+        )?;
+        let config = ServiceConfig {
+            name: service.name.clone(),
+            service_type,
+            version: service.version.clone(),
+            parameters: serde_json::to_value(parameters).map_err(|e| {
+                ExternalServiceError::InternalError {
+                    reason: format!("Failed to serialize parameters: {}", e),
+                }
+            })?,
+        };
+        Ok(self.original_before_apply(&config, instance.as_ref()).await)
+    }
+
     /// Create the service's container on worker `node_id` once the old one
-    /// was stopped, and store what the agent reports it runs with.
+    /// was stopped, and store what the agent reports it runs with. A create
+    /// that failed is [`super::apply_rollback::ApplyFailure::Manager`]; once
+    /// the agent created it, a failure to store what it runs with is
+    /// [`super::apply_rollback::ApplyFailure::Committed`] with the port it
+    /// reported.
     async fn create_on_worker_after_stop(
         &self,
         service_id: i32,
@@ -334,7 +422,8 @@ impl ExternalServiceManager {
         client: &crate::remote_service_client::RemoteServiceClient,
         create_params: crate::remote_service_client::RemoteServiceCreateParams,
         generated: Vec<(&'static str, String)>,
-    ) -> Result<(), ExternalServiceError> {
+    ) -> Result<(), super::apply_rollback::ApplyFailure> {
+        use super::apply_rollback::ApplyFailure;
         // Create the container on the remote node. A database in `enforce`
         // mode (ADR-055 Phase 4) is created from its admitted workload spec
         // through the agent's Docker driver; every other service sends the
@@ -342,17 +431,27 @@ impl ExternalServiceManager {
         let response = if service.workload_mode.creates_from_spec() {
             self.create_remote_from_workload_spec(service, client, &create_params)
                 .await
-                .map_err(|e| ExternalServiceError::InitializationFailed {
-                    id: service_id,
-                    reason: format!("Remote agent create from workload spec failed: {}", e),
+                .map_err(|e| {
+                    ApplyFailure::Manager(ExternalServiceError::InitializationFailed {
+                        id: service_id,
+                        reason: format!("Remote agent create from workload spec failed: {}", e),
+                    })
                 })?
         } else {
             client.create_service(create_params).await.map_err(|e| {
-                ExternalServiceError::InitializationFailed {
+                ApplyFailure::Manager(ExternalServiceError::InitializationFailed {
                     id: service_id,
                     reason: format!("Remote agent create_service failed: {}", e),
-                }
+                })
             })?
+        };
+        let live_ports = Some(std::collections::BTreeMap::from([(
+            "port".to_string(),
+            response.host_port.to_string(),
+        )]));
+        let committed = |error: ExternalServiceError| ApplyFailure::Committed {
+            error: Box::new(error),
+            live_ports: live_ports.clone(),
         };
 
         info!(
@@ -397,18 +496,23 @@ impl ExternalServiceManager {
         }
 
         // Persist inferred parameters
-        let mut current_params = self.get_service_parameters(service_id).await?;
+        let mut current_params = self
+            .get_service_parameters(service_id)
+            .await
+            .map_err(committed)?;
         Self::merge_created_parameters(&mut current_params, inferred, observed.as_ref());
         let config_json = serde_json::to_string(&current_params).map_err(|e| {
-            ExternalServiceError::InternalError {
+            committed(ExternalServiceError::InternalError {
                 reason: format!("Failed to serialize updated params: {}", e),
-            }
+            })
         })?;
         let encrypted_config = self
             .encryption_service
             .encrypt_string(&config_json)
-            .map_err(|e| ExternalServiceError::InternalError {
-                reason: format!("Failed to encrypt updated params: {}", e),
+            .map_err(|e| {
+                committed(ExternalServiceError::InternalError {
+                    reason: format!("Failed to encrypt updated params: {}", e),
+                })
             })?;
 
         let mut service_update: external_services::ActiveModel = service.clone().into();
@@ -418,6 +522,7 @@ impl ExternalServiceManager {
         self.persist_service_config(service_id, service_update)
             .await
             .map(|_| ())
+            .map_err(committed)
     }
 
     /// Merge what a remote (re)create inferred into the service's stored

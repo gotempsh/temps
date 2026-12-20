@@ -19,11 +19,11 @@ use temps_service_protocol::{
     NodeServiceRuntime, PostgresClusterWalgBackupRequest, PostgresWalgArchiveRequest,
     PostgresWalgArchiveResult, PostgresWalgBackupRequest, PostgresWalgBackupResult,
     PostgresWalgCredentialsRequest, PostgresWalgCredentialsResult, PostgresWalgRestoreRequest,
-    PostgresWalgRestoreResult, RecreateHook, RedisRdbBackupRequest, RedisRdbBackupResult,
-    RedisRestoreRequest, RedisRestoreResult, RedisWalgBackupRequest, RedisWalgBackupResult,
-    RemoteEndpointVerifyResponse, RemoteServiceBackupRequest, RemoteServiceBackupResponse,
-    RemoteServiceRestoreRequest, RemoteServiceRestoreResponse, RemoteWalHealthResponse,
-    ServiceConfig, ServiceType, TargetWriteBoundary, VerifiedPort,
+    PostgresWalgRestoreResult, PublishedReach, RecreateHook, RedisRdbBackupRequest,
+    RedisRdbBackupResult, RedisRestoreRequest, RedisRestoreResult, RedisWalgBackupRequest,
+    RedisWalgBackupResult, RemoteEndpointVerifyResponse, RemoteServiceBackupRequest,
+    RemoteServiceBackupResponse, RemoteServiceRestoreRequest, RemoteServiceRestoreResponse,
+    RemoteWalHealthResponse, ServiceConfig, ServiceType, TargetWriteBoundary, VerifiedPort,
 };
 
 use crate::externalsvc;
@@ -76,7 +76,7 @@ impl NodeServiceRuntime for ProvidersNodeRuntime {
         project_slug: &str,
         environment_slug: &str,
         docker: Arc<Docker>,
-        published_address: Option<IpAddr>,
+        reach: PublishedReach,
         postgres_login: Option<temps_service_protocol::RuntimePostgresLogin>,
     ) -> Result<HashMap<String, String>, NodeServiceError> {
         externalsvc::provision_runtime_environment(
@@ -86,7 +86,7 @@ impl NodeServiceRuntime for ProvidersNodeRuntime {
             project_slug,
             environment_slug,
             docker,
-            published_address,
+            reach,
             postgres_login,
         )
         .await
@@ -101,7 +101,7 @@ impl NodeServiceRuntime for ProvidersNodeRuntime {
         project_slug: &str,
         environment_slug: &str,
         docker: Arc<Docker>,
-        published_address: Option<IpAddr>,
+        reach: PublishedReach,
     ) -> Result<HashMap<String, String>, NodeServiceError> {
         externalsvc::preview_runtime_environment(
             name,
@@ -110,7 +110,7 @@ impl NodeServiceRuntime for ProvidersNodeRuntime {
             project_slug,
             environment_slug,
             docker,
-            published_address,
+            reach,
         )
         .await
         .map_err(engine_error)
@@ -124,6 +124,7 @@ impl NodeServiceRuntime for ProvidersNodeRuntime {
         project_slug: &str,
         environment_slug: &str,
         docker: Arc<Docker>,
+        reach: PublishedReach,
     ) -> Result<(), NodeServiceError> {
         externalsvc::revoke_runtime_environment(
             name,
@@ -132,6 +133,7 @@ impl NodeServiceRuntime for ProvidersNodeRuntime {
             project_slug,
             environment_slug,
             docker,
+            reach,
         )
         .await
         .map_err(engine_error)
@@ -141,9 +143,9 @@ impl NodeServiceRuntime for ProvidersNodeRuntime {
         &self,
         config: ServiceConfig,
         docker: Arc<Docker>,
-        published_address: Option<IpAddr>,
+        reach: PublishedReach,
     ) -> Result<HealthProbeResult, NodeServiceError> {
-        externalsvc::probe_service_health(config, docker, published_address)
+        externalsvc::probe_service_health(config, docker, reach)
             .await
             .map_err(engine_error)
     }
@@ -175,9 +177,9 @@ impl NodeServiceRuntime for ProvidersNodeRuntime {
         &self,
         config: ServiceConfig,
         docker: Arc<Docker>,
-        published_address: Option<IpAddr>,
+        reach: PublishedReach,
     ) -> Result<RemoteWalHealthResponse, NodeServiceError> {
-        externalsvc::probe_postgres_wal_health(config, docker, published_address)
+        externalsvc::probe_postgres_wal_health(config, docker, reach)
             .await
             .map_err(engine_error)
     }
@@ -502,7 +504,7 @@ mod tests {
             Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION)
                 .expect("an HTTP Docker client is built without connecting"),
         );
-        let published = "10.42.0.22".parse().ok();
+        let published = PublishedReach::direct("10.42.0.22".parse().ok());
         let config = |host: &str| ServiceConfig {
             name: "orders-cache".to_string(),
             service_type: ServiceType::Redis,

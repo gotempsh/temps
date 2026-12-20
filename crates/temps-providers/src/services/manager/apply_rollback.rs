@@ -16,6 +16,14 @@
 //! again and checked to answer on the stored ports
 //! ([`ExternalServiceManager::verify_endpoint`]); when it does not, its real
 //! state is recorded. A service that was stopped stays stopped.
+//!
+//! Two cases come before that rule. The original is read before anything
+//! is stopped ([`OriginalSnapshot`]): when it cannot be read, nothing is
+//! stopped, since a rollback could not tell what to put back. And once the
+//! engine's `init` has replaced the container, the change is live: a later
+//! failure (storing what `init` inferred) keeps the new ports stored, as
+//! the replacement publishes them, instead of rolling back to a container
+//! that no longer exists ([`ApplyFailure::Committed`]).
 
 use crate::externalsvc::{EngineError, ExternalService, ServiceConfig, ServiceType};
 use crate::parameter_strategies;
@@ -37,6 +45,49 @@ pub(super) struct OriginalContainer {
     pub(super) node_id: Option<i32>,
 }
 
+/// The service's container as read before an apply stops it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum OriginalSnapshot {
+    /// It exists, as it was.
+    Found(OriginalContainer),
+    /// Docker (or the node's agent) confirmed there is none.
+    Absent,
+    /// It could not be read (Docker unavailable, an inspection error, an
+    /// agent that did not answer): what to put back after a failure is
+    /// unknown, so nothing may be stopped.
+    Unavailable { container: String, reason: String },
+}
+
+impl OriginalSnapshot {
+    /// The original to put back, `None` when there is none.
+    pub(super) fn into_original(self) -> Option<OriginalContainer> {
+        match self {
+            Self::Found(original) => Some(original),
+            Self::Absent | Self::Unavailable { .. } => None,
+        }
+    }
+
+    /// Refuse to go on when the original could not be read, before anything
+    /// is stopped or saved (#2555 review).
+    pub(super) fn ensure_known(
+        &self,
+        service_id: i32,
+        service_name: &str,
+    ) -> Result<(), ExternalServiceError> {
+        let Self::Unavailable { container, reason } = self else {
+            return Ok(());
+        };
+        Err(ExternalServiceError::UpdateRefused {
+            id: service_id,
+            reason: format!(
+                "the current container '{container}' of service '{service_name}' could not be \
+                 read before replacing it ({reason}), so a failure could not be rolled back. \
+                 Nothing was stopped or saved; retry once it can be inspected"
+            ),
+        })
+    }
+}
+
 /// What failed after the container was stopped.
 pub(super) enum ApplyFailure {
     /// The engine's `init` or `start`; `prefix` begins the reported reason.
@@ -46,6 +97,15 @@ pub(super) enum ApplyFailure {
     },
     /// Anything the manager itself did in between.
     Manager(ExternalServiceError),
+    /// The container was already replaced: the engine's `init` (or the
+    /// worker's create) succeeded, and what failed is storing what the
+    /// replacement runs with. `live_ports` are the host ports it publishes
+    /// when they are known without asking Docker (a worker's create reports
+    /// them); `None` reads them from the container.
+    Committed {
+        error: Box<ExternalServiceError>,
+        live_ports: Option<BTreeMap<String, String>>,
+    },
 }
 
 /// Whether the host ports were stored again ([`ExternalServiceManager::put_previous_ports_back`]).
@@ -61,14 +121,14 @@ pub(super) enum PortsPutBack {
 
 impl ExternalServiceManager {
     /// The container `instance` runs `config` in, as it is now: the
-    /// recorded one of an imported service, or the engine's. `None` when
-    /// there is none, or it cannot be inspected.
+    /// recorded one of an imported service, or the engine's. Only a 404
+    /// from Docker means there is none; any other failure to read it is
+    /// [`OriginalSnapshot::Unavailable`].
     pub(super) async fn original_before_apply(
         &self,
         config: &ServiceConfig,
         instance: &dyn ExternalService,
-    ) -> Option<OriginalContainer> {
-        let docker = self.require_docker().ok()?;
+    ) -> OriginalSnapshot {
         let name = config
             .parameters
             .get("container_name")
@@ -77,42 +137,73 @@ impl ExternalServiceManager {
             .filter(|name| !name.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| instance.get_docker_container_name());
-        let info = docker
+        let docker = match self.require_docker() {
+            Ok(docker) => docker,
+            Err(docker_error) => {
+                return OriginalSnapshot::Unavailable {
+                    container: name,
+                    reason: docker_error.to_string(),
+                }
+            }
+        };
+        let inspected = docker
             .inspect_container(
                 &name,
                 None::<bollard::query_parameters::InspectContainerOptions>,
             )
-            .await
-            .ok()?;
-        Some(OriginalContainer {
-            name,
-            id: info.id.clone()?,
-            running: info
-                .state
-                .as_ref()
-                .and_then(|state| state.running)
-                .unwrap_or(false),
-            node_id: None,
-        })
+            .await;
+        match inspected {
+            Ok(info) => match info.id.clone() {
+                Some(id) => OriginalSnapshot::Found(OriginalContainer {
+                    name,
+                    id,
+                    running: info
+                        .state
+                        .as_ref()
+                        .and_then(|state| state.running)
+                        .unwrap_or(false),
+                    node_id: None,
+                }),
+                None => OriginalSnapshot::Unavailable {
+                    container: name,
+                    reason: "Docker reported it without an id".to_string(),
+                },
+            },
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => OriginalSnapshot::Absent,
+            Err(inspect_error) => OriginalSnapshot::Unavailable {
+                container: name,
+                reason: inspect_error.to_string(),
+            },
+        }
     }
 
     /// The container `container_name` on worker `node_id`, as its agent
-    /// reports it now. `None` when there is none, or it cannot be asked.
+    /// reports it now. The agent answers a container it does not have with
+    /// no id ([`OriginalSnapshot::Absent`]); an agent that cannot be asked,
+    /// or fails to read it, is [`OriginalSnapshot::Unavailable`].
     pub(super) async fn original_on_worker(
         &self,
         client: &crate::remote_service_client::RemoteServiceClient,
         node_id: i32,
         container_name: &str,
-    ) -> Option<OriginalContainer> {
-        let status = client.service_status(container_name).await.ok()?;
-        Some(OriginalContainer {
-            name: container_name.to_string(),
-            id: status
-                .container_id
-                .unwrap_or_else(|| container_name.to_string()),
-            running: status.running,
-            node_id: Some(node_id),
-        })
+    ) -> OriginalSnapshot {
+        match client.service_status(container_name).await {
+            Ok(status) => match status.container_id {
+                Some(id) => OriginalSnapshot::Found(OriginalContainer {
+                    name: container_name.to_string(),
+                    id,
+                    running: status.running,
+                    node_id: Some(node_id),
+                }),
+                None => OriginalSnapshot::Absent,
+            },
+            Err(status_error) => OriginalSnapshot::Unavailable {
+                container: container_name.to_string(),
+                reason: format!("the agent of node {node_id} did not report it: {status_error}"),
+            },
+        }
     }
 
     /// Recreate a service from `config` once its container was stopped: the
@@ -132,9 +223,13 @@ impl ExternalServiceManager {
                     error: Box::new(error),
                     prefix: "",
                 })?;
+        // `init` replaced the container: from here the change is live.
         self.store_inferred_parameters(service_id, instance, inferred)
             .await
-            .map_err(ApplyFailure::Manager)?;
+            .map_err(|error| ApplyFailure::Committed {
+                error: Box::new(error),
+                live_ports: None,
+            })?;
         // An engine that applies drift on start (MongoDB) reports an
         // unapplied port here.
         crate::externalsvc::with_service_was_stopped(was_stopped, instance.start())
@@ -175,6 +270,14 @@ impl ExternalServiceManager {
         failure: ApplyFailure,
     ) -> ExternalServiceError {
         let service_id = service.id;
+        let failure = match failure {
+            ApplyFailure::Committed { error, live_ports } => {
+                return self
+                    .keep_committed_replacement(service, original, instance, live_ports, *error)
+                    .await;
+            }
+            failure => failure,
+        };
         let failure = match (failure, instance) {
             (ApplyFailure::Engine { error, prefix }, Some(instance)) => ApplyFailure::Engine {
                 error: Box::new(
@@ -227,6 +330,7 @@ impl ExternalServiceManager {
                 (format!("{prefix}{error}"), prefix, Ok(*error))
             }
             ApplyFailure::Manager(error) => (error.to_string(), "", Err(error)),
+            ApplyFailure::Committed { error, .. } => (error.to_string(), "", Err(*error)),
         };
         match ports {
             PortsPutBack::Restored(restored) => {
@@ -271,9 +375,133 @@ impl ExternalServiceManager {
         let error = match failure {
             ApplyFailure::Engine { error, .. } => error.as_ref(),
             ApplyFailure::Manager(ExternalServiceError::Engine { source, .. }) => source.as_ref(),
-            ApplyFailure::Manager(_) => return false,
+            // The replacement ran and the original is gone: handled
+            // before anything would start it.
+            ApplyFailure::Manager(_) | ApplyFailure::Committed { .. } => return false,
         };
         matches!(error, EngineError::RecreateGuard(guard) if !guard.original_in_place())
+    }
+
+    /// After [`ApplyFailure::Committed`]: the replacement runs, and the old
+    /// container is gone, so nothing is rolled back. What is stored is made
+    /// to match what runs instead: the host ports the replacement publishes
+    /// (`live_ports`, or read from its container) are stored, with one
+    /// retry, and the error says the update was applied
+    /// ([`EngineError::AppliedButNotRecorded`]).
+    async fn keep_committed_replacement(
+        &self,
+        service: &external_services::Model,
+        original: Option<OriginalContainer>,
+        instance: Option<&dyn ExternalService>,
+        live_ports: Option<BTreeMap<String, String>>,
+        error: ExternalServiceError,
+    ) -> ExternalServiceError {
+        let service_id = service.id;
+        let container = instance
+            .map(|instance| instance.get_docker_container_name())
+            .or_else(|| original.map(|original| original.name))
+            .unwrap_or_else(|| service.name.clone());
+        let live = match live_ports {
+            Some(live) => Some(live),
+            None => match instance {
+                Some(instance) => self.published_ports_of(&container, instance).await,
+                None => None,
+            },
+        };
+        let mut stored = BTreeMap::new();
+        if let Some(live) = live.filter(|live| !live.is_empty()) {
+            for attempt in 1..=2 {
+                match self.store_live_ports(service_id, &live).await {
+                    Ok(()) => {
+                        stored = live;
+                        break;
+                    }
+                    Err(store_error) => warn!(
+                        service_id,
+                        attempt,
+                        error = %store_error,
+                        "Could not store the host ports the replaced container of service {} \
+                         publishes",
+                        service_id
+                    ),
+                }
+            }
+        }
+        error!(
+            service_id,
+            container = %container,
+            error = %error,
+            "Service {} was replaced, but what it runs with could not be saved",
+            service_id
+        );
+        ExternalServiceError::Engine {
+            service_id: Some(service_id),
+            source: Box::new(EngineError::AppliedButNotRecorded {
+                service: service.name.clone(),
+                container,
+                stored,
+                reason: error.to_string(),
+            }),
+        }
+    }
+
+    /// The host port `container` publishes for each of `instance`'s
+    /// credentialed ports, by the parameter it is stored as. `None` when the
+    /// container cannot be read or publishes none of them.
+    async fn published_ports_of(
+        &self,
+        container: &str,
+        instance: &dyn ExternalService,
+    ) -> Option<BTreeMap<String, String>> {
+        let docker = self.require_docker().ok()?;
+        let info = docker
+            .inspect_container(
+                container,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+            .ok()?;
+        let ports: BTreeMap<String, String> = instance
+            .credentialed_ports()
+            .into_iter()
+            .filter_map(|(container_port, parameter)| {
+                crate::externalsvc::published_host_ports(&info, &container_port)
+                    .first()
+                    .map(|port| (parameter.to_string(), port.to_string()))
+            })
+            .collect();
+        (!ports.is_empty()).then_some(ports)
+    }
+
+    /// Store `live` (host port parameter → port) over what is stored now;
+    /// nothing is written when it is stored already.
+    async fn store_live_ports(
+        &self,
+        service_id: i32,
+        live: &BTreeMap<String, String>,
+    ) -> Result<(), ExternalServiceError> {
+        let mut current = self.get_service_parameters(service_id).await?;
+        let mut changed = false;
+        for (parameter, port) in live {
+            let value = serde_json::Value::String(port.clone());
+            if current.get(parameter) != Some(&value) {
+                current.insert(parameter.clone(), value);
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        let service = self.get_service(service_id).await?;
+        let mut active: external_services::ActiveModel = service.into();
+        active.config = sea_orm::Set(Some(self.encrypt_parameters(&current)?));
+        active.updated_at = sea_orm::Set(Utc::now());
+        self.persist_service_config(service_id, active).await?;
+        info!(
+            service_id,
+            "Stored the host ports the replaced container of service {} publishes", service_id
+        );
+        Ok(())
     }
 
     /// Store the host ports of `previous` again over what is stored now, and
@@ -1243,6 +1471,224 @@ mod tests {
 
         restored_ports(&error);
         assert!(!started_original(&fake), "calls: {:?}", fake.calls());
+    }
+
+    /// Review of #2555: once the engine's `init` replaced the container (the
+    /// new one confirmed, the old one removed), a later failure, here
+    /// storing what `init` inferred, rolled the ports back to the previous
+    /// ones and tried to start an original that no longer exists. The
+    /// replacement runs on the edited port, so that port stays stored, the
+    /// original is not started, and the error says the update was applied.
+    #[tokio::test]
+    async fn a_failure_after_a_committed_redis_replacement_keeps_the_new_port() {
+        const NEW: u16 = 6390;
+        const OLD: u16 = 6379;
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let redis_parameters = |port: u16| {
+            serde_json::json!({
+                "host": "localhost",
+                "port": port.to_string(),
+                "password": "redis-admin-password",
+            })
+        };
+        let mut service = encrypted_service_model(7, redis_parameters(NEW));
+        service.name = "cache".to_string();
+        service.service_type = "redis".to_string();
+        let instance = crate::externalsvc::redis::RedisService::new(
+            service.name.clone(),
+            Arc::new(fake.docker()),
+        );
+        let container = instance.get_docker_container_name();
+        // The replacement, publishing the edited port.
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            &format!("/containers/{container}/json"),
+            200,
+            serde_json::json!({
+                "Id": "replacement-id",
+                "Name": format!("/{container}"),
+                "Config": { "Labels": { "temps.service_name": "cache" } },
+                "State": { "Running": true },
+                "NetworkSettings": { "Ports": {
+                    "6379/tcp": [{ "HostIp": "127.0.0.1", "HostPort": NEW.to_string() }]
+                } },
+            }),
+        );
+        // What is stored after the update: the edited port.
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![service.clone()], vec![service.clone()]])
+                .into_connection(),
+        );
+        let manager = manager(db.clone(), &fake);
+        let previous: HashMap<String, serde_json::Value> =
+            serde_json::from_value(redis_parameters(OLD)).expect("parameters");
+        let original = Some(OriginalContainer {
+            name: container.clone(),
+            id: "original-id".to_string(),
+            running: true,
+            node_id: None,
+        });
+
+        let error = manager
+            .roll_back_failed_apply(
+                &service,
+                ServiceType::Redis,
+                false,
+                original,
+                Some(&previous),
+                Some(&instance),
+                ApplyFailure::Committed {
+                    error: Box::new(ExternalServiceError::DatabaseError {
+                        reason: "connection reset while storing inferred parameters".to_string(),
+                    }),
+                    live_ports: None,
+                },
+            )
+            .await;
+
+        let ExternalServiceError::Engine { source, .. } = &error else {
+            panic!("expected an engine error, got {error:?}");
+        };
+        let EngineError::AppliedButNotRecorded { stored, reason, .. } = source.as_ref() else {
+            panic!("expected AppliedButNotRecorded, got {source:?}");
+        };
+        assert_eq!(
+            stored,
+            &BTreeMap::from([("port".to_string(), NEW.to_string())])
+        );
+        assert!(reason.contains("connection reset"), "{reason}");
+        assert!(
+            !started_original(&fake),
+            "the original is gone and is not started: {:?}",
+            fake.calls()
+        );
+        drop(manager);
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .unwrap_or_else(|_| panic!("the connection is still shared"))
+                .into_transaction_log()
+        );
+        assert!(
+            !log.contains("UPDATE"),
+            "the edited port is already stored and the old one is not put back: {log}"
+        );
+    }
+
+    /// Review of #2555: an original that could not be read (an inspection
+    /// error, not a 404) was treated as absent, and the apply went on to stop
+    /// it. Only Docker's 404 is absent; anything else is unavailable, and
+    /// refuses before anything is stopped.
+    #[tokio::test]
+    async fn only_a_missing_container_is_absent_and_an_unreadable_one_refuses() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let manager = manager(rollback_db(), &fake);
+        let service = encrypted_service_model(7, parameters(PREVIOUS));
+        let instance = crate::externalsvc::postgres::PostgresService::new(
+            service.name.clone(),
+            Arc::new(fake.docker()),
+        );
+        let config = ServiceConfig {
+            name: service.name.clone(),
+            service_type: ServiceType::Postgres,
+            version: None,
+            parameters: parameters(PREVIOUS),
+        };
+
+        // Nothing answers the inspection: Docker's 404.
+        let absent = manager.original_before_apply(&config, &instance).await;
+        assert_eq!(absent, OriginalSnapshot::Absent);
+        absent
+            .ensure_known(7, &service.name)
+            .expect("a missing container lets the apply go on");
+
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/postgres-postgres-test/json",
+            500,
+            serde_json::json!({ "message": "daemon is busy" }),
+        );
+        let unavailable = manager.original_before_apply(&config, &instance).await;
+        assert!(
+            matches!(&unavailable, OriginalSnapshot::Unavailable { reason, .. } if reason.contains("daemon is busy")),
+            "{unavailable:?}"
+        );
+        let refused = unavailable
+            .ensure_known(7, &service.name)
+            .expect_err("an unreadable original refuses");
+        assert!(
+            matches!(&refused, ExternalServiceError::UpdateRefused { id: 7, reason } if reason.contains("Nothing was stopped or saved")),
+            "{refused:?}"
+        );
+    }
+
+    /// A fake agent whose status route answers `status` with `body`.
+    async fn status_agent(
+        status: axum::http::StatusCode,
+        body: serde_json::Value,
+    ) -> crate::remote_service_client::RemoteServiceClient {
+        let app = axum::Router::new().fallback(move || {
+            let body = body.clone();
+            async move { (status, body.to_string()) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the fake agent");
+        let address = listener.local_addr().expect("its address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        crate::remote_service_client::RemoteServiceClient::new(
+            format!("http://{address}"),
+            "node-token".to_string(),
+            "worker-3".to_string(),
+        )
+        .expect("an agent client")
+    }
+
+    /// Review of #2555: a worker's status read that timed out (504) was
+    /// taken as "no container", and the apply stopped it. Only the agent's
+    /// answer without a container is absent.
+    #[tokio::test]
+    async fn a_worker_status_that_cannot_be_read_is_unavailable_not_absent() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let manager = manager(rollback_db(), &fake);
+
+        let timed_out = status_agent(
+            axum::http::StatusCode::GATEWAY_TIMEOUT,
+            serde_json::json!({ "success": false, "data": null, "error": "status read timed out" }),
+        )
+        .await;
+        let snapshot = manager
+            .original_on_worker(&timed_out, 3, "postgres-postgres-test")
+            .await;
+        assert!(
+            matches!(&snapshot, OriginalSnapshot::Unavailable { container, .. } if container == "postgres-postgres-test"),
+            "{snapshot:?}"
+        );
+        assert!(snapshot.ensure_known(7, "postgres-test").is_err());
+
+        let missing = status_agent(
+            axum::http::StatusCode::OK,
+            serde_json::json!({ "success": true, "error": null, "data": {
+                "container_name": "postgres-postgres-test",
+                "container_id": null,
+                "running": false,
+                "health": null,
+            } }),
+        )
+        .await;
+        assert_eq!(
+            manager
+                .original_on_worker(&missing, 3, "postgres-postgres-test")
+                .await,
+            OriginalSnapshot::Absent
+        );
     }
 
     /// Review of #2555: Garage's inspection failure left both its edited

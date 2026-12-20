@@ -145,13 +145,13 @@ impl NodeServiceRuntime for StubRuntime {
         _project_slug: &str,
         _environment_slug: &str,
         _docker: Arc<Docker>,
-        published_address: Option<std::net::IpAddr>,
+        reach: temps_service_protocol::PublishedReach,
         _postgres_login: Option<temps_service_protocol::RuntimePostgresLogin>,
     ) -> Result<HashMap<String, String>, NodeServiceError> {
         self.provisioned_through
             .lock()
             .expect("provisioned_through")
-            .push(published_address);
+            .push(reach.connect_address());
         Err(not_available("provision"))
     }
 
@@ -163,12 +163,12 @@ impl NodeServiceRuntime for StubRuntime {
         _project_slug: &str,
         _environment_slug: &str,
         _docker: Arc<Docker>,
-        published_address: Option<std::net::IpAddr>,
+        reach: temps_service_protocol::PublishedReach,
     ) -> Result<HashMap<String, String>, NodeServiceError> {
         self.provisioned_through
             .lock()
             .expect("provisioned_through")
-            .push(published_address);
+            .push(reach.connect_address());
         Err(not_available("preview"))
     }
 
@@ -180,6 +180,7 @@ impl NodeServiceRuntime for StubRuntime {
         _project_slug: &str,
         _environment_slug: &str,
         _docker: Arc<Docker>,
+        _reach: temps_service_protocol::PublishedReach,
     ) -> Result<(), NodeServiceError> {
         Err(not_available("revoke"))
     }
@@ -188,7 +189,7 @@ impl NodeServiceRuntime for StubRuntime {
         &self,
         _config: ServiceConfig,
         _docker: Arc<Docker>,
-        _published_address: Option<std::net::IpAddr>,
+        _reach: temps_service_protocol::PublishedReach,
     ) -> Result<HealthProbeResult, NodeServiceError> {
         Err(not_available("probe"))
     }
@@ -206,7 +207,7 @@ impl NodeServiceRuntime for StubRuntime {
         &self,
         _config: ServiceConfig,
         _docker: Arc<Docker>,
-        _published_address: Option<std::net::IpAddr>,
+        _reach: temps_service_protocol::PublishedReach,
     ) -> Result<RemoteWalHealthResponse, NodeServiceError> {
         Err(not_available("WAL probe"))
     }

@@ -1810,6 +1810,10 @@ pub(crate) fn upgrade_error_problem(e: &crate::services::ExternalServiceError) -
                 .build(),
         ),
         E::ServiceNotFound { .. } => Some(not_found().detail(e.to_string()).build()),
+        // An image or parameter the engine does not accept: the request is
+        // what has to change, through `PUT` and `POST .../upgrade` alike
+        // (#2555 review).
+        E::ParameterValidationFailed { .. } => Some(bad_request().detail(e.to_string()).build()),
         E::UpgradeInProgress { .. } => Some(conflict().detail(e.to_string()).build()),
         // Both "no daemon" variants go through the single shared mapping, so
         // the wording, the `error_code` and the `setup_path` are identical to
@@ -6628,6 +6632,13 @@ mod tests {
             ),
             (E::ServiceNotFound { id: 1 }, StatusCode::NOT_FOUND),
             (
+                E::ParameterValidationFailed {
+                    service_id: 1,
+                    reason: "image 'postgres:18' cannot be used".to_string(),
+                },
+                StatusCode::BAD_REQUEST,
+            ),
+            (
                 E::UpgradeInProgress {
                     id: 1,
                     upgrade_id: 2,
@@ -6650,6 +6661,65 @@ mod tests {
             name: "n".to_string()
         })
         .is_none());
+    }
+
+    /// Review of #2555: an image the engine refuses (`postgres:18`, which
+    /// has none of the backup tooling the managed image carries) was a 400
+    /// through `PUT`, but a 500 through `POST .../upgrade`, whose handler
+    /// never classified `ParameterValidationFailed`. The shared mapping does.
+    #[tokio::test]
+    async fn an_upgrade_to_an_image_the_engine_refuses_is_a_400() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let service = crate::services::test_support::encrypted_service_model(
+            7,
+            serde_json::json!({
+                "host": "localhost",
+                "port": "5432",
+                "database": "postgres",
+                "username": "postgres",
+                "password": "service-admin-password",
+                "docker_image": "gotempsh/postgres-walg:17-bookworm",
+            }),
+        );
+        let db = Arc::new(
+            MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(
+                    [Vec::<temps_entities::postgres_major_upgrades::Model>::new()],
+                )
+                .append_query_results([vec![service.clone()], Vec::new(), vec![service.clone()]])
+                .into_connection(),
+        );
+        let manager = crate::services::ExternalServiceManager::new(
+            db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "service-parameter-reveal-test",
+            )),
+            Arc::new(fake.docker()),
+            Arc::new(temps_dns::DnsRegistry::new(db)),
+        );
+
+        let error = manager
+            .upgrade_service(7, "postgres:18".to_string())
+            .await
+            .expect_err("the engine refuses the image");
+        assert!(
+            matches!(
+                error,
+                crate::services::ExternalServiceError::ParameterValidationFailed { .. }
+            ),
+            "{error:?}"
+        );
+        let problem = upgrade_error_problem(&error).expect("the shared mapping classifies it");
+        assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+        assert!(
+            fake.calls()
+                .iter()
+                .all(|call| !call.path.ends_with("/stop")),
+            "nothing is stopped: {:?}",
+            fake.calls()
+        );
     }
 
     /// Both "this host cannot run containers" variants must produce the one

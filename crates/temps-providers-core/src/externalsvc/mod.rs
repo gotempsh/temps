@@ -474,10 +474,12 @@ pub fn pin_dialled_host(parameters: &mut serde_json::Value, dial: std::net::IpAd
 }
 
 /// Whether a binding published on `host_ip` (Docker's `HostIp`) receives a
-/// connection made to `dial`: no address or `::` is every interface of both
-/// families, `0.0.0.0` every IPv4 interface, and anything else only that
+/// connection made to `dial`: no address is every interface, `0.0.0.0` every
+/// IPv4 interface, `::` every IPv6 interface (Docker may publish it
+/// IPv6-only, so it never covers an IPv4 dial), and anything else only that
 /// address. A binding on another interface, or on the other family, does
-/// not: something else may listen on the dialled address and port.
+/// not: something else may listen on the dialled address and port. Docker's
+/// default publish lists both `0.0.0.0` and `::`, so it covers either.
 pub fn binding_covers(host_ip: Option<&str>, dial: std::net::IpAddr) -> bool {
     use std::net::IpAddr;
     let host_ip = host_ip.map(str::trim).unwrap_or_default();
@@ -489,7 +491,7 @@ pub fn binding_covers(host_ip: Option<&str>, dial: std::net::IpAddr) -> bool {
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host_ip);
     match bare.parse::<IpAddr>() {
-        Ok(IpAddr::V6(ip)) if ip.is_unspecified() => true,
+        Ok(IpAddr::V6(ip)) if ip.is_unspecified() => dial.is_ipv6(),
         Ok(IpAddr::V4(ip)) if ip.is_unspecified() => dial.is_ipv4(),
         Ok(ip) => ip == dial,
         Err(_) => false,
@@ -509,6 +511,23 @@ pub struct VerifiedEndpoint {
     pub ports: Vec<(String, u16)>,
 }
 
+/// How a connection made with a service's credentials reaches its
+/// container, which decides what [`verified_endpoint`] must confirm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointPath {
+    /// Through the port the container publishes on its host, reaching that
+    /// host at this address: every binding checked must cover it
+    /// ([`binding_covers`]). For a connection relayed by the node's agent
+    /// (a Mac worker's loopback relay), the address the relay forwards to,
+    /// not the loopback address the client dials.
+    Published(std::net::IpAddr),
+    /// Over the internal Docker network, to the container by name (RustFS's
+    /// `rc` session): no host binding is involved, so only the container's
+    /// identity is confirmed (labelled as the service's own, running, and
+    /// its id returned for the caller to pin).
+    ContainerNetwork,
+}
+
 /// Confirm that the control plane is about to connect, with a service's
 /// credentials, to that service's own container: the container `container`
 /// names exists, is running, and publishes every `(container_port,
@@ -520,9 +539,10 @@ pub struct VerifiedEndpoint {
 /// publishing nothing.
 ///
 /// A service Temps created is accepted only in a container labelled as its
-/// own ([`OWNER_LABELS`]), and every binding must receive a connection made
-/// to `dial`, the address the caller connects to ([`dial_address`],
-/// [`binding_covers`]).
+/// own ([`OWNER_LABELS`]), and, on a [`EndpointPath::Published`] path, every
+/// binding must receive a connection made to the address it reaches
+/// ([`dial_address`], [`binding_covers`]). On the
+/// [`EndpointPath::ContainerNetwork`] path no binding is checked.
 ///
 /// Anything it cannot confirm fails closed with
 /// [`EngineError::EndpointNotVerified`], and the caller connects to nothing:
@@ -534,7 +554,7 @@ pub async fn verified_endpoint(
     docker: &bollard::Docker,
     service_name: &str,
     container: EndpointContainer<'_>,
-    dial: std::net::IpAddr,
+    path: EndpointPath,
     ports: &[(String, u16)],
 ) -> Result<VerifiedEndpoint, EngineError> {
     let refused = |container: &str, reason: String| EngineError::EndpointNotVerified {
@@ -550,7 +570,7 @@ pub async fn verified_endpoint(
         }
         EndpointContainer::Managed { names, .. } => names,
     };
-    if ports.is_empty() {
+    if ports.is_empty() && matches!(path, EndpointPath::Published(_)) {
         return Err(refused(
             candidates.first().map(String::as_str).unwrap_or_default(),
             "no port to check was given".to_string(),
@@ -613,6 +633,13 @@ pub async fn verified_endpoint(
             "its container is not running".to_string(),
         ));
     }
+    let EndpointPath::Published(dial) = path else {
+        return Ok(VerifiedEndpoint {
+            container: container_name.to_string(),
+            container_id: info.id.clone().unwrap_or_default(),
+            ports: Vec::new(),
+        });
+    };
     for (container_port, host_port) in ports {
         let published = published_bindings(&info, container_port);
         let on_port: Vec<&(Option<String>, u16)> = published
@@ -1876,7 +1903,7 @@ mod left_as_found_tests {
                 names: &names,
                 owner: "cache",
             },
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            EndpointPath::Published(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
             &[("6379".to_string(), 6460)],
         )
         .await
@@ -2100,7 +2127,7 @@ mod left_as_found_tests {
                 names: &candidates,
                 owner: "cache",
             },
-            dial,
+            EndpointPath::Published(dial),
             &[("6379".to_string(), 6460)],
         )
         .await
@@ -2159,7 +2186,7 @@ mod left_as_found_tests {
             &docker,
             "cache",
             EndpointContainer::Imported("redis-gone"),
-            LOOPBACK,
+            EndpointPath::Published(LOOPBACK),
             &[("6379".to_string(), 6460)],
         )
         .await
@@ -2172,7 +2199,7 @@ mod left_as_found_tests {
             &docker,
             "cache",
             EndpointContainer::Imported("redis-live"),
-            LOOPBACK,
+            EndpointPath::Published(LOOPBACK),
             &[("6379".to_string(), 6460)],
         )
         .await
@@ -2251,6 +2278,14 @@ mod left_as_found_tests {
             &[("::", "6460")],
         );
         redis_container(&fake, "redis-any", true, Some("cache"), &[("", "6460")]);
+        // Docker's default publish: both wildcards.
+        redis_container(
+            &fake,
+            "redis-default",
+            true,
+            Some("cache"),
+            &[("0.0.0.0", "6460"), ("::", "6460")],
+        );
         let docker = fake.docker();
         let localhost = dial_address("localhost").expect("localhost is dialled");
         let v6 = dial_address("[::1]").expect("an IPv6 literal");
@@ -2260,6 +2295,8 @@ mod left_as_found_tests {
             ("redis-elsewhere", localhost),
             ("redis-v6", localhost),
             ("redis-v4-wild", v6),
+            // `::` alone may be IPv6-only: an IPv4 dial is not covered.
+            ("redis-v6-wild", localhost),
             ("redis-elsewhere", "192.0.2.11".parse().expect("an address")),
         ] {
             let error = check_redis(&docker, &[container], dial)
@@ -2273,7 +2310,9 @@ mod left_as_found_tests {
         }
         for (container, dial) in [
             ("redis-v4-wild", localhost),
-            ("redis-v6-wild", localhost),
+            ("redis-default", localhost),
+            ("redis-default", v6),
+            ("redis-any", localhost),
             ("redis-v6-wild", v6),
             ("redis-any", v6),
             ("redis-v6", v6),
@@ -2355,7 +2394,7 @@ mod left_as_found_tests {
                 names: &names,
                 owner: "store",
             },
-            LOOPBACK,
+            EndpointPath::Published(LOOPBACK),
             &[("3900".to_string(), 3900), ("3903".to_string(), 3903)],
         )
         .await
@@ -2373,7 +2412,7 @@ mod left_as_found_tests {
                 names: &names,
                 owner: "store",
             },
-            LOOPBACK,
+            EndpointPath::Published(LOOPBACK),
             &[("3900".to_string(), 3900), ("3903".to_string(), 3913)],
         )
         .await

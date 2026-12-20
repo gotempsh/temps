@@ -15,6 +15,7 @@ pub use temps_providers_s3::garage;
 pub use temps_providers_s3::rc_client;
 pub use temps_providers_s3::rustfs;
 pub use temps_providers_s3::s3;
+pub use temps_service_protocol::PublishedReach;
 
 use self::error::Result;
 use std::collections::HashMap;
@@ -467,16 +468,17 @@ pub(crate) enum OwnedContainerTargetError {
 /// validated provider configuration, which prevents this endpoint from
 /// becoming an arbitrary TCP/HTTP/exec primitive.
 ///
-/// `published_address` is the address the owning node publishes
-/// managed-service ports on, taken from the node's own configuration -- never
-/// from the request. See [`resolve_managed_probe_target`].
+/// `reach` is how the owning node's operations reach the ports it publishes
+/// (its bind address, and whether its agent relays them from loopback),
+/// taken from the node's own configuration -- never from the request. See
+/// [`resolve_managed_probe_target`].
 #[allow(deprecated)]
 pub async fn probe_service_health(
     mut config: ServiceConfig,
     docker: Arc<bollard::Docker>,
-    published_address: Option<IpAddr>,
+    reach: PublishedReach,
 ) -> std::result::Result<HealthProbeResult, ServiceHealthProbeError> {
-    resolve_managed_probe_target(&mut config, published_address)?;
+    resolve_managed_probe_target(&mut config, reach.connect_address())?;
     let secret_values = probe_secret_values(&config);
     if let Some(field) = missing_required_probe_credential(&config) {
         return Ok(HealthProbeResult::down(format!(
@@ -535,7 +537,7 @@ pub async fn probe_service_health(
         )),
     };
 
-    validate_owned_container_port(&mut config, instance.as_ref(), &docker)
+    validate_owned_container_port(&mut config, instance.as_ref(), &docker, reach)
         .await
         .map_err(|error| {
             ServiceHealthProbeError::Configuration(error.into_engine_error(&config.name))
@@ -565,7 +567,7 @@ pub async fn probe_service_health(
 pub async fn probe_postgres_wal_health(
     mut config: ServiceConfig,
     docker: Arc<bollard::Docker>,
-    published_address: Option<IpAddr>,
+    reach: PublishedReach,
 ) -> std::result::Result<temps_service_protocol::RemoteWalHealthResponse, ServiceHealthProbeError> {
     use temps_service_protocol::RemoteWalHealthResponse;
 
@@ -580,7 +582,7 @@ pub async fn probe_postgres_wal_health(
             ),
         ));
     }
-    resolve_managed_probe_target(&mut config, published_address)?;
+    resolve_managed_probe_target(&mut config, reach.connect_address())?;
     if let Some(field) = missing_required_probe_credential(&config) {
         return Ok(RemoteWalHealthResponse {
             snapshot: None,
@@ -591,7 +593,7 @@ pub async fn probe_postgres_wal_health(
         });
     }
     let instance = PostgresService::new(config.name.clone(), docker.clone());
-    validate_owned_container_port(&mut config, &instance, &docker)
+    validate_owned_container_port(&mut config, &instance, &docker, reach)
         .await
         .map_err(|error| {
             ServiceHealthProbeError::Configuration(error.into_engine_error(&config.name))
@@ -816,14 +818,14 @@ pub async fn provision_runtime_environment(
     project_slug: &str,
     environment_slug: &str,
     docker: Arc<bollard::Docker>,
-    published_address: Option<IpAddr>,
+    reach: PublishedReach,
     postgres_login: Option<temps_service_protocol::RuntimePostgresLogin>,
 ) -> std::result::Result<HashMap<String, String>, RuntimeProvisioningError> {
     // The admin connection that creates the database and user must reach the
     // port where the node actually published it. The app's variables do not
     // change: the engines build them from the container name and internal
     // port, never from this host.
-    resolve_runtime_target(&mut config, published_address)?;
+    resolve_runtime_target(&mut config, reach.connect_address())?;
     let instance = runtime_instance(&name, service_type, &config.parameters, docker.clone())?;
 
     // An imported service is the container it was imported from, and no
@@ -863,7 +865,7 @@ pub async fn provision_runtime_environment(
         set_runtime_container_name(&mut config, &canonical_name)?;
     }
 
-    validate_owned_container_port(&mut config, instance.as_ref(), &docker)
+    validate_owned_container_port(&mut config, instance.as_ref(), &docker, reach)
         .await
         .map_err(|error| {
             RuntimeProvisioningError::Provider(error.into_engine_error(&config.name))
@@ -920,9 +922,9 @@ pub async fn preview_runtime_environment(
     project_slug: &str,
     environment_slug: &str,
     docker: Arc<bollard::Docker>,
-    published_address: Option<IpAddr>,
+    reach: PublishedReach,
 ) -> std::result::Result<HashMap<String, String>, RuntimeProvisioningError> {
-    resolve_runtime_target(&mut config, published_address)?;
+    resolve_runtime_target(&mut config, reach.connect_address())?;
     let instance = runtime_instance(&name, service_type, &config.parameters, docker.clone())?;
     let container = recorded_container_name(&config)
         .map(str::to_string)
@@ -934,7 +936,7 @@ pub async fn preview_runtime_environment(
         });
     }
     set_runtime_container_name(&mut config, &container)?;
-    validate_owned_container_port(&mut config, instance.as_ref(), &docker)
+    validate_owned_container_port(&mut config, instance.as_ref(), &docker, reach)
         .await
         .map_err(|error| {
             RuntimeProvisioningError::Provider(error.into_engine_error(&config.name))
@@ -966,9 +968,14 @@ pub async fn verify_service_endpoint_on_node(
         &config.parameters,
         docker.clone(),
     )?;
-    verified_service_endpoint_at(&config, instance.as_ref(), &docker, dial)
-        .await
-        .map_err(|error| RuntimeProvisioningError::Provider(error.into_engine_error(&config.name)))
+    verified_service_endpoint_at(
+        &config,
+        instance.as_ref(),
+        &docker,
+        EndpointPath::Published(dial),
+    )
+    .await
+    .map_err(|error| RuntimeProvisioningError::Provider(error.into_engine_error(&config.name)))
 }
 
 /// Revoke the credentials [`provision_runtime_environment`] minted for one
@@ -986,8 +993,12 @@ pub async fn revoke_runtime_environment(
     project_slug: &str,
     environment_slug: &str,
     docker: Arc<bollard::Docker>,
+    reach: PublishedReach,
 ) -> std::result::Result<(), RuntimeProvisioningError> {
-    validate_runtime_target(&config)?;
+    // Garage's admin API is reached at the port the node publishes, like
+    // provisioning's connection; RustFS's `rc` session reaches its
+    // container over the internal Docker network.
+    resolve_runtime_target(&mut config, reach.connect_address())?;
     let unsupported = |reason: &str| {
         RuntimeProvisioningError::Provider(EngineError::engine_failure(
             "service",
@@ -1004,28 +1015,33 @@ pub async fn revoke_runtime_environment(
         )
         .map_err(RuntimeProvisioningError::Encryption)?,
     );
-    let backend: Box<dyn ManagedS3Backend> = match service_type {
+    let (backend, over_container_network): (Box<dyn ManagedS3Backend>, bool) = match service_type {
         ServiceType::S3 | ServiceType::Blob => {
             let selection = ManagedS3BackendSelection::from_parameters(&config.parameters)
                 .map_err(|e| RuntimeProvisioningError::Provider(e.into()))?;
             match selection.backend {
-                ManagedS3BackendKind::Rustfs => {
-                    Box::new(RustfsService::new(name.clone(), docker.clone(), encryption))
-                }
-                ManagedS3BackendKind::Garage => Box::new(GarageService::new(
-                    name.clone(),
-                    docker.clone(),
-                    encryption,
-                    service_type,
-                )),
+                ManagedS3BackendKind::Rustfs => (
+                    Box::new(RustfsService::new(name.clone(), docker.clone(), encryption)),
+                    true,
+                ),
+                ManagedS3BackendKind::Garage => (
+                    Box::new(GarageService::new(
+                        name.clone(),
+                        docker.clone(),
+                        encryption,
+                        service_type,
+                    )),
+                    false,
+                ),
                 ManagedS3BackendKind::Minio => {
                     return Err(unsupported("legacy MinIO services use one shared key"));
                 }
             }
         }
-        ServiceType::Rustfs => {
-            Box::new(RustfsService::new(name.clone(), docker.clone(), encryption))
-        }
+        ServiceType::Rustfs => (
+            Box::new(RustfsService::new(name.clone(), docker.clone(), encryption)),
+            true,
+        ),
         ServiceType::Mariadb
         | ServiceType::Mongodb
         | ServiceType::Postgres
@@ -1036,12 +1052,25 @@ pub async fn revoke_runtime_environment(
         }
     };
     // Revocation authenticates with the service's admin credentials: only
-    // at its own running container, at every port they are sent to (#2555
-    // review). A key that cannot be reached is not reported revoked.
+    // at its own running container (#2555 review). Over a published port,
+    // every port they are sent to must be bound where the connection
+    // reaches; over the internal Docker network no host binding is
+    // involved, so the container's identity is what is confirmed. A key
+    // that cannot be reached is not reported revoked.
     let instance = runtime_instance(&name, service_type, &config.parameters, docker.clone())?;
-    validate_owned_container_port(&mut config, instance.as_ref(), &docker)
+    let checked = if over_container_network {
+        verified_service_endpoint_at(
+            &config,
+            instance.as_ref(),
+            &docker,
+            EndpointPath::ContainerNetwork,
+        )
         .await
-        .map_err(|error| RuntimeProvisioningError::Provider(error.into_engine_error(&name)))?;
+        .map(|_| ())
+    } else {
+        validate_owned_container_port(&mut config, instance.as_ref(), &docker, reach).await
+    };
+    checked.map_err(|error| RuntimeProvisioningError::Provider(error.into_engine_error(&name)))?;
     backend
         .revoke_access_key(&config, project_slug, environment_slug)
         .await
@@ -1178,8 +1207,9 @@ async fn validate_owned_container_port(
     config: &mut ServiceConfig,
     instance: &dyn ExternalService,
     docker: &bollard::Docker,
+    reach: PublishedReach,
 ) -> std::result::Result<(), OwnedContainerTargetError> {
-    verified_service_endpoint(config, instance, docker)
+    verified_service_endpoint_via(config, instance, docker, reach)
         .await
         .map(|_| ())
 }
@@ -1231,6 +1261,20 @@ pub(crate) async fn verified_service_endpoint(
     instance: &dyn ExternalService,
     docker: &bollard::Docker,
 ) -> std::result::Result<VerifiedEndpoint, OwnedContainerTargetError> {
+    verified_service_endpoint_via(config, instance, docker, PublishedReach::default()).await
+}
+
+/// [`verified_service_endpoint`] on a node whose operations reach the ports
+/// it publishes as `reach` says: the binding is checked where the
+/// connection reaches that host (a Mac worker's relay forwards loopback to
+/// its bind address), and `config`'s host is pinned to the address the
+/// client dials (#2555 review).
+pub(crate) async fn verified_service_endpoint_via(
+    config: &mut ServiceConfig,
+    instance: &dyn ExternalService,
+    docker: &bollard::Docker,
+    reach: PublishedReach,
+) -> std::result::Result<VerifiedEndpoint, OwnedContainerTargetError> {
     let host = config
         .parameters
         .get("host")
@@ -1241,25 +1285,36 @@ pub(crate) async fn verified_service_endpoint(
             host: host.to_string(),
         }
     })?;
-    let verified = verified_service_endpoint_at(config, instance, docker, dial).await?;
+    let verified = verified_service_endpoint_at(
+        config,
+        instance,
+        docker,
+        EndpointPath::Published(reach.reached_at(dial)),
+    )
+    .await?;
     temps_providers_core::externalsvc::pin_dialled_host(&mut config.parameters, dial);
     Ok(verified)
 }
 
-/// [`verified_service_endpoint`] for a connection made to `dial` rather than
-/// to the host `config` stores: the control plane dials a worker's service at
-/// the node's data address.
+/// [`verified_service_endpoint`] for a connection that takes `path`, rather
+/// than one to the host `config` stores: the control plane dials a worker's
+/// service at the node's data address, and RustFS's `rc` session reaches its
+/// container over the internal Docker network.
 pub(crate) async fn verified_service_endpoint_at(
     config: &ServiceConfig,
     instance: &dyn ExternalService,
     docker: &bollard::Docker,
-    dial: IpAddr,
+    path: EndpointPath,
 ) -> std::result::Result<VerifiedEndpoint, OwnedContainerTargetError> {
+    // Over the internal Docker network no host port is involved, so none
+    // is required or checked.
     let mut ports = Vec::new();
-    for (container_port, parameter) in instance.credentialed_ports() {
-        let host_port = stored_host_port(config, parameter)
-            .ok_or(OwnedContainerTargetError::InvalidPort { parameter })?;
-        ports.push((container_port, host_port));
+    if matches!(path, EndpointPath::Published(_)) {
+        for (container_port, parameter) in instance.credentialed_ports() {
+            let host_port = stored_host_port(config, parameter)
+                .ok_or(OwnedContainerTargetError::InvalidPort { parameter })?;
+            ports.push((container_port, host_port));
+        }
     }
 
     let imported = recorded_container_name(config);
@@ -1280,7 +1335,7 @@ pub(crate) async fn verified_service_endpoint_at(
         }
     };
 
-    verified_endpoint(docker, &config.name, container, dial, &ports)
+    verified_endpoint(docker, &config.name, container, path, &ports)
         .await
         .map_err(OwnedContainerTargetError::Endpoint)
 }
@@ -1320,6 +1375,7 @@ mod revoke_runtime_environment_tests {
             "shop",
             "prod",
             unused_docker(),
+            PublishedReach::default(),
         )
         .await
         .expect_err("a database has no managed S3 credentials");
@@ -1339,6 +1395,7 @@ mod revoke_runtime_environment_tests {
             "shop",
             "prod",
             unused_docker(),
+            PublishedReach::default(),
         )
         .await
         .expect_err("legacy MinIO has no per-environment keys");
@@ -1358,6 +1415,7 @@ mod revoke_runtime_environment_tests {
             "shop",
             "prod",
             unused_docker(),
+            PublishedReach::default(),
         )
         .await
         .expect_err("only the owning node's loopback is a valid target");
@@ -1460,7 +1518,7 @@ mod verified_endpoint_tests {
                 "shop",
                 "production",
                 Arc::new(fake.docker()),
-                None,
+                PublishedReach::default(),
                 Some(temps_service_protocol::RuntimePostgresLogin {
                     id: uuid::Uuid::new_v4().to_string(),
                     password: "project-password".to_string(),
@@ -1495,8 +1553,12 @@ mod verified_endpoint_tests {
             .expect("start the fake Docker API");
         container(&fake, "postgres-orders", false, port, None);
 
-        let result =
-            probe_service_health(postgres_config(port), Arc::new(fake.docker()), None).await;
+        let result = probe_service_health(
+            postgres_config(port),
+            Arc::new(fake.docker()),
+            PublishedReach::default(),
+        )
+        .await;
         assert!(
             matches!(
                 &result,
@@ -1530,7 +1592,7 @@ mod verified_endpoint_tests {
             "shop",
             "production",
             Arc::new(fake.docker()),
-            None,
+            PublishedReach::default(),
             None,
         )
         .await;
@@ -1650,6 +1712,7 @@ mod verified_endpoint_tests {
             "shop",
             "production",
             Arc::new(fake.docker()),
+            PublishedReach::default(),
         )
         .await;
         let Err(RuntimeProvisioningError::Provider(EngineError::EndpointNotVerified {
@@ -1720,5 +1783,242 @@ mod verified_endpoint_tests {
         verify_service_endpoint_on_node(config, data_address, Arc::new(fake.docker()))
             .await
             .expect("published on the address it is dialled at");
+    }
+
+    fn garage_instance(
+        config: &ServiceConfig,
+        fake: &temps_docker_capture::FakeDocker,
+    ) -> Box<dyn ExternalService> {
+        runtime_instance(
+            "media",
+            ServiceType::S3,
+            &config.parameters,
+            Arc::new(fake.docker()),
+        )
+        .expect("a Garage engine")
+    }
+
+    /// Review of #2555: a Mac worker's relay listens on loopback and
+    /// forwards to the address the worker publishes on, so a client dialling
+    /// loopback reaches the binding on that address. The binding is checked
+    /// where the relay delivers the connection, and the client still dials
+    /// loopback.
+    #[tokio::test]
+    async fn a_mac_relay_is_checked_against_the_address_it_forwards_to() {
+        let mesh: IpAddr = "10.100.0.8".parse().expect("an address");
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let mut config = garage_config(39000, 39030);
+        let instance = garage_instance(&config, &fake);
+        garage_container_on(
+            &fake,
+            &instance.get_docker_container_name(),
+            "10.100.0.8",
+            39000,
+            39030,
+        );
+        let docker = fake.docker();
+
+        let relayed = PublishedReach::relayed(mesh);
+        assert_eq!(relayed.connect_address(), None, "the client dials loopback");
+        let verified =
+            verified_service_endpoint_via(&mut config, instance.as_ref(), &docker, relayed)
+                .await
+                .expect("the relay delivers loopback connections to the mesh binding");
+        assert_eq!(verified.container_id, "garage-container-id");
+        assert_eq!(config.parameters["host"], "127.0.0.1");
+
+        // Without the relay, loopback reaches nothing on this node.
+        let mut config = garage_config(39000, 39030);
+        let error = verified_service_endpoint_via(
+            &mut config,
+            instance.as_ref(),
+            &docker,
+            PublishedReach::direct(None),
+        )
+        .await
+        .expect_err("nothing is bound on loopback");
+        assert!(error.to_string().contains("not on 127.0.0.1"), "{error}");
+    }
+
+    /// Review of #2555: a worker checked its own services against the stored
+    /// `localhost`, while it publishes them on its bind address. The check
+    /// uses the address the worker connects through, the one it publishes
+    /// on; `localhost` with nothing bound there is still refused.
+    #[tokio::test]
+    async fn a_worker_checks_its_services_at_the_address_it_publishes_on() {
+        let bind: IpAddr = "10.100.0.8".parse().expect("an address");
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let mut config = garage_config(39000, 39030);
+        let instance = garage_instance(&config, &fake);
+        garage_container_on(
+            &fake,
+            &instance.get_docker_container_name(),
+            "10.100.0.8",
+            39000,
+            39030,
+        );
+        let docker = fake.docker();
+
+        let reach = PublishedReach::direct(Some(bind));
+        resolve_runtime_target(&mut config, reach.connect_address())
+            .expect("the stored loopback host resolves to the bind address");
+        verified_service_endpoint_via(&mut config, instance.as_ref(), &docker, reach)
+            .await
+            .expect("published on the worker's bind address");
+        assert_eq!(config.parameters["host"], "10.100.0.8");
+
+        let mut config = garage_config(39000, 39030);
+        let error = verified_service_endpoint_via(
+            &mut config,
+            instance.as_ref(),
+            &docker,
+            PublishedReach::direct(None),
+        )
+        .await
+        .expect_err("nothing is bound on loopback");
+        assert!(error.to_string().contains("not on 127.0.0.1"), "{error}");
+    }
+
+    fn rustfs_config() -> ServiceConfig {
+        ServiceConfig {
+            name: "media".to_string(),
+            service_type: ServiceType::S3,
+            version: None,
+            parameters: serde_json::json!({
+                "backend": "rustfs",
+                "host": "localhost",
+                "port": "39100",
+                "access_key": "rustfs-admin",
+                "secret_key": "s".repeat(40),
+                "region": "us-east-1",
+            }),
+        }
+    }
+
+    /// A RustFS container named `name` publishing its API on `host_ip`,
+    /// labelled as service `media`'s when `labelled`.
+    fn rustfs_container(
+        fake: &temps_docker_capture::FakeDocker,
+        name: &str,
+        host_ip: &str,
+        labelled: bool,
+    ) {
+        let labels = if labelled {
+            serde_json::json!({
+                "temps.service_type": "s3",
+                "temps.service_name": "media",
+            })
+        } else {
+            serde_json::json!({})
+        };
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            &format!("/containers/{name}/json"),
+            200,
+            serde_json::json!({
+                "Id": "rustfs-container-id",
+                "Name": format!("/{name}"),
+                "Config": { "Labels": labels },
+                "State": { "Running": true, "Status": "running" },
+                "NetworkSettings": { "Ports": {
+                    "9000/tcp": [{ "HostIp": host_ip, "HostPort": "39100" }]
+                } },
+            }),
+        );
+    }
+
+    fn rustfs_container_name(fake: &temps_docker_capture::FakeDocker) -> String {
+        runtime_instance(
+            "media",
+            ServiceType::S3,
+            &rustfs_config().parameters,
+            Arc::new(fake.docker()),
+        )
+        .expect("a RustFS engine")
+        .get_docker_container_name()
+    }
+
+    /// Review of #2555: RustFS revokes a key through an `rc` session that
+    /// reaches the container over the internal Docker network, yet the
+    /// revoke required a host binding on loopback, so a worker publishing
+    /// only on its private address could never unlink a project. No host
+    /// binding is involved on that path: the container's identity is what
+    /// is confirmed, and the revoke goes on to the `rc` helper.
+    #[tokio::test]
+    async fn a_rustfs_key_is_revoked_over_the_container_network_on_a_private_binding() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let name = rustfs_container_name(&fake);
+        rustfs_container(&fake, &name, "10.100.0.8", true);
+
+        let result = revoke_runtime_environment(
+            "media".to_string(),
+            ServiceType::S3,
+            rustfs_config(),
+            "shop",
+            "production",
+            Arc::new(fake.docker()),
+            PublishedReach::direct(Some("10.100.0.8".parse().expect("an address"))),
+        )
+        .await;
+        // The fake daemon refuses to create the helper: everything before it,
+        // the endpoint check included, passed.
+        let error = result.expect_err("the fake daemon creates no helper");
+        assert!(
+            error
+                .to_string()
+                .contains("creating the rc helper container"),
+            "{error}"
+        );
+        assert!(
+            fake.calls()
+                .iter()
+                .any(|call| call.method == "POST" && call.path == "/containers/create"),
+            "the revoke reached the rc helper"
+        );
+    }
+
+    /// Over the internal Docker network the container's ownership label is
+    /// what proves it is the service's: an unlabelled container with the
+    /// expected name is never sent the service's admin credentials.
+    #[tokio::test]
+    async fn an_unlabelled_container_is_refused_over_the_container_network() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let name = rustfs_container_name(&fake);
+        rustfs_container(&fake, &name, "10.100.0.8", false);
+
+        let result = revoke_runtime_environment(
+            "media".to_string(),
+            ServiceType::S3,
+            rustfs_config(),
+            "shop",
+            "production",
+            Arc::new(fake.docker()),
+            PublishedReach::direct(Some("10.100.0.8".parse().expect("an address"))),
+        )
+        .await;
+        assert!(
+            matches!(
+                &result,
+                Err(RuntimeProvisioningError::Provider(
+                    EngineError::EndpointNotVerified { .. }
+                ))
+            ),
+            "{result:?}"
+        );
+        assert!(
+            !fake
+                .calls()
+                .iter()
+                .any(|call| call.path == "/containers/create"),
+            "no helper was started for a container that is not the service's"
+        );
     }
 }
