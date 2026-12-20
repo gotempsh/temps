@@ -196,6 +196,24 @@ test('a failed refresh keeps the switches and says the list may be out of date',
   expect(html).toContain('Showing last-known data')
 })
 
+test('a refresh refused for lack of access shows only the access-denied view, even with cached switches', () => {
+  for (const [status, title] of [
+    [401, 'Unauthorized'],
+    [403, 'Forbidden'],
+  ] as const) {
+    // The generated client throws the Problem Details body.
+    const refused = Object.assign(new Error(title), {
+      title,
+      status,
+      detail: 'Requires notifications:read permission',
+    })
+    const html = render(response(), 'admin', refused)
+    expect(html).toContain('data-read-failure="forbidden"')
+    expect(html).not.toContain('role="switch"')
+    expect(html).not.toContain('Administrator created or promoted')
+  }
+})
+
 test('lost notifications are summarised, and nothing is shown when none were lost', () => {
   expect(securityNotificationLosses(response())).toBeNull()
   expect(

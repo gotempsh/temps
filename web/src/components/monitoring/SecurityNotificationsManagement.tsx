@@ -74,10 +74,11 @@ export function SecurityNotificationsManagement({
       </div>
     )
   }
-  const retry = isForbiddenRead(query.error)
-    ? undefined
-    : () => void query.refetch()
-  if (query.isError && !query.data) {
+  const forbidden = isForbiddenRead(query.error)
+  const retry = forbidden ? undefined : () => void query.refetch()
+  // Lost access replaces the switches even when some are cached: the user
+  // can no longer read them, let alone change them.
+  if (query.isError && (!query.data || forbidden)) {
     return (
       <ReadFailure
         resource="Security notifications"
