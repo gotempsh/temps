@@ -214,6 +214,19 @@ pub(super) struct InjectedDeploymentToken {
     pub uploads_source_maps: bool,
 }
 
+/// What the rest of the plan may use when Temps injects no deployment token
+/// (it was withheld, could not be provided, or the API address could not be
+/// read): a `TEMPS_API_TOKEN` the project set itself still serves the OTLP
+/// exporter, as it did before, and never the source-map upload.
+pub(super) fn without_deployment_token(
+    env_vars: &HashMap<String, String>,
+) -> InjectedDeploymentToken {
+    InjectedDeploymentToken {
+        otel_token: env_vars.get("TEMPS_API_TOKEN").cloned(),
+        uploads_source_maps: false,
+    }
+}
+
 /// Puts the deployment's Temps API token in `env_vars` as `TEMPS_API_TOKEN`,
 /// and says what the OTLP exporter and the source-map upload may use.
 ///
@@ -229,10 +242,7 @@ pub(super) fn insert_deployment_token(
     project_id: i32,
     environment_id: i32,
 ) -> InjectedDeploymentToken {
-    let project_token = || InjectedDeploymentToken {
-        otel_token: env_vars.get("TEMPS_API_TOKEN").cloned(),
-        uploads_source_maps: false,
-    };
+    let project_token = || without_deployment_token(env_vars);
     match outcome {
         Ok(DeploymentTokenForDeploy::Issued(issued)) => {
             debug!(
@@ -896,8 +906,7 @@ impl DeploymentEnvResolver {
 
         // The external URL, or the internal URL when the external one is unset
         // or names the machine itself and would point the container at itself.
-        let mut otel_token = None;
-        match self.config_service.workload_api_base_url().await {
+        let otel_token = match self.config_service.workload_api_base_url().await {
             Ok(base_url) => {
                 // Set the API URL - this is always available
                 env_vars_map.insert("TEMPS_API_URL".to_string(), format!("{}/api", base_url));
@@ -910,9 +919,8 @@ impl DeploymentEnvResolver {
                         Some(deployment.id),
                     )
                     .await;
-                otel_token =
-                    insert_deployment_token(&mut env_vars_map, outcome, project.id, environment.id)
-                        .otel_token;
+                insert_deployment_token(&mut env_vars_map, outcome, project.id, environment.id)
+                    .otel_token
             }
             Err(e) => {
                 // Warn about external URL failure but don't fail the deployment
@@ -921,8 +929,9 @@ impl DeploymentEnvResolver {
                     TEMPS_API_URL and TEMPS_API_TOKEN environment variables will NOT be included.",
                     e
                 );
+                without_deployment_token(&env_vars_map).otel_token
             }
-        }
+        };
 
         // 5. OpenTelemetry environment variables for automatic instrumentation
         // Standard OTel SDK env vars so deployed apps can send traces/metrics/logs
@@ -995,7 +1004,8 @@ mod tests {
         apply_secrets_manager_layer, cron_secret, insert_deployment_token,
         merge_environment_variable_layers, merge_managed_service_environment,
         otel_exporter_headers, otlp_endpoint, select_effective_environment_variables,
-        DeploymentEnvResolutionError, InjectedDeploymentToken, CRON_SECRET_ENV,
+        without_deployment_token, DeploymentEnvResolutionError, InjectedDeploymentToken,
+        CRON_SECRET_ENV,
     };
     use crate::services::deployment_token_service::{
         DeploymentTokenForDeploy, DeploymentTokenServiceError, IssuedDeploymentToken,
@@ -1080,6 +1090,24 @@ mod tests {
             );
             assert!(env.is_empty(), "{env:?}");
         }
+    }
+
+    /// When the API address cannot be read, no token is injected, and a
+    /// TEMPS_API_TOKEN the project set still authenticates the OTLP exporter.
+    #[test]
+    fn without_an_injected_token_the_projects_own_serves_otlp() {
+        let env = HashMap::from([("TEMPS_API_TOKEN".to_string(), "dt_project_set".to_string())]);
+        let fallback = without_deployment_token(&env);
+        assert_eq!(fallback.otel_token.as_deref(), Some("dt_project_set"));
+        assert!(!fallback.uploads_source_maps);
+        assert!(
+            otel_exporter_headers(fallback.otel_token.as_deref(), None, "app")
+                .contains("Authorization=Bearer%20dt_project_set")
+        );
+        assert_eq!(
+            without_deployment_token(&HashMap::new()),
+            InjectedDeploymentToken::default()
+        );
     }
 
     /// A TEMPS_API_TOKEN the project set itself is left in place and still

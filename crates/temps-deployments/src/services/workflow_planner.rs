@@ -961,7 +961,7 @@ impl WorkflowPlanner {
 
         // The external URL, or the internal URL when the external one is unset
         // or names the machine itself and would point the container at itself.
-        let mut otel_token = None;
+        let otel_token;
         let mut token_uploads_source_maps = false;
         match self.config_service.workload_api_base_url().await {
             Ok(base_url) => {
@@ -993,6 +993,8 @@ impl WorkflowPlanner {
                     TEMPS_API_URL and TEMPS_API_TOKEN environment variables will NOT be included.",
                     e
                 );
+                otel_token =
+                    super::env_resolver::without_deployment_token(&env_vars_map).otel_token;
             }
         }
 
