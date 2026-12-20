@@ -117,7 +117,13 @@ test('a request through an agent key is named by the key and who issued it', asy
 test('an empty log says what will appear', async () => {
   const api = mockApi({
     'GET /vault-access-events': () =>
-      jsonResponse({ items: [], total: 0, page: 1, page_size: 20 }),
+      jsonResponse({
+        items: [],
+        total: 0,
+        page: 1,
+        page_size: 20,
+        coverage: { recorded: true, reason: null },
+      }),
   })
   const page = view({ sandboxId: 'sbx_fixture' })
   await waitFor(() => expect(page.getByText('No requests yet')).toBeTruthy())
@@ -131,6 +137,27 @@ test('a sandbox on a worker node says plainly that it is not logged, and asks no
   expect(page.getByText(/runs on worker-1/)).toBeTruthy()
   await new Promise((resolve) => setTimeout(resolve, 20))
   expect(api.calls).toHaveLength(0)
+  api.restore()
+})
+
+test('a sandbox the server reports as not recorded says so instead of an empty log', async () => {
+  const api = mockApi({
+    'GET /vault-access-events': () =>
+      jsonResponse({
+        items: [],
+        total: 0,
+        page: 1,
+        page_size: 20,
+        coverage: {
+          recorded: false,
+          reason: 'This sandbox runs on a worker node.',
+        },
+      }),
+  })
+  const page = view({ sandboxId: 'sbx_fixture' })
+  await waitFor(() => expect(page.getByText('Requests not recorded')).toBeTruthy())
+  expect(page.getByText('This sandbox runs on a worker node.')).toBeTruthy()
+  expect(page.queryByText('No requests yet')).toBeNull()
   api.restore()
 })
 

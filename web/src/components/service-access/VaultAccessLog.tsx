@@ -184,6 +184,20 @@ export function VaultAccessLog({
             </div>
           ))}
         </div>
+      ) : total === 0 && events.data?.coverage.recorded === false ? (
+        // A sandbox on a worker node: an empty list would read as one that
+        // made no requests.
+        <div className="rounded-lg border bg-card text-card-foreground">
+          <EmptyState
+            size="compact"
+            icon={ScrollText}
+            title="Requests not recorded"
+            description={
+              events.data.coverage.reason ??
+              'Requests from this sandbox are not recorded in the access log yet.'
+            }
+          />
+        </div>
       ) : total === 0 ? (
         <div className="rounded-lg border bg-card text-card-foreground">
           <EmptyState

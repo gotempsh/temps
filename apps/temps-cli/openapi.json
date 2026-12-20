@@ -158,6 +158,26 @@
         ],
         "type": "string"
       },
+      "AccessLogCoverage": {
+        "description": "What the access log records for a filter.",
+        "properties": {
+          "reason": {
+            "description": "Why the requests are not recorded, when they are not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recorded": {
+            "description": "`false` when the filter names a sandbox whose requests are not\nrecorded (it runs on a worker node).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "recorded"
+        ],
+        "type": "object"
+      },
       "AccessMethod": {
         "enum": [
           "GET",
@@ -80630,6 +80650,10 @@
               }
             ]
           },
+          "log_path": {
+            "description": "Record the request paths this rule allows in the access log. Off by\ndefault: every path segment is stored as `*`. On, only this rule's\nown literal prefix segments are kept; whatever a request adds past\nthem is still `*`. Turn it on only for prefixes that name no secret.",
+            "type": "boolean"
+          },
           "methods": {
             "items": {
               "$ref": "#/components/schemas/AccessMethod"
@@ -103430,6 +103454,10 @@
       },
       "VaultAccessEventList": {
         "properties": {
+          "coverage": {
+            "$ref": "#/components/schemas/AccessLogCoverage",
+            "description": "Whether the log records what this filter asks about, so an empty\nlist can be told apart from requests that are not recorded."
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/VaultAccessEventResponse"
@@ -103456,7 +103484,8 @@
           "items",
           "page",
           "page_size",
-          "total"
+          "total",
+          "coverage"
         ],
         "type": "object"
       },
@@ -126103,9 +126132,6 @@
           },
           "404": {
             "description": "Not found"
-          },
-          "409": {
-            "description": "An agent key: issue a new one and revoke it instead"
           },
           "428": {
             "description": "Recent MFA verification required"

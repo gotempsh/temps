@@ -59,6 +59,21 @@ export type AccessCapability = {
 
 export type AccessCapabilityState = 'available' | 'integration_unavailable';
 
+/**
+ * What the access log records for a filter.
+ */
+export type AccessLogCoverage = {
+    /**
+     * Why the requests are not recorded, when they are not.
+     */
+    reason?: string | null;
+    /**
+     * `false` when the filter names a sandbox whose requests are not
+     * recorded (it runs on a worker node).
+     */
+    recorded: boolean;
+};
+
 export type AccessMethod = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
 export type AccessPermission = 'apps_edit' | 'organizations_read';
@@ -37852,6 +37867,13 @@ export type SafetyCheck = {
 export type SandboxAccessPolicy = {
     delivery?: CredentialDelivery | null;
     github_repository?: GithubRepositoryAccess | null;
+    /**
+     * Record the request paths this rule allows in the access log. Off by
+     * default: every path segment is stored as `*`. On, only this rule's
+     * own literal prefix segments are kept; whatever a request adds past
+     * them is still `*`. Turn it on only for prefixes that name no secret.
+     */
+    log_path?: boolean;
     methods: Array<AccessMethod>;
     /**
      * HTTPS origin only; no path, userinfo, query, fragment or non-443 port.
@@ -48627,6 +48649,11 @@ export type VariantWeight = {
 };
 
 export type VaultAccessEventList = {
+    /**
+     * Whether the log records what this filter asks about, so an empty
+     * list can be told apart from requests that are not recorded.
+     */
+    coverage: AccessLogCoverage;
     items: Array<VaultAccessEventResponse>;
     page: number;
     page_size: number;
@@ -60625,10 +60652,6 @@ export type RotateApiKeyErrors = {
      * Not found
      */
     404: unknown;
-    /**
-     * An agent key: issue a new one and revoke it instead
-     */
-    409: unknown;
     /**
      * Recent MFA verification required
      */
