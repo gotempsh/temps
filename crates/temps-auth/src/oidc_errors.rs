@@ -119,20 +119,20 @@ pub enum OidcError {
     },
 
     /// SECURITY: the provider was revoked or disabled while this login was in
-    /// flight, so the session it had just created was deleted again before
-    /// the cookie was issued -- see
-    /// `OidcService::assert_provider_live_for_session`.
+    /// flight, so the credential it had just issued (session, MFA challenge
+    /// or required password change) was discarded again before the cookie
+    /// was written -- see `OidcService::assert_provider_live_for_credential`.
     #[error(
-        "OIDC provider {provider_id} was revoked or disabled while this login was in progress; the session it created was discarded"
+        "OIDC provider {provider_id} was revoked or disabled while this login was in progress; the credential it issued was discarded"
     )]
     ProviderRevokedDuringLogin { provider_id: i32 },
 
     /// The user's single sign-on link was reset while this sign-in was in
-    /// flight, so the session or challenge it had just created was deleted
-    /// again before the cookie was issued -- see
-    /// `OidcService::assert_identity_bound_for_session`.
+    /// flight, so the credential it had just issued (session, MFA challenge
+    /// or required password change) was discarded again before the cookie
+    /// was written -- see `OidcService::assert_identity_bound_for_credential`.
     #[error(
-        "The single sign-on link of user {user_id} at OIDC provider {provider_id} was reset while this sign-in was in progress; the session it created was discarded"
+        "The single sign-on link of user {user_id} at OIDC provider {provider_id} was reset while this sign-in was in progress; the credential it issued was discarded"
     )]
     LinkResetDuringLogin { user_id: i32, provider_id: i32 },
 

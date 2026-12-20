@@ -40,6 +40,66 @@ use crate::oidc_errors::OidcError;
 /// a forgotten one does not leave the account linkable.
 pub const SSO_LINK_PERMIT_MINUTES: i64 = 60;
 
+/// A credential the single sign-on callback hands to the browser. Each one
+/// is kept only while the provider is live and the identity that earned it
+/// is still bound to the account; otherwise [`SignInCredential::discard`]
+/// removes it before the cookie is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInCredential<'a> {
+    /// A `sessions` row keyed by this token: a full session or a pending MFA
+    /// challenge.
+    Session(&'a str),
+    /// The first-login password-change credential stored in
+    /// `users.password_reset_token`, issued instead of a session to an
+    /// account that still has a temporary password. It sets the account's
+    /// password, so it is held to the same checks as a session.
+    RequiredPasswordChange(&'a str),
+}
+
+impl SignInCredential<'_> {
+    /// Remove this credential inside the caller's transaction. Selected by
+    /// the credential's own stored value, which nobody else holds, so no
+    /// other session or token is touched.
+    pub(crate) async fn discard<C: ConnectionTrait>(self, conn: &C) -> Result<(), sea_orm::DbErr> {
+        match self {
+            SignInCredential::Session(token) => {
+                temps_entities::sessions::Entity::delete_many()
+                    .filter(
+                        temps_entities::sessions::Column::SessionToken
+                            .eq(crate::auth_service::stored_session_token(token)),
+                    )
+                    .exec(conn)
+                    .await?;
+            }
+            SignInCredential::RequiredPasswordChange(token) => {
+                let stored =
+                    crate::auth_service::PasswordTokenPurpose::FirstLogin.stored_value(token);
+                users::Entity::update_many()
+                    .col_expr(
+                        users::Column::PasswordResetToken,
+                        Expr::value(Option::<String>::None),
+                    )
+                    .col_expr(
+                        users::Column::PasswordResetExpires,
+                        Expr::value(Option::<chrono::DateTime<Utc>>::None),
+                    )
+                    .filter(users::Column::PasswordResetToken.eq(stored))
+                    .exec(conn)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Which kind of credential, for logs.
+    pub(crate) fn kind(self) -> &'static str {
+        match self {
+            SignInCredential::Session(_) => "session",
+            SignInCredential::RequiredPasswordChange(_) => "required password change",
+        }
+    }
+}
+
 /// How a sign-in reached its account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OidcResolution {
@@ -356,7 +416,10 @@ impl OidcService {
             .one(&txn)
             .await?;
 
-        let mut permit_used = false;
+        // `Linked` only when this transaction binds the identity: a concurrent
+        // first sign-in by the same identity that bound it first makes this
+        // one a returning sign-in, so the link is recorded (and audited) once.
+        let mut resolution = OidcResolution::Returning;
         match bound {
             // A concurrent sign-in by the same identity linked it first.
             Some(identity) if identity.subject == sub => {}
@@ -412,7 +475,7 @@ impl OidcService {
                             provider_id: provider.id,
                         });
                     }
-                    permit_used = true;
+                    resolution = OidcResolution::Linked { permit_used: true };
                 }
                 if permit.is_some() {
                     user_sso_link_permits::Entity::delete_by_id(user.id)
@@ -427,6 +490,9 @@ impl OidcService {
                 }
                 .insert(&txn)
                 .await?;
+                if resolution == OidcResolution::Returning {
+                    resolution = OidcResolution::Linked { permit_used: false };
+                }
             }
         }
 
@@ -437,11 +503,12 @@ impl OidcService {
             linked = active.update(&txn).await?;
         }
         txn.commit().await?;
-        Ok((linked, OidcResolution::Linked { permit_used }))
+        Ok((linked, resolution))
     }
 
     /// Remove every identity bound to `user_id`, end all of the user's
-    /// sessions, and let their next sign-in link an identity again.
+    /// sessions and any pending first-login password change, and let their
+    /// next sign-in link an identity again.
     ///
     /// For an administrator to use when a user's identity at the provider was
     /// replaced (a new directory account for the same person). The user's
@@ -465,9 +532,20 @@ impl OidcService {
             .exec(&txn)
             .await?
             .rows_affected;
+        // A first-login password-change credential is a sign-in in progress
+        // like a pending session: one an SSO callback issued before this
+        // reset would otherwise still set the account's password after it.
+        // An email-reset token is the address holder's own and stays.
+        let password_change_revoked = user.password_reset_token.as_deref().is_some_and(|stored| {
+            crate::auth_service::PasswordTokenPurpose::FirstLogin.is_stored(stored)
+        });
         let mut active: users::ActiveModel = user.into();
         active.oidc_provider_id = Set(None);
         active.oidc_subject = Set(None);
+        if password_change_revoked {
+            active.password_reset_token = Set(None);
+            active.password_reset_expires = Set(None);
+        }
         let user = active.update(&txn).await?;
 
         let revoked = crate::user_service::revoke_sessions_except(&txn, user_id, None).await?;
@@ -480,7 +558,8 @@ impl OidcService {
             identities_removed,
             sessions_revoked = revoked.sessions,
             ingress_grants_revoked = revoked.ingress_grants,
-            "Single sign-on link reset; the user's sessions and ingress login grants were revoked"
+            password_change_revoked,
+            "Single sign-on link reset; the user's sessions, ingress login grants and any pending password change were revoked"
         );
         Ok(SsoLinkReset {
             user,
@@ -490,27 +569,35 @@ impl OidcService {
         })
     }
 
-    /// Keep the session (or pending MFA challenge) a sign-in just created only
-    /// if the identity it signed in with is still bound to the account.
+    /// Keep a credential a sign-in just issued (a session, a pending MFA
+    /// challenge, or a required password change) only if the identity it
+    /// signed in with is still bound to the account.
     ///
     /// [`Self::reset_user_sso_link`] holds the user's row lock exclusively
-    /// for its whole transaction; this takes it shared. Either the reset
-    /// commits first, and the binding is gone, so the token is deleted here,
-    /// or this check commits first, and the reset's revocation then sees and
-    /// deletes the committed token. A sign-in that resolved its account
-    /// before a reset therefore never keeps a session past it.
-    pub async fn assert_identity_bound_for_session(
+    /// for its whole transaction; this takes it too. Either the reset commits
+    /// first, and the binding is gone, so the credential is discarded here,
+    /// or this check commits first, and the reset then sees and revokes the
+    /// committed credential (it deletes every session and clears a pending
+    /// first-login password change). A sign-in that resolved its account
+    /// before a reset therefore never keeps a credential past it.
+    ///
+    /// Sessions take the lock shared, so concurrent sign-ins do not queue
+    /// behind each other. A password change takes it exclusively, because
+    /// discarding it writes the user row this transaction already locked.
+    pub async fn assert_identity_bound_for_credential(
         &self,
         user_id: i32,
         provider_id: i32,
         subject: &str,
-        session_token: &str,
+        credential: SignInCredential<'_>,
     ) -> Result<(), OidcError> {
         let txn = self.db.begin().await?;
-        users::Entity::find_by_id(user_id)
-            .lock_shared()
-            .one(&txn)
-            .await?;
+        let user = users::Entity::find_by_id(user_id);
+        let user = match credential {
+            SignInCredential::Session(_) => user.lock_shared(),
+            SignInCredential::RequiredPasswordChange(_) => user.lock_exclusive(),
+        };
+        user.one(&txn).await?;
         let bound = user_oidc_identities::Entity::find()
             .filter(user_oidc_identities::Column::UserId.eq(user_id))
             .filter(user_oidc_identities::Column::ProviderId.eq(provider_id))
@@ -523,19 +610,14 @@ impl OidcService {
             return Ok(());
         }
 
-        temps_entities::sessions::Entity::delete_many()
-            .filter(
-                temps_entities::sessions::Column::SessionToken
-                    .eq(crate::auth_service::stored_session_token(session_token)),
-            )
-            .exec(&txn)
-            .await?;
+        credential.discard(&txn).await?;
         txn.commit().await?;
         tracing::warn!(
             target: "temps_auth::oidc::abuse",
             user_id,
             provider_id,
-            "Discarded a session created by a sign-in that completed while the user's single sign-on link was being reset"
+            credential = credential.kind(),
+            "Discarded a credential issued by a sign-in that completed while the user's single sign-on link was being reset"
         );
         Err(OidcError::LinkResetDuringLogin {
             user_id,

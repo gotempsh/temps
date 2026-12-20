@@ -1059,7 +1059,12 @@ async fn a_sign_in_racing_a_link_reset_keeps_no_session() {
 
     fx.session_for_token(account.id, "bound-token").await;
     fx.service
-        .assert_identity_bound_for_session(account.id, provider.id, "subject-old", "bound-token")
+        .assert_identity_bound_for_credential(
+            account.id,
+            provider.id,
+            "subject-old",
+            SignInCredential::Session("bound-token"),
+        )
         .await
         .expect("a sign-in whose identity is still bound keeps its session");
     assert!(fx.token_exists("bound-token").await);
@@ -1080,7 +1085,12 @@ async fn a_sign_in_racing_a_link_reset_keeps_no_session() {
     fx.session_for_token(account.id, "raced-token").await;
     let err = fx
         .service
-        .assert_identity_bound_for_session(account.id, provider.id, "subject-old", "raced-token")
+        .assert_identity_bound_for_credential(
+            account.id,
+            provider.id,
+            "subject-old",
+            SignInCredential::Session("raced-token"),
+        )
         .await
         .expect_err("a sign-in through an identity the reset removed must fail closed");
     assert!(matches!(
@@ -1167,4 +1177,183 @@ async fn a_sign_in_racing_a_confirmation_syncs_from_the_confirmed_roles() {
         "the sign-in ran after the confirmation and dropped the role its claims no longer name"
     );
     assert!(open_elevation(&fx, account.id).await.is_none());
+}
+
+impl Fixture {
+    /// Store a password credential on `user_id` as the auth service does.
+    async fn set_password_token(
+        &self,
+        user_id: i32,
+        purpose: crate::auth_service::PasswordTokenPurpose,
+        token: &str,
+    ) {
+        let mut user: users::ActiveModel = self.reload(user_id).await.into();
+        user.must_change_password = Set(true);
+        user.password_reset_token = Set(Some(purpose.stored_value(token)));
+        user.password_reset_expires = Set(Some(Utc::now() + ChronoDuration::minutes(15)));
+        user.update(self.db.db.as_ref()).await.unwrap();
+    }
+
+    async fn password_token(&self, user_id: i32) -> Option<String> {
+        self.reload(user_id).await.password_reset_token
+    }
+}
+
+/// The first-login password change an SSO callback issues to an account that
+/// still has a temporary password sets that account's password, so a link
+/// reset ends it like a session, in either order: a credential checked
+/// before the reset is cleared by the reset, and one issued after it is
+/// discarded by the check. A credential whose identity is still bound stays.
+#[tokio::test]
+async fn a_password_change_racing_a_link_reset_does_not_survive_it() {
+    use crate::auth_service::PasswordTokenPurpose::FirstLogin;
+
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider("directory").await;
+    let account = fx.user("temporary@example.test", RoleType::User).await;
+    fx.service
+        .resolve_user(
+            provider.id,
+            &claims("subject-old", "temporary@example.test"),
+            &no_groups(),
+        )
+        .await
+        .unwrap();
+
+    // Still bound: the credential is kept.
+    fx.set_password_token(account.id, FirstLogin, "checked-first")
+        .await;
+    fx.service
+        .assert_identity_bound_for_credential(
+            account.id,
+            provider.id,
+            "subject-old",
+            SignInCredential::RequiredPasswordChange("checked-first"),
+        )
+        .await
+        .expect("a sign-in whose identity is still bound keeps its password change");
+    assert_eq!(
+        fx.password_token(account.id).await,
+        Some(FirstLogin.stored_value("checked-first"))
+    );
+
+    // The check committed first: the reset clears what it let through.
+    fx.service.reset_user_sso_link(account.id).await.unwrap();
+    let after_reset = fx.reload(account.id).await;
+    assert_eq!(after_reset.password_reset_token, None);
+    assert_eq!(after_reset.password_reset_expires, None);
+    assert!(after_reset.must_change_password);
+
+    // The reset committed first: the credential issued after it is
+    // discarded, even once a replacement identity is bound.
+    fx.service
+        .resolve_user(
+            provider.id,
+            &claims("subject-new", "temporary@example.test"),
+            &no_groups(),
+        )
+        .await
+        .unwrap();
+    fx.set_password_token(account.id, FirstLogin, "issued-after")
+        .await;
+    let err = fx
+        .service
+        .assert_identity_bound_for_credential(
+            account.id,
+            provider.id,
+            "subject-old",
+            SignInCredential::RequiredPasswordChange("issued-after"),
+        )
+        .await
+        .expect_err("a password change through an identity the reset removed must fail closed");
+    assert!(matches!(
+        err,
+        OidcError::LinkResetDuringLogin { user_id, provider_id }
+            if user_id == account.id && provider_id == provider.id
+    ));
+    assert_eq!(fx.password_token(account.id).await, None);
+}
+
+/// A reset clears only a first-login credential. An email-reset token on the
+/// same account is the address holder's own and stays, and a neighbour's
+/// first-login credential is not touched.
+#[tokio::test]
+async fn a_link_reset_leaves_other_password_tokens_alone() {
+    use crate::auth_service::PasswordTokenPurpose::{EmailReset, FirstLogin};
+
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider("directory").await;
+    let account = fx.user("person@example.test", RoleType::User).await;
+    let neighbour = fx.user("neighbour@example.test", RoleType::User).await;
+    fx.service
+        .resolve_user(
+            provider.id,
+            &claims("subject-1", "person@example.test"),
+            &no_groups(),
+        )
+        .await
+        .unwrap();
+    fx.set_password_token(account.id, EmailReset, "emailed")
+        .await;
+    fx.set_password_token(neighbour.id, FirstLogin, "neighbour")
+        .await;
+
+    fx.service.reset_user_sso_link(account.id).await.unwrap();
+
+    assert_eq!(
+        fx.password_token(account.id).await,
+        Some(EmailReset.stored_value("emailed"))
+    );
+    assert_eq!(
+        fx.password_token(neighbour.id).await,
+        Some(FirstLogin.stored_value("neighbour"))
+    );
+}
+
+/// Two first sign-ins by the same identity race to link the account: the one
+/// that binds it is `Linked`, and the one that finds the binding already in
+/// place is `Returning`, so the link is audited once.
+#[tokio::test]
+async fn a_concurrent_first_sign_in_that_finds_the_binding_is_returning() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider("directory").await;
+    let account = fx.user("person@example.test", RoleType::User).await;
+
+    let (_, first) = fx
+        .service
+        .link_identity(
+            &provider,
+            account.id,
+            "person@example.test",
+            "subject-1",
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first, OidcResolution::Linked { permit_used: false });
+
+    // The second request matched the account by email before the first one
+    // committed, so it reaches the link step with the binding already there.
+    let (_, second) = fx
+        .service
+        .link_identity(
+            &provider,
+            account.id,
+            "person@example.test",
+            "subject-1",
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second, OidcResolution::Returning);
+    assert_eq!(
+        fx.identities(account.id).await,
+        vec![(provider.id, "subject-1".to_string())]
+    );
 }

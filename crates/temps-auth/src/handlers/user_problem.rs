@@ -158,6 +158,9 @@ impl From<UserServiceError> for Problem {
             UserServiceError::SessionNotFound { .. } => problem_new(StatusCode::NOT_FOUND)
                 .with_title("Session Not Found")
                 .with_detail(err.to_string()),
+            UserServiceError::SsoChallengeEnded { .. } => problem_new(StatusCode::UNAUTHORIZED)
+                .with_title("Sign-in Challenge Ended")
+                .with_detail(err.to_string()),
         }
     }
 }

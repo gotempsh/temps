@@ -41,8 +41,8 @@ pub use cloud_sessions::{
     CLOUD_SESSION_CHECK_INTERVAL, CLOUD_SESSION_STALE_AFTER,
 };
 pub use identity::{
-    LinkedIdentity, OidcResolution, OidcResolvedUser, SsoLinkReset, SsoLinkStatus,
-    SSO_LINK_PERMIT_MINUTES,
+    LinkedIdentity, OidcResolution, OidcResolvedUser, SignInCredential, SsoLinkReset,
+    SsoLinkStatus, SSO_LINK_PERMIT_MINUTES,
 };
 pub use role_elevation::{PendingElevation, ResolvedElevation, RoleElevationView};
 use temps_core::EncryptionService;
@@ -646,7 +646,7 @@ impl OidcService {
         // All of it in one transaction that takes an exclusive lock on the
         // provider row first, so a login already in flight for this provider
         // cannot slip a freshly-created session past the session delete —
-        // see [`Self::assert_provider_live_for_session`] for the other half
+        // see [`Self::assert_provider_live_for_credential`] for the other half
         // of that handshake.
         let txn = self.db.begin().await?;
         Self::lock_provider_for_write(&txn, provider_id).await?;
@@ -717,10 +717,15 @@ impl OidcService {
     /// is guaranteed to observe the session just committed — or it is gone /
     /// disabled, and the freshly-created session is deleted again before the
     /// cookie ever reaches the browser.
-    pub async fn assert_provider_live_for_session(
+    ///
+    /// The same holds for every credential the callback issues
+    /// ([`SignInCredential`]), the first-login password change included: it
+    /// sets the account's password, so a provider revoked mid-login must not
+    /// leave one behind either.
+    pub async fn assert_provider_live_for_credential(
         &self,
         provider_id: i32,
-        session_token: &str,
+        credential: SignInCredential<'_>,
     ) -> Result<(), OidcError> {
         let txn = self.db.begin().await?;
         let live = oidc_providers::Entity::find_by_id(provider_id)
@@ -733,20 +738,14 @@ impl OidcService {
             return Ok(());
         }
 
-        txn.execute(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            // The column holds the token's digest, never the token (see
-            // `auth_service::stored_session_token`).
-            "DELETE FROM sessions WHERE session_token = $1",
-            vec![crate::auth_service::stored_session_token(session_token).into()],
-        ))
-        .await?;
+        credential.discard(&txn).await?;
         txn.commit().await?;
 
         tracing::warn!(
             target: "temps_auth::oidc::abuse",
             provider_id = provider_id,
-            "Discarded a session created by a login that completed while its OIDC provider was \
+            credential = credential.kind(),
+            "Discarded a credential issued by a login that completed while its OIDC provider was \
              being revoked or disabled"
         );
         Err(OidcError::ProviderRevokedDuringLogin { provider_id })
@@ -975,7 +974,7 @@ impl OidcService {
         // whole duration. SECURITY: this is what makes revocation win against
         // a login that is already in flight — a concurrent upsert blocks on
         // the same lock, and a callback that completes mid-revocation is
-        // rejected by `assert_provider_live_for_session`, which waits on this
+        // rejected by `assert_provider_live_for_credential`, which waits on this
         // lock before deciding whether its session may live. Committing the
         // session delete and the row delete together also removes the window
         // where sessions were gone but the provider row was still usable.
@@ -3353,7 +3352,10 @@ mod tests {
         .await
         .expect("session must insert");
         service
-            .assert_provider_live_for_session(provider.id, "live-session")
+            .assert_provider_live_for_credential(
+                provider.id,
+                SignInCredential::Session("live-session"),
+            )
             .await
             .expect("a login completing against a live provider must keep its session");
         assert!(sessions::Entity::find()
@@ -3385,7 +3387,10 @@ mod tests {
         .expect("session must insert");
 
         let err = service
-            .assert_provider_live_for_session(provider.id, "raced-session")
+            .assert_provider_live_for_credential(
+                provider.id,
+                SignInCredential::Session("raced-session"),
+            )
             .await
             .expect_err("a login completing against a revoked provider must fail closed");
         assert!(matches!(
@@ -3403,6 +3408,87 @@ mod tests {
                 .expect("query must succeed")
                 .is_none(),
             "the session created by the losing callback must be deleted again"
+        );
+    }
+
+    /// The first-login password-change credential an SSO callback issues to
+    /// an account with a temporary password sets that account's password, so
+    /// a provider revoked mid-login discards it like a session. Another
+    /// account's credential is untouched.
+    #[tokio::test]
+    async fn a_password_change_issued_after_revocation_is_discarded() {
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let provider = service
+            .upsert_managed_cloud_provider(managed_config("https://cloud.example.com"))
+            .await
+            .expect("upsert must succeed");
+        let first_login = |token: &str| {
+            Some(crate::auth_service::PasswordTokenPurpose::FirstLogin.stored_value(token))
+        };
+        let mut accounts = Vec::new();
+        for (email, token) in [
+            ("temporary@example.com", "raced-change"),
+            ("neighbour@example.com", "neighbour-change"),
+        ] {
+            accounts.push(
+                users::ActiveModel {
+                    name: Set("Temporary Password".to_string()),
+                    email: Set(email.to_string()),
+                    email_verified: Set(true),
+                    must_change_password: Set(true),
+                    password_reset_token: Set(first_login(token)),
+                    password_reset_expires: Set(Some(Utc::now() + ChronoDuration::minutes(15))),
+                    ..Default::default()
+                }
+                .insert(db.db.as_ref())
+                .await
+                .expect("test user must insert"),
+            );
+        }
+
+        assert!(service
+            .revoke_managed_cloud_provider()
+            .await
+            .expect("revoke must succeed"));
+        let err = service
+            .assert_provider_live_for_credential(
+                provider.id,
+                SignInCredential::RequiredPasswordChange("raced-change"),
+            )
+            .await
+            .expect_err("a password change issued against a revoked provider must fail closed");
+        assert!(matches!(
+            err,
+            OidcError::ProviderRevokedDuringLogin { provider_id } if provider_id == provider.id
+        ));
+
+        let reload = |id: i32| {
+            let db = db.db.clone();
+            async move {
+                users::Entity::find_by_id(id)
+                    .one(db.as_ref())
+                    .await
+                    .expect("query must succeed")
+                    .expect("user exists")
+            }
+        };
+        let raced = reload(accounts[0].id).await;
+        assert_eq!(
+            raced.password_reset_token, None,
+            "the issued credential is discarded"
+        );
+        assert_eq!(raced.password_reset_expires, None);
+        assert!(
+            raced.must_change_password,
+            "the account still has to change its password"
+        );
+        let neighbour = reload(accounts[1].id).await;
+        assert_eq!(
+            neighbour.password_reset_token,
+            first_login("neighbour-change"),
+            "another account's credential is untouched"
         );
     }
 

@@ -22,6 +22,7 @@ pub mod cli_auth_handler;
 pub mod cli_device_handler;
 mod deployment_token_service;
 mod email_templates;
+mod handler_task;
 pub mod handlers;
 #[cfg(test)]
 mod http_test_support;

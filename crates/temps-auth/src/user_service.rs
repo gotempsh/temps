@@ -258,6 +258,11 @@ pub enum UserServiceError {
     SessionNotFound { user_id: i32, session_id: i32 },
 
     #[error(
+        "The single sign-on challenge of user {user_id} ended before their second factor could be prepared; sign in again"
+    )]
+    SsoChallengeEnded { user_id: i32 },
+
+    #[error(
         "Second-factor verification for user {user_id} is locked for {retry_after_seconds}s after repeated failures"
     )]
     MfaLocked {
@@ -369,9 +374,10 @@ pub(crate) async fn holds_privileged_role<C: sea_orm::ConnectionTrait>(
 enum MfaSetupReauth<'a> {
     /// The account's current password, when it has one.
     CurrentPassword(Option<&'a str>),
-    /// A pending sign-in challenge opened by single sign-on, checked by the
-    /// caller.
-    SsoSignInChallenge,
+    /// A pending sign-in challenge opened by single sign-on, keyed by its
+    /// token. The caller checks it first; setup checks again that it is
+    /// still live under the lock it writes under.
+    SsoSignInChallenge(&'a str),
 }
 
 // Add a new struct for MFA setup data
@@ -1504,8 +1510,9 @@ impl UserService {
     pub(crate) async fn setup_mfa_at_sso_sign_in(
         &self,
         user_id: i32,
+        challenge_token: &str,
     ) -> Result<MfaSetupData, UserServiceError> {
-        self.setup_mfa_with(user_id, MfaSetupReauth::SsoSignInChallenge)
+        self.setup_mfa_with(user_id, MfaSetupReauth::SsoSignInChallenge(challenge_token))
             .await
     }
 
@@ -1537,7 +1544,7 @@ impl UserService {
         // enrolment the caller holds a fresh SSO sign-in challenge for.
         let current_password = match reauth {
             MfaSetupReauth::CurrentPassword(current_password) => Some(current_password),
-            MfaSetupReauth::SsoSignInChallenge => None,
+            MfaSetupReauth::SsoSignInChallenge(_) => None,
         };
         if let (Some(current_password), Some(hash)) =
             (current_password, &initial_user.password_hash)
@@ -1588,6 +1595,32 @@ impl UserService {
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
         if user.mfa_enabled {
             return Err(UserServiceError::MfaAlreadyEnabled(user_id));
+        }
+        // An enrolment authorized by a single sign-on challenge writes only
+        // while that challenge is still live: waiting for the setup permit
+        // and generating the candidate take time, and a challenge revoked
+        // (a link reset, a provider teardown) or expired meanwhile no longer
+        // authorizes anything. Revocations delete the challenge under this
+        // same user lock, so this read sees their result.
+        if let MfaSetupReauth::SsoSignInChallenge(token) = reauth {
+            let live = temps_entities::sessions::Entity::find()
+                .filter(
+                    temps_entities::sessions::Column::SessionToken
+                        .eq(crate::auth_service::stored_session_token(token)),
+                )
+                .filter(temps_entities::sessions::Column::UserId.eq(user_id))
+                .filter(temps_entities::sessions::Column::MfaPending.eq(true))
+                .filter(temps_entities::sessions::Column::ExpiresAt.gt(Utc::now()))
+                .one(&transaction)
+                .await?
+                .is_some();
+            if !live {
+                warn!(
+                    user_id,
+                    "MFA enrolment refused: its single sign-on challenge ended while the second factor was prepared"
+                );
+                return Err(UserServiceError::SsoChallengeEnded { user_id });
+            }
         }
 
         // Only the encrypted seed is persisted; the plaintext goes back to the

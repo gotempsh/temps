@@ -168,28 +168,36 @@ pub(crate) async fn confirm_sso_role_elevation(
     )
     .await?;
 
-    let ResolvedElevation {
-        user,
-        provider_id,
-        requested_role,
-    } = app_state
-        .oidc_service
-        .confirm_role_elevation(user_id)
-        .await?;
-    info!(
-        "Admin {} confirmed the SSO role elevation of user {user_id} to {requested_role}",
-        auth.user_id()
-    );
-    let audit = SsoRoleElevationConfirmedAudit {
-        context: audit_context(&auth, &metadata),
-        target_user_id: user_id,
-        username: user.name,
-        provider_id,
-        role: requested_role.clone(),
-    };
-    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
-        error!(user_id, "Failed to create audit log: {e}");
-    }
+    let admin_id = auth.user_id();
+    let context = audit_context(&auth, &metadata);
+    let requested_role = crate::handler_task::run_to_completion(
+        "confirm a single sign-on role request",
+        async move {
+            let ResolvedElevation {
+                user,
+                provider_id,
+                requested_role,
+            } = app_state
+                .oidc_service
+                .confirm_role_elevation(user_id)
+                .await?;
+            info!(
+                "Admin {admin_id} confirmed the SSO role elevation of user {user_id} to {requested_role}"
+            );
+            let audit = SsoRoleElevationConfirmedAudit {
+                context,
+                target_user_id: user_id,
+                username: user.name,
+                provider_id,
+                role: requested_role.clone(),
+            };
+            if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+                error!(user_id, "Failed to create audit log: {e}");
+            }
+            Ok(requested_role)
+        },
+    )
+    .await?;
     Ok(Json(SsoRoleElevationResolvedResponse {
         user_id,
         requested_role,
@@ -223,24 +231,32 @@ pub(crate) async fn dismiss_sso_role_elevation(
 ) -> Result<(StatusCode, Json<SsoRoleElevationResolvedResponse>), Problem> {
     permission_guard!(auth, UsersManage);
     admin_gate(&auth, user_id, "dismissal")?;
-    let ResolvedElevation {
-        user,
-        provider_id,
-        requested_role,
-    } = app_state
-        .oidc_service
-        .dismiss_role_elevation(user_id)
-        .await?;
-    let audit = SsoRoleElevationDismissedAudit {
-        context: audit_context(&auth, &metadata),
-        target_user_id: user_id,
-        username: user.name,
-        provider_id,
-        role: requested_role.clone(),
-    };
-    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
-        error!(user_id, "Failed to create audit log: {e}");
-    }
+    let context = audit_context(&auth, &metadata);
+    let requested_role = crate::handler_task::run_to_completion(
+        "dismiss a single sign-on role request",
+        async move {
+            let ResolvedElevation {
+                user,
+                provider_id,
+                requested_role,
+            } = app_state
+                .oidc_service
+                .dismiss_role_elevation(user_id)
+                .await?;
+            let audit = SsoRoleElevationDismissedAudit {
+                context,
+                target_user_id: user_id,
+                username: user.name,
+                provider_id,
+                role: requested_role.clone(),
+            };
+            if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+                error!(user_id, "Failed to create audit log: {e}");
+            }
+            Ok(requested_role)
+        },
+    )
+    .await?;
     Ok((
         StatusCode::OK,
         Json(SsoRoleElevationResolvedResponse {

@@ -27,7 +27,7 @@ use crate::audit::{
     OidcRoleMappingCreatedAudit, OidcRoleMappingDeletedAudit,
 };
 use crate::oidc_errors::OidcError;
-use crate::oidc_service::{OidcLoginStart, OidcService, LOGIN_STATE_TTL_MINUTES};
+use crate::oidc_service::{OidcLoginStart, OidcService, SignInCredential, LOGIN_STATE_TTL_MINUTES};
 use crate::oidc_types::{
     provider_to_response, provider_user_to_response, CreateOidcProviderRequest,
     CreateOidcRoleMappingRequest, OidcProviderResponse, OidcProviderSummary,
@@ -672,6 +672,27 @@ fn login_error_code_for(err: &OidcError) -> &'static str {
     }
 }
 
+/// Keep a credential the callback just issued only while its provider is
+/// live and the identity that earned it is still bound to the account. On
+/// failure the credential is already discarded and the error says why, so
+/// the caller returns it without writing a cookie.
+async fn keep_credential(
+    state: &AuthState,
+    provider_id: i32,
+    user_id: i32,
+    subject: &str,
+    credential: SignInCredential<'_>,
+) -> Result<(), OidcError> {
+    state
+        .oidc_service
+        .assert_provider_live_for_credential(provider_id, credential)
+        .await?;
+    state
+        .oidc_service
+        .assert_identity_bound_for_credential(user_id, provider_id, subject, credential)
+        .await
+}
+
 async fn complete_oidc_login(
     state: &AuthState,
     metadata: &RequestMetadata,
@@ -712,10 +733,12 @@ async fn complete_oidc_login(
     crate::sso_audit::record_linked_sign_in(state, metadata, &provider, &resolved).await;
     crate::sso_audit::record_pending_elevation(state, metadata, &provider, &resolved).await;
     let user = resolved.user;
-    // The identity this sign-in resolved the account through. The session
-    // and the pending MFA challenge issued below are kept only while it is
-    // still bound to the account (`assert_identity_bound_for_session`), so a
-    // link reset that lands while this request runs ends them too.
+    // The identity this sign-in resolved the account through. Each of the
+    // three credentials this callback can issue (the required password
+    // change, the pending MFA challenge and the session) goes through
+    // `keep_credential`, which keeps it only while the provider is live and
+    // this identity is still bound to the account, so a provider revocation
+    // or a link reset that lands while this request runs ends it too.
     let subject = claims.claims.subject().as_str().to_owned();
 
     let return_to = OidcService::sanitize_return_to(login_state.return_to);
@@ -737,6 +760,16 @@ async fn complete_oidc_login(
                     ),
                 },
             })?;
+        // SECURITY: this credential sets the account's password, so it is held
+        // to the same checks as the session below.
+        keep_credential(
+            state,
+            provider.id,
+            user.id,
+            &subject,
+            SignInCredential::RequiredPasswordChange(&reset_token),
+        )
+        .await?;
         let encrypted_token = state.cookie_crypto.encrypt(&reset_token).map_err(|error| {
             OidcError::DiscoveryFailed {
                 issuer: provider.issuer_url.clone(),
@@ -817,14 +850,14 @@ async fn complete_oidc_login(
         // other, so it must survive the same check as a full session — a
         // provider revoked mid-login must not leave a challenge behind that
         // `POST /auth/verify-mfa` would later upgrade into a live session.
-        state
-            .oidc_service
-            .assert_provider_live_for_session(provider.id, &mfa_token)
-            .await?;
-        state
-            .oidc_service
-            .assert_identity_bound_for_session(user.id, provider.id, &subject, &mfa_token)
-            .await?;
+        keep_credential(
+            state,
+            provider.id,
+            user.id,
+            &subject,
+            SignInCredential::Session(&mfa_token),
+        )
+        .await?;
         let encrypted_token =
             state
                 .cookie_crypto
@@ -909,14 +942,14 @@ async fn complete_oidc_login(
     // yet. This re-checks the provider under the same row lock the revocation
     // holds and deletes the session again if it lost the race, so the cookie
     // below is never handed out for a provider the instance no longer trusts.
-    state
-        .oidc_service
-        .assert_provider_live_for_session(provider.id, &session_token)
-        .await?;
-    state
-        .oidc_service
-        .assert_identity_bound_for_session(user.id, provider.id, &subject, &session_token)
-        .await?;
+    keep_credential(
+        state,
+        provider.id,
+        user.id,
+        &subject,
+        SignInCredential::Session(&session_token),
+    )
+    .await?;
     let encrypted_token =
         state
             .cookie_crypto

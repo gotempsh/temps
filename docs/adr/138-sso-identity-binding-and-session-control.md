@@ -66,9 +66,17 @@ On a provider with `confirm_privileged_roles` (D3), step 2 is refused
 `user_sso_link_permits`: the account holder allowing it from a signed-in
 session (`POST /users/me/sso-link/allow`, a sensitive action that needs a
 recent identity check), or an administrator resetting the account's link
-(`DELETE /users/{user_id}/sso-link`, which removes its bindings and ends its
-sessions). A permit lasts 60 minutes and is deleted in
-the statement that spends it.
+(`DELETE /users/{user_id}/sso-link`, which removes its bindings, ends its
+sessions and cancels a pending first-login password change). A permit lasts
+60 minutes and is deleted in the statement that spends it.
+
+Every credential the SSO callback issues (a session, a pending MFA challenge,
+or the password-change credential an account with a temporary password gets
+instead) is kept only if, under the user's row lock the reset holds, the
+identity that earned it is still bound; a reset racing the callback therefore
+ends whichever it issued. Completing an MFA challenge spends it and issues the
+session in one transaction under the same lock, so a reset cannot land between
+the two.
 
 Linking into an administrator's account hands the sign-in that account's
 access, which is the same thing D3 holds back when it comes from claims, so

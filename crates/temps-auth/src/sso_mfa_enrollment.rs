@@ -49,6 +49,10 @@ pub enum SsoMfaEnrollmentError {
     #[error("No pending single sign-on challenge was presented; sign in again")]
     ChallengeMissing,
     #[error(
+        "Refused to start an MFA enrolment from a request that did not come from the console's own origin"
+    )]
+    CrossOrigin,
+    #[error(
         "The pending challenge of user {user_id} was not opened by single sign-on, so it cannot start an enrolment"
     )]
     NotSsoChallenge { user_id: i32 },
@@ -73,8 +77,17 @@ pub enum SsoMfaEnrollmentError {
 impl From<SsoMfaEnrollmentError> for Problem {
     fn from(error: SsoMfaEnrollmentError) -> Self {
         match &error {
-            SsoMfaEnrollmentError::ChallengeMissing => problem_new(StatusCode::UNAUTHORIZED)
-                .with_title("Sign-in Challenge Required")
+            // The same terminal shape `POST /auth/verify-mfa` uses, so the
+            // console sends the person back to sign in instead of offering a
+            // setup that can no longer work.
+            SsoMfaEnrollmentError::ChallengeMissing => {
+                crate::handlers::mfa_challenge_ended_problem(
+                    "Sign-in Challenge Required",
+                    &error.to_string(),
+                )
+            }
+            SsoMfaEnrollmentError::CrossOrigin => problem_new(StatusCode::FORBIDDEN)
+                .with_title("Cross-Origin Request Refused")
                 .with_detail(error.to_string()),
             SsoMfaEnrollmentError::NotSsoChallenge { .. } => problem_new(StatusCode::FORBIDDEN)
                 .with_title("Enrolment Not Available")
@@ -133,11 +146,15 @@ pub(crate) async fn start_enrolment(
     }
     let setup = state
         .user_service
-        .setup_mfa_at_sso_sign_in(user.id)
+        .setup_mfa_at_sso_sign_in(user.id, token)
         .await
-        .map_err(|source| SsoMfaEnrollmentError::Setup {
-            user_id: user.id,
-            source,
+        .map_err(|source| match source {
+            // Revoked or expired while the second factor was prepared.
+            UserServiceError::SsoChallengeEnded { .. } => SsoMfaEnrollmentError::ChallengeMissing,
+            source => SsoMfaEnrollmentError::Setup {
+                user_id: user.id,
+                source,
+            },
         })?;
     info!(
         user_id = user.id,
@@ -158,7 +175,7 @@ pub(crate) async fn start_enrolment(
     responses(
         (status = 200, description = "Enrolment material, shown once", body = MfaSetupResponse),
         (status = 401, description = "No live pending single sign-on challenge"),
-        (status = 403, description = "The challenge was not opened by single sign-on"),
+        (status = 403, description = "The challenge was not opened by single sign-on, or the request came from another origin"),
         (status = 409, description = "The user already has a second factor, or does not need one"),
         (status = 500, description = "Internal server error")
     ),
@@ -169,6 +186,14 @@ pub(crate) async fn start_sso_mfa_enrollment(
     Extension(metadata): Extension<RequestMetadata>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, Problem> {
+    // The pending challenge cookie authenticates this route, not a session,
+    // so the console's session-only origin check does not cover it. A page on
+    // a sibling subdomain could otherwise make the browser send the cookie and
+    // replace the secret the person is scanning.
+    if !temps_core::same_origin::request_is_same_origin(&headers) {
+        warn!("Refused a cross-origin MFA enrolment request");
+        return Err(SsoMfaEnrollmentError::CrossOrigin.into());
+    }
     let token = crate::auth_cookies::read(
         &headers,
         crate::auth_cookies::MFA_SESSION,
@@ -177,19 +202,25 @@ pub(crate) async fn start_sso_mfa_enrollment(
     .and_then(|sealed| state.cookie_crypto.decrypt(&sealed).ok())
     .ok_or(SsoMfaEnrollmentError::ChallengeMissing)?;
 
-    let (user, setup) = start_enrolment(&state, &token).await?;
-
-    let audit = MfaSetupStartedAudit {
-        context: AuditContext {
-            user_id: user.id,
-            ip_address: Some(metadata.ip_address.to_string()),
-            user_agent: metadata.user_agent.as_str().to_string(),
-        },
-        username: user.name.clone(),
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!(user_id = user.id, "Failed to create audit log: {e}");
-    }
+    let ip_address = Some(metadata.ip_address.to_string());
+    let user_agent = metadata.user_agent.as_str().to_string();
+    // The write and its audit entry run to the end even if the client leaves.
+    let setup = crate::handler_task::run_to_completion("start an MFA enrolment", async move {
+        let (user, setup) = start_enrolment(&state, &token).await?;
+        let audit = MfaSetupStartedAudit {
+            context: AuditContext {
+                user_id: user.id,
+                ip_address,
+                user_agent,
+            },
+            username: user.name.clone(),
+        };
+        if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+            error!(user_id = user.id, "Failed to create audit log: {e}");
+        }
+        Ok(setup)
+    })
+    .await?;
 
     // Minted by this request and never retrievable again.
     let mut response_headers = HeaderMap::new();
@@ -329,7 +360,95 @@ mod tests {
             body["title"].is_string() && body["detail"].is_string(),
             "{body}"
         );
+        // The terminal code the console recognizes, as `/auth/verify-mfa`
+        // sends for an ended challenge.
+        assert_eq!(body["error_code"], "MFA_CHALLENGE_ENDED", "{body}");
         assert!(fx.audit.events().is_empty());
+    }
+
+    /// The pending challenge cookie authenticates this route, so a request
+    /// from another origin (a sibling subdomain) is refused before anything
+    /// is written.
+    #[tokio::test]
+    async fn a_cross_origin_request_cannot_replace_the_pending_secret() {
+        let Some(fx) = fixture(true).await else {
+            return;
+        };
+        let admin = fx.admin().await;
+        let cookie = fx.challenge(admin.id, &fx.sso_origin).await;
+        let (status, body) = send_with_headers(
+            &fx.app,
+            "POST",
+            "/auth/mfa-enrollment",
+            &[("cookie", &cookie), ("sec-fetch-site", "same-site")],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            fx.reload(admin.id).await.mfa_secret.is_none(),
+            "nothing written"
+        );
+        assert!(fx.audit.events().is_empty());
+
+        // The console's own origin is accepted.
+        let (status, body) = send_with_headers(
+            &fx.app,
+            "POST",
+            "/auth/mfa-enrollment",
+            &[("cookie", &cookie), ("sec-fetch-site", "same-origin")],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// Setup re-checks the challenge under the lock it writes under: one that
+    /// ended (revoked or expired) while the second factor was prepared writes
+    /// nothing, and another user's live challenge does not stand in for it.
+    #[tokio::test]
+    async fn setup_writes_only_while_its_challenge_is_live() {
+        let Some(fx) = fixture(true).await else {
+            return;
+        };
+        let admin = fx.admin().await;
+        let neighbour = fx.admin().await;
+        let neighbours_token = fx
+            .state
+            .auth_service
+            .create_mfa_session(neighbour.id, &fx.sso_origin)
+            .await
+            .unwrap();
+
+        for token in ["revoked-challenge", neighbours_token.as_str()] {
+            let err = fx
+                .state
+                .user_service
+                .setup_mfa_at_sso_sign_in(admin.id, token)
+                .await
+                .expect_err("an ended challenge authorizes no setup");
+            assert!(
+                matches!(err, UserServiceError::SsoChallengeEnded { user_id } if user_id == admin.id),
+                "{err:?}"
+            );
+        }
+        let untouched = fx.reload(admin.id).await;
+        assert!(untouched.mfa_secret.is_none());
+        assert!(untouched.mfa_recovery_codes.is_none());
+
+        // Its own live challenge does.
+        let token = fx
+            .state
+            .auth_service
+            .create_mfa_session(admin.id, &fx.sso_origin)
+            .await
+            .unwrap();
+        fx.state
+            .user_service
+            .setup_mfa_at_sso_sign_in(admin.id, &token)
+            .await
+            .expect("a live challenge authorizes setup");
+        assert!(fx.reload(admin.id).await.mfa_secret.is_some());
     }
 
     /// A password sign-in never opens an enrolment: its challenge only

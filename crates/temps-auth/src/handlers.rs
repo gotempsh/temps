@@ -175,7 +175,7 @@ fn mfa_locked_problem(retry_after_seconds: i64) -> Problem {
 /// missing, expired, or was discarded after too many wrong codes. Unlike
 /// [`invalid_mfa_problem`] it is not retryable with another code, so the
 /// `MFA_CHALLENGE_ENDED` code tells the client to restart sign-in.
-fn mfa_challenge_ended_problem(title: &str, detail: &str) -> Problem {
+pub(crate) fn mfa_challenge_ended_problem(title: &str, detail: &str) -> Problem {
     temps_core::error_builder::ErrorBuilder::new(StatusCode::UNAUTHORIZED)
         .type_("https://temps.sh/probs/mfa-challenge-ended")
         .title(title)
@@ -378,10 +378,10 @@ pub async fn verify_mfa_challenge(
 
     match auth_state
         .auth_service
-        .verify_mfa_challenge_with_origin(&mfa_session, &verification.code)
+        .complete_mfa_sign_in(&mfa_session, &verification.code)
         .await
     {
-        Ok((user, origin)) => {
+        Ok((user, session_token)) => {
             let audit_context = AuditContext {
                 user_id: user.id,
                 ip_address: Some(metadata.ip_address.to_string()),
@@ -397,14 +397,14 @@ pub async fn verify_mfa_challenge(
                 error!("Failed to create audit log: {}", e);
             }
 
-            // Count this user's already-active sessions *before* creating a
-            // new one (the temporary MFA-challenge session was already
-            // deleted by `verify_mfa_challenge` above, so this only reflects
-            // pre-existing real sessions). Purely observational -- see
-            // bherila/temps#24; a lookup failure must never block the login.
+            // Count this user's other active sessions. The challenge was
+            // spent and this sign-in's session issued in one transaction
+            // above, so the count includes the new session; leave it out.
+            // Purely observational -- see bherila/temps#24; a lookup failure
+            // must never block the login.
             let existing_active_sessions =
                 match auth_state.auth_service.count_active_sessions(user.id).await {
-                    Ok(count) => count,
+                    Ok(count) => count.saturating_sub(1),
                     Err(e) => {
                         error!(
                         "Failed to count active sessions for user {} after MFA verification: {}",
@@ -413,34 +413,6 @@ pub async fn verify_mfa_challenge(
                         0
                     }
                 };
-
-            let session_token = match auth_state
-                .auth_service
-                .create_session_after_mfa(&user, origin.as_deref())
-                .await
-            {
-                Ok(session_token) => session_token,
-                Err(crate::auth_service::AuthError::Unauthorized(detail)) => {
-                    return Err(problem_new(StatusCode::UNAUTHORIZED)
-                        .with_title("OIDC Provider Revoked")
-                        .with_detail(detail));
-                }
-                Err(error) => {
-                    error!("Failed to create session after MFA verification: {}", error);
-                    record_login_failure(
-                        auth_state.as_ref(),
-                        &metadata,
-                        Some(user.id),
-                        &user.email,
-                        "password-mfa",
-                        "session_creation_failed",
-                    )
-                    .await;
-                    return Err(problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                        .with_title("Session Creation Failed")
-                        .with_detail("Could not create session. Please try logging in again."));
-                }
-            };
 
             if existing_active_sessions > 0 {
                 if let Err(e) = auth_state
@@ -554,6 +526,30 @@ pub async fn verify_mfa_challenge(
         }) => {
             record_mfa_rejection(auth_state.as_ref(), &metadata, Some(user_id), "locked_out").await;
             Err(mfa_locked_problem(retry_after_seconds))
+        }
+        Err(crate::auth_service::MfaChallengeError::SessionCreation { user_id, source }) => {
+            if let crate::auth_service::AuthError::Unauthorized(detail) = *source {
+                return Err(problem_new(StatusCode::UNAUTHORIZED)
+                    .with_title("OIDC Provider Revoked")
+                    .with_detail(detail));
+            }
+            error!(
+                user_id,
+                error = %source,
+                "Failed to create session after MFA verification"
+            );
+            record_login_failure(
+                auth_state.as_ref(),
+                &metadata,
+                Some(user_id),
+                "",
+                "password-mfa",
+                "session_creation_failed",
+            )
+            .await;
+            Err(problem_new(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Session Creation Failed")
+                .with_detail("Could not create session. Please try logging in again."))
         }
         Err(error) => {
             error!("MFA verification infrastructure failed: {}", error);

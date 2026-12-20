@@ -216,18 +216,23 @@ pub(crate) async fn revoke_own_session(
     Path(session_id): Path<i32>,
 ) -> Result<Json<SessionsRevokedResponse>, Problem> {
     let (user_id, _) = require_session(&auth)?;
-    let revoked = state
-        .user_service
-        .revoke_user_session(user_id, session_id)
-        .await?;
-    let audit = OwnSessionsRevokedAudit {
-        context: audit_context(user_id, &metadata),
-        session_id: Some(session_id),
-        sessions_revoked: revoked.sessions,
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!(user_id, "Failed to create audit log: {e}");
-    }
+    let context = audit_context(user_id, &metadata);
+    let revoked = crate::handler_task::run_to_completion("sign out a session", async move {
+        let revoked = state
+            .user_service
+            .revoke_user_session(user_id, session_id)
+            .await?;
+        let audit = OwnSessionsRevokedAudit {
+            context,
+            session_id: Some(session_id),
+            sessions_revoked: revoked.sessions,
+        };
+        if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+            error!(user_id, "Failed to create audit log: {e}");
+        }
+        Ok(revoked)
+    })
+    .await?;
     Ok(Json(revoked.into()))
 }
 
@@ -258,18 +263,24 @@ pub(crate) async fn revoke_other_own_sessions(
             .with_title("Interactive Session Required")
             .with_detail("The current session could not be identified; sign in again."));
     };
-    let revoked = state
-        .user_service
-        .revoke_user_sessions(user_id, Some(current))
+    let context = audit_context(user_id, &metadata);
+    let revoked =
+        crate::handler_task::run_to_completion("sign out the other sessions", async move {
+            let revoked = state
+                .user_service
+                .revoke_user_sessions(user_id, Some(current))
+                .await?;
+            let audit = OwnSessionsRevokedAudit {
+                context,
+                session_id: None,
+                sessions_revoked: revoked.sessions,
+            };
+            if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+                error!(user_id, "Failed to create audit log: {e}");
+            }
+            Ok(revoked)
+        })
         .await?;
-    let audit = OwnSessionsRevokedAudit {
-        context: audit_context(user_id, &metadata),
-        session_id: None,
-        sessions_revoked: revoked.sessions,
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!(user_id, "Failed to create audit log: {e}");
-    }
     Ok(Json(revoked.into()))
 }
 
@@ -304,24 +315,30 @@ pub(crate) async fn revoke_user_sessions(
         );
         temps_core::error_builder::forbidden().build()
     })?;
-    let revoked = state
-        .user_service
-        .revoke_user_sessions(user_id, None)
+    let admin_id = auth.user_id();
+    let context = audit_context(admin_id, &metadata);
+    let revoked =
+        crate::handler_task::run_to_completion("sign out another user's sessions", async move {
+            let revoked = state
+                .user_service
+                .revoke_user_sessions(user_id, None)
+                .await?;
+            info!(
+                "Admin {admin_id} revoked {} session(s) of user {user_id}",
+                revoked.sessions
+            );
+            let audit = UserSessionsRevokedAudit {
+                context,
+                target_user_id: user_id,
+                sessions_revoked: revoked.sessions,
+                ingress_grants_revoked: revoked.ingress_grants,
+            };
+            if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+                error!(user_id, "Failed to create audit log: {e}");
+            }
+            Ok(revoked)
+        })
         .await?;
-    info!(
-        "Admin {} revoked {} session(s) of user {user_id}",
-        auth.user_id(),
-        revoked.sessions
-    );
-    let audit = UserSessionsRevokedAudit {
-        context: audit_context(auth.user_id(), &metadata),
-        target_user_id: user_id,
-        sessions_revoked: revoked.sessions,
-        ingress_grants_revoked: revoked.ingress_grants,
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!(user_id, "Failed to create audit log: {e}");
-    }
     Ok(Json(revoked.into()))
 }
 
@@ -481,6 +498,69 @@ mod tests {
             "{lifetime:?}"
         );
         assert!(row.created_at.is_some_and(|at| at >= before));
+    }
+
+    /// Issuing a session reads the lifetime through its own transaction, so
+    /// a one-connection pool neither waits for a second connection nor falls
+    /// back to the default lifetime.
+    #[tokio::test]
+    async fn a_one_connection_pool_issues_sessions_with_the_configured_lifetime() {
+        let Some(fx) = fixture().await else {
+            return;
+        };
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectionTrait, Statement};
+        temps_entities::settings::ActiveModel {
+            id: Set(1),
+            data: Set(serde_json::json!({ "session_lifetime_hours": 3 })),
+            ..Default::default()
+        }
+        .insert(fx.db.as_ref())
+        .await
+        .unwrap();
+        let user = fx.user("person", RoleType::User).await;
+
+        // The same database and schema, through a pool of one connection
+        // whose acquire timeout is short enough to show up in the elapsed time.
+        let schema: String = fx
+            .db
+            .query_one(Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT current_schema() AS schema",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "schema")
+            .unwrap();
+        let mut options = sea_orm::ConnectOptions::new(fx._test_db.database_url.clone());
+        options
+            .max_connections(1)
+            .min_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(3))
+            .set_schema_search_path(schema);
+        let single = Arc::new(sea_orm::Database::connect(options).await.unwrap());
+        let state = recording_auth_state(single, Arc::new(RecordingAudit::default()));
+
+        let started = std::time::Instant::now();
+        let before = chrono::Utc::now() - chrono::Duration::milliseconds(1);
+        state.auth_service.create_session(user.id).await.unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "issuing a session waited {:?} for a second connection",
+            started.elapsed()
+        );
+        let row = sessions::Entity::find()
+            .filter(sessions::Column::UserId.eq(user.id))
+            .one(fx.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        let lifetime = row.expires_at - before;
+        assert!(
+            lifetime >= chrono::Duration::hours(3)
+                && lifetime < chrono::Duration::hours(3) + chrono::Duration::minutes(1),
+            "{lifetime:?}"
+        );
     }
 
     #[tokio::test]

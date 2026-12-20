@@ -5,10 +5,12 @@
 //! single sign-on: reading your own, allowing your next sign-in to link one,
 //! and an administrator resetting another user's.
 //!
-//! A sign-in links an identity to an account once and never replaces it, and
-//! never links one to an account that holds a privileged role by itself (see
-//! `crate::oidc_service`). These endpoints are the deliberate decisions that
-//! path asks for.
+//! A sign-in links an identity to an account once and never replaces it. On a
+//! provider that confirms admin access (`confirm_privileged_roles`, other than
+//! the Temps Cloud one) it also never links one to an account that holds a
+//! privileged role by itself (see `crate::oidc_service`); other providers
+//! link by email as they always did. These endpoints are the deliberate
+//! decisions that path asks for.
 
 use std::sync::Arc;
 
@@ -72,8 +74,11 @@ pub struct ResetUserSsoLinkResponse {
     #[schema(example = 2)]
     pub sessions_revoked: u64,
     /// The user's next sign-in links an identity again if it completes
-    /// before this instant. A user without a privileged role can also link
-    /// after it; one with a privileged role needs another reset.
+    /// before this instant (an hour after the reset). After it, a sign-in
+    /// still links by email, except into an account with a privileged role
+    /// through a provider that confirms admin access
+    /// (`confirm_privileged_roles`, other than the Temps Cloud one): that one
+    /// needs another reset, or the user allowing the link themselves.
     #[schema(value_type = String, format = DateTime, example = "2026-01-15T11:30:00Z")]
     pub link_allowed_until: UtcDateTime,
 }
@@ -137,10 +142,12 @@ pub(crate) async fn get_own_sso_link(
 /// account.
 ///
 /// Signing in through a provider links an identity to an account that has the
-/// same email, except when the account holds a privileged role: then the
+/// same email. The exception is an account that holds a privileged role,
+/// signing in through a provider that confirms admin access
+/// (`confirm_privileged_roles`; the Temps Cloud provider is exempt): then the
 /// account holder decides first, here, from a session they are already signed
-/// in to. The decision stays open for an hour and is spent by the first link.
-/// It removes nothing and ends no session.
+/// in to. The decision stays open for an hour and is spent by the first link,
+/// through any provider. It removes nothing and ends no session.
 #[utoipa::path(
     tag = "Users",
     post,
@@ -168,20 +175,28 @@ pub(crate) async fn allow_own_sso_link(
     )
     .await?;
 
-    let link_allowed_until = app_state.oidc_service.allow_sso_link(user.id).await?;
-
-    let audit = SsoLinkAllowedAudit {
-        context: AuditContext {
-            user_id: user.id,
-            ip_address: Some(metadata.ip_address.to_string()),
-            user_agent: metadata.user_agent.as_str().to_string(),
-        },
-        username: user.name.clone(),
-        link_allowed_until,
+    let context = AuditContext {
+        user_id: user.id,
+        ip_address: Some(metadata.ip_address.to_string()),
+        user_agent: metadata.user_agent.as_str().to_string(),
     };
-    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log: {}", e);
-    }
+    let username = user.name.clone();
+    let user_id = user.id;
+    // The permit and its audit entry run to the end even if the client leaves.
+    let link_allowed_until =
+        crate::handler_task::run_to_completion("allow a single sign-on link", async move {
+            let link_allowed_until = app_state.oidc_service.allow_sso_link(user_id).await?;
+            let audit = SsoLinkAllowedAudit {
+                context,
+                username,
+                link_allowed_until,
+            };
+            if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+                error!(user_id, "Failed to create audit log: {e}");
+            }
+            Ok(link_allowed_until)
+        })
+        .await?;
 
     Ok(Json(AllowSsoLinkResponse { link_allowed_until }))
 }
@@ -190,8 +205,9 @@ pub(crate) async fn allow_own_sso_link(
 ///
 /// For a user whose identity at the provider was replaced: the identities
 /// linked to their account are removed, every session they have is revoked,
-/// and their next sign-in links an identity again. Their password, second
-/// factor, roles and API keys are left alone.
+/// a pending first-login password change is cancelled, and their next
+/// sign-in links an identity again if it completes within the hour. Their
+/// password, second factor, roles and API keys are left alone.
 ///
 /// Gated exactly like `DELETE /users/{user_id}/mfa`: `users:manage`, not on
 /// yourself, and a recent step-up for an MFA-enrolled administrator.
@@ -236,31 +252,37 @@ pub(crate) async fn reset_user_sso_link(
     )
     .await?;
 
-    let reset = app_state.oidc_service.reset_user_sso_link(user_id).await?;
-
-    info!(
-        "Admin {} reset the single sign-on link of user {} ({} identity(ies) removed, {} session(s) revoked)",
-        auth.user_id(),
-        user_id,
-        reset.identities_removed,
-        reset.sessions_revoked
-    );
-
-    let audit = SsoLinkResetAudit {
-        context: AuditContext {
-            user_id: auth.user_id(),
-            ip_address: Some(metadata.ip_address.to_string()),
-            user_agent: metadata.user_agent.as_str().to_string(),
-        },
-        target_user_id: user_id,
-        username: reset.user.name.clone(),
-        identities_removed: reset.identities_removed,
-        sessions_revoked: reset.sessions_revoked,
-        link_allowed_until: reset.link_allowed_until,
+    let admin_id = auth.user_id();
+    let context = AuditContext {
+        user_id: admin_id,
+        ip_address: Some(metadata.ip_address.to_string()),
+        user_agent: metadata.user_agent.as_str().to_string(),
     };
-    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log: {}", e);
-    }
+    // The reset and its audit entry run to the end even if the client leaves.
+    let reset = crate::handler_task::run_to_completion(
+        "reset a single sign-on link",
+        async move {
+            let reset = app_state.oidc_service.reset_user_sso_link(user_id).await?;
+            info!(
+                "Admin {admin_id} reset the single sign-on link of user {user_id} ({} identity(ies) removed, {} session(s) revoked)",
+                reset.identities_removed,
+                reset.sessions_revoked
+            );
+            let audit = SsoLinkResetAudit {
+                context,
+                target_user_id: user_id,
+                username: reset.user.name.clone(),
+                identities_removed: reset.identities_removed,
+                sessions_revoked: reset.sessions_revoked,
+                link_allowed_until: reset.link_allowed_until,
+            };
+            if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+                error!(user_id, "Failed to create audit log: {e}");
+            }
+            Ok(reset)
+        },
+    )
+    .await?;
 
     Ok(Json(ResetUserSsoLinkResponse {
         identities_removed: reset.identities_removed,
