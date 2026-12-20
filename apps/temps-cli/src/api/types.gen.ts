@@ -9055,6 +9055,19 @@ export type ControlApplicationWorkspaceRequest = {
 };
 
 /**
+ * The control plane's machine.
+ */
+export type ControlPlaneMachine = {
+    database: DatabaseLocation;
+    key_material: KeyMaterialLocation;
+    public_proxy: PublicProxyPlacement;
+    /**
+     * What this machine does.
+     */
+    roles: Array<TopologyRole>;
+};
+
+/**
  * Which of the two checks found containers cannot reach Temps.
  */
 export type ControlPlaneReachCause = 'address' | 'connection';
@@ -12541,6 +12554,11 @@ export type DatabaseChoice = {
  * The database engines a single database can be dumped from.
  */
 export type DatabaseEngine = 'postgres' | 'mariadb';
+
+/**
+ * The kind of address the control plane reaches its database at.
+ */
+export type DatabaseLocation = 'local_address' | 'other_address' | 'unknown';
 
 /**
  * Response for the per-database metrics breakdown.
@@ -24706,6 +24724,11 @@ export type JourneySession = {
 export type KeepSandbox = 'workspace' | 'chat';
 
 /**
+ * Where the control plane read the installation key from.
+ */
+export type KeyMaterialLocation = 'data_directory' | 'injected_file' | 'environment' | 'unknown';
+
+/**
  * Request to get keys matching a pattern
  */
 export type KeysRequest = {
@@ -34140,6 +34163,26 @@ export type ProxyLogsPaginatedResponse = {
 };
 
 /**
+ * A separate `temps proxy` process (split topology).
+ */
+export type ProxyMachine = {
+    /**
+     * A separate proxy reads the database and the installation key like the
+     * control plane does, so its machine holds them too.
+     */
+    holds_key_material: boolean;
+    /**
+     * The host name the process reported.
+     */
+    hostname: string;
+    /**
+     * Whether that is the control plane's host name. `None` when the
+     * control plane's own host name is unknown.
+     */
+    on_control_plane_machine?: boolean | null;
+};
+
+/**
  * A sandbox's public-access rules.
  */
 export type PublicAccessResponse = {
@@ -34615,6 +34658,11 @@ export type PublicPresetResponse = {
      */
     presets: Array<PresetInfo>;
 };
+
+/**
+ * Which process takes public traffic on the control plane.
+ */
+export type PublicProxyPlacement = 'in_process' | 'separate_process' | 'not_reporting' | 'unknown';
 
 /**
  * Public repository information
@@ -44863,6 +44911,46 @@ export type TopModelsQueryParams = {
     user_id?: number | null;
 };
 
+/**
+ * The shape of the installation, by where workloads run.
+ */
+export type TopologyLayout = 'single_host' | 'workers_and_control_plane' | 'separate_workloads';
+
+/**
+ * Something a machine does.
+ */
+export type TopologyRole = 'console_api' | 'public_ingest' | 'public_proxy' | 'key_material' | 'database' | 'workloads' | 'builds';
+
+/**
+ * Which roles this installation runs on which machines.
+ */
+export type TopologyStatus = {
+    control_plane: ControlPlaneMachine;
+    /**
+     * Where the layouts and what each protects are documented.
+     */
+    docs_url: string;
+    layout: TopologyLayout;
+    /**
+     * The serve profile: `full` or `control-plane`.
+     */
+    profile: string;
+    /**
+     * Separate proxy processes that are reporting, at most 20.
+     */
+    proxies: Array<ProxyMachine>;
+    /**
+     * One plain sentence describing the layout.
+     */
+    summary: string;
+    workers: WorkerRoles;
+    /**
+     * Whether applications, builds and managed services can run on the
+     * machine that holds the installation key and the database credentials.
+     */
+    workloads_share_control_plane: boolean;
+};
+
 export type TraceProject = {
     id: number;
     name: string;
@@ -49521,6 +49609,36 @@ export type WorkerInstall = {
     kind: 'nightly';
 } | {
     kind: 'latest';
+};
+
+/**
+ * Worker nodes, counted by what they do. The node list names each one.
+ */
+export type WorkerRoles = {
+    /**
+     * Workers whose status is `active`.
+     */
+    active: number;
+    /**
+     * Workers that run applications.
+     */
+    applications: number;
+    /**
+     * Build-only nodes (`temps.sh/role=builder`).
+     */
+    builders: number;
+    /**
+     * Dedicated edges (`temps.sh/role=edge`): public traffic, no workloads.
+     */
+    edges: number;
+    /**
+     * Workers an administrator turned public ingress on for.
+     */
+    public_ingress: number;
+    /**
+     * Every joined worker, whatever its state.
+     */
+    total: number;
 };
 
 /**
@@ -84485,6 +84603,39 @@ export type GetPublicIpResponses = {
 };
 
 export type GetPublicIpResponse = GetPublicIpResponses[keyof GetPublicIpResponses];
+
+export type GetTopologyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/platform/topology';
+};
+
+export type GetTopologyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * The nodes could not be read
+     */
+    500: ProblemDetails;
+};
+
+export type GetTopologyError = GetTopologyErrors[keyof GetTopologyErrors];
+
+export type GetTopologyResponses = {
+    /**
+     * The roles each machine runs
+     */
+    200: TopologyStatus;
+};
+
+export type GetTopologyResponse = GetTopologyResponses[keyof GetTopologyResponses];
 
 export type GetPlatformVersionData = {
     body?: never;
