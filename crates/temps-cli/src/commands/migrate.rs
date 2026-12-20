@@ -268,13 +268,23 @@ fn report_access_backfill(summary: &temps_schema::AccessDataModelBackfillSummary
     }
 }
 
+/// What `temps migrate` prints when Ctrl+C cancels a maintenance phase or
+/// the migrations. Nothing in JSON mode, whose stdout carries only NDJSON
+/// events; the command's error reports the stop.
+fn maintenance_interrupt_notice(use_json: bool, phase: &str) -> Option<String> {
+    (!use_json).then(|| format!("Interrupted — cancelling {phase}…"))
+}
+
 async fn interrupted_maintenance_error(
     database_url: &str,
     backend_pid: i32,
     phase: &str,
+    use_json: bool,
 ) -> anyhow::Error {
-    println!();
-    println!("{}", format!("Interrupted — cancelling {phase}…").yellow());
+    if let Some(notice) = maintenance_interrupt_notice(use_json, phase) {
+        println!();
+        println!("{}", notice.yellow());
+    }
     match temps_database::cancel_migration_backend(database_url, backend_pid).await {
         Ok(()) => anyhow::anyhow!(
             "{phase} was interrupted and PostgreSQL confirmed the statement on backend \
@@ -423,6 +433,7 @@ async fn run_post_migration_maintenance(
                 database_url,
                 current_pid(),
                 "post-migration index creation",
+                use_json,
             )
             .await)
         }
@@ -451,6 +462,7 @@ async fn run_post_migration_maintenance(
                 database_url,
                 current_pid(),
                 "post-migration backfill",
+                use_json,
             )
             .await)
         }
@@ -506,6 +518,7 @@ async fn run_post_migration_maintenance(
                 database_url,
                 current_pid(),
                 "vault audit attribution",
+                use_json,
             )
             .await)
         }
@@ -687,7 +700,7 @@ impl MigrateCommand {
                         }
                         _ = tokio::signal::ctrl_c() => {
                             return Err(interrupted_maintenance_error(
-                                &database_url, backend_pid, "legacy vault-link backfill",
+                                &database_url, backend_pid, "legacy vault-link backfill", use_json,
                             ).await);
                         }
                     }
@@ -824,9 +837,7 @@ impl MigrateCommand {
                     }
                     _ = tokio::signal::ctrl_c() => {
                         return Err(interrupted_maintenance_error(
-                            &database_url,
-                            backend_pid,
-                            "migration execution",
+                            &database_url, backend_pid, "migration execution", use_json,
                         ).await);
                     }
                 }
@@ -837,9 +848,7 @@ impl MigrateCommand {
                     }
                     _ = tokio::signal::ctrl_c() => {
                         return Err(interrupted_maintenance_error(
-                            &database_url,
-                            backend_pid,
-                            "migration execution",
+                            &database_url, backend_pid, "migration execution", use_json,
                         ).await);
                     }
                 }
@@ -1731,6 +1740,18 @@ mod tests {
         .await;
         assert_eq!((result, interrupted), (7, false));
         assert!(!stop.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_maintenance_interrupt_notice_stays_out_of_json_output() {
+        assert_eq!(
+            super::maintenance_interrupt_notice(true, "vault audit attribution"),
+            None
+        );
+        assert_eq!(
+            super::maintenance_interrupt_notice(false, "vault audit attribution").as_deref(),
+            Some("Interrupted — cancelling vault audit attribution…")
+        );
     }
 
     #[test]

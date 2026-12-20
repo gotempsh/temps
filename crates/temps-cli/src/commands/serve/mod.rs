@@ -2736,13 +2736,16 @@ mod post_migration_tests {
     }
 
     /// Stopped before it starts a batch, the backfill returns on its own
-    /// without touching the database: it is never dropped mid-batch.
+    /// after its bounded check for the cursor table, without starting a
+    /// batch: it is never dropped mid-batch.
     #[tokio::test]
     async fn the_access_foundation_backfill_returns_between_batches_at_handover() {
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                // The check's lock and statement timeouts.
+                .append_exec_results([sea_orm::MockExecResult::default()])
                 .append_query_results([vec![std::collections::BTreeMap::from([(
-                    "present".to_string(),
+                    "flag".to_string(),
                     sea_orm::Value::from(true),
                 )])]])
                 .into_connection(),
@@ -2757,7 +2760,12 @@ mod post_migration_tests {
             .unwrap();
         assert!(gates.stop.outstanding().is_empty());
         let log = format!("{:?}", Arc::try_unwrap(db).unwrap().into_transaction_log());
-        assert!(!log.contains("BEGIN"), "no batch was started: {log}");
+        // A batch starts by taking the cursor row.
+        assert!(
+            log.contains("access_foundation_backfill"),
+            "it checked for the cursor table: {log}"
+        );
+        assert!(!log.contains("FOR UPDATE"), "no batch was started: {log}");
     }
     use sea_orm::ConnectionTrait;
 
