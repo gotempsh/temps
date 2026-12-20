@@ -170,6 +170,7 @@ export function createDefaultOidcProviderForm(
     role_claim: defaults.role_claim,
     default_role: defaults.default_role,
     trust_idp_email: false,
+    confirm_privileged_roles: true,
   }
 }
 
@@ -189,6 +190,7 @@ export function providerToFormValues(
     group_claim: provider.group_claim,
     jit_provisioning: provider.jit_provisioning,
     trust_idp_email: provider.trust_idp_email,
+    confirm_privileged_roles: provider.confirm_privileged_roles,
   }
 }
 

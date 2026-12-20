@@ -128,3 +128,19 @@ test('the MFA reset stays visible but disabled when nothing is enrolled', async 
   })
   expect(item.getAttribute('aria-disabled')).toBe('true')
 })
+
+test('an administrator can reset single sign-on and sign another user out everywhere', async () => {
+  const view = render(page('admin'))
+  await openMenu(view)
+  const reset = await view.findByRole('menuitem', { name: 'Reset SSO link' })
+  expect(reset.getAttribute('aria-disabled')).toBeNull()
+  const signOut = view.getByRole('menuitem', { name: 'Sign out everywhere' })
+  expect(signOut.getAttribute('aria-disabled')).toBeNull()
+
+  await act(async () => {
+    fireEvent.click(signOut)
+  })
+  expect(
+    await view.findByText('Sign out Listed Person everywhere?')
+  ).toBeTruthy()
+})

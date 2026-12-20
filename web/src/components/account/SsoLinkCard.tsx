@@ -1,0 +1,112 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Loader2 } from 'lucide-react'
+import { toast } from 'sonner'
+import {
+  allowOwnSsoLinkMutation,
+  getOwnSsoLinkOptions,
+  getOwnSsoLinkQueryKey,
+} from '@/api/client/@tanstack/react-query.gen'
+import { Button } from '@/components/ui/button'
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from '@/components/ui/card'
+import { Skeleton } from '@/components/ui/skeleton'
+import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
+import { problemDetail } from '@/lib/api-problem'
+
+/**
+ * The identities the caller signs in with through single sign-on, and, for
+ * an account that holds a privileged role, the switch that lets the next
+ * sign-in link one (a sign-in alone never links one to such an account).
+ */
+export function SsoLinkCard() {
+  const queryClient = useQueryClient()
+  const link = useQuery(getOwnSsoLinkOptions())
+  const { handleSensitiveActionError, verificationDialog } =
+    useSensitiveActionVerification()
+  const allow = useMutation({
+    ...allowOwnSsoLinkMutation(),
+    onSuccess: (data) => {
+      toast.success('Your next single sign-on can link an identity', {
+        description: `Sign in through your provider before ${new Date(
+          data.link_allowed_until
+        ).toLocaleTimeString()}.`,
+      })
+      void queryClient.invalidateQueries({ queryKey: getOwnSsoLinkQueryKey() })
+    },
+    onError: (error, variables) => {
+      if (handleSensitiveActionError(error, () => allow.mutate(variables)))
+        return
+      toast.error('Could not allow the link', {
+        description: problemDetail(error, 'Try again in a moment.'),
+      })
+    },
+  })
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Single sign-on</CardTitle>
+        <CardDescription>
+          Identity providers you sign in to this console with.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {link.isPending ? (
+          <Skeleton className="h-10 w-full" />
+        ) : link.isError ? (
+          <p className="text-sm text-destructive">
+            {problemDetail(link.error, 'Could not load your sign-in links.')}
+          </p>
+        ) : link.data.identities.length === 0 ? (
+          <p className="text-sm text-muted-foreground">
+            No provider is linked to your account.
+          </p>
+        ) : (
+          <ul className="divide-y rounded-md border text-sm">
+            {link.data.identities.map((identity) => (
+              <li
+                key={identity.provider_id}
+                className="flex flex-col gap-1 p-3 sm:flex-row sm:justify-between"
+              >
+                <span className="font-medium">{identity.provider_name}</span>
+                <span className="text-muted-foreground">
+                  Linked {new Date(identity.linked_at).toLocaleDateString()}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {link.data?.link_requires_permission ? (
+          <div className="space-y-2">
+            <p className="text-sm text-muted-foreground">
+              {link.data.link_allowed_until
+                ? `Your next sign-in through a provider can link it until ${new Date(
+                    link.data.link_allowed_until
+                  ).toLocaleTimeString()}.`
+                : 'Administrator accounts are not linked to a provider by signing in alone.'}
+            </p>
+            <Button
+              variant="outline"
+              onClick={() => allow.mutate({})}
+              disabled={allow.isPending}
+            >
+              {allow.isPending && (
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              )}
+              Allow next link
+            </Button>
+          </div>
+        ) : null}
+        {verificationDialog}
+      </CardContent>
+    </Card>
+  )
+}

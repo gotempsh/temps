@@ -11,6 +11,13 @@ import {
 } from '@/lib/trusted-proxy-ranges'
 import { parseHostnames, validateHostnames } from '@/lib/hostname-list'
 import { validateLoopbackJa4Header } from '@/lib/loopback-ja4-header'
+import {
+  DEFAULT_SESSION_LIFETIME_HOURS,
+  SESSION_LIFETIME_HOURS_MAX,
+  SESSION_LIFETIME_HOURS_MIN,
+  describeSessionLifetime,
+  validateSessionLifetimeHours,
+} from '@/lib/session-lifetime'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { SettingsSection } from '@/components/ui/settings-section'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -29,7 +36,14 @@ import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSettingsPage, useUpdateSettings } from '@/hooks/useSettings'
 import { useFormBaseRevision } from '@/hooks/useFormBaseRevision'
-import { AlertCircle, Globe, LockKeyhole, Network, Shield } from 'lucide-react'
+import {
+  AlertCircle,
+  Clock,
+  Globe,
+  LockKeyhole,
+  Network,
+  Shield,
+} from 'lucide-react'
 import { useEffect } from 'react'
 import { useForm, useWatch } from 'react-hook-form'
 import { toast } from 'sonner'
@@ -73,6 +87,7 @@ export function SecurityPage() {
       trusted_proxy_cidrs_text: '',
       block_unrouted_hosts: true,
       unrouted_allowed_hosts_text: '',
+      session_lifetime_hours: DEFAULT_SESSION_LIFETIME_HOURS,
     },
   })
 
@@ -99,6 +114,11 @@ export function SecurityPage() {
   const trustLoopbackForwardedIp = useWatch({
     control,
     name: 'trust_loopback_forwarded_ip',
+  })
+
+  const sessionLifetimeHours = useWatch({
+    control,
+    name: 'session_lifetime_hours',
   })
 
   const blockUnroutedHosts = useWatch({
@@ -146,6 +166,8 @@ export function SecurityPage() {
           unrouted_allowed_hosts_text: (
             settings.unrouted_hosts?.allowed_hosts ?? []
           ).join('\n'),
+          session_lifetime_hours:
+            settings.session_lifetime_hours ?? DEFAULT_SESSION_LIFETIME_HOURS,
         },
         { keepDirtyValues: true }
       )
@@ -235,6 +257,43 @@ export function SecurityPage() {
         onSubmit={handleSubmit(onSubmit)}
         className="space-y-6 border-t pt-8"
       >
+        <SettingsSection
+          id="session-settings"
+          title="Console sessions"
+          description="How long a sign-in to the console lasts"
+          icon={Clock}
+        >
+          <div className="space-y-2">
+            <Label htmlFor="session-lifetime-hours">
+              Session lifetime (hours)
+            </Label>
+            <Input
+              id="session-lifetime-hours"
+              type="number"
+              inputMode="numeric"
+              min={SESSION_LIFETIME_HOURS_MIN}
+              max={SESSION_LIFETIME_HOURS_MAX}
+              step={1}
+              className="w-full sm:w-[160px]"
+              aria-invalid={errors.session_lifetime_hours ? true : undefined}
+              {...register('session_lifetime_hours', {
+                valueAsNumber: true,
+                validate: validateSessionLifetimeHours,
+              })}
+            />
+            {errors.session_lifetime_hours ? (
+              <p className="text-xs text-destructive">
+                {errors.session_lifetime_hours.message}
+              </p>
+            ) : (
+              <p className="text-sm text-muted-foreground">
+                New sign-ins last{' '}
+                {describeSessionLifetime(sessionLifetimeHours) || '…'}. Sessions
+                already open keep the expiry they were issued with.
+              </p>
+            )}
+          </div>
+        </SettingsSection>
         <SettingsSection
           id="setting-response-branding"
           title="Response privacy"

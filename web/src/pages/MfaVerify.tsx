@@ -4,7 +4,11 @@
 'use client'
 
 import type { ProblemDetails } from '@/api/client'
-import { verifyMfaChallengeMutation } from '@/api/client/@tanstack/react-query.gen'
+import {
+  startSsoMfaEnrollmentMutation,
+  verifyMfaChallengeMutation,
+} from '@/api/client/@tanstack/react-query.gen'
+import { MfaSetupMaterial } from '@/components/auth/MfaSetupMaterial'
 import { Button } from '@/components/ui/button'
 import {
   Form,
@@ -56,6 +60,24 @@ export const MfaVerify = () => {
   // sanitize_return_to in oidc_service.rs); sessionStorage is only
   // a fallback for the same-tab login flow.
   const queryReturnTo = searchParams.get('return_to')
+  // The SSO callback sets `?enroll=1` when this instance requires a second
+  // factor for administrators and the account has none yet: the sign-in
+  // waits here until one is set up and confirmed.
+  const enrolling = searchParams.get('enroll') === '1'
+
+  const startEnrollment = useMutation({
+    ...startSsoMfaEnrollmentMutation(),
+    meta: {
+      errorTitle: 'Could not start MFA setup',
+    },
+    onError: (error, _variables, _onMutateResult, context) => {
+      announceMutationFailure(error as unknown as ProblemDetails, context)
+      if (isMfaChallengeEnded(error)) {
+        rememberReturnTo(queryReturnTo)
+        navigate('/', { replace: true })
+      }
+    },
+  })
 
   const form = useForm<FormValues>({
     resolver: zodResolver(formSchema),
@@ -113,17 +135,34 @@ export const MfaVerify = () => {
   }
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-background">
+    <div className="flex min-h-screen flex-col items-center justify-center bg-background p-4">
       <div className="mx-auto flex w-full flex-col justify-center space-y-6 sm:w-[350px]">
         <div className="flex flex-col space-y-2 text-center">
           <h1 className="text-2xl font-semibold tracking-tight">
-            Two-factor authentication
+            {enrolling
+              ? 'Set up two-factor authentication'
+              : 'Two-factor authentication'}
           </h1>
           <p className="text-sm text-muted-foreground">
-            Enter the 6-digit code from your authenticator app, or one of
-            your recovery codes
+            {enrolling
+              ? 'Administrators on this instance need a second factor. Scan the code with an authenticator app, then enter the 6-digit code it shows.'
+              : 'Enter the 6-digit code from your authenticator app, or one of your recovery codes'}
           </p>
         </div>
+
+        {enrolling && !startEnrollment.data ? (
+          <Button
+            type="button"
+            className="w-full"
+            onClick={() => startEnrollment.mutate({})}
+            disabled={startEnrollment.isPending}
+          >
+            {startEnrollment.isPending ? 'Preparing...' : 'Set up authenticator'}
+          </Button>
+        ) : null}
+        {startEnrollment.data ? (
+          <MfaSetupMaterial setup={startEnrollment.data} />
+        ) : null}
 
         <Form {...form}>
           <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4">
@@ -151,7 +190,10 @@ export const MfaVerify = () => {
             <Button
               type="submit"
               className="w-full"
-              disabled={verifyMfaChallenge.isPending}
+              disabled={
+                verifyMfaChallenge.isPending ||
+                (enrolling && !startEnrollment.data)
+              }
             >
               {verifyMfaChallenge.isPending ? 'Verifying...' : 'Verify'}
             </Button>

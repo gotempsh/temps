@@ -44,6 +44,8 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   Edit2,
   KeyRound,
+  Link2Off,
+  LogOut,
   MoreHorizontal,
   Plus,
   Shield,
@@ -55,6 +57,11 @@ import { useState } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { toast } from 'sonner'
 import { ResetMfaDialog, ResetMfaTarget } from './ResetMfaDialog'
+import { PendingRoleElevationsCard } from './PendingRoleElevationsCard'
+import {
+  UserAccessActionDialog,
+  type UserAccessActionTarget,
+} from './UserAccessActionDialog'
 import { ResetPasswordDialog, ResetPasswordTarget } from './ResetPasswordDialog'
 import { RolePermissionDetails } from './RolePermissionDetails'
 
@@ -100,6 +107,8 @@ export function UsersManagement({
   const [userToResetMfa, setUserToResetMfa] = useState<ResetMfaTarget | null>(
     null
   )
+  const [userAccessAction, setUserAccessAction] =
+    useState<UserAccessActionTarget | null>(null)
   const { user: currentUser } = useAuth()
   // Creating a user needs `users:write`, which only instance administrators
   // hold; offering it to anyone else just leads to a refusal.
@@ -234,6 +243,10 @@ export function UsersManagement({
         user={userToResetMfa}
         onClose={() => setUserToResetMfa(null)}
       />
+      <UserAccessActionDialog
+        target={userAccessAction}
+        onClose={() => setUserAccessAction(null)}
+      />
       <PageHeader
         title="Users"
         description="Manage user access and roles"
@@ -249,6 +262,8 @@ export function UsersManagement({
           ) : undefined
         }
       />
+
+      <PendingRoleElevationsCard enabled={canManageUsers} />
 
       {!canManageUsers && (
         <AdminOnlyNote
@@ -568,6 +583,43 @@ export function UsersManagement({
                                 ? 'Reset MFA'
                                 : 'Reset MFA (not enrolled)'}
                             </DropdownMenuItem>
+                          )}
+                          {currentUser?.id !== user.user.id && (
+                            <>
+                              <DropdownMenuItem
+                                disabled={!!user.user.deleted_at}
+                                onClick={() =>
+                                  setUserAccessAction({
+                                    id: user.user.id,
+                                    name:
+                                      user.user.name ||
+                                      user.user.username ||
+                                      '',
+                                    email: user.user.email || '',
+                                    action: 'reset_sso_link',
+                                  })
+                                }
+                              >
+                                <Link2Off className="mr-2 h-4 w-4" />
+                                Reset SSO link
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                onClick={() =>
+                                  setUserAccessAction({
+                                    id: user.user.id,
+                                    name:
+                                      user.user.name ||
+                                      user.user.username ||
+                                      '',
+                                    email: user.user.email || '',
+                                    action: 'revoke_sessions',
+                                  })
+                                }
+                              >
+                                <LogOut className="mr-2 h-4 w-4" />
+                                Sign out everywhere
+                              </DropdownMenuItem>
+                            </>
                           )}
                           <DropdownMenuSeparator />
                           <DropdownMenuItem

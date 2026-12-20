@@ -119,6 +119,8 @@ export interface SecuritySettingsFormData {
   trusted_proxy_cidrs_text: string
   block_unrouted_hosts: boolean
   unrouted_allowed_hosts_text: string
+  /** Edited by SecurityPage itself: how long a console sign-in lasts. */
+  session_lifetime_hours: number
 }
 
 interface SecuritySettingsProps {

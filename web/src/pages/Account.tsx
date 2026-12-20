@@ -10,6 +10,8 @@ import {
   verifyAndEnableMfaMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import { SignOutOfAppsCard } from '@/components/account/SignOutOfAppsCard'
+import { SessionsCard } from '@/components/account/SessionsCard'
+import { SsoLinkCard } from '@/components/account/SsoLinkCard'
 import { Button } from '@/components/ui/button'
 import {
   Card,
@@ -585,6 +587,10 @@ export function Account() {
           )}
         </CardContent>
       </Card>
+
+      <SsoLinkCard />
+
+      <SessionsCard />
 
       <SignOutOfAppsCard />
 

@@ -348,6 +348,7 @@ function ProviderEditor({
     role_claim: string
     default_role: string
     trust_idp_email: boolean
+    confirm_privileged_roles: boolean
   }) => void
   saving: boolean
   onTest: () => void
@@ -384,6 +385,7 @@ function ProviderEditor({
       role_claim: form.role_claim.trim(),
       default_role: form.default_role,
       trust_idp_email: form.trust_idp_email,
+      confirm_privileged_roles: form.confirm_privileged_roles,
     })
   }
 
