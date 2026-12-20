@@ -1,0 +1,1205 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Telling the destinations a notification provider or route change took
+//! away: a snapshot of who receives security alerts before the change, the
+//! comparison after it (by the fields that decide where messages go, and by
+//! mailbox for recipient lists), and the notices sent with each provider's
+//! previous configuration, administrators included when the change left no
+//! email provider reaching them.
+
+use super::*;
+use futures::StreamExt;
+
+/// The configuration fields that decide where a provider's messages go, by
+/// provider type. Credentials, sender names and transport options are left
+/// out: changing them does not move the destination. A type not listed here
+/// is compared on its whole configuration.
+fn destination_keys(provider_type: &str) -> Option<&'static [&'static str]> {
+    match provider_type {
+        "email" => Some(&["smtp_host", "smtp_port"]),
+        "cloudflare" => Some(&["account_id"]),
+        // The webhook decides the channel; the stored `channel` is not sent.
+        "slack" => Some(&["webhook_url"]),
+        "webhook" => Some(&["url"]),
+        TELEGRAM_PROVIDER_TYPE => Some(&["chat_id", "message_thread_id"]),
+        _ => None,
+    }
+}
+
+/// Whether a provider type lists its recipients in `to_addresses`.
+fn has_recipient_list(provider_type: &str) -> bool {
+    matches!(provider_type, "email" | "cloudflare")
+}
+
+/// The mailbox a recipient value delivers to, for comparing two values:
+/// its address without a display name, lowercased (`Ops <ops@example.test>`
+/// and `ops@example.test` are the same mailbox).
+fn mailbox_address(value: &str) -> String {
+    match value.parse::<Mailbox>() {
+        Ok(mailbox) => mailbox.email.to_string().to_ascii_lowercase(),
+        Err(_) => value.trim().to_ascii_lowercase(),
+    }
+}
+
+/// Most notices to departed destinations in flight at once: a route can name
+/// many providers, and this runs on small machines.
+const DEPARTED_SEND_CONCURRENCY: usize = 4;
+
+/// Longest one removed email provider may take to tell the administrators
+/// before the ones it has not told are tried on the next, so a server that
+/// accepts connections and never answers cannot use up the whole budget.
+const ADMINISTRATOR_CARRIER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Send `notification` through `email` to each of `recipients` on its own,
+/// a few at a time, for at most `within`. Returns the indexes of the
+/// recipients it reached; one not reached in time counts as not reached.
+async fn send_to_each_within(
+    email: &EmailProvider,
+    recipients: &[String],
+    notification: &Notification,
+    within: std::time::Duration,
+    provider_id: i32,
+) -> std::collections::HashSet<usize> {
+    let sending = tokio::sync::Semaphore::new(DEPARTED_SEND_CONCURRENCY);
+    let sending = &sending;
+    let mut sends: futures::stream::FuturesUnordered<_> = recipients
+        .iter()
+        .enumerate()
+        .map(|(index, recipient)| async move {
+            let Ok(_permit) = sending.acquire().await else {
+                return (index, false);
+            };
+            let sent = email
+                .send_only_to(notification, vec![recipient.clone()])
+                .await
+                .is_ok();
+            (index, sent)
+        })
+        .collect();
+    let mut reached = std::collections::HashSet::new();
+    let deadline = tokio::time::sleep(within);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            next = sends.next() => match next {
+                Some((index, true)) => {
+                    reached.insert(index);
+                }
+                Some((_, false)) => {}
+                None => break,
+            },
+            () = &mut deadline => {
+                warn!(
+                    provider_id,
+                    timeout_secs = within.as_secs(),
+                    "an email provider did not finish telling the administrators in time; the rest are tried on the next"
+                );
+                break;
+            }
+        }
+    }
+    reached
+}
+
+/// The mailboxes in `config`'s `to_addresses`; see [`mailbox_address`].
+fn recipients(config: &serde_json::Value) -> Vec<String> {
+    config
+        .get("to_addresses")
+        .and_then(serde_json::Value::as_array)
+        .map(|addresses| {
+            addresses
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(mailbox_address)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Which part of a provider a change took away, as the configuration to tell
+/// it with: `before` itself when the provider is no longer reached
+/// (`after` is `None`) or now goes somewhere else; `before` narrowed to the
+/// removed recipients when only some recipients were removed from a list;
+/// `None` when every destination it had is still reached.
+fn departed_destination(
+    provider_type: &str,
+    before: &serde_json::Value,
+    after: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let Some(after) = after else {
+        return Some(before.clone());
+    };
+    let same_place = match destination_keys(provider_type) {
+        Some(keys) => keys.iter().all(|key| before.get(key) == after.get(key)),
+        None => before == after,
+    };
+    if !same_place {
+        return Some(before.clone());
+    }
+    if !has_recipient_list(provider_type) {
+        return None;
+    }
+    let kept = recipients(after);
+    let removed: Vec<serde_json::Value> = before
+        .get("to_addresses")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|address| {
+            address
+                .as_str()
+                .is_some_and(|address| !kept.contains(&mailbox_address(address)))
+        })
+        .cloned()
+        .collect();
+    if removed.is_empty() {
+        return None;
+    }
+    let mut narrowed = before.clone();
+    narrowed["to_addresses"] = serde_json::Value::Array(removed);
+    Some(narrowed)
+}
+
+/// The destinations a notification of one severity reached at one moment,
+/// with the configuration each had; see
+/// [`NotificationService::snapshot_destinations`]. Short-lived: it holds
+/// each provider's decrypted configuration only to compare it with the one
+/// stored after the change, and its `Debug` shows provider IDs alone.
+pub struct DestinationSnapshot {
+    severity: NotificationSeverity,
+    providers: Vec<(notification_providers::Model, Option<serde_json::Value>)>,
+}
+
+impl std::fmt::Debug for DestinationSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DestinationSnapshot")
+            .field("severity", &self.severity)
+            .field(
+                "provider_ids",
+                &self
+                    .providers
+                    .iter()
+                    .map(|(provider, _)| provider.id)
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl DestinationSnapshot {
+    /// The providers it holds.
+    pub fn provider_ids(&self) -> Vec<i32> {
+        self.providers
+            .iter()
+            .map(|(provider, _)| provider.id)
+            .collect()
+    }
+}
+
+/// The destinations a change took away; see
+/// [`NotificationService::departed_since`]. Holds their configuration as it
+/// was, decrypted, only until [`NotificationService::tell_departed`] sends;
+/// its `Debug` shows provider IDs alone.
+pub struct Departures {
+    destinations: Vec<DepartedDestination>,
+    /// No email provider reaches the administrators any more.
+    tell_administrators: bool,
+}
+
+struct DepartedDestination {
+    provider: notification_providers::Model,
+    /// The configuration to tell it with.
+    config: serde_json::Value,
+    /// No longer reached at all, as opposed to reached somewhere else.
+    gone: bool,
+}
+
+impl Departures {
+    /// The providers it would tell.
+    pub fn provider_ids(&self) -> Vec<i32> {
+        self.destinations
+            .iter()
+            .map(|destination| destination.provider.id)
+            .collect()
+    }
+}
+
+impl std::fmt::Debug for Departures {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Departures")
+            .field("provider_ids", &self.provider_ids())
+            .field("tell_administrators", &self.tell_administrators)
+            .finish()
+    }
+}
+
+impl NotificationService {
+    /// The providers a notification at `severity` reaches now, each with
+    /// the configuration it is stored with: taken before a notification
+    /// provider or route changes, so [`Self::departed_since`] can tell the
+    /// destinations the change takes away.
+    pub async fn snapshot_destinations(
+        &self,
+        severity: NotificationSeverity,
+    ) -> std::result::Result<DestinationSnapshot, NotificationRouteError> {
+        let providers = self
+            .routing_service
+            .resolve_provider_models(severity)
+            .await?
+            .into_iter()
+            .map(|provider| {
+                let config = self.stored_config(&provider);
+                (provider, config)
+            })
+            .collect();
+        Ok(DestinationSnapshot {
+            severity,
+            providers,
+        })
+    }
+
+    /// Serialize notification provider and route changes: hold the guard
+    /// from [`Self::snapshot_destinations`] until [`Self::departed_since`],
+    /// so a concurrent change cannot slip between them and be reported as
+    /// this one. Temps runs one control plane per instance, so a lock in
+    /// this process covers every change.
+    /// The guard is owned, so a background task can carry it through the
+    /// comparison.
+    pub async fn lock_channel_changes(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.channel_changes.clone().lock_owned().await
+    }
+
+    /// The destinations of `before` that a change since took away: a
+    /// provider no longer reached at the snapshot's severity (deleted,
+    /// disabled, or no longer on a route covering it), or reached somewhere
+    /// else (see [`departed_destination`]: a new URL, chat or mail server,
+    /// or recipients removed from its list). Each keeps the configuration it
+    /// had when the snapshot was taken, narrowed to the removed recipients
+    /// when only some were. A destination still reached as before is left
+    /// out, whatever else changed (a rotated password or token, a new sender
+    /// name): the change's own notification reaches it.
+    ///
+    /// Call it right after the change, under the same
+    /// [`Self::lock_channel_changes`] guard as the snapshot, and hand the
+    /// result to [`Self::tell_departed`].
+    pub async fn departed_since(
+        &self,
+        before: DestinationSnapshot,
+    ) -> std::result::Result<Departures, NotificationRouteError> {
+        let reached = self
+            .routing_service
+            .resolve_provider_models(before.severity)
+            .await?;
+        // Every email provider also writes to the administrators, so they
+        // lose nothing while one is still reached.
+        let email_still_reached = reached
+            .iter()
+            .any(|provider| provider.provider_type == "email");
+        let now: std::collections::HashMap<i32, Option<serde_json::Value>> = reached
+            .into_iter()
+            .map(|provider| (provider.id, self.stored_config(&provider)))
+            .collect();
+        let mut destinations = Vec::new();
+        for (provider, config) in before.providers {
+            let Some(config) = config else {
+                warn!(
+                    provider_id = provider.id,
+                    provider_type = %provider.provider_type,
+                    "a notification destination's configuration could not be read before a channel change; it cannot be told"
+                );
+                continue;
+            };
+            let gone = !now.contains_key(&provider.id);
+            let current = now.get(&provider.id).and_then(Option::as_ref);
+            if let Some(config) = departed_destination(&provider.provider_type, &config, current) {
+                destinations.push(DepartedDestination {
+                    provider,
+                    config,
+                    gone,
+                });
+            }
+        }
+        Ok(Departures {
+            destinations,
+            tell_administrators: !email_still_reached,
+        })
+    }
+
+    /// Send `notification` to every destination in `departures`, all at
+    /// once so a slow one does not hold up the others, each with the
+    /// configuration it had before the change. An email provider writes
+    /// only to the recipients taken away. When the change left no email
+    /// provider reaching the administrators, they are told too, through an
+    /// email provider the change removed, each once (an administrator a
+    /// removed provider also lists is told as an administrator, not by that
+    /// provider's own notice). Failures are logged per
+    /// destination. Returns how many destinations accepted it.
+    pub async fn tell_departed(
+        &self,
+        departures: Departures,
+        notification: &Notification,
+    ) -> usize {
+        let Departures {
+            destinations,
+            tell_administrators,
+        } = departures;
+        let carriers: Vec<&DepartedDestination> = if tell_administrators {
+            destinations
+                .iter()
+                .filter(|destination| {
+                    destination.gone && destination.provider.provider_type == "email"
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Every email provider also writes to the administrators. While one
+        // is still reached they lose nothing; otherwise the administrators'
+        // notice tells them, retrying each on the next carrier. Either way a
+        // removed provider leaves them out of its own notice.
+        let administrators = if destinations
+            .iter()
+            .any(|destination| destination.provider.provider_type == "email")
+        {
+            admin_addresses(&self.db).await
+        } else {
+            Vec::new()
+        };
+        let administrator_mailboxes: std::collections::HashSet<String> = administrators
+            .iter()
+            .map(|address| mailbox_address(address))
+            .collect();
+        let to_tell = if carriers.is_empty() {
+            Vec::new()
+        } else {
+            administrators
+        };
+        let sending = tokio::sync::Semaphore::new(DEPARTED_SEND_CONCURRENCY);
+        let (told, carried) = futures::future::join(
+            futures::future::join_all(destinations.iter().map(|destination| async {
+                let Ok(_permit) = sending.acquire().await else {
+                    return false;
+                };
+                self.tell_one_departed(destination, &administrator_mailboxes, notification)
+                    .await
+            })),
+            self.tell_administrators_departed(
+                &carriers,
+                to_tell,
+                notification,
+                ADMINISTRATOR_CARRIER_TIMEOUT,
+            ),
+        )
+        .await;
+        let mut accepted: std::collections::HashSet<i32> = destinations
+            .iter()
+            .zip(&told)
+            .filter(|(_, told)| **told)
+            .map(|(destination, _)| destination.provider.id)
+            .collect();
+        accepted.extend(carried);
+        accepted.len()
+    }
+
+    /// Tell one departed destination; an email provider leaves out the
+    /// mailboxes in `told_as_administrators`. `false` when it was not told:
+    /// it failed (logged), or an email provider listed nobody else.
+    async fn tell_one_departed(
+        &self,
+        destination: &DepartedDestination,
+        told_as_administrators: &std::collections::HashSet<String>,
+        notification: &Notification,
+    ) -> bool {
+        let provider = &destination.provider;
+        let delivered = if provider.provider_type == "email" {
+            match self
+                .email_from_config(provider.id, &destination.config)
+                .await
+            {
+                Ok(email) => {
+                    let recipients: Vec<String> = email
+                        .to_addresses
+                        .iter()
+                        .filter(|address| {
+                            !told_as_administrators.contains(&mailbox_address(address))
+                        })
+                        .cloned()
+                        .collect();
+                    if recipients.is_empty() {
+                        return false;
+                    }
+                    email.send_only_to(notification, recipients).await
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            match self
+                .encryption_service
+                .encrypt_string(&destination.config.to_string())
+            {
+                Ok(encrypted) => {
+                    let mut model = provider.clone();
+                    model.config = encrypted;
+                    match self.load_provider(&model).await {
+                        Ok(loaded) => loaded.send(notification).await,
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(error) => Err(NotificationError::ConfigDecryption {
+                    provider_id: Some(provider.id),
+                    reason: error.to_string(),
+                }),
+            }
+        };
+        match delivered {
+            Ok(()) => {
+                info!(
+                    provider_id = provider.id,
+                    provider_type = %provider.provider_type,
+                    "told a notification destination that a change took it away"
+                );
+                true
+            }
+            Err(error) => {
+                warn!(
+                    provider_id = provider.id,
+                    provider_type = %provider.provider_type,
+                    error = %error,
+                    "could not tell a notification destination that a change took it away"
+                );
+                false
+            }
+        }
+    }
+
+    /// Tell each of `administrators` once, through the first of `carriers`
+    /// (email providers the change removed) that accepts a message to them:
+    /// an administrator one server refuses, or does not answer for within
+    /// `per_carrier`, is tried on the next. Returns the carriers that told
+    /// at least one.
+    async fn tell_administrators_departed(
+        &self,
+        carriers: &[&DepartedDestination],
+        administrators: Vec<String>,
+        notification: &Notification,
+        per_carrier: std::time::Duration,
+    ) -> std::collections::HashSet<i32> {
+        let mut remaining = administrators;
+        let mut accepted_by = std::collections::HashSet::new();
+        for carrier in carriers {
+            if remaining.is_empty() {
+                break;
+            }
+            let email = match self
+                .email_from_config(carrier.provider.id, &carrier.config)
+                .await
+            {
+                Ok(email) => email,
+                Err(error) => {
+                    warn!(
+                        provider_id = carrier.provider.id,
+                        error = %error,
+                        "could not prepare an email provider to tell the administrators of a channel change"
+                    );
+                    continue;
+                }
+            };
+            let attempted = std::mem::take(&mut remaining);
+            let told = send_to_each_within(
+                &email,
+                &attempted,
+                notification,
+                per_carrier,
+                carrier.provider.id,
+            )
+            .await;
+            if !told.is_empty() {
+                accepted_by.insert(carrier.provider.id);
+            }
+            remaining = attempted
+                .into_iter()
+                .enumerate()
+                .filter(|(index, _)| !told.contains(index))
+                .map(|(_, administrator)| administrator)
+                .collect();
+        }
+        if !remaining.is_empty() {
+            warn!(
+                administrators = remaining.len(),
+                "some administrators could not be told that a channel change took away their last email destination"
+            );
+        }
+        accepted_by
+    }
+
+    /// An email provider configured as `config`, ready to send.
+    async fn email_from_config(
+        &self,
+        provider_id: i32,
+        config: &serde_json::Value,
+    ) -> Result<EmailProvider> {
+        let mut email: EmailProvider = serde_json::from_value(config.clone()).map_err(|error| {
+            NotificationError::ConfigParse {
+                provider_id: Some(provider_id),
+                reason: config_parse_reason(&error),
+            }
+        })?;
+        email.initialize(self.db.clone()).await?;
+        Ok(email)
+    }
+
+    /// A provider's configuration as stored, for comparing two versions of
+    /// it: `None` when it cannot be read, which never compares equal.
+    fn stored_config(&self, provider: &notification_providers::Model) -> Option<serde_json::Value> {
+        self.encryption_service
+            .decrypt_string(&provider.config)
+            .ok()
+            .and_then(|config| serde_json::from_str(&config).ok())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::tests::{
+        refused_smtp_port, smtp_test_provider, start_recording_smtp_server,
+    };
+    use sea_orm::MockDatabase;
+    use temps_test_utils::TestDatabase;
+
+    /// An email provider row sending through the fake server at `port` to
+    /// `recipient`, stored encrypted as the service stores it.
+    async fn store_email_provider(
+        service: &NotificationService,
+        db: &DatabaseConnection,
+        name: &str,
+        port: u16,
+        recipient: &str,
+    ) -> notification_providers::Model {
+        let now = Utc::now();
+        notification_providers::ActiveModel {
+            name: Set(name.to_string()),
+            provider_type: Set("email".to_string()),
+            config: Set(stored_email_config(service, port, recipient)),
+            enabled: Set(true),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+    }
+
+    fn stored_email_config(service: &NotificationService, port: u16, recipient: &str) -> String {
+        stored_email_config_from(service, port, recipient, None)
+    }
+
+    fn stored_email_config_from(
+        service: &NotificationService,
+        port: u16,
+        recipient: &str,
+        from_name: Option<&str>,
+    ) -> String {
+        let config = serde_json::json!({
+            "smtp_host": "127.0.0.1",
+            "smtp_port": port,
+            "username": null,
+            "password": null,
+            "from_address": "temps@example.com",
+            "from_name": from_name,
+            "to_addresses": [recipient],
+            "tls_mode": "None",
+            "starttls_required": false,
+            "accept_invalid_certs": false,
+        });
+        service
+            .encryption_service
+            .encrypt_string(&config.to_string())
+            .unwrap()
+    }
+
+    fn email_destination(password: &str, from_name: &str, to: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "smtp_host": "smtp.example.test",
+            "smtp_port": 587,
+            "username": "alerts",
+            "password": password,
+            "from_address": "temps@example.test",
+            "from_name": from_name,
+            "to_addresses": to,
+            "tls_mode": "Starttls",
+        })
+    }
+
+    /// Editing what does not decide where messages go (a rotated password,
+    /// a new sender name, another bot token) takes nothing away: the change's
+    /// own notification still reaches those destinations.
+    #[test]
+    fn an_edit_that_keeps_the_destination_takes_nothing_away() {
+        let before = email_destination("old-secret", "Temps", &["ops@example.test"]);
+        let rotated = email_destination("new-secret", "Temps alerts", &["OPS@example.test"]);
+        assert_eq!(departed_destination("email", &before, Some(&rotated)), None);
+
+        let telegram = serde_json::json!({"bot_token": "1:old", "chat_id": "-100"});
+        let new_bot = serde_json::json!({"bot_token": "2:new", "chat_id": "-100"});
+        assert_eq!(
+            departed_destination(TELEGRAM_PROVIDER_TYPE, &telegram, Some(&new_bot)),
+            None
+        );
+
+        let webhook =
+            serde_json::json!({"url": "https://hooks.example.test/a", "headers": {"x": "1"}});
+        let new_header =
+            serde_json::json!({"url": "https://hooks.example.test/a", "headers": {"x": "2"}});
+        assert_eq!(
+            departed_destination("webhook", &webhook, Some(&new_header)),
+            None
+        );
+
+        // The Slack webhook decides the channel; the stored one is not sent.
+        let slack =
+            serde_json::json!({"webhook_url": "https://hooks.example.test/s", "channel": "#ops"});
+        let renamed =
+            serde_json::json!({"webhook_url": "https://hooks.example.test/s", "channel": "#all"});
+        assert_eq!(departed_destination("slack", &slack, Some(&renamed)), None);
+
+        // A new display name on the same mailbox removes nobody.
+        let named = email_destination("old-secret", "Temps", &["Ops <ops@example.test>"]);
+        let renamed = email_destination("old-secret", "Temps", &["Team <OPS@example.test>"]);
+        assert_eq!(departed_destination("email", &named, Some(&renamed)), None);
+        assert_eq!(departed_destination("email", &before, Some(&renamed)), None);
+
+        // Adding a recipient removes nobody.
+        let added = email_destination(
+            "old-secret",
+            "Temps",
+            &["ops@example.test", "new@example.test"],
+        );
+        assert_eq!(departed_destination("email", &before, Some(&added)), None);
+    }
+
+    /// A destination that is gone, or now somewhere else, is told with what
+    /// it had; when only some recipients were removed, only they are told.
+    #[test]
+    fn a_destination_moved_or_removed_is_told_with_what_it_had() {
+        let before = email_destination("s", "Temps", &["ops@example.test", "lead@example.test"]);
+        assert_eq!(
+            departed_destination("email", &before, None),
+            Some(before.clone())
+        );
+
+        let mut new_server = before.clone();
+        new_server["smtp_host"] = serde_json::json!("mail.elsewhere.test");
+        assert_eq!(
+            departed_destination("email", &before, Some(&new_server)),
+            Some(before.clone())
+        );
+
+        let fewer = email_destination("s", "Temps", &["ops@example.test", "new@example.test"]);
+        let told = departed_destination("email", &before, Some(&fewer)).unwrap();
+        assert_eq!(
+            told["to_addresses"],
+            serde_json::json!(["lead@example.test"])
+        );
+        assert_eq!(told["smtp_host"], before["smtp_host"]);
+
+        let slack =
+            serde_json::json!({"webhook_url": "https://hooks.example.test/s", "channel": "#ops"});
+        let other_hook =
+            serde_json::json!({"webhook_url": "https://hooks.example.test/t", "channel": "#ops"});
+        assert_eq!(
+            departed_destination("slack", &slack, Some(&other_hook)),
+            Some(slack.clone())
+        );
+
+        // A type without known destination fields: any change counts.
+        let unknown = serde_json::json!({"a": 1});
+        assert_eq!(
+            departed_destination("pager", &unknown, Some(&serde_json::json!({"a": 2}))),
+            Some(unknown.clone())
+        );
+        assert_eq!(
+            departed_destination("pager", &unknown, Some(&unknown)),
+            None
+        );
+    }
+
+    /// A notice for removed recipients goes to them alone: not to the
+    /// provider's other recipients, and not to the administrators every
+    /// ordinary email notification also reaches (which would need the
+    /// database this provider's mock refuses).
+    #[tokio::test]
+    async fn an_email_sent_only_to_some_recipients_reaches_only_them() {
+        let (port, delivered) = start_recording_smtp_server().await;
+        let provider = smtp_test_provider(port, &["kept@example.test", "gone@example.test"]).await;
+
+        provider
+            .send_only_to(
+                &Notification::new("Notification channel changed or removed", "Notice"),
+                vec!["gone@example.test".to_string()],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(*delivered.lock().unwrap(), vec!["gone@example.test"]);
+    }
+
+    /// A departed email provider as [`NotificationService::departed_since`]
+    /// returns it: SMTP on `port` of this machine, telling `to`.
+    fn departed_email(id: i32, port: u16, to: &[&str]) -> DepartedDestination {
+        let now = Utc::now();
+        DepartedDestination {
+            provider: notification_providers::Model {
+                id,
+                name: format!("Removed {id}"),
+                provider_type: "email".to_string(),
+                config: String::new(),
+                enabled: true,
+                created_at: now,
+                updated_at: now,
+            },
+            config: serde_json::json!({
+                "smtp_host": "127.0.0.1",
+                "smtp_port": port,
+                "username": null,
+                "password": null,
+                "from_address": "temps@example.test",
+                "from_name": null,
+                "to_addresses": to,
+                "tls_mode": "None",
+                "starttls_required": false,
+                "accept_invalid_certs": false,
+            }),
+            gone: true,
+        }
+    }
+
+    /// A service whose database has one administrator, `lead@example.test`,
+    /// and answers nothing else.
+    fn service_with_one_administrator() -> NotificationService {
+        let now = Utc::now();
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![roles::Model {
+                id: 1,
+                name: RoleType::Admin.as_str().to_string(),
+                created_at: now,
+                updated_at: now,
+            }]])
+            .append_query_results([vec![users::Model {
+                id: 7,
+                name: "Lead".to_string(),
+                email: "lead@example.test".to_string(),
+                password_hash: None,
+                email_verified: true,
+                email_verification_token: None,
+                email_verification_expires: None,
+                password_reset_token: None,
+                password_reset_expires: None,
+                must_change_password: false,
+                deleted_at: None,
+                mfa_secret: None,
+                mfa_enabled: false,
+                mfa_recovery_codes: None,
+                oidc_subject: None,
+                oidc_provider_id: None,
+                created_at: now,
+                updated_at: now,
+            }]]);
+        NotificationService::new(
+            Arc::new(db.into_connection()),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "departed-listed-administrator-test",
+            )),
+        )
+    }
+
+    /// An administrator a removed email provider also lists is told once,
+    /// as an administrator; the provider's other recipients are told by its
+    /// own notice.
+    #[tokio::test]
+    async fn a_listed_administrator_is_told_once() {
+        let service = service_with_one_administrator();
+        let (port, delivered) = start_recording_smtp_server().await;
+        let departures = Departures {
+            destinations: vec![departed_email(
+                1,
+                port,
+                &["Lead <LEAD@example.test>", "ops@example.test"],
+            )],
+            tell_administrators: true,
+        };
+        let notice = Notification::new("Notification channel changed or removed", "Notice");
+
+        let told = service.tell_departed(departures, &notice).await;
+
+        assert_eq!(told, 1);
+        let mut recipients = delivered.lock().unwrap().clone();
+        recipients.sort();
+        assert_eq!(recipients, vec!["lead@example.test", "ops@example.test"]);
+    }
+
+    /// An administrator a removed provider lists, whose server cannot reach
+    /// them, is still told through another removed provider.
+    #[tokio::test]
+    async fn a_listed_administrator_whose_provider_fails_is_told_through_another() {
+        let service = service_with_one_administrator();
+        let (port, delivered) = start_recording_smtp_server().await;
+        let departures = Departures {
+            destinations: vec![
+                departed_email(1, refused_smtp_port().await, &["Lead <lead@example.test>"]),
+                departed_email(2, port, &[]),
+            ],
+            tell_administrators: true,
+        };
+        let notice = Notification::new("Notification channel changed or removed", "Notice");
+
+        let told = service.tell_departed(departures, &notice).await;
+
+        // Neither accepted a notice of its own (the first is down, the second
+        // lists nobody but the administrators); the second carried theirs.
+        assert_eq!(told, 1);
+        assert_eq!(*delivered.lock().unwrap(), vec!["lead@example.test"]);
+    }
+
+    /// An administrator the first removed email provider cannot deliver to
+    /// is told through the next one; each administrator is told once.
+    #[tokio::test]
+    async fn an_administrator_one_removed_provider_cannot_reach_is_told_through_the_next() {
+        let service = NotificationService::new(
+            Arc::new(MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection()),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "departed-administrators-test",
+            )),
+        );
+        let unreachable = departed_email(1, refused_smtp_port().await, &[]);
+        let (port, delivered) = start_recording_smtp_server().await;
+        let reachable = departed_email(2, port, &[]);
+        let also_reachable = departed_email(3, port, &[]);
+        let notice = Notification::new("Notification channel changed or removed", "Notice");
+
+        let told = service
+            .tell_administrators_departed(
+                &[&unreachable, &reachable, &also_reachable],
+                vec![
+                    "admin@example.test".to_string(),
+                    "root@example.test".to_string(),
+                ],
+                &notice,
+                ADMINISTRATOR_CARRIER_TIMEOUT,
+            )
+            .await;
+
+        assert_eq!(told, std::collections::HashSet::from([2]));
+        let mut recipients = delivered.lock().unwrap().clone();
+        recipients.sort();
+        assert_eq!(recipients, vec!["admin@example.test", "root@example.test"]);
+    }
+
+    /// While an email provider still reaches the administrators, they lose
+    /// nothing: one removed from another provider's recipients is not told,
+    /// the other removed recipients are.
+    #[tokio::test]
+    async fn an_administrator_an_email_provider_still_reaches_is_not_told() {
+        let service = service_with_one_administrator();
+        let (port, delivered) = start_recording_smtp_server().await;
+        let mut narrowed =
+            departed_email(1, port, &["Lead <LEAD@example.test>", "ops@example.test"]);
+        narrowed.gone = false;
+        let departures = Departures {
+            destinations: vec![narrowed],
+            tell_administrators: false,
+        };
+        let notice = Notification::new("Notification channel changed or removed", "Notice");
+
+        let told = service.tell_departed(departures, &notice).await;
+
+        assert_eq!(told, 1);
+        assert_eq!(*delivered.lock().unwrap(), vec!["ops@example.test"]);
+    }
+
+    /// A port that accepts connections and never says anything.
+    async fn silent_smtp_port() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        port
+    }
+
+    /// A removed email provider whose server never answers is given up on
+    /// after its share of the time, and the administrators are told through
+    /// the next one.
+    #[tokio::test]
+    async fn a_removed_provider_that_never_answers_is_given_up_on() {
+        let service = NotificationService::new(
+            Arc::new(MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection()),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "departed-silent-carrier-test",
+            )),
+        );
+        let silent = departed_email(1, silent_smtp_port().await, &[]);
+        let (port, delivered) = start_recording_smtp_server().await;
+        let reachable = departed_email(2, port, &[]);
+        let notice = Notification::new("Notification channel changed or removed", "Notice");
+        let started = std::time::Instant::now();
+
+        let told = service
+            .tell_administrators_departed(
+                &[&silent, &reachable],
+                vec![
+                    "admin@example.test".to_string(),
+                    "root@example.test".to_string(),
+                ],
+                &notice,
+                std::time::Duration::from_millis(300),
+            )
+            .await;
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(told, std::collections::HashSet::from([2]));
+        let mut recipients = delivered.lock().unwrap().clone();
+        recipients.sort();
+        assert_eq!(recipients, vec!["admin@example.test", "root@example.test"]);
+    }
+
+    /// An SMTP server that takes `delay` to accept each message and records
+    /// the most messages it was receiving at once.
+    async fn start_counting_smtp_server(
+        delay: std::time::Duration,
+    ) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let receiving = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let most_seen = most.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let receiving = receiving.clone();
+                let most = most.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    let _ = write.write_all(b"220 slow ESMTP\r\n").await;
+                    let mut in_data = false;
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let upper = line.to_ascii_uppercase();
+                        let reply: &[u8] = if in_data {
+                            if line == "." {
+                                in_data = false;
+                                tokio::time::sleep(delay).await;
+                                receiving.fetch_sub(1, Ordering::SeqCst);
+                                b"250 queued\r\n"
+                            } else {
+                                continue;
+                            }
+                        } else if upper.starts_with("MAIL FROM:") {
+                            let now = receiving.fetch_add(1, Ordering::SeqCst) + 1;
+                            most.fetch_max(now, Ordering::SeqCst);
+                            b"250 ok\r\n"
+                        } else if upper.starts_with("DATA") {
+                            in_data = true;
+                            b"354 go ahead\r\n"
+                        } else if upper.starts_with("QUIT") {
+                            let _ = write.write_all(b"221 bye\r\n").await;
+                            break;
+                        } else {
+                            b"250 ok\r\n"
+                        };
+                        if write.write_all(reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (port, most_seen)
+    }
+
+    /// Telling many recipients keeps only a few sends in flight at once.
+    #[tokio::test]
+    async fn sends_to_many_recipients_are_bounded() {
+        let (port, most_open) =
+            start_counting_smtp_server(std::time::Duration::from_millis(50)).await;
+        let email = smtp_test_provider(port, &[]).await;
+        let recipients: Vec<String> = (0..12)
+            .map(|index| format!("admin{index}@example.test"))
+            .collect();
+        let notice = Notification::new("Notification channel changed or removed", "Notice");
+
+        let reached = send_to_each_within(
+            &email,
+            &recipients,
+            &notice,
+            std::time::Duration::from_secs(30),
+            1,
+        )
+        .await;
+
+        assert_eq!(reached.len(), recipients.len());
+        let most_open = most_open.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            most_open <= DEPARTED_SEND_CONCURRENCY,
+            "{most_open} messages were being sent at once"
+        );
+    }
+
+    /// An administrator with `email`: every email provider also writes to
+    /// them.
+    async fn store_admin(db: &DatabaseConnection, email: &str) {
+        let now = Utc::now();
+        let role = match roles::Entity::find()
+            .filter(roles::Column::Name.eq(RoleType::Admin.as_str()))
+            .one(db)
+            .await
+            .unwrap()
+        {
+            Some(role) => role,
+            None => roles::ActiveModel {
+                name: Set(RoleType::Admin.as_str().to_string()),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .unwrap(),
+        };
+        let user = users::ActiveModel {
+            name: Set("Admin".to_string()),
+            email: Set(email.to_string()),
+            email_verified: Set(true),
+            must_change_password: Set(false),
+            mfa_enabled: Set(false),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        user_roles::ActiveModel {
+            user_id: Set(user.id),
+            role_id: Set(role.id),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
+    /// A channel change is reported through the routes as they are after it.
+    /// The destinations it took away (here a provider given a new address,
+    /// then a deleted route) are told with the configuration they had; a
+    /// destination still reached as before is not told twice.
+    #[tokio::test]
+    async fn a_channel_change_tells_the_destinations_it_takes_away() {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(test_db) => test_db,
+            Err(error) => {
+                let message = format!("{error:#}");
+                if temps_test_utils::is_container_runtime_unavailable(&message) {
+                    eprintln!("Skipping Docker-dependent notification test: {message}");
+                    return;
+                }
+                panic!("Failed to set up notification test database: {message}");
+            }
+        };
+        let db = test_db.connection_arc();
+        let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+            "departed-destination-test",
+        ));
+        let service = NotificationService::new(db.clone(), encryption);
+        let routing = NotificationRoutingService::new(db.clone());
+        let (port, delivered) = start_recording_smtp_server().await;
+        store_admin(&db, "admin@example.test").await;
+        // An administrator who is also a listed recipient of a removed
+        // provider.
+        store_admin(&db, "Kept@example.test").await;
+        let moved = store_email_provider(&service, &db, "Moved", port, "old@example.test").await;
+        let kept = store_email_provider(&service, &db, "Kept", port, "kept@example.test").await;
+        let route = routing
+            .create(crate::routing::CreateNotificationRoute {
+                name: "Critical".to_string(),
+                enabled: true,
+                min_severity: "critical".to_string(),
+                max_severity: "emergency".to_string(),
+                provider_ids: vec![moved.id, kept.id],
+            })
+            .await
+            .unwrap();
+        let notice = Notification::new("Notification channel changed or removed", "Notice");
+
+        // A provider edited without moving it (here a new sender name, as a
+        // password rotation would be) is not told.
+        let before = service
+            .snapshot_destinations(NotificationSeverity::Critical)
+            .await
+            .unwrap();
+        let mut rewritten: notification_providers::ActiveModel = kept.clone().into();
+        rewritten.config = Set(stored_email_config_from(
+            &service,
+            port,
+            "kept@example.test",
+            Some("Temps alerts"),
+        ));
+        rewritten.update(db.as_ref()).await.unwrap();
+        let departures = service.departed_since(before).await.unwrap();
+        assert!(departures.provider_ids().is_empty(), "{departures:?}");
+        assert_eq!(service.tell_departed(departures, &notice).await, 0);
+        assert!(delivered.lock().unwrap().is_empty());
+
+        // A provider is given a new address.
+        let before = service
+            .snapshot_destinations(NotificationSeverity::Critical)
+            .await
+            .unwrap();
+        let mut redirected: notification_providers::ActiveModel = moved.clone().into();
+        redirected.config = Set(stored_email_config(&service, port, "new@example.test"));
+        redirected.update(db.as_ref()).await.unwrap();
+        let departures = service.departed_since(before).await.unwrap();
+        let told = service.tell_departed(departures, &notice).await;
+
+        assert_eq!(told, 1);
+        assert_eq!(*delivered.lock().unwrap(), vec!["old@example.test"]);
+
+        // The route reaching both is deleted.
+        delivered.lock().unwrap().clear();
+        let before = service
+            .snapshot_destinations(NotificationSeverity::Critical)
+            .await
+            .unwrap();
+        assert_eq!(before.provider_ids().len(), 2);
+        routing.delete(route.id).await.unwrap();
+        let departures = service.departed_since(before).await.unwrap();
+        let told = service.tell_departed(departures, &notice).await;
+
+        // No email provider reaches the administrators any more, so they
+        // are told too, once; while one still did (the steps above) they
+        // were not. The administrator the "Kept" provider lists is told as
+        // an administrator, which leaves that provider nobody of its own;
+        // "Moved", the first removed provider, carries the administrators'
+        // notice besides its own.
+        assert_eq!(told, 1);
+        let mut recipients = delivered.lock().unwrap().clone();
+        recipients.sort();
+        assert_eq!(
+            recipients,
+            vec![
+                "admin@example.test",
+                "kept@example.test",
+                "new@example.test"
+            ]
+        );
+    }
+}
