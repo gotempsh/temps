@@ -399,6 +399,37 @@ test('Copy link keeps the allowed networks, and the link fills them back in', as
   api.restore()
 })
 
+test('a link with an invalid network blocks Create until the list is fixed or cleared', async () => {
+  let created: Record<string, unknown> | null = null
+  const api = mockCatalogue((body) => {
+    created = body
+  })
+  const view = renderPage(
+    'admin',
+    '/settings/keys/new?name=ci&access=reader&networks=203.0.113.0%2F24,office'
+  )
+  const field = (await view.findByLabelText(
+    'Allowed networks'
+  )) as HTMLTextAreaElement
+  // The link's list is in the field, not dropped for an unrestricted key.
+  expect(field.value).toBe('203.0.113.0/24\noffice')
+  expect(createButton(view).getAttribute('aria-disabled')).toBe('true')
+  fireEvent.click(createButton(view))
+  await settle()
+  expect(created).toBeNull()
+
+  await act(async () => {
+    fireEvent.change(field, { target: { value: '203.0.113.0/24' } })
+  })
+  expect(createButton(view).getAttribute('aria-disabled')).toBe('false')
+  await act(async () => {
+    fireEvent.click(createButton(view))
+  })
+  await waitFor(() => expect(created).not.toBeNull())
+  expect(created?.['allowed_cidrs']).toEqual(['203.0.113.0/24'])
+  api.restore()
+})
+
 test('Copy link is disabled with the reason while a custom date is chosen', async () => {
   const api = mockCatalogue()
   const view = renderPage('admin', '/settings/keys/new?access=reader')

@@ -283,16 +283,21 @@ describe('buildApiKeyLinkQuery', () => {
     expect(hasIgnored(parsed.ignored)).toBe(false)
   })
 
-  test('a link whose networks are not all valid sets none and says so', () => {
+  test('a link whose networks are not all valid keeps them for the user to fix, and says so', () => {
     const parsed = parseApiKeyLink(
       '?networks=203.0.113.0/24,office',
       CATALOG,
       undefined
     )
     expect(parsed.fromLink).toBe(true)
-    expect(parsed.networks).toEqual([])
+    // Not dropped: an empty list would make a key that works from anywhere.
+    expect(parsed.networks).toEqual(['203.0.113.0/24', 'office'])
     expect(parsed.ignored.invalid).toEqual([
-      { param: 'networks', reason: 'not an IP address or CIDR: office' },
+      {
+        param: 'networks',
+        reason:
+          'not an IP address or CIDR: office; fix or clear Allowed networks to create the key',
+      },
     ])
     const many = Array.from({ length: 33 }, (_, n) => `10.0.${n}.0/24`)
     const tooMany = parseApiKeyLink(
@@ -300,7 +305,7 @@ describe('buildApiKeyLinkQuery', () => {
       CATALOG,
       undefined
     )
-    expect(tooMany.networks).toEqual([])
+    expect(tooMany.networks).toEqual(many)
     expect(tooMany.ignored.invalid[0].reason).toContain('at most 32')
   })
 })

@@ -302,6 +302,10 @@ export function parseApiKeyLink(
           .filter((entry) => entry !== '')
       ),
     ]
+    // Kept even when not all are valid: dropping the list would leave a
+    // key that works from anywhere. The form shows the field's error and
+    // blocks Create until the user fixes the entries or clears the field.
+    prefill.networks = entries
     const invalid = entries.filter((entry) => !isNetwork(entry))
     if (invalid.length > 0) {
       ignored.invalid.push({
@@ -309,15 +313,13 @@ export function parseApiKeyLink(
         reason: `not an IP address or CIDR: ${invalid
           .slice(0, 3)
           .map((entry) => cutText(entry, 50))
-          .join(', ')}`,
+          .join(', ')}; fix or clear Allowed networks to create the key`,
       })
     } else if (entries.length > MAX_ALLOWED_NETWORKS) {
       ignored.invalid.push({
         param: 'networks',
-        reason: `a key lists at most ${MAX_ALLOWED_NETWORKS} networks`,
+        reason: `a key lists at most ${MAX_ALLOWED_NETWORKS} networks; fix or clear Allowed networks to create the key`,
       })
-    } else {
-      prefill.networks = entries
     }
   }
 
