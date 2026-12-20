@@ -15,12 +15,13 @@ export type CookielessTracker = {
    */
   cookieless: boolean
   /**
-   * Whether the saved mode has been read. Text that states what the project
-   * can do (a prompt saying replay is unavailable) waits for it instead of
-   * assuming the cookieless default.
+   * Whether the saved mode has been read and is current: not while a read is
+   * in flight or after one failed. Text that states what the project can do
+   * (a prompt saying replay is unavailable) waits for it instead of assuming
+   * the cookieless default or a cached mode.
    */
   known: boolean
-  /** Reading the mode failed. */
+  /** The last read of the mode failed, even if an older one is cached. */
   failed: boolean
   retry: () => void
 }
@@ -41,10 +42,15 @@ export function useCookielessTracker(
   if (!enabled) {
     return { cookieless: false, known: true, failed: false, retry: () => {} }
   }
+  // Cached data counts as the saved mode only while nothing says it may be
+  // out of date: a refetch in flight (after an invalidation, or on mount)
+  // waits for its answer, and a failed read reports the failure instead of
+  // the last mode it had, which may be the one the project left.
+  const settled = !identity.isFetching && !identity.isError
   return {
     cookieless: trackerIsCookieless(identity.data?.mode),
-    known: identity.data !== undefined,
-    failed: identity.isError && identity.data === undefined,
+    known: identity.data !== undefined && settled,
+    failed: identity.isError && !identity.isFetching,
     retry: () => void identity.refetch(),
   }
 }

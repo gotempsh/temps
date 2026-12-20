@@ -103,11 +103,13 @@ describe('empty observability pages teach the setup', () => {
       getProjectOptions({ path: { id: 7 } }).queryKey,
       { id: 7, name: 'Storefront', slug: 'storefront' }
     )
-    // The analytics prompt waits for the project's identity mode.
-    client.setQueryData<object>(
-      getAnalyticsIdentitySettingsOptions({ path: { project_id: 7 } }).queryKey,
-      { mode: 'persistent', project_id: 7 }
-    )
+    // The analytics prompt waits for the project's identity mode, read and
+    // current (a stale cached mode is refetched before it counts).
+    const identity = getAnalyticsIdentitySettingsOptions({
+      path: { project_id: 7 },
+    }).queryKey
+    client.setQueryDefaults(identity, { staleTime: Infinity })
+    client.setQueryData<object>(identity, { mode: 'persistent', project_id: 7 })
     for (const kind of ['traces', 'errors', 'logs', 'analytics'] as const) {
       const html = render(
         <ObservabilitySetupGuide kind={kind} projectId={7} />,
