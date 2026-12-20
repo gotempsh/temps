@@ -74,14 +74,15 @@ export function SecurityNotificationsManagement({
       </div>
     )
   }
-  if (query.isError) {
+  const retry = isForbiddenRead(query.error)
+    ? undefined
+    : () => void query.refetch()
+  if (query.isError && !query.data) {
     return (
       <ReadFailure
         resource="Security notifications"
         error={query.error}
-        onRetry={
-          isForbiddenRead(query.error) ? undefined : () => void query.refetch()
-        }
+        onRetry={retry}
         retrying={query.isFetching}
       />
     )
@@ -93,11 +94,18 @@ export function SecurityNotificationsManagement({
 
   return (
     <div className="space-y-4">
+      {/* A failed background refresh keeps the switches, and says so. */}
+      {query.isError && (
+        <ReadFailure
+          resource="Security notifications"
+          error={query.error}
+          cached
+          onRetry={retry}
+          retrying={query.isFetching}
+        />
+      )}
       {gap && (
-        <Callout
-          tone="warning"
-          title="Security notifications won't reach anyone yet"
-        >
+        <Callout tone="warning" title={gap.title}>
           {gap.reason}. They are sent through the same providers and routes as
           alerts.{' '}
           <Link

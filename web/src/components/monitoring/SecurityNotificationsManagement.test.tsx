@@ -69,13 +69,24 @@ function signedIn(role: string): UserResponse {
   }
 }
 
-function render(data: SecurityNotificationsResponse, role = 'admin') {
+function render(
+  data: SecurityNotificationsResponse,
+  role = 'admin',
+  refreshError?: Error
+) {
   const client = new QueryClient({
     defaultOptions: {
       queries: { retry: false, retryOnMount: false, staleTime: Infinity },
     },
   })
   client.setQueryData(key, data)
+  if (refreshError) {
+    // The settings were read once, then a background refresh failed.
+    client
+      .getQueryCache()
+      .find({ queryKey: key })
+      ?.setState({ status: 'error', error: refreshError })
+  }
   const html = renderToStaticMarkup(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={['/settings/notifications?tab=security']}>
@@ -148,11 +159,41 @@ test('routes without a matching severity link to routes, not to a new provider',
       })
     )
   ).toEqual({
+    title: "Security notifications won't reach anyone yet",
     reason: 'No route delivers critical notifications',
     setupPath: '/settings/notifications?tab=routes',
     addsProvider: false,
   })
   expect(securityNotificationsGap(response())).toBeNull()
+})
+
+test('a severity without a route is reported as partial, not as no delivery at all', () => {
+  const delivery = (severity: string, configured: boolean) => ({
+    severity,
+    configured,
+    provider_count: configured ? 1 : 0,
+    cloud_delivery: false,
+    reason: configured ? null : `No route delivers ${severity} notifications`,
+    setup_path: configured ? null : '/settings/notifications?tab=routes',
+  })
+  const html = render(
+    response({
+      configured: false,
+      reason: 'No route delivers warning notifications',
+      setup_path: '/settings/notifications?tab=routes',
+      delivery: [delivery('critical', true), delivery('warning', false)],
+    })
+  )
+  expect(html).toContain('Some security notifications have no destination')
+  expect(html).not.toContain('reach anyone yet')
+})
+
+test('a failed refresh keeps the switches and says the list may be out of date', () => {
+  const html = render(response(), 'admin', new Error('network down'))
+  expect(html).toContain('Administrator created or promoted')
+  const switches = html.match(/<button[^>]*role="switch"[^>]*>/g) ?? []
+  expect(switches).toHaveLength(2)
+  expect(html).toContain('Showing last-known data')
 })
 
 test('lost notifications are summarised, and nothing is shown when none were lost', () => {
@@ -162,6 +203,6 @@ test('lost notifications are summarised, and nothing is shown when none were los
       response({ dropped_events: 3, failed_events: 1 })
     )
   ).toBe(
-    'Since the server started: 3 dropped because the queue was full, 1 failed with an error. The audit log still records every event.'
+    'Since the server started: 3 dropped before reaching the notifier (queue full or notifier stopped), 1 failed with an error. The audit log still records every event.'
   )
 })

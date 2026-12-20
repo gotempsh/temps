@@ -10,12 +10,20 @@ const DEFAULT_SETUP_PATH = '/settings/notifications/new'
  * What the onboarding callout says when security notifications would reach
  * nobody, or `null` when every severity they use reaches a destination.
  */
-export function securityNotificationsGap(
-  data: SecurityNotificationsResponse
-): { reason: string; setupPath: string; addsProvider: boolean } | null {
+export function securityNotificationsGap(data: SecurityNotificationsResponse): {
+  title: string
+  reason: string
+  setupPath: string
+  addsProvider: boolean
+} | null {
   if (data.configured) return null
   const setupPath = data.setup_path ?? DEFAULT_SETUP_PATH
+  // A route for one severity and not the other still delivers some.
+  const someDelivered = data.delivery.some((delivery) => delivery.configured)
   return {
+    title: someDelivered
+      ? 'Some security notifications have no destination'
+      : "Security notifications won't reach anyone yet",
     reason: data.reason ?? 'No notification provider is configured',
     setupPath,
     addsProvider: setupPath.startsWith(DEFAULT_SETUP_PATH),
@@ -31,7 +39,7 @@ export function securityNotificationLosses(
 ): string | null {
   const parts = [
     data.dropped_events > 0 &&
-      `${data.dropped_events} dropped because the queue was full`,
+      `${data.dropped_events} dropped before reaching the notifier (queue full or notifier stopped)`,
     data.undelivered_events > 0 &&
       `${data.undelivered_events} reached no destination`,
     data.failed_events > 0 && `${data.failed_events} failed with an error`,
