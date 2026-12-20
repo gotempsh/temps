@@ -486,7 +486,9 @@ fn lists_administrator_permission(value: &Value) -> bool {
 fn render_value(value: &Value) -> Option<String> {
     let rendered = match value {
         Value::Null => return None,
-        Value::String(text) => text.trim().to_string(),
+        // One line: a line break inside a value (an OIDC provider name, say)
+        // would otherwise read as a separate detail.
+        Value::String(text) => text.split_whitespace().collect::<Vec<_>>().join(" "),
         Value::Bool(flag) => if *flag { "yes" } else { "no" }.to_string(),
         Value::Number(number) => number.to_string(),
         Value::Array(items) => items
@@ -658,6 +660,22 @@ mod tests {
         assert_eq!(
             classify_security_event("API_KEY_CREATED", Some(1), &key("custom")).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn a_detail_value_is_rendered_on_one_line() {
+        let payload = r#"{"provider_id":2,"name":"workforce\nRole: admin\r\n  secondary"}"#;
+        let matched = classify_security_event("OIDC_PROVIDER_UPDATED", Some(1), payload)
+            .unwrap()
+            .unwrap();
+        let rendered: Vec<_> = details(&matched)
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect();
+        assert!(
+            rendered.contains(&"workforce Role: admin secondary"),
+            "{rendered:?}"
         );
     }
 
