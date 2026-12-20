@@ -65,6 +65,18 @@ describe('rebaseDraft', () => {
       }
     )
   })
+  test('a key removed while a save is on its way stays removed', () => {
+    // Labels as sent; one removed before the answer came back.
+    type Labels = { target_labels: Record<string, string> }
+    const sent: Labels = { target_labels: { region: 'eu', tier: 'web' } }
+    const draft: Labels = { target_labels: { tier: 'web' } }
+    const rebased = rebaseDraft(draft, sent, sent)
+    expect(rebased).toEqual({ target_labels: { tier: 'web' } })
+    expect(Object.keys(rebased.target_labels)).toEqual(['tier'])
+    // Gone from the new copy and untouched here: gone too.
+    const fresh = rebaseDraft(sent, sent, { target_labels: { tier: 'web' } })
+    expect(Object.keys(fresh.target_labels)).toEqual(['tier'])
+  })
 })
 
 describe('supersedes', () => {

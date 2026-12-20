@@ -42,7 +42,13 @@ export function rebaseDraft<T>(draft: T, reference: T, fresh: T): T {
       ...Object.keys(reference),
       ...Object.keys(fresh),
     ])) {
-      rebased[key] = rebaseDraft(draft[key], reference[key], fresh[key])
+      const value = rebaseDraft(draft[key], reference[key], fresh[key])
+      // A key removed from the draft, or gone from the new copy, stays gone:
+      // a label deleted while a save was on its way is not shown blank. A
+      // field both have, even unset, keeps its key, as forms compare keys.
+      if (value !== undefined || (key in draft && key in fresh)) {
+        rebased[key] = value
+      }
     }
     return rebased as T
   }
