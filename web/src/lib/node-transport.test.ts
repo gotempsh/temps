@@ -6,6 +6,7 @@ import {
   hardeningChange,
   nodesWithoutMtls,
   settingClosesCheck,
+  sharedJoinTokenAccepted,
   type NodeTransportCheck,
   type NodeTransportStatus,
 } from './node-transport'
@@ -125,5 +126,25 @@ describe('nodesWithoutMtls', () => {
         ],
       })
     ).toEqual(['worker-b'])
+  })
+})
+
+describe('sharedJoinTokenAccepted', () => {
+  const transport = (value: boolean): NodeTransportStatus => ({
+    mtls: check({}),
+    shared_join_token: check({
+      setting: 'multi_node.legacy_shared_token_enabled',
+      value,
+      hardened_value: false,
+    }),
+    has_shared_join_token: true,
+    nodes: [],
+  })
+  test('follows the setting once the status is known', () => {
+    expect(sharedJoinTokenAccepted(transport(true))).toBe(true)
+    expect(sharedJoinTokenAccepted(transport(false))).toBe(false)
+  })
+  test('keeps the join steps while the status is unknown', () => {
+    expect(sharedJoinTokenAccepted(undefined)).toBe(true)
   })
 })

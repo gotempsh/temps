@@ -67,3 +67,14 @@ export function settingClosesCheck(
 export function nodesWithoutMtls(status: NodeTransportStatus): string[] {
   return status.nodes.filter((node) => !node.mtls).map((node) => node.name)
 }
+
+/**
+ * Whether registration still accepts the shared join token. `true` while the
+ * status is unknown (not loaded, or not readable): the join steps are then
+ * shown as before rather than hidden on a guess.
+ */
+export function sharedJoinTokenAccepted(
+  status: NodeTransportStatus | undefined
+): boolean {
+  return status?.shared_join_token.value !== false
+}

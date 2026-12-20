@@ -19,12 +19,29 @@ import { NodesPage } from './NodesPage'
 installBrowserWindow()
 afterEach(cleanup)
 
-test('Refresh also reloads the mesh and cluster network shown with the nodes', async () => {
+test('Refresh also reloads the mesh, cluster network and node transport shown with the nodes', async () => {
   const api = mockApi({
     'GET /internal/nodes': () => jsonResponse([]),
     'GET /nodes/wireguard': () =>
       jsonResponse({ state: 'disabled', nodes: [] }),
     'GET /settings/cluster-network': () => jsonResponse({}),
+    'GET /nodes/transport': () =>
+      jsonResponse({
+        mtls: {
+          configured: true,
+          setting: 'multi_node.require_mtls',
+          value: true,
+          hardened_value: true,
+        },
+        shared_join_token: {
+          configured: true,
+          setting: 'multi_node.legacy_shared_token_enabled',
+          value: false,
+          hardened_value: false,
+        },
+        has_shared_join_token: false,
+        nodes: [],
+      }),
   })
   const reads = (path: string) =>
     api.calls.filter((call) => call.method === 'GET' && call.path === path)
@@ -47,12 +64,16 @@ test('Refresh also reloads the mesh and cluster network shown with the nodes', a
   await waitFor(() => {
     expect(reads('/nodes/wireguard')).toBe(1)
     expect(reads('/settings/cluster-network')).toBe(1)
+    expect(reads('/nodes/transport')).toBeGreaterThan(0)
   })
+  const transportReads = reads('/nodes/transport')
 
   fireEvent.click(await screen.findByRole('button', { name: 'Refresh' }))
 
   await waitFor(() => {
     expect(reads('/nodes/wireguard')).toBe(2)
     expect(reads('/settings/cluster-network')).toBe(2)
+    // A re-enrolled node shows up on mutual TLS without reloading the page.
+    expect(reads('/nodes/transport')).toBe(transportReads + 1)
   })
 })

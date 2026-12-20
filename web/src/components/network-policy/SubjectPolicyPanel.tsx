@@ -138,15 +138,23 @@ export function SubjectPolicyPanel({
       queryClient.setQueryData<EffectivePolicy>(queryKey, (previous) =>
         previous ? applyProfileChange(previous, change) : previous
       )
-      toast.success(
-        `Profiles for ${describeSubject(subjectKind, subjectId)} updated`
-      )
+      const message = `Profiles for ${describeSubject(subjectKind, subjectId)} updated`
+      if (change.enforcement) {
+        toast.success(message)
+      } else {
+        toast.warning(message, {
+          description:
+            'Saved, but whether the nodes it runs on enforce it could not be checked. The panel shows it once it reloads.',
+        })
+      }
     },
     onError: (error) => {
       toast.error('Could not change the profile', {
         description: problemDetail(error, 'The server refused the change.'),
       })
     },
+    // A failed request can still have been applied; read what is stored.
+    onSettled: () => queryClient.invalidateQueries({ queryKey }),
   })
   const title = `Effective policy of ${describeSubject(subjectKind, subjectId)}`
 

@@ -76,13 +76,17 @@ test('the stored default is the selected option, and open warns about nothing', 
 
 test('an admin makes restricted the default and is told where it will not hold', async () => {
   let sent: unknown
+  // What the server stores: the change is read back after it is saved.
+  let stored = settings()
   const api = mockApi({
-    [READ]: () => jsonResponse(settings()),
+    [READ]: () => jsonResponse(stored),
     [WRITE]: async (request) => {
       sent = await request.json()
-      return jsonResponse(
-        settings({ default_environment_egress: 'restricted', updated_by: 1 })
-      )
+      stored = settings({
+        default_environment_egress: 'restricted',
+        updated_by: 1,
+      })
+      return jsonResponse(stored)
     },
   })
   const view = renderSection(true)
@@ -101,6 +105,34 @@ test('an admin makes restricted the default and is told where it will not hold',
       'New environments start restricted, not enforced everywhere'
     )
   ).toBeTruthy()
+  api.restore()
+})
+
+test('a saved default whose enforcement could not be read keeps the last report', async () => {
+  let stored = settings()
+  const api = mockApi({
+    [READ]: () => jsonResponse(stored),
+    [WRITE]: () => {
+      stored = settings({
+        default_environment_egress: 'restricted',
+        updated_by: 1,
+      })
+      return jsonResponse({ ...stored, enforcement: null })
+    },
+  })
+  const view = renderSection(true)
+  await waitFor(() => expect(pressed(view, /^Open/)).toBe('true'))
+
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: /^Restricted/ }))
+  })
+
+  await waitFor(() => expect(pressed(view, /^Restricted/)).toBe('true'))
+  expect(
+    await view.findByText(/whether every node enforces it could not be checked/)
+  ).toBeTruthy()
+  // The report loaded before still names the node that does not enforce.
+  expect(view.getAllByText(REASON).length).toBeGreaterThan(0)
   api.restore()
 })
 

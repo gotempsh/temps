@@ -120,6 +120,9 @@ test('requiring mutual TLS is offered once every node is on it', async () => {
   const view = renderCard()
 
   expect(await view.findByRole('button', { name: 'Require mTLS' })).toBeTruthy()
+  // Every node has a certificate; only the setting is missing.
+  expect(view.getByText('Not required')).toBeTruthy()
+  expect(view.queryByText('Not every node')).toBeNull()
   api.restore()
 })
 

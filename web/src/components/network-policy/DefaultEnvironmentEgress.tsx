@@ -27,6 +27,8 @@ const OPTIONS: { value: DefaultEgress; title: string }[] = [
 /**
  * Why a restricted default would not hold yet, or `null`: the server's
  * reason when some node a new environment can land on does not enforce.
+ * Also `null` when the enforcement report is missing (the answer to a saved
+ * change whose node read failed); the caller says so instead.
  */
 export function restrictedDefaultNotEnforcedReason(
   settings: Pick<
@@ -35,7 +37,7 @@ export function restrictedDefaultNotEnforcedReason(
   >
 ): string | null {
   if (settings.default_environment_egress !== 'restricted') return null
-  if (settings.enforcement.configured) return null
+  if (!settings.enforcement || settings.enforcement.configured) return null
   return (
     settings.enforcement.reason ??
     'Not every node is in Enforce mode, so a new environment can land where its profile is not applied.'
@@ -56,10 +58,26 @@ export function DefaultEnvironmentEgress({ canEdit }: { canEdit: boolean }) {
   const update = useMutation({
     mutationFn: updateNetworkPolicySettings,
     meta: { errorTitle: 'Could not change the default' },
-    onSuccess: (settings) => {
+    onSuccess: (saved) => {
+      // The report covers every node, not the default, so when the server
+      // could not read it the one already loaded still holds.
+      const previous = queryClient.getQueryData<NetworkPolicySettings>(
+        networkPolicyKeys.settings
+      )
+      const settings = {
+        ...saved,
+        enforcement: saved.enforcement ?? previous?.enforcement ?? null,
+      }
       queryClient.setQueryData(networkPolicyKeys.settings, settings)
-      const reason = restrictedDefaultNotEnforcedReason(settings)
       const message = `New environments start ${settings.default_environment_egress}`
+      if (!saved.enforcement) {
+        toast.warning(message, {
+          description:
+            'Saved, but whether every node enforces it could not be checked. This page shows it once it reloads.',
+        })
+        return
+      }
+      const reason = restrictedDefaultNotEnforcedReason(settings)
       if (reason) {
         toast.warning(`${message}, not enforced everywhere`, {
           description: reason,
@@ -73,6 +91,9 @@ export function DefaultEnvironmentEgress({ canEdit }: { canEdit: boolean }) {
         description: problemDetail(error, 'The server refused the change.'),
       })
     },
+    // A failed request can still have been applied; read what is stored.
+    onSettled: () =>
+      queryClient.invalidateQueries({ queryKey: networkPolicyKeys.settings }),
   })
 
   return (

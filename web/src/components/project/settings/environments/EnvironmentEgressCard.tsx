@@ -15,6 +15,7 @@ import { problemDetail } from '@/lib/api-problem'
 import {
   allowedEgressDestinations,
   applyProfileChange,
+  egressDenyRules,
   egressProfileSummary,
   getEnvironmentNetworkPolicy,
   networkPolicyKeys,
@@ -35,9 +36,14 @@ const SECTION_ID = 'setting-environment-outbound-access'
 const TITLE = 'Outbound access'
 const DESCRIPTION = 'What this environment may connect to.'
 
-/** The destinations a restricted environment still reaches. */
+/**
+ * The destinations a restricted environment still reaches. Deny rules are
+ * checked before any allow, so when there are some they are listed too: an
+ * allow entry is reachable only where no deny matches it.
+ */
 function AllowedDestinations({ policy }: { policy: EffectivePolicy }) {
   const destinations = allowedEgressDestinations(policy)
+  const denies = egressDenyRules(policy)
   if (destinations.length === 0) {
     return (
       <p className="text-sm text-muted-foreground">
@@ -46,7 +52,7 @@ function AllowedDestinations({ policy }: { policy: EffectivePolicy }) {
       </p>
     )
   }
-  return (
+  const allowList = (
     <ul
       aria-label="Allowed destinations"
       className="divide-y rounded-lg border text-sm"
@@ -61,6 +67,27 @@ function AllowedDestinations({ policy }: { policy: EffectivePolicy }) {
         </li>
       ))}
     </ul>
+  )
+  if (denies.length === 0) return allowList
+  return (
+    <div className="space-y-2">
+      <p className="text-sm text-muted-foreground">
+        Allowed by these rules, except where a deny rule below also matches:
+        deny rules are checked first.
+      </p>
+      {allowList}
+      <ul
+        aria-label="Blocked by deny rules"
+        className="divide-y rounded-lg border text-sm"
+      >
+        {denies.map((deny) => (
+          <li key={deny.id} className="flex flex-wrap items-center gap-2 p-3">
+            <Badge variant="warning-subtle">deny</Badge>
+            <span className="[overflow-wrap:anywhere]">{deny.text}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
   )
 }
 
@@ -98,14 +125,22 @@ export function EnvironmentEgressCard({
     },
     meta: { errorTitle: 'Could not change outbound access' },
     onSuccess: (change) => {
-      queryClient.setQueryData<EffectivePolicy>(queryKey, (previous) =>
-        previous ? applyProfileChange(previous, change) : previous
-      )
-      void queryClient.invalidateQueries({ queryKey: networkPolicyKeys.all })
-      const reason = unenforcedRestrictionReason({
-        profile: change,
-        enforcement: change.enforcement,
-      })
+      const previous = queryClient.getQueryData<EffectivePolicy>(queryKey)
+      const next = previous ? applyProfileChange(previous, change) : undefined
+      if (next) queryClient.setQueryData<EffectivePolicy>(queryKey, next)
+      if (!change.enforcement) {
+        toast.warning(`Outbound access set to ${change.egress}`, {
+          description:
+            'Saved, but whether the node it runs on enforces it could not be checked. This card shows it once it reloads.',
+        })
+        return
+      }
+      const reason = next
+        ? unenforcedRestrictionReason({
+            ...next,
+            enforcement: change.enforcement,
+          })
+        : null
       if (reason) {
         toast.warning(`Outbound access set to ${change.egress}, not enforced`, {
           description: reason,
@@ -119,6 +154,10 @@ export function EnvironmentEgressCard({
         description: problemDetail(error, 'The server refused the change.'),
       })
     },
+    // Whatever the answer, the server may hold a change this card has not
+    // seen (a failed request can still have been applied), so read it again.
+    onSettled: () =>
+      queryClient.invalidateQueries({ queryKey: networkPolicyKeys.all }),
   })
 
   if (policyQuery.isPending) {

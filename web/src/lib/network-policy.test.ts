@@ -8,6 +8,7 @@ import {
   describeSubject,
   allowedEgressDestinations,
   applyProfileChange,
+  egressDenyRules,
   effectivePolicyEnforcementText,
   egressProfileSummary,
   HOST_RULES_UNAVAILABLE,
@@ -322,6 +323,19 @@ describe('applyProfileChange', () => {
     // Everything else about the policy is kept.
     expect(next.subject_id).toBe(1)
   })
+  test('keeps the loaded enforcement when the server could not read it', () => {
+    const before = policy()
+    const next = applyProfileChange(before, {
+      egress: 'open',
+      ingress: 'open',
+      egress_source: 'override',
+      ingress_source: 'default',
+      enforcement: null,
+    })
+    expect(next.profile.egress).toBe('open')
+    expect(next.enforcement).toEqual(before.enforcement)
+    expect(next.enforced).toBe(true)
+  })
 })
 
 describe('egressProfileSummary', () => {
@@ -368,6 +382,33 @@ describe('allowedEgressDestinations', () => {
   })
 })
 
+describe('egressDenyRules', () => {
+  test('lists the egress denies that win over a matching allow', () => {
+    const both = policy({
+      rules: [
+        rule({
+          id: 1,
+          peer_kind: 'cidr',
+          peer_ref: '10.20.0.0/16',
+          port_start: 5432,
+        }),
+        rule({
+          id: 2,
+          action: 'deny',
+          peer_kind: 'cidr',
+          peer_ref: '10.20.0.0/16',
+          port_start: 5432,
+        }),
+        rule({ id: 3, action: 'deny', direction: 'ingress' }),
+      ],
+    })
+    expect(egressDenyRules(both)).toEqual([
+      { id: 2, origin: 'operator', text: 'cidr 10.20.0.0/16 on 5432/tcp' },
+    ])
+    expect(egressDenyRules(policy())).toEqual([])
+  })
+})
+
 describe('unenforcedRestrictionReason', () => {
   const unenforced = {
     configured: false,
@@ -395,6 +436,24 @@ describe('unenforcedRestrictionReason', () => {
         })
       )
     ).toBeNull()
+  })
+  test('an open profile with a deny rule still has something to enforce', () => {
+    expect(
+      unenforcedRestrictionReason(
+        policy({
+          profile: {
+            egress: 'open',
+            ingress: 'open',
+            egress_source: 'default',
+            ingress_source: 'default',
+          },
+          rules: [
+            rule({ action: 'deny', peer_kind: 'cidr', peer_ref: '10.0.0.0/8' }),
+          ],
+          enforcement: unenforced,
+        })
+      )
+    ).toBe('This environment runs on worker-3 (off).')
   })
   test('an enforced restriction has no warning', () => {
     expect(unenforcedRestrictionReason(policy())).toBeNull()

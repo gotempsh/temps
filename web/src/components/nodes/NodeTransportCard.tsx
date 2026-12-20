@@ -20,9 +20,11 @@ import {
   getNodeTransport,
   hardenNodeTransport,
   nodeTransportQueryKey,
+  nodesWithoutMtls,
   settingClosesCheck,
   type NodeTransportCheck,
   type NodeTransportCheckName,
+  type NodeTransportStatus,
 } from '@/lib/node-transport'
 import { isForbiddenRead } from '@/lib/read-failure'
 
@@ -51,6 +53,23 @@ const CHECKS: {
     done: 'The shared join token is no longer accepted',
   },
 ]
+
+/**
+ * The badge of a check that is still open. Mutual TLS is open either
+ * because some node registered without a certificate or, with every node on
+ * mTLS, because the setting does not require it yet; the label tells the
+ * two apart.
+ */
+function openCheckLabel(
+  name: NodeTransportCheckName,
+  open: string,
+  status: NodeTransportStatus
+): string {
+  if (name === 'mtls' && nodesWithoutMtls(status).length === 0) {
+    return 'Not required'
+  }
+  return open
+}
 
 function CheckRow({
   title,
@@ -181,7 +200,7 @@ export function NodeTransportCard() {
                 key={check.name}
                 title={check.title}
                 hardened={check.hardened}
-                open={check.open}
+                open={openCheckLabel(check.name, check.open, query.data)}
                 action={check.action}
                 check={query.data[check.name]}
                 canHarden={settingClosesCheck(check.name, query.data)}

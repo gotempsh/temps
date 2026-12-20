@@ -471,11 +471,17 @@ export function effectivePolicyEnforcementText(
 /**
  * The policy as it reads after a profile change: the new profile, and
  * whether it is enforced where the workload runs.
+ *
+ * The server leaves `enforcement` out (`null`) when the profile was saved
+ * but reading the nodes then failed. Enforcement depends on where the
+ * workload runs and the nodes' modes, not on the profile, so the report
+ * already loaded still holds until the policy is fetched again.
  */
 export function applyProfileChange(
   policy: EffectivePolicy,
   change: ProfileChange
 ): EffectivePolicy {
+  const enforcement = change.enforcement ?? policy.enforcement
   return {
     ...policy,
     profile: {
@@ -484,8 +490,8 @@ export function applyProfileChange(
       egress_source: change.egress_source,
       ingress_source: change.ingress_source,
     },
-    enforcement: change.enforcement,
-    enforced: change.enforcement.configured,
+    enforcement,
+    enforced: enforcement.configured,
   }
 }
 
@@ -503,15 +509,19 @@ export function egressProfileSummary(profile: string): string {
   }
 }
 
-/**
- * The egress allow rules of a policy, the only destinations a restricted
- * workload reaches, each as one readable line.
- */
-export function allowedEgressDestinations(
-  policy: EffectivePolicy
-): { id: number; origin: string; text: string }[] {
+/** One egress rule of a policy, as one readable line. */
+export interface EgressRuleLine {
+  id: number
+  origin: string
+  text: string
+}
+
+function egressRuleLines(
+  policy: Pick<EffectivePolicy, 'rules'>,
+  action: 'allow' | 'deny'
+): EgressRuleLine[] {
   return policy.rules
-    .filter((rule) => rule.direction === 'egress' && rule.action === 'allow')
+    .filter((rule) => rule.direction === 'egress' && rule.action === action)
     .map((rule) => ({
       id: rule.id,
       origin: rule.origin,
@@ -520,18 +530,52 @@ export function allowedEgressDestinations(
 }
 
 /**
- * What to tell the operator about a profile that is stored but not applied:
- * the server's reason, only when the profile restricts something. An open
- * profile has nothing to enforce, so a node that is not enforcing changes
- * nothing for it.
+ * The egress allow rules of a policy, the only destinations a restricted
+ * workload reaches, each as one readable line. A deny rule is checked before
+ * every allow, so with {@link egressDenyRules} present an entry here is reachable
+ * only where no deny matches it.
+ */
+export function allowedEgressDestinations(
+  policy: Pick<EffectivePolicy, 'rules'>
+): EgressRuleLine[] {
+  return egressRuleLines(policy, 'allow')
+}
+
+/**
+ * The egress deny rules of a policy. The enforcer evaluates them before any
+ * allow, so they block matching connections an allow rule also matches.
+ */
+export function egressDenyRules(
+  policy: Pick<EffectivePolicy, 'rules'>
+): EgressRuleLine[] {
+  return egressRuleLines(policy, 'deny')
+}
+
+/**
+ * Whether a policy blocks anything once enforced: a profile other than
+ * `open` in either direction, or a deny rule, which an open profile keeps.
+ */
+export function policyRestrictsSomething(
+  policy: Pick<EffectivePolicy, 'profile' | 'rules'>
+): boolean {
+  return (
+    policy.profile.egress !== 'open' ||
+    policy.profile.ingress !== 'open' ||
+    policy.rules.some((rule) => rule.action === 'deny')
+  )
+}
+
+/**
+ * What to tell the operator about a policy that is stored but not applied:
+ * the server's reason, only when the policy restricts something. An open
+ * profile with no deny rule has nothing to enforce, so a node that is not
+ * enforcing changes nothing for it.
  */
 export function unenforcedRestrictionReason(
-  policy: Pick<EffectivePolicy, 'profile' | 'enforcement'>
+  policy: Pick<EffectivePolicy, 'profile' | 'enforcement' | 'rules'>
 ): string | null {
   if (policy.enforcement.configured) return null
-  if (policy.profile.egress === 'open' && policy.profile.ingress === 'open') {
-    return null
-  }
+  if (!policyRestrictsSomething(policy)) return null
   return (
     policy.enforcement.reason ??
     'This policy is stored but not enforced where the workload runs.'

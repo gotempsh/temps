@@ -155,6 +155,57 @@ test('a restricted environment lists what it still reaches and says when the nod
   api.restore()
 })
 
+function cidrRule(id: number, action: 'allow' | 'deny') {
+  return {
+    id,
+    subject_kind: 'deployment',
+    subject_id: 8,
+    direction: 'egress',
+    peer_kind: 'cidr',
+    peer_ref: '10.20.0.0/16',
+    port_start: 5432,
+    port_end: null,
+    protocol: 'tcp',
+    action,
+    origin: 'operator',
+    enforceable: true,
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  }
+}
+
+test('a deny rule is listed next to the allow it overrides, not hidden behind it', async () => {
+  const api = mockApi({
+    [READ]: () =>
+      jsonResponse(
+        policy({
+          profile: RESTRICTED,
+          enforced: true,
+          enforcement: ENFORCING,
+          rules: [cidrRule(21, 'allow'), cidrRule(22, 'deny')],
+        })
+      ),
+  })
+  const view = renderCard('admin')
+
+  expect(await view.findByText(/deny rules are checked first/)).toBeTruthy()
+  const blocked = view.getByRole('list', { name: 'Blocked by deny rules' })
+  expect(blocked.textContent).toContain('cidr 10.20.0.0/16 on 5432/tcp')
+  api.restore()
+})
+
+test('an open environment with a deny rule warns when the node does not enforce it', async () => {
+  const api = mockApi({
+    [READ]: () => jsonResponse(policy({ rules: [cidrRule(23, 'deny')] })),
+  })
+  const view = renderCard('admin')
+
+  expect(
+    await view.findByText('Not enforced where this environment runs')
+  ).toBeTruthy()
+  api.restore()
+})
+
 test('a restricted environment with no rule says nothing is allowed yet', async () => {
   const api = mockApi({
     [READ]: () =>
