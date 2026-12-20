@@ -163,9 +163,10 @@ test('a failed re-read after a save keeps the saved default on screen', async ()
   await waitFor(() => expect(reads).toBeGreaterThan(1))
   await waitFor(() => expect(pressed(view, /^Restricted/)).toBe('true'))
   // The failure is said, next to the value, not instead of it.
-  await waitFor(() =>
-    expect(view.getByRole('button', { name: /^Open/ })).toBeTruthy()
-  )
+  expect(
+    await view.findByText(/Network policy settings unavailable/)
+  ).toBeTruthy()
+  expect(view.getByRole('button', { name: /^Open/ })).toBeTruthy()
   expect(pressed(view, /^Restricted/)).toBe('true')
   api.restore()
 })
