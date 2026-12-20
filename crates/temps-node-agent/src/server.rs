@@ -63,14 +63,12 @@ pub struct SharedNetwork {
 /// Every route that runs a command inside a container, behind this worker's
 /// own `container_exec` decision (ADR-133), whatever the control plane asks.
 ///
-/// The deployment probe route and the managed-service exec route are among
-/// them: both run whatever command they are sent, in a container named by
-/// the caller, and a container's labels cannot prove what created it. A
-/// worker that denies exec therefore refuses exec health checks and the
-/// managed-service operations that run commands in a service container; the
-/// control plane reports each with the typed refusal. Grouping the routes
-/// under one `route_layer` keeps a new exec route from being added without
-/// the gate.
+/// The deployment probe route is one of them: it runs whatever command it is
+/// sent, so a worker that denies exec refuses exec health checks too, and a
+/// deployment on it needs an HTTP, TCP or process check instead. Grouping the
+/// routes under one `route_layer` keeps a new exec route from being added
+/// without the gate. The managed-service exec route is not in this group yet;
+/// see ADR-133 "Not implemented".
 fn container_exec_routes(
     exec_gate: crate::host_policy_gate::HostPolicyGate,
 ) -> Router<Arc<AgentState>> {
@@ -87,7 +85,6 @@ fn container_exec_routes(
             "/agent/containers/{id}/terminal",
             get(handlers::terminal_container),
         )
-        .route("/agent/services/exec", post(service_handlers::service_exec))
         .route_layer(axum::middleware::from_fn_with_state(
             exec_gate,
             crate::host_policy_gate::refuse_when_denied,
@@ -276,6 +273,10 @@ pub fn build_router(
             "/agent/services/{name}/status",
             get(service_handlers::service_status),
         )
+        // Not behind the container_exec gate (ADR-133 "Not implemented"):
+        // managed-service maintenance runs here, and nothing the worker can
+        // check yet proves which containers are managed services.
+        .route("/agent/services/exec", post(service_handlers::service_exec))
         // ADR-055 Phase 4: databases created from their workload spec.
         .route(
             "/agent/services/workload",
@@ -2909,10 +2910,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every agent route that runs a command in a container is refused while
-    /// this worker's host policy denies `container_exec`, the deployment
-    /// probe and managed-service exec routes included: both run whatever
-    /// command they are sent.
+    /// The agent's container exec routes are refused while this worker's host
+    /// policy denies `container_exec`, the deployment probe route included:
+    /// it runs whatever command it is sent.
     #[tokio::test]
     async fn every_exec_route_is_refused_while_the_worker_denies_container_exec() {
         use tower::ServiceExt;
@@ -2971,11 +2971,6 @@ pub(crate) mod tests {
                 command.clone(),
             ),
             terminal(),
-            post_json(
-                "/agent/services/exec",
-                Some("secret"),
-                br#"{"container_name":"abc","command":["sh","-c","true"]}"#.to_vec(),
-            ),
         ];
         for request in requests {
             let path = request.uri().path().to_string();
