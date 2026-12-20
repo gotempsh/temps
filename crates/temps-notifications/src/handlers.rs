@@ -169,11 +169,6 @@ fn make_audit_context(auth: &temps_authz::AuthContext, metadata: &RequestMetadat
     }
 }
 
-/// Longest the notices to destinations a channel change took away may take.
-/// They are sent at once, so this bounds the slowest; providers have their
-/// own timeouts, up to 120 seconds for a webhook.
-const DEPARTED_NOTICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
-
 /// Before a notification provider or route changes: the destinations that
 /// receive the alert about such a change now, so the ones the change takes
 /// away can be told afterwards. Call it holding
@@ -241,25 +236,14 @@ fn spawn_departed_notice(
                 return;
             }
         };
-        match tokio::time::timeout(
-            DEPARTED_NOTICE_TIMEOUT,
-            service.tell_departed(departures, &notice),
-        )
-        .await
-        {
-            Ok(told) => {
-                if told > 0 {
-                    info!(
-                        operation,
-                        told, "told destinations a channel change took away"
-                    );
-                }
-            }
-            Err(_) => warn!(
+        // Each destination and each carrier of the administrators' notice
+        // has its own time limit, so this ends.
+        let told = service.tell_departed(departures, &notice).await;
+        if told > 0 {
+            info!(
                 operation,
-                timeout_secs = DEPARTED_NOTICE_TIMEOUT.as_secs(),
-                "telling the destinations a channel change took away timed out"
-            ),
+                told, "told destinations a channel change took away"
+            );
         }
     });
 }

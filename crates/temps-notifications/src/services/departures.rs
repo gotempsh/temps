@@ -46,6 +46,10 @@ fn mailbox_address(value: &str) -> String {
 /// many providers, and this runs on small machines.
 const DEPARTED_SEND_CONCURRENCY: usize = 4;
 
+/// Longest telling one departed destination may take once its turn comes:
+/// providers have their own timeouts, up to 120 seconds for a webhook.
+const DEPARTED_DESTINATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(130);
+
 /// Longest one removed email provider may take to tell the administrators
 /// before the ones it has not told are tried on the next, so a server that
 /// accepts connections and never answers cannot use up the whole budget.
@@ -326,9 +330,10 @@ impl NotificationService {
         })
     }
 
-    /// Send `notification` to every destination in `departures`, all at
-    /// once so a slow one does not hold up the others, each with the
-    /// configuration it had before the change. An email provider writes
+    /// Send `notification` to every destination in `departures`, a few at a
+    /// time and each within its own time limit, so a slow or dead one holds
+    /// up only itself; each is sent with the configuration it had before
+    /// the change. An email provider writes
     /// only to the recipients taken away. When the change left no email
     /// provider reaching the administrators, they are told too, through an
     /// email provider the change removed, each once (an administrator a
@@ -339,6 +344,25 @@ impl NotificationService {
         &self,
         departures: Departures,
         notification: &Notification,
+    ) -> usize {
+        self.tell_departed_within(
+            departures,
+            notification,
+            DEPARTED_DESTINATION_TIMEOUT,
+            ADMINISTRATOR_CARRIER_TIMEOUT,
+        )
+        .await
+    }
+
+    /// [`Self::tell_departed`], giving each destination `per_destination`
+    /// (counted once its turn comes) and each carrier of the
+    /// administrators' notice `per_carrier`.
+    async fn tell_departed_within(
+        &self,
+        departures: Departures,
+        notification: &Notification,
+        per_destination: std::time::Duration,
+        per_carrier: std::time::Duration,
     ) -> usize {
         let Departures {
             destinations,
@@ -381,15 +405,22 @@ impl NotificationService {
                 let Ok(_permit) = sending.acquire().await else {
                     return false;
                 };
-                self.tell_one_departed(destination, &administrator_mailboxes, notification)
-                    .await
+                let telling =
+                    self.tell_one_departed(destination, &administrator_mailboxes, notification);
+                match tokio::time::timeout(per_destination, telling).await {
+                    Ok(told) => told,
+                    Err(_) => {
+                        warn!(
+                            provider_id = destination.provider.id,
+                            provider_type = %destination.provider.provider_type,
+                            timeout_secs = per_destination.as_secs(),
+                            "telling a notification destination that a change took it away timed out"
+                        );
+                        false
+                    }
+                }
             })),
-            self.tell_administrators_departed(
-                &carriers,
-                to_tell,
-                notification,
-                ADMINISTRATOR_CARRIER_TIMEOUT,
-            ),
+            self.tell_administrators_departed(&carriers, to_tell, notification, per_carrier),
         )
         .await;
         let mut accepted: std::collections::HashSet<i32> = destinations
@@ -966,6 +997,49 @@ mod tests {
         let mut recipients = delivered.lock().unwrap().clone();
         recipients.sort();
         assert_eq!(recipients, vec!["admin@example.test", "root@example.test"]);
+    }
+
+    /// Destinations that never answer hold up only themselves: one queued
+    /// behind as many dead ones as can be sent to at once is still told.
+    #[tokio::test]
+    async fn dead_destinations_do_not_keep_a_healthy_one_from_being_told() {
+        let service = NotificationService::new(
+            Arc::new(MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection()),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "departed-dead-destinations-test",
+            )),
+        );
+        let silent = silent_smtp_port().await;
+        let (port, delivered) = start_recording_smtp_server().await;
+        let mut destinations: Vec<DepartedDestination> = (1..=DEPARTED_SEND_CONCURRENCY as i32)
+            .map(|id| {
+                let mut dead = departed_email(id, silent, &["dead@example.test"]);
+                dead.gone = false;
+                dead
+            })
+            .collect();
+        let mut healthy = departed_email(99, port, &["ops@example.test"]);
+        healthy.gone = false;
+        destinations.push(healthy);
+        let departures = Departures {
+            destinations,
+            tell_administrators: false,
+        };
+        let notice = Notification::new("Notification channel changed or removed", "Notice");
+        let started = std::time::Instant::now();
+
+        let told = service
+            .tell_departed_within(
+                departures,
+                &notice,
+                std::time::Duration::from_millis(300),
+                std::time::Duration::from_millis(300),
+            )
+            .await;
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(told, 1);
+        assert_eq!(*delivered.lock().unwrap(), vec!["ops@example.test"]);
     }
 
     /// An SMTP server that takes `delay` to accept each message and records
