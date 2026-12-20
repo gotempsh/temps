@@ -229,10 +229,13 @@ mod tests {
     async fn fixture(require_mfa_for_admins: bool) -> Option<Fixture> {
         let test_db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
-            Err(error) => {
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
                 println!("Docker not available, skipping test: {error}");
                 return None;
             }
+            Err(error) => panic!("test database setup failed: {error}"),
         };
         let db = test_db.db.clone();
         temps_entities::settings::ActiveModel {
@@ -322,7 +325,6 @@ mod tests {
         };
         let (status, body) = send(&fx.app, "POST", "/auth/mfa-enrollment", None, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-        assert_eq!(body["status"], 401, "{body}");
         assert!(
             body["title"].is_string() && body["detail"].is_string(),
             "{body}"
@@ -349,7 +351,6 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-        assert_eq!(body["status"], 403, "{body}");
         assert!(
             fx.reload(admin.id).await.mfa_secret.is_none(),
             "nothing written"

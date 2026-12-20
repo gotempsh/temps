@@ -347,10 +347,13 @@ mod tests {
     async fn fixture() -> Option<Fixture> {
         let test_db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
-            Err(error) => {
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
                 println!("Docker not available, skipping test: {error}");
                 return None;
             }
+            Err(error) => panic!("test database setup failed: {error}"),
         };
         let db = test_db.db.clone();
         let audit = Arc::new(RecordingAudit::default());
@@ -419,8 +422,9 @@ mod tests {
         }
     }
 
-    fn assert_problem(body: &serde_json::Value, status: StatusCode) {
-        assert_eq!(body["status"], status.as_u16(), "{body}");
+    /// The HTTP status is asserted by the caller; Problem bodies here carry no
+    /// `status` member, only `type`, `title` and `detail`.
+    fn assert_problem(body: &serde_json::Value) {
         assert!(body["title"].is_string(), "{body}");
         assert!(body["detail"].is_string(), "{body}");
     }
@@ -461,7 +465,9 @@ mod tests {
         .await
         .unwrap();
         let user = fx.user("person", RoleType::User).await;
-        let before = chrono::Utc::now();
+        // Postgres keeps microseconds and rounds, so a stored instant can sit
+        // just under a nanosecond-precise `now()`; back off a millisecond.
+        let before = chrono::Utc::now() - chrono::Duration::milliseconds(1);
         let (_, id) = fx.sign_in(user.id).await;
         let row = sessions::Entity::find_by_id(id)
             .one(fx.db.as_ref())
@@ -470,8 +476,8 @@ mod tests {
             .unwrap();
         let lifetime = row.expires_at - before;
         assert!(
-            lifetime <= chrono::Duration::hours(2)
-                && lifetime > chrono::Duration::hours(2) - chrono::Duration::minutes(1),
+            lifetime >= chrono::Duration::hours(2)
+                && lifetime < chrono::Duration::hours(2) + chrono::Duration::minutes(1),
             "{lifetime:?}"
         );
         assert!(row.created_at.is_some_and(|at| at >= before));
@@ -519,7 +525,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-        assert_problem(&body, StatusCode::NOT_FOUND);
+        assert_problem(&body);
         assert!(fx.signed_in(&neighbour_cookie).await);
 
         let (status, body) = send(
@@ -616,7 +622,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-        assert_problem(&body, StatusCode::FORBIDDEN);
+        assert_problem(&body);
 
         let (status, body) = send(
             &fx.app,
@@ -637,7 +643,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-        assert_problem(&body, StatusCode::NOT_FOUND);
+        assert_problem(&body);
 
         assert!(
             fx.signed_in(&target_cookie).await,

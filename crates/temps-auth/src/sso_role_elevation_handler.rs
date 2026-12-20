@@ -274,10 +274,13 @@ mod tests {
     async fn fixture() -> Option<Fixture> {
         let test_db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
-            Err(error) => {
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
                 println!("Docker not available, skipping test: {error}");
                 return None;
             }
+            Err(error) => panic!("test database setup failed: {error}"),
         };
         let db = test_db.db.clone();
         let audit = Arc::new(RecordingAudit::default());
@@ -356,8 +359,9 @@ mod tests {
         }
     }
 
-    fn assert_problem(body: &serde_json::Value, status: StatusCode) {
-        assert_eq!(body["status"], status.as_u16(), "{body}");
+    /// The HTTP status is asserted by the caller; Problem bodies here carry no
+    /// `status` member, only `type`, `title` and `detail`.
+    fn assert_problem(body: &serde_json::Value) {
         assert!(body["title"].is_string(), "{body}");
         assert!(body["detail"].is_string(), "{body}");
     }
@@ -403,7 +407,7 @@ mod tests {
         ] {
             let (status, body) = send(&fx.app, method, &uri, Some(("cookie", &cookie)), None).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
-            assert_problem(&body, StatusCode::FORBIDDEN);
+            assert_problem(&body);
         }
         assert!(fx.open(target.id).await, "a refused call changes nothing");
         assert!(!fx.is_admin(target.id).await);
@@ -478,7 +482,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-        assert_problem(&body, StatusCode::NOT_FOUND);
+        assert_problem(&body);
         assert!(
             body["detail"]
                 .as_str()
@@ -532,7 +536,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-        assert_problem(&body, StatusCode::FORBIDDEN);
+        assert_problem(&body);
         assert!(fx.open(admin.id).await);
     }
 

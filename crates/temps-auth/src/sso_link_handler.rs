@@ -292,10 +292,13 @@ mod tests {
     async fn fixture() -> Option<Fixture> {
         let test_db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
-            Err(error) => {
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
                 println!("Docker not available, skipping test: {error}");
                 return None;
             }
+            Err(error) => panic!("test database setup failed: {error}"),
         };
         let db = test_db.db.clone();
         let audit = Arc::new(RecordingAudit::default());
@@ -429,8 +432,9 @@ mod tests {
         }
     }
 
-    fn assert_problem(body: &serde_json::Value, status: StatusCode) {
-        assert_eq!(body["status"], status.as_u16(), "{body}");
+    /// The HTTP status is asserted by the caller; Problem bodies here carry no
+    /// `status` member, only `type`, `title` and `detail`.
+    fn assert_problem(body: &serde_json::Value) {
         assert!(body["title"].is_string(), "a Problem has a title: {body}");
         assert!(body["detail"].is_string(), "a Problem has a detail: {body}");
     }
@@ -556,15 +560,15 @@ mod tests {
 
         let (status, body) = reset(plain_cookie.clone(), target.id).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "a non-admin cannot: {body}");
-        assert_problem(&body, StatusCode::FORBIDDEN);
+        assert_problem(&body);
 
         let (status, body) = reset(admin_cookie.clone(), admin.id).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "not on yourself: {body}");
-        assert_problem(&body, StatusCode::FORBIDDEN);
+        assert_problem(&body);
 
         let (status, body) = reset(admin_cookie.clone(), i32::MAX).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-        assert_problem(&body, StatusCode::NOT_FOUND);
+        assert_problem(&body);
         assert_eq!(body["title"], "User Not Found", "{body}");
         assert!(
             body["detail"]
@@ -585,7 +589,7 @@ mod tests {
         deleted.update(fx.db.as_ref()).await.unwrap();
         let (status, body) = reset(admin_cookie.clone(), target.id).await;
         assert_eq!(status, StatusCode::CONFLICT, "deleted user: {body}");
-        assert_problem(&body, StatusCode::CONFLICT);
+        assert_problem(&body);
 
         assert!(
             fx.audit.events().is_empty(),
@@ -802,7 +806,7 @@ mod tests {
             let (status, body) =
                 send(&fx.app, method, uri, Some(("authorization", &bearer)), None).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
-            assert_problem(&body, StatusCode::FORBIDDEN);
+            assert_problem(&body);
             assert_eq!(body["title"], "Interactive Session Required", "{body}");
         }
         assert!(fx.permit(admin.id).await.is_none());
