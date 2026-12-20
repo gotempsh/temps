@@ -1003,6 +1003,238 @@ mod tests {
         assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
+    /// Runs `cmd` in a new container from `image`, with `binds`, as the
+    /// image's own `USER`, and returns its exit code and output. The
+    /// container is removed whatever happens.
+    async fn run_to_exit(
+        docker: &Docker,
+        name: &str,
+        image: &str,
+        cmd: Vec<String>,
+        binds: Vec<String>,
+    ) -> Result<(i64, String), bollard::errors::Error> {
+        use futures::StreamExt;
+        docker
+            .create_container(
+                Some(
+                    bollard::query_parameters::CreateContainerOptionsBuilder::default()
+                        .name(name)
+                        .build(),
+                ),
+                bollard::models::ContainerCreateBody {
+                    image: Some(image.to_string()),
+                    cmd: Some(cmd),
+                    host_config: Some(bollard::models::HostConfig {
+                        binds: Some(binds),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let outcome = async {
+            docker
+                .start_container(
+                    name,
+                    None::<bollard::query_parameters::StartContainerOptions>,
+                )
+                .await?;
+            let code = match docker
+                .wait_container(
+                    name,
+                    None::<bollard::query_parameters::WaitContainerOptions>,
+                )
+                .next()
+                .await
+            {
+                Some(Ok(done)) => done.status_code,
+                Some(Err(bollard::errors::Error::DockerContainerWaitError { code, .. })) => code,
+                Some(Err(e)) => return Err(e),
+                None => -1,
+            };
+            let mut output = String::new();
+            let mut logs = docker.logs(
+                name,
+                Some(
+                    bollard::query_parameters::LogsOptionsBuilder::default()
+                        .stdout(true)
+                        .stderr(true)
+                        .build(),
+                ),
+            );
+            while let Some(chunk) = logs.next().await {
+                output.push_str(&chunk?.to_string());
+            }
+            Ok((code, output))
+        }
+        .await;
+        let _ = docker
+            .remove_container(name, Some(helper_remove_options()))
+            .await;
+        outcome
+    }
+
+    /// End to end: an image whose `USER` is a name reads the secret file
+    /// delivered to it, through files that stay owner-only (`0400` in a
+    /// `0700` directory) rather than the world-readable fallback.
+    ///
+    /// The named user is given this process's own uid and gid, so the chown
+    /// succeeds without root and the strict modes are what the container
+    /// sees. Linux only: there the daemon shares this host's filesystem and
+    /// its ownership unchanged, which a desktop VM's file sharing does not.
+    #[tokio::test]
+    async fn a_named_non_root_image_user_reads_its_owner_only_secret_file() {
+        use futures::StreamExt;
+        use std::fs;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        if !cfg!(target_os = "linux") {
+            println!("host ownership reaches the container unchanged only on Linux, skipping");
+            return;
+        }
+
+        let Ok(docker) = Docker::connect_with_defaults() else {
+            println!("Docker not available, skipping");
+            return;
+        };
+        if docker.ping().await.is_err() {
+            println!("Docker not available, skipping");
+            return;
+        }
+        let base = "busybox:1.36";
+        let mut pull = docker.create_image(
+            Some(
+                bollard::query_parameters::CreateImageOptionsBuilder::default()
+                    .from_image(base)
+                    .build(),
+            ),
+            None,
+            None,
+        );
+        while let Some(step) = pull.next().await {
+            step.expect("pull busybox");
+        }
+
+        let root = TempDir::new().expect("temp dir");
+        let meta = fs::metadata(root.path()).expect("temp dir metadata");
+        // As root any owner can be set; use one that is not root's.
+        let (uid, gid) = if meta.uid() == 0 {
+            (10001, 10001)
+        } else {
+            (meta.uid(), meta.gid())
+        };
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        );
+        let source = format!("temps-secret-read-src-{suffix}");
+        let repo = format!("temps-secret-read-test-{suffix}");
+        let image = format!("{repo}:latest");
+
+        // An image with a named user `app` holding that uid and gid, reusing
+        // the image's group of that gid if it has one.
+        let script = format!(
+            "g=$(awk -F: '$3=={gid}{{print $1}}' /etc/group); \
+             if [ -z \"$g\" ]; then addgroup -g {gid} app && g=app; fi; \
+             adduser -D -H -G \"$g\" -u {uid} app"
+        );
+        docker
+            .create_container(
+                Some(
+                    bollard::query_parameters::CreateContainerOptionsBuilder::default()
+                        .name(&source)
+                        .build(),
+                ),
+                bollard::models::ContainerCreateBody {
+                    image: Some(base.to_string()),
+                    cmd: Some(vec!["sh".into(), "-c".into(), script]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create image builder");
+        docker
+            .start_container(
+                &source,
+                None::<bollard::query_parameters::StartContainerOptions>,
+            )
+            .await
+            .expect("start image builder");
+        let built = match docker
+            .wait_container(
+                &source,
+                None::<bollard::query_parameters::WaitContainerOptions>,
+            )
+            .next()
+            .await
+        {
+            Some(Ok(done)) => done.status_code,
+            Some(Err(bollard::errors::Error::DockerContainerWaitError { code, .. })) => code,
+            other => panic!("waiting for the image builder failed: {other:?}"),
+        };
+        if built != 0 {
+            let _ = docker
+                .remove_container(&source, Some(helper_remove_options()))
+                .await;
+            println!("could not add a user with uid {uid} to {base} (exit {built}), skipping");
+            return;
+        }
+        let committed = docker
+            .commit_container(
+                bollard::query_parameters::CommitContainerOptionsBuilder::default()
+                    .container(&source)
+                    .repo(&repo)
+                    .tag("latest")
+                    .changes("USER app")
+                    .build(),
+                bollard::models::ContainerConfig::default(),
+            )
+            .await;
+        let _ = docker
+            .remove_container(&source, Some(helper_remove_options()))
+            .await;
+        committed.expect("commit the image with a named user");
+
+        let outcome = async {
+            let owner = image_owner(&docker, &image).await.expect("resolved owner");
+            let dir = root.path().join("app-production-1");
+            let files = HashMap::from([("API_TOKEN".to_string(), "tok-7f3a9c".to_string())]);
+            write_secrets_to_host_dir(&dir, &files, Some(owner)).expect("write secrets");
+            let dir_mode = fs::metadata(&dir).expect("dir").permissions().mode() & 0o777;
+            let file_mode = fs::metadata(dir.join("API_TOKEN"))
+                .expect("file")
+                .permissions()
+                .mode()
+                & 0o777;
+            let read = run_to_exit(
+                &docker,
+                &format!("temps-secret-read-{suffix}"),
+                &image,
+                vec!["cat".into(), "/run/secrets/API_TOKEN".into()],
+                vec![secrets_bind(&dir)],
+            )
+            .await
+            .expect("run the reader");
+            (owner, dir_mode, file_mode, read)
+        }
+        .await;
+        let _ = docker
+            .remove_image(
+                &image,
+                None::<bollard::query_parameters::RemoveImageOptions>,
+                None,
+            )
+            .await;
+
+        let (owner, dir_mode, file_mode, (code, output)) = outcome;
+        assert_eq!(owner, (uid, gid), "the named user's uid and gid");
+        assert_eq!(dir_mode, 0o700, "owner-only directory, not the fallback");
+        assert_eq!(file_mode, 0o400, "owner-only file, not the fallback");
+        assert_eq!(code, 0, "the reader exited with {code}: {output}");
+        assert_eq!(output.trim(), "tok-7f3a9c");
+    }
+
     #[test]
     fn test_parse_numeric_user_spec() {
         // Empty / root → (0, 0)
