@@ -157,18 +157,14 @@ pub(crate) async fn backfill_in_batches(
 
 /// Older schemas (and a downgraded one) have no reference column.
 pub(crate) async fn references_present(db: &DatabaseConnection) -> Result<bool, DbErr> {
-    let row = db
-        .query_one(Statement::from_string(
-            DatabaseBackend::Postgres,
-            "SELECT count(*) = 2 AS present FROM information_schema.columns \
-             WHERE table_schema = current_schema() AND column_name = 'access_consumer_id' \
-               AND table_name IN ('access_sessions', 'access_grants')",
-        ))
-        .await?
-        .ok_or_else(|| {
-            DbErr::Custom("Cannot check for the access consumer reference columns".into())
-        })?;
-    row.try_get::<bool>("", "present")
+    crate::access_foundation_backfill::bounded_flag(
+        db,
+        "SELECT count(*) = 2 AS flag FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND column_name = 'access_consumer_id' \
+           AND table_name IN ('access_sessions', 'access_grants')",
+        "check for the access consumer reference columns",
+    )
+    .await
 }
 
 #[cfg(test)]

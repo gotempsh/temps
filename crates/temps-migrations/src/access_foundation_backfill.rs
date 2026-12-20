@@ -297,28 +297,43 @@ pub async fn access_foundation_copy_pending(db: &DatabaseConnection) -> Result<b
     if !cursor_table_present(db).await? {
         return Ok(false);
     }
-    let row = db
-        .query_one(Statement::from_string(
-            DatabaseBackend::Postgres,
-            "SELECT EXISTS (SELECT 1 FROM access_foundation_backfill) AS pending",
-        ))
-        .await?
-        .ok_or_else(|| DbErr::Custom("Cannot read the access data model backfill cursor".into()))?;
-    row.try_get::<bool>("", "pending")
+    bounded_flag(
+        db,
+        "SELECT EXISTS (SELECT 1 FROM access_foundation_backfill) AS flag",
+        "read the access data model backfill cursor",
+    )
+    .await
 }
 
 /// Older schemas (and a downgraded one) have no foundation tables.
 async fn cursor_table_present(db: &DatabaseConnection) -> Result<bool, DbErr> {
-    let row = db
-        .query_one(Statement::from_string(
-            DatabaseBackend::Postgres,
-            "SELECT to_regclass(quote_ident(current_schema()) || '.access_foundation_backfill') IS NOT NULL AS present",
-        ))
+    bounded_flag(
+        db,
+        "SELECT to_regclass(quote_ident(current_schema()) || '.access_foundation_backfill') IS NOT NULL AS flag",
+        "check for the access data model backfill cursor table",
+    )
+    .await
+}
+
+/// One boolean read (`flag`) outside a batch, bounded by the same lock and
+/// statement timeouts as a batch: a caller that stops between batches waits
+/// for this read too, so it must not wait on a table another session holds,
+/// such as one a migration or downgrade has locked.
+pub(crate) async fn bounded_flag(
+    db: &DatabaseConnection,
+    sql: &str,
+    operation: &str,
+) -> Result<bool, DbErr> {
+    let tx = db.begin().await?;
+    tx.execute_unprepared("SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='60s'")
+        .await?;
+    let flag = tx
+        .query_one(Statement::from_string(DatabaseBackend::Postgres, sql))
         .await?
-        .ok_or_else(|| {
-            DbErr::Custom("Cannot check for the access data model backfill cursor table".into())
-        })?;
-    row.try_get::<bool>("", "present")
+        .ok_or_else(|| DbErr::Custom(format!("Cannot {operation}: the read returned no row")))?
+        .try_get::<bool>("", "flag")?;
+    tx.commit().await?;
+    Ok(flag)
 }
 
 #[cfg(test)]
@@ -729,6 +744,34 @@ ORDER BY 1
         reapply(db).await;
         backfill_in_batches(db, 1_000_000, &|| false).await.unwrap();
         assert_eq!(rows(db, EVERYTHING).await, copied);
+        test.cleanup().await;
+    }
+
+    /// The read that says whether the copy is still under way does not wait
+    /// for a session that holds the cursor table, such as a migration or a
+    /// downgrade: a caller that stops between batches waits for it too.
+    #[tokio::test]
+    async fn the_pending_check_does_not_wait_on_a_held_cursor_table() {
+        let Some(mut test) = fixture_database().await else {
+            eprintln!("Skipping the access data model pending check: database unavailable");
+            return;
+        };
+        let db = test.connection();
+        let holder = db.begin().await.unwrap();
+        holder
+            .execute_unprepared("LOCK TABLE access_foundation_backfill IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            access_foundation_copy_pending(db),
+        )
+        .await
+        .expect("the read gives up on its lock timeout")
+        .expect_err("the cursor table is held");
+        assert!(error.to_string().contains("lock timeout"), "{error}");
+        holder.rollback().await.unwrap();
+        assert!(access_foundation_copy_pending(db).await.unwrap());
         test.cleanup().await;
     }
 
