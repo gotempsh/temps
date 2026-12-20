@@ -201,14 +201,16 @@ plane's own exec health checks are not governed by its `container_exec`: they
 run the command the deployment declared, in that deployment's own candidate
 container, never a command or a container a caller names.
 
-Managed services are maintained through the agent's service exec route
-(dumps, restores, health probes), so a worker that denies `container_exec`
-still accepts it, but only in containers labelled as managed services, by the
-agent's own service labels or the workload label `sh.temps.kind=service`. A
-command aimed at any other container (an application replica, a sandbox, a
-Compose service) gets the same typed refusal. A control plane can therefore
-still run commands in the managed services it places on such a worker; it
-holds their credentials anyway.
+The agent's managed-service exec route is behind the same check. It runs
+whatever command it is sent in a container the caller names, and a
+container's labels cannot prove that a managed service created it: a Compose
+file or an image can carry the same labels. A worker that denies
+`container_exec` therefore also refuses the managed-service operations that
+run a command in a service container (cluster switchover and member
+operations, cluster backups, restored-database checks, storage reachability
+checks); each fails naming the capability and the worker. Exempting genuine
+managed services needs a mark only the worker can set on the containers it
+creates, which is not built yet.
 
 ### 6. Per host, and placement only ever narrows
 
@@ -396,7 +398,7 @@ and step 5 (`GET /host-policy`, the console states and both audit events).
 | Capability | Enforced | Where |
 |---|---|---|
 | `compose_exceptions` | yes | Compose validation on the control plane and in each worker's agent; `PUT /projects/{id}/compose-security` |
-| `container_exec` | yes | `ContainerOperations` in `temps-deployments` (control plane), and the agent's `/agent/containers/{id}/exec`, `/health-exec` and `/terminal`, plus `/agent/services/exec` outside managed-service containers (worker), see §5 |
+| `container_exec` | yes | `ContainerOperations` in `temps-deployments` (control plane), and the agent's `/agent/containers/{id}/exec`, `/health-exec` and `/terminal`, and `/agent/services/exec` (worker), see §5 |
 | `node_ssh_enrollment` | yes | `POST /nodes/ssh/host-key` and `POST /nodes/ssh/enrollments`, and `NodeSshEnrollmentService` (creation and the run) |
 | `self_update` | yes | `POST /settings/update` and `BinarySelfUpdater`, reported as the `disabled_by_host_policy` blocker |
 | `sandboxes` | no | |
@@ -421,3 +423,7 @@ Not implemented:
 - **The flag on a container still running under an exception that stopped
   applying (§7).** The project's Compose settings list such exceptions; the
   per-container flag on the project and node pages does not exist yet.
+- **Managed-service maintenance on a worker that denies `container_exec`
+  (§5).** The worker refuses it with the other exec routes, since nothing it
+  can check proves a container is a managed service. Allowing it back needs a
+  mark only the worker can set on the service containers it creates.

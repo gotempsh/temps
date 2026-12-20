@@ -226,9 +226,7 @@ mod absent_removal;
 use absent_removal::{container_already_absent, remove_absent_service_volumes};
 mod overlay_address;
 pub(crate) use overlay_address::attach_to_overlay_if_present;
-use overlay_address::{
-    created_as_managed_service, extract_overlay_ip, labelled_as_managed_service,
-};
+use overlay_address::{created_as_managed_service, extract_overlay_ip};
 mod started_container;
 use started_container::{assigned_host_port, started_container_id, started_host_port};
 
@@ -1595,21 +1593,6 @@ pub async fn service_status(
     }
 }
 
-/// Whether this worker's host policy lets the service exec route run in the
-/// container `info` describes: always when it allows `container_exec`,
-/// otherwise only in a container labelled as a managed service. A container
-/// that could not be inspected is refused.
-fn service_exec_allowed(
-    exec_gate: &crate::host_policy_gate::HostPolicyGate,
-    info: Option<&bollard::models::ContainerInspectResponse>,
-) -> Result<(), temps_host_policy::HostPolicyDenied> {
-    match exec_gate.check() {
-        Ok(()) => Ok(()),
-        Err(_) if info.is_some_and(labelled_as_managed_service) => Ok(()),
-        Err(denied) => Err(denied),
-    }
-}
-
 /// Execute a command inside a service container.
 ///
 /// Used by the control plane for operations like pg_dump, redis-cli BGSAVE, etc.
@@ -1621,7 +1604,7 @@ fn service_exec_allowed(
     responses(
         (status = 200, description = "Command executed", body = AgentResponse<ServiceExecResponse>),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "This worker's host policy denies container_exec and the container is not a managed service; the body carries `host_policy_denied`"),
+        (status = 403, description = "This worker's host policy denies container_exec; the body carries `host_policy_denied`"),
         (status = 404, description = "Service container not found"),
         (status = 409, description = "Container identity changed before exec start"),
         (status = 429, description = "Exec or capture capacity exhausted"),
@@ -1631,7 +1614,6 @@ fn service_exec_allowed(
     security(("bearer_auth" = []))
 )]
 pub async fn service_exec(
-    exec_gate: crate::host_policy_gate::HostPolicyGate,
     State(state): State<Arc<AgentState>>,
     Extension(limits): Extension<Arc<AgentResourceLimits>>,
     Json(request): Json<ServiceExecRequest>,
@@ -1666,18 +1648,6 @@ pub async fn service_exec(
             .into_response();
         }
     };
-    // ADR-133: managed-service maintenance (dumps, restores, health) runs
-    // here, so a worker that denies `container_exec` still allows it in the
-    // containers created as managed services, and in nothing else.
-    if exec_gate.check().is_err() {
-        let info = docker
-            .inspect_container(&cleanup_container_id, None::<InspectContainerOptions>)
-            .await
-            .ok();
-        if let Err(denied) = service_exec_allowed(&exec_gate, info.as_ref()) {
-            return crate::host_policy_gate::refusal(&denied, "/agent/services/exec");
-        }
-    }
 
     use bollard::exec::{CreateExecOptions, StartExecOptions};
 
@@ -3270,87 +3240,6 @@ mod overlay_ip_tests {
             &with_labels(&replica),
             "postgres-orders"
         ));
-    }
-
-    /// On a worker that denies `container_exec`, the service exec route runs
-    /// only in containers labelled as managed services, by either scheme.
-    #[test]
-    fn only_managed_service_containers_are_labelled_for_service_exec() {
-        let with_labels = |labels: &[(&str, &str)]| ContainerInspectResponse {
-            config: Some(bollard::models::ContainerConfig {
-                labels: Some(
-                    labels
-                        .iter()
-                        .map(|(k, v)| (k.to_string(), v.to_string()))
-                        .collect(),
-                ),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        assert!(labelled_as_managed_service(&with_labels(&[
-            ("sh.temps.managed", "true"),
-            ("sh.temps.service", "true"),
-            ("sh.temps.service.type", "postgres"),
-        ])));
-        assert!(labelled_as_managed_service(&with_labels(&[(
-            "sh.temps.kind",
-            "service"
-        )])));
-        // A deployment replica, whose `sh.temps.service` names its Compose
-        // service; a sandbox; an unlabelled container.
-        assert!(!labelled_as_managed_service(&with_labels(&[
-            ("sh.temps.managed", "true"),
-            ("sh.temps.service", "web"),
-            ("sh.temps.kind", "deployment"),
-        ])));
-        assert!(!labelled_as_managed_service(&with_labels(&[(
-            "sh.temps.kind",
-            "sandbox"
-        )])));
-        assert!(!labelled_as_managed_service(&with_labels(&[])));
-        assert!(!labelled_as_managed_service(
-            &ContainerInspectResponse::default()
-        ));
-    }
-
-    #[test]
-    fn a_worker_that_denies_exec_runs_service_exec_only_in_managed_services() {
-        use temps_host_policy::{ComposePins, HostCapability, HostPolicy, LocalHostPolicy};
-        let gate = |denied: bool| {
-            let policy = if denied {
-                HostPolicy::from_denials([HostCapability::ContainerExec], ComposePins::default())
-            } else {
-                HostPolicy::unrestricted()
-            };
-            crate::host_policy_gate::HostPolicyGate::new(
-                LocalHostPolicy::new(Arc::new(policy), "worker-1"),
-                HostCapability::ContainerExec,
-            )
-        };
-        let labelled = |labels: &[(&str, &str)]| ContainerInspectResponse {
-            config: Some(bollard::models::ContainerConfig {
-                labels: Some(
-                    labels
-                        .iter()
-                        .map(|(k, v)| (k.to_string(), v.to_string()))
-                        .collect(),
-                ),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let service = labelled(&[("sh.temps.kind", "service")]);
-        let replica = labelled(&[("sh.temps.kind", "deployment")]);
-
-        assert!(super::service_exec_allowed(&gate(true), Some(&service)).is_ok());
-        let denied = super::service_exec_allowed(&gate(true), Some(&replica)).unwrap_err();
-        assert_eq!(denied.capability, HostCapability::ContainerExec);
-        assert_eq!(denied.node, "worker-1");
-        assert!(super::service_exec_allowed(&gate(true), None).is_err());
-        // Without the denial nothing changes.
-        assert!(super::service_exec_allowed(&gate(false), Some(&replica)).is_ok());
-        assert!(super::service_exec_allowed(&gate(false), None).is_ok());
     }
 
     #[test]

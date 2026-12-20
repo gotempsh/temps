@@ -145,23 +145,3 @@ fn overlay_constraints(
         reserved: hint.reserved.iter().copied().collect(),
     }
 }
-
-/// Whether `info` is labelled as a managed service container, by either
-/// scheme a managed service is created under: the agent's own service
-/// labels, or the workload labels of a service created from its workload
-/// spec (`sh.temps.kind=service`, ADR-055). A deployment replica, a
-/// sandbox, a Compose container or an unlabelled container is not.
-pub(super) fn labelled_as_managed_service(
-    info: &bollard::models::ContainerInspectResponse,
-) -> bool {
-    let Some(labels) = info.config.as_ref().and_then(|c| c.labels.as_ref()) else {
-        return false;
-    };
-    let label = |key: &str| labels.get(key).map(String::as_str);
-    let agent_service = label("sh.temps.managed") == Some("true")
-        && label("sh.temps.service") == Some("true")
-        && label("sh.temps.service.type").is_some_and(|kind| !kind.is_empty());
-    let workload_service =
-        label(temps_workload::labels::KIND) == Some(temps_workload::WorkloadKind::Service.as_str());
-    agent_service || workload_service
-}
