@@ -404,9 +404,10 @@ impl ContainerOperations for RemoteContainerOperations {
     }
 }
 
-/// Shown when a worker refused the terminal but its body was not received
-/// with the handshake (the client keeps only the bytes read with the
-/// headers), so the reason cannot be named.
+/// Shown when a worker refused the terminal but its reason was not received
+/// whole with the handshake (the client keeps only the bytes read with the
+/// headers). On the agent's terminal route a `403` comes only from its host
+/// policy gate (bad credentials are `401`), so the refusal is still shown.
 const WORKER_TERMINAL_REFUSED: &str = "The worker refused to open this terminal (403). If its \
      host policy denies container_exec, Settings → Nodes → Host policy shows which machines do.";
 
@@ -423,15 +424,13 @@ fn worker_host_policy_refusal(error: &tokio_tungstenite::tungstenite::Error) -> 
     if response.status() != axum::http::StatusCode::FORBIDDEN {
         return None;
     }
-    let body = match response.body().as_deref() {
-        Some(body) if !body.is_empty() => body,
-        _ => return Some(WORKER_TERMINAL_REFUSED.to_string()),
-    };
-    let refused: Refused = serde_json::from_slice(body).ok()?;
-    refused
-        .host_policy_denied
-        .into_denied()
-        .map(|denied| denied.to_string())
+    let reason = response
+        .body()
+        .as_deref()
+        .and_then(|body| serde_json::from_slice::<Refused>(body).ok())
+        .and_then(|refused| refused.host_policy_denied.into_denied())
+        .map(|denied| denied.to_string());
+    Some(reason.unwrap_or_else(|| WORKER_TERMINAL_REFUSED.to_string()))
 }
 
 async fn serve_remote_terminal(
@@ -696,11 +695,18 @@ mod tests {
         let reason = refusal(403, body).expect("the refusal is reported");
         assert!(reason.contains("worker-1"), "{reason}");
         assert!(reason.contains("container_exec"), "{reason}");
-        assert_eq!(refusal(403, r#"{"success":false,"error":"no"}"#), None);
         assert_eq!(refusal(401, body), None);
-        // The body arrived after the headers and was not kept: the refusal
-        // is still shown, without a reason it cannot know.
+        // The body arrived after the headers, in part or not at all: the
+        // refusal is still shown, without a reason it cannot know.
         assert_eq!(refusal(403, "").as_deref(), Some(WORKER_TERMINAL_REFUSED));
+        assert_eq!(
+            refusal(403, r#"{"success":false,"error":"Host pol"#).as_deref(),
+            Some(WORKER_TERMINAL_REFUSED)
+        );
+        assert_eq!(
+            refusal(403, r#"{"success":false,"error":"no"}"#).as_deref(),
+            Some(WORKER_TERMINAL_REFUSED)
+        );
         let without_body = tokio_tungstenite::tungstenite::http::Response::builder()
             .status(403)
             .body(None)
