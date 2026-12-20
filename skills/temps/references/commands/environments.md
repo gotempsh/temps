@@ -21,6 +21,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`environments ingress`](#environments-ingress)
 - [`environments recording`](#environments-recording)
 - [`environments outbound`](#environments-outbound)
+- [`environments credential-delivery`](#environments-credential-delivery)
 - [`environments crons`](#environments-crons)
 - [`environments reachability`](#environments-reachability)
 - [`environments create-ingress-login-grant`](#environments-create-ingress-login-grant)
@@ -50,6 +51,7 @@ Manage environments and environment variables
 - `ingress` - Whether visitors must sign in to Temps to open an environment
 - `recording` - Show or set whether the environment's deployments record their outbound connections (destination, outcome, bytes; never headers or bodies). Takes effect on the next deployment
 - `outbound` - List the outbound connections a recording environment's deployments made, newest first
+- `credential-delivery` - Show or set how the environment's containers receive credentials: `env` (environment variables) or `file` (only files under /run/secrets, with NAME_FILE holding the path). Takes effect on the next deployment
 - `crons` - Manage cron jobs
 - `reachability` - Reachability commands
 - `create-ingress-login-grant` - Create ingress login grant
@@ -572,6 +574,20 @@ List the outbound connections a recording environment's deployments made, newest
 | `--page <n>` | Page number (default 1) | - | No |
 | `--per-page <n>` | Records per page (default 20, max 100) | - | No |
 | `--outcome <outcome>` | Only allowed, refused or failed connections | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments credential-delivery`
+
+Show or set how the environment's containers receive credentials: `env` (environment variables) or `file` (only files under /run/secrets, with NAME_FILE holding the path). Takes effect on the next deployment
+
+**Usage:** `environments credential-delivery <environment> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--mode <mode>` | env or file | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `environments crons`

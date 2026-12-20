@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-17
+> Generated on: 2026-12-20
 
 ## Installation
 
@@ -1103,6 +1103,7 @@ Manage environments and environment variables
 - `ingress` - Whether visitors must sign in to Temps to open an environment
 - `recording` - Show or set whether the environment's deployments record their outbound connections (destination, outcome, bytes; never headers or bodies). Takes effect on the next deployment
 - `outbound` - List the outbound connections a recording environment's deployments made, newest first
+- `credential-delivery` - Show or set how the environment's containers receive credentials: `env` (environment variables) or `file` (only files under /run/secrets, with NAME_FILE holding the path). Takes effect on the next deployment
 - `crons` - Manage cron jobs
 
 ### `environments list` (alias: `ls`)
@@ -1320,7 +1321,7 @@ Show the nodes each replica would run on now, the eligible nodes ranked, and the
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments placement recommend <environment>`
@@ -1331,7 +1332,7 @@ Recommend target nodes from where the environment actually ran (recommended, nev
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--window-days <days>` | How many days of history to consider (1-90, default 7) | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -1352,7 +1353,7 @@ Show the isolation and whether it takes effect
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments isolation set <environment> <isolation>`
@@ -1363,7 +1364,7 @@ Set the isolation: process or micro_vm (a microVM replica only runs on a node th
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `environments volumes`
@@ -1387,7 +1388,7 @@ List the environment's volumes, newest first
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--page <page>` | Page number (default 1) | - | No |
 | `--page-size <size>` | Results per page (default 20, max 100) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -1400,7 +1401,7 @@ Create a volume (attach it to mount it)
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `-n, --name <name>` | Volume name: 2-64 characters of a-z, 0-9, "_", "." or "-" | - | Yes |
 | `--size-mb <mb>` | Size in MB, when the backend supports a size | - | No |
 | `--retain` | Keep the data when the volume is deleted | - | No |
@@ -1414,7 +1415,7 @@ Show whether the next deploy mounts the attached volumes, and what to fix if not
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments volumes attach <environment> <volume>`
@@ -1425,7 +1426,7 @@ Mount a volume (id or name) into every replica at --mount-path
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--mount-path <path>` | Absolute path inside each replica | - | Yes |
 | `--read-only` | Mount it read-only | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -1438,7 +1439,7 @@ Stop mounting a volume (id or name); its data is kept
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments volumes rm <environment> <volume>` (alias: `delete`)
@@ -1449,7 +1450,7 @@ Delete a volume (id or name), and its data unless it was created with --retain
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation (alias for --force) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -1471,7 +1472,7 @@ Show the login requirement and whether the proxy enforces it now
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments ingress set <environment>`
@@ -1482,7 +1483,7 @@ Require visitors to sign in to Temps, or stop requiring it
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--require-login` | Require sign-in only when ingress mode is enforce. Check login_enforced in JSON output or Enforced now in text output | - | No |
 | `--no-require-login` | Visitors do not need to sign in | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -1495,7 +1496,7 @@ Show or set whether the environment's deployments record their outbound connecti
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--on` | Record outbound connections | - | No |
 | `--off` | Stop recording | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -1508,10 +1509,22 @@ List the outbound connections a recording environment's deployments made, newest
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--page <n>` | Page number (default 1) | - | No |
 | `--per-page <n>` | Records per page (default 20, max 100) | - | No |
 | `--outcome <outcome>` | Only allowed, refused or failed connections | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments credential-delivery <environment>`
+
+Show or set how the environment's containers receive credentials: `env` (environment variables) or `file` (only files under /run/secrets, with NAME_FILE holding the path). Takes effect on the next deployment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--mode <mode>` | env or file | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `environments crons`
@@ -3764,6 +3777,7 @@ Manage API keys for programmatic access
 - `remove` (`rm`) - Delete an API key
 - `activate` - Activate a deactivated API key
 - `deactivate` - Deactivate an API key
+- `networks` - Set or clear the source networks an API key is accepted from
 - `permissions` - List available API key permissions
 
 ### `apikeys list` (alias: `ls`)
@@ -3788,7 +3802,8 @@ Create a new API key
 |------|-------------|---------|----------|
 | `-n, --name <name>` | API key name | - | No |
 | `-r, --role <role>` | Role type (admin, platform_admin, user, reader, api_reader, custom, metrics_ingest) | - | No |
-| `-e, --expires-in <days>` | Expires in N days (7, 30, 90, 365) | - | No |
+| `-e, --expires-in <days>` | Expires in N days (default: 90) | - | No |
+| `--allowed-cidrs <cidrs>` | Comma-separated IP addresses or CIDRs the key is accepted from (default: any address) | - | No |
 | `-p, --permissions <permissions>` | Comma-separated list of the key's exact permissions (the key uses the custom role) | - | No |
 | `--owner-user-id <id>` | Issue for another active user (instance admin and explicit permissions required) | - | No |
 | `--project-id <id>` | Confine to one project’s deployment and environment APIs | - | No |
@@ -3837,6 +3852,19 @@ Deactivate an API key
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--id <id>` | API key ID | - | Yes |
+
+### `apikeys networks`
+
+Set or clear the source networks an API key is accepted from
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | API key ID | - | Yes |
+| `--set <cidrs>` | Comma-separated IP addresses or CIDRs the key is accepted from | - | No |
+| `--clear` | Accept the key from any address | - | No |
+| `--json` | Output in JSON format | - | No |
 
 ### `apikeys permissions`
 

@@ -6028,6 +6028,20 @@
       },
       "ApiKeyResponse": {
         "properties": {
+          "allowed_cidrs": {
+            "description": "The source networks a request presenting this key must come from, as\ncanonical CIDRs. `null`: the key works from any address.",
+            "example": [
+              "203.0.113.0/24",
+              "2001:db8::/32"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "created_at": {
             "example": "2024-01-01T00:00:00Z",
             "format": "date-time",
@@ -19708,6 +19722,20 @@
       },
       "CreateApiKeyRequest": {
         "properties": {
+          "allowed_cidrs": {
+            "description": "Source networks the key may be used from: IP addresses or IPv4/IPv6\nCIDRs, at most 32. A request presenting the key from any other\naddress is refused with 401. Left out or empty, the key works from\nany address.",
+            "example": [
+              "203.0.113.0/24",
+              "2001:db8::/32"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "environment_id": {
             "format": "int32",
             "type": [
@@ -19716,7 +19744,7 @@
             ]
           },
           "expires_at": {
-            "description": "When the key stops working. Must be in the future. Defaults to one\nyear after creation when left out: API keys always expire.",
+            "description": "When the key stops working. Must be in the future. Defaults to 90\ndays after creation when left out: API keys always expire.",
             "example": "2030-12-31T23:59:59Z",
             "format": "date-time",
             "type": [
@@ -19772,6 +19800,19 @@
       },
       "CreateApiKeyResponse": {
         "properties": {
+          "allowed_cidrs": {
+            "description": "The source networks a request presenting this key must come from, as\ncanonical CIDRs. `null`: the key works from any address.",
+            "example": [
+              "203.0.113.0/24"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "api_key": {
             "type": "string"
           },
@@ -23890,6 +23931,65 @@
           }
         },
         "type": "object"
+      },
+      "CredentialDeliveryStatus": {
+        "description": "An environment's credential delivery, and whether `file` can be selected.",
+        "properties": {
+          "environment_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "file_supported": {
+            "description": "Whether `file` can be selected for this environment.",
+            "type": "boolean"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/EnvironmentCredentialDelivery",
+            "description": "`env`: every variable is in the container's configured environment.\n`file`: variables that hold a credential are only files under\n`/run/secrets`."
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "secrets_dir": {
+            "description": "Where the files are mounted in the container.",
+            "example": "/run/secrets",
+            "type": "string"
+          },
+          "unsupported_reason": {
+            "description": "The same, as a sentence for the operator.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unsupported_reason_code": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CredentialDeliveryUnsupported",
+                "description": "Why `file` cannot be selected, when it cannot."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "project_id",
+          "environment_id",
+          "mode",
+          "file_supported",
+          "secrets_dir"
+        ],
+        "type": "object"
+      },
+      "CredentialDeliveryUnsupported": {
+        "description": "Why `file` delivery cannot be selected for an environment.",
+        "enum": [
+          "compose_stack"
+        ],
+        "type": "string"
       },
       "CredentialFormat": {
         "description": "The credential is one stored secret. Formats differ only in how it is sent.",
@@ -35013,6 +35113,13 @@
           "resources"
         ],
         "type": "object"
+      },
+      "EnvironmentCredentialDelivery": {
+        "enum": [
+          "env",
+          "file"
+        ],
+        "type": "string"
       },
       "EnvironmentDeliveryOverride": {
         "properties": {
@@ -86750,6 +86857,19 @@
         ],
         "type": "object"
       },
+      "SetCredentialDeliveryBody": {
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/EnvironmentCredentialDelivery",
+            "description": "`env`: every variable is part of the container's configured\nenvironment. `file`: variables that hold a credential are delivered\nonly as files under `/run/secrets`."
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "type": "object"
+      },
       "SetEgressRecordingBody": {
         "additionalProperties": false,
         "description": "Turn recording of the workload's outbound connections on or off.",
@@ -97534,6 +97654,19 @@
       },
       "UpdateApiKeyRequest": {
         "properties": {
+          "allowed_cidrs": {
+            "description": "Replaces the source networks the key may be used from (IP addresses\nor CIDRs, at most 32). An empty list removes the restriction; leave\nthe field out to keep the stored one.",
+            "example": [
+              "203.0.113.0/24"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "expires_at": {
             "description": "A new expiry, which must be in the future. Leave it out, or send the\nkey's current expiry back unchanged (even one that has passed), to\nkeep it: an expired key can be renamed or deactivated without\nextending it. API keys always expire, so `null` is refused for a key\nthat has an expiry.",
             "example": "2030-12-31T23:59:59Z",
@@ -125107,7 +125240,7 @@
             "description": "API key created successfully"
           },
           "400": {
-            "description": "Bad request: a blank name, an expiry in the past, invalid permissions or scope, or an inactive owner"
+            "description": "Bad request: a blank name, an expiry in the past, invalid permissions or scope, an inactive owner, or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)"
           },
           "401": {
             "description": "Unauthorized"
@@ -125329,7 +125462,7 @@
             "description": "API key updated successfully"
           },
           "400": {
-            "description": "Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, or permissions that differ from the key's (they cannot change after creation)"
+            "description": "Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, permissions that differ from the key's (they cannot change after creation), or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)"
           },
           "401": {
             "description": "Unauthorized"
@@ -185367,6 +185500,212 @@
         "summary": "Stop a specific container",
         "tags": [
           "Containers"
+        ]
+      }
+    },
+    "/projects/{project_id}/environments/{environment_id}/credential-delivery": {
+      "get": {
+        "description": "`file_supported: false` says `file` cannot be selected for this\nenvironment, with `unsupported_reason_code` and `unsupported_reason`.",
+        "operationId": "get_environment_credential_delivery",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialDeliveryStatus"
+                }
+              }
+            },
+            "description": "Credential delivery"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Environment not found"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "How the environment's deployments receive credentials.",
+        "tags": [
+          "Environments"
+        ]
+      },
+      "put": {
+        "description": "With `env` (the default) every variable is part of the container's\nconfigured environment, where anything able to read the container's\nconfiguration sees it.\n\nWith `file`, a variable that holds a credential is delivered only as the\nfile `/run/secrets/<NAME>` (read-only, mode 0400, owned by the image's\nuser), the way secrets already are, and is absent from the configured\nenvironment. A variable holds a credential when its name says so\n(`PASSWORD`, `SECRET`, `TOKEN`, `KEY` or `URL` in the name, except\n`*_FILE` paths and browser-bundle prefixes such as `NEXT_PUBLIC_`), when\nits value is a URL with a password or a private key, or when its value\ncontains another credential. That includes the variables Temps sets\nitself: the deployment's `TEMPS_API_TOKEN`, `CRON_SECRET` and the OTLP\nexporter headers. For each one `<NAME>_FILE` is set to the file's path.\n\nThe application has to read those files: one that only reads its\nenvironment stops finding them. It applies to containers created after\nthe change, so redeploy the environment; the deployment log names every\nvariable delivered as a file. Selecting `file` fails with 422 for a\nDocker Compose environment, whose compose file decides which variable\nreaches which service.",
+        "operationId": "set_environment_credential_delivery",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetCredentialDeliveryBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialDeliveryStatus"
+                }
+              }
+            },
+            "description": "Credential delivery updated"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Environment not found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "File delivery is not available for this environment"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Choose how the environment's deployments receive credentials.",
+        "tags": [
+          "Environments"
         ]
       }
     },

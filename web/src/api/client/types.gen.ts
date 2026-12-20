@@ -2824,6 +2824,11 @@ export type ApiKeyListResponse = {
 };
 
 export type ApiKeyResponse = {
+    /**
+     * The source networks a request presenting this key must come from, as
+     * canonical CIDRs. `null`: the key works from any address.
+     */
+    allowed_cidrs?: Array<string> | null;
     created_at: string;
     /**
      * ID of the instance admin who issued this key for its owner, when applicable.
@@ -9671,10 +9676,17 @@ export type CreateAnalyticsIngestKeyRequest = {
 };
 
 export type CreateApiKeyRequest = {
+    /**
+     * Source networks the key may be used from: IP addresses or IPv4/IPv6
+     * CIDRs, at most 32. A request presenting the key from any other
+     * address is refused with 401. Left out or empty, the key works from
+     * any address.
+     */
+    allowed_cidrs?: Array<string> | null;
     environment_id?: number | null;
     /**
-     * When the key stops working. Must be in the future. Defaults to one
-     * year after creation when left out: API keys always expire.
+     * When the key stops working. Must be in the future. Defaults to 90
+     * days after creation when left out: API keys always expire.
      */
     expires_at?: string | null;
     /**
@@ -9708,6 +9720,11 @@ export type CreateApiKeyRequest = {
 };
 
 export type CreateApiKeyResponse = {
+    /**
+     * The source networks a request presenting this key must come from, as
+     * canonical CIDRs. `null`: the key works from any address.
+     */
+    allowed_cidrs?: Array<string> | null;
     api_key: string;
     created_at: string;
     /**
@@ -11910,6 +11927,38 @@ export type CredentialDelivery = {
      */
     headers?: Array<RequestHeader>;
 };
+
+/**
+ * An environment's credential delivery, and whether `file` can be selected.
+ */
+export type CredentialDeliveryStatus = {
+    environment_id: number;
+    /**
+     * Whether `file` can be selected for this environment.
+     */
+    file_supported: boolean;
+    /**
+     * `env`: every variable is in the container's configured environment.
+     * `file`: variables that hold a credential are only files under
+     * `/run/secrets`.
+     */
+    mode: EnvironmentCredentialDelivery;
+    project_id: number;
+    /**
+     * Where the files are mounted in the container.
+     */
+    secrets_dir: string;
+    /**
+     * The same, as a sentence for the operator.
+     */
+    unsupported_reason?: string | null;
+    unsupported_reason_code?: CredentialDeliveryUnsupported | null;
+};
+
+/**
+ * Why `file` delivery cannot be selected for an environment.
+ */
+export type CredentialDeliveryUnsupported = 'compose_stack';
 
 /**
  * The credential is one stored secret. Formats differ only in how it is sent.
@@ -16933,6 +16982,8 @@ export type EnvironmentConfiguration = {
      */
     subdomain: string;
 };
+
+export type EnvironmentCredentialDelivery = 'env' | 'file';
 
 export type EnvironmentDeliveryOverride = {
     environment_id: number;
@@ -41452,6 +41503,15 @@ export type SetConnectorNodesRequest = {
     node_ids: Array<number>;
 };
 
+export type SetCredentialDeliveryBody = {
+    /**
+     * `env`: every variable is part of the container's configured
+     * environment. `file`: variables that hold a credential are delivered
+     * only as files under `/run/secrets`.
+     */
+    mode: EnvironmentCredentialDelivery;
+};
+
 /**
  * Turn recording of the workload's outbound connections on or off.
  */
@@ -46602,6 +46662,12 @@ export type UpdateAnalyticsIngestKeyRequest = {
 };
 
 export type UpdateApiKeyRequest = {
+    /**
+     * Replaces the source networks the key may be used from (IP addresses
+     * or CIDRs, at most 32). An empty list removes the restriction; leave
+     * the field out to keep the stored one.
+     */
+    allowed_cidrs?: Array<string> | null;
     /**
      * A new expiry, which must be in the future. Leave it out, or send the
      * key's current expiry back unchanged (even one that has passed), to
@@ -60778,7 +60844,7 @@ export type CreateApiKeyData = {
 
 export type CreateApiKeyErrors = {
     /**
-     * Bad request: a blank name, an expiry in the past, invalid permissions or scope, or an inactive owner
+     * Bad request: a blank name, an expiry in the past, invalid permissions or scope, an inactive owner, or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)
      */
     400: unknown;
     /**
@@ -60968,7 +61034,7 @@ export type UpdateApiKeyData = {
 
 export type UpdateApiKeyErrors = {
     /**
-     * Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, or permissions that differ from the key's (they cannot change after creation)
+     * Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, permissions that differ from the key's (they cannot change after creation), or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)
      */
     400: unknown;
     /**
@@ -98035,6 +98101,106 @@ export type StopContainerResponses = {
 };
 
 export type StopContainerResponse = StopContainerResponses[keyof StopContainerResponses];
+
+export type GetEnvironmentCredentialDeliveryData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/credential-delivery';
+};
+
+export type GetEnvironmentCredentialDeliveryErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Environment not found
+     */
+    404: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type GetEnvironmentCredentialDeliveryError = GetEnvironmentCredentialDeliveryErrors[keyof GetEnvironmentCredentialDeliveryErrors];
+
+export type GetEnvironmentCredentialDeliveryResponses = {
+    /**
+     * Credential delivery
+     */
+    200: CredentialDeliveryStatus;
+};
+
+export type GetEnvironmentCredentialDeliveryResponse = GetEnvironmentCredentialDeliveryResponses[keyof GetEnvironmentCredentialDeliveryResponses];
+
+export type SetEnvironmentCredentialDeliveryData = {
+    body: SetCredentialDeliveryBody;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/credential-delivery';
+};
+
+export type SetEnvironmentCredentialDeliveryErrors = {
+    /**
+     * Invalid body
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Environment not found
+     */
+    404: ProblemDetails;
+    /**
+     * File delivery is not available for this environment
+     */
+    422: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type SetEnvironmentCredentialDeliveryError = SetEnvironmentCredentialDeliveryErrors[keyof SetEnvironmentCredentialDeliveryErrors];
+
+export type SetEnvironmentCredentialDeliveryResponses = {
+    /**
+     * Credential delivery updated
+     */
+    200: CredentialDeliveryStatus;
+};
+
+export type SetEnvironmentCredentialDeliveryResponse = SetEnvironmentCredentialDeliveryResponses[keyof SetEnvironmentCredentialDeliveryResponses];
 
 export type DeployFromImageData = {
     body: DeployFromImageRequest;
