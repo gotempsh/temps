@@ -16,8 +16,8 @@
 use std::sync::Arc;
 
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, EntityTrait, FromQueryResult,
-    QuerySelect, Statement,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, EntityTrait,
+    FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Statement,
 };
 use serde::Serialize;
 use temps_core::topology::{ControlPlaneProcess, DatabaseAddress, KeyMaterialSource};
@@ -37,6 +37,10 @@ const PROXY_LIVENESS_WINDOW_SECS: i64 = 15;
 
 /// Most separate proxy processes named in one status.
 pub const MAX_PROXIES: u64 = 20;
+
+/// Nodes read per query when counting workers, so the memory one status
+/// takes does not grow with the number of nodes.
+const NODE_PAGE_SIZE: u64 = 500;
 
 /// `nodes.role` of the control plane's own row, which is not a worker.
 const CONTROL_PLANE_NODE_ROLE: &str = "control-plane";
@@ -195,6 +199,7 @@ pub struct TopologyStatus {
 /// The columns of a node the status reads.
 #[derive(Debug, Clone, FromQueryResult)]
 struct NodeRoleRow {
+    id: i32,
     role: String,
     status: String,
     labels: serde_json::Value,
@@ -237,21 +242,35 @@ impl TopologyService {
         ))
     }
 
+    /// Counts the workers by role, reading the nodes in pages ordered by ID
+    /// so only one page is held in memory at a time.
     async fn worker_roles(&self) -> Result<WorkerRoles, TopologyError> {
-        let rows = nodes::Entity::find()
-            .select_only()
-            .column(nodes::Column::Role)
-            .column(nodes::Column::Status)
-            .column(nodes::Column::Labels)
-            .column(nodes::Column::PublicIngressEnabled)
-            .into_model::<NodeRoleRow>()
-            .all(self.db.as_ref())
-            .await
-            .map_err(|source| TopologyError::Database {
-                operation: "list the nodes",
-                source,
-            })?;
-        Ok(count_workers(&rows))
+        let mut workers = WorkerRoles::default();
+        let mut after_id = i32::MIN;
+        loop {
+            let rows = nodes::Entity::find()
+                .select_only()
+                .column(nodes::Column::Id)
+                .column(nodes::Column::Role)
+                .column(nodes::Column::Status)
+                .column(nodes::Column::Labels)
+                .column(nodes::Column::PublicIngressEnabled)
+                .filter(nodes::Column::Id.gt(after_id))
+                .order_by_asc(nodes::Column::Id)
+                .limit(NODE_PAGE_SIZE)
+                .into_model::<NodeRoleRow>()
+                .all(self.db.as_ref())
+                .await
+                .map_err(|source| TopologyError::Database {
+                    operation: "list the nodes",
+                    source,
+                })?;
+            add_to_counts(&mut workers, &rows);
+            match rows.last() {
+                Some(last) if rows.len() as u64 == NODE_PAGE_SIZE => after_id = last.id,
+                _ => return Ok(workers),
+            }
+        }
     }
 
     async fn live_proxy_hosts(&self) -> Result<Vec<String>, TopologyError> {
@@ -279,8 +298,8 @@ impl TopologyService {
     }
 }
 
-fn count_workers(rows: &[NodeRoleRow]) -> WorkerRoles {
-    let mut workers = WorkerRoles::default();
+/// Adds one page of nodes to the counts.
+fn add_to_counts(workers: &mut WorkerRoles, rows: &[NodeRoleRow]) {
     for row in rows {
         if row.role == CONTROL_PLANE_NODE_ROLE {
             continue;
@@ -306,7 +325,6 @@ fn count_workers(rows: &[NodeRoleRow]) -> WorkerRoles {
             workers.public_ingress += 1;
         }
     }
-    workers
 }
 
 fn describe(
@@ -453,11 +471,18 @@ mod tests {
 
     fn row(role: &str, status: &str, labels: serde_json::Value, ingress: bool) -> NodeRoleRow {
         NodeRoleRow {
+            id: 0,
             role: role.to_string(),
             status: status.to_string(),
             labels,
             public_ingress_enabled: ingress,
         }
+    }
+
+    fn count_workers(rows: &[NodeRoleRow]) -> WorkerRoles {
+        let mut workers = WorkerRoles::default();
+        add_to_counts(&mut workers, rows);
+        workers
     }
 
     fn worker() -> NodeRoleRow {
@@ -471,6 +496,7 @@ mod tests {
         labels: serde_json::Value,
     ) -> BTreeMap<&'static str, Value> {
         BTreeMap::from([
+            ("id", Value::from(0)),
             ("role", Value::from(role)),
             ("status", Value::from(status)),
             ("labels", Value::from(labels)),
@@ -883,6 +909,47 @@ mod tests {
             Some(false)
         );
         assert_eq!(status.proxies[1].shares_control_plane_host_name, Some(true));
+    }
+
+    #[tokio::test]
+    async fn workers_are_counted_across_pages_of_nodes() {
+        let page_of_nodes = |first_id: i32, count: i32| {
+            (first_id..first_id + count)
+                .map(|id| {
+                    let mut node = node_result("worker", "active", serde_json::json!({}));
+                    node.insert("id", Value::from(id));
+                    node
+                })
+                .collect::<Vec<_>>()
+        };
+        let full_page = NODE_PAGE_SIZE as i32;
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![page_of_nodes(1, full_page)])
+            .append_query_results(vec![page_of_nodes(full_page + 1, 1)])
+            .into_connection();
+        let db = Arc::new(db);
+        let service = TopologyService::new(
+            db.clone(),
+            Arc::new(LocalWorkloadPolicy::full(true)),
+            Some(Arc::new(process(true))),
+        );
+        let status = service.status().await.expect("status");
+        assert_eq!(status.workers.total, NODE_PAGE_SIZE as u32 + 1);
+        assert_eq!(status.workers.applications, NODE_PAGE_SIZE as u32 + 1);
+
+        // Each read is bounded, and the second continues after the last ID
+        // of the first page.
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("service dropped, leaving one DB reference")
+            .into_transaction_log();
+        assert_eq!(log.len(), 2, "{log:?}");
+        let second = format!("{:?}", log[1]);
+        assert!(second.contains("LIMIT"), "{second}");
+        assert!(
+            second.contains(&format!("Int(Some({full_page}))")),
+            "{second}"
+        );
     }
 
     #[tokio::test]

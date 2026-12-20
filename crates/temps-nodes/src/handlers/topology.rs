@@ -98,6 +98,7 @@ mod tests {
 
     fn worker_row(labels: serde_json::Value) -> BTreeMap<&'static str, Value> {
         BTreeMap::from([
+            ("id", Value::from(0)),
             ("role", Value::from("worker")),
             ("status", Value::from("active")),
             ("labels", Value::from(labels)),
