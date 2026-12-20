@@ -77,7 +77,7 @@ describe('describeLosses', () => {
 
   test('names drops with the queue bound, failures and undelivered events', () => {
     expect(describeLosses(settings({ dropped_events: 3, failed_events: 1, undelivered_events: 2 }))).toBe(
-      'Since the server started: 3 dropped because the queue of 256 was full, 1 failed, 2 accepted by no destination',
+      'Since the server started: 3 dropped before reaching the notifier (queue of 256 full, or notifier stopped), 1 failed, 2 accepted by no destination',
     )
   })
 })

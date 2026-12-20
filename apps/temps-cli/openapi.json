@@ -83355,7 +83355,7 @@
             "type": "array"
           },
           "dropped_events": {
-            "description": "Events not notified since the server started because the queue between\nthe audit log and the notifier was full.",
+            "description": "Events not notified since the server started because the queue between\nthe audit log and the notifier was full or the notifier had stopped.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"

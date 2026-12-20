@@ -135,7 +135,7 @@ pub struct SecurityNotificationsResponse {
     /// Delivery per severity the events use.
     pub delivery: Vec<SecurityNotificationDeliveryResponse>,
     /// Events not notified since the server started because the queue between
-    /// the audit log and the notifier was full.
+    /// the audit log and the notifier was full or the notifier had stopped.
     pub dropped_events: u64,
     /// Notifications sent since the server started that no destination
     /// accepted.
@@ -225,6 +225,14 @@ impl From<SecurityNotificationSettingsError> for Problem {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Security notification settings unavailable")
                     .with_detail("The security notification settings could not be read or stored")
+            }
+            SecurityNotificationSettingsError::NotRecorded { .. } => {
+                error!(error = %detail, "security notification settings change not recorded");
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Security notification settings not changed")
+                    .with_detail(
+                        "The audit record for this change could not be written, so nothing was changed",
+                    )
             }
             SecurityNotificationSettingsError::Delivery { .. } => {
                 error!(error = %detail, "security notification delivery check failed");
@@ -318,65 +326,37 @@ async fn get_security_notifications(
 /// Store the change and record it, or leave nothing changed.
 ///
 /// The audit record is what notifies the other administrators that a
-/// notification was turned off. If it cannot be written the change is put
-/// back, so a notification is never turned off silently.
+/// notification was turned off. It is written before the change commits, so
+/// the notifier never acts on a change nobody was told about, and when it
+/// cannot be written the change is rolled back.
 async fn apply_update(
     state: Arc<SecurityNotificationState>,
     changes: Vec<SecurityNotificationChange>,
     context: AuditContext,
-) -> Result<SecurityNotificationUpdate, Problem> {
+) -> Result<SecurityNotificationUpdate, SecurityNotificationSettingsError> {
     let actor = Some(context.user_id).filter(|id| *id != 0);
-    let update = state.settings.update(&changes, actor).await?;
-    if update.is_empty() {
-        return Ok(update);
-    }
-    info!(
-        user_id = context.user_id,
-        turned_on = ?update.turned_on,
-        turned_off = ?update.turned_off,
-        "security notification settings changed"
-    );
-    let audit = SecurityNotificationSettingsUpdatedAudit {
-        context,
-        turned_on: update.turned_on.clone(),
-        turned_off: update.turned_off.clone(),
-    };
-    let Err(audit_error) = state.audit_service.create_audit_log(&audit).await else {
-        return Ok(update);
-    };
-    error!(
-        error = %audit_error,
-        "could not audit the security notification settings change; putting it back"
-    );
-    let previous: Vec<SecurityNotificationChange> = update
-        .turned_on
-        .iter()
-        .map(|key| (*key, false))
-        .chain(update.turned_off.iter().map(|key| (*key, true)))
-        .map(|(key, enabled)| SecurityNotificationChange {
-            key: key.to_string(),
-            enabled,
+    let user_id = context.user_id;
+    let audit_service = state.audit_service.clone();
+    let update = state
+        .settings
+        .update(&changes, actor, |update| async move {
+            let audit = SecurityNotificationSettingsUpdatedAudit {
+                context,
+                turned_on: update.turned_on,
+                turned_off: update.turned_off,
+            };
+            audit_service.create_audit_log(&audit).await
         })
-        .collect();
-    if let Err(restore_error) = state.settings.update(&previous, actor).await {
-        error!(
-            error = %restore_error,
+        .await?;
+    if !update.is_empty() {
+        info!(
+            user_id,
             turned_on = ?update.turned_on,
             turned_off = ?update.turned_off,
-            "could not put the security notification settings back after their audit record failed; they are changed without an audit record"
+            "security notification settings changed"
         );
-        return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .with_title("Security notification settings changed without an audit record")
-            .with_detail(
-                "The change was stored, its audit record could not be written, and the change \
-                 could not be put back. Review the settings and try again.",
-            ));
     }
-    Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-        .with_title("Security notification settings not changed")
-        .with_detail(
-            "The audit record for this change could not be written, so nothing was changed",
-        ))
+    Ok(update)
 }
 
 /// Turn security notifications on or off
@@ -417,9 +397,8 @@ async fn update_security_notifications(
         ip_address: Some(metadata.ip_address.clone()),
         user_agent: metadata.user_agent.clone(),
     };
-    // Run to completion in its own task: a client that disconnects between
-    // the write and its audit record must not leave a notification turned
-    // off with nobody told.
+    // Run to completion in its own task: a client that disconnects after the
+    // audit record is written must not roll back the change it announces.
     tokio::spawn(apply_update(state.clone(), changes, context))
         .await
         .map_err(|join_error| {

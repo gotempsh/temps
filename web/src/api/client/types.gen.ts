@@ -50005,7 +50005,7 @@ export type SecurityNotificationsResponse = {
     delivery: Array<SecurityNotificationDeliveryResponse>;
     /**
      * Events not notified since the server started because the queue between
-     * the audit log and the notifier was full.
+     * the audit log and the notifier was full or the notifier had stopped.
      */
     dropped_events: number;
     events: Array<SecurityNotificationEventResponse>;

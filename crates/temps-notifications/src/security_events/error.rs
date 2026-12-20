@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use sea_orm::DbErr;
+use temps_core::audit::AuditError;
 use temps_core::notifications::NotificationError as CoreNotificationError;
 use temps_core::security_events::SecurityEventClassifyError;
 
@@ -29,6 +30,19 @@ pub enum SecurityNotificationSettingsError {
         operation: &'static str,
         #[source]
         source: DbErr,
+    },
+
+    /// The change was not stored: its audit record, which is what tells the
+    /// other administrators, could not be written.
+    #[error(
+        "Security notification settings not changed (turning on {turned_on:?}, off {turned_off:?}): \
+         its audit record could not be written: {source}"
+    )]
+    NotRecorded {
+        turned_on: Vec<&'static str>,
+        turned_off: Vec<&'static str>,
+        #[source]
+        source: AuditError,
     },
 
     #[error("Failed to check where {severity} security notifications are delivered: {source}")]

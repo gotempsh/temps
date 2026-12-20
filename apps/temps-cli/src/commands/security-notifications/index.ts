@@ -78,7 +78,9 @@ export function buildToggleRequest(
 export function describeLosses(settings: SecurityNotificationsResponse): string | null {
   const parts: string[] = []
   if (settings.dropped_events > 0) {
-    parts.push(`${settings.dropped_events} dropped because the queue of ${settings.queue_capacity} was full`)
+    parts.push(
+      `${settings.dropped_events} dropped before reaching the notifier (queue of ${settings.queue_capacity} full, or notifier stopped)`,
+    )
   }
   if (settings.failed_events > 0) {
     parts.push(`${settings.failed_events} failed`)

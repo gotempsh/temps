@@ -12,7 +12,12 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{DatabaseConnection, EntityTrait, Set, TransactionTrait};
+use sea_orm::{
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, Set, Statement,
+    TransactionTrait,
+};
+use std::future::Future;
+use temps_core::audit::AuditError;
 use temps_core::security_events::{security_event_rule, SecurityEventRule, SECURITY_EVENT_RULES};
 use temps_entities::security_notification_settings;
 
@@ -123,16 +128,26 @@ impl SecurityNotificationSettingsService {
         })
     }
 
-    /// Turn the named notifications on or off, all or none.
+    /// Turn the named notifications on or off, all or none, and record the
+    /// change with `record` before anyone can see it.
     ///
     /// Refuses an unknown key, a key listed twice and turning off a
-    /// notification that cannot be. Returns what actually changed, read and
-    /// written in one transaction so the result matches what was stored.
-    pub async fn update(
+    /// notification that cannot be. What actually changed is read and written
+    /// in one transaction; `record` receives it (and is not called when
+    /// nothing changed), and the transaction commits only if it succeeds. The
+    /// notifier therefore never acts on a change that was not recorded, and a
+    /// failed record leaves nothing to put back. Updates are serialized, so
+    /// each reads the one committed before it.
+    pub async fn update<R, F>(
         &self,
         changes: &[SecurityNotificationChange],
         updated_by: Option<i32>,
-    ) -> Result<SecurityNotificationUpdate, SecurityNotificationSettingsError> {
+        record: R,
+    ) -> Result<SecurityNotificationUpdate, SecurityNotificationSettingsError>
+    where
+        R: FnOnce(SecurityNotificationUpdate) -> F,
+        F: Future<Output = Result<(), AuditError>>,
+    {
         if changes.is_empty() {
             return Err(SecurityNotificationSettingsError::NoEvents);
         }
@@ -164,6 +179,12 @@ impl SecurityNotificationSettingsService {
             .map_err(SecurityNotificationSettingsError::database(
                 "begin updating",
             ))?;
+        txn.execute(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock(hashtextextended('security-notification-settings', 0))",
+        ))
+        .await
+        .map_err(SecurityNotificationSettingsError::database("lock"))?;
         let stored: HashMap<String, bool> = security_notification_settings::Entity::find()
             .all(&txn)
             .await
@@ -205,6 +226,16 @@ impl SecurityNotificationSettingsService {
                 update.turned_off.push(rule.key);
             }
         }
+        if !update.is_empty() {
+            if let Err(source) = record(update.clone()).await {
+                // Dropping the transaction rolls the change back.
+                return Err(SecurityNotificationSettingsError::NotRecorded {
+                    turned_on: update.turned_on,
+                    turned_off: update.turned_off,
+                    source,
+                });
+            }
+        }
         txn.commit()
             .await
             .map_err(SecurityNotificationSettingsError::database("commit"))?;
@@ -232,6 +263,11 @@ mod tests {
         }
     }
 
+    /// A record that always succeeds.
+    fn recorded(_: SecurityNotificationUpdate) -> std::future::Ready<Result<(), AuditError>> {
+        std::future::ready(Ok(()))
+    }
+
     fn mock_service(db: MockDatabase) -> SecurityNotificationSettingsService {
         SecurityNotificationSettingsService::new(Arc::new(db.into_connection()))
     }
@@ -241,11 +277,11 @@ mod tests {
         // No query results are prepared: reaching the database would fail.
         let service = mock_service(MockDatabase::new(DatabaseBackend::Postgres));
 
-        let error = service.update(&[], Some(1)).await.unwrap_err();
+        let error = service.update(&[], Some(1), recorded).await.unwrap_err();
         assert!(matches!(error, SecurityNotificationSettingsError::NoEvents));
 
         let error = service
-            .update(&[change("not_an_event", false)], Some(1))
+            .update(&[change("not_an_event", false)], Some(1), recorded)
             .await
             .unwrap_err();
         assert_eq!(
@@ -260,6 +296,7 @@ mod tests {
                     change("administrator_granted", true),
                 ],
                 Some(1),
+                recorded,
             )
             .await
             .unwrap_err();
@@ -269,7 +306,11 @@ mod tests {
         ));
 
         let error = service
-            .update(&[change(NOTIFICATION_SETTINGS_RULE_KEY, false)], Some(1))
+            .update(
+                &[change(NOTIFICATION_SETTINGS_RULE_KEY, false)],
+                Some(1),
+                recorded,
+            )
             .await
             .unwrap_err();
         assert!(matches!(
@@ -345,6 +386,84 @@ mod tests {
             .unwrap());
     }
 
+    /// Lock, read the stored rows (none), store one change.
+    fn one_change_db() -> MockDatabase {
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 0,
+            }])
+            .append_query_results([Vec::<security_notification_settings::Model>::new()])
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+    }
+
+    fn statements(log: Vec<sea_orm::Transaction>) -> Vec<String> {
+        log.into_iter()
+            .flat_map(|transaction| transaction.statements().to_vec())
+            .map(|statement| statement.sql)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_change_whose_record_fails_is_rolled_back_not_committed() {
+        let db = Arc::new(one_change_db().into_connection());
+        let service = SecurityNotificationSettingsService::new(db.clone());
+
+        let error = service
+            .update(&[change("administrator_granted", false)], Some(1), |_| {
+                std::future::ready(Err(AuditError::write(
+                    "SECURITY_NOTIFICATION_SETTINGS_UPDATED",
+                    "audit store unavailable",
+                )))
+            })
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                SecurityNotificationSettingsError::NotRecorded { turned_off, .. }
+                    if turned_off == &vec!["administrator_granted"]
+            ),
+            "{error}"
+        );
+        drop(service);
+        let sql = statements(Arc::try_unwrap(db).unwrap().into_transaction_log());
+        assert!(
+            sql.iter().any(|sql| sql.contains("pg_advisory_xact_lock")),
+            "{sql:?}"
+        );
+        assert!(!sql.iter().any(|sql| sql == "COMMIT"), "{sql:?}");
+    }
+
+    #[tokio::test]
+    async fn a_recorded_change_is_committed_after_its_record() {
+        let db = Arc::new(one_change_db().into_connection());
+        let service = SecurityNotificationSettingsService::new(db.clone());
+        let seen = std::sync::Mutex::new(None);
+
+        let update = service
+            .update(
+                &[change("administrator_granted", false)],
+                Some(1),
+                |update| {
+                    *seen.lock().unwrap() = Some(update);
+                    std::future::ready(Ok(()))
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(update.turned_off, vec!["administrator_granted"]);
+        assert_eq!(seen.lock().unwrap().as_ref(), Some(&update));
+        drop(service);
+        let sql = statements(Arc::try_unwrap(db).unwrap().into_transaction_log());
+        assert_eq!(sql.last().map(String::as_str), Some("COMMIT"), "{sql:?}");
+    }
+
     async fn test_db() -> Option<TestDatabase> {
         if !temps_test_utils::external_database_configured()
             && !temps_test_utils::docker_available().await
@@ -370,7 +489,7 @@ mod tests {
 
         // Turning on what is already on changes nothing.
         let unchanged = service
-            .update(&[change("administrator_granted", true)], None)
+            .update(&[change("administrator_granted", true)], None, recorded)
             .await
             .unwrap();
         assert!(unchanged.is_empty());
@@ -383,6 +502,7 @@ mod tests {
                     change("single_sign_on_changed", true),
                 ],
                 None,
+                recorded,
             )
             .await
             .unwrap();
@@ -411,7 +531,7 @@ mod tests {
             .is_some());
 
         let back_on = service
-            .update(&[change("administrator_granted", true)], None)
+            .update(&[change("administrator_granted", true)], None, recorded)
             .await
             .unwrap();
         assert_eq!(back_on.turned_on, vec!["administrator_granted"]);
@@ -436,6 +556,7 @@ mod tests {
                     change(NOTIFICATION_SETTINGS_RULE_KEY, false),
                 ],
                 None,
+                recorded
             )
             .await
             .is_err());
