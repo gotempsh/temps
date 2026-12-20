@@ -2568,3 +2568,65 @@ async fn names_with_control_characters_are_refused_but_an_old_one_still_saves() 
         .expect("an old name can be renamed to a clean one");
     assert_eq!(renamed.name, "ci");
 }
+
+/// A legacy injected token (stored without its value) that two deployments
+/// regenerate at once ends up with one value, which both are handed and
+/// which authenticates; its narrowed permissions and expiry are kept. The
+/// second call stands in for the deployment that read the row before the
+/// first one stored the new value.
+#[tokio::test]
+async fn concurrent_regeneration_of_a_legacy_token_hands_out_one_value() {
+    let Some((_db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let original = issued(
+        service
+            .get_or_create_deployment_token(project.id, None, None)
+            .await
+            .unwrap(),
+    );
+    let expires_at = Utc::now() + Duration::days(30);
+    let stored = DeploymentTokenEntity::find_by_id(original.token_id)
+        .one(service.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut legacy: DeploymentTokenActiveModel = stored.into();
+    legacy.encrypted_token = Set(None);
+    legacy.permissions = Set(Some(serde_json::json!(["emails:send"])));
+    legacy.expires_at = Set(Some(expires_at));
+    legacy.update(service.db.as_ref()).await.unwrap();
+
+    let first = service
+        .regenerate_legacy_token(project.id, original.token_id)
+        .await
+        .unwrap();
+    let second = service
+        .regenerate_legacy_token(project.id, original.token_id)
+        .await
+        .unwrap();
+    assert_eq!(first, second, "the later caller gets the stored value");
+    assert_ne!(first, original.token);
+    assert!(service.validate_token(&first).await.is_ok());
+
+    let row = DeploymentTokenEntity::find_by_id(original.token_id)
+        .one(service.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.permissions, Some(serde_json::json!(["emails:send"])));
+    assert_eq!(
+        row.expires_at.map(|at| at.timestamp()),
+        Some(expires_at.timestamp())
+    );
+    assert_eq!(
+        issued(
+            service
+                .get_or_create_deployment_token(project.id, None, None)
+                .await
+                .unwrap()
+        )
+        .token,
+        first
+    );
+}

@@ -53,10 +53,13 @@ pub struct DeploymentTokenResponse {
     /// project's deployments as `TEMPS_API_TOKEN` (also the OTLP exporter's
     /// credential). Its state is respected on every deploy:
     /// narrowed permissions are kept, and while it is deactivated or expired
-    /// deployments get no token. Once it is deleted, the next deploy mints a
-    /// new full-access one, unless an environment's deploy falls back to a
-    /// project-wide injected token. At most one token per project and
-    /// environment (or project-wide) carries it.
+    /// Temps injects no token in its place (a `TEMPS_API_TOKEN` the project set
+    /// itself is left as it is). An environment's own injected token is used
+    /// before a project-wide one, so withholding the project-wide one does not
+    /// affect it. Once it is deleted, the next deploy mints a new full-access
+    /// one, unless an environment's deploy falls back to a project-wide
+    /// injected token. At most one token per project and environment (or
+    /// project-wide) carries it.
     pub auto_injected: bool,
 }
 
@@ -1163,31 +1166,9 @@ impl DeploymentTokenService {
                     "Token ID {} exists but has no encrypted value stored. Regenerating token.",
                     token_model.id
                 );
-
-                // Generate new token
-                let new_token = self.generate_token();
-                let new_hash = self.hash_token(&new_token);
-                let new_prefix = new_token.chars().take(8).collect::<String>();
-                let encrypted_token =
-                    self.encryption_service
-                        .encrypt_string(&new_token)
-                        .map_err(|e| {
-                            DeploymentTokenServiceError::InternalServerError(format!(
-                                "Failed to encrypt token: {}",
-                                e
-                            ))
-                        })?;
-
-                // Update the existing token with new values
-                let mut token_active: DeploymentTokenActiveModel = token_model.into();
-                token_active.token_hash = Set(new_hash);
-                token_active.token_prefix = Set(new_prefix);
-                token_active.encrypted_token = Set(Some(encrypted_token));
-                token_active.updated_at = Set(Utc::now());
-                token_active.update(self.db.as_ref()).await?;
-
+                let token = self.regenerate_legacy_token(project_id, token_id).await?;
                 return Ok(DeploymentTokenForDeploy::Issued(IssuedDeploymentToken {
-                    token: new_token,
+                    token,
                     token_id,
                     can_write_telemetry,
                     can_upload_source_maps,
@@ -1258,6 +1239,65 @@ impl DeploymentTokenService {
             can_write_telemetry: true,
             can_upload_source_maps: true,
         }))
+    }
+
+    /// Give injected token `token_id`, stored by an older release without its
+    /// encrypted value, a new value, and return it. Only its hash, prefix
+    /// and value change; its permissions and expiry are kept.
+    ///
+    /// Concurrent deployments can both find the row without a value. The
+    /// value is stored only while there still is none, so one of them wins
+    /// and the others read and return the winner's: every deployment gets
+    /// the value that authenticates.
+    async fn regenerate_legacy_token(
+        &self,
+        project_id: i32,
+        token_id: i32,
+    ) -> Result<String, DeploymentTokenServiceError> {
+        use sea_orm::sea_query::Expr;
+        use temps_entities::deployment_tokens::Column;
+
+        let token = self.generate_token();
+        let encrypted_token = self
+            .encryption_service
+            .encrypt_string(&token)
+            .map_err(|e| {
+                DeploymentTokenServiceError::InternalServerError(format!(
+                    "Failed to encrypt the new value of deployment token {token_id} of project \
+                 {project_id}: {e}"
+                ))
+            })?;
+        let stored = DeploymentTokenEntity::update_many()
+            .col_expr(Column::TokenHash, Expr::value(self.hash_token(&token)))
+            .col_expr(
+                Column::TokenPrefix,
+                Expr::value(token.chars().take(8).collect::<String>()),
+            )
+            .col_expr(Column::EncryptedToken, Expr::value(Some(encrypted_token)))
+            .col_expr(Column::UpdatedAt, Expr::value(Utc::now()))
+            .filter(Column::Id.eq(token_id))
+            .filter(Column::EncryptedToken.is_null())
+            .exec(self.db.as_ref())
+            .await?;
+        if stored.rows_affected == 1 {
+            return Ok(token);
+        }
+        // Another deployment stored a value first: use that one.
+        let winner = DeploymentTokenEntity::find_by_id(token_id)
+            .one(self.db.as_ref())
+            .await?
+            .and_then(|row| row.encrypted_token)
+            .ok_or(DeploymentTokenServiceError::NotFound(format!(
+                "Deployment token {token_id} of project {project_id} was deleted while its \
+                 value was being regenerated"
+            )))?;
+        self.encryption_service
+            .decrypt_string(&winner)
+            .map_err(|e| {
+                DeploymentTokenServiceError::InternalServerError(format!(
+                    "Failed to decrypt deployment token {token_id} of project {project_id}: {e}"
+                ))
+            })
     }
 
     /// Mint the `TEMPS_API_TOKEN` of the workspace sandbox in `scope`.
