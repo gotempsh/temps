@@ -3517,7 +3517,7 @@ fn authorize_pipeline_scope(
     request_body = TriggerPipelinePayload,
     responses(
         (status = 401, description = "Authentication required"),
-        (status = 403, description = "Deployment permission or scope denied"),
+        (status = 403, description = "Deployment permission or scope denied, or `APPROVAL_REQUIRED`: the environment is protected and the deployment now waits for a second person's approval"),
         (status = 200, description = "Pipeline triggered successfully", body = TriggerPipelineResponse),
         (status = 404, description = "Project not found"),
         (status = 400, description = "Invalid request"),
@@ -3530,7 +3530,11 @@ pub async fn trigger_project_pipeline(
     Path(id): Path<i32>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
-    Json(payload): Json<super::types::TriggerPipelinePayload>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
+    temps_auth::HeldJson {
+        value: payload,
+        request: held,
+    }: temps_auth::HeldJson<super::types::TriggerPipelinePayload>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, DeploymentsCreate);
     project_scope_guard!(auth, id);
@@ -3565,6 +3569,23 @@ pub async fn trigger_project_pipeline(
         .project_service
         .get_pipeline_environment(id, environment_id)
         .await?;
+
+    // ADR-136: deploying to a protected environment waits for a second
+    // person while approvals are on, before the audit event and the run.
+    super::approval_gates::deploy_to_protected_environment(
+        super::approval_gates::GateCall {
+            gate: &state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held,
+        },
+        project.id,
+        &project.name,
+        &environment,
+        &payload,
+    )
+    .await?;
 
     // Create audit context
     let audit_context = super::audit::AuditContext {

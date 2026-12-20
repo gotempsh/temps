@@ -201,6 +201,27 @@ pub enum SensitiveAction {
     /// turning them off, or changing who can approve and for how long a
     /// request stands (ADR-136).
     ChangeApprovalSettings,
+    /// Start a deployment by hand (from a branch, an image or a bundle) in
+    /// an environment marked protected.
+    DeployToProtectedEnvironment {
+        project_id: i32,
+        environment_id: i32,
+    },
+    /// Promote another environment's deployment into a protected one.
+    PromoteToProtectedEnvironment {
+        project_id: i32,
+        environment_id: i32,
+    },
+    /// Roll a protected environment back to one of its earlier deployments.
+    RollbackProtectedEnvironment {
+        project_id: i32,
+        environment_id: i32,
+    },
+    /// Turn an environment's protection off.
+    UnprotectEnvironment {
+        project_id: i32,
+        environment_id: i32,
+    },
 }
 
 impl SensitiveAction {
@@ -257,6 +278,10 @@ impl SensitiveAction {
             Self::CreateProject => "create_project",
             Self::ChangeProjectSource { .. } => "change_project_source",
             Self::ChangeApprovalSettings => "change_approval_settings",
+            Self::DeployToProtectedEnvironment { .. } => "deploy_to_protected_environment",
+            Self::PromoteToProtectedEnvironment { .. } => "promote_to_protected_environment",
+            Self::RollbackProtectedEnvironment { .. } => "rollback_protected_environment",
+            Self::UnprotectEnvironment { .. } => "unprotect_environment",
         }
     }
 }
@@ -496,6 +521,38 @@ mod tests {
             SensitiveAction::ChangeApprovalSettings.as_str(),
             "change_approval_settings"
         );
+        for (action, name) in [
+            (
+                SensitiveAction::DeployToProtectedEnvironment {
+                    project_id: 1,
+                    environment_id: 2,
+                },
+                "deploy_to_protected_environment",
+            ),
+            (
+                SensitiveAction::PromoteToProtectedEnvironment {
+                    project_id: 1,
+                    environment_id: 2,
+                },
+                "promote_to_protected_environment",
+            ),
+            (
+                SensitiveAction::RollbackProtectedEnvironment {
+                    project_id: 1,
+                    environment_id: 2,
+                },
+                "rollback_protected_environment",
+            ),
+            (
+                SensitiveAction::UnprotectEnvironment {
+                    project_id: 1,
+                    environment_id: 2,
+                },
+                "unprotect_environment",
+            ),
+        ] {
+            assert_eq!(action.as_str(), name);
+        }
     }
 
     /// The retention-retroactive-apply variant must round-trip through

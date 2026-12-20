@@ -58,8 +58,13 @@ exhaustive `match`:
   changes.
 - **second person**: updating a project's Compose security policy
   (`update_compose_security_policy`), creating a project (`create_project`),
-  changing a project's source (`change_project_source`), and changing the
-  approval settings (`change_approval_settings`).
+  changing a project's source (`change_project_source`), changing the
+  approval settings (`change_approval_settings`), and, for an environment
+  marked protected, deploying to it by hand
+  (`deploy_to_protected_environment`), promoting into it
+  (`promote_to_protected_environment`), rolling it back
+  (`rollback_protected_environment`) and removing its protection
+  (`unprotect_environment`).
 
 A second-person action is decided by one instance setting. Off, which is the
 default and the state of every existing installation, the answer is `Allow`
@@ -200,6 +205,45 @@ multi-service project group from a template, importing services into one,
 retrying such an instantiation, and writing a group's repository through to
 its projects.
 
+#### Protected environments
+
+`environments.protected` already stops a Git push from deploying to an
+environment. While approvals are on it also means that a person's own
+deployment there waits for a second person. The handler asks only when the
+environment is protected, so an unprotected environment, and every
+environment while approvals are off, behaves as before without a read of
+the settings.
+
+Held and replayed, because each is a small JSON request or has no body:
+
+- `POST /projects/{id}/trigger-pipeline` to a protected environment. A
+  pipeline that names no commit builds the branch as it is when the approved
+  request runs, and the approver is told so; to approve one commit, the
+  requester pins it.
+- `POST /projects/{id}/environments/{env}/deploy/image` and
+  `.../deploy/static`. The image reference is shown as sent; a mutable tag
+  resolves when the approved request runs.
+- `POST /projects/{id}/deployments/{dep}/promote` into a protected
+  environment.
+- `POST /projects/{id}/deployments/{dep}/rollback` where the deployment's
+  environment is protected.
+- Turning `protected` off in `PUT .../environments/{env}/settings`, which
+  would otherwise be the way round all of the above. A save that removes the
+  protection and changes the branch is one approval under
+  `unprotect_environment`, with the branch change among its details; the
+  replayed request goes back through the gate it was approved at.
+
+Refused, because an upload streams up to hundreds of megabytes that the
+record does not keep: `.../deploy/source` and `.../deploy/image-upload` to a
+protected environment, with a pointer to the request that can be held. The
+source-drop service, which deploys an AI application workspace or a
+sandbox's files, refuses a protected environment itself while approvals are
+on, so a path written later cannot go round the gate either.
+
+Not gated: a deployment the server makes on its own (moving a running
+deployment off a drained node) changes where the current code runs, not
+what runs; Git pushes were already kept away by `protected`.
+
 Project creation also has a backstop in the service. `ProjectService`
 refuses to create a project while approvals are on unless the caller was
 cleared by the gate. Paths that create projects without a person's request
@@ -233,10 +277,13 @@ asks through `ApprovalGate::require`.
 - An installation with approvals off behaves as before, at the cost of one
   indexed read on the gated endpoints.
 - With approvals on, a single compromised or mistaken administrator account
-  cannot create a project, repoint one, or loosen its Compose checks alone.
+  cannot create a project, repoint one, loosen its Compose checks, or put
+  code into a protected environment alone.
   Two colluding administrators can; that is the stated limit of the control.
 - Automation that creates projects or changes their source with an API key
-  receives `403 APPROVAL_REQUIRED` and waits for a person. Imports,
+  receives `403 APPROVAL_REQUIRED` and waits for a person, as does a CI job
+  that deploys to a protected environment; uploads to a protected
+  environment are refused while approvals are on. Imports,
   multi-service templates, AI application workspaces and plugin-provisioned
   services cannot create projects while approvals are on.
 - The approver's permissions are the ones that count when the change runs,
@@ -246,15 +293,12 @@ asks through `ApprovalGate::require`.
 
 ## Not decided here
 
-- **Deploying to, promoting into and rolling back a protected environment.**
-  A deployment starts from many places: Git refs, images, uploaded archives,
-  promotion, rollback, pipelines, agents. Several of those streams cannot be
-  held and replayed, and `temps_core::DeploymentGate` already lets a
-  deployment pause at a gate. Whether a protected environment holds the
-  request or pauses the deployment is a decision of its own.
 - **Container exec, revealing a secret, and exposure changes** (making a
   project public, opening egress, removing an address rule). A read or an
   interactive session cannot be replayed; they need a grant that lasts for a
   time, which this record does not model.
-- **The first upload to a project with no source**, and **the image a
-  project deploys**. Both are deployments and belong with the first point.
+- **Pausing a deployment instead of holding its request.**
+  `temps_core::DeploymentGate` lets a plugin pause a deployment that has
+  already started. Holding the request was chosen here because what the
+  approver sees is then exactly what runs; a stricter authorizer may still
+  pause deployments as well.

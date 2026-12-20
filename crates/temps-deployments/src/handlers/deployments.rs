@@ -9,6 +9,7 @@ use super::audit::{
     DeploymentRollbackAudit, DeploymentTeardownAudit, EnvironmentTeardownAudit,
 };
 use super::lifecycle_task::run_to_completion;
+use super::protected_environment;
 use super::types::AppState;
 use axum::Router;
 use axum::{
@@ -23,10 +24,9 @@ use axum::{
 };
 use futures::stream::{self, StreamExt};
 use futures::SinkExt;
-use temps_auth::RequireAuth;
 use temps_auth::{
     permission_guard, project_access_guard, project_permission_guard, project_scope_guard,
-    require_sensitive_action,
+    require_sensitive_action, HeldJson, HeldTarget, RequireAuth,
 };
 use temps_config::AppSettings;
 use temps_core::{AuditContext, PublicHostnameStrategy, RequestMetadata, SensitiveAction};
@@ -801,7 +801,7 @@ pub async fn get_deployment(
         (status = 200, description = "Rollback initiated successfully", body = DeploymentResponse),
         (status = 400, description = "The deployment cannot be rolled back to in its current state"),
         (status = 401, description = "Not authenticated"),
-        (status = 403, description = "Missing permission or project access"),
+        (status = 403, description = "Missing permission or project access, or `APPROVAL_REQUIRED`: the environment is protected and the rollback now waits for a second person's approval"),
         (status = 404, description = "Project or deployment not found"),
         (status = 409, description = "The deployment's image is no longer on this server and it records no commit to rebuild it from"),
         (status = 500, description = "Internal server error")
@@ -816,6 +816,8 @@ pub async fn rollback_to_deployment(
     Path((project_id, deployment_id)): Path<(i32, i32)>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
+    held: HeldTarget,
 ) -> Result<impl IntoResponse, Problem> {
     project_permission_guard!(
         auth,
@@ -826,6 +828,11 @@ pub async fn rollback_to_deployment(
     state
         .deployment_service
         .ensure_project_hosted_locally(project_id)
+        .await?;
+
+    // ADR-136: held for a second person when the environment is protected.
+    let gate = protected_environment::call(&state, &auth, &metadata, approved.as_deref());
+    gate.rollback(project_id, deployment_id, held.without_body())
         .await?;
 
     // ADR 045: a project that holds host Docker access may only be
@@ -933,6 +940,8 @@ where
     responses(
         (status = 200, description = "Promotion initiated successfully", body = DeploymentResponse),
         (status = 400, description = "Invalid deployment state for promotion"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or `APPROVAL_REQUIRED`: the target environment is protected and the promotion now waits for a second person's approval"),
         (status = 404, description = "Project, deployment, or target environment not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -946,7 +955,11 @@ pub async fn promote_deployment(
     Path((project_id, deployment_id)): Path<(i32, i32)>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
-    Json(request): Json<PromoteDeploymentRequest>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
+    HeldJson {
+        value: request,
+        request: held,
+    }: HeldJson<PromoteDeploymentRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     project_permission_guard!(
         auth,
@@ -957,6 +970,12 @@ pub async fn promote_deployment(
     state
         .deployment_service
         .ensure_project_hosted_locally(project_id)
+        .await?;
+
+    // ADR-136: held for a second person when the target is protected.
+    let gate = protected_environment::call(&state, &auth, &metadata, approved.as_deref());
+    let target = request.target_environment_id;
+    gate.promote(project_id, deployment_id, target, held)
         .await?;
 
     info!(
@@ -5450,6 +5469,11 @@ pub(crate) mod tests {
             metrics_store: None,
             failure_report_service,
             sensitive_action_authorizer: Arc::new(AllowAllSensitiveActions),
+            approval_gate: temps_auth::ApprovalGate::new(
+                Arc::new(AllowAllSensitiveActions),
+                Arc::new(temps_core::NoChangeApprovals),
+                Arc::new(MockAuditLogger),
+            ),
         })
     }
 

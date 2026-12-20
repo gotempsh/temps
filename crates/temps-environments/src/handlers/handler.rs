@@ -1631,7 +1631,7 @@ fn settings_change_granted_runtime(settings: &UpdateEnvironmentSettingsRequest) 
     responses(
         (status = 200, description = "Environment settings updated successfully", body = EnvironmentResponse),
         (status = 401, description = "Missing or invalid authentication"),
-        (status = 403, description = "Missing environments:write, or containers:exec when container_exec_enabled is sent; or `APPROVAL_REQUIRED`: the change of branch now waits for a second person's approval and nothing was saved"),
+        (status = 403, description = "Missing environments:write, or containers:exec when container_exec_enabled is sent; or `APPROVAL_REQUIRED`: the change of branch, or the removal of the environment's protection, now waits for a second person's approval and nothing was saved"),
         (status = 404, description = "Project or environment not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -1720,24 +1720,48 @@ pub async fn update_environment_settings(
         .get_environment(project_id, env_id)
         .await?;
 
-    super::approval_gates::environment_branch(
-        super::approval_gates::BranchChange {
-            gate: &state.approval_gate,
-            auth: &auth,
-            metadata: &metadata,
-            approved: approved.as_deref(),
-            held,
-        },
-        super::approval_gates::BranchTarget {
-            project_id,
-            project_name: &project.name,
-            environment_id: environment.id,
-            environment_name: &environment.name,
-            current: &environment.branch,
-        },
-        settings.branch.as_ref(),
-    )
-    .await?;
+    // ADR-136: changing the branch an environment deploys, or removing its
+    // protection, waits for a second person while approvals are on.
+    let gate_call = super::approval_gates::BranchChange {
+        gate: &state.approval_gate,
+        auth: &auth,
+        metadata: &metadata,
+        approved: approved.as_deref(),
+        held,
+    };
+    if super::approval_gates::removes_protection_gate(
+        approved.as_deref(),
+        environment.protected,
+        settings.protected,
+    ) {
+        super::approval_gates::environment_protection(
+            gate_call,
+            super::approval_gates::ProtectionTarget {
+                project_id,
+                project_name: &project.name,
+                environment_id: environment.id,
+                environment_name: &environment.name,
+                currently_protected: environment.protected,
+                current_branch: &environment.branch,
+            },
+            settings.protected,
+            settings.branch.as_ref(),
+        )
+        .await?;
+    } else {
+        super::approval_gates::environment_branch(
+            gate_call,
+            super::approval_gates::BranchTarget {
+                project_id,
+                project_name: &project.name,
+                environment_id: environment.id,
+                environment_name: &environment.name,
+                current: &environment.branch,
+            },
+            settings.branch.as_ref(),
+        )
+        .await?;
+    }
 
     let updated_environment = state
         .environment_service

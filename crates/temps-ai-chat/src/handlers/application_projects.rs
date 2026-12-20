@@ -616,6 +616,7 @@ pub(super) fn source_drop_error_status(error: &temps_core::SourceDropError) -> S
         temps_core::SourceDropError::SourceNotAllowed { .. }
         | temps_core::SourceDropError::InvalidArchive { .. } => StatusCode::BAD_REQUEST,
         temps_core::SourceDropError::UnsupportedInStateless { .. } => StatusCode::CONFLICT,
+        temps_core::SourceDropError::ProtectedEnvironment { .. } => StatusCode::FORBIDDEN,
         temps_core::SourceDropError::ArchiveTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
         temps_core::SourceDropError::Storage { .. }
         | temps_core::SourceDropError::Database { .. }

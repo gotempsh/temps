@@ -1521,6 +1521,7 @@ impl TempsPlugin for DeploymentsPlugin {
             metrics_store,
             failure_report_service,
             sensitive_action_authorizer,
+            approval_gate: temps_auth::ApprovalGate::from_context(context),
         });
 
         // Traefik label discovery is an operator-level, host-scoped feature

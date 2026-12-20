@@ -12,7 +12,9 @@
 
 use temps_auth::{ApprovalGate, ApprovalSubmission, AuthContext, Permission};
 use temps_core::problemdetails::Problem;
-use temps_core::{ApprovalDetail, ApprovedChange, ReplayableRequest, RequestMetadata, SensitiveAction};
+use temps_core::{
+    ApprovalDetail, ApprovedChange, ReplayableRequest, RequestMetadata, SensitiveAction,
+};
 use temps_entities::compose_security::ComposeSecurityPolicy;
 use temps_entities::source_type::SourceType;
 
@@ -188,10 +190,7 @@ pub(super) async fn create_project_from_template(
                 if !request.environment_variables.is_empty() {
                     details.push(ApprovalDetail::new(
                         "Environment variables",
-                        format!(
-                            "{} (values not shown)",
-                            request.environment_variables.len()
-                        ),
+                        format!("{} (values not shown)", request.environment_variables.len()),
                     ));
                 }
                 ApprovalSubmission {
@@ -237,7 +236,10 @@ impl ProjectSource {
 
     fn repository(&self) -> String {
         self.git_url.clone().unwrap_or_else(|| {
-            repository(Some(self.repo_owner.as_str()), Some(self.repo_name.as_str()))
+            repository(
+                Some(self.repo_owner.as_str()),
+                Some(self.repo_name.as_str()),
+            )
         })
     }
 }
@@ -310,6 +312,61 @@ where
                 request: call.held,
             }
         })
+        .await
+}
+
+/// `POST /projects/{id}/trigger-pipeline` to a protected environment
+/// (ADR-136 D8). An unprotected environment is never asked about; a request
+/// that comes back approved claims its approval either way.
+///
+/// A pipeline without a pinned commit builds the branch as it is when the
+/// approved request runs; the approver is told so.
+pub(super) async fn deploy_to_protected_environment(
+    call: GateCall<'_>,
+    project_id: i32,
+    project_name: &str,
+    environment: &temps_entities::environments::Model,
+    payload: &super::types::TriggerPipelinePayload,
+) -> Result<(), Problem> {
+    if !environment.protected && call.approved.is_none() {
+        return Ok(());
+    }
+    call.gate
+        .require(
+            call.auth,
+            call.metadata,
+            call.approved,
+            SensitiveAction::DeployToProtectedEnvironment {
+                project_id,
+                environment_id: environment.id,
+            },
+            || {
+                let mut details = Vec::new();
+                if let Some(branch) = payload.branch.as_deref() {
+                    details.push(ApprovalDetail::new("Branch", branch));
+                }
+                if let Some(tag) = payload.tag.as_deref() {
+                    details.push(ApprovalDetail::new("Tag", tag));
+                }
+                details.push(ApprovalDetail::new(
+                    "Commit",
+                    payload.commit.clone().unwrap_or_else(|| {
+                        "(latest on the branch when the approved request runs)".to_string()
+                    }),
+                ));
+                ApprovalSubmission {
+                    project_id: Some(project_id),
+                    environment_id: Some(environment.id),
+                    required_permission: Permission::DeploymentsCreate,
+                    summary: format!(
+                        "Deploying to protected environment '{}' of project '{project_name}'",
+                        environment.name
+                    ),
+                    details,
+                    request: call.held,
+                }
+            },
+        )
         .await
 }
 

@@ -11,7 +11,9 @@
 
 use temps_auth::{ApprovalGate, ApprovalSubmission, AuthContext, Permission};
 use temps_core::problemdetails::Problem;
-use temps_core::{ApprovalDetail, ApprovedChange, ReplayableRequest, RequestMetadata, SensitiveAction};
+use temps_core::{
+    ApprovalDetail, ApprovedChange, ReplayableRequest, RequestMetadata, SensitiveAction,
+};
 
 /// Who is asking, and on which request.
 pub(super) struct BranchChange<'a> {
@@ -79,6 +81,100 @@ pub(super) async fn environment_branch(
             },
         )
         .await
+}
+
+/// Turning an environment's protection off (ADR-136 D8). While approvals
+/// are on, deploying to, promoting into and rolling back a protected
+/// environment wait for a second person; taking the protection away would
+/// be the way round that, so it waits too. Turning protection on, and a
+/// save that leaves it as it is, are never asked about.
+///
+/// A request that removes the protection and also changes the branch is one
+/// approval under this action, with the branch change among its details:
+/// `branch` is the request's `branch`, as for [`environment_branch`].
+pub(super) async fn environment_protection(
+    change: BranchChange<'_>,
+    target: ProtectionTarget<'_>,
+    wanted: Option<bool>,
+    branch: Option<&Option<String>>,
+) -> Result<(), Problem> {
+    let removes_protection = target.currently_protected && wanted == Some(false);
+    if !removes_protection && change.approved.is_none() {
+        return Ok(());
+    }
+    change
+        .gate
+        .require(
+            change.auth,
+            change.metadata,
+            change.approved,
+            SensitiveAction::UnprotectEnvironment {
+                project_id: target.project_id,
+                environment_id: target.environment_id,
+            },
+            || ApprovalSubmission {
+                project_id: Some(target.project_id),
+                environment_id: Some(target.environment_id),
+                required_permission: Permission::EnvironmentsWrite,
+                summary: format!(
+                    "Removing the protection of environment '{}' of project '{}'",
+                    target.environment_name, target.project_name
+                ),
+                details: protection_details(target.current_branch, branch),
+                request: change.held,
+            },
+        )
+        .await
+}
+
+fn protection_details(
+    current_branch: &Option<String>,
+    branch: Option<&Option<String>>,
+) -> Vec<ApprovalDetail> {
+    let mut details = vec![ApprovalDetail::new(
+        "Protected",
+        "No (now yes): pushes may deploy to it and manual deploys no longer wait for approval",
+    )];
+    if let Some(wanted) = branch.filter(|wanted| *wanted != current_branch) {
+        details.push(ApprovalDetail::new(
+            "Branch",
+            format!("{} (now {})", describe(wanted), describe(current_branch)),
+        ));
+    }
+    details
+}
+
+/// The environment whose protection a request would change.
+pub(super) struct ProtectionTarget<'a> {
+    pub project_id: i32,
+    pub project_name: &'a str,
+    pub environment_id: i32,
+    pub environment_name: &'a str,
+    pub currently_protected: bool,
+    /// The branch the environment deploys now; `None` follows the project's.
+    pub current_branch: &'a Option<String>,
+}
+
+/// Which gate a settings save goes through. One request is one approval: a
+/// save that removes the protection is held as that, whatever else it
+/// changes, and a replayed request goes back through the gate it was
+/// approved at.
+pub(super) fn removes_protection_gate(
+    approved: Option<&ApprovedChange>,
+    currently_protected: bool,
+    wanted: Option<bool>,
+) -> bool {
+    match approved {
+        Some(approved) => {
+            approved.action()
+                == SensitiveAction::UnprotectEnvironment {
+                    project_id: 0,
+                    environment_id: 0,
+                }
+                .as_str()
+        }
+        None => currently_protected && wanted == Some(false),
+    }
 }
 
 #[cfg(test)]
@@ -315,5 +411,124 @@ mod tests {
 
         assert!(approved.was_claimed());
         assert!(recorded.0.lock().unwrap().is_empty());
+    }
+
+    async fn ask_protection(
+        decision: SensitiveActionDecision,
+        currently_protected: bool,
+        wanted: Option<bool>,
+        branch: Option<&Option<String>>,
+    ) -> (Result<(), Problem>, Vec<NewChangeRequest>) {
+        let (gate, recorded) = gate(decision);
+        let current_branch = Some("main".to_string());
+        let result = environment_protection(
+            BranchChange {
+                gate: &gate,
+                auth: &auth(),
+                metadata: &metadata(),
+                approved: None,
+                held: held(),
+            },
+            ProtectionTarget {
+                project_id: 5,
+                project_name: "shop",
+                environment_id: 9,
+                environment_name: "production",
+                currently_protected,
+                current_branch: &current_branch,
+            },
+            wanted,
+            branch,
+        )
+        .await;
+        let recorded = recorded.0.lock().unwrap().clone();
+        (result, recorded)
+    }
+
+    #[tokio::test]
+    async fn removing_an_environments_protection_waits_for_a_second_person() {
+        let (result, recorded) = ask_protection(
+            SensitiveActionDecision::RequireApproval,
+            true,
+            Some(false),
+            None,
+        )
+        .await;
+        let problem = result.expect_err("held");
+        assert_eq!(problem.status_code, StatusCode::FORBIDDEN);
+        assert_eq!(problem.body["error_code"], "APPROVAL_REQUIRED");
+        assert_eq!(problem.body["action"], "unprotect_environment");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].environment_id, Some(9));
+        assert_eq!(recorded[0].required_permission, "environments:write");
+        assert_eq!(
+            recorded[0].summary,
+            "Removing the protection of environment 'production' of project 'shop'"
+        );
+        assert_eq!(
+            recorded[0].details.len(),
+            1,
+            "no branch change, no branch line"
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_protection_is_unchanged_while_approvals_are_off() {
+        let (result, recorded) =
+            ask_protection(SensitiveActionDecision::Allow, true, Some(false), None).await;
+        assert!(result.is_ok());
+        assert!(recorded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn protecting_an_environment_or_leaving_it_alone_is_never_asked_about() {
+        for (currently, wanted) in [
+            (false, Some(true)),
+            (true, Some(true)),
+            (true, None),
+            (false, Some(false)),
+            (false, None),
+        ] {
+            let (result, recorded) = ask_protection(
+                SensitiveActionDecision::RequireApproval,
+                currently,
+                wanted,
+                None,
+            )
+            .await;
+            assert!(result.is_ok(), "{currently} -> {wanted:?}");
+            assert!(recorded.is_empty(), "{currently} -> {wanted:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_protection_and_changing_the_branch_is_one_approval() {
+        let release = Some("release".to_string());
+        let (result, recorded) = ask_protection(
+            SensitiveActionDecision::RequireApproval,
+            true,
+            Some(false),
+            Some(&release),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].action, "unprotect_environment");
+        assert_eq!(recorded[0].details[1].label, "Branch");
+        assert_eq!(recorded[0].details[1].value, "release (now main)");
+    }
+
+    #[test]
+    fn a_save_goes_through_the_gate_it_was_approved_at() {
+        let unprotect = ApprovedChange::new(1, "unprotect_environment");
+        let branch = ApprovedChange::new(2, "change_project_source");
+        // Approved: the action decides, whatever the environment says now.
+        assert!(removes_protection_gate(Some(&unprotect), false, None));
+        assert!(!removes_protection_gate(Some(&branch), true, Some(false)));
+        // Not approved: only a save that turns protection off.
+        assert!(removes_protection_gate(None, true, Some(false)));
+        assert!(!removes_protection_gate(None, false, Some(false)));
+        assert!(!removes_protection_gate(None, true, Some(true)));
+        assert!(!removes_protection_gate(None, true, None));
     }
 }

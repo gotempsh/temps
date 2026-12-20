@@ -301,7 +301,11 @@ fn action_assurance(action: &SensitiveAction) -> ActionAssurance {
         SensitiveAction::UpdateComposeSecurityPolicy { .. }
         | SensitiveAction::CreateProject
         | SensitiveAction::ChangeProjectSource { .. }
-        | SensitiveAction::ChangeApprovalSettings => ActionAssurance::SecondPerson,
+        | SensitiveAction::ChangeApprovalSettings
+        | SensitiveAction::DeployToProtectedEnvironment { .. }
+        | SensitiveAction::PromoteToProtectedEnvironment { .. }
+        | SensitiveAction::RollbackProtectedEnvironment { .. }
+        | SensitiveAction::UnprotectEnvironment { .. } => ActionAssurance::SecondPerson,
     }
 }
 
@@ -741,6 +745,22 @@ mod tests {
             SensitiveAction::CreateProject,
             SensitiveAction::ChangeProjectSource { project_id: 3 },
             SensitiveAction::ChangeApprovalSettings,
+            SensitiveAction::DeployToProtectedEnvironment {
+                project_id: 3,
+                environment_id: 4,
+            },
+            SensitiveAction::PromoteToProtectedEnvironment {
+                project_id: 3,
+                environment_id: 4,
+            },
+            SensitiveAction::RollbackProtectedEnvironment {
+                project_id: 3,
+                environment_id: 4,
+            },
+            SensitiveAction::UnprotectEnvironment {
+                project_id: 3,
+                environment_id: 4,
+            },
         ]
     }
 
@@ -843,7 +863,11 @@ mod tests {
             .expect_err("an unreadable setting must not read as off");
 
         assert_eq!(error.action, "create_project");
-        assert!(error.reason.contains("approval settings"), "{}", error.reason);
+        assert!(
+            error.reason.contains("approval settings"),
+            "{}",
+            error.reason
+        );
     }
 
     #[tokio::test]

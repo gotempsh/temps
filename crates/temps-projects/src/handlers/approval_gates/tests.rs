@@ -224,7 +224,10 @@ fn git_source(branch: &str) -> ProjectSource {
 }
 
 fn code(problem: &Problem) -> Option<&str> {
-    problem.body.get("error_code").and_then(|code| code.as_str())
+    problem
+        .body
+        .get("error_code")
+        .and_then(|code| code.as_str())
 }
 
 // -- the setting off: every gated action behaves as it did --------------------
@@ -257,7 +260,12 @@ async fn with_approvals_off_creating_a_project_is_let_through_for_every_caller()
         for (who, auth, _) in callers() {
             let (gate, recorded) = default_gate(stored, 2);
             create_project(
-                call(&gate, &auth, &metadata(), held(Method::POST, "/api/projects", "{}")),
+                call(
+                    &gate,
+                    &auth,
+                    &metadata(),
+                    held(Method::POST, "/api/projects", "{}"),
+                ),
                 &new_project(),
             )
             .await
@@ -319,7 +327,10 @@ async fn with_approvals_on_a_compose_policy_change_is_held_for_every_caller() {
         let problem = compose_security_policy(
             call(&gate, &auth, &metadata(), request.clone()),
             PROJECT,
-            &policy(&[ComposeSecurityCheck::Privileged, ComposeSecurityCheck::DockerSocket]),
+            &policy(&[
+                ComposeSecurityCheck::Privileged,
+                ComposeSecurityCheck::DockerSocket,
+            ]),
         )
         .await
         .expect_err(who);
@@ -404,7 +415,10 @@ async fn with_approvals_on_creating_a_project_is_held_and_described_without_secr
         details.contains(&("Environment variables", "1 (values not shown)")),
         "{details:?}"
     );
-    assert!(details.contains(&("Existing services linked", "12")), "{details:?}");
+    assert!(
+        details.contains(&("Existing services linked", "12")),
+        "{details:?}"
+    );
     // What the approver reads names the variables' count, never a value.
     let shown = format!("{} {details:?}", request_row.summary);
     assert!(!shown.contains("s3cret-value"));
@@ -724,6 +738,13 @@ fn every_gated_handler_asks_after_its_guards_and_before_it_writes() {
         ),
         (
             handlers,
+            "pub async fn trigger_project_pipeline(",
+            "project_permission_guard!(auth, DeploymentsCreate, id, state.project_access_checker);",
+            "approval_gates::deploy_to_protected_environment(",
+            ".create_audit_log(&audit_event)",
+        ),
+        (
+            handlers,
             "pub async fn update_git_settings(",
             "project_access_guard!(auth, project_id, state.project_access_checker);",
             "approval_gates::change_project_source(",
@@ -732,10 +753,19 @@ fn every_gated_handler_asks_after_its_guards_and_before_it_writes() {
     ] {
         let start = source.find(handler).unwrap_or_else(|| panic!("{handler}"));
         let body = &source[start..];
-        let guarded = body.find(guard).unwrap_or_else(|| panic!("{handler} {guard}"));
-        let asked = body.find(gate).unwrap_or_else(|| panic!("{handler} {gate}"));
-        let written = body.find(write).unwrap_or_else(|| panic!("{handler} {write}"));
-        assert!(guarded < asked, "{handler} asks before its permission checks");
+        let guarded = body
+            .find(guard)
+            .unwrap_or_else(|| panic!("{handler} {guard}"));
+        let asked = body
+            .find(gate)
+            .unwrap_or_else(|| panic!("{handler} {gate}"));
+        let written = body
+            .find(write)
+            .unwrap_or_else(|| panic!("{handler} {write}"));
+        assert!(
+            guarded < asked,
+            "{handler} asks before its permission checks"
+        );
         assert!(asked < written, "{handler} writes before it asks");
     }
 }
@@ -750,7 +780,9 @@ fn only_the_gated_creation_handlers_clear_a_creation() {
         "pub async fn create_project(",
         "pub async fn create_project_from_template(",
     ] {
-        let start = handlers.find(handler).unwrap_or_else(|| panic!("{handler}"));
+        let start = handlers
+            .find(handler)
+            .unwrap_or_else(|| panic!("{handler}"));
         let body = &handlers[start..];
         let asked = body.find("approval_gates::create_project").expect(handler);
         let cleared = body.find(".cleared_by_approval_gate()").expect(handler);
@@ -762,4 +794,142 @@ fn only_the_gated_creation_handlers_clear_a_creation() {
     ] {
         assert!(!other.contains(".cleared_by_approval_gate()"));
     }
+}
+
+fn pipeline_environment(protected: bool) -> temps_entities::environments::Model {
+    serde_json::from_value(serde_json::json!({
+        "id": 9, "project_id": PROJECT, "name": "production", "slug": "production",
+        "subdomain": "shop-production", "host": "shop.example.test", "upstreams": [],
+        "created_at": chrono::Utc::now(), "updated_at": chrono::Utc::now(),
+        "is_preview": false, "protected": protected, "sleeping": false
+    }))
+    .unwrap()
+}
+
+fn pipeline(branch: &str, commit: Option<&str>) -> crate::handlers::types::TriggerPipelinePayload {
+    crate::handlers::types::TriggerPipelinePayload {
+        branch: Some(branch.to_string()),
+        tag: None,
+        commit: commit.map(str::to_string),
+        environment_id: Some(9),
+    }
+}
+
+const PIPELINE_URI: &str = "/api/projects/5/trigger-pipeline";
+const PIPELINE_BODY: &str = r#"{"branch":"main","environment_id":9}"#;
+
+#[tokio::test]
+async fn a_pipeline_to_an_unprotected_environment_is_never_asked_about() {
+    // Approvals on, and still no settings read: the mock holds none.
+    let (gate, recorded) = default_gate(Some(true), 0);
+    let (_, auth, _) = callers().remove(0);
+    deploy_to_protected_environment(
+        call(
+            &gate,
+            &auth,
+            &metadata(),
+            held(Method::POST, PIPELINE_URI, PIPELINE_BODY),
+        ),
+        PROJECT,
+        "shop",
+        &pipeline_environment(false),
+        &pipeline("main", None),
+    )
+    .await
+    .expect("an unprotected environment deploys as before");
+    assert!(recorded.all().is_empty());
+}
+
+#[tokio::test]
+async fn with_approvals_off_a_pipeline_to_a_protected_environment_runs_for_every_caller() {
+    let callers = callers();
+    let (gate, recorded) = default_gate(Some(false), callers.len());
+    for (who, auth, _) in callers {
+        deploy_to_protected_environment(
+            call(
+                &gate,
+                &auth,
+                &metadata(),
+                held(Method::POST, PIPELINE_URI, PIPELINE_BODY),
+            ),
+            PROJECT,
+            "shop",
+            &pipeline_environment(true),
+            &pipeline("main", None),
+        )
+        .await
+        .unwrap_or_else(|problem| panic!("{who}: {problem:?}"));
+    }
+    assert!(recorded.all().is_empty());
+}
+
+#[tokio::test]
+async fn with_approvals_on_a_pipeline_to_a_protected_environment_is_held_for_every_caller() {
+    let callers = callers();
+    let (gate, recorded) = default_gate(Some(true), callers.len());
+    for (who, auth, kind) in &callers {
+        let problem = deploy_to_protected_environment(
+            call(
+                &gate,
+                auth,
+                &metadata(),
+                held(Method::POST, PIPELINE_URI, PIPELINE_BODY),
+            ),
+            PROJECT,
+            "shop",
+            &pipeline_environment(true),
+            &pipeline("main", None),
+        )
+        .await
+        .expect_err(who);
+        assert_eq!(code(&problem), Some("APPROVAL_REQUIRED"), "{who}");
+        let last = recorded.all().pop().expect(who);
+        assert_eq!(last.requester.kind, *kind, "{who}");
+    }
+    let first = recorded.all().remove(0);
+    assert_eq!(first.action, "deploy_to_protected_environment");
+    assert_eq!(first.project_id, Some(PROJECT));
+    assert_eq!(first.environment_id, Some(9));
+    assert_eq!(first.required_permission, "deployments:create");
+    assert_eq!(
+        first.summary,
+        "Deploying to protected environment 'production' of project 'shop'"
+    );
+    let commit = first
+        .details
+        .iter()
+        .find(|detail| detail.label == "Commit")
+        .expect("commit line");
+    assert_eq!(
+        commit.value, "(latest on the branch when the approved request runs)",
+        "an unpinned pipeline says the approver approves a branch, not a commit"
+    );
+    assert_eq!(
+        first.request,
+        held(Method::POST, PIPELINE_URI, PIPELINE_BODY)
+    );
+}
+
+#[tokio::test]
+async fn a_pinned_pipeline_shows_its_commit() {
+    let (gate, recorded) = default_gate(Some(true), 1);
+    let (_, auth, _) = callers().remove(0);
+    let _ = deploy_to_protected_environment(
+        call(
+            &gate,
+            &auth,
+            &metadata(),
+            held(Method::POST, PIPELINE_URI, PIPELINE_BODY),
+        ),
+        PROJECT,
+        "shop",
+        &pipeline_environment(true),
+        &pipeline("main", Some("0123abcd")),
+    )
+    .await;
+    let request = recorded.all().remove(0);
+    assert!(request
+        .details
+        .iter()
+        .any(|detail| detail.label == "Commit" && detail.value == "0123abcd"));
 }

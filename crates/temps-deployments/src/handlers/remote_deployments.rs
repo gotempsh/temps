@@ -15,6 +15,7 @@ use super::audit::{
     StaticBundleUploadedAudit,
 };
 use super::image_upload::stage_image_tarball;
+use super::protected_environment::{self, Upload};
 use super::types::AppState;
 use crate::services::remote_deployment_service::{RemoteDeploymentError, RemoteDeploymentService};
 use crate::services::uploaded_source::rollback_uploaded_source;
@@ -30,10 +31,12 @@ use sea_orm::{ActiveModelTrait, Set, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use temps_auth::{
     permission_guard, project_access_guard, project_permission_guard, project_scope_guard,
-    AuthContext, RequireAuth,
+    AuthContext, HeldJson, RequireAuth,
 };
 use temps_core::problemdetails::{self, Problem};
-use temps_core::{AuditContext, DeploymentCreatedJob, Job, RequestMetadata, UtcDateTime};
+use temps_core::{
+    ApprovedChange, AuditContext, DeploymentCreatedJob, Job, RequestMetadata, UtcDateTime,
+};
 use temps_entities::deployments::DeploymentMetadata;
 use temps_entities::source_type::SourceType;
 use temps_entities::types::PipelineStatus;
@@ -185,7 +188,7 @@ async fn read_bounded_multipart_text(
 }
 
 /// A failed project or environment lookup for a deployment request.
-fn deployment_target_problem(error: RemoteDeploymentError) -> Problem {
+pub(super) fn deployment_target_problem(error: RemoteDeploymentError) -> Problem {
     match error {
         RemoteDeploymentError::ProjectNotFound(project_id) => {
             problemdetails::new(StatusCode::NOT_FOUND)
@@ -231,7 +234,7 @@ fn register_image_problem(error: RemoteDeploymentError) -> Problem {
     }
 }
 
-async fn load_deployment_project(
+pub(super) async fn load_deployment_project(
     state: &AppState,
     project_id: i32,
 ) -> Result<projects::Model, Problem> {
@@ -329,6 +332,7 @@ async fn load_deployment_environment(
         (status = 202, description = "Source deployment started, or the deployment an earlier request with the same upload_request_id started", body = RemoteDeploymentResponse),
         (status = 400, description = "Invalid source archive or upload_request_id"),
         (status = 409, description = "Deployment method unavailable in stateless mode, or the upload_request_id belongs to another kind of upload"),
+        (status = 403, description = "Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: the environment is protected, approvals are on, and an upload cannot be held for approval"),
         (status = 404, description = "Project or environment not found")
     ),
     security(("bearer_auth" = []))
@@ -405,6 +409,9 @@ pub async fn deploy_from_uploaded_source(
             return Ok((StatusCode::ACCEPTED, Json(replay)));
         }
     }
+    // ADR-136: an upload cannot be held for a second person.
+    protected_environment::refuse_upload(&state, &auth, &environment, Upload::Source).await?;
+
     // Taken only now: a replay above reads no archive, so a retry of a
     // committed upload is answered even while four other uploads stream.
     let upload_permit = ArchiveUploadPermit::acquire()?;
@@ -1367,7 +1374,7 @@ pub struct PaginatedStaticBundlesResponse {
         (status = 202, description = "Deployment started", body = RemoteDeploymentResponse),
         (status = 400, description = "Invalid request"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or `APPROVAL_REQUIRED`: the environment is protected and the deployment now waits for a second person's approval"),
         (status = 404, description = "Project or environment not found"),
         (status = 409, description = "Claiming a local daemon image needs a local Docker daemon, which this process has none of"),
         (status = 500, description = "Internal server error")
@@ -1380,7 +1387,11 @@ pub async fn deploy_from_image(
     Path((project_id, environment_id)): Path<(i32, i32)>,
     Extension(metadata): Extension<RequestMetadata>,
     plugin_caller: Option<Extension<VerifiedPluginApiCaller>>,
-    Json(req): Json<DeployFromImageRequest>,
+    approved: Option<Extension<ApprovedChange>>,
+    HeldJson {
+        value: req,
+        request: held,
+    }: HeldJson<DeployFromImageRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     project_permission_guard!(
         auth,
@@ -1408,6 +1419,11 @@ pub async fn deploy_from_image(
     // deployment. Runtime defaults come only from the project's persisted
     // configuration; catalog state and deployment history are never inferred.
     let environment = load_deployment_environment(&state, project_id, environment_id).await?;
+
+    // ADR-136: held for a second person when the environment is protected.
+    let gate = protected_environment::call(&state, &auth, &metadata, approved.as_deref());
+    let details = protected_environment::image_details(&req);
+    gate.deploy(&environment, details, held).await?;
 
     let saved_runtime = persisted_project_image_runtime(project.preset_config.as_ref());
 
@@ -1646,7 +1662,7 @@ pub async fn deploy_from_image(
         (status = 202, description = "Deployment started", body = RemoteDeploymentResponse),
         (status = 400, description = "Invalid request"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or `APPROVAL_REQUIRED`: the environment is protected and the deployment now waits for a second person's approval"),
         (status = 404, description = "Project, environment, or bundle not found"),
         (status = 409, description = "Deployment method unavailable in stateless mode"),
         (status = 500, description = "Internal server error")
@@ -1658,7 +1674,11 @@ pub async fn deploy_from_static(
     State(state): State<Arc<AppState>>,
     Path((project_id, environment_id)): Path<(i32, i32)>,
     Extension(metadata): Extension<RequestMetadata>,
-    Json(req): Json<DeployFromStaticRequest>,
+    approved: Option<Extension<ApprovedChange>>,
+    HeldJson {
+        value: req,
+        request: held,
+    }: HeldJson<DeployFromStaticRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     project_permission_guard!(
         auth,
@@ -1701,6 +1721,12 @@ pub async fn deploy_from_static(
 
     // 2. Verify environment exists, belongs to project, and is not deleted
     let environment = load_deployment_environment(&state, project_id, environment_id).await?;
+
+    // ADR-136: held for a second person when the environment is protected.
+    let gate = protected_environment::call(&state, &auth, &metadata, approved.as_deref());
+    let bundle = req.static_bundle_id.to_string();
+    let details = vec![temps_core::ApprovalDetail::new("Static bundle", bundle)];
+    gate.deploy(&environment, details, held).await?;
 
     // 3. Verify static bundle exists and belongs to project
     let bundle = state
@@ -1886,7 +1912,7 @@ pub async fn deploy_from_static(
         (status = 202, description = "Image imported and deployment started", body = RemoteDeploymentResponse),
         (status = 400, description = "Invalid request or unsupported format"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: the environment is protected, approvals are on, and an upload cannot be held for approval"),
         (status = 404, description = "Project or environment not found"),
         (status = 409, description = "Deployment method unavailable in stateless mode, or the upload_request_id belongs to a source upload"),
         (status = 413, description = "Image tarball too large"),
@@ -1997,6 +2023,9 @@ pub async fn deploy_from_image_upload(
             ));
         }
     }
+
+    // ADR-136: an uploaded tarball cannot be held for a second person.
+    protected_environment::refuse_upload(&state, &auth, &environment, Upload::ImageTarball).await?;
 
     // 3. Stream the uploaded image tarball to disk
     let staged_image = stage_image_tarball(
