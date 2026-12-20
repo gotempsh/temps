@@ -62,6 +62,7 @@ export function registerSettingsEndpoints(program: Command): void {
       role_claim: 'string',
       scopes: 'string',
       template: 'string',
+      confirm_privileged_roles: { kind: 'bool', help: "Hold a privileged role from the provider's claims for an administrator to confirm (defaults true)" },
       trust_idp_email: { kind: 'bool', help: "Defaults false" },
     },
   })
@@ -95,6 +96,7 @@ export function registerSettingsEndpoints(program: Command): void {
       role_claim: 'string',
       scopes: 'string',
       template: 'string',
+      confirm_privileged_roles: 'bool',
       trust_idp_email: 'bool',
     },
   })

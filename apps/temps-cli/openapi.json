@@ -4779,6 +4779,21 @@
         ],
         "type": "object"
       },
+      "AllowSsoLinkResponse": {
+        "description": "Returned when the caller allows their next sign-in to link an identity.",
+        "properties": {
+          "link_allowed_until": {
+            "description": "The sign-in must complete before this instant.",
+            "example": "2026-01-15T11:30:00Z",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "link_allowed_until"
+        ],
+        "type": "object"
+      },
       "AnalyticsCapability": {
         "properties": {
           "backend": {
@@ -6891,7 +6906,7 @@
           },
           "require_mfa_for_admins": {
             "default": false,
-            "description": "When `true`, any user holding the `Admin` role must have MFA enrolled\n(`users.mfa_enabled = true`) to complete a **password** login. Users\nwithout MFA enrolled are rejected with a typed error instructing them\nto enroll before retrying. This only gates the password-login path\n(`AuthService::login`) -- SSO/OIDC logins are handled by a separate\ncode path (`OidcService::resolve_user` + `oidc_handler`) and are\nintentionally unaffected, since federating identity to a\nproperly-hardened IdP is itself an acceptable alternative to local\nTOTP MFA. Modeled as a settings row (not an env var) per CLAUDE.md so\nan operator can flip it at runtime via the Settings API without\nrestarting the binary.",
+            "description": "When `true`, any user holding the `Admin` role must have MFA enrolled\n(`users.mfa_enabled = true`) to sign in. A **password** login without\nit is refused (enrolment there would let a stolen password claim the\nsecond factor). An **SSO/OIDC** login without it does not get a\nsession: the callback opens a pending challenge from which the\nadministrator enrols (`POST /auth/mfa-enrollment`) and confirms with a\ncode (`POST /auth/verify-mfa`) before the session is issued, so the\nsign-in can be used for nothing else until then. Defaults to off.\nModeled as a settings row (not an env var) per CLAUDE.md so an\noperator can flip it at runtime via the Settings API without\nrestarting the binary.",
             "type": "boolean"
           },
           "screenshots": {
@@ -6927,6 +6942,13 @@
                 "type": "null"
               }
             ]
+          },
+          "session_lifetime_hours": {
+            "default": 168,
+            "description": "How long a console session lasts after sign-in, in hours. Applies to\nsessions issued after a change; existing sessions keep the expiry\nthey were issued with. Defaults to 168 (7 days). Values outside\n[`SESSION_LIFETIME_HOURS_MIN`]..=[`SESSION_LIFETIME_HOURS_MAX`] are\nrefused by the settings API and clamped on read\n([`AppSettings::effective_session_lifetime_hours`]).",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
           },
           "setup_complete": {
             "default": false,
@@ -7185,7 +7207,7 @@
             "description": "Upstream request/connection timeouts (hard ceiling + defaults) applied\nby the proxy to customer app traffic. No sensitive content."
           },
           "require_mfa_for_admins": {
-            "description": "When enabled, Admin-role accounts without MFA enrolled are rejected\nat password login (bherila/temps#32). SSO/OIDC logins are unaffected.",
+            "description": "When enabled, Admin-role accounts without MFA enrolled are rejected\nat password login (bherila/temps#32), and must enrol before an\nSSO/OIDC sign-in issues them a session.",
             "type": "boolean"
           },
           "revision": {
@@ -7201,6 +7223,12 @@
           "self_update": {
             "$ref": "#/components/schemas/SelfUpdateSettings",
             "description": "Whether admins may apply a release from the console. This is the\ndatabase-backed toggle only — a server started with\n`--disable-self-update` refuses regardless of what this says, which\n`GET /settings/update` reports as the authoritative answer."
+          },
+          "session_lifetime_hours": {
+            "description": "How long a console session lasts after sign-in, in hours (1 to 2160,\ndefault 168). Applies to sessions issued after a change.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
           },
           "setup_complete": {
             "description": "Whether `temps setup` has been run at least once. The web onboarding\nwizard checks this field on load and skips itself when true.",
@@ -7271,6 +7299,7 @@
           "trusted_private_networks",
           "setup_complete",
           "require_mfa_for_admins",
+          "session_lifetime_hours",
           "on_demand_tls",
           "cluster_dns",
           "build_limits",
@@ -21990,6 +22019,10 @@
           },
           "client_secret": {
             "$ref": "#/components/schemas/SecretString"
+          },
+          "confirm_privileged_roles": {
+            "description": "Defaults true. When on, a sign-in never grants a privileged role by\nitself: a user whose claims resolve to one they do not already hold\ngets `default_role` (or `user`, if `default_role` is itself\nprivileged) and the request waits for an administrator to confirm it.",
+            "type": "boolean"
           },
           "default_role": {
             "type": "string"
@@ -61348,6 +61381,10 @@
             "description": "Always masked — the secret is never returned after creation.",
             "type": "string"
           },
+          "confirm_privileged_roles": {
+            "description": "When true, a privileged role resolved from a sign-in's claims waits\nfor an administrator's confirmation instead of being granted. Always\nfalse on the Cloud-managed provider, which only admits admins.",
+            "type": "boolean"
+          },
           "default_role": {
             "type": "string"
           },
@@ -61402,7 +61439,8 @@
           "role_claim",
           "default_role",
           "trust_idp_email",
-          "managed_by_cloud"
+          "managed_by_cloud",
+          "confirm_privileged_roles"
         ],
         "type": "object"
       },
@@ -76796,7 +76834,7 @@
             "type": "boolean"
           },
           "password_sign_in_blocked": {
-            "description": "True when this instance requires MFA for admins\n(`require_mfa_for_admins`) and the user is an admin: until they enroll\nagain they cannot sign in with a password, so they must sign in\nthrough SSO, or the setting must be turned off while they re-enroll.",
+            "description": "True when this instance requires MFA for admins\n(`require_mfa_for_admins`) and the user is an admin: until they enroll\nagain they cannot sign in with a password, so they must sign in\nthrough SSO (which has them enrol before it issues a session), or the\nsetting must be turned off while they re-enroll.",
             "type": "boolean"
           },
           "sessions_revoked": {
@@ -76829,6 +76867,37 @@
         "required": [
           "temporary_password",
           "must_change_password"
+        ],
+        "type": "object"
+      },
+      "ResetUserSsoLinkResponse": {
+        "description": "Returned when an administrator resets another user's single sign-on link.",
+        "properties": {
+          "identities_removed": {
+            "description": "How many identities were unlinked from the user.",
+            "example": 1,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "link_allowed_until": {
+            "description": "The user's next sign-in links an identity again if it completes\nbefore this instant. A user without a privileged role can also link\nafter it; one with a privileged role needs another reset.",
+            "example": "2026-01-15T11:30:00Z",
+            "format": "date-time",
+            "type": "string"
+          },
+          "sessions_revoked": {
+            "description": "How many of the user's sessions were signed out by the reset.",
+            "example": 2,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "identities_removed",
+          "sessions_revoked",
+          "link_allowed_until"
         ],
         "type": "object"
       },
@@ -86683,6 +86752,30 @@
         ],
         "type": "object"
       },
+      "SessionsRevokedResponse": {
+        "description": "What a revocation ended.",
+        "properties": {
+          "ingress_grants_revoked": {
+            "description": "App sign-ins (Temps-login ingress grants) ended with them.",
+            "example": 1,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sessions_revoked": {
+            "description": "Console sessions signed out.",
+            "example": 2,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sessions_revoked",
+          "ingress_grants_revoked"
+        ],
+        "type": "object"
+      },
       "SetAlternateSourcesRequest": {
         "description": "Opt a project in or out of accepting deployments from a source other than\nits configured `source_type`.\n\nUnlike `ChangeProjectSourceRequest` this leaves `source_type` alone, so a\nGit project keeps its repository, branch, webhook auto-deploy and\nrollback-rebuild behaviour and merely gains the ability to also be deployed\nfrom an uploaded source archive.",
         "properties": {
@@ -90127,6 +90220,165 @@
           "torn_bytes",
           "replayed_segments",
           "digested_segments"
+        ],
+        "type": "object"
+      },
+      "SsoLinkStatusResponse": {
+        "description": "The caller's single sign-on link.",
+        "properties": {
+          "identities": {
+            "description": "The identities linked to the account, one per provider at most.",
+            "items": {
+              "$ref": "#/components/schemas/SsoLinkedIdentity"
+            },
+            "type": "array"
+          },
+          "link_allowed_until": {
+            "description": "Set while the next sign-in may link an identity to the account.",
+            "example": "2026-01-15T11:30:00Z",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "link_requires_permission": {
+            "description": "True when the account holds a privileged role: signing in through a\nprovider links an identity to it only after `POST\n/users/me/sso-link/allow`, or an administrator's reset.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "identities",
+          "link_requires_permission"
+        ],
+        "type": "object"
+      },
+      "SsoLinkedIdentity": {
+        "description": "One identity the caller signs in with.",
+        "properties": {
+          "linked_at": {
+            "description": "When the identity was linked to the account.",
+            "example": "2026-01-15T10:30:00Z",
+            "format": "date-time",
+            "type": "string"
+          },
+          "provider_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "provider_name": {
+            "example": "Company directory",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider_id",
+          "provider_name",
+          "linked_at"
+        ],
+        "type": "object"
+      },
+      "SsoRoleElevationListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SsoRoleElevationResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "type": "object"
+      },
+      "SsoRoleElevationResolvedResponse": {
+        "description": "What confirming or dismissing a request did.",
+        "properties": {
+          "granted": {
+            "description": "True when the role was granted, false when the request was dismissed.",
+            "type": "boolean"
+          },
+          "requested_role": {
+            "example": "admin",
+            "type": "string"
+          },
+          "user_id": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "user_id",
+          "requested_role",
+          "granted"
+        ],
+        "type": "object"
+      },
+      "SsoRoleElevationResponse": {
+        "description": "One privileged role waiting for an administrator.",
+        "properties": {
+          "granted_role": {
+            "description": "The role the user holds until the request is confirmed.",
+            "example": "user",
+            "type": "string"
+          },
+          "provider_id": {
+            "description": "The provider whose sign-in asked for the role, most recently.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "provider_name": {
+            "type": "string"
+          },
+          "requested_at": {
+            "example": "2026-01-15T10:30:00Z",
+            "format": "date-time",
+            "type": "string"
+          },
+          "requested_role": {
+            "description": "The role the sign-in's claims resolved to.",
+            "example": "admin",
+            "type": "string"
+          },
+          "user_email": {
+            "type": "string"
+          },
+          "user_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "user_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "user_name",
+          "user_email",
+          "provider_id",
+          "provider_name",
+          "requested_role",
+          "granted_role",
+          "requested_at"
         ],
         "type": "object"
       },
@@ -99991,6 +100243,13 @@
               }
             ]
           },
+          "confirm_privileged_roles": {
+            "description": "See `CreateOidcProviderRequest::confirm_privileged_roles`.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "default_role": {
             "type": [
               "string",
@@ -102614,6 +102873,85 @@
           "avatar_url",
           "mfa_enabled",
           "role"
+        ],
+        "type": "object"
+      },
+      "UserSessionListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/UserSessionResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "type": "object"
+      },
+      "UserSessionResponse": {
+        "description": "One of the caller's sessions. The token is never returned.",
+        "properties": {
+          "created_at": {
+            "description": "When the session was issued; absent for sessions issued before this\nwas recorded.",
+            "example": "2026-01-15T10:30:00Z",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "current": {
+            "description": "True for the session making this request.",
+            "type": "boolean"
+          },
+          "expires_at": {
+            "example": "2026-01-22T10:30:00Z",
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "sso_provider_id": {
+            "description": "The single sign-on provider the session was opened through, if any.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sso_provider_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "expires_at",
+          "current"
         ],
         "type": "object"
       },
@@ -125977,6 +126315,40 @@
             "description": "Internal server error"
           }
         },
+        "tags": [
+          "Authentication"
+        ]
+      }
+    },
+    "/auth/mfa-enrollment": {
+      "post": {
+        "description": "Authenticated by the pending challenge cookie the SSO callback set, not by\na session: an administrator who must enrol has none yet. Returns the new\nsecret and recovery codes once; confirm with `POST /auth/verify-mfa`.",
+        "operationId": "start_sso_mfa_enrollment",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MfaSetupResponse"
+                }
+              }
+            },
+            "description": "Enrolment material, shown once"
+          },
+          "401": {
+            "description": "No live pending single sign-on challenge"
+          },
+          "403": {
+            "description": "The challenge was not opened by single sign-on"
+          },
+          "409": {
+            "description": "The user already has a second factor, or does not need one"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Start the second-factor enrolment a single sign-on is waiting for.",
         "tags": [
           "Authentication"
         ]
@@ -221154,6 +221526,287 @@
         ]
       }
     },
+    "/users/me/sessions": {
+      "get": {
+        "operationId": "list_own_sessions",
+        "parameters": [
+          {
+            "description": "Page number (1-indexed)",
+            "example": 1,
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Number of items per page (max 100)",
+            "example": 20,
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserSessionListResponse"
+                }
+              }
+            },
+            "description": "The caller's sessions"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Caller is not a signed-in user session"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "The caller's live sessions, newest first.",
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/me/sessions/revoke-others": {
+      "post": {
+        "operationId": "revoke_other_own_sessions",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionsRevokedResponse"
+                }
+              }
+            },
+            "description": "The other sessions were signed out"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Caller is not a signed-in user session"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Sign out every session of the caller's except the one making this\nrequest.",
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/me/sessions/{session_id}": {
+      "delete": {
+        "operationId": "revoke_own_session",
+        "parameters": [
+          {
+            "description": "Session ID",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionsRevokedResponse"
+                }
+              }
+            },
+            "description": "The session was signed out"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Caller is not a signed-in user session"
+          },
+          "404": {
+            "description": "No such session of the caller's"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Sign out one of the caller's sessions.",
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/me/sso-link": {
+      "get": {
+        "operationId": "get_own_sso_link",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SsoLinkStatusResponse"
+                }
+              }
+            },
+            "description": "The identities linked to the caller's account"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Caller is not a signed-in user session"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "The caller's own single sign-on link.",
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/me/sso-link/allow": {
+      "post": {
+        "description": "Signing in through a provider links an identity to an account that has the\nsame email, except when the account holds a privileged role: then the\naccount holder decides first, here, from a session they are already signed\nin to. The decision stays open for an hour and is spent by the first link.\nIt removes nothing and ends no session.",
+        "operationId": "allow_own_sso_link",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AllowSsoLinkResponse"
+                }
+              }
+            },
+            "description": "The next sign-in may link an identity"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Caller is not a signed-in user session"
+          },
+          "428": {
+            "description": "Recent identity verification (step-up) required"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Allow the caller's next single sign-on to link an identity to their\naccount.",
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/sso-role-elevations": {
+      "get": {
+        "operationId": "list_sso_role_elevations",
+        "parameters": [
+          {
+            "description": "Page number (1-indexed)",
+            "example": 1,
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Number of items per page (max 100)",
+            "example": 20,
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SsoRoleElevationListResponse"
+                }
+              }
+            },
+            "description": "Open requests"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "users:manage required"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Privileged roles single sign-on asked for and is waiting to have\nconfirmed, newest first.",
+        "tags": [
+          "Users"
+        ]
+      }
+    },
     "/users/{user_id}": {
       "delete": {
         "operationId": "delete_user",
@@ -221589,6 +222242,220 @@
             "bearer_auth": []
           }
         ],
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/{user_id}/sessions": {
+      "delete": {
+        "operationId": "revoke_user_sessions",
+        "parameters": [
+          {
+            "description": "User ID",
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionsRevokedResponse"
+                }
+              }
+            },
+            "description": "The user's sessions were signed out"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "users:manage required, or attempted on yourself"
+          },
+          "404": {
+            "description": "User not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Sign out every session of another user (admin only). Their password,\nsecond factor, roles and API keys are left alone.",
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/{user_id}/sso-link": {
+      "delete": {
+        "description": "For a user whose identity at the provider was replaced: the identities\nlinked to their account are removed, every session they have is revoked,\nand their next sign-in links an identity again. Their password, second\nfactor, roles and API keys are left alone.\n\nGated exactly like `DELETE /users/{user_id}/mfa`: `users:manage`, not on\nyourself, and a recent step-up for an MFA-enrolled administrator.",
+        "operationId": "reset_user_sso_link",
+        "parameters": [
+          {
+            "description": "User ID",
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResetUserSsoLinkResponse"
+                }
+              }
+            },
+            "description": "Identities unlinked and the user's sessions revoked"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "users:manage required, or attempted to reset your own link"
+          },
+          "404": {
+            "description": "User not found"
+          },
+          "409": {
+            "description": "User is deleted"
+          },
+          "428": {
+            "description": "Recent identity verification (step-up) required"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Reset another user's single sign-on link (admin only).",
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/{user_id}/sso-role-elevation": {
+      "delete": {
+        "operationId": "dismiss_sso_role_elevation",
+        "parameters": [
+          {
+            "description": "User ID",
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SsoRoleElevationResolvedResponse"
+                }
+              }
+            },
+            "description": "The request was dismissed"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "users:manage required, or attempted on yourself"
+          },
+          "404": {
+            "description": "User not found, or no request is waiting for them"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Dismiss the privileged role a user's single sign-on asked for (admin\nonly). The user keeps their current role; a later sign-in whose claims\nstill ask for the role opens a new request.",
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/{user_id}/sso-role-elevation/confirm": {
+      "post": {
+        "description": "Gated like `POST /users/{user_id}/roles`: `users:manage`, not on yourself,\nand a recent step-up for an MFA-enrolled administrator.",
+        "operationId": "confirm_sso_role_elevation",
+        "parameters": [
+          {
+            "description": "User ID",
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SsoRoleElevationResolvedResponse"
+                }
+              }
+            },
+            "description": "The role was granted"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "users:manage required, or attempted on yourself"
+          },
+          "404": {
+            "description": "User not found, or no request is waiting for them"
+          },
+          "409": {
+            "description": "User is deleted"
+          },
+          "428": {
+            "description": "Recent identity verification (step-up) required"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Grant the privileged role a user's single sign-on asked for (admin only).",
         "tags": [
           "Users"
         ]

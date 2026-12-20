@@ -338,6 +338,8 @@ Create oidc provider
 | `--role-claim <value>` | Body field role_claim | - | No |
 | `--scopes <value>` | Body field scopes | - | No |
 | `--template <value>` | Body field template | - | No |
+| `--confirm-privileged-roles` | Hold a privileged role from the provider's claims for an administrator to confirm (defaults true) | - | No |
+| `--no-confirm-privileged-roles` | Set confirm_privileged_roles to false | - | No |
 | `--trust-idp-email` | Defaults false | - | No |
 | `--no-trust-idp-email` | Set trust_idp_email to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -395,6 +397,8 @@ Update oidc provider
 | `--role-claim <value>` | Body field role_claim | - | No |
 | `--scopes <value>` | Body field scopes | - | No |
 | `--template <value>` | Body field template | - | No |
+| `--confirm-privileged-roles` | Body field confirm_privileged_roles | - | No |
+| `--no-confirm-privileged-roles` | Set confirm_privileged_roles to false | - | No |
 | `--trust-idp-email` | Body field trust_idp_email | - | No |
 | `--no-trust-idp-email` | Set trust_idp_email to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |

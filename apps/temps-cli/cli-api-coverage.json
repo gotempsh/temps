@@ -125,6 +125,7 @@
       "entries": [
         "GET /auth/email-status",
         "GET /auth/oidc/providers",
+        "POST /auth/mfa-enrollment",
         "POST /auth/password-change-required",
         "POST /auth/password-reset/request",
         "POST /auth/password-reset/verify",
@@ -213,6 +214,16 @@
       "reason": "`create_only` on the private-ingress consent is for the console's welcome step, which shows a plan made from the consent it read and must not replace one given meanwhile. `temps ingress private` gives the consent the operator types, replacing the current one by design.",
       "entries": [
         "PUT /settings/private-ingress body.create_only"
+      ]
+    },
+    {
+      "reason": "A signed-in person's own console sessions and single sign-on link (list and sign out their sessions, see their linked identities, allow the next sign-in to link): each answers only to the browser session it is called from and refuses an API key, which is what the CLI holds. Administrators sign a user out and reset their link with `temps users sessions revoke` and `temps users sso-link reset`.",
+      "entries": [
+        "DELETE /users/me/sessions/{session_id}",
+        "GET /users/me/sessions",
+        "GET /users/me/sso-link",
+        "POST /users/me/sessions/revoke-others",
+        "POST /users/me/sso-link/allow"
       ]
     }
   ]

@@ -9,7 +9,12 @@
 import type { Command } from 'commander'
 import {
   changePasswordSelf,
+  confirmSsoRoleElevation,
   disableMfa,
+  dismissSsoRoleElevation,
+  listSsoRoleElevations,
+  resetUserSsoLink,
+  revokeUserSessions,
   setupMfa,
   updateSelf,
   updateUser,
@@ -74,5 +79,38 @@ export function registerUsersEndpoints(program: Command): void {
       name: { kind: 'string', help: "Deprecated: the old name of 'username', still accepted" },
       username: { kind: 'string', help: "The new username, as in 'CreateUserRequest'" },
     },
+  })
+
+  endpoint(group, revokeUserSessions, {
+    name: "sessions revoke",
+    description: "Sign a user out everywhere: end every console session they have (admin only; their password, second factor, roles and API keys are kept)",
+    path: { user_id: 'int' },
+    confirm: "This signs the user out of every session.",
+  })
+
+  endpoint(group, resetUserSsoLink, {
+    name: "sso-link reset",
+    description: "Unlink the identities a user signs in with through single sign-on and end their sessions, so their next sign-in links an identity again (admin only)",
+    path: { user_id: 'int' },
+    confirm: "This unlinks the user's single sign-on identities and signs them out.",
+  })
+
+  endpoint(group, listSsoRoleElevations, {
+    name: "role-requests list",
+    description: "List privileged roles single sign-on asked for and is holding for an administrator to confirm",
+    query: { page: 'int', page_size: 'int' },
+  })
+
+  endpoint(group, confirmSsoRoleElevation, {
+    name: "role-requests confirm",
+    description: "Grant the privileged role a user's single sign-on asked for",
+    path: { user_id: 'int' },
+    confirm: "This grants the requested privileged role.",
+  })
+
+  endpoint(group, dismissSsoRoleElevation, {
+    name: "role-requests dismiss",
+    description: "Dismiss a user's pending role request; they keep the role they hold",
+    path: { user_id: 'int' },
   })
 }

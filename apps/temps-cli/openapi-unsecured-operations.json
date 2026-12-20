@@ -107,6 +107,7 @@
   "POST /auth/cli/device/poll",
   "POST /auth/cli/device/start",
   "POST /auth/login",
+  "POST /auth/mfa-enrollment",
   "POST /auth/password-change-required",
   "POST /auth/password-reset/request",
   "POST /auth/password-reset/verify",
