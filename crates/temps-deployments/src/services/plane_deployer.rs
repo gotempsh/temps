@@ -685,10 +685,10 @@ pub fn deployment_workload_spec(
         if !request.secrets.is_empty() {
             return Err(DeployerError::DeploymentFailed(format!(
                 "Container {} has {} secret file(s), which the microVM runtime cannot mount at \
-                 /run/secrets yet. Declared secrets and, when the environment's credential \
-                 delivery is file, its credentials become such files. Set this environment's \
-                 workload_isolation back to process, or its credential delivery to env, to \
-                 deploy it",
+                 /run/secrets yet. Set this environment's workload_isolation back to process to \
+                 deploy it. When the files are only the credentials that file credential \
+                 delivery moved (no declared secrets), setting its credential delivery back to \
+                 env also works; declared secrets always need process isolation",
                 request.container_name,
                 request.secrets.len()
             )));
@@ -1642,6 +1642,12 @@ mod tests {
         assert!(
             !message.contains("DATABASE_PASSWORD"),
             "never names a secret"
+        );
+        // Switching credential delivery back to env removes only the moved
+        // credentials, so it is never offered as the cure for declared ones.
+        assert!(
+            message.contains("declared secrets always need process isolation"),
+            "{message}"
         );
 
         let mut with_socket = plain;
