@@ -235,9 +235,12 @@ mod tests {
 
     use super::*;
 
+    /// One recorded entry: operation, user, user agent, serialized body.
+    type AuditEntry = (String, Option<i32>, String, String);
+
     #[derive(Default)]
     struct RecordingAudit {
-        entries: Mutex<Vec<(String, Option<i32>, String, String)>>,
+        entries: Mutex<Vec<AuditEntry>>,
         fail: bool,
     }
 
