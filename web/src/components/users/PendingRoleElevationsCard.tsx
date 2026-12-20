@@ -17,6 +17,7 @@ import {
 } from '@/components/ui/card'
 import { ResponsivePagination } from '@/components/ui/responsive-pagination'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
+import { useClampedPage } from '@/hooks/useClampedPage'
 import { problemDetail } from '@/lib/api-problem'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2, ShieldAlert } from 'lucide-react'
@@ -28,7 +29,8 @@ const PAGE_SIZE = 20
 
 /**
  * Role changes single sign-on asked for and Temps held back, because the
- * provider confirms privileged roles. Shown only while there are some.
+ * provider confirms privileged roles. Shown while there are some, and when
+ * they cannot be read, so a failed read never looks like an empty list.
  */
 export function PendingRoleElevationsCard({ enabled }: { enabled: boolean }) {
   const queryClient = useQueryClient()
@@ -43,6 +45,7 @@ export function PendingRoleElevationsCard({ enabled }: { enabled: boolean }) {
     // Only an instance admin may read the requests.
     enabled,
   })
+  useClampedPage(page, setPage, query.data?.total, PAGE_SIZE)
 
   const refresh = () => {
     void queryClient.invalidateQueries({
@@ -86,6 +89,37 @@ export function PendingRoleElevationsCard({ enabled }: { enabled: boolean }) {
     },
   })
 
+  if (enabled && query.isError) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <ShieldAlert className="h-4 w-4" />
+            Role requests from single sign-on
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-sm text-destructive">
+            {problemDetail(
+              query.error,
+              'Could not load the role requests waiting for confirmation.'
+            )}
+          </p>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={query.isFetching}
+            onClick={() => void query.refetch()}
+          >
+            {query.isFetching && (
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+            )}
+            Retry
+          </Button>
+        </CardContent>
+      </Card>
+    )
+  }
   const data = query.data
   if (!enabled || !data || data.total === 0) return null
   const totalPages = Math.max(1, Math.ceil(data.total / PAGE_SIZE))

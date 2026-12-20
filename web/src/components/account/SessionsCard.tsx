@@ -24,6 +24,7 @@ import {
 } from '@/components/ui/card'
 import { ResponsivePagination } from '@/components/ui/responsive-pagination'
 import { Skeleton } from '@/components/ui/skeleton'
+import { useClampedPage } from '@/hooks/useClampedPage'
 import { problemDetail } from '@/lib/api-problem'
 import { sessionIssued, sessionOrigin } from './session-text'
 
@@ -42,6 +43,7 @@ export function SessionsCard() {
   )
   const query = { page, page_size: PAGE_SIZE }
   const sessions = useQuery(listOwnSessionsOptions({ query }))
+  useClampedPage(page, setPage, sessions.data?.total, PAGE_SIZE)
   const refresh = () =>
     queryClient.invalidateQueries({ queryKey: listOwnSessionsQueryKey() })
 

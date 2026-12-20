@@ -175,4 +175,17 @@ describe('buildPlatformSettingsUpdateBody', () => {
         .error_ingest
     ).toEqual(errorIngest)
   })
+
+  test('sends the session lifetime from the save that edits it', () => {
+    const stored = { session_lifetime_hours: 168 } as PlatformSettings
+    expect(
+      buildPlatformSettingsUpdateBody(stored, {}).session_lifetime_hours
+    ).toBeUndefined()
+    expect(
+      buildPlatformSettingsUpdateBody(
+        { ...stored, session_lifetime_hours: 12 },
+        { session_lifetime_hours: 12 }
+      ).session_lifetime_hours
+    ).toBe(12)
+  })
 })

@@ -46,6 +46,8 @@ export const OIDC_ERROR_MESSAGES: Record<string, string> = {
     'This issuer is already used by the Temps Cloud-managed sign-in provider. Use "Continue with Temps Cloud" to sign in, or remove the Cloud link before adding a custom provider with this issuer.',
   provider_revoked:
     'This SSO provider was disabled or removed while you were signing in. Start sign-in again, or use another way to sign in.',
+  link_reset:
+    'Your SSO link was reset while you were signing in. Sign in with SSO again.',
   identity_mismatch:
     'This Temps account is linked to a different identity at your provider. Ask an administrator to reset your SSO link under Users, then sign in again.',
   link_not_allowed:

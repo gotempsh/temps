@@ -481,6 +481,9 @@ export function buildPlatformSettingsUpdateBody(
       // Sent only by the save that edits it: the server keeps an omitted
       // block, so another page's save never rewrites the spool caps.
       error_ingest: changed.error_ingest,
+      // Sent only by the Security page's save, which edits it; the server
+      // keeps an omitted value, so another page never rewrites the lifetime.
+      session_lifetime_hours: changed.session_lifetime_hours,
     }
   return body
 }
