@@ -148,13 +148,143 @@ where
     }
 }
 
+/// Runs a phase that checks `stop` between its batches. On interrupt it sets
+/// `stop` and waits for the phase, so the batch under way commits or rolls
+/// back and nothing is left running when the command reports the stop.
+/// Returns the phase's result and whether it was interrupted.
+async fn finish_batch_on_interrupt<P, I, T>(
+    stop: &std::sync::atomic::AtomicBool,
+    phase: P,
+    interrupt: I,
+) -> (T, bool)
+where
+    P: Future<Output = T>,
+    I: Future,
+{
+    tokio::pin!(phase);
+    tokio::select! {
+        result = &mut phase => (result, false),
+        _ = interrupt => {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            (phase.await, true)
+        }
+    }
+}
+
+/// What `temps migrate` prints when Ctrl+C stops a batched backfill. Nothing
+/// in JSON mode, whose stdout carries only NDJSON events; the command's error
+/// reports the stop.
+fn backfill_interrupt_notice(use_json: bool, backfill: &str) -> Option<String> {
+    (!use_json).then(|| format!("Interrupted — finishing the {backfill} batch under way…"))
+}
+
+/// The error for a batched backfill stopped by Ctrl+C, once its batch under
+/// way has returned: what it had copied (`Ok(Some(..))`), no rows
+/// (`Ok(None)`; it may still have committed a step with nothing to copy), or
+/// the batch's error. A
+/// batch that returned an error may still have committed (a failed `COMMIT`
+/// reply), and after a lost connection the server may still be running it
+/// until its statement timeout, so it says both are unknown; a rerun is safe
+/// either way, since a batch skips what is already there.
+fn interrupted_backfill_error<E: std::fmt::Display>(
+    backfill: &str,
+    result: Result<Option<String>, E>,
+) -> anyhow::Error {
+    match result {
+        Ok(None) => anyhow::anyhow!(
+            "{backfill} was interrupted before it copied any rows, and its batch under way \
+             has returned, so nothing is left running. Re-run `temps migrate`, or start \
+             `temps serve`, to resume it."
+        ),
+        Ok(Some(progress)) => anyhow::anyhow!(
+            "{backfill} was interrupted after its batch under way committed, so no statement \
+             is left running ({progress}). Re-run `temps migrate`, or start `temps serve`, to \
+             resume it."
+        ),
+        Err(error) => anyhow::anyhow!(
+            "{backfill} was interrupted and its batch under way returned an error: {error}. \
+             Whether that batch committed is unknown, and if the connection was lost \
+             PostgreSQL may still be running it until its 60-second statement timeout. \
+             Re-running is safe, since a batch skips what is already there: re-run \
+             `temps migrate`, or start `temps serve`, to resume it."
+        ),
+    }
+}
+
+/// What an interrupted access data model backfill had done, for its error:
+/// `None` when it wrote nothing.
+fn access_backfill_progress(
+    summary: &temps_schema::AccessDataModelBackfillSummary,
+) -> Option<String> {
+    let mut done = Vec::new();
+    if summary.foundation.batches > 0 {
+        done.push(format!("{} rows copied", summary.foundation.rows));
+    }
+    if let Some(consumers) = summary.consumers.filter(|consumers| consumers.batches > 0) {
+        done.push(format!(
+            "{} sessions and {} grants linked to their consumers",
+            consumers.sessions, consumers.grants
+        ));
+    }
+    (!done.is_empty()).then(|| format!("{} so far", done.join(", ")))
+}
+
+/// Logs, and outside JSON mode prints, what the access data model backfill
+/// did, if anything.
+fn report_access_backfill(summary: &temps_schema::AccessDataModelBackfillSummary, use_json: bool) {
+    let foundation = summary.foundation;
+    if foundation.batches > 0 {
+        info!(
+            batches = foundation.batches,
+            rows = foundation.rows,
+            "Copied existing access consumers, revisions and vault members into the access data model"
+        );
+        if !use_json {
+            println!(
+                "  {} Copied {} existing access records into the access data model",
+                "✓".green(),
+                foundation.rows
+            );
+        }
+    }
+    if let Some(consumers) = summary
+        .consumers
+        .filter(|consumers| consumers.sessions > 0 || consumers.grants > 0)
+    {
+        info!(
+            batches = consumers.batches,
+            sessions = consumers.sessions,
+            grants = consumers.grants,
+            "Filled the consumer reference of existing access sessions and grants"
+        );
+        if !use_json {
+            println!(
+                "  {} Linked {} access sessions and {} grants to their consumers",
+                "✓".green(),
+                consumers.sessions,
+                consumers.grants
+            );
+        }
+    }
+}
+
+/// What `temps migrate` prints when Ctrl+C cancels a maintenance phase or
+/// the migrations. Nothing in JSON mode, whose stdout carries only NDJSON
+/// events; the command's error reports the stop.
+fn maintenance_interrupt_notice(use_json: bool, phase: &str) -> Option<String> {
+    (!use_json).then(|| format!("Interrupted — cancelling {phase}…"))
+}
+
 async fn interrupted_maintenance_error(
     database_url: &str,
     backend_pid: i32,
     phase: &str,
+    use_json: bool,
 ) -> anyhow::Error {
-    println!();
-    println!("{}", format!("Interrupted — cancelling {phase}…").yellow());
+    if let Some(notice) = maintenance_interrupt_notice(use_json, phase) {
+        println!();
+        println!("{}", notice.yellow());
+    }
     match temps_database::cancel_migration_backend(database_url, backend_pid).await {
         Ok(()) => anyhow::anyhow!(
             "{phase} was interrupted and PostgreSQL confirmed the statement on backend \
@@ -176,6 +306,28 @@ enum MaintenanceOutcome {
     /// An index build failed and was left to `temps serve`, which retries it
     /// in the background from startup.
     IndexesDeferred,
+    /// A batched backfill failed and was left to `temps serve`, which
+    /// resumes it from startup. Its warning has been printed.
+    BackfillDeferred,
+}
+
+/// `maintenance_backfill_deferred` NDJSON line for `--progress-format=json`:
+/// a batched backfill failed and was left to `temps serve`.
+#[derive(serde::Serialize)]
+struct BackfillDeferredLine {
+    event: &'static str,
+    phase: &'static str,
+    error: String,
+}
+
+impl BackfillDeferredLine {
+    fn new(phase: &'static str, error: &impl std::fmt::Display) -> Self {
+        Self {
+            event: "maintenance_backfill_deferred",
+            phase,
+            error: error.to_string(),
+        }
+    }
 }
 
 /// `maintenance_indexes_deferred` NDJSON line for `--progress-format=json`.
@@ -281,6 +433,7 @@ async fn run_post_migration_maintenance(
                 database_url,
                 current_pid(),
                 "post-migration index creation",
+                use_json,
             )
             .await)
         }
@@ -309,6 +462,7 @@ async fn run_post_migration_maintenance(
                 database_url,
                 current_pid(),
                 "post-migration backfill",
+                use_json,
             )
             .await)
         }
@@ -340,8 +494,17 @@ async fn run_post_migration_maintenance(
             }
         }
         MaintenanceRace::Completed(Err(error)) => {
+            outcome = MaintenanceOutcome::BackfillDeferred;
             info!("Vault audit attribution skipped/failed (the server resumes it at startup): {error}");
-            if !use_json {
+            if use_json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&BackfillDeferredLine::new(
+                        "vault audit attribution",
+                        &error
+                    ))?
+                );
+            } else {
                 println!(
                     "  {} {}",
                     "!".yellow(),
@@ -355,8 +518,67 @@ async fn run_post_migration_maintenance(
                 database_url,
                 current_pid(),
                 "vault audit attribution",
+                use_json,
             )
             .await)
+        }
+    }
+
+    // The access data that predates the access data model foundation, copied
+    // into its tables in committed batches, then the consumer reference of
+    // older sessions and grants filled, then ADR-131 phase 2's references
+    // validated; each step starts only once the one before is complete, and
+    // an interrupted run resumes at startup. The backfill owns its batches,
+    // so Ctrl+C lets the batch under way finish rather than cancelling a
+    // backend that may belong to an earlier phase.
+    const ACCESS_BACKFILL: &str = "access data model backfill";
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let stopping = || stop.load(std::sync::atomic::Ordering::SeqCst);
+    let (result, interrupted) = finish_batch_on_interrupt(
+        &stop,
+        temps_schema::run_access_data_model_backfill_until(db, &stopping),
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+            if let Some(notice) = backfill_interrupt_notice(use_json, ACCESS_BACKFILL) {
+                println!();
+                println!("{}", notice.yellow());
+            }
+        },
+    )
+    .await;
+    match (result, interrupted) {
+        // It finished before the interrupt reached it: nothing is left.
+        (Ok(summary), _) if !interrupted || summary.references_validated => {
+            report_access_backfill(&summary, use_json);
+            if !summary.references_validated {
+                // Only when a new copy began between its steps (a downgrade
+                // and upgrade meanwhile): the server finishes it.
+                outcome = MaintenanceOutcome::BackfillDeferred;
+                info!("Access data model backfill left to the server: its copy started again meanwhile");
+            }
+        }
+        (Err(error), false) => {
+            outcome = MaintenanceOutcome::BackfillDeferred;
+            info!("Access data model backfill skipped/failed (the server resumes it at startup): {error}");
+            if use_json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&BackfillDeferredLine::new(ACCESS_BACKFILL, &error))?
+                );
+            } else {
+                println!(
+                    "  {} {}",
+                    "!".yellow(),
+                    format!("Access data model backfill skipped: {error} (the server resumes it at startup)")
+                        .yellow()
+                );
+            }
+        }
+        (result, _) => {
+            return Err(interrupted_backfill_error(
+                ACCESS_BACKFILL,
+                result.map(|summary| access_backfill_progress(&summary)),
+            ))
         }
     }
 
@@ -478,7 +700,7 @@ impl MigrateCommand {
                         }
                         _ = tokio::signal::ctrl_c() => {
                             return Err(interrupted_maintenance_error(
-                                &database_url, backend_pid, "legacy vault-link backfill",
+                                &database_url, backend_pid, "legacy vault-link backfill", use_json,
                             ).await);
                         }
                     }
@@ -615,9 +837,7 @@ impl MigrateCommand {
                     }
                     _ = tokio::signal::ctrl_c() => {
                         return Err(interrupted_maintenance_error(
-                            &database_url,
-                            backend_pid,
-                            "migration execution",
+                            &database_url, backend_pid, "migration execution", use_json,
                         ).await);
                     }
                 }
@@ -628,9 +848,7 @@ impl MigrateCommand {
                     }
                     _ = tokio::signal::ctrl_c() => {
                         return Err(interrupted_maintenance_error(
-                            &database_url,
-                            backend_pid,
-                            "migration execution",
+                            &database_url, backend_pid, "migration execution", use_json,
                         ).await);
                     }
                 }
@@ -1278,6 +1496,50 @@ mod tests {
         test.cleanup().await;
     }
 
+    /// A batched backfill that fails is left to the server, and the command
+    /// does not then report the maintenance as complete.
+    #[tokio::test]
+    async fn a_backfill_that_fails_is_deferred_not_reported_complete() {
+        use sea_orm::{ConnectionTrait, TransactionTrait};
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping deferred backfill outcome: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        // Another session holds the copy's cursor, so its first batch gives
+        // up at its lock timeout.
+        let holder_db = sea_orm::Database::connect(test.database_url.as_str())
+            .await
+            .unwrap();
+        let holder = holder_db.begin().await.unwrap();
+        holder
+            .execute_unprepared(
+                "INSERT INTO access_foundation_backfill(phase) VALUES ('consumers') \
+                 ON CONFLICT DO NOTHING; \
+                 LOCK TABLE access_foundation_backfill IN ACCESS EXCLUSIVE MODE",
+            )
+            .await
+            .unwrap();
+        let outcome = super::run_post_migration_maintenance(&db, &test.database_url, 0, true)
+            .await
+            .expect("a backfill that cannot run must not fail the migrate");
+        assert_eq!(outcome, super::MaintenanceOutcome::BackfillDeferred);
+
+        holder.rollback().await.unwrap();
+        holder_db.close().await.unwrap();
+        let outcome = super::run_post_migration_maintenance(&db, &test.database_url, 0, true)
+            .await
+            .unwrap();
+        assert_eq!(outcome, super::MaintenanceOutcome::Complete);
+        test.cleanup().await;
+    }
+
     #[tokio::test]
     async fn migrate_command_resumes_links_with_no_pending_schema_and_dry_run_does_not_write() {
         use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
@@ -1422,6 +1684,153 @@ mod tests {
         assert_eq!(finished["table"], "events");
         assert_eq!(finished["per_chunk"], true);
         assert_eq!(finished["elapsed_ms"], 2_000);
+    }
+
+    /// Ctrl+C during a batched backfill lets the batch under way finish and
+    /// starts no other, instead of dropping it mid-transaction.
+    #[tokio::test]
+    async fn an_interrupt_lets_the_batch_under_way_finish() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+        let stop = AtomicBool::new(false);
+        let started = AtomicU32::new(0);
+        let finished = AtomicU32::new(0);
+        let (in_batch_tx, in_batch_rx) = tokio::sync::oneshot::channel::<()>();
+        let phase = async {
+            let mut in_batch = Some(in_batch_tx);
+            while !stop.load(Ordering::SeqCst) {
+                started.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = in_batch.take() {
+                    let _ = tx.send(());
+                }
+                // The batch lasts until the interrupt has asked for the stop,
+                // so the check below is the first to see it.
+                while !stop.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+                finished.fetch_add(1, Ordering::SeqCst);
+            }
+            finished.load(Ordering::SeqCst)
+        };
+        let interrupt = async {
+            let _ = in_batch_rx.await;
+        };
+
+        let (batches, interrupted) =
+            super::finish_batch_on_interrupt(&stop, phase, interrupt).await;
+
+        assert!(interrupted);
+        assert_eq!(batches, 1, "the batch under way finished");
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "no batch started after the interrupt"
+        );
+        assert_eq!(finished.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_batched_phase_that_ends_first_is_not_interrupted() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (result, interrupted) = super::finish_batch_on_interrupt(
+            &stop,
+            std::future::ready(7),
+            std::future::pending::<()>(),
+        )
+        .await;
+        assert_eq!((result, interrupted), (7, false));
+        assert!(!stop.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_maintenance_interrupt_notice_stays_out_of_json_output() {
+        assert_eq!(
+            super::maintenance_interrupt_notice(true, "vault audit attribution"),
+            None
+        );
+        assert_eq!(
+            super::maintenance_interrupt_notice(false, "vault audit attribution").as_deref(),
+            Some("Interrupted — cancelling vault audit attribution…")
+        );
+    }
+
+    #[test]
+    fn the_backfill_interrupt_notice_stays_out_of_json_output() {
+        assert_eq!(super::backfill_interrupt_notice(true, "a backfill"), None);
+        assert!(super::backfill_interrupt_notice(false, "a backfill")
+            .is_some_and(|notice| notice.contains("a backfill batch under way")));
+    }
+
+    #[test]
+    fn an_interrupted_batch_that_failed_is_not_reported_as_rolled_back() {
+        let failed = super::interrupted_backfill_error::<&str>(
+            "access data model backfill",
+            Err("connection reset during COMMIT"),
+        )
+        .to_string();
+        assert!(!failed.contains("rolled back"), "{failed}");
+        assert!(
+            failed.contains("Whether that batch committed is unknown"),
+            "{failed}"
+        );
+        assert!(!failed.contains("no statement is left running"), "{failed}");
+        assert!(
+            failed.contains("connection reset during COMMIT"),
+            "{failed}"
+        );
+
+        let committed = super::interrupted_backfill_error::<&str>(
+            "access data model backfill",
+            Ok(Some("12 rows copied so far".to_string())),
+        )
+        .to_string();
+        assert!(committed.contains("(12 rows copied so far)"), "{committed}");
+        assert!(committed.starts_with("access data model backfill was interrupted"));
+
+        let before_any =
+            super::interrupted_backfill_error::<&str>("access data model backfill", Ok(None))
+                .to_string();
+        assert!(!before_any.contains("committed"), "{before_any}");
+        assert!(!before_any.contains("started"), "{before_any}");
+        assert!(
+            before_any.contains("before it copied any rows"),
+            "{before_any}"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_access_backfill_reports_each_step_it_reached() {
+        let mut summary = temps_schema::AccessDataModelBackfillSummary::default();
+        assert_eq!(super::access_backfill_progress(&summary), None);
+        summary.foundation.batches = 2;
+        summary.foundation.rows = 12;
+        assert_eq!(
+            super::access_backfill_progress(&summary).as_deref(),
+            Some("12 rows copied so far")
+        );
+        summary.consumers = Some(temps_schema::AccessConsumerBackfillSummary {
+            batches: 1,
+            sessions: 3,
+            grants: 4,
+            stopped: true,
+            foundation_pending: false,
+        });
+        assert_eq!(
+            super::access_backfill_progress(&summary).as_deref(),
+            Some("12 rows copied, 3 sessions and 4 grants linked to their consumers so far")
+        );
+    }
+
+    #[test]
+    fn a_deferred_backfill_has_its_own_json_event() {
+        let line = serde_json::to_value(super::BackfillDeferredLine::new(
+            "access data model backfill",
+            &"lock timeout",
+        ))
+        .unwrap();
+        assert_eq!(line["event"], "maintenance_backfill_deferred");
+        assert_eq!(line["phase"], "access data model backfill");
+        assert_eq!(line["error"], "lock timeout");
     }
 
     #[tokio::test]

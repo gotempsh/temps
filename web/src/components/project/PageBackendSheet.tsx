@@ -88,6 +88,35 @@ export function PageBackendSheet({
   )
 }
 
+/**
+ * Why no backend request was found, or why those found are partial, with a
+ * link to the page that fixes it.
+ */
+function SetupNote({
+  data,
+  projectSlug,
+}: {
+  data: PageBackendResponse
+  projectSlug: string
+}) {
+  const setupPath = data.setup_path ?? 'traces'
+  return (
+    <Alert>
+      <AlertDescription>
+        {data.reason}{' '}
+        <Link
+          className="underline"
+          to={`/projects/${projectSlug}/${setupPath}`}
+        >
+          {setupPath.startsWith('settings')
+            ? 'Telemetry settings'
+            : 'See traces'}
+        </Link>
+      </AlertDescription>
+    </Alert>
+  )
+}
+
 /** The figures and slowest requests of a loaded page backend report. */
 export function PageBackendContent({
   data,
@@ -108,19 +137,10 @@ export function PageBackendContent({
         <Stat label="Backend p75" value={formatMs(data.p75_ms)} />
       </div>
       {!data.configured ? (
-        <Alert>
-          <AlertDescription>
-            {data.reason}{' '}
-            <Link
-              className="underline"
-              to={`/projects/${projectSlug}/${data.setup_path ?? 'traces'}`}
-            >
-              See traces
-            </Link>
-          </AlertDescription>
-        </Alert>
+        <SetupNote data={data} projectSlug={projectSlug} />
       ) : (
         <>
+          {data.reason && <SetupNote data={data} projectSlug={projectSlug} />}
           <p className="text-sm text-muted-foreground">
             {data.requests.toLocaleString()} backend request
             {data.requests === 1 ? '' : 's'} for this path

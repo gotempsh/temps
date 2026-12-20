@@ -817,4 +817,91 @@ mod tests {
         assert!(email.first_opened_at.is_some());
         assert!(email.first_clicked_at.is_some());
     }
+
+    /// The tracking data of an email in a project hidden from the caller
+    /// (who opened it, from which IP, which links were clicked) answers the
+    /// same 404 as an email that does not exist. An email in a project the
+    /// caller can see stays readable.
+    #[tokio::test]
+    async fn a_user_cannot_read_the_tracking_of_an_email_in_a_project_hidden_from_them() {
+        use crate::handlers::emails::tests::{create_test_project, with_access, HidesProject};
+
+        let Some((db, admin_state)) = setup_test_env().await else {
+            return;
+        };
+        let hidden_project = create_test_project(&db.db).await;
+        let visible_project = create_test_project(&db.db).await;
+        let mut ids = Vec::new();
+        for project_id in [hidden_project, visible_project] {
+            let email_id = create_test_email(&db.db, true, true).await;
+            emails::ActiveModel {
+                id: Set(email_id),
+                project_id: Set(Some(project_id)),
+                ..Default::default()
+            }
+            .update(db.db.as_ref())
+            .await
+            .unwrap();
+            create_test_links(&db.db, email_id).await;
+            admin_state
+                .tracking_service
+                .record_open(email_id, Some("192.0.2.7".to_string()), None)
+                .await
+                .unwrap();
+            ids.push(email_id);
+        }
+        let state = with_access(
+            &admin_state,
+            Arc::new(MockAuditLogger),
+            Some(Arc::new(HidesProject(hidden_project))),
+        );
+        let auth_middleware = middleware::from_fn(
+            |mut req: Request<Body>, next: axum::middleware::Next| async move {
+                req.extensions_mut()
+                    .insert(AuthContext::new_session(test_user(), Role::User));
+                req.extensions_mut().insert(test_request_metadata());
+                next.run(req).await
+            },
+        );
+        let app = routes().layer(auth_middleware).with_state(state);
+        let get = |uri: String| Request::builder().uri(uri).body(Body::empty()).unwrap();
+        // The problem body, minus when it was generated.
+        async fn problem_without_timestamp(response: axum::response::Response) -> String {
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let mut problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            problem.as_object_mut().unwrap().remove("timestamp");
+            problem.to_string()
+        }
+
+        for suffix in ["tracking", "tracking/events", "tracking/links"] {
+            let missing_id = Uuid::new_v4();
+            let missing = app
+                .clone()
+                .oneshot(get(format!("/emails/{missing_id}/{suffix}")))
+                .await
+                .unwrap();
+            assert_eq!(missing.status(), StatusCode::NOT_FOUND, "{suffix}");
+            let missing = problem_without_timestamp(missing).await;
+
+            let hidden = app
+                .clone()
+                .oneshot(get(format!("/emails/{}/{suffix}", ids[0])))
+                .await
+                .unwrap();
+            assert_eq!(hidden.status(), StatusCode::NOT_FOUND, "{suffix}");
+            let hidden = problem_without_timestamp(hidden).await;
+            assert_eq!(
+                hidden,
+                missing.replace(&missing_id.to_string(), &ids[0].to_string()),
+                "{suffix} must answer like a missing email"
+            );
+
+            let visible = app
+                .clone()
+                .oneshot(get(format!("/emails/{}/{suffix}", ids[1])))
+                .await
+                .unwrap();
+            assert_eq!(visible.status(), StatusCode::OK, "{suffix}");
+        }
+    }
 }

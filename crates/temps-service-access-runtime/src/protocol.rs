@@ -142,9 +142,79 @@ impl AuditShipper for HostAudit {
     }
 }
 
+/// Where a worker proxy's audit batches go. The sandbox provider is built
+/// before the service that stores the access log, so the provider holds this
+/// slot and the access log attaches itself once it exists. Until then, and on
+/// hosts without one (worker nodes), batches are summarised by [`HostAudit`].
+///
+/// The slot also exposes how many events the data plane itself could not
+/// queue for shipping, so the access log can record those gaps too.
+#[derive(Default)]
+pub struct AuditSlot {
+    sink: std::sync::OnceLock<std::sync::Arc<dyn AuditShipper>>,
+    upstream_dropped: std::sync::OnceLock<UpstreamDrops>,
+}
+
+/// Reads a running count of events lost before they reached the slot.
+pub type UpstreamDrops = std::sync::Arc<dyn Fn() -> u64 + Send + Sync>;
+
+impl AuditSlot {
+    /// Sends every later batch to `sink`. Only the first call takes effect;
+    /// returns whether this one did.
+    pub fn attach(&self, sink: std::sync::Arc<dyn AuditShipper>) -> bool {
+        self.sink.set(sink).is_ok()
+    }
+
+    /// Where [`Self::upstream_dropped`] reads from: the proxy that ships into
+    /// this slot, once it runs. Only the first call takes effect.
+    pub fn count_upstream_drops(&self, read: UpstreamDrops) -> bool {
+        self.upstream_dropped.set(read).is_ok()
+    }
+
+    /// Events the proxy shipping into this slot has lost since it started,
+    /// because its own audit queue was full: 0 before it runs.
+    pub fn upstream_dropped(&self) -> u64 {
+        self.upstream_dropped.get().map_or(0, |read| read())
+    }
+}
+
+#[async_trait::async_trait]
+impl AuditShipper for AuditSlot {
+    async fn ship(&self, events: &[AuditEvent]) -> Result<(), DataPlaneError> {
+        match self.sink.get() {
+            Some(sink) => sink.ship(events).await,
+            None => HostAudit.ship(events).await,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn an_audit_slot_forwards_to_the_first_attached_sink_only() {
+        struct Counting(std::sync::atomic::AtomicUsize);
+        #[async_trait::async_trait]
+        impl AuditShipper for Counting {
+            async fn ship(&self, events: &[AuditEvent]) -> Result<(), DataPlaneError> {
+                self.0
+                    .fetch_add(events.len(), std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let event = || AuditEvent::new("node:x", "proxy.inject", AuditOutcome::Success);
+        let slot = AuditSlot::default();
+        // Nothing attached yet: summarised, not lost to an error.
+        slot.ship(&[event()]).await.unwrap();
+        let first = std::sync::Arc::new(Counting(Default::default()));
+        let second = std::sync::Arc::new(Counting(Default::default()));
+        assert!(slot.attach(first.clone()));
+        assert!(!slot.attach(second.clone()));
+        slot.ship(&[event(), event()]).await.unwrap();
+        assert_eq!(first.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(second.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     fn delivery() -> SessionDelivery {
         SessionDelivery {
             github_git: false,
