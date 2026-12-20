@@ -83,6 +83,24 @@ pub struct CronMonitorRunList {
     pub page: u64,
     pub page_size: u64,
 }
+/// A monitor's configuration with its severity left at the default: what
+/// decides its schedule and health, for telling a severity-only change apart.
+fn without_severity(
+    config: Option<&MonitorConfig>,
+    monitor_id: i32,
+) -> Result<Option<serde_json::Value>, CronMonitorError> {
+    config
+        .map(|config| {
+            serde_json::to_value(MonitorConfig {
+                severity: MonitorSeverity::default(),
+                ..config.clone()
+            })
+            .map_err(|_| CronMonitorError::Invalid {
+                reason: format!("configuration of cron monitor {monitor_id} could not be encoded"),
+            })
+        })
+        .transpose()
+}
 fn pagination(page: u64, size: u64) -> Result<(i64, i64), CronMonitorError> {
     if page == 0 || !(1..=100).contains(&size) {
         return Err(CronMonitorError::Invalid {
@@ -298,16 +316,26 @@ impl CronMonitorService {
         // A PATCH changes the fields it names and keeps the rest.
         let config: Option<MonitorConfig> = match input.config {
             Some(patch) => {
-                let merged = patch.apply(stored)?;
+                let merged = patch.apply(stored.clone())?;
                 merged.validate(now)?;
                 Some(merged)
             }
-            None => stored,
+            None => stored.clone(),
         };
         if enabled && config.is_none() {
             return Err(CronMonitorError::Invalid { reason: "configure a schedule before resuming".into() });
         }
-        let reset = changed_config || (!old_enabled && enabled);
+        // Severity only chooses the failure alarm's severity, so changing it
+        // alone keeps the monitor's health: resetting a failing monitor would
+        // resolve its open alarm while the job still fails. Its open alarm is
+        // queued instead, and `sync_alarms` raises it as it does for an SDK
+        // check-in that changes the severity.
+        let health_config_changed = changed_config
+            && without_severity(stored.as_ref(), id)? != without_severity(config.as_ref(), id)?;
+        let severity_changed = changed_config
+            && MonitorSeverity::configured(&monitor.config)
+                != config.as_ref().map(|config| config.severity).unwrap_or_default();
+        let reset = health_config_changed || (!old_enabled && enabled);
         let next = if reset {
             config
                 .as_ref()
@@ -318,7 +346,7 @@ impl CronMonitorService {
         };
         let json = serde_json::to_value(&config)
             .map_err(|_| CronMonitorError::Invalid { reason: "configuration could not be encoded".into() })?;
-        tx.execute(sql("UPDATE cron_monitors SET enabled=$2,config=$3,managed_config=managed_config OR $4,next_expected_at=$5,status=CASE WHEN $6 THEN 'unknown' ELSE status END,consecutive_failures=CASE WHEN $6 THEN 0 ELSE consecutive_failures END,consecutive_successes=CASE WHEN $6 THEN 0 ELSE consecutive_successes END,alarm_pending=alarm_pending OR $6 OR NOT $2 WHERE id=$1",vec![id.into(),enabled.into(),json.into(),changed_config.into(),next.into(),reset.into()])).await?;
+        tx.execute(sql("UPDATE cron_monitors SET enabled=$2,config=$3,managed_config=managed_config OR $4,next_expected_at=$5,status=CASE WHEN $6 THEN 'unknown' ELSE status END,consecutive_failures=CASE WHEN $6 THEN 0 ELSE consecutive_failures END,consecutive_successes=CASE WHEN $6 THEN 0 ELSE consecutive_successes END,alarm_pending=alarm_pending OR $6 OR NOT $2 OR ($7 AND status='failing') WHERE id=$1",vec![id.into(),enabled.into(),json.into(),changed_config.into(),next.into(),reset.into(),severity_changed.into()])).await?;
         if reset {
             if let Some(config) = &config {
                 tx.execute(sql("UPDATE cron_monitor_runs SET deadline_at=CASE WHEN $3 THEN $4 ELSE started_at END + $2::int * INTERVAL '1 minute' WHERE monitor_id=$1 AND status='in_progress'",vec![id.into(),(config.max_runtime as i32).into(),(!old_enabled && enabled).into(),now.into()])).await?;

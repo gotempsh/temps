@@ -2396,18 +2396,33 @@ impl NotificationService {
         }
     }
 
-    /// Providers a notification at its own severity, or at any of
-    /// `also_routed_at`, reaches: each once, plus Temps Cloud when it delivers.
+    /// [`Self::get_batch_key`] for a notification routed at `routed_at`
+    /// rather than at its own severity: the routing severities are part of
+    /// the key, so a recovery routed at `warning` cannot hold back one routed
+    /// at `critical`.
+    fn get_routed_batch_key(
+        notification: &Notification,
+        routed_at: &[NotificationSeverity],
+    ) -> String {
+        let routed: Vec<&str> = routed_at.iter().map(|severity| severity.as_str()).collect();
+        format!(
+            "{}:routed={}",
+            Self::get_batch_key(notification),
+            routed.join(",")
+        )
+    }
+
+    /// Providers on routes covering `routed_at`, or the notification's own
+    /// severity when `None`: each once, plus Temps Cloud when it delivers.
     async fn get_enabled_providers(
         &self,
         notification: &Notification,
-        also_routed_at: &[NotificationSeverity],
+        routed_at: Option<&[NotificationSeverity]>,
     ) -> Result<Vec<Box<dyn NotificationProvider>>, NotificationRouteError> {
-        let mut severities = vec![notification.effective_severity()];
-        severities.extend_from_slice(also_routed_at);
+        let own = [notification.effective_severity()];
         let db_providers = self
             .routing_service
-            .resolve_provider_models_for_any(&severities)
+            .resolve_provider_models_for_any(routed_at.unwrap_or(&own))
             .await?;
         let mut providers = vec![];
         for db_provider in db_providers {
@@ -2646,16 +2661,16 @@ impl NotificationService {
         notification: Notification,
         batch_key_str: String,
     ) -> Result<Delivery> {
-        self.deliver_routed(notification, batch_key_str, &[]).await
+        self.deliver_routed(notification, batch_key_str, None).await
     }
 
     /// [`Self::deliver_with_batch_key`], delivered once to each destination
-    /// of the notification's severity and of `also_routed_at`.
+    /// of `routed_at`, or of the notification's own severity when `None`.
     async fn deliver_routed(
         &self,
         notification: Notification,
         batch_key_str: String,
-        also_routed_at: &[NotificationSeverity],
+        routed_at: Option<&[NotificationSeverity]>,
     ) -> Result<Delivery> {
         let now = Utc::now();
 
@@ -2760,7 +2775,7 @@ impl NotificationService {
 
         // Resolve routes and deliver once to each matching provider.
         let providers = self
-            .get_enabled_providers(&notification, also_routed_at)
+            .get_enabled_providers(&notification, routed_at)
             .await
             .map_err(|source| NotificationError::ProviderResolution { source })?;
         let mut accepted = 0;
@@ -3801,7 +3816,7 @@ impl CoreNotificationService for NotificationService {
         notification_data: NotificationData,
         severities: &[String],
     ) -> Result<(), CoreNotificationError> {
-        let also_routed_at: Vec<NotificationSeverity> = severities
+        let routed_at: Vec<NotificationSeverity> = severities
             .iter()
             .filter_map(|severity| {
                 let parsed = NotificationSeverity::from_str(severity);
@@ -3816,8 +3831,17 @@ impl CoreNotificationService for NotificationService {
             })
             .collect();
         let notification = notification_from_core(notification_data);
-        let batch_key = Self::get_batch_key(&notification);
-        self.deliver_routed(notification, batch_key, &also_routed_at)
+        // With no readable routing severity, route at its own so it still
+        // reaches someone.
+        let (batch_key, routed_at) = if routed_at.is_empty() {
+            (Self::get_batch_key(&notification), None)
+        } else {
+            (
+                Self::get_routed_batch_key(&notification, &routed_at),
+                Some(routed_at.as_slice()),
+            )
+        };
+        self.deliver_routed(notification, batch_key, routed_at)
             .await
             .map(|_| ())
             .map_err(|e| CoreNotificationError::SendError(e.to_string()))
@@ -4701,7 +4725,7 @@ mod tests {
             let service = service_with_managed_sender(db.clone(), encryption, cloud);
 
             let providers = service
-                .get_enabled_providers(&create_test_notification(), &[])
+                .get_enabled_providers(&create_test_notification(), None)
                 .await
                 .unwrap();
             assert_eq!(providers.len(), expected_count);
@@ -4734,7 +4758,7 @@ mod tests {
         let service = service_with_managed_sender(db, encryption, cloud);
 
         let providers = service
-            .get_enabled_providers(&create_test_notification(), &[])
+            .get_enabled_providers(&create_test_notification(), None)
             .await
             .unwrap();
         assert_eq!(providers.len(), 1, "opted-in Cloud must not disappear");
@@ -7162,9 +7186,9 @@ mod tests {
         );
     }
 
-    /// A notification routed at its own severity and at others loads each
-    /// matching provider once, so a provider whose route covers several of
-    /// those severities receives it once.
+    /// A notification routed at several severities loads the providers of
+    /// exactly those severities, each once, whatever severity it renders at;
+    /// one routed at none loads its own severity's.
     #[tokio::test]
     async fn a_notification_routed_at_several_severities_reaches_each_provider_once() {
         let test_db = test_database_or_skip!();
@@ -7179,7 +7203,7 @@ mod tests {
             })
         };
         // Each provider starts on its own catch-all route (debug..emergency).
-        let both = service
+        service
             .add_provider("Both".to_string(), "slack".to_string(), slack("A"), true)
             .await
             .unwrap();
@@ -7187,48 +7211,100 @@ mod tests {
             .add_provider("Warning".to_string(), "slack".to_string(), slack("B"), true)
             .await
             .unwrap();
+        let critical_only = service
+            .add_provider(
+                "Critical".to_string(),
+                "slack".to_string(),
+                slack("C"),
+                true,
+            )
+            .await
+            .unwrap();
         let routing = NotificationRoutingService::new(test_db.connection_arc());
         for route in routing.list(1, 20).await.unwrap().items {
-            if route.provider_ids == vec![warning_only.id] {
-                routing
-                    .update(
-                        route.id,
-                        crate::UpdateNotificationRoute {
-                            name: None,
-                            enabled: None,
-                            min_severity: Some("warning".to_string()),
-                            max_severity: Some("warning".to_string()),
-                            provider_ids: None,
-                        },
-                    )
-                    .await
-                    .unwrap();
-            }
+            let only = if route.provider_ids == vec![warning_only.id] {
+                "warning"
+            } else if route.provider_ids == vec![critical_only.id] {
+                "critical"
+            } else {
+                continue;
+            };
+            routing
+                .update(
+                    route.id,
+                    crate::UpdateNotificationRoute {
+                        name: None,
+                        enabled: None,
+                        min_severity: Some(only.to_string()),
+                        max_severity: Some(only.to_string()),
+                        provider_ids: None,
+                    },
+                )
+                .await
+                .unwrap();
         }
+        // Renders at critical, as a recovery of a critical alarm must not.
         let critical = Notification {
             severity: Some(NotificationSeverity::Critical),
             ..create_test_notification()
         };
+        let count = |providers: Vec<Box<dyn NotificationProvider>>| providers.len();
 
-        let alone = service.get_enabled_providers(&critical, &[]).await.unwrap();
-        assert_eq!(alone.len(), 1, "only the catch-all route covers critical");
-
-        let routed = service
+        let own = service
+            .get_enabled_providers(&critical, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            count(own),
+            2,
+            "its own severity: the catch-all and critical routes"
+        );
+        let warning = service
+            .get_enabled_providers(&critical, Some(&[NotificationSeverity::Warning]))
+            .await
+            .unwrap();
+        assert_eq!(
+            count(warning),
+            2,
+            "routed at warning: the catch-all and warning routes, not the critical one"
+        );
+        let both = service
             .get_enabled_providers(
                 &critical,
-                &[
+                Some(&[
                     NotificationSeverity::Warning,
                     NotificationSeverity::Critical,
-                ],
+                ]),
             )
             .await
             .unwrap();
         assert_eq!(
-            routed.len(),
-            2,
-            "provider {} matches at both severities and is loaded once, provider {} at warning",
-            both.id,
-            warning_only.id
+            count(both),
+            3,
+            "the catch-all provider matches twice and loads once"
+        );
+    }
+
+    /// A routed notification's backoff key names the severities it is routed
+    /// at, so a recovery routed at warning cannot hold back one routed at
+    /// critical under the same title.
+    #[test]
+    fn a_routed_notification_backs_off_per_routing_severities() {
+        let recovery = create_test_notification();
+        let warning =
+            NotificationService::get_routed_batch_key(&recovery, &[NotificationSeverity::Warning]);
+        let escalated = NotificationService::get_routed_batch_key(
+            &recovery,
+            &[
+                NotificationSeverity::Warning,
+                NotificationSeverity::Critical,
+            ],
+        );
+        assert_ne!(warning, escalated);
+        assert_ne!(warning, NotificationService::get_batch_key(&recovery));
+        assert_eq!(
+            escalated,
+            "Info:Normal:Test Notification:routed=warning,critical"
         );
     }
 

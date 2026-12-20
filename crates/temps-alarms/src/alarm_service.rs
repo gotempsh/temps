@@ -2400,9 +2400,10 @@ impl AlarmService {
     /// An alarm that records the severities it was announced at (see
     /// [`ANNOUNCED_SEVERITIES`]) sends one recovery routed at all of them, so
     /// every route that received its failure receives its recovery, and a
-    /// destination on a route covering several of them receives it once. It
-    /// carries the most severe of them. Any other alarm recovers once, routed
-    /// as its normal priority implies (`warning`).
+    /// destination on a route covering several of them receives it once. Any
+    /// other alarm recovers once, routed as its normal priority implies
+    /// (`warning`). Either way the recovery carries no severity of its own,
+    /// so it renders as an ordinary notice, not as a new critical event.
     async fn send_resolved_notification(&self, alarm: &alarms::Model, detail: Option<&str>) {
         let announced = announced_severities(alarm);
         let mut metadata = self
@@ -2422,9 +2423,7 @@ impl AlarmService {
             ),
             notification_type: NotificationType::Info,
             priority: NotificationPriority::Normal,
-            severity: announced
-                .last()
-                .map(|severity| severity.as_str().to_string()),
+            severity: None,
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: false,
@@ -3282,7 +3281,10 @@ mod tests {
             routed_at.as_deref(),
             Some(&["warning".to_string(), "critical".to_string()][..])
         );
-        assert_eq!(sent.severity.as_deref(), Some("critical"));
+        assert_eq!(
+            sent.severity, None,
+            "an all-clear does not render as critical"
+        );
         assert!(sent.title.starts_with("Resolved: "), "{sent:?}");
         assert!(!sent.bypass_throttling);
 

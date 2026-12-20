@@ -1645,19 +1645,14 @@ mod tests {
             .await
             .unwrap();
         service.sync_alarms(&alarms).await.unwrap();
+        // One recovery, routed at both, rendered as an ordinary notice.
         let recoveries: Vec<_> = sent.all().into_iter().skip(2).collect();
-        assert!(
-            recoveries
-                .iter()
-                .all(|sent| sent.title.starts_with("Resolved: ")),
-            "{recoveries:?}"
-        );
+        assert_eq!(recoveries.len(), 1, "{recoveries:?}");
+        assert!(recoveries[0].title.starts_with("Resolved: "));
+        assert_eq!(recoveries[0].severity, None);
         assert_eq!(
-            recoveries
-                .iter()
-                .map(|sent| sent.severity.clone())
-                .collect::<Vec<_>>(),
-            vec![Some("warning".to_string()), Some("critical".to_string())]
+            sent.routed_at()[2],
+            Some(vec!["warning".to_string(), "critical".to_string()])
         );
     }
     /// A silenced alarm that an SDK check-in raises takes the new severity
@@ -1720,9 +1715,83 @@ mod tests {
         assert_eq!(recoveries.len(), 1, "{recoveries:?}");
         assert!(recoveries[0].title.starts_with("Resolved: "));
         assert_eq!(
-            recoveries[0].severity.as_deref(),
-            Some("warning"),
+            sent.routed_at()[1],
+            Some(vec!["warning".to_string()]),
             "the critical routes never heard of this failure"
+        );
+    }
+    /// Raising a failing monitor's severity from the console or the API
+    /// keeps it failing and escalates its open alarm; it must not reset the
+    /// monitor, which would resolve the alarm while the job still fails.
+    /// Changing its schedule still resets it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_managed_severity_change_escalates_a_failing_monitor_without_resolving_it() {
+        let Some((db, project)) = severity_project("Synthetic managed severity").await else {
+            return;
+        };
+        let service = CronMonitorService::new(db.connection_arc());
+        let sent = Arc::new(Recorded::default());
+        let alarms = crate::AlarmService::new(db.connection_arc(), sent.clone(), Arc::new(Queue));
+        service
+            .ingest_at(
+                project,
+                None,
+                None,
+                vec![severity_check_in("synthetic-managed", 'a', "error", None)],
+                severity_epoch(),
+            )
+            .await
+            .unwrap();
+        service.sync_alarms(&alarms).await.unwrap();
+        assert_eq!(sent.severities(), vec![Some("warning".to_string())]);
+        let monitor = service.list(project, 20, 0).await.unwrap().remove(0);
+
+        let patch = |config: serde_json::Value| UpdateCronMonitor {
+            config: Some(serde_json::from_value(config).unwrap()),
+            enabled: None,
+        };
+        let updated = service
+            .update_monitor(
+                project,
+                monitor.id,
+                patch(serde_json::json!({"severity": "critical"})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            updated.status, "failing",
+            "a severity change keeps the health"
+        );
+        service.sync_alarms(&alarms).await.unwrap();
+        let notices = sent.all();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(
+            !notices[1].title.starts_with("Resolved: "),
+            "the job still fails: {:?}",
+            notices[1]
+        );
+        assert_eq!(notices[1].severity.as_deref(), Some("critical"));
+        let (open, total) = alarms
+            .list_alarms(Some(project), crate::AlarmFilters::default(), 1, 20)
+            .await
+            .unwrap();
+        assert_eq!(total, 1, "{open:?}");
+        assert_eq!(open[0].status, "firing");
+        assert_eq!(open[0].severity, "critical");
+
+        let rescheduled = service
+            .update_monitor(
+                project,
+                monitor.id,
+                patch(serde_json::json!({
+                    "schedule": {"type": "interval", "value": 10, "unit": "minute"}
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rescheduled.status, "unknown",
+            "a schedule change still resets"
         );
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1761,7 +1830,11 @@ mod tests {
         let notices = sent.all();
         assert_eq!(notices.len(), 2, "{notices:?}");
         assert!(notices[1].title.starts_with("Resolved: "));
-        assert_eq!(notices[1].severity.as_deref(), Some("critical"));
+        assert_eq!(sent.routed_at()[1], Some(vec!["critical".to_string()]));
+        assert_eq!(
+            notices[1].severity, None,
+            "an all-clear is not a critical event"
+        );
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn monitors_sharing_a_slug_notify_under_their_own_titles() {
@@ -1873,18 +1946,43 @@ mod tests {
             "{:?}",
             notices[1]
         );
-        // The recovery is routed like the failure, not as a warning.
-        assert_eq!(notices[1].severity.as_deref(), Some("critical"));
+        // The recovery is routed like the failure, not as a warning, but
+        // does not itself render as a critical event.
+        assert_eq!(sent.routed_at()[1], Some(vec!["critical".to_string()]));
+        assert_eq!(notices[1].severity, None);
     }
-    /// Records every notification sent.
+    /// Records every notification sent and, for a routed send, the
+    /// severities it was routed at.
     #[derive(Default)]
-    pub(super) struct Recorded(std::sync::Mutex<Vec<temps_core::notifications::NotificationData>>);
+    pub(super) struct Recorded(
+        std::sync::Mutex<
+            Vec<(
+                temps_core::notifications::NotificationData,
+                Option<Vec<String>>,
+            )>,
+        >,
+    );
     impl Recorded {
         fn all(&self) -> Vec<temps_core::notifications::NotificationData> {
-            self.0.lock().unwrap().clone()
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(sent, _)| sent.clone())
+                .collect()
         }
         fn severities(&self) -> Vec<Option<String>> {
             self.all().into_iter().map(|sent| sent.severity).collect()
+        }
+        /// The severities each notification was routed at; `None` for a
+        /// plain send, routed at its own severity.
+        fn routed_at(&self) -> Vec<Option<Vec<String>>> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, routed)| routed.clone())
+                .collect()
         }
     }
     #[async_trait::async_trait]
@@ -1893,7 +1991,18 @@ mod tests {
             &self,
             notification: temps_core::notifications::NotificationData,
         ) -> Result<(), temps_core::notifications::NotificationError> {
-            self.0.lock().unwrap().push(notification);
+            self.0.lock().unwrap().push((notification, None));
+            Ok(())
+        }
+        async fn send_notification_routed_at(
+            &self,
+            notification: temps_core::notifications::NotificationData,
+            severities: &[String],
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((notification, Some(severities.to_vec())));
             Ok(())
         }
         async fn send_email(

@@ -40,14 +40,16 @@ pub trait NotificationService: Send + Sync {
     }
 
     /// Send `notification` once to every destination that a notification at
-    /// any of `severities` would reach, so a destination on a route covering
-    /// several of them hears it once. It keeps its own `severity` for
-    /// rendering and the backoff key. Used for a recovery that must reach
+    /// any of `severities` would reach, and to no other, so a destination on
+    /// a route covering several of them hears it once. Its own `severity`
+    /// only decides how it renders. Used for a recovery that must reach
     /// every route its failure was announced on (an alarm raised from
-    /// `warning` to `critical` while open).
+    /// `warning` to `critical` while open) without itself reading as a
+    /// critical event.
     ///
     /// Default impl, for a service that cannot resolve destinations: one
-    /// send per severity, which may repeat at a destination but misses none.
+    /// send per severity, carrying that severity, which may repeat at a
+    /// destination but misses none.
     async fn send_notification_routed_at(
         &self,
         notification: NotificationData,
