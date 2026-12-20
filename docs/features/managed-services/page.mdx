@@ -779,9 +779,9 @@ sudo ufw allow in on br-0123456789ab from 172.20.0.0/16 to 172.20.0.1 proto tcp 
   <Property name="Connection Security">
     - Store credentials in environment variables, never in code
     - The connection strings Temps injects carry no `sslmode`, so the driver's
-      default decides whether a connection is encrypted: node-postgres and JDBC
-      connect in plaintext unless asked, and libpq-based drivers such as
-      psycopg try TLS but fall back to plaintext (`sslmode=prefer`)
+      default decides whether a connection is encrypted: node-postgres
+      connects in plaintext unless asked, and pgJDBC and libpq-based drivers
+      such as psycopg try TLS but fall back to plaintext (`sslmode=prefer`)
     - A PostgreSQL service's TLS is set on its page under **Connection
       encryption (TLS)**, or with `temps services get-tls` / `update-tls`. New
       PostgreSQL services start at **Available**: the database offers TLS with
@@ -807,8 +807,11 @@ sudo ufw allow in on br-0123456789ab from 172.20.0.0/16 to 172.20.0.1 proto tcp 
       and keep `target_session_attrs=read-write` so it lands on the primary
     - Asking for TLS from a standalone service whose TLS is **Off** fails the
       connection, because the server has none to offer. A cluster's data nodes
-      always offer TLS, but with **Off** their certificate is self-signed, so
-      `require` works and `verify-full` does not
+      always offer TLS, but with **Off** their certificate is self-signed:
+      `verify-full` fails, and so does `require` when libpq finds a root CA
+      file (`~/.postgresql/root.crt`), since it then checks the chain. To
+      verify a cluster's certificate, set its TLS to **Available** and use
+      the Temps CA
   </Property>
   <Property name="Network Access">
     - Services are only accessible from projects within your Temps instance
