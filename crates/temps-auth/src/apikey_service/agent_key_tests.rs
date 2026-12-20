@@ -83,19 +83,23 @@ async fn an_agent_key_authenticates_only_as_its_bundle_launcher() {
     }
     // Only its three session requests are allowed; routes any
     // authenticated caller reaches are refused.
-    assert!(
-        temps_authz::enforce_api_key_request(&auth, "POST", "/api/vault-agent/sessions").is_ok()
-    );
+    assert!(temps_authz::enforce_api_key_request(
+        &auth,
+        &axum::http::Method::POST,
+        "/api/vault-agent/sessions"
+    )
+    .is_ok());
     for (method, path) in [
-        ("GET", "/api/user/me"),
-        ("GET", "/api/platform/version"),
-        ("GET", "/api/api-keys"),
-        ("GET", "/api/vaults"),
-        ("GET", "/api/projects/1"),
-        ("GET", "/api/vault-agent/sessions"),
+        (axum::http::Method::GET, "/api/user/me"),
+        (axum::http::Method::GET, "/api/platform/version"),
+        (axum::http::Method::GET, "/api/api-keys"),
+        (axum::http::Method::GET, "/api/vaults"),
+        (axum::http::Method::GET, "/api/projects/1"),
+        (axum::http::Method::GET, "/api/vault-agent/sessions"),
+        (axum::http::Method::DELETE, "/api/vault-agent/sessions"),
     ] {
         assert!(
-            temps_authz::enforce_api_key_request(&auth, method, path).is_err(),
+            temps_authz::enforce_api_key_request(&auth, &method, path).is_err(),
             "{method} {path}"
         );
     }

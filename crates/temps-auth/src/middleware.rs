@@ -98,7 +98,7 @@ pub async fn auth_middleware(
 
     if let Some(auth) = &auth_context {
         if let Err(problem) =
-            temps_authz::enforce_api_key_request(auth, req.method().as_str(), req.uri().path())
+            temps_authz::enforce_api_key_request(auth, req.method(), req.uri().path())
         {
             return Ok(axum::response::IntoResponse::into_response(problem));
         }

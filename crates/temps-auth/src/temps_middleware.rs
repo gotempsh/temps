@@ -311,7 +311,7 @@ impl AuthMiddleware {
         // if you want read-only programmatic access.
         if let Some(auth) = &auth_context {
             if let Err(problem) =
-                temps_authz::enforce_api_key_request(auth, req.method().as_str(), req.uri().path())
+                temps_authz::enforce_api_key_request(auth, req.method(), req.uri().path())
             {
                 return Ok(problem.into_response());
             }

@@ -153,13 +153,13 @@ async fn scoped_api_key_lifecycle_preserves_scope_and_permissions() {
 
     assert!(temps_authz::enforce_api_key_request(
         &auth,
-        "POST",
+        &axum::http::Method::POST,
         "/api/projects/7001/trigger-pipeline"
     )
     .is_ok());
     assert!(temps_authz::enforce_api_key_request(
         &auth,
-        "POST",
+        &axum::http::Method::POST,
         "/api/projects/7002/trigger-pipeline"
     )
     .is_err());

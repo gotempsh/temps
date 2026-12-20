@@ -3,7 +3,47 @@
 
 //! Resource confinement for API keys, in addition to their permission ceiling.
 
+use axum::http::Method;
 use serde::{Deserialize, Serialize};
+
+/// Read routes a project key (not an environment key) may call with `GET` or
+/// `HEAD` for its own project. `{project}` must be the scope's project ID;
+/// `{id}` is any other path segment. Each route's handler confines the read
+/// with `project_scope_guard!`, which a source scan in this module's tests
+/// checks. The path alone cannot name the project of the `/otel` routes that
+/// take it as a query parameter or of the uptime routes addressed by monitor
+/// or incident ID: for those the handler's guard is the confinement.
+const PROJECT_READ_ROUTES: &[&str] = &[
+    // Error tracking
+    "projects/{project}/error-groups",
+    "projects/{project}/error-groups/{id}",
+    "projects/{project}/error-groups/{id}/events",
+    "projects/{project}/error-groups/{id}/events/{id}",
+    "projects/{project}/error-stats",
+    "projects/{project}/error-time-series",
+    "projects/{project}/errors/events/by-sentry-id/{id}",
+    // Telemetry
+    "otel/logs",
+    "otel/traces",
+    "otel/traces/{project}/{id}",
+    "otel/metrics",
+    "otel/metric-names/{project}",
+    // Check-in monitors
+    "projects/{project}/cron-monitors",
+    "projects/{project}/cron-monitors/{id}",
+    "projects/{project}/cron-monitors/{id}/runs",
+    // Uptime monitors and their incidents
+    "projects/{project}/status",
+    "projects/{project}/monitors",
+    "projects/{project}/incidents",
+    "projects/{project}/incidents/bucketed",
+    "monitors/{id}",
+    "monitors/{id}/current-status",
+    "monitors/{id}/uptime",
+    "monitors/{id}/bucketed",
+    "incidents/{id}",
+    "incidents/{id}/updates",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiKeyScope {
@@ -61,12 +101,41 @@ impl ApiKeyScope {
         }
     }
 
-    /// Instance-wide and by-ID APIs without a project path are refused. This
-    /// also prevents a scoped key from minting, rotating or widening API keys.
-    pub fn allows_path(&self, path: &str) -> bool {
-        let path = path
-            .strip_prefix("/api/")
-            .unwrap_or_else(|| path.strip_prefix('/').unwrap_or(path));
+    /// Whether a scoped key may send `method` to `path`. Instance-wide and
+    /// by-ID APIs without a project path are refused, apart from the reviewed
+    /// read routes in `PROJECT_READ_ROUTES`. This also prevents a scoped key
+    /// from minting, rotating or widening API keys. The key's permissions
+    /// still apply: the scope only confines, it never grants.
+    pub fn allows_request(&self, method: &Method, path: &str) -> bool {
+        let path = relative_api_path(path);
+        self.allows_path(path)
+            || (matches!(*method, Method::GET | Method::HEAD) && self.allows_project_read(path))
+    }
+
+    /// A read of the scope's project for a project key; environment keys are
+    /// refused because `project_scope_guard!` checks the project, not the
+    /// environment, so they would read their project's other environments.
+    fn allows_project_read(&self, path: &str) -> bool {
+        if self.environment_id.is_some() {
+            return false;
+        }
+        PROJECT_READ_ROUTES
+            .iter()
+            .any(|route| self.allows_project_read_route(route, path))
+    }
+
+    fn allows_project_read_route(&self, route: &str, path: &str) -> bool {
+        let mut segments = path.split('/');
+        route.split('/').all(|expected| {
+            segments.next().is_some_and(|segment| match expected {
+                "{project}" => segment.parse::<i32>().ok() == Some(self.project_id),
+                "{id}" => !segment.is_empty(),
+                literal => segment == literal,
+            })
+        }) && segments.next().is_none()
+    }
+
+    fn allows_path(&self, path: &str) -> bool {
         // CLI login reads only the authenticated owner's existing identity.
         // This GET-only route cannot mint credentials or mutate the account.
         if path == "user/me" {
@@ -150,17 +219,19 @@ impl ApiKeyScope {
     }
 }
 
+fn relative_api_path(path: &str) -> &str {
+    path.strip_prefix("/api/")
+        .unwrap_or_else(|| path.strip_prefix('/').unwrap_or(path))
+}
+
 /// The only requests an agent key (`tkv_`) may make: `POST` to start a
 /// session, `POST` to renew one and `DELETE` to end one, of its own bundle
 /// (ADR-132). This is an allowlist of method and route checked before any
 /// handler runs, so a route that accepts any authenticated caller
 /// (`user/me`, `platform/version`) refuses an agent key too, and so does a
-/// route added later.
+/// route added later. `method` is the upper-case HTTP method.
 pub fn agent_key_allows(method: &str, path: &str) -> bool {
-    let path = path
-        .strip_prefix("/api/")
-        .unwrap_or_else(|| path.strip_prefix('/').unwrap_or(path));
-    let segments: Vec<&str> = path.split('/').collect();
+    let segments: Vec<&str> = relative_api_path(path).split('/').collect();
     match (method, segments.as_slice()) {
         ("POST", ["vault-agent", "sessions"]) => true,
         ("POST", ["vault-agent", "sessions", id, "renew"]) => !id.is_empty(),
@@ -170,15 +241,14 @@ pub fn agent_key_allows(method: &str, path: &str) -> bool {
 }
 
 /// Whether an API key's scope lets it make this request. Shared by both
-/// middleware adapters, the extractors and in-process API callers. `method`
-/// is the upper-case HTTP method.
+/// middleware adapters, the extractors and in-process API callers.
 pub fn enforce_api_key_request(
     auth: &crate::AuthContext,
-    method: &str,
+    method: &Method,
     path: &str,
 ) -> Result<(), temps_core::problemdetails::Problem> {
     if let Some(bundle_id) = auth.api_key_bundle() {
-        if !agent_key_allows(method, path) {
+        if !agent_key_allows(method.as_str(), path) {
             return Err(temps_core::error_builder::ErrorBuilder::new(
                 axum::http::StatusCode::FORBIDDEN,
             )
@@ -195,19 +265,20 @@ pub fn enforce_api_key_request(
         return Ok(());
     }
     if let Some(scope) = auth.api_key_scope() {
-        if !scope.allows_path(path) {
+        if !scope.allows_request(method, path) {
             return Err(temps_core::error_builder::ErrorBuilder::new(
                 axum::http::StatusCode::FORBIDDEN,
             )
             .type_("https://temps.sh/probs/api-key-scope-denied")
             .title("API Key Scope Denied")
             .detail(format!(
-                "This API key is confined to project {}{}; this endpoint is outside that scope",
+                "This API key is confined to project {}{}; {method} /{} is outside that scope",
                 scope.project_id,
                 scope
                     .environment_id
                     .map(|id| format!(" environment {id}"))
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                relative_api_path(path)
             ))
             .build());
         }
@@ -308,7 +379,10 @@ mod tests {
                 "new-credential-api",
             ] {
                 assert!(
-                    !scope.allows_path(&format!("/api/projects/7/environments/9/{suffix}")),
+                    !scope.allows_request(
+                        &Method::GET,
+                        &format!("/api/projects/7/environments/9/{suffix}")
+                    ),
                     "{suffix}"
                 );
             }
@@ -330,15 +404,21 @@ mod tests {
                 "image-upload/attempt",
             ] {
                 assert!(
-                    scope.allows_path(&format!("/api/projects/7/environments/9/deploy/{suffix}")),
+                    scope.allows_request(
+                        &Method::GET,
+                        &format!("/api/projects/7/environments/9/deploy/{suffix}")
+                    ),
                     "{suffix}"
                 );
-                assert!(
-                    !scope.allows_path(&format!("/api/projects/8/environments/9/deploy/{suffix}"))
-                );
+                assert!(!scope.allows_request(
+                    &Method::GET,
+                    &format!("/api/projects/8/environments/9/deploy/{suffix}")
+                ));
                 if environment_id.is_some() {
-                    assert!(!scope
-                        .allows_path(&format!("/api/projects/7/environments/8/deploy/{suffix}")));
+                    assert!(!scope.allows_request(
+                        &Method::GET,
+                        &format!("/api/projects/7/environments/8/deploy/{suffix}")
+                    ));
                 }
             }
             for suffix in [
@@ -347,9 +427,10 @@ mod tests {
                 "image/extra",
                 "image-upload/attempt/extra",
             ] {
-                assert!(
-                    !scope.allows_path(&format!("/api/projects/7/environments/9/deploy/{suffix}"))
-                );
+                assert!(!scope.allows_request(
+                    &Method::GET,
+                    &format!("/api/projects/7/environments/9/deploy/{suffix}")
+                ));
             }
         }
     }
@@ -361,7 +442,7 @@ mod tests {
                 project_id: 7,
                 environment_id,
             };
-            assert!(scope.allows_path("/api/projects/7/upload/static"));
+            assert!(scope.allows_request(&Method::GET, "/api/projects/7/upload/static"));
             for path in [
                 "/api/projects/8/upload/static",
                 "/api/projects/7/upload/source",
@@ -369,11 +450,14 @@ mod tests {
                 "/api/projects/7/static-bundles",
                 "/api/projects/7/static-bundles/1",
             ] {
-                assert!(!scope.allows_path(path), "{path}");
+                assert!(!scope.allows_request(&Method::GET, path), "{path}");
             }
-            assert!(scope.allows_path("/api/projects/7/environments/9/deploy/static"));
+            assert!(
+                scope.allows_request(&Method::GET, "/api/projects/7/environments/9/deploy/static")
+            );
             if environment_id.is_some() {
-                assert!(!scope.allows_path("/api/projects/7/environments/8/deploy/static"));
+                assert!(!scope
+                    .allows_request(&Method::GET, "/api/projects/7/environments/8/deploy/static"));
             }
         }
     }
@@ -385,8 +469,8 @@ mod tests {
                 project_id: 7,
                 environment_id,
             };
-            assert!(scope.allows_path("/api/user/me"));
-            assert!(scope.allows_path("/user/me"));
+            assert!(scope.allows_request(&Method::GET, "/api/user/me"));
+            assert!(scope.allows_request(&Method::GET, "/user/me"));
             for path in [
                 "/users",
                 "/user/8",
@@ -394,7 +478,7 @@ mod tests {
                 "/api-keys",
                 "/api/settings",
             ] {
-                assert!(!scope.allows_path(path));
+                assert!(!scope.allows_request(&Method::GET, path));
             }
         }
     }
@@ -408,15 +492,15 @@ mod tests {
                 project_id: 7,
                 environment_id,
             };
-            assert!(scope.allows_path("/api/platform/version"));
-            assert!(scope.allows_path("/platform/version"));
+            assert!(scope.allows_request(&Method::GET, "/api/platform/version"));
+            assert!(scope.allows_request(&Method::GET, "/platform/version"));
             for path in [
                 "/platform/features",
                 "/platform/version/extra",
                 "/platform/access-info",
                 "/platform/public-ip",
             ] {
-                assert!(!scope.allows_path(path), "{path}");
+                assert!(!scope.allows_request(&Method::GET, path), "{path}");
             }
         }
     }
@@ -432,7 +516,7 @@ mod tests {
             "/api/projects/7/deployments",
             "/projects/7/trigger-pipeline",
         ] {
-            assert!(scope.allows_path(path), "{path}");
+            assert!(scope.allows_request(&Method::GET, path), "{path}");
         }
         for path in [
             "/projects/8",
@@ -446,7 +530,7 @@ mod tests {
             "/projects/7/ai/chat",
             "/projects/7/new-unreviewed-feature",
         ] {
-            assert!(!scope.allows_path(path), "{path}");
+            assert!(!scope.allows_request(&Method::GET, path), "{path}");
         }
     }
 
@@ -461,7 +545,7 @@ mod tests {
             "/projects/7/email-domains",
             "/api/projects/7/email-domains/12/verify",
         ] {
-            assert!(scope.allows_path(path), "{path}");
+            assert!(scope.allows_request(&Method::GET, path), "{path}");
         }
         for path in [
             "/api/projects/8/email-domains",
@@ -479,7 +563,7 @@ mod tests {
             "/api/email-domains/12/projects/7",
             "/api/email-providers",
         ] {
-            assert!(!scope.allows_path(path), "{path}");
+            assert!(!scope.allows_request(&Method::GET, path), "{path}");
         }
     }
 
@@ -493,7 +577,7 @@ mod tests {
             "/api/projects/7/email-domains",
             "/api/projects/7/email-domains/12/verify",
         ] {
-            assert!(!scope.allows_path(path), "{path}");
+            assert!(!scope.allows_request(&Method::GET, path), "{path}");
         }
     }
 
@@ -503,8 +587,8 @@ mod tests {
             project_id: 7,
             environment_id: Some(9),
         };
-        assert!(scope.allows_path("/api/projects/7/environments/9/variables"));
-        assert!(scope.allows_path("/projects/7/trigger-pipeline"));
+        assert!(scope.allows_request(&Method::GET, "/api/projects/7/environments/9/variables"));
+        assert!(scope.allows_request(&Method::GET, "/projects/7/trigger-pipeline"));
         for path in [
             "/projects/7",
             "/projects/7/deployments",
@@ -514,10 +598,304 @@ mod tests {
             "/projects/8/environments/9",
             "/projects/7/trigger-pipeline/extra",
         ] {
-            assert!(!scope.allows_path(path), "{path}");
+            assert!(!scope.allows_request(&Method::GET, path), "{path}");
         }
         assert!(scope.allows_environment(7, 9));
         assert!(!scope.allows_environment(7, 8));
         assert!(!scope.allows_environment(8, 9));
+    }
+
+    const WRITES: [Method; 4] = [Method::POST, Method::PUT, Method::PATCH, Method::DELETE];
+
+    /// Each admitted read route, with 7 for the scope's project and IDs that
+    /// belong to no project.
+    fn own_project_reads() -> Vec<String> {
+        PROJECT_READ_ROUTES
+            .iter()
+            .map(|route| {
+                format!(
+                    "/api/{}",
+                    route.replace("{project}", "7").replace("{id}", "42")
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn project_keys_read_their_projects_errors_telemetry_and_monitors() {
+        let scope = ApiKeyScope {
+            project_id: 7,
+            environment_id: None,
+        };
+        for path in own_project_reads() {
+            assert!(scope.allows_request(&Method::GET, &path), "{path}");
+            assert!(scope.allows_request(&Method::HEAD, &path), "{path}");
+            for method in WRITES {
+                assert!(!scope.allows_request(&method, &path), "{method} {path}");
+            }
+            if path.contains("/7") {
+                let other = path.replace("/7", "/8");
+                assert!(!scope.allows_request(&Method::GET, &other), "{other}");
+            }
+        }
+        for path in [
+            "/api/projects/7/error-groups",
+            "/api/projects/7/error-groups/3/events/0123abcd",
+            "/api/otel/logs",
+            "/api/otel/traces/7/4bf92f3577b34da6a3ce929d0e0e4736",
+            "/api/projects/7/cron-monitors/3/runs",
+            "/api/monitors/3/uptime",
+        ] {
+            assert!(scope.allows_request(&Method::GET, path), "{path}");
+        }
+    }
+
+    #[test]
+    fn project_keys_cannot_read_across_projects_or_beyond_the_reviewed_routes() {
+        let scope = ApiKeyScope {
+            project_id: 7,
+            environment_id: None,
+        };
+        for path in [
+            "/api/error-groups",
+            "/api/otel/global/spans",
+            "/api/otel/global/trace-summaries",
+            "/api/otel/global/traces/abc",
+            "/api/otel/traces/cross-project/abc",
+            "/api/otel/span-stats",
+            "/api/otel/trace-summaries",
+            "/api/otel/insights/7",
+            "/api/otel/health/7",
+            "/api/otel/dashboards",
+            "/api/otel/alerts",
+            "/api/otel/traces/8/abc",
+            "/api/otel/metric-names/8",
+            "/api/monitors-health/projects",
+            "/api/projects/7/error-groups/3/assignee",
+            "/api/projects/7/error-groups/3/fingerprints",
+            "/api/projects/7/error-groups/3/issues",
+            "/api/projects/7/error-groups/3/events/4/attachments",
+            "/api/projects/7/error-attachments/3/content",
+            "/api/projects/7/monitors/targets",
+            "/api/projects/7/monitors/probe-locations",
+            "/api/incidents/3/updates/4",
+            "/api/status-pages",
+            "/api/projects/7/error-groups/",
+            "/api/projects/7/error-groups//events",
+            "/api/monitors/",
+            "/api/projects/7/cron-monitors/3/runs/extra",
+        ] {
+            assert!(!scope.allows_request(&Method::GET, path), "{path}");
+        }
+        for method in WRITES {
+            assert!(!scope.allows_request(&method, "/api/otel/v1/logs"));
+            assert!(!scope.allows_request(&method, "/api/incidents/3/status"));
+        }
+    }
+
+    #[test]
+    fn environment_keys_cannot_use_the_project_read_routes() {
+        let scope = ApiKeyScope {
+            project_id: 7,
+            environment_id: Some(9),
+        };
+        for path in own_project_reads() {
+            assert!(!scope.allows_request(&Method::GET, &path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_refused_request_names_its_method_and_path() {
+        let user = temps_entities::users::Model {
+            id: 1,
+            name: "Test".into(),
+            email: "test@example.com".into(),
+            password_hash: None,
+            email_verified: true,
+            email_verification_token: None,
+            email_verification_expires: None,
+            password_reset_token: None,
+            password_reset_expires: None,
+            must_change_password: false,
+            deleted_at: None,
+            mfa_secret: None,
+            mfa_enabled: false,
+            mfa_recovery_codes: None,
+            oidc_subject: None,
+            oidc_provider_id: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let auth = crate::AuthContext::new_api_key(user, None, None, "key".into(), 1)
+            .with_api_key_scope(Some(ApiKeyScope {
+                project_id: 7,
+                environment_id: None,
+            }));
+        assert!(enforce_api_key_request(&auth, &Method::GET, "/api/otel/logs").is_ok());
+        let problem =
+            enforce_api_key_request(&auth, &Method::PATCH, "/api/projects/7/error-groups/3")
+                .expect_err("writes are outside a key scope");
+        assert_eq!(
+            problem.body["detail"].as_str(),
+            Some(
+                "This API key is confined to project 7; PATCH /projects/7/error-groups/3 is \
+                 outside that scope"
+            )
+        );
+    }
+
+    /// A route is admitted for scoped keys only because its handler confines
+    /// the read to the key's project. This scan finds every `.route(..)`
+    /// registration in the workspace whose `GET` path the read rule admits
+    /// for project 7 (every placeholder set to 7, so a project in any
+    /// position matches) and checks that its handler calls
+    /// `project_scope_guard!`. It also fails when an admitted route no longer
+    /// matches any registration.
+    #[test]
+    fn every_admitted_read_route_is_confined_by_its_handler() {
+        let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates directory");
+        let scope = ApiKeyScope {
+            project_id: 7,
+            environment_id: None,
+        };
+        let mut matched = std::collections::BTreeSet::new();
+        let mut violations = Vec::new();
+        for entry in walkdir::WalkDir::new(crates_dir)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "rs"))
+            .filter(|entry| {
+                !entry
+                    .path()
+                    .components()
+                    .any(|part| part.as_os_str() == "target")
+            })
+        {
+            let file = entry.path();
+            let Ok(source) = std::fs::read_to_string(file) else {
+                continue;
+            };
+            for (template, handler) in get_routes(&source) {
+                let path = placeholders_to(&template, "7");
+                if !scope.allows_project_read(path.trim_start_matches('/')) {
+                    continue;
+                }
+                matched.extend(
+                    PROJECT_READ_ROUTES
+                        .iter()
+                        .filter(|route| {
+                            scope.allows_project_read_route(route, path.trim_start_matches('/'))
+                        })
+                        .copied(),
+                );
+                match handler_body(file, &handler) {
+                    // Split so the companion-guard scan does not count this file.
+                    Some(body) if body.contains(concat!("project_scope_guard", "!(")) => {}
+                    Some(_) => violations.push(format!(
+                        "{}: GET {template} -> {handler} has no project_scope_guard!",
+                        file.display()
+                    )),
+                    None => violations.push(format!(
+                        "{}: GET {template} -> {handler} not found",
+                        file.display()
+                    )),
+                }
+            }
+        }
+        assert!(violations.is_empty(), "{}", violations.join("\n"));
+        let unmatched: Vec<_> = PROJECT_READ_ROUTES
+            .iter()
+            .filter(|route| !matched.contains(*route))
+            .collect();
+        assert!(
+            unmatched.is_empty(),
+            "admitted routes with no GET registration: {unmatched:?}"
+        );
+    }
+
+    fn placeholders_to(template: &str, value: &str) -> String {
+        let mut out = String::new();
+        let mut rest = template;
+        while let Some(start) = rest.find('{') {
+            out.push_str(&rest[..start]);
+            out.push_str(value);
+            rest = rest[start..]
+                .find('}')
+                .map_or("", |end| &rest[start + end + 1..]);
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// `(path template, GET handler name)` of each `.route("..", ..get(h)..)`.
+    fn get_routes(source: &str) -> Vec<(String, String)> {
+        let mut routes = Vec::new();
+        let mut rest = source;
+        while let Some(start) = rest.find(".route(") {
+            rest = &rest[start + ".route(".len()..];
+            let mut depth = 1;
+            let end = rest
+                .char_indices()
+                .find(|(_, c)| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                })
+                .map_or(rest.len(), |(index, _)| index);
+            let call = &rest[..end];
+            let Some(template) = call
+                .trim_start()
+                .strip_prefix('"')
+                .and_then(|text| text.split('"').next())
+            else {
+                continue;
+            };
+            let mut methods = call;
+            while let Some(get) = methods.find("get(") {
+                let preceded_by_ident = methods[..get]
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                methods = &methods[get + "get(".len()..];
+                if preceded_by_ident {
+                    continue;
+                }
+                let handler: String = methods
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':')
+                    .collect();
+                let handler = handler.trim_end_matches(':');
+                routes.push((template.to_string(), handler.to_string()));
+            }
+        }
+        routes
+    }
+
+    /// Body of `fn name` in the registering file, or in the sibling module
+    /// the handler path names (`query_handler::query_logs`).
+    fn handler_body(file: &std::path::Path, handler: &str) -> Option<String> {
+        let mut parts: Vec<&str> = handler.split("::").collect();
+        let name = parts.pop()?;
+        let source = match parts.last() {
+            Some(module) => {
+                let directory = file.parent()?;
+                std::fs::read_to_string(directory.join(format!("{module}.rs")))
+                    .or_else(|_| std::fs::read_to_string(directory.join(module).join("mod.rs")))
+                    .ok()?
+            }
+            None => std::fs::read_to_string(file).ok()?,
+        };
+        let start = [format!("fn {name}("), format!("fn {name}<")]
+            .iter()
+            .filter_map(|signature| source.find(signature.as_str()))
+            .min()?;
+        let body = &source[start..];
+        let end = body.find("\n}\n").map_or(body.len(), |end| end + 2);
+        Some(body[..end].to_string())
     }
 }
