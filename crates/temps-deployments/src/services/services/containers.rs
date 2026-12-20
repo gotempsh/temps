@@ -913,6 +913,50 @@ impl DeploymentService {
         Ok(env_vars)
     }
 
+    /// The declared secrets a container of `environment` created outside a
+    /// fresh plan must be given, so `file` delivery (ADR-137) treats it as a
+    /// fresh deployment's replica: every variable whose value contains one
+    /// moves into a file, and the secrets themselves are files beside them.
+    ///
+    /// Empty under `env`, which keeps what those paths did before file
+    /// delivery existed. Under `file` the planner reads them; without it the
+    /// container is refused rather than created with a secret's value
+    /// possibly left in its configured environment. `what` names the
+    /// container in the error. Carries secret values: never log the result.
+    pub(super) async fn file_delivery_secrets(
+        &self,
+        project: &projects::Model,
+        environment: &environments::Model,
+        what: &str,
+    ) -> Result<HashMap<String, String>, DeploymentError> {
+        use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
+
+        if environment.credential_delivery == EnvironmentCredentialDelivery::Env {
+            return Ok(HashMap::new());
+        }
+        let planner = self.workflow_planner.get().ok_or_else(|| {
+            DeploymentError::Other(format!(
+                "cannot read the declared secrets for {what} (project {}, environment {}), whose \
+                 environment delivers credentials as files: the workflow planner is not wired \
+                 into the deployment service",
+                project.id, environment.id
+            ))
+        })?;
+        // What a fresh deployment seals into its deploy job: a single
+        // container receives every secret in scope for the environment.
+        planner
+            .gather_secrets(project, environment)
+            .await
+            .map(|gathered| gathered.values)
+            .map_err(|e| {
+                DeploymentError::Other(format!(
+                    "reading the declared secrets for {what} (project {}, environment {}) \
+                     failed: {e}",
+                    project.id, environment.id
+                ))
+            })
+    }
+
     /// What a job cron run beside `container_id` gets.
     ///
     /// Its variables are read from the container when it runs on this host
@@ -925,7 +969,8 @@ impl DeploymentService {
     /// - when the environment delivers credentials as files (ADR-137),
     ///   because the container's configured environment then holds none of
     ///   them. The run gets them the way the deployment does, as files
-    ///   under `/run/secrets`, never back in its environment;
+    ///   under `/run/secrets` beside the environment's declared secrets,
+    ///   never back in its environment;
     /// - when the container was created under file delivery and the
     ///   environment has since been switched back to `env` without a
     ///   redeploy: its environment holds only `*_FILE` pointers, so the run
@@ -1016,10 +1061,20 @@ impl DeploymentService {
                     deployment.id
                 ))
             })?;
+        // Under `file` the declared secrets too, as a replica is given them:
+        // a variable that contains one moves into a file instead of staying
+        // in the run's configured environment.
+        let declared = self
+            .file_delivery_secrets(
+                &project,
+                &environment,
+                &format!("the job run beside container {container_id}"),
+            )
+            .await?;
         let delivered = crate::services::credential_delivery::deliver(
             crate::services::credential_delivery::workload_delivery(delivery),
             vars,
-            HashMap::new(),
+            declared,
         )
         .map_err(|e| {
             DeploymentError::Other(format!(

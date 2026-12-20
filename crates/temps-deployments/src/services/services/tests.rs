@@ -6167,6 +6167,255 @@ async fn a_job_beside_a_container_created_under_file_delivery_gets_its_credentia
     Ok(())
 }
 
+/// Insert a declared secret of `project` for every environment.
+async fn insert_declared_secret(
+    db: &Arc<temps_database::DbConnection>,
+    project_id: i32,
+    key: &str,
+    value: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    temps_entities::secrets::ActiveModel {
+        project_id: Set(project_id),
+        environment_id: Set(None),
+        key: Set(key.to_string()),
+        value: Set(create_test_encryption_service().encrypt_string(value)?),
+        include_in_preview: Set(false),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    Ok(())
+}
+
+fn planner_for_test(
+    db: &Arc<temps_database::DbConnection>,
+) -> Result<crate::services::workflow_planner::WorkflowPlanner, Box<dyn std::error::Error>> {
+    let server_config = Arc::new(temps_config::ServerConfig::new(
+        "127.0.0.1:3000".to_string(),
+        "postgresql://test".to_string(),
+        None,
+        Some("127.0.0.1:8000".to_string()),
+    )?);
+    Ok(crate::services::workflow_planner::WorkflowPlanner::new(
+        db.clone(),
+        Arc::new(temps_deployment_logs::LogService::new(std::env::temp_dir())),
+        create_test_external_service_manager(db.clone()),
+        Arc::new(temps_config::ConfigService::new(server_config, db.clone())),
+        Arc::new(temps_error_tracking::DSNService::new(db.clone())),
+        create_test_encryption_service(),
+    ))
+}
+
+/// Under file delivery a variable with an ordinary name whose value
+/// contains a declared secret is a file for the deployment's replicas, so
+/// a job run beside them must not get it back in its configured
+/// environment: the cron import gives the delivery rule the declared
+/// secrets, as a replica's delivery does. Under `env` the run gets what it
+/// always got, and no secret files.
+#[tokio::test]
+async fn a_job_run_under_file_delivery_keeps_a_variable_containing_a_declared_secret_out_of_its_environment(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use temps_entities::{env_var_environments, env_vars};
+
+    const DECLARED: &str = "declared-secret-value-41a7c9";
+    let containing = format!("https://hooks.example.test/notify?sig={DECLARED}");
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping the declared secret job import test");
+        return Ok(());
+    }
+
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, _deployment, container) = setup_test_deployment(&db).await?;
+    insert_declared_secret(&db, project.id, "SIGNING_SECRET", DECLARED).await?;
+    // No credential marker in the name, no password in the URL: only its
+    // value containing the declared secret makes it a credential.
+    let var = env_vars::ActiveModel {
+        project_id: Set(project.id),
+        environment_id: Set(Some(environment.id)),
+        key: Set("WEBHOOK_TARGET".to_string()),
+        value: Set(containing.clone()),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    env_var_environments::ActiveModel {
+        env_var_id: Set(var.id),
+        environment_id: Set(environment.id),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+
+    let service = create_deployment_service_for_test(db.clone());
+    let mut active: environments::ActiveModel = environment.clone().into();
+    active.credential_delivery =
+        Set(temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery::File);
+    active.update(db.as_ref()).await?;
+
+    // Without the planner the declared secrets cannot be read: refused,
+    // never imported without them.
+    let refused = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await
+        .expect_err("file delivery needs the planner");
+    assert!(
+        refused.to_string().contains("workflow planner"),
+        "{refused}"
+    );
+
+    service.set_workflow_planner(Arc::new(planner_for_test(&db)?));
+    let imported = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await?;
+    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
+    assert!(
+        vars.values().all(|value| !value.contains(DECLARED)),
+        "a variable of the run still carries the declared secret: {:?}",
+        vars.keys()
+    );
+    assert_eq!(
+        vars.get("WEBHOOK_TARGET_FILE").map(String::as_str),
+        Some("/run/secrets/WEBHOOK_TARGET")
+    );
+    let files: HashMap<&str, &str> = imported
+        .secret_files
+        .iter()
+        .map(|file| (file.name.as_str(), file.value.as_str()))
+        .collect();
+    assert_eq!(
+        files.get("WEBHOOK_TARGET").copied(),
+        Some(containing.as_str())
+    );
+    assert_eq!(files.get("SIGNING_SECRET").copied(), Some(DECLARED));
+
+    // Switched back to `env`: the run gets the variable in its environment,
+    // as it did before file delivery existed, and no files.
+    let mut active: environments::ActiveModel = environment.clone().into();
+    active.credential_delivery =
+        Set(temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery::Env);
+    active.update(db.as_ref()).await?;
+    let mut on_worker: deployment_containers::ActiveModel = container.clone().into();
+    on_worker.node_id = Set(Some(insert_worker_node(&db).await?));
+    on_worker.update(db.as_ref()).await?;
+    let imported = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await?;
+    assert!(imported.secret_files.is_empty());
+    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
+    assert_eq!(vars.get("WEBHOOK_TARGET"), Some(&containing));
+    Ok(())
+}
+
+/// A promotion or rollback builds its deploy job without a fresh plan.
+/// Under file delivery it is given the environment's declared secrets, as a
+/// fresh deployment's job is, so its replicas' delivery moves a variable
+/// that contains one into a file. Under `env` it gets none, as before.
+#[tokio::test]
+async fn a_reused_image_deploy_under_file_delivery_gets_the_declared_secrets(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
+
+    const DECLARED: &str = "declared-secret-value-9e30b2";
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping the reused image declared secret test");
+        return Ok(());
+    }
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, _) = setup_test_data(&db).await?;
+    insert_declared_secret(&db, project.id, "SIGNING_SECRET", DECLARED).await?;
+    let service = create_deployment_service_for_test(db.clone());
+
+    let configure = |environment: environments::Model| {
+        let service = &service;
+        let project = &project;
+        async move {
+            let builder = crate::jobs::DeployImageJobBuilder::new(
+                project.slug.clone(),
+                temps_core::docker_socket_grant::DeployCaller::Platform,
+            )
+            .job_id("deploy".to_string())
+            .build_job_id("build".to_string())
+            .target(crate::jobs::DeploymentTarget::Docker {
+                registry_url: "local".to_string(),
+                network: None,
+            })
+            .service_name(project.slug.clone());
+            service
+                .configure_reuse_deploy_builder(
+                    builder,
+                    project,
+                    &environment,
+                    "nginx:latest",
+                    &HashMap::new(),
+                )
+                .await
+        }
+    };
+    let as_files = environments::Model {
+        credential_delivery: EnvironmentCredentialDelivery::File,
+        ..environment.clone()
+    };
+
+    // Without the planner the deploy is refused, not built without them.
+    let Err(refused) = configure(as_files.clone()).await else {
+        panic!("file delivery needs the planner");
+    };
+    assert!(
+        refused.to_string().contains("reused image nginx:latest"),
+        "{refused}"
+    );
+
+    service.set_workflow_planner(Arc::new(planner_for_test(&db)?));
+    let job = configure(as_files)
+        .await?
+        .build(Arc::new(MockContainerDeployer::new()))?;
+    assert_eq!(
+        job.config()
+            .secrets
+            .get("SIGNING_SECRET")
+            .map(String::as_str),
+        Some(DECLARED)
+    );
+
+    let job = configure(environment)
+        .await?
+        .build(Arc::new(MockContainerDeployer::new()))?;
+    assert!(job.config().secrets.is_empty(), "env delivery is unchanged");
+    Ok(())
+}
+
+async fn insert_worker_node(
+    db: &Arc<temps_database::DbConnection>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let node = nodes::ActiveModel {
+        name: Set("worker-declared".to_string()),
+        token_hash: Set("unused".to_string()),
+        token_encrypted: Set(None),
+        address: Set("https://127.0.0.1:1".to_string()),
+        private_address: Set("127.0.0.1".to_string()),
+        role: Set("worker".to_string()),
+        status: Set("active".to_string()),
+        labels: Set(serde_json::json!({})),
+        capacity: Set(serde_json::json!({})),
+        dns_resolver_consecutive_failures: Set(0),
+        build_limits: Set(None),
+        public_ingress_enabled: Set(false),
+        public_ingress_unsupported_reasons: Set(serde_json::json!([])),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    Ok(node.id)
+}
+
 // Helper function to setup a test deployment with a container
 async fn setup_test_deployment(
     db: &Arc<temps_database::DbConnection>,
@@ -7418,6 +7667,7 @@ async fn a_reused_image_deploy_keeps_its_environments_recording() {
                     &std::collections::HashMap::new(),
                 )
                 .await
+                .expect("an env environment needs no declared secrets")
                 .build(Arc::new(MockContainerDeployer::new()))
                 .expect("valid deploy job");
             job.config().recorded_egress

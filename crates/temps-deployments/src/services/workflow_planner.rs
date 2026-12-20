@@ -1075,7 +1075,13 @@ impl WorkflowPlanner {
     /// Scoping matches the `gather_environment_variables` model:
     ///   - Secrets with junction rows to this environment are included.
     ///   - Secrets with no junction rows are treated as project-wide.
-    async fn gather_secrets(
+    ///
+    /// Also read by paths that create a container without a fresh plan (a
+    /// job cron run, a promotion, a rollback) when the environment delivers
+    /// credentials as files (ADR-137), through
+    /// `DeploymentService::file_delivery_secrets`. Carries secret values;
+    /// never log them.
+    pub(crate) async fn gather_secrets(
         &self,
         project: &projects::Model,
         environment: &environments::Model,

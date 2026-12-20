@@ -394,7 +394,7 @@ impl DeploymentService {
         environment: &environments::Model,
         image_name: &str,
         local_environment_variables: &HashMap<String, String>,
-    ) -> crate::jobs::DeployImageJobBuilder {
+    ) -> Result<crate::jobs::DeployImageJobBuilder, DeploymentError> {
         if let Some(scheduler) = self.node_scheduler.get() {
             builder = builder.node_scheduler(scheduler.clone());
         }
@@ -409,7 +409,21 @@ impl DeploymentService {
             .egress_recorder(self.egress_recorder.get().cloned());
         // And its credential delivery: a promoted or rolled-back image's
         // replicas receive credentials the way a fresh deployment's would.
+        // Under `file` that takes the declared secrets too: a variable that
+        // contains one moves into a file only when the delivery rule is
+        // given what to search for, and they are files beside it. Under
+        // `env` a reused image's replicas get none, as before.
         builder = builder.credential_delivery(environment.credential_delivery);
+        let declared = self
+            .file_delivery_secrets(
+                project,
+                environment,
+                &format!("the replicas of reused image {image_name}"),
+            )
+            .await?;
+        if !declared.is_empty() {
+            builder = builder.secrets(declared);
+        }
         builder = builder
             .encryption_service(self.encryption_service.clone())
             .config_service(self.config_service.clone())
@@ -505,7 +519,7 @@ impl DeploymentService {
             }
         }
 
-        builder
+        Ok(builder)
     }
 
     pub(super) async fn fail_reuse_deployment(

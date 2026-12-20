@@ -457,7 +457,7 @@ impl DeploymentService {
                     &image_name,
                     &resolved_env,
                 )
-                .await;
+                .await?;
 
             let provenance = self
                 .reuse_image_provenance(

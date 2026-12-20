@@ -747,7 +747,7 @@ impl DeploymentService {
                     &image_name,
                     &resolved_env,
                 )
-                .await;
+                .await?;
 
             let provenance = match reused_image_provenance {
                 Some(provenance) => provenance,
