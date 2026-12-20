@@ -182,6 +182,7 @@ async fn agent_keys_are_issued_only_from_a_vault_with_a_bounded_expiry() {
                     row.created_at + Duration::days(AGENT_KEY_MAX_DAYS + 1),
                 )),
             },
+            true,
         )
         .await
         .unwrap_err();
@@ -200,6 +201,7 @@ async fn agent_keys_are_issued_only_from_a_vault_with_a_bounded_expiry() {
                 permissions: None,
                 expires_at: Some(None),
             },
+            true,
         )
         .await
         .unwrap_err();
@@ -207,6 +209,69 @@ async fn agent_keys_are_issued_only_from_a_vault_with_a_bounded_expiry() {
         matches!(error, ApiKeyServiceError::ExpiryRequired { api_key_id } if api_key_id == row.id),
         "{error}"
     );
+}
+
+/// Whether an agent key's expiry changes is decided against the row the
+/// update writes. A non-administrator who read day 30 and sends it back
+/// after an administrator shortened it to day 1 is changing it, and is
+/// refused; sending the current value back with a rename is not.
+#[tokio::test]
+async fn a_stale_expiry_from_a_non_administrator_cannot_undo_a_shortening() {
+    let (db, service, issuer, bundle_id) = setup().await;
+    let (row, _) = ApiKeyService::insert_agent_key(
+        db.db.as_ref(),
+        issuer.id,
+        "stale expiry",
+        &bundle_id,
+        Utc::now() + Duration::days(30),
+    )
+    .await
+    .unwrap();
+    let read_before = row.expires_at;
+    let shortened = Utc::now() + Duration::days(1);
+    let expiry = |at| UpdateApiKeyRequest {
+        name: None,
+        is_active: None,
+        permissions: None,
+        expires_at: Some(at),
+    };
+
+    service
+        .update_api_key(issuer.id, row.id, expiry(Some(shortened)), true)
+        .await
+        .unwrap();
+    let error = service
+        .update_api_key(issuer.id, row.id, expiry(read_before), false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ApiKeyServiceError::AgentKeyAdminOnly { api_key_id, .. } if api_key_id == row.id
+        ),
+        "{error}"
+    );
+    let stored = service.get_api_key(issuer.id, row.id).await.unwrap();
+    assert_eq!(
+        stored.expires_at.map(|at| at.timestamp()),
+        Some(shortened.timestamp())
+    );
+
+    // The current value with a rename needs no administrator.
+    let renamed = service
+        .update_api_key(
+            issuer.id,
+            row.id,
+            UpdateApiKeyRequest {
+                name: Some("renamed".into()),
+                ..expiry(stored.expires_at)
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "renamed");
+    assert_eq!(renamed.expires_at, stored.expires_at);
 }
 
 #[tokio::test]

@@ -375,26 +375,11 @@ pub async fn update_api_key(
     .filter_map(|(field, set)| set.then_some(field))
     .collect::<Vec<_>>();
 
-    if request.expires_at.is_some() {
-        let target = state
-            .api_key_service
-            .get_api_key(auth.user_id(), api_key_id)
-            .await
-            .map_err(|e| e.to_problem())?;
-        let unchanged = matches!(request.expires_at, Some(at) if at == target.expires_at);
-        if !unchanged {
-            require_admin_for_agent_key(
-                &auth,
-                &target.role_type,
-                api_key_id,
-                "change the expiry of",
-            )?;
-        }
-    }
-
+    // The service decides whether the expiry changes against the row it
+    // locks and writes, and refuses a non-administrator there.
     let api_key = state
         .api_key_service
-        .update_api_key(auth.user_id(), api_key_id, request.into())
+        .update_api_key(auth.user_id(), api_key_id, request.into(), auth.is_admin())
         .await
         .map_err(|e| e.to_problem())?;
 
@@ -631,7 +616,8 @@ pub async fn rotate_api_key(
         );
     }
 
-    Ok(Json(rotated))
+    // The new secret is shown this once, like a created key's.
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(rotated)))
 }
 
 #[utoipa::path(
@@ -1199,6 +1185,56 @@ mod tests {
             assert_eq!(error.status_code, StatusCode::FORBIDDEN);
             assert_eq!(error.body["title"], "Instance Admin Required");
         }
+    }
+
+    /// A rotated secret is returned once and must not be cached, like a
+    /// created key's.
+    #[tokio::test]
+    async fn a_rotated_secret_is_not_cached() {
+        use sea_orm::{ActiveModelTrait, Set};
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping rotated secret caching: database unavailable");
+            return;
+        }
+        let db = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let owner = users::ActiveModel {
+            name: Set("rotator".into()),
+            email: Set("rotator@example.com".into()),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+        let service = Arc::new(ApiKeyService::new(db.db.clone()));
+        let key = service
+            .create_api_key(owner.id, custom_request(vec!["projects:read"]).into())
+            .await
+            .unwrap();
+        let state = Arc::new(ApiKeyState {
+            api_key_service: service,
+            telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+            audit_service: Arc::new(NoopAuditLogger),
+            sensitive_action_authorizer: Arc::new(AllowAuthorizer),
+            agent_key_listener: None,
+        });
+        let response = match rotate_api_key(
+            RequireAuth(AuthContext::new_persisted_session(owner, Role::Admin, 1)),
+            State(state),
+            Extension(request_metadata()),
+            Path(key.id),
+        )
+        .await
+        {
+            Ok(response) => response.into_response(),
+            Err(error) => panic!("rotation failed: {:?}", error.body),
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     }
 
     #[tokio::test]

@@ -860,15 +860,22 @@ impl ApiKeyService {
         Ok(ApiKeyResponse::from(api_key))
     }
 
+    /// Update one of `user_id`'s keys. `caller_is_admin` says whether the
+    /// caller may change an agent key's expiry: that decision is taken against
+    /// the row this transaction locks and writes, so a concurrent change
+    /// cannot turn an unchanged expiry into an unauthorized one.
     pub async fn update_api_key(
         &self,
         user_id: i32,
         api_key_id: i32,
         request: UpdateApiKeyRequest,
+        caller_is_admin: bool,
     ) -> Result<ApiKeyResponse, ApiKeyServiceError> {
+        let txn = self.db.begin().await?;
         let api_key = ApiKeyEntity::find_by_id(api_key_id)
             .filter(temps_entities::api_keys::Column::UserId.eq(user_id))
-            .one(self.db.as_ref())
+            .lock_exclusive()
+            .one(&txn)
             .await?
             .ok_or_else(|| {
                 ApiKeyServiceError::NotFound(format!(
@@ -896,6 +903,20 @@ impl ApiKeyService {
         if api_key.bundle_id.is_some() {
             if request.is_active == Some(true) && !api_key.is_active {
                 return Err(ApiKeyServiceError::AgentKeyRevoked { api_key_id });
+            }
+            // Only an administrator moves an agent key's expiry. Sending the
+            // stored value back unchanged is allowed for anyone who may edit
+            // the key, so a rename does not need an administrator.
+            let changes_expiry = match request.expires_at {
+                Some(Some(expires_at)) => api_key.expires_at != Some(expires_at),
+                Some(None) => api_key.expires_at.is_some(),
+                None => false,
+            };
+            if changes_expiry && !caller_is_admin {
+                return Err(ApiKeyServiceError::AgentKeyAdminOnly {
+                    api_key_id,
+                    action: "change the expiry of",
+                });
             }
             if let Some(Some(expires_at)) = request.expires_at {
                 let latest = api_key.created_at + chrono::Duration::days(AGENT_KEY_MAX_DAYS);
@@ -928,7 +949,7 @@ impl ApiKeyService {
                     .filter(temps_entities::api_keys::Column::UserId.eq(user_id))
                     .filter(temps_entities::api_keys::Column::Name.eq(new_name))
                     .filter(temps_entities::api_keys::Column::Id.ne(api_key_id))
-                    .one(self.db.as_ref())
+                    .one(&txn)
                     .await?;
 
                 if existing_key.is_some() {
@@ -957,7 +978,8 @@ impl ApiKeyService {
         }
         api_key_active.updated_at = Set(Utc::now());
 
-        let updated_api_key = api_key_active.update(self.db.as_ref()).await?;
+        let updated_api_key = api_key_active.update(&txn).await?;
+        txn.commit().await?;
 
         Ok(ApiKeyResponse::from(updated_api_key))
     }
@@ -1249,7 +1271,8 @@ impl ApiKeyService {
             permissions: None,
             expires_at: None,
         };
-        self.update_api_key(user_id, api_key_id, request).await
+        self.update_api_key(user_id, api_key_id, request, false)
+            .await
     }
 
     pub async fn activate_api_key(
@@ -1263,7 +1286,8 @@ impl ApiKeyService {
             permissions: None,
             expires_at: None,
         };
-        self.update_api_key(user_id, api_key_id, request).await
+        self.update_api_key(user_id, api_key_id, request, false)
+            .await
     }
 
     /// Rotate an API key's secret in place.

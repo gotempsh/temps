@@ -1085,6 +1085,7 @@ async fn moving_an_agent_key_s_expiry_earlier_cuts_its_sessions() {
             permissions: None,
             expires_at: Some(Some(expiry)),
         },
+        true,
     )
     .await
     .unwrap();
@@ -1111,6 +1112,7 @@ async fn moving_an_agent_key_s_expiry_earlier_cuts_its_sessions() {
             permissions: None,
             expires_at: Some(Some(Utc::now() + Duration::days(20))),
         },
+        true,
     )
     .await
     .unwrap();
