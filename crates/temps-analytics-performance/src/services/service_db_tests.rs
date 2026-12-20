@@ -227,7 +227,10 @@ async fn speed_visitor_rows_count_against_the_shared_creation_cap() {
 
     // Event ingest (sharing the budget) used up the rest of the minute.
     let events_side = (*cap).clone();
-    while events_side.allow(p).await {}
+    let mut n = 0;
+    while events_side.allow(p, &format!("event-visitor-{n}")).await {
+        n += 1;
+    }
 
     service
         .record_performance_metrics(sample(p, None, Some("over-cap"), "/over"))
@@ -240,6 +243,57 @@ async fn speed_visitor_rows_count_against_the_shared_creation_cap() {
         .await
         .expect("count");
     assert_eq!(rows, 1, "no visitor row is created over the cap");
+}
+
+/// The page view's ingest can create the visitor between this sample's
+/// lookup and the cap refusing it. The sample then links to that row
+/// instead of recording with no visitor.
+#[tokio::test]
+async fn a_refused_sample_links_the_visitor_another_path_created_meanwhile() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let p = project(&db, "speed-visitor-race").await;
+    // Event ingest used up the minute's budget (a clone shares it, without
+    // the hook, so filling it lands no row).
+    let budget = VisitorCreationCap::new();
+    let mut n = 0;
+    while budget.allow(p, &format!("event-visitor-{n}")).await {
+        n += 1;
+    }
+    let hook_db = db.clone();
+    let cap = budget.clone().with_refusal_hook(move |project_id| {
+        let db = hook_db.clone();
+        async move {
+            // The page view's upsert lands in the gap.
+            visitor_row(&db, project_id, "raced").await;
+        }
+    });
+    assert!(
+        visitor::Entity::find()
+            .filter(visitor::Column::VisitorId.eq("raced"))
+            .one(db.as_ref())
+            .await
+            .expect("query")
+            .is_none(),
+        "the row appears only once the sample's lookup has missed"
+    );
+    let service = PerformanceService::new(db.clone(), Arc::new(cap));
+
+    service
+        .record_performance_metrics(sample(p, None, Some("raced"), "/raced"))
+        .await
+        .expect("records");
+
+    let raced = visitor::Entity::find()
+        .filter(visitor::Column::ProjectId.eq(p))
+        .filter(visitor::Column::VisitorId.eq("raced"))
+        .one(db.as_ref())
+        .await
+        .expect("query")
+        .expect("the other path's row");
+    assert_eq!(stored(&db, p, "/raced").await.visitor_id, Some(raced.id));
 }
 
 /// A visitor row a Speed sample creates records the request's location the
@@ -318,7 +372,10 @@ async fn only_a_sample_linked_to_its_visitor_keeps_its_session_id() {
         .await
         .expect("excluded sample");
     let events_side = (*cap).clone();
-    while events_side.allow(p).await {}
+    let mut n = 0;
+    while events_side.allow(p, &format!("event-visitor-{n}")).await {
+        n += 1;
+    }
     service
         .record_performance_metrics(sample(p, Some("capped-session"), Some("capped"), "/capped"))
         .await

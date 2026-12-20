@@ -1208,18 +1208,25 @@ impl PerformanceService {
         // A visitor a traffic filter hid (for example by the referrer it
         // arrived from) keeps an older SDK's samples, which carry no referrer
         // to judge, out of the Speed reports too.
-        let excluded = config.excluded
+        let mut excluded = config.excluded
             || (!config.referrer_checked && visitor_row.is_some_and(|v| filter_hidden(&v)));
         // Measured before the page view created the visitor's row: create it,
         // so the sample is linked and its late update can find it anywhere.
         // Excluded traffic, datacenter traffic the project excludes included,
         // gets no visitor row from a Speed sample.
         // A new row counts against the project's visitor-creation budget,
-        // shared with event ingest; over it, the sample records unlinked.
+        // shared with event ingest (once per visitor id, so this sample and
+        // its page view racing the same first visit spend one slot); over
+        // it, the sample records unlinked, unless the row appeared since the
+        // lookup above (the page view's ingest created it meanwhile).
         let visitor_id_i32 = match (visitor_found, config.visitor_id.as_deref()) {
             (Some(found), _) => Some(found),
             (None, Some(vis_id)) if !excluded && !config.datacenter_excluded => {
-                if self.visitor_creation_cap.allow(config.project_id).await {
+                if self
+                    .visitor_creation_cap
+                    .allow(config.project_id, vis_id)
+                    .await
+                {
                     Some(
                         self.ensure_visitor_row(
                             config.project_id,
@@ -1230,6 +1237,14 @@ impl PerformanceService {
                         )
                         .await?,
                     )
+                } else if let Some(created) = visitor::Entity::find()
+                    .filter(visitor::Column::VisitorId.eq(vis_id))
+                    .filter(visitor::Column::ProjectId.eq(config.project_id))
+                    .one(self.db.as_ref())
+                    .await?
+                {
+                    excluded = excluded || (!config.referrer_checked && filter_hidden(&created));
+                    Some(created.id)
                 } else {
                     tracing::warn!(
                         project_id = config.project_id,

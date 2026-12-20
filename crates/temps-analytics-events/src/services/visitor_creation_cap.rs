@@ -4,8 +4,21 @@
 //! One per-project budget for creating `visitor` rows from client-supplied
 //! ids, shared by every ingest path that creates them on a lookup miss
 //! (events and Speed samples), so no path is a way around it.
+//!
+//! A budget slot is charged once per visitor id within the window. A first
+//! page view and its Speed sample usually miss the same visitor at the same
+//! time; both upserts converge on one row, so the second request must not
+//! spend a second slot, and must not be refused for a visitor the first one
+//! was admitted to create.
 
-use temps_analytics::AnalyticsIngestRateLimiter;
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
+use std::future::Future;
+use std::hash::BuildHasher;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
 /// Cap on new `visitor` rows created per project per minute via a lookup
 /// miss. Before ADR-040, `visitor_id` only ever came from a server-issued
@@ -18,11 +31,44 @@ use temps_analytics::AnalyticsIngestRateLimiter;
 /// project regardless of how many ingest keys or paths target it.
 pub const MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE: i32 = 120;
 
+const WINDOW: Duration = Duration::from_secs(60);
+
+/// Called when the cap refuses, before the caller re-reads the visitor.
+/// Only tests set it, to land another path's row in exactly that gap.
+type RefusalHook = Arc<dyn Fn(i32) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// Per project, the visitor ids admitted within the window: when, and a
+/// hash of the id.
+type Admissions = HashMap<i32, Vec<(Instant, u64)>>;
+
 /// The shared budget behind [`MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE`].
 /// Cloning shares the budget: every clone counts against the same window.
-#[derive(Debug, Clone, Default)]
+///
+/// Memory: per project, at most `MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE`
+/// admissions (an instant and a 64-bit hash of the visitor id), since an
+/// admission is only recorded while the window has room. The lock is taken
+/// only on a visitor lookup miss, never per request.
+#[derive(Clone)]
 pub struct VisitorCreationCap {
-    limiter: AnalyticsIngestRateLimiter,
+    admissions: Arc<Mutex<Admissions>>,
+    hasher: Arc<RandomState>,
+    refusal_hook: Option<RefusalHook>,
+}
+
+impl std::fmt::Debug for VisitorCreationCap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VisitorCreationCap").finish_non_exhaustive()
+    }
+}
+
+impl Default for VisitorCreationCap {
+    fn default() -> Self {
+        Self {
+            admissions: Arc::default(),
+            hasher: Arc::new(RandomState::new()),
+            refusal_hook: None,
+        }
+    }
 }
 
 impl VisitorCreationCap {
@@ -30,12 +76,46 @@ impl VisitorCreationCap {
         Self::default()
     }
 
-    /// Whether one more `visitor` row may be created for `project_id` now.
-    /// An allowed call counts against the project's budget.
-    pub async fn allow(&self, project_id: i32) -> bool {
-        self.limiter
-            .check(project_id, Some(MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE))
-            .await
+    /// Whether a `visitor` row for `visitor_id` may be created in
+    /// `project_id` now. The first admission of a visitor id in the window
+    /// counts against the project's budget; asking again for the same id
+    /// within the window (another ingest path racing the same first visit)
+    /// is admitted without spending another slot.
+    pub async fn allow(&self, project_id: i32, visitor_id: &str) -> bool {
+        let key = self.hasher.hash_one(visitor_id);
+        let now = Instant::now();
+        let allowed = {
+            let mut admissions = self.admissions.lock().await;
+            let window = admissions.entry(project_id).or_default();
+            window.retain(|(at, _)| now.duration_since(*at) < WINDOW);
+            if window.iter().any(|(_, admitted)| *admitted == key) {
+                true
+            } else if window.len() >= MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE as usize {
+                false
+            } else {
+                window.push((now, key));
+                true
+            }
+        };
+        if !allowed {
+            if let Some(hook) = &self.refusal_hook {
+                hook(project_id).await;
+            }
+        }
+        allowed
+    }
+
+    /// Test seam: run `hook` each time the cap refuses, before the caller
+    /// re-reads the visitor, to simulate another path creating the row in
+    /// that gap.
+    #[doc(hidden)]
+    pub fn with_refusal_hook<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: Fn(i32) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.refusal_hook = Some(Arc::new(move |project_id| Box::pin(hook(project_id))));
+        self
     }
 }
 
@@ -47,13 +127,70 @@ mod tests {
     async fn clones_share_one_budget_per_project() {
         let events = VisitorCreationCap::new();
         let speed = events.clone();
-        for _ in 0..MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE {
-            assert!(events.allow(1).await);
+        for n in 0..MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE {
+            assert!(events.allow(1, &format!("visitor-{n}")).await);
         }
         assert!(
-            !speed.allow(1).await,
+            !speed.allow(1, "one-more").await,
             "a clone must see the budget the other path used up"
         );
-        assert!(speed.allow(2).await, "another project has its own budget");
+        assert!(
+            speed.allow(2, "one-more").await,
+            "another project has its own budget"
+        );
+    }
+
+    /// A first page view and its Speed sample both miss the same visitor.
+    /// Whichever asks second is admitted for that visitor without a second
+    /// slot, even when the first took the last one.
+    #[tokio::test]
+    async fn the_same_visitor_is_charged_once_across_paths() {
+        let events = VisitorCreationCap::new();
+        let speed = events.clone();
+        for n in 0..MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE - 1 {
+            assert!(events.allow(1, &format!("visitor-{n}")).await);
+        }
+        assert!(speed.allow(1, "shared").await, "the last slot");
+        assert!(
+            events.allow(1, "shared").await,
+            "the page view of the visitor the Speed sample was admitted for"
+        );
+        assert!(
+            !events.allow(1, "someone-else").await,
+            "the budget is spent; the repeat did not free or take a slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repeat_does_not_spend_a_slot() {
+        let cap = VisitorCreationCap::new();
+        for _ in 0..3 {
+            assert!(cap.allow(1, "same").await);
+        }
+        for n in 0..MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE - 1 {
+            assert!(
+                cap.allow(1, &format!("visitor-{n}")).await,
+                "slot {n} was not taken by the repeats"
+            );
+        }
+        assert!(!cap.allow(1, "over").await);
+    }
+
+    #[tokio::test]
+    async fn the_refusal_hook_runs_only_on_refusal() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let cap = VisitorCreationCap::new().with_refusal_hook(move |_| {
+            let seen = seen.clone();
+            async move {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        for n in 0..MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE {
+            assert!(cap.allow(1, &format!("visitor-{n}")).await);
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!cap.allow(1, "over").await);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

@@ -1621,192 +1621,212 @@ WHERE project_id = $1
             // impossible. On the keyed path it's a client-supplied string, so
             // omitting this filter would let any project's ingest key update
             // (and read-attribute) another project's visitor row.
-            let visitor_record = visitor::Entity::find()
-                .filter(visitor::Column::VisitorId.eq(visitor_id.clone()))
-                .filter(visitor::Column::ProjectId.eq(project_id))
-                .one(self.db.as_ref())
-                .await
-                .map_err(EventsError::Database)?;
+            //
+            // A miss the creation cap refuses reads the visitor once more:
+            // another path (this visitor's Speed sample, the proxy's own
+            // upsert) can create the row while this one is in flight, and an
+            // event that finds it links to it instead of recording unlinked.
+            let mut refused = false;
+            loop {
+                let visitor_record = visitor::Entity::find()
+                    .filter(visitor::Column::VisitorId.eq(visitor_id.clone()))
+                    .filter(visitor::Column::ProjectId.eq(project_id))
+                    .one(self.db.as_ref())
+                    .await
+                    .map_err(EventsError::Database)?;
 
-            let touched: Option<i32> = match visitor_record {
-                Some(v) => {
-                    // Keep `visitor.last_seen` fresh on every ingested event so
-                    // the "live visitors" list (which queries
-                    // `visitor.last_seen`) stays in sync with the
-                    // active-visitor badge (which queries `events.timestamp`).
-                    // Without this, only requests that traverse the proxy bump
-                    // `last_seen`, so JS-driven heartbeats/page_leave events
-                    // would tick the badge but leave the detail list empty.
-                    // `has_activity` is stamped on the first event per visitor.
-                    let mut active_visitor: visitor::ActiveModel = v.clone().into();
-                    active_visitor.last_seen = sea_orm::ActiveValue::Set(chrono::Utc::now());
-                    if !v.has_activity {
-                        active_visitor.has_activity = sea_orm::ActiveValue::Set(true);
-                    }
-                    // A bot user agent flags the visitor for good. Traffic
-                    // filters (datacenter, spam referrer, user rules) judge one
-                    // request: they hide a visitor only while it has no counted
-                    // activity, and a visitor hidden that way reappears with
-                    // its first counted event -- after the rule is removed, or
-                    // when it returns from an allowed network. The filtered
-                    // event itself stays excluded either way.
-                    //
-                    // Concurrent events for one visitor read the same row, so
-                    // the filter-driven writes below are conditional updates
-                    // checked against the stored row, never writes of this
-                    // event's snapshot: a bot verdict another event stored in
-                    // between must not be cleared, and a counted event must
-                    // not be hidden behind.
-                    let flagged_by_filter = v.is_crawler
-                        && crate::traffic_settings::FilteredTrafficReason::from_crawler_name(
-                            v.crawler_name.as_deref(),
-                        ) != crate::traffic_settings::FilteredTrafficReason::Bot;
-                    if ua_is_crawler && (!v.is_crawler || flagged_by_filter) {
-                        // Replacing a filter reason with the bot's name keeps a
-                        // later counted event from un-hiding a real bot.
-                        active_visitor.is_crawler = sea_orm::ActiveValue::Set(true);
-                        active_visitor.crawler_name =
-                            sea_orm::ActiveValue::Set(visitor_crawler_name.clone());
-                    } else if let (Some(reason), false, false) =
-                        (exclusion, v.has_activity, v.is_crawler)
-                    {
-                        // A placeholder the proxy created before this first
-                        // event: no counted activity yet, so this is a first
-                        // visit like a lookup miss. Must run before the touch
-                        // below marks the row active.
-                        self.hide_inactive_visitor(v.id, reason).await;
-                    }
-                    // Backfill first-touch attribution left NULL by a writer
-                    // that didn't have it -- specifically `session-replay/init`'s
-                    // lookup-miss upsert (issue #980), which only knows
-                    // visitor id/project/environment/user-agent and leaves
-                    // referrer/channel/UTM empty. Only ever fills a NULL,
-                    // never overwrites a value a previous writer already
-                    // recorded, matching "first_*" (first-touch) semantics.
-                    if v.first_referrer.is_none() {
-                        if let Some(ref r) = referrer {
-                            active_visitor.first_referrer =
-                                sea_orm::ActiveValue::Set(Some(r.clone()));
+                let touched: Option<i32> = match visitor_record {
+                    Some(v) => {
+                        // Keep `visitor.last_seen` fresh on every ingested event so
+                        // the "live visitors" list (which queries
+                        // `visitor.last_seen`) stays in sync with the
+                        // active-visitor badge (which queries `events.timestamp`).
+                        // Without this, only requests that traverse the proxy bump
+                        // `last_seen`, so JS-driven heartbeats/page_leave events
+                        // would tick the badge but leave the detail list empty.
+                        // `has_activity` is stamped on the first event per visitor.
+                        let mut active_visitor: visitor::ActiveModel = v.clone().into();
+                        active_visitor.last_seen = sea_orm::ActiveValue::Set(chrono::Utc::now());
+                        if !v.has_activity {
+                            active_visitor.has_activity = sea_orm::ActiveValue::Set(true);
                         }
-                    }
-                    if v.first_referrer_hostname.is_none() {
-                        if let Some(ref rh) = referrer_hostname {
-                            active_visitor.first_referrer_hostname =
-                                sea_orm::ActiveValue::Set(Some(rh.clone()));
+                        // A bot user agent flags the visitor for good. Traffic
+                        // filters (datacenter, spam referrer, user rules) judge one
+                        // request: they hide a visitor only while it has no counted
+                        // activity, and a visitor hidden that way reappears with
+                        // its first counted event -- after the rule is removed, or
+                        // when it returns from an allowed network. The filtered
+                        // event itself stays excluded either way.
+                        //
+                        // Concurrent events for one visitor read the same row, so
+                        // the filter-driven writes below are conditional updates
+                        // checked against the stored row, never writes of this
+                        // event's snapshot: a bot verdict another event stored in
+                        // between must not be cleared, and a counted event must
+                        // not be hidden behind.
+                        let flagged_by_filter = v.is_crawler
+                            && crate::traffic_settings::FilteredTrafficReason::from_crawler_name(
+                                v.crawler_name.as_deref(),
+                            ) != crate::traffic_settings::FilteredTrafficReason::Bot;
+                        if ua_is_crawler && (!v.is_crawler || flagged_by_filter) {
+                            // Replacing a filter reason with the bot's name keeps a
+                            // later counted event from un-hiding a real bot.
+                            active_visitor.is_crawler = sea_orm::ActiveValue::Set(true);
+                            active_visitor.crawler_name =
+                                sea_orm::ActiveValue::Set(visitor_crawler_name.clone());
+                        } else if let (Some(reason), false, false) =
+                            (exclusion, v.has_activity, v.is_crawler)
+                        {
+                            // A placeholder the proxy created before this first
+                            // event: no counted activity yet, so this is a first
+                            // visit like a lookup miss. Must run before the touch
+                            // below marks the row active.
+                            self.hide_inactive_visitor(v.id, reason).await;
                         }
-                    }
-                    if v.first_channel.is_none() {
-                        active_visitor.first_channel =
-                            sea_orm::ActiveValue::Set(Some(channel.to_string()));
-                    }
-                    if v.first_utm_source.is_none() {
-                        if let Some(ref s) = utm_source {
-                            active_visitor.first_utm_source =
-                                sea_orm::ActiveValue::Set(Some(s.clone()));
+                        // Backfill first-touch attribution left NULL by a writer
+                        // that didn't have it -- specifically `session-replay/init`'s
+                        // lookup-miss upsert (issue #980), which only knows
+                        // visitor id/project/environment/user-agent and leaves
+                        // referrer/channel/UTM empty. Only ever fills a NULL,
+                        // never overwrites a value a previous writer already
+                        // recorded, matching "first_*" (first-touch) semantics.
+                        if v.first_referrer.is_none() {
+                            if let Some(ref r) = referrer {
+                                active_visitor.first_referrer =
+                                    sea_orm::ActiveValue::Set(Some(r.clone()));
+                            }
                         }
-                    }
-                    if v.first_utm_medium.is_none() {
-                        if let Some(ref m) = utm_medium {
-                            active_visitor.first_utm_medium =
-                                sea_orm::ActiveValue::Set(Some(m.clone()));
+                        if v.first_referrer_hostname.is_none() {
+                            if let Some(ref rh) = referrer_hostname {
+                                active_visitor.first_referrer_hostname =
+                                    sea_orm::ActiveValue::Set(Some(rh.clone()));
+                            }
                         }
-                    }
-                    if v.first_utm_campaign.is_none() {
-                        if let Some(ref c) = utm_campaign {
-                            active_visitor.first_utm_campaign =
-                                sea_orm::ActiveValue::Set(Some(c.clone()));
+                        if v.first_channel.is_none() {
+                            active_visitor.first_channel =
+                                sea_orm::ActiveValue::Set(Some(channel.to_string()));
                         }
+                        if v.first_utm_source.is_none() {
+                            if let Some(ref s) = utm_source {
+                                active_visitor.first_utm_source =
+                                    sea_orm::ActiveValue::Set(Some(s.clone()));
+                            }
+                        }
+                        if v.first_utm_medium.is_none() {
+                            if let Some(ref m) = utm_medium {
+                                active_visitor.first_utm_medium =
+                                    sea_orm::ActiveValue::Set(Some(m.clone()));
+                            }
+                        }
+                        if v.first_utm_campaign.is_none() {
+                            if let Some(ref c) = utm_campaign {
+                                active_visitor.first_utm_campaign =
+                                    sea_orm::ActiveValue::Set(Some(c.clone()));
+                            }
+                        }
+                        // A Speed sample that arrived before the first page view
+                        // can create the row with no location (its address had no
+                        // geolocation yet); the first event that has one fills it.
+                        // Like the first-touch columns, a stored value is kept.
+                        if v.ip_address_id.is_none() && ip_geolocation_id.is_some() {
+                            active_visitor.ip_address_id =
+                                sea_orm::ActiveValue::Set(ip_geolocation_id);
+                        }
+                        // The retention sweep can delete a visitor between the
+                        // read above and this write; see `touch_visitor`.
+                        let touched = self
+                            .touch_visitor(active_visitor, v.id, visitor_id, project_id)
+                            .await;
+                        // A counted event brings back a filter-hidden visitor. Also
+                        // tried after a first event, which may race an excluded
+                        // one hiding the row.
+                        if touched.is_some()
+                            && !is_crawler
+                            && (flagged_by_filter || !v.has_activity)
+                        {
+                            self.recover_filtered_visitor(v.id).await;
+                        }
+                        touched
                     }
-                    // A Speed sample that arrived before the first page view
-                    // can create the row with no location (its address had no
-                    // geolocation yet); the first event that has one fills it.
-                    // Like the first-touch columns, a stored value is kept.
-                    if v.ip_address_id.is_none() && ip_geolocation_id.is_some() {
-                        active_visitor.ip_address_id = sea_orm::ActiveValue::Set(ip_geolocation_id);
-                    }
-                    // The retention sweep can delete a visitor between the
-                    // read above and this write; see `touch_visitor`.
-                    let touched = self
-                        .touch_visitor(active_visitor, v.id, visitor_id, project_id)
-                        .await;
-                    // A counted event brings back a filter-hidden visitor. Also
-                    // tried after a first event, which may race an excluded
-                    // one hiding the row.
-                    if touched.is_some() && !is_crawler && (flagged_by_filter || !v.has_activity) {
-                        self.recover_filtered_visitor(v.id).await;
-                    }
-                    touched
-                }
-                None => None,
-            };
+                    None => None,
+                };
 
-            match touched {
-                Some(id) => Some(id),
-                None if !self.visitor_creation_cap.allow(project_id).await => {
-                    tracing::warn!(
-                        visitor_id = %visitor_id,
-                        project_id,
-                        "Refusing to create a new visitor row: project is over its \
-                         per-minute visitor-creation cap; event will record with \
-                         visitor_id=NULL"
-                    );
-                    None
-                }
-                None => {
-                    // The cookie decrypted to a valid UUID, but no row exists
-                    // for it yet. The proxy creates this row asynchronously
-                    // (`ProxyLogBatchWriter`, flushed every 500ms) -- a
-                    // brand-new visitor's very first pageview can race ahead
-                    // of that flush and land here first. Without this
-                    // fallback, the event keeps `visitor_id = NULL` forever
-                    // (no retry, no backfill exists), which silently drops it
-                    // from every `COUNT(DISTINCT visitor_id)` metric. `ON
-                    // CONFLICT` makes this idempotent with the proxy's own
-                    // upsert: whichever writer lands first creates the row,
-                    // the other just bumps `last_seen`.
-                    match self
-                        .upsert_visitor_on_miss(
-                            visitor_id,
+                break match touched {
+                    Some(id) => Some(id),
+                    None if refused => {
+                        tracing::warn!(
+                            visitor_id = %visitor_id,
                             project_id,
-                            environment_id,
-                            user_agent.clone(),
-                            ip_geolocation_id,
-                            // A visitor whose first event is excluded (a bot,
-                            // or traffic a filter matched) starts out hidden
-                            // from visitor lists; a filter-hidden one
-                            // reappears with its first counted event (see
-                            // above).
-                            is_crawler,
-                            visitor_crawler_name.clone(),
-                            referrer.clone(),
-                            referrer_hostname.clone(),
-                            Some(channel.to_string()),
-                            utm_source.clone(),
-                            utm_medium.clone(),
-                            utm_campaign.clone(),
-                        )
-                        .await
+                            "Refusing to create a new visitor row: project is over its \
+                             per-minute visitor-creation cap; event will record with \
+                             visitor_id=NULL"
+                        );
+                        None
+                    }
+                    None if !self
+                        .visitor_creation_cap
+                        .allow(project_id, visitor_id)
+                        .await =>
                     {
-                        Ok(id) => {
-                            tracing::debug!(
-                                visitor_id = %visitor_id,
+                        refused = true;
+                        continue;
+                    }
+                    None => {
+                        // The cookie decrypted to a valid UUID, but no row exists
+                        // for it yet. The proxy creates this row asynchronously
+                        // (`ProxyLogBatchWriter`, flushed every 500ms) -- a
+                        // brand-new visitor's very first pageview can race ahead
+                        // of that flush and land here first. Without this
+                        // fallback, the event keeps `visitor_id = NULL` forever
+                        // (no retry, no backfill exists), which silently drops it
+                        // from every `COUNT(DISTINCT visitor_id)` metric. `ON
+                        // CONFLICT` makes this idempotent with the proxy's own
+                        // upsert: whichever writer lands first creates the row,
+                        // the other just bumps `last_seen`.
+                        match self
+                            .upsert_visitor_on_miss(
+                                visitor_id,
                                 project_id,
-                                visitor_row_id = id,
-                                "Created visitor row from event ingest (lookup miss -- proxy's async upsert hadn't landed yet)"
-                            );
-                            Some(id)
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                visitor_id = %visitor_id,
-                                project_id,
-                                error = %e,
-                                "Failed to upsert visitor on lookup miss; event will record with visitor_id=NULL"
-                            );
-                            None
+                                environment_id,
+                                user_agent.clone(),
+                                ip_geolocation_id,
+                                // A visitor whose first event is excluded (a bot,
+                                // or traffic a filter matched) starts out hidden
+                                // from visitor lists; a filter-hidden one
+                                // reappears with its first counted event (see
+                                // above).
+                                is_crawler,
+                                visitor_crawler_name.clone(),
+                                referrer.clone(),
+                                referrer_hostname.clone(),
+                                Some(channel.to_string()),
+                                utm_source.clone(),
+                                utm_medium.clone(),
+                                utm_campaign.clone(),
+                            )
+                            .await
+                        {
+                            Ok(id) => {
+                                tracing::debug!(
+                                    visitor_id = %visitor_id,
+                                    project_id,
+                                    visitor_row_id = id,
+                                    "Created visitor row from event ingest (lookup miss -- proxy's async upsert hadn't landed yet)"
+                                );
+                                Some(id)
+                            }
+                            Err(e) => {
+                                tracing::error!(
+                                    visitor_id = %visitor_id,
+                                    project_id,
+                                    error = %e,
+                                    "Failed to upsert visitor on lookup miss; event will record with visitor_id=NULL"
+                                );
+                                None
+                            }
                         }
                     }
-                }
+                };
             }
         } else {
             None
@@ -6295,6 +6315,129 @@ pub(crate) mod tests {
             visitor_count_over_cap, visitor_count_at_cap,
             "no new visitor row should be created once the project is over its creation cap"
         );
+    }
+
+    /// A first page view and its Speed sample race the same new visitor. The
+    /// sample's ingest takes the project's last creation slot and creates the
+    /// row while the page view's lookup is in flight; the cap then refuses the
+    /// page view. The event must link to the row that now exists, not record
+    /// with `visitor_id = NULL`.
+    #[tokio::test]
+    async fn a_refused_event_links_the_visitor_another_path_created_meanwhile() {
+        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+        use temps_entities::{projects, source_type::SourceType, visitor};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("visitor-race-test".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("visitor-race-test".to_string()),
+            source_type: Set(SourceType::Git),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("Failed to insert test project");
+
+        // The Speed path used up the minute's budget (a clone shares it,
+        // without the hook, so filling it lands no row).
+        let budget = VisitorCreationCap::new();
+        let mut n = 0;
+        while budget
+            .allow(project.id, &format!("speed-visitor-{n}"))
+            .await
+        {
+            n += 1;
+        }
+        let hook_db = db.clone();
+        let cap = budget.clone().with_refusal_hook(move |project_id| {
+            let db = hook_db.clone();
+            async move {
+                // The Speed sample's upsert lands in the gap.
+                let now = chrono::Utc::now();
+                visitor::ActiveModel {
+                    visitor_id: Set("raced-visitor".to_string()),
+                    project_id: Set(project_id),
+                    first_seen: Set(now),
+                    last_seen: Set(now),
+                    ..Default::default()
+                }
+                .insert(db.as_ref())
+                .await
+                .expect("the other path's visitor row");
+            }
+        });
+        assert!(
+            visitor::Entity::find()
+                .filter(visitor::Column::VisitorId.eq("raced-visitor"))
+                .one(db.as_ref())
+                .await
+                .expect("query")
+                .is_none(),
+            "the row appears only once the event's lookup has missed"
+        );
+        let service = AnalyticsEventsService::new(db.clone()).with_visitor_creation_cap(cap);
+
+        let event = service
+            .record_event(
+                project.id,
+                None,
+                None,
+                Some("raced-session".to_string()),
+                Some("raced-visitor".to_string()),
+                "page_view",
+                serde_json::json!({}),
+                "/",
+                "",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("records");
+
+        let raced = visitor::Entity::find()
+            .filter(visitor::Column::ProjectId.eq(project.id))
+            .filter(visitor::Column::VisitorId.eq("raced-visitor"))
+            .one(db.as_ref())
+            .await
+            .expect("query")
+            .expect("the other path's row");
+        assert_eq!(event.visitor_id, Some(raced.id));
+        let touched = visitor::Entity::find_by_id(raced.id)
+            .one(db.as_ref())
+            .await
+            .expect("query")
+            .expect("row");
+        assert!(touched.has_activity, "the linked event counts as activity");
     }
 
     /// Regression test: `record_event` must self-heal the `request_sessions`
