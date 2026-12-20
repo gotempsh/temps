@@ -128,7 +128,10 @@ the setting off (the default) nothing changes.
 - `sessions.created_at`, nullable: existing sessions honestly have no known
   issue time, and the column is a catalog-only change.
 - `AppSettings::session_lifetime_hours`, 1 to 2,160, default 168 (the seven
-  days it was), applied to sessions issued afterwards.
+  days it was), applied to sessions issued afterwards. A sign-in that cannot
+  read it issues the shortest lifetime, and a settings document with an
+  unrelated malformed section keeps the stored value instead of falling back
+  to the default.
 - `GET /users/me/sessions`, `DELETE /users/me/sessions/{session_id}` and
   `POST /users/me/sessions/revoke-others` for the account holder;
   `DELETE /users/{user_id}/sessions` for an administrator. A session is
@@ -139,7 +142,9 @@ the setting off (the default) nothing changes.
 
 Linking an identity (and whether a permit was spent), a refused sign-in with
 both subjects, a withheld role, its confirmation or dismissal, a link reset,
-and every session revocation are audit entries. Refusals are also logged at
+and every session revocation are audit entries. A link commits together with
+the sign-in's role sync, so a failed sync leaves neither a link nor its audit
+entry, and the callback runs to completion when the browser disconnects. Refusals are also logged at
 `warn!` under `temps_auth::oidc::abuse`.
 
 ### D7. The assistant cannot reach any of it

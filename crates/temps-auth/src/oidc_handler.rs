@@ -394,7 +394,17 @@ pub async fn oidc_callback(
         );
         redirect_login_error("state_invalid")
     } else {
-        complete_callback(&state, &metadata, query).await
+        // Resolving the user writes the identity link, the role sync and their
+        // audit entries; a browser that closes the tab mid-callback must not
+        // cut that short between the writes and the audit
+        // (REVIEW.md "A disconnect is not a cancel").
+        let task_state = Arc::clone(&state);
+        let task_metadata = metadata.clone();
+        crate::handler_task::run_to_completion("complete a single sign-on callback", async move {
+            Ok(complete_callback(&task_state, &task_metadata, query).await)
+        })
+        .await
+        .unwrap_or_else(|_| redirect_login_error("internal_error"))
     };
     insert_no_store_no_referrer(response.headers_mut());
 
@@ -2016,6 +2026,48 @@ mod login_binding_http_tests {
             );
             assert!(is_pending(&fixture, "state-two").await, "{label}");
         }
+    }
+
+    /// A browser that gives up mid-callback (closes the tab, times out) must
+    /// not cancel the callback between its writes: the login state is still
+    /// consumed once whatever held it up lets go.
+    #[tokio::test]
+    async fn a_callback_whose_browser_hangs_up_still_finishes() {
+        use sea_orm::{QuerySelect, TransactionTrait};
+        let Some(fixture) = fixture(&["state-one"]).await else {
+            return;
+        };
+        let cookie = {
+            let set =
+                login_binding_cookie(&fixture.state.cookie_crypto, "state-one", false).unwrap();
+            set.to_str().unwrap().split(';').next().unwrap().to_string()
+        };
+        // Hold the login state row so the callback blocks inside its write.
+        let holder = fixture._db.db.begin().await.unwrap();
+        oidc_login_states::Entity::find()
+            .filter(oidc_login_states::Column::State.eq("state-one"))
+            .lock_exclusive()
+            .one(&holder)
+            .await
+            .unwrap()
+            .expect("pending login state");
+
+        let request = callback(&fixture.app, "code=abc&state=state-one", Some(&cookie));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), request)
+                .await
+                .is_err(),
+            "the browser hangs up while the callback waits on the row"
+        );
+        holder.commit().await.unwrap();
+
+        for _ in 0..100 {
+            if !is_pending(&fixture, "state-one").await {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the callback was cancelled with its browser: the login state was never consumed");
     }
 
     #[tokio::test]

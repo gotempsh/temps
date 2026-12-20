@@ -1971,14 +1971,39 @@ async fn get_settings_on<C: sea_orm::ConnectionTrait>(
 /// administrator can configure: falling back to the default could hand out a
 /// session that outlives a shorter limit the administrator set, and a stored
 /// expiry cannot be shortened later.
-async fn session_lifetime_on<C: sea_orm::ConnectionTrait>(conn: &C) -> Duration {
-    let hours = match get_settings_on(conn).await {
-        Ok(settings) => settings.effective_session_lifetime_hours(),
+async fn session_lifetime_on<C>(conn: &C) -> Duration
+where
+    C: sea_orm::ConnectionTrait + TransactionTrait,
+{
+    // Inside a savepoint: on Postgres a statement that fails server-side
+    // (a missing table, a permission error) aborts the whole enclosing
+    // transaction, and the session insert after it would fail too. Rolling
+    // back to the savepoint leaves the caller's transaction usable.
+    let savepoint = match conn.begin().await {
+        Ok(savepoint) => savepoint,
+        Err(error) => {
+            warn!(
+                %error,
+                "Could not open a savepoint to read the session lifetime setting; issuing the shortest allowed lifetime"
+            );
+            return Duration::hours(i64::from(temps_config::SESSION_LIFETIME_HOURS_MIN));
+        }
+    };
+    let hours = match get_settings_on(&savepoint).await {
+        Ok(settings) => {
+            if let Err(error) = savepoint.commit().await {
+                warn!(%error, "Could not release the session lifetime savepoint");
+            }
+            settings.effective_session_lifetime_hours()
+        }
         Err(error) => {
             warn!(
                 %error,
                 "Could not read the session lifetime setting; issuing the shortest allowed lifetime"
             );
+            if let Err(error) = savepoint.rollback().await {
+                warn!(%error, "Could not roll back the session lifetime savepoint");
+            }
             temps_config::SESSION_LIFETIME_HOURS_MIN
         }
     };
@@ -2444,6 +2469,42 @@ mod tests {
             }]])
             .into_connection();
         assert_eq!(session_lifetime_on(&configured).await, Duration::hours(12));
+    }
+
+    /// On Postgres a failed statement aborts its transaction. A settings
+    /// read that fails server-side must not take the session insert after it
+    /// down with it: the sign-in still gets a session, with the shortest
+    /// lifetime.
+    #[tokio::test]
+    async fn a_settings_read_failing_inside_the_sign_in_transaction_still_issues_a_session() {
+        let Some((db, auth_service)) = setup_test_env_with_mfa_setting(false).await else {
+            return;
+        };
+        let user = create_test_user(&db.db, "lifetime@example.com", "password123").await;
+        sea_orm::ConnectionTrait::execute_unprepared(
+            db.db.as_ref(),
+            "ALTER TABLE settings RENAME TO settings_unavailable",
+        )
+        .await
+        .unwrap();
+
+        let before = Utc::now();
+        let token = auth_service
+            .create_session(user.id)
+            .await
+            .expect("the failed settings read must not abort the sign-in transaction");
+        let session = sessions::Entity::find()
+            .filter(sessions::Column::SessionToken.eq(stored_session_token(&token)))
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .expect("the session was written");
+        let lifetime = session.expires_at - before;
+        let shortest = Duration::hours(i64::from(temps_config::SESSION_LIFETIME_HOURS_MIN));
+        assert!(
+            lifetime <= shortest && lifetime > shortest - Duration::minutes(1),
+            "expected the shortest lifetime, got {lifetime}"
+        );
     }
 
     #[tokio::test]
