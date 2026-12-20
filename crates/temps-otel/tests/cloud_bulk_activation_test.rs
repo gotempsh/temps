@@ -64,10 +64,11 @@ use temps_entities::cloud_telemetry_fidelity::CloudTelemetryFidelity;
 use temps_entities::cloud_telemetry_write_mode::CloudTelemetryWriteMode;
 use temps_otel::services::cloud_bulk_activation_worker::BulkActivationTuning;
 use temps_otel::services::{
-    BulkActivationCycle, BulkJobProjectPlan, CloudBackfillProgressService, CloudBackfillSource,
-    CloudBulkActivationError, CloudBulkActivationService, CloudBulkActivationWorker,
-    CloudPolicyCache, EnqueueBulkJobRequest, PurchaseActivationTrigger, TelemetryWriteModeService,
-    ANOMALY_PAUSE_CODE, MIN_ANOMALY_BUDGET_BYTES, UNESTIMATED_PAUSE_CODE,
+    BulkActivationCycle, BulkJobProjectPlan, CloudBackfillCursor, CloudBackfillProgressService,
+    CloudBackfillSource, CloudBulkActivationError, CloudBulkActivationService,
+    CloudBulkActivationWorker, CloudPolicyCache, EnqueueBulkJobRequest, PurchaseActivationTrigger,
+    TelemetryWriteModeService, ANOMALY_PAUSE_CODE, MIN_ANOMALY_BUDGET_BYTES,
+    UNESTIMATED_PAUSE_CODE,
 };
 use uuid::Uuid;
 
@@ -276,7 +277,10 @@ impl Harness {
     }
 
     fn jobs(&self) -> Arc<CloudBulkActivationService> {
-        Arc::new(CloudBulkActivationService::new(self.db.clone()))
+        Arc::new(CloudBulkActivationService::new(
+            self.db.clone(),
+            Some(Arc::clone(&self.link)),
+        ))
     }
 
     /// A worker built the way `OtelPlugin` builds one, with every dependency
@@ -432,6 +436,7 @@ fn plan(project_id: i32, from: DBDateTime, to: DBDateTime, spans: u64) -> BulkJo
         window_to: to,
         estimated_spans: spans,
         estimated_bytes: spans * 128,
+        resume_from: CloudBackfillCursor::default(),
     }
 }
 
@@ -1033,12 +1038,37 @@ async fn a_new_job_after_a_cancelled_one_starts_where_it_stopped() {
         "the resume quote must count only the spans the cancelled job did not deliver"
     );
 
+    // A plan quoted from the window's start (taken before the cancellation)
+    // no longer describes what a new job would send, so it is refused rather
+    // than enqueued with a starting point it did not count from.
+    let stale = jobs
+        .enqueue_job(EnqueueBulkJobRequest {
+            trigger: BulkJobTrigger::Operator,
+            requested_by_user_id: None,
+            plan_hash: None,
+            projects: vec![plan(project, day(0), day(PROJECT_ONE_DAYS), total as u64)],
+        })
+        .await;
+    assert!(
+        matches!(
+            stale,
+            Err(CloudBulkActivationError::ResumePointChanged { project_id, .. }) if project_id == project
+        ),
+        "{stale:?}"
+    );
+
+    // The quoted plan carries its resume point, and a second quote taken at
+    // the same moment is still outstanding.
+    let quoted = BulkJobProjectPlan {
+        resume_from: resume_from.clone(),
+        ..plan(project, day(0), day(PROJECT_ONE_DAYS), quote.spans)
+    };
     let second = jobs
         .enqueue_job(EnqueueBulkJobRequest {
             trigger: BulkJobTrigger::Operator,
             requested_by_user_id: None,
             plan_hash: None,
-            projects: vec![plan(project, day(0), day(PROJECT_ONE_DAYS), quote.spans)],
+            projects: vec![quoted.clone()],
         })
         .await
         .expect("the resume job must be queued");
@@ -1078,6 +1108,265 @@ async fn a_new_job_after_a_cancelled_one_starts_where_it_stopped() {
     assert_eq!(
         finished.projects[0].spans_shipped,
         finished.projects[0].estimated_spans
+    );
+
+    // The second, still-valid quote was counted from the cancelled run's
+    // cursor. That run's remainder has now been delivered, so a job from this
+    // quote would start from the window's start with an estimate that covers
+    // only the remainder; it is refused (409 at the API) for a re-estimate.
+    let duplicate = jobs
+        .enqueue_job(EnqueueBulkJobRequest {
+            trigger: BulkJobTrigger::Operator,
+            requested_by_user_id: None,
+            plan_hash: None,
+            projects: vec![quoted],
+        })
+        .await;
+    assert!(
+        matches!(
+            duplicate,
+            Err(CloudBulkActivationError::ResumePointChanged { project_id, .. }) if project_id == project
+        ),
+        "{duplicate:?}"
+    );
+    assert_eq!(harness.stub.total() as i64, total, "nothing more was sent");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_enrollment_mid_job_aborts_the_whole_job_and_its_cursors_are_not_inherited() {
+    // A job is approved for the destination the link pointed at when it was
+    // created. Re-enrolling (here, the stub issues another tenant) stops the
+    // whole job: the next project is never switched or shipped under the new
+    // destination, and the cursor the first project reached is delivery
+    // evidence for the previous tenant only.
+    let Some(harness) = Harness::start(Duration::from_millis(120)).await else {
+        return;
+    };
+    let first = harness
+        .project("bulk-reenroll-first", CloudTelemetryFidelity::Queryable)
+        .await;
+    let second = harness
+        .project("bulk-reenroll-second", CloudTelemetryFidelity::Queryable)
+        .await;
+    for offset in 0..PROJECT_ONE_DAYS {
+        harness
+            .insert_spans(
+                first,
+                &format!("reenroll-a{offset}"),
+                day(offset),
+                SPANS_PER_DAY,
+            )
+            .await;
+    }
+    harness
+        .insert_spans(second, "reenroll-b", day(0), SPANS_PER_DAY)
+        .await;
+    let total_first = (PROJECT_ONE_DAYS as usize * SPANS_PER_DAY) as u64;
+
+    let jobs = harness.jobs();
+    let job_id = jobs
+        .enqueue_job(EnqueueBulkJobRequest {
+            trigger: BulkJobTrigger::Operator,
+            requested_by_user_id: None,
+            plan_hash: None,
+            projects: vec![
+                plan(first, day(0), day(PROJECT_ONE_DAYS), total_first),
+                plan(second, day(0), day(1), SPANS_PER_DAY as u64),
+            ],
+        })
+        .await
+        .expect("the job must be queued")
+        .job
+        .id;
+
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let worker = harness.worker(jobs.clone(), Arc::clone(&harness.link));
+    let running = tokio::spawn(async move { worker.run_once(&rx).await });
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            let shipped = harness
+                .scalar::<i64>(
+                    "SELECT spans_shipped AS v FROM cloud_telemetry_bulk_job_projects \
+                     WHERE job_id = $1 AND project_id = $2",
+                    vec![job_id.into(), first.into()],
+                )
+                .await
+                .unwrap_or(0);
+            if shipped > 0 && (shipped as u64) < total_first {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a chunk must be acknowledged before the re-enrollment");
+    harness
+        .link
+        .enroll("bulk-activation-other-tenant")
+        .await
+        .expect("the link must re-enroll");
+
+    let cycle = tokio::time::timeout(TEST_TIMEOUT, running)
+        .await
+        .expect("the worker must return")
+        .expect("the worker task must not panic");
+    assert_eq!(
+        cycle,
+        BulkActivationCycle::Aborted {
+            job_id,
+            reason: temps_otel::services::BulkAbortReason::DestinationChanged,
+        }
+    );
+
+    let detail = jobs.job_detail(job_id).await.expect("job must be readable");
+    assert_eq!(detail.job.status, BulkJobStatus::Aborted);
+    assert!(
+        detail
+            .job
+            .abort_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("destination_changed: ")),
+        "{:?}",
+        detail.job.abort_reason
+    );
+    let second_row = detail
+        .projects
+        .iter()
+        .find(|row| row.project_id == second)
+        .expect("the second project has a row");
+    assert_eq!(second_row.status, BulkJobProjectStatus::Pending);
+    assert_eq!(second_row.spans_shipped, 0);
+    assert_eq!(
+        harness.write_mode_of(second).await,
+        "local",
+        "the next project must not be switched for the new destination"
+    );
+    assert!(
+        !harness
+            .stub
+            .received()
+            .iter()
+            .any(|span_id| span_id.starts_with("reenroll-b")),
+        "nothing of the next project may be sent"
+    );
+
+    // The first project's cursor was reached under the previous tenant. The
+    // new destination inherits none of it, so a new quote counts the whole
+    // window again.
+    let resume_points = jobs
+        .resume_points(&[(first, day(0))])
+        .await
+        .expect("the resume points must be readable");
+    assert!(resume_points.is_empty(), "{resume_points:?}");
+    assert!(jobs.active_job().await.expect("readable").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_queued_before_a_re_enrollment_is_aborted_rather_than_run() {
+    // The job never started, and the instance was then enrolled again: it was
+    // approved for the previous destination, so it is aborted the first time
+    // anything asks for the active job (here the worker), not run.
+    let Some(harness) = Harness::start(Duration::ZERO).await else {
+        return;
+    };
+    let project = harness
+        .project("bulk-reenroll-pending", CloudTelemetryFidelity::Queryable)
+        .await;
+    harness
+        .insert_spans(project, "reenroll-pending", day(0), SPANS_PER_DAY)
+        .await;
+
+    let jobs = harness.jobs();
+    let job_id = jobs
+        .enqueue_job(EnqueueBulkJobRequest {
+            trigger: BulkJobTrigger::Operator,
+            requested_by_user_id: None,
+            plan_hash: None,
+            projects: vec![plan(project, day(0), day(1), SPANS_PER_DAY as u64)],
+        })
+        .await
+        .expect("the job must be queued")
+        .job
+        .id;
+    // The credential's issue time is recorded to the microsecond; make sure
+    // the re-enrollment is observably later than the job.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    harness
+        .link
+        .enroll("bulk-activation-other-tenant")
+        .await
+        .expect("the link must re-enroll");
+
+    let worker = harness.worker(jobs.clone(), Arc::clone(&harness.link));
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    assert_eq!(worker.run_once(&rx).await, BulkActivationCycle::Idle);
+
+    let job = jobs.job(job_id).await.expect("job must be readable");
+    assert_eq!(job.status, BulkJobStatus::Aborted);
+    assert!(job
+        .abort_reason
+        .as_deref()
+        .is_some_and(|reason| reason.starts_with("destination_changed: ")));
+    assert_eq!(harness.stub.total(), 0, "nothing was sent");
+    assert_eq!(harness.write_mode_of(project).await, "local");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_span_just_after_a_chunk_boundary_is_shipped() {
+    // Daily chunks used to step one millisecond past each boundary, so a
+    // span stored (at microsecond precision) 500 µs after midnight fell
+    // between two chunks and was never read, while the job still reported
+    // itself complete.
+    let Some(harness) = Harness::start(Duration::ZERO).await else {
+        return;
+    };
+    let project = harness
+        .project("bulk-chunk-boundary", CloudTelemetryFidelity::Queryable)
+        .await;
+    harness
+        .insert_spans(project, "boundary-before", day(0), 1)
+        .await;
+    harness
+        .insert_spans(
+            project,
+            "boundary-after",
+            day(1) + chrono::Duration::microseconds(500),
+            1,
+        )
+        .await;
+    harness
+        .insert_spans(project, "boundary-on", day(1), 1)
+        .await;
+
+    let jobs = harness.jobs();
+    jobs.enqueue_job(EnqueueBulkJobRequest {
+        trigger: BulkJobTrigger::Operator,
+        requested_by_user_id: None,
+        plan_hash: None,
+        projects: vec![plan(project, day(0), day(2), 3)],
+    })
+    .await
+    .expect("the job must be queued");
+
+    let worker = harness.worker(jobs.clone(), Arc::clone(&harness.link));
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let cycle = run_to_completion(&worker, &rx).await;
+    assert!(
+        matches!(cycle, BulkActivationCycle::Finished { .. }),
+        "{cycle:?}"
+    );
+
+    let mut received = harness.stub.received();
+    received.sort();
+    assert_eq!(
+        received,
+        vec![
+            "boundary-after-0".to_string(),
+            "boundary-before-0".to_string(),
+            "boundary-on-0".to_string(),
+        ],
+        "every span is sent exactly once, including the one on the boundary and the one just \
+         after it"
     );
 }
 
@@ -1277,6 +1566,7 @@ async fn the_estimate_an_operator_confirms_is_exactly_what_gets_shipped() {
         window_to,
         estimated_spans: estimate.spans,
         estimated_bytes: estimate.estimated_metered_bytes,
+        resume_from: CloudBackfillCursor::default(),
     }];
 
     let key = [42u8; 32];
@@ -1777,6 +2067,7 @@ async fn a_runaway_project_is_stopped_mid_window_and_the_job_carries_on() {
                     window_to: day(3),
                     estimated_spans: 1,
                     estimated_bytes: 1,
+                    resume_from: CloudBackfillCursor::default(),
                 },
                 plan(after, day(0), day(1), SPANS_PER_DAY as u64),
             ],
@@ -1945,6 +2236,7 @@ async fn a_project_with_no_estimate_is_bounded_rather_than_shipped_without_a_lim
                 window_to: day(3),
                 estimated_spans: 0,
                 estimated_bytes: 0,
+                resume_from: CloudBackfillCursor::default(),
             }],
         })
         .await

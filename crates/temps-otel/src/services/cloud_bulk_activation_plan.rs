@@ -45,6 +45,7 @@ use sha2::{Digest, Sha256};
 use temps_core::crypto::constant_time_eq;
 use temps_core::DBDateTime;
 
+use crate::services::cloud_backfill::CloudBackfillCursor;
 use crate::services::cloud_bulk_activation::BulkJobProjectPlan;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -64,7 +65,9 @@ pub const PLAN_TOKEN_TTL_SECONDS: i64 = 15 * 60;
 
 /// Wire format marker. Bumped if the payload encoding ever changes, so an old
 /// token is rejected with "re-estimate" rather than misparsed.
-const PLAN_TOKEN_VERSION: &str = "v1";
+/// `v2` added each project's resume point. A `v1` token names none, so it
+/// cannot prove which range its estimate counted and is refused.
+const PLAN_TOKEN_VERSION: &str = "v2";
 
 /// Ceiling on how many projects one plan may name.
 ///
@@ -255,7 +258,11 @@ pub fn verify_plan_token(
 
 // ── Encoding ───────────────────────────────────────────────────────────────
 
-/// `v1|<expires_ms>|<pid>:<from_ms>:<to_ms>:<spans>:<bytes>;…`
+/// `v2|<expires_ms>|<pid>:<from_ms>:<to_ms>:<spans>:<bytes>:<resume>;…`
+///
+/// `<resume>` is empty for an estimate that starts at the window's start, and
+/// otherwise `<start_us>/<row_id>/<hex(span_id)>`, each segment empty when that
+/// part of the cursor is absent.
 ///
 /// A flat, deterministic text encoding rather than JSON: the bytes that are
 /// signed and the bytes that are parsed must be identical, and a serializer
@@ -266,12 +273,13 @@ fn encode_payload(expires_at: DBDateTime, projects: &[BulkJobProjectPlan]) -> St
         .into_iter()
         .map(|plan| {
             format!(
-                "{}:{}:{}:{}:{}",
+                "{}:{}:{}:{}:{}:{}",
                 plan.project_id,
                 plan.window_from.timestamp_millis(),
                 plan.window_to.timestamp_millis(),
                 plan.estimated_spans,
-                plan.estimated_bytes
+                plan.estimated_bytes,
+                encode_resume_point(&plan.resume_from)
             )
         })
         .collect();
@@ -328,10 +336,10 @@ fn decode_payload(payload: &str) -> Result<(DBDateTime, Vec<BulkJobProjectPlan>)
 
 fn decode_project(entry: &str) -> Result<BulkJobProjectPlan, PlanTokenError> {
     let fields: Vec<&str> = entry.split(':').collect();
-    if fields.len() != 5 {
+    if fields.len() != 6 {
         return Err(PlanTokenError::Malformed {
             reason: format!(
-                "one of its project entries has {} field(s) rather than 5",
+                "one of its project entries has {} field(s) rather than 6",
                 fields.len()
             ),
         });
@@ -364,12 +372,81 @@ fn decode_project(entry: &str) -> Result<BulkJobProjectPlan, PlanTokenError> {
         }
     })?;
 
+    let resume_from = decode_resume_point(project_id, fields[5])?;
+
     Ok(BulkJobProjectPlan {
         project_id,
         window_from,
         window_to,
         estimated_spans,
         estimated_bytes,
+        resume_from,
+    })
+}
+
+fn encode_resume_point(cursor: &CloudBackfillCursor) -> String {
+    if *cursor == CloudBackfillCursor::default() {
+        return String::new();
+    }
+    format!(
+        "{}/{}/{}",
+        cursor
+            .last_start_time
+            .map(|at| at.timestamp_micros().to_string())
+            .unwrap_or_default(),
+        cursor
+            .last_row_id
+            .map(|id| id.to_string())
+            .unwrap_or_default(),
+        cursor
+            .last_span_id
+            .as_deref()
+            .map(|span_id| hex::encode(span_id.as_bytes()))
+            .unwrap_or_default()
+    )
+}
+
+fn decode_resume_point(
+    project_id: i32,
+    encoded: &str,
+) -> Result<CloudBackfillCursor, PlanTokenError> {
+    if encoded.is_empty() {
+        return Ok(CloudBackfillCursor::default());
+    }
+    let malformed = |what: &str| PlanTokenError::Malformed {
+        reason: format!("project {project_id}'s resume point has an unreadable {what}"),
+    };
+    let segments: Vec<&str> = encoded.split('/').collect();
+    let [start_us, row_id, span_id] = segments.as_slice() else {
+        return Err(malformed("shape"));
+    };
+    let last_start_time = match *start_us {
+        "" => None,
+        micros => Some(
+            micros
+                .parse::<i64>()
+                .ok()
+                .and_then(chrono::DateTime::from_timestamp_micros)
+                .ok_or_else(|| malformed("start time"))?,
+        ),
+    };
+    let last_row_id = match *row_id {
+        "" => None,
+        id => Some(id.parse::<i64>().map_err(|_| malformed("row id"))?),
+    };
+    let last_span_id = match *span_id {
+        "" => None,
+        hex_id => Some(
+            hex::decode(hex_id)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .ok_or_else(|| malformed("span id"))?,
+        ),
+    };
+    Ok(CloudBackfillCursor {
+        last_start_time,
+        last_row_id,
+        last_span_id,
     })
 }
 
@@ -413,6 +490,7 @@ mod tests {
             window_to: at("2026-09-01T00:00:00Z"),
             estimated_spans: 1_000 * project_id as u64,
             estimated_bytes: 250_000 * project_id as u64,
+            resume_from: CloudBackfillCursor::default(),
         }
     }
 
@@ -433,6 +511,56 @@ mod tests {
             vec![plan(1), plan(4), plan(9)],
             "the plan comes back in ascending project id, the processing order"
         );
+    }
+
+    #[test]
+    fn the_resume_point_an_estimate_counted_from_is_signed_into_the_plan() {
+        // Enqueueing compares it with where a new job would start; it must
+        // come back exactly, including a span id with characters the encoding
+        // itself uses as separators.
+        let now = at("2026-09-01T12:00:00Z");
+        let timescale = BulkJobProjectPlan {
+            resume_from: CloudBackfillCursor {
+                last_start_time: Some(at("2026-08-03T04:05:06.123456Z")),
+                last_row_id: Some(-42),
+                last_span_id: None,
+            },
+            ..plan(3)
+        };
+        let clickhouse = BulkJobProjectPlan {
+            resume_from: CloudBackfillCursor {
+                last_start_time: Some(at("2026-08-03T04:05:06.123Z")),
+                last_row_id: None,
+                last_span_id: Some("span:with;separators|and/slashes".to_string()),
+            },
+            ..plan(5)
+        };
+        let projects = vec![plan(1), timescale.clone(), clickhouse.clone()];
+
+        let minted = mint_plan_token(&KEY, &projects, now).expect("mint");
+        let verified = verify_plan_token(&KEY, &minted.token, now).expect("verify");
+
+        assert_eq!(verified.projects, vec![plan(1), timescale, clickhouse]);
+    }
+
+    #[test]
+    fn a_v1_token_which_names_no_resume_point_is_refused() {
+        // A v1 plan cannot say which range its estimate counted, so it could
+        // be enqueued after another run moved the starting point.
+        let now = at("2026-09-01T12:00:00Z");
+        let payload = format!(
+            "v1|{}|1:{}:{}:10:20",
+            (now + chrono::Duration::minutes(5)).timestamp_millis(),
+            at("2026-08-01T00:00:00Z").timestamp_millis(),
+            at("2026-09-01T00:00:00Z").timestamp_millis(),
+        );
+        let signature = sign(&KEY, payload.as_bytes()).expect("sign");
+        let token = format!("{}.{signature}", BASE64URL.encode(payload.as_bytes()));
+
+        assert!(matches!(
+            verify_plan_token(&KEY, &token, now),
+            Err(PlanTokenError::UnsupportedVersion { version }) if version == "v1"
+        ));
     }
 
     #[test]

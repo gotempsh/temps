@@ -413,6 +413,35 @@ pub async fn drain_until_idle(
                 );
                 continue;
             }
+            OutboxShipOutcome::DestinationChanged { project_ids, .. } => {
+                // Queued for the credential the instance held before it was
+                // re-enrolled. A tenant change is treated like a disconnect:
+                // nothing was offered, the attempt goes back, and these
+                // projects' queued spans are written to local storage rather
+                // than delivered to the new destination.
+                release_unoffered(outbox, &ids).await;
+                let spilled = spill.spill_projects(&project_ids).await;
+                if spilled == 0 {
+                    return DrainOutcome::Failed {
+                        spans: shipped_spans,
+                        batches: shipped_batches,
+                        reason: format!(
+                            "queued spans of projects {project_ids:?} were queued for the Temps \
+                             Cloud credential this instance held before it was re-enrolled and \
+                             could not be written back to local storage; they stay queued and \
+                             are not sent to the new destination"
+                        ),
+                    };
+                }
+                tracing::warn!(
+                    ?project_ids,
+                    spilled,
+                    "Wrote Cloud-primary spans queued before this instance was re-enrolled with \
+                     Temps Cloud back to local storage instead of sending them to the new \
+                     destination"
+                );
+                continue;
+            }
             OutboxShipOutcome::NotLinked if offered => {
                 // Export was switched off, or the link changed, after the
                 // request started: Cloud may hold the batch. That attempt
@@ -737,15 +766,31 @@ mod tests {
         std::collections::BTreeMap::from([("project_id", project_id.into())])
     }
 
+    /// The project pseudonym under [`linked_link`]'s credential, which is the
+    /// one an enqueue made through that link would have recorded.
+    fn current_project_ref(project_id: i32) -> String {
+        let directory = tempfile::tempdir().expect("temp dir");
+        linked_link(directory.path())
+            .pseudonymize_telemetry_id("project", &project_id.to_string())
+            .expect("pseudonymise under the test credential")
+    }
+
     /// One claimed row of `project_id` holding a span as the queryable
-    /// projection captured it.
+    /// projection captured it under the link's current credential.
     fn claimed_row(project_id: i32) -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
+        claimed_row_with_ref(project_id, current_project_ref(project_id))
+    }
+
+    fn claimed_row_with_ref(
+        project_id: i32,
+        project_ref: String,
+    ) -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
         let payload = serde_json::to_string(&temps_cloud_protocol::SpanRecord {
             trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".into(),
             span_id: "00f067aa0ba902b7".into(),
             name: "GET /orders/{id}".into(),
             attributes: [("url.path".to_string(), "/orders/42".to_string())].into(),
-            project_ref: "project-pseudonym".into(),
+            project_ref,
             ..Default::default()
         })
         .expect("serialize span");
@@ -1100,9 +1145,19 @@ mod tests {
         // NotLinked, but Cloud may already hold the batch: the attempt is
         // recorded, not given back.
         use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+        let directory = tempfile::tempdir().expect("temp dir");
+        let uploading = Arc::new(tokio::sync::Notify::new());
+        let Some(link) = link_with_stalled_upload(directory.path(), uploading.clone()).await else {
+            return;
+        };
+        let link = Arc::new(link);
+        // Enqueued under this link's own credential.
+        let project_ref = link
+            .pseudonymize_telemetry_id("project", "7")
+            .expect("pseudonymise under the test credential");
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![peeked(7)], vec![claimed_row(7)]])
+                .append_query_results([vec![peeked(7)], vec![claimed_row_with_ref(7, project_ref)]])
                 .append_exec_results([
                     MockExecResult {
                         last_insert_id: 0,
@@ -1116,12 +1171,6 @@ mod tests {
                 .into_connection(),
         );
         let outbox = Arc::new(SpanOutbox::new(db.clone(), 1_000_000));
-        let directory = tempfile::tempdir().expect("temp dir");
-        let uploading = Arc::new(tokio::sync::Notify::new());
-        let Some(link) = link_with_stalled_upload(directory.path(), uploading.clone()).await else {
-            return;
-        };
-        let link = Arc::new(link);
 
         let drain = tokio::spawn({
             let (link, outbox) = (link.clone(), outbox.clone());
@@ -1180,6 +1229,55 @@ mod tests {
         assert!(
             log.contains("GREATEST(attempts - 1, 0)"),
             "the claim gives its attempt back before the spill: {log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_queued_before_a_re_enrollment_is_spilled_not_sent_to_the_new_destination() {
+        // The row was enqueued under the credential the instance held before
+        // it was enrolled again (its project pseudonym is that credential's).
+        // A tenant change is a disconnect for what is queued: the attempt goes
+        // back and the project's queued spans are written to local storage,
+        // never re-keyed and sent to the new destination.
+        use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([
+                    vec![peeked(7)],
+                    vec![claimed_row_with_ref(
+                        7,
+                        "pseudonym-under-the-previous-credential".to_string(),
+                    )],
+                ])
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let outbox = SpanOutbox::new(db.clone(), 1_000_000);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = linked_link(directory.path());
+        let spill = RecordingSpill {
+            asked: Default::default(),
+            spilled: 1,
+        };
+
+        let outcome = drain_until_idle(&link, &outbox, &QueryableConsent, &spill, 1).await;
+
+        assert_eq!(
+            outcome,
+            DrainOutcome::Drained {
+                spans: 0,
+                batches: 0
+            },
+            "nothing was sent to Cloud"
+        );
+        assert_eq!(*spill.asked.lock().expect("spill record"), vec![7]);
+        drop(outbox);
+        assert!(
+            transaction_log(db).contains("GREATEST(attempts - 1, 0)"),
+            "the claim gives its attempt back before the spill"
         );
     }
 

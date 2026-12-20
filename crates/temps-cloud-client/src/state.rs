@@ -162,6 +162,15 @@ pub struct EnrollmentState {
     /// Older state files predate durable retries and therefore load as `None`.
     #[serde(default)]
     pub(crate) pending_submission: Option<PendingSubmission>,
+
+    /// When the current (or most recent) credential was issued to this
+    /// instance. Work approved before it was approved for a different
+    /// destination: a different tenant, or at least a different pseudonym key,
+    /// so it must not continue under this credential. Kept across a
+    /// disconnect, replaced by the next enrollment. Older state files predate
+    /// it and load as `None`, which marks nothing as earlier.
+    #[serde(default)]
+    pub credential_issued_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl std::fmt::Debug for EnrollmentState {
@@ -172,6 +181,7 @@ impl std::fmt::Debug for EnrollmentState {
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
             .field("tenant_id", &self.tenant_id)
             .field("account_email", &self.account_email)
+            .field("credential_issued_at", &self.credential_issued_at)
             .field(
                 "pending_submission",
                 &self
@@ -231,6 +241,7 @@ impl EnrollmentState {
             tenant_id: None,
             account_email: None,
             pending_submission: None,
+            credential_issued_at: None,
         }
     }
 
@@ -541,6 +552,33 @@ mod tests {
 
         s.save(&p).unwrap();
         assert_eq!(EnrollmentState::load(&p).unwrap(), Some(s));
+    }
+
+    #[test]
+    fn the_credential_issue_time_survives_a_save_and_an_older_state_loads_without_one() {
+        // It is what binds a bulk activation job to the credential it was
+        // approved under, so it must outlive a restart; a state file written
+        // before it existed marks nothing as approved for another destination.
+        let (_d, p) = temp();
+        let mut state = EnrollmentState::new("https://cloud.test");
+        state.token = Some("inst_abc".into());
+        state.credential_issued_at = Some(
+            chrono::DateTime::parse_from_rfc3339("2026-08-01T12:00:00.123456Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        );
+        state.save(&p).unwrap();
+        assert_eq!(EnrollmentState::load(&p).unwrap(), Some(state));
+
+        let (_older, older) = temp();
+        std::fs::create_dir_all(older.parent().unwrap()).unwrap();
+        std::fs::write(
+            &older,
+            r#"{"instance_id":"00000000-0000-4000-8000-000000000001","base_url":"https://cloud.test","token":"inst_abc","tenant_id":null}"#,
+        )
+        .unwrap();
+        let loaded = EnrollmentState::load(&older).unwrap().unwrap();
+        assert_eq!(loaded.credential_issued_at, None);
     }
 
     #[test]

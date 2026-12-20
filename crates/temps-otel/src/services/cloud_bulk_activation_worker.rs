@@ -500,6 +500,9 @@ impl CloudBulkActivationWorker {
             Err(error) => return defer("find the active job", error),
         };
         let job_id = detail.job.id;
+        // The job is bound to the credential it was approved under; every
+        // project and chunk below re-checks that the link still holds it.
+        let approved_at = detail.job.created_at;
         let planned = detail.projects.len();
 
         if let Err(error) = self.jobs.mark_job_running(job_id).await {
@@ -528,6 +531,20 @@ impl CloudBulkActivationWorker {
                 Err(error) => return defer("read the cancellation flag", error),
             }
 
+            if approved_before_current_credential(&self.link, approved_at) {
+                return match self
+                    .jobs
+                    .abort_job(job_id, BulkAbortReason::DestinationChanged)
+                    .await
+                {
+                    Ok(_) => BulkActivationCycle::Aborted {
+                        job_id,
+                        reason: BulkAbortReason::DestinationChanged,
+                    },
+                    Err(error) => defer("abort the job", error),
+                };
+            }
+
             let project = match self.jobs.next_pending_project(job_id).await {
                 Ok(Some(project)) => project,
                 Ok(None) => {
@@ -542,7 +559,10 @@ impl CloudBulkActivationWorker {
                 Err(error) => return defer("find the next pending project", error),
             };
 
-            match self.activate_project(job_id, &project, shutdown).await {
+            match self
+                .activate_project(job_id, approved_at, &project, shutdown)
+                .await
+            {
                 ProjectOutcome::Settled => continue,
                 ProjectOutcome::Abort(reason) => {
                     // The project the abort interrupted goes back to `pending`
@@ -605,6 +625,7 @@ impl CloudBulkActivationWorker {
     async fn activate_project(
         &self,
         job_id: Uuid,
+        approved_at: DBDateTime,
         project: &BulkJobProject,
         shutdown: &tokio::sync::watch::Receiver<bool>,
     ) -> ProjectOutcome {
@@ -627,6 +648,11 @@ impl CloudBulkActivationWorker {
             return self
                 .skip(job_id, project_id, BulkSkipReason::FidelityNotQueryable)
                 .await;
+        }
+
+        // Not switched for a destination the job was not approved for.
+        if approved_before_current_credential(&self.link, approved_at) {
+            return ProjectOutcome::Abort(BulkAbortReason::DestinationChanged);
         }
 
         if let Err(error) = self.jobs.mark_project_switching(job_id, project_id).await {
@@ -671,13 +697,15 @@ impl CloudBulkActivationWorker {
             tracing::warn!(%job_id, project_id, %error, "Could not mark a project backfilling");
         }
 
-        self.backfill_project(job_id, project, shutdown).await
+        self.backfill_project(job_id, approved_at, project, shutdown)
+            .await
     }
 
     /// Ship one project's window, chunk by chunk, persisting after each.
     async fn backfill_project(
         &self,
         job_id: Uuid,
+        approved_at: DBDateTime,
         project: &BulkJobProject,
         shutdown: &tokio::sync::watch::Receiver<bool>,
     ) -> ProjectOutcome {
@@ -734,6 +762,9 @@ impl CloudBulkActivationWorker {
 
             if *shutdown.borrow() {
                 return ProjectOutcome::Interrupted;
+            }
+            if approved_before_current_credential(&self.link, approved_at) {
+                return ProjectOutcome::Abort(BulkAbortReason::DestinationChanged);
             }
             match self.jobs.cancel_requested(job_id).await {
                 Ok(true) => return ProjectOutcome::Cancelled,
@@ -973,6 +1004,14 @@ impl CloudBulkActivationWorker {
             CloudBackfillError::SubmissionScopeBusy { .. } => {
                 Some(BulkAbortReason::SubmissionScopeBusy)
             }
+            // The batch was refused because the link moved on while it waited.
+            // If it was disconnected or export was switched off, say that;
+            // otherwise it was re-enrolled, and the job (approved for the
+            // previous destination) stops as a whole rather than carrying on
+            // with the next project against the new one.
+            CloudBackfillError::LinkChanged { .. } => {
+                instance_wide_link_failure(&self.link).or(Some(BulkAbortReason::DestinationChanged))
+            }
             _ => instance_wide_link_failure(&self.link),
         }
     }
@@ -1106,6 +1145,14 @@ fn link_snapshot(link: &CloudLink) -> CloudLinkSnapshot {
 ///
 /// Free function so the classification is testable without a worker, a
 /// database or a job.
+/// Whether the link's current credential was issued after `approved_at`: the
+/// instance was re-enrolled since the job was approved, possibly for another
+/// tenant, so the job belongs to the previous destination.
+fn approved_before_current_credential(link: &CloudLink, approved_at: DBDateTime) -> bool {
+    link.credential_issued_at()
+        .is_some_and(|issued_at| approved_at < issued_at)
+}
+
 fn instance_wide_link_failure(link: &CloudLink) -> Option<BulkAbortReason> {
     if !link.is_linked() {
         return Some(BulkAbortReason::NotLinked);
@@ -1122,7 +1169,8 @@ fn instance_wide_link_failure(link: &CloudLink) -> Option<BulkAbortReason> {
     None
 }
 
-/// Slice `[from, to]` into non-overlapping chunks of `chunk_days`.
+/// Slice `[from, to]` into contiguous chunks of `chunk_days`, each starting
+/// where the previous one ended.
 ///
 /// Identical in shape to the CLI's own window splitter, deliberately: the two
 /// paths must advance their cursors over the same boundaries, or an operator
@@ -1140,7 +1188,13 @@ fn split_window(
     while cursor < to {
         let end = std::cmp::min(cursor + chunk, to);
         chunks.push((cursor, end));
-        cursor = end + chrono::Duration::milliseconds(1);
+        // The next chunk starts exactly where this one ended. Both bounds are
+        // inclusive, so the boundary instant is in both; the keyset cursor
+        // carried from one chunk into the next (`(start_time, id) > cursor`)
+        // skips whatever the first already read, so nothing is read twice and,
+        // unlike stepping past the boundary, nothing between the two chunks
+        // (a span 500 µs after it, at storage precision) is skipped.
+        cursor = end;
     }
     if chunks.is_empty() {
         chunks.push((from, to));
@@ -1194,7 +1248,7 @@ mod tests {
     }
 
     #[test]
-    fn the_window_splits_into_chunks_that_cover_it_without_overlap() {
+    fn the_window_splits_into_contiguous_chunks_with_no_gap_between_them() {
         let from = at("2026-08-01T00:00:00Z");
         let to = at("2026-08-04T00:00:00Z");
 
@@ -1204,11 +1258,10 @@ mod tests {
         assert_eq!(chunks[0].0, from);
         assert_eq!(chunks.last().expect("non-empty").1, to);
         for pair in chunks.windows(2) {
-            assert!(
-                pair[0].1 < pair[1].0,
-                "chunks must not overlap: {:?} then {:?}",
-                pair[0],
-                pair[1]
+            assert_eq!(
+                pair[0].1, pair[1].0,
+                "chunks must be contiguous, leaving no instant between them: {:?} then {:?}",
+                pair[0], pair[1]
             );
         }
     }

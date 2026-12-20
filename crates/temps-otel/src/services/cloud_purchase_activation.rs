@@ -178,6 +178,7 @@ impl PurchaseActivationTrigger {
             window_to,
             estimated_spans: 0,
             estimated_bytes: 0,
+            resume_from: resume_from.clone(),
         };
 
         // An ineligible project is enqueued so the worker can record the skip
@@ -378,7 +379,10 @@ mod tests {
         let link = Arc::new(CloudLink::load(directory.path().to_path_buf(), "test"));
         let db = Arc::new(sea_orm::DatabaseConnection::Disconnected);
         let trigger = PurchaseActivationTrigger::new(
-            Arc::new(CloudBulkActivationService::new(db.clone())),
+            Arc::new(CloudBulkActivationService::new(
+                db.clone(),
+                Some(link.clone()),
+            )),
             Arc::new(TelemetryWriteModeService::new(db.clone())),
             Arc::new(CloudPolicyCache::new(db.clone())),
             link,
@@ -430,7 +434,10 @@ mod tests {
 
         let db = Arc::new(sea_orm::DatabaseConnection::Disconnected);
         let trigger = PurchaseActivationTrigger::new(
-            Arc::new(CloudBulkActivationService::new(db.clone())),
+            Arc::new(CloudBulkActivationService::new(
+                db.clone(),
+                Some(link.clone()),
+            )),
             Arc::new(TelemetryWriteModeService::new(db.clone())),
             Arc::new(CloudPolicyCache::new(db.clone())),
             link,

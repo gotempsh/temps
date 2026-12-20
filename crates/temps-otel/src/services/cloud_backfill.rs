@@ -246,7 +246,7 @@ impl CloudBackfillSource {
 ///
 /// Both tiebreakers are carried because the two sources order by different
 /// ones; whichever is irrelevant for the active source is simply ignored.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CloudBackfillCursor {
     pub last_start_time: Option<DBDateTime>,
     /// Postgres `otel_spans.id` of the last projected span.

@@ -105,6 +105,14 @@ impl From<CloudBulkActivationError> for Problem {
                     .build()
             }
 
+            // 409: the plan is valid but describes a starting point that is no
+            // longer true. The client re-estimates and confirms the new plan.
+            CloudBulkActivationError::ResumePointChanged { .. } => {
+                problemdetails::new(axum::http::StatusCode::CONFLICT)
+                    .with_title("The Activation Plan Is Out of Date")
+                    .with_detail(error.to_string())
+            }
+
             CloudBulkActivationError::JobNotFound { .. } => {
                 problemdetails::new(axum::http::StatusCode::NOT_FOUND)
                     .with_title("Activation Job Not Found")
@@ -624,6 +632,7 @@ pub async fn estimate_bulk_activation(
             window_to,
             estimated_spans: estimate.spans,
             estimated_bytes: estimate.estimated_metered_bytes,
+            resume_from,
         });
     }
 
@@ -1661,6 +1670,22 @@ mod tests {
         let body = format!("{problem:?}");
         assert!(body.contains(&job_id.to_string()), "{body}");
         assert!(body.contains("batch_id"), "{body}");
+    }
+
+    #[test]
+    fn a_plan_whose_resume_point_moved_is_a_409_that_asks_for_a_new_estimate() {
+        // The plan is authentic and unexpired, but another activation of the
+        // project changed where a new job would start. The client re-quotes;
+        // it is neither a malformed request nor a server fault.
+        let problem = Problem::from(CloudBulkActivationError::ResumePointChanged {
+            project_id: 7,
+            quoted: "the span after 2026-08-01T00:00:00+00:00".to_string(),
+            current: "the start of its window".to_string(),
+        });
+        assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+        let body = format!("{problem:?}");
+        assert!(body.contains("Estimate again"), "{body}");
+        assert!(body.contains("project 7"), "{body}");
     }
 
     #[test]

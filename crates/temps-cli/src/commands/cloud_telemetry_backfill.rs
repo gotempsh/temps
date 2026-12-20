@@ -769,7 +769,13 @@ fn split_window(
     while cursor < to {
         let end = std::cmp::min(cursor + chunk, to);
         out.push((cursor, end));
-        cursor = end + chrono::Duration::milliseconds(1);
+        // The next chunk starts exactly where this one ended. Both bounds are
+        // inclusive, so the boundary instant is in both; the keyset cursor
+        // carried from one chunk into the next (`(start_time, id) > cursor`)
+        // skips whatever the first already read, so nothing is read twice and,
+        // unlike stepping past the boundary, nothing between the two chunks
+        // (a span 500 µs after it, at storage precision) is skipped.
+        cursor = end;
     }
     if out.is_empty() {
         out.push((from, to));
@@ -1126,7 +1132,7 @@ mod tests {
     }
 
     #[test]
-    fn the_window_splits_into_chunks_that_cover_it_without_overlap() {
+    fn the_window_splits_into_contiguous_chunks_with_no_gap_between_them() {
         let (from, to) = parse_window(&args()).expect("window must parse");
         let chunks = split_window(from, to, 1);
 
@@ -1134,11 +1140,10 @@ mod tests {
         assert_eq!(chunks[0].0, from);
         assert_eq!(chunks.last().expect("non-empty").1, to);
         for pair in chunks.windows(2) {
-            assert!(
-                pair[0].1 < pair[1].0,
-                "chunks must not overlap: {:?} then {:?}",
-                pair[0],
-                pair[1]
+            assert_eq!(
+                pair[0].1, pair[1].0,
+                "chunks must be contiguous, leaving no instant between them: {:?} then {:?}",
+                pair[0], pair[1]
             );
         }
     }

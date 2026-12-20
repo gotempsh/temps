@@ -111,6 +111,10 @@ const PRODUCER_BATCH: usize = 50;
 
 const TEST_PROJECT: i32 = 7;
 
+/// [`TEST_PROJECT`]'s pseudonym under the stub's credential, set by
+/// [`Harness::start`] before any span is built.
+static PROJECT_REF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 // ── Cloud stub ─────────────────────────────────────────────────────────────
 
 #[derive(Clone, Default)]
@@ -241,6 +245,12 @@ impl Harness {
             ..Default::default()
         })
         .expect("telemetry export must be enabled");
+        // Every harness enrolls with the same stub credential, so the project
+        // pseudonym an enqueue through the link records is the same for all.
+        let project_ref = link
+            .pseudonymize_telemetry_id("project", &TEST_PROJECT.to_string())
+            .expect("pseudonymise under the test credential");
+        let _ = PROJECT_REF.set(project_ref);
 
         Some(Self {
             _db: test_db,
@@ -353,7 +363,10 @@ fn span(i: usize) -> SpanRecord {
         ]
         .into_iter()
         .collect(),
-        project_ref: "b6f0c8a1e2d34f5a9c7b1e8d0a2f4c6b8d0e2a4c6f8b0d2e4a6c8f0b2d4e6a8c".to_string(),
+        // The pseudonym the ingest path would have recorded under the link's
+        // credential. A row carrying any other was queued for a different
+        // credential and is spilled rather than sent.
+        project_ref: PROJECT_REF.get().cloned().unwrap_or_default(),
         service_name: Some("orders-api".to_string()),
         span_kind: Some("SERVER".to_string()),
         status_code: Some("OK".to_string()),

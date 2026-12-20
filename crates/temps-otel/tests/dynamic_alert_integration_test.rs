@@ -745,6 +745,7 @@ async fn test_delete_alert_rejects_cross_project_rule_id_before_touching_evaluat
         // Cloud; the span source and worker are the parts that need a link.
         bulk_activation: Arc::new(temps_otel::services::CloudBulkActivationService::new(
             ctx.db.clone(),
+            None,
         )),
         cloud_backfill_source: None,
         plan_signing_key: Arc::new([0u8; 32]),

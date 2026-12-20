@@ -1715,8 +1715,10 @@ impl TempsPlugin for OtelPlugin {
             // have a service to call, and so an instance can *read* a job's
             // history whether or not a link exists today. The worker below is
             // the part that needs a link.
-            let bulk_activation =
-                Arc::new(crate::services::CloudBulkActivationService::new(db.clone()));
+            let bulk_activation = Arc::new(crate::services::CloudBulkActivationService::new(
+                db.clone(),
+                cloud_link.clone(),
+            ));
             context.register_service(bulk_activation.clone());
 
             // The span source an activation estimate reads history from, and

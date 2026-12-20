@@ -117,6 +117,10 @@ pub enum BulkAbortReason {
     /// instance-wide: the claim is process-global, so every remaining project
     /// would hit it too.
     SubmissionScopeBusy,
+    /// The instance was re-enrolled with Temps Cloud after the job was
+    /// approved, possibly for another tenant. The job was approved for the
+    /// previous destination and never continues against a new one.
+    DestinationChanged,
 }
 
 impl BulkAbortReason {
@@ -127,6 +131,7 @@ impl BulkAbortReason {
             BulkAbortReason::CredentialRejected => "credential_rejected",
             BulkAbortReason::TelemetryExportDisabled => "telemetry_export_disabled",
             BulkAbortReason::SubmissionScopeBusy => "submission_scope_busy",
+            BulkAbortReason::DestinationChanged => "destination_changed",
         }
     }
 
@@ -155,6 +160,12 @@ impl BulkAbortReason {
                  Only one may be in flight at a time. Let it finish, then resume this job."
                     .to_string()
             }
+            BulkAbortReason::DestinationChanged => format!(
+                "This instance was enrolled with Temps Cloud again after this job was approved, \
+                 so it was approved for a different destination and was stopped rather than \
+                 continued against the new one. Nothing more was sent. Estimate the activation \
+                 again from {CLOUD_SETUP_PATH} to start it for the current link."
+            ),
         }
     }
 }
@@ -196,6 +207,18 @@ pub enum CloudBulkActivationError {
         project_id: i32,
         from: String,
         to: String,
+    },
+
+    #[error(
+        "The activation plan for project {project_id} was estimated to start at {quoted}, but \
+         a job for it would now start at {current}: another activation of this project \
+         started, finished or stopped after the estimate. Nothing was queued. Estimate again \
+         so the confirmed plan matches what would be sent."
+    )]
+    ResumePointChanged {
+        project_id: i32,
+        quoted: String,
+        current: String,
     },
 
     #[error(
@@ -242,6 +265,12 @@ pub struct BulkJobProjectPlan {
     /// not estimated — the job still runs and still records actuals.
     pub estimated_spans: u64,
     pub estimated_bytes: u64,
+    /// Where the estimate started counting: the cursor an earlier unfinished
+    /// run of this project left ([`CloudBulkActivationService::resume_points`]),
+    /// or the default cursor for the window's start. Enqueueing refuses a plan
+    /// whose starting point is no longer the one a new job would inherit, so
+    /// an estimate is never billed against a different range than it counted.
+    pub resume_from: CloudBackfillCursor,
 }
 
 /// Everything needed to create a job.
@@ -288,11 +317,33 @@ impl BulkJobDetail {
 /// Reads and writes the bulk activation job tables.
 pub struct CloudBulkActivationService {
     db: Arc<DatabaseConnection>,
+    /// The link whose credential a job is approved for. `None` on an instance
+    /// with no Cloud link, where no job can run and nothing is ever stale.
+    link: Option<Arc<temps_cloud_client::CloudLink>>,
 }
 
 impl CloudBulkActivationService {
-    pub fn new(db: Arc<DatabaseConnection>) -> Self {
-        Self { db }
+    pub fn new(
+        db: Arc<DatabaseConnection>,
+        link: Option<Arc<temps_cloud_client::CloudLink>>,
+    ) -> Self {
+        Self { db, link }
+    }
+
+    /// When the link's current credential was issued. A job created, or a
+    /// resume cursor written by a job created, before this was approved for a
+    /// different destination.
+    fn credential_issued_at(&self) -> Option<DBDateTime> {
+        self.link
+            .as_ref()
+            .and_then(|link| link.credential_issued_at())
+    }
+
+    /// Whether `job` was approved for a destination the link no longer
+    /// points at: the instance was re-enrolled after the job was created.
+    fn approved_for_previous_destination(&self, job: &BulkJob) -> bool {
+        self.credential_issued_at()
+            .is_some_and(|issued_at| job.created_at < issued_at)
     }
 
     // ── Creation and cancellation (the P2/P3 seam) ───────────────────────
@@ -340,6 +391,16 @@ impl CloudBulkActivationService {
         // where its last unfinished run stopped, or they ship again under new
         // submission ids.
         let carried = self.carried_cursors(&request.projects).await?;
+        for plan in &request.projects {
+            let current = carried.get(&plan.project_id).cloned().unwrap_or_default();
+            if current != plan.resume_from {
+                return Err(CloudBulkActivationError::ResumePointChanged {
+                    project_id: plan.project_id,
+                    quoted: describe_resume_point(&plan.resume_from),
+                    current: describe_resume_point(&current),
+                });
+            }
+        }
 
         let job_id = Uuid::new_v4();
         let now = chrono::Utc::now();
@@ -486,8 +547,24 @@ impl CloudBulkActivationService {
             return Ok(std::collections::HashMap::new());
         }
         let project_ids: Vec<i32> = wanted.iter().map(|(project_id, _)| *project_id).collect();
-        let earlier = job_projects::Entity::find()
-            .filter(job_projects::Column::ProjectId.is_in(project_ids))
+        let mut earlier =
+            job_projects::Entity::find().filter(job_projects::Column::ProjectId.is_in(project_ids));
+        // A cursor is delivery evidence for the destination its job was
+        // approved for. One left by a job created before the current
+        // credential was issued says nothing about what this destination
+        // holds, so it is not inherited.
+        if let Some(issued_at) = self.credential_issued_at() {
+            earlier = earlier.filter(
+                job_projects::Column::JobId.in_subquery(
+                    sea_orm::sea_query::Query::select()
+                        .column(bulk_jobs::Column::Id)
+                        .from(bulk_jobs::Entity)
+                        .and_where(bulk_jobs::Column::CreatedAt.gte(issued_at))
+                        .to_owned(),
+                ),
+            );
+        }
+        let earlier = earlier
             .filter(
                 sea_orm::Condition::any()
                     .add(job_projects::Column::Status.eq(BulkJobProjectStatus::Done))
@@ -550,7 +627,46 @@ impl CloudBulkActivationService {
     // ── Reads ────────────────────────────────────────────────────────────
 
     /// The job the worker should be running, if any.
+    ///
+    /// A pending or running job approved before the link's current credential
+    /// was issued is aborted here with [`BulkAbortReason::DestinationChanged`]
+    /// rather than returned: it was approved for another destination, and no
+    /// caller (the worker, a new enqueue, the purchase path) may treat it as
+    /// the instance's active work. Read on every call, so the abort also
+    /// happens after a restart that followed the re-enrollment.
     pub async fn active_job(&self) -> Result<Option<BulkJobDetail>, CloudBulkActivationError> {
+        let Some(detail) = self.find_active_job().await? else {
+            return Ok(None);
+        };
+        if !self.approved_for_previous_destination(&detail.job) {
+            return Ok(Some(detail));
+        }
+        self.abort_for_previous_destination(&detail).await?;
+        // At most one job is active (a unique index enforces it), so there is
+        // nothing else to return.
+        Ok(None)
+    }
+
+    /// Abort a job approved for the previous destination, putting any project
+    /// it had in flight back to `pending`.
+    async fn abort_for_previous_destination(
+        &self,
+        detail: &BulkJobDetail,
+    ) -> Result<BulkJob, CloudBulkActivationError> {
+        for project in &detail.projects {
+            if matches!(
+                project.status,
+                BulkJobProjectStatus::Switching | BulkJobProjectStatus::Backfilling
+            ) {
+                self.release_project_to_pending(detail.job.id, project.project_id)
+                    .await?;
+            }
+        }
+        self.abort_job(detail.job.id, BulkAbortReason::DestinationChanged)
+            .await
+    }
+
+    async fn find_active_job(&self) -> Result<Option<BulkJobDetail>, CloudBulkActivationError> {
         let job = bulk_jobs::Entity::find()
             .filter(
                 bulk_jobs::Column::Status.is_in([BulkJobStatus::Running, BulkJobStatus::Pending]),
@@ -1139,6 +1255,14 @@ async fn recompute_job_totals<C: ConnectionTrait>(
 /// large", never as a negative that would render as a negative percentage.
 fn clamp_to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// A resume point as an operator reads it in an error message.
+fn describe_resume_point(cursor: &CloudBackfillCursor) -> String {
+    match cursor.last_start_time {
+        Some(start_time) => format!("the span after {}", start_time.to_rfc3339()),
+        None => "the start of its window".to_string(),
+    }
 }
 
 /// The resume cursor a project row carries, as the backfill wants it.
