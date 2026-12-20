@@ -454,18 +454,34 @@ mod tests {
         assert!(fx.reload(admin.id).await.mfa_secret.is_some());
     }
 
-    /// Wait until a `FOR SHARE` read (setup's challenge read) is blocked on
-    /// a row lock, or until `deadline`. Returns whether one was seen.
+    /// The server process behind `conn`, a transaction holding a lock.
+    async fn backend_pid<C: ConnectionTrait>(conn: &C) -> i32 {
+        conn.query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid",
+        ))
+        .await
+        .unwrap()
+        .and_then(|row| row.try_get::<i32>("", "pid").ok())
+        .expect("the holder's backend pid")
+    }
+
+    /// Wait until a `FOR SHARE` read (setup's challenge read) is blocked by
+    /// the transaction on server process `holder`, or until `deadline`.
+    /// Returns whether one was seen. Only a query `holder` blocks counts, so
+    /// another test's wait on the same server cannot satisfy it.
     async fn setup_waits_on_a_row_lock(
         db: &sea_orm::DatabaseConnection,
+        holder: i32,
         deadline: chrono::DateTime<chrono::Utc>,
     ) -> bool {
         while chrono::Utc::now() < deadline {
             let waiting = db
-                .query_one(sea_orm::Statement::from_string(
+                .query_one(sea_orm::Statement::from_sql_and_values(
                     sea_orm::DatabaseBackend::Postgres,
                     "SELECT count(*) AS waiting FROM pg_stat_activity \
-                     WHERE wait_event_type = 'Lock' AND query ILIKE '%FOR SHARE%'",
+                     WHERE $1 = ANY(pg_blocking_pids(pid)) AND query ILIKE '%FOR SHARE%'",
+                    [holder.into()],
                 ))
                 .await
                 .unwrap()
@@ -497,6 +513,7 @@ mod tests {
             .await
             .unwrap();
         let revocation = fx.db.begin().await.unwrap();
+        let revocation_pid = backend_pid(&revocation).await;
         let deleted = temps_entities::sessions::Entity::delete_many()
             .filter(temps_entities::sessions::Column::MfaPendingOrigin.eq(fx.sso_origin.clone()))
             .exec(&revocation)
@@ -514,6 +531,7 @@ mod tests {
                 // has already read the uncommitted row and written).
                 setup_waits_on_a_row_lock(
                     &fx.db,
+                    revocation_pid,
                     chrono::Utc::now() + chrono::Duration::seconds(30),
                 )
                 .await;
@@ -564,6 +582,7 @@ mod tests {
             .await
             .unwrap()
             .expect("the challenge exists");
+        let holder_pid = backend_pid(&holder).await;
         let (setup, ()) = tokio::join!(
             fx.state
                 .user_service
@@ -572,7 +591,7 @@ mod tests {
                 // Setup must be waiting on the row before the challenge
                 // expires, or this would not exercise the wait.
                 assert!(
-                    setup_waits_on_a_row_lock(&fx.db, expires_at).await,
+                    setup_waits_on_a_row_lock(&fx.db, holder_pid, expires_at).await,
                     "setup reached the challenge row lock before it expired"
                 );
                 // Hold the row past the challenge's expiry, then let go
