@@ -1078,6 +1078,80 @@ async fn routes_filtered_by_project_and_source_reach_only_their_channels() {
         .expect("filter test data should clean up");
 }
 
+/// A save that leaves `enabled` out still writes it, from the route it
+/// read: that read must wait for a concurrent save, or a rename committed
+/// after another operator's disable turns delivery back on.
+#[tokio::test]
+async fn a_rename_saved_during_a_disable_keeps_the_route_disabled() {
+    let mut test_db = routing_test_database_or_skip!();
+    let db = test_db.db.as_ref();
+    let now = Utc::now();
+    let provider = notification_providers::ActiveModel {
+        name: Set("operations webhook".to_string()),
+        provider_type: Set("webhook".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("provider");
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+    let route = service
+        .create(CreateNotificationRoute {
+            name: "Operations".to_string(),
+            enabled: true,
+            min_severity: "debug".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![provider.id],
+            ..Default::default()
+        })
+        .await
+        .expect("route should create");
+
+    // Another operator's disable holds the row, not yet committed.
+    let disable = db.begin().await.expect("begin the disable");
+    disable
+        .execute_unprepared(&format!(
+            "UPDATE notification_routes SET enabled = FALSE, filtered_enabled = FALSE \
+             WHERE id = {}",
+            route.id
+        ))
+        .await
+        .expect("disable the route");
+    let renamer = service.clone();
+    let rename = tokio::spawn(async move {
+        renamer
+            .update(
+                route.id,
+                UpdateNotificationRoute {
+                    name: Some("Operations team".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    // Let the rename read the route and reach the row lock.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    disable.commit().await.expect("commit the disable");
+
+    let renamed = rename
+        .await
+        .expect("rename task")
+        .expect("rename should save");
+    assert_eq!(renamed.name, "Operations team");
+    assert!(
+        !renamed.enabled,
+        "the rename must not re-enable the route disabled while it waited"
+    );
+    let stored = service.get(route.id).await.expect("route loads");
+    assert!(!stored.enabled, "{stored:?}");
+
+    test_db.cleanup().await;
+}
+
 #[tokio::test]
 async fn a_route_update_during_resolution_is_seen_whole_or_not_at_all() {
     let test_db = routing_test_database_or_skip!();

@@ -6,7 +6,7 @@ use chrono::Utc;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Set, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -1006,7 +1006,12 @@ impl NotificationRoutingService {
                     operation: "begin updating",
                     source,
                 })?;
+        // Locked: `enabled`, `filtered_enabled` and the filters are written
+        // from this read, so a concurrent save must not change them between
+        // the read and the write (a rename would re-enable a route another
+        // operator just disabled).
         let route = notification_routes::Entity::find_by_id(route_id)
+            .lock_exclusive()
             .one(&transaction)
             .await
             .map_err(|source| NotificationRouteError::Database {
