@@ -471,11 +471,16 @@ async fn a_change_that_cannot_be_audited_is_not_kept() {
     let Some(mut test) = test_db().await else {
         return;
     };
+    // One statement per call: a prepared statement holds a single command.
     test.execute_sql(
         "CREATE FUNCTION refuse_audit_rows() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN RAISE EXCEPTION 'audit store unavailable'; END $$;
-         CREATE TRIGGER refuse_audit_rows BEFORE INSERT ON audit_logs
-         FOR EACH ROW EXECUTE FUNCTION refuse_audit_rows();",
+         BEGIN RAISE EXCEPTION 'audit store unavailable'; END $$",
+    )
+    .await
+    .unwrap();
+    test.execute_sql(
+        "CREATE TRIGGER refuse_audit_rows BEFORE INSERT ON audit_logs
+         FOR EACH ROW EXECUTE FUNCTION refuse_audit_rows()",
     )
     .await
     .unwrap();
