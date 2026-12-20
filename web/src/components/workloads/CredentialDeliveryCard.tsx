@@ -86,10 +86,16 @@ export function CredentialDeliveryCard({
           Credential delivery
         </CardTitle>
       </CardHeader>
-      {status.isError ? (
-        <CardContent>
+      {status.isError && (
+        // A failed refresh keeps the loaded body, and any unsaved choice in
+        // it, below the error; only a failed first load has nothing else.
+        <CardContent className={status.data === undefined ? '' : 'pb-0'}>
           <ErrorAlert
-            title="Could not load credential delivery"
+            title={
+              status.data === undefined
+                ? 'Could not load credential delivery'
+                : 'Could not refresh credential delivery'
+            }
             description={problemDetail(
               status.error,
               'How this environment delivers its credentials could not be loaded.'
@@ -98,11 +104,14 @@ export function CredentialDeliveryCard({
             retrying={status.isFetching}
           />
         </CardContent>
-      ) : status.data === undefined ? (
-        <CardContent className="space-y-2" aria-busy="true">
-          <Skeleton className="h-16 w-full" />
-          <Skeleton className="h-16 w-full" />
-        </CardContent>
+      )}
+      {status.data === undefined ? (
+        !status.isError && (
+          <CardContent className="space-y-2" aria-busy="true">
+            <Skeleton className="h-16 w-full" />
+            <Skeleton className="h-16 w-full" />
+          </CardContent>
+        )
       ) : (
         <DeliveryBody
           // A mode saved elsewhere replaces an unsaved choice.

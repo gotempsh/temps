@@ -163,3 +163,53 @@ test('the copy names the directory the server reports', () => {
   expect(savedToast('file').title).toBe('Credentials are delivered as files')
   expect(savedToast('env').description).toBe('Applies to the next deployment.')
 })
+
+test('a failed refresh keeps an unsaved choice and shows the error beside it', async () => {
+  let failing = false
+  const api = mockApi({
+    [`GET ${ROUTE}`]: () =>
+      failing
+        ? jsonResponse(
+            { title: 'Unavailable', detail: 'The database did not answer' },
+            503
+          )
+        : jsonResponse(status({})),
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  })
+  const card = render(
+    <MemoryRouter>
+      <QueryClientProvider client={client}>
+        <CredentialDeliveryCard projectId={7} environmentId={11} />
+      </QueryClientProvider>
+    </MemoryRouter>
+  )
+  await settle()
+  fireEvent.click(card.getByRole('radio', { name: 'Files only' }))
+
+  failing = true
+  await client.invalidateQueries()
+  await settle()
+  expect(card.container.textContent).toContain(
+    'Could not refresh credential delivery'
+  )
+  expect(
+    card
+      .getByRole('radio', { name: 'Files only' })
+      .getAttribute('aria-checked'),
+    'the unsaved choice survives the failed refresh'
+  ).toBe('true')
+
+  failing = false
+  fireEvent.click(card.getByRole('button', { name: 'Try again' }))
+  await settle()
+  expect(card.container.textContent).not.toContain('Could not refresh')
+  expect(
+    card
+      .getByRole('radio', { name: 'Files only' })
+      .getAttribute('aria-checked'),
+    'and the retry that succeeds'
+  ).toBe('true')
+  api.restore()
+})
