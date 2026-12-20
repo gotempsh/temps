@@ -10283,6 +10283,102 @@ async fn a_settings_save_refused_in_its_source_step_leaves_its_connection_unsave
 }
 
 #[tokio::test]
+async fn a_settings_save_refused_in_its_source_step_leaves_preview_environments_off() {
+    // Preview environments decide what a branch push runs, so the toggle is
+    // saved with the source: a source step that refuses leaves it unsaved
+    // (it used to commit in a transaction of its own first).
+    if !temps_test_utils::docker_available().await {
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let project = service
+        .create_project(create_request("Atomic preview save"))
+        .await
+        .unwrap();
+    let mut row: projects::ActiveModel = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    row.git_url = Set(Some("https://git.example.test/owner/repo.git".to_string()));
+    row.enable_preview_environments = Set(false);
+    row.update(db.as_ref()).await.unwrap();
+
+    let error = service
+        .update_project_settings(
+            project.id,
+            UpdateProjectSettingsParams {
+                repo_owner: Some("other-owner".to_string()),
+                enable_preview_environments: Some(true),
+                image_retention_hours: Some(Some(48)),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("the source step refuses the save");
+
+    assert!(matches!(error, ProjectError::InvalidInput(_)), "{error:?}");
+    let stored = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stored.enable_preview_environments);
+    assert_eq!(stored.repo_owner, "owner");
+    // A setting outside the source still saves on its own.
+    assert_eq!(stored.image_retention_hours, Some(48));
+}
+
+#[tokio::test]
+async fn a_preview_toggle_compares_the_locked_row_not_the_first_read() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    let mut read = project_for_hosting_lock_test("checked-preview");
+    read.source_type = temps_entities::source_type::SourceType::Git;
+    read.enable_preview_environments = false;
+    // The first read still shows the checked branch; by the time the preview
+    // write holds the row lock, another change has set `release`.
+    let mut locked = read.clone();
+    locked.main_branch = "release".to_string();
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![read.clone()], vec![locked]])
+            .into_connection(),
+    );
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+
+    let error = service
+        .update_project_settings(
+            read.id,
+            UpdateProjectSettingsParams {
+                enable_preview_environments: Some(true),
+                checked_source: Some(CheckedSource::of_row(&read)),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("the locked row decides");
+
+    assert!(
+        matches!(error, ProjectError::SourceChangedWhileSaving { project_id } if project_id == read.id),
+        "{error:?}"
+    );
+    drop(service);
+    let log = format!(
+        "{:?}",
+        Arc::try_unwrap(db)
+            .expect("the service held the only other handle")
+            .into_transaction_log()
+    );
+    assert!(log.contains("FOR UPDATE"), "{log}");
+    assert!(!log.contains(" SET "), "{log}");
+}
+
+#[tokio::test]
 async fn a_missing_connection_refuses_the_settings_save_before_any_write() {
     if !temps_test_utils::docker_available().await {
         return;

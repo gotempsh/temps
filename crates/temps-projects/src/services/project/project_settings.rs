@@ -624,6 +624,10 @@ impl ProjectService {
             || preset.is_some()
             || preset_config.is_some()
             || directory.is_some();
+        // The preview toggle decides what code a branch push runs, so it is
+        // saved with the source when this request writes the source: a source
+        // write refused as stale then leaves it unsaved too (ADR-136).
+        let writes_source = needs_git_update || git_provider_connection_id.is_some();
 
         // Update git_provider_connection_id if provided and nothing else of
         // the source is.
@@ -646,6 +650,9 @@ impl ProjectService {
             let connection = Self::connection_to_set(&txn, connection_id).await?;
             let mut active_project: projects::ActiveModel = project.into();
             active_project.git_provider_connection_id = Set(connection);
+            if let Some(enable_preview) = enable_preview_environments {
+                active_project.enable_preview_environments = Set(enable_preview);
+            }
             active_project.update(&txn).await?;
             txn.commit().await?;
         }
@@ -747,7 +754,7 @@ impl ProjectService {
         }
 
         // Update preview environment settings and image retention if any are provided
-        let needs_project_row_update = enable_preview_environments.is_some()
+        let needs_project_row_update = (enable_preview_environments.is_some() && !writes_source)
             || preview_envs_on_demand.is_some()
             || preview_envs_idle_timeout_seconds.is_some()
             || preview_envs_wake_timeout_seconds.is_some()
@@ -766,17 +773,25 @@ impl ProjectService {
                     project_id
                 )))?;
 
-            if enable_preview_environments.is_some() {
+            // Saved here only when no source step of this request runs; it is
+            // then compared against the checked source under this row lock.
+            let preview_toggle = enable_preview_environments.filter(|_| !writes_source);
+            if preview_toggle.is_some() {
                 self.guard_granted_project_write(
                     &project.slug,
                     "preview environments",
                     DeployCaller::from_instance_admin(caller.authority.may_claim_reserved_slug()),
                 )?;
+                super::source_check::ensure_source_unchanged(
+                    checked_source.as_ref(),
+                    &project,
+                    super::source_check::SourceParts::SourceOnly,
+                )?;
             }
 
             let mut active_project: projects::ActiveModel = project.into();
 
-            if let Some(enable_preview) = enable_preview_environments {
+            if let Some(enable_preview) = preview_toggle {
                 active_project.enable_preview_environments = Set(enable_preview);
             }
             if let Some(on_demand) = preview_envs_on_demand {
@@ -859,6 +874,9 @@ impl ProjectService {
             if let Some(connection) = connection {
                 active_project.git_provider_connection_id = Set(connection);
             }
+            if let Some(enable_preview) = enable_preview_environments {
+                active_project.enable_preview_environments = Set(enable_preview);
+            }
             if let Some(branch) = main_branch {
                 active_project.main_branch = Set(branch);
             }
@@ -939,7 +957,7 @@ impl ProjectService {
                 != compose_public_ports(updated_project.preset_config.as_ref());
             if ports_changed {
                 // Only this transaction rolls back. Earlier steps of this same
-                // request (slug, attack mode, AI toggles, preview envs) were
+                // request (slug, attack mode, AI toggles, preview timeouts) were
                 // committed independently and survive, so do not tell the
                 // operator the whole request was discarded.
                 self.publish_route_reload(
@@ -947,7 +965,7 @@ impl ProjectService {
                     project_id,
                     "The git settings, preset, directory and name portion of this update was \
                      rolled back; other settings sent in the same request (slug, attack mode, \
-                     AI toggles, preview environments) commit independently and may already be \
+                     AI toggles, preview timeouts) commit independently and may already be \
                      saved.",
                 )
                 .await?;

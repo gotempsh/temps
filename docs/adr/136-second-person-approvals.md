@@ -175,8 +175,12 @@ whole project state it was held against, and a write made in one transaction
 state too, so an approved change never lands over a newer edit of any
 setting. A project settings save commits its parts in separate transactions:
 it compares the source and the held state on its first read, before any part
-commits, and its source parts again under their locks; its other fields are
-not gated and stay last-writer-wins, as they were.
+commits, and its source parts again under their locks. The preview
+environments toggle decides what a branch push runs, so it is saved in the
+same transaction as the source when the save writes the source, and is
+compared under its own lock when it does not; a refused source write leaves
+it unsaved. The other fields are not gated and stay last-writer-wins, as they
+were.
 
 ### D6. Who can approve
 
