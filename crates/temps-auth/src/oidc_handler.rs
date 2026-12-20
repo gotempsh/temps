@@ -712,10 +712,10 @@ async fn complete_oidc_login(
     crate::sso_audit::record_linked_sign_in(state, metadata, &provider, &resolved).await;
     crate::sso_audit::record_pending_elevation(state, metadata, &provider, &resolved).await;
     let user = resolved.user;
-    // The identity this sign-in resolved the account through. Every token
-    // issued below is kept only while it is still bound to the account
-    // (`assert_identity_bound_for_session`), so a link reset that lands
-    // while this request runs ends it too.
+    // The identity this sign-in resolved the account through. The session
+    // and the pending MFA challenge issued below are kept only while it is
+    // still bound to the account (`assert_identity_bound_for_session`), so a
+    // link reset that lands while this request runs ends them too.
     let subject = claims.claims.subject().as_str().to_owned();
 
     let return_to = OidcService::sanitize_return_to(login_state.return_to);
