@@ -1724,19 +1724,19 @@ WHERE project_id = $1
                                     sea_orm::ActiveValue::Set(Some(c.clone()));
                             }
                         }
-                        // A Speed sample that arrived before the first page view
-                        // can create the row with no location (its address had no
-                        // geolocation yet); the first event that has one fills it.
-                        // Like the first-touch columns, a stored value is kept.
-                        if v.ip_address_id.is_none() && ip_geolocation_id.is_some() {
-                            active_visitor.ip_address_id =
-                                sea_orm::ActiveValue::Set(ip_geolocation_id);
-                        }
                         // The retention sweep can delete a visitor between the
                         // read above and this write; see `touch_visitor`.
                         let touched = self
                             .touch_visitor(active_visitor, v.id, visitor_id, project_id)
                             .await;
+                        // A Speed sample that arrived before the first page view
+                        // can create the row with no location (its address had no
+                        // geolocation yet); the first event that has one fills it.
+                        if touched.is_some() && v.ip_address_id.is_none() {
+                            if let Some(ip_id) = ip_geolocation_id {
+                                self.fill_missing_visitor_location(v.id, ip_id).await;
+                            }
+                        }
                         // A counted event brings back a filter-hidden visitor. Also
                         // tried after a first event, which may race an excluded
                         // one hiding the row.
@@ -2102,6 +2102,32 @@ WHERE project_id = $1
                 reason,
                 error = %e,
                 "Could not hide a visitor whose first event was excluded"
+            );
+        }
+    }
+
+    /// Set a visitor's location if it has none. Conditional in the database,
+    /// not on the row read earlier: two first events can both read no
+    /// location, and the second must keep the one the first stored, like
+    /// the first-touch columns. Failures are logged; the event is recorded
+    /// either way.
+    async fn fill_missing_visitor_location(&self, row_id: i32, ip_address_id: i32) {
+        use sea_orm::sea_query::Expr;
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        use temps_entities::visitor;
+
+        let result = visitor::Entity::update_many()
+            .col_expr(visitor::Column::IpAddressId, Expr::value(ip_address_id))
+            .filter(visitor::Column::Id.eq(row_id))
+            .filter(visitor::Column::IpAddressId.is_null())
+            .exec(self.db.as_ref())
+            .await;
+        if let Err(e) = result {
+            tracing::warn!(
+                visitor_row_id = row_id,
+                ip_address_id,
+                error = %e,
+                "Could not fill a visitor's missing location"
             );
         }
     }
@@ -8938,5 +8964,21 @@ pub(crate) mod tests {
         };
         assert_eq!(stored(unlocated.id).await.ip_address_id, Some(later_ip.id));
         assert_eq!(stored(located.id).await.ip_address_id, Some(first_ip.id));
+
+        // Two first events both read the row without a location; the first
+        // fills it, and the second, writing from its stale read, keeps it.
+        let raced = insert_visitor("visitor-raced", None).await;
+        service
+            .fill_missing_visitor_location(raced.id, first_ip.id)
+            .await;
+        service
+            .fill_missing_visitor_location(raced.id, later_ip.id)
+            .await;
+        assert_eq!(stored(raced.id).await.ip_address_id, Some(first_ip.id));
+        assert_eq!(
+            stored(unlocated.id).await.ip_address_id,
+            Some(later_ip.id),
+            "another visitor's row is untouched"
+        );
     }
 }
