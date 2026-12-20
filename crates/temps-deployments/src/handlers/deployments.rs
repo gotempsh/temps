@@ -585,6 +585,16 @@ impl From<crate::services::services::DeploymentError> for Problem {
                     .with_title("Deployment Number Allocation Failed")
                     .with_detail(err.to_string())
             }
+            DeploymentError::DeclaredSecretsUnreadable { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Declared Secrets Unreadable")
+                    .with_detail(err.to_string())
+            }
+            DeploymentError::DeclaredSecretsPlannerMissing { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Declared Secrets Unavailable")
+                    .with_detail(err.to_string())
+            }
             DeploymentError::Other(msg) => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Internal Server Error")
                 .with_detail(msg),

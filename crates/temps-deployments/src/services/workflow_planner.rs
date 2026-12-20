@@ -437,6 +437,32 @@ pub struct GatheredSecrets {
     pub compose_services: std::collections::HashMap<String, Vec<String>>,
 }
 
+/// Why [`WorkflowPlanner::gather_secrets`] could not read the declared
+/// secrets of a project. Never carries a secret's value: a decryption
+/// failure names the secret by key and id only.
+#[derive(Debug, Error)]
+pub enum GatherSecretsError {
+    #[error(
+        "Failed to read the declared secrets of project {project_id} for environment \
+         {environment_id} from the database: {source}"
+    )]
+    Database {
+        project_id: i32,
+        environment_id: i32,
+        #[source]
+        source: sea_orm::DbErr,
+    },
+
+    #[error("Failed to decrypt secret '{key}' (id={secret_id}) of project {project_id}: {source}")]
+    Decrypt {
+        project_id: i32,
+        secret_id: i32,
+        key: String,
+        #[source]
+        source: temps_core::EncryptionError,
+    },
+}
+
 /// Plans and creates workflow jobs based on project configuration
 pub struct WorkflowPlanner {
     db: Arc<DatabaseConnection>,
@@ -1085,17 +1111,23 @@ impl WorkflowPlanner {
         &self,
         project: &projects::Model,
         environment: &environments::Model,
-    ) -> anyhow::Result<GatheredSecrets> {
+    ) -> Result<GatheredSecrets, GatherSecretsError> {
         use std::collections::{HashMap, HashSet};
         use temps_entities::{secret_compose_services, secret_environments, secrets};
 
         let mut out = GatheredSecrets::default();
+        let database = |source| GatherSecretsError::Database {
+            project_id: project.id,
+            environment_id: environment.id,
+            source,
+        };
 
         // 1. All secrets for this project.
         let all_secrets = secrets::Entity::find()
             .filter(secrets::Column::ProjectId.eq(project.id))
             .all(self.db.as_ref())
-            .await?;
+            .await
+            .map_err(database)?;
 
         if all_secrets.is_empty() {
             return Ok(out);
@@ -1106,14 +1138,16 @@ impl WorkflowPlanner {
         let junctions = secret_environments::Entity::find()
             .filter(secret_environments::Column::SecretId.is_in(secret_ids.clone()))
             .all(self.db.as_ref())
-            .await?;
+            .await
+            .map_err(database)?;
 
         // 3. Compose-service scoping. A secret with no rows here goes to every
         //    service, which is how every secret behaved before scoping existed.
         let service_rows = secret_compose_services::Entity::find()
             .filter(secret_compose_services::Column::SecretId.is_in(secret_ids))
             .all(self.db.as_ref())
-            .await?;
+            .await
+            .map_err(database)?;
         let mut service_bindings: HashMap<i32, Vec<String>> = HashMap::new();
         for row in service_rows {
             service_bindings
@@ -1144,13 +1178,11 @@ impl WorkflowPlanner {
             let plaintext = self
                 .encryption_service
                 .decrypt_string(&secret.value)
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "Failed to decrypt secret '{}' (id={}): {}",
-                        secret.key,
-                        secret.id,
-                        e
-                    )
+                .map_err(|source| GatherSecretsError::Decrypt {
+                    project_id: project.id,
+                    secret_id: secret.id,
+                    key: secret.key.clone(),
+                    source,
                 })?;
             if let Some(services) = service_bindings.remove(&secret.id) {
                 out.compose_services.insert(secret.key.clone(), services);

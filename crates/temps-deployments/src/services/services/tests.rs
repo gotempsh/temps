@@ -6208,6 +6208,101 @@ fn planner_for_test(
     ))
 }
 
+/// A declared secret that cannot be read under file delivery refuses the
+/// container with a typed error that keeps its cause: which secret, of
+/// which project, and the decryption failure itself, never its value. A
+/// missing planner is its own variant, so a caller can tell a wiring fault
+/// from an unreadable secret.
+#[tokio::test]
+async fn an_unreadable_declared_secret_under_file_delivery_keeps_its_cause(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::services::workflow_planner::GatherSecretsError;
+    use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
+
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping the unreadable declared secret test");
+        return Ok(());
+    }
+
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, _deployment, _container) = setup_test_deployment(&db).await?;
+    // Stored without the encryption service: it cannot be decrypted.
+    let stored = temps_entities::secrets::ActiveModel {
+        project_id: Set(project.id),
+        environment_id: Set(None),
+        key: Set("SIGNING_SECRET".to_string()),
+        value: Set("not-a-ciphertext".to_string()),
+        include_in_preview: Set(false),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    let mut active: environments::ActiveModel = environment.clone().into();
+    active.credential_delivery = Set(EnvironmentCredentialDelivery::File);
+    let environment = active.update(db.as_ref()).await?;
+
+    let service = create_deployment_service_for_test(db.clone());
+    let missing = service
+        .file_delivery_secrets(&project, &environment, "the test container")
+        .await
+        .expect_err("file delivery cannot read secrets without the planner");
+    match missing {
+        DeploymentError::DeclaredSecretsPlannerMissing {
+            project_id,
+            environment_id,
+            ref what,
+        } => {
+            assert_eq!(project_id, project.id);
+            assert_eq!(environment_id, environment.id);
+            assert_eq!(what, "the test container");
+        }
+        other => panic!("expected DeclaredSecretsPlannerMissing, got {other:?}"),
+    }
+
+    service.set_workflow_planner(Arc::new(planner_for_test(&db)?));
+    let unreadable = service
+        .file_delivery_secrets(&project, &environment, "the test container")
+        .await
+        .expect_err("an undecryptable secret cannot be delivered");
+    let message = unreadable.to_string();
+    match unreadable {
+        DeploymentError::DeclaredSecretsUnreadable {
+            project_id,
+            environment_id,
+            source:
+                GatherSecretsError::Decrypt {
+                    project_id: secret_project,
+                    secret_id,
+                    ref key,
+                    ..
+                },
+            ..
+        } => {
+            assert_eq!(project_id, project.id);
+            assert_eq!(environment_id, environment.id);
+            assert_eq!(secret_project, project.id);
+            assert_eq!(secret_id, stored.id);
+            assert_eq!(key, "SIGNING_SECRET");
+        }
+        ref other => panic!("expected DeclaredSecretsUnreadable from Decrypt, got {other:?}"),
+    }
+    assert!(message.contains("SIGNING_SECRET"), "{message}");
+    assert!(!message.contains("not-a-ciphertext"), "{message}");
+
+    // Under `env` nothing is read, so the same secret refuses nothing.
+    let mut active: environments::ActiveModel = environment.clone().into();
+    active.credential_delivery = Set(EnvironmentCredentialDelivery::Env);
+    let environment = active.update(db.as_ref()).await?;
+    assert!(service
+        .file_delivery_secrets(&project, &environment, "the test container")
+        .await?
+        .is_empty());
+    Ok(())
+}
+
 /// Under file delivery a variable with an ordinary name whose value
 /// contains a declared secret is a file for the deployment's replicas, so
 /// a job run beside them must not get it back in its configured

@@ -935,12 +935,11 @@ impl DeploymentService {
             return Ok(HashMap::new());
         }
         let planner = self.workflow_planner.get().ok_or_else(|| {
-            DeploymentError::Other(format!(
-                "cannot read the declared secrets for {what} (project {}, environment {}), whose \
-                 environment delivers credentials as files: the workflow planner is not wired \
-                 into the deployment service",
-                project.id, environment.id
-            ))
+            DeploymentError::DeclaredSecretsPlannerMissing {
+                project_id: project.id,
+                environment_id: environment.id,
+                what: what.to_string(),
+            }
         })?;
         // What a fresh deployment seals into its deploy job: a single
         // container receives every secret in scope for the environment.
@@ -948,12 +947,11 @@ impl DeploymentService {
             .gather_secrets(project, environment)
             .await
             .map(|gathered| gathered.values)
-            .map_err(|e| {
-                DeploymentError::Other(format!(
-                    "reading the declared secrets for {what} (project {}, environment {}) \
-                     failed: {e}",
-                    project.id, environment.id
-                ))
+            .map_err(|source| DeploymentError::DeclaredSecretsUnreadable {
+                project_id: project.id,
+                environment_id: environment.id,
+                what: what.to_string(),
+                source,
             })
     }
 
