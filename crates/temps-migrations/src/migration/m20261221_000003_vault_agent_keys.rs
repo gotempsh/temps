@@ -195,12 +195,20 @@ CREATE OR REPLACE VIEW sandbox_service_grants AS SELECT {GRANT_COLUMNS} FROM acc
  WHERE sandbox_id IS NOT NULL WITH CASCADED CHECK OPTION;
 
 -- Deactivating or deleting a key revokes its links, and through them its
--- sessions and grants, in the same transaction.
+-- sessions and grants, in the same transaction. Deleting it also removes
+-- the sessions and grants of its consumer, which only that key can hold:
+-- until the foundation copy completes, their foreign keys to the consumer
+-- are not there yet to cascade, and a session cut from its link would fail
+-- the agent session check.
 CREATE OR REPLACE FUNCTION access_api_key_revoked() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN
  IF TG_OP = 'DELETE' THEN
   UPDATE access_vault_links SET revoked_at = now()
    WHERE access_consumer_id = 'consumer_api_key_' || OLD.id AND revoked_at IS NULL;
+  DELETE FROM access_sessions
+   WHERE consumer_kind = 'api_key' AND access_consumer_id = 'consumer_api_key_' || OLD.id;
+  DELETE FROM access_grants
+   WHERE sandbox_id IS NULL AND access_consumer_id = 'consumer_api_key_' || OLD.id;
   RETURN OLD;
  END IF;
  IF OLD.is_active AND NOT NEW.is_active THEN
@@ -296,6 +304,26 @@ ALTER TABLE api_keys DROP COLUMN IF EXISTS bundle_id;
         manager.get_connection().execute_unprepared(&sql).await?;
         Ok(())
     }
+}
+
+/// Rolls this migration back when it is applied, so a test of an earlier
+/// migration in the series can roll that one back under it.
+#[cfg(test)]
+pub(crate) async fn roll_back_if_applied(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
+    let applied = manager
+        .get_connection()
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT to_regclass('access_consumer_attributions') IS NOT NULL AS applied",
+        ))
+        .await?
+        .map(|row| row.try_get::<bool>("", "applied"))
+        .transpose()?
+        .unwrap_or(false);
+    if applied {
+        Migration.down(manager).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
