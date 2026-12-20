@@ -1333,7 +1333,7 @@ async fn a_concurrent_first_sign_in_that_finds_the_binding_is_returning() {
     let provider = fx.provider("directory").await;
     let account = fx.user("person@example.test", RoleType::User).await;
 
-    let (_, first) = fx
+    let (_, first, _) = fx
         .service
         .link_identity(
             &provider,
@@ -1341,6 +1341,7 @@ async fn a_concurrent_first_sign_in_that_finds_the_binding_is_returning() {
             "person@example.test",
             "subject-1",
             true,
+            RoleType::User,
         )
         .await
         .unwrap();
@@ -1348,7 +1349,7 @@ async fn a_concurrent_first_sign_in_that_finds_the_binding_is_returning() {
 
     // The second request matched the account by email before the first one
     // committed, so it reaches the link step with the binding already there.
-    let (_, second) = fx
+    let (_, second, _) = fx
         .service
         .link_identity(
             &provider,
@@ -1356,6 +1357,7 @@ async fn a_concurrent_first_sign_in_that_finds_the_binding_is_returning() {
             "person@example.test",
             "subject-1",
             true,
+            RoleType::User,
         )
         .await
         .unwrap();
@@ -1364,4 +1366,143 @@ async fn a_concurrent_first_sign_in_that_finds_the_binding_is_returning() {
         fx.identities(account.id).await,
         vec![(provider.id, "subject-1".to_string())]
     );
+}
+
+/// A returning sign-in looks its identity up without a lock. If a link reset
+/// lands before it writes, and the same identity is then bound to another
+/// account, the returning sign-in re-checks the binding under the user lock
+/// and writes nothing: the other account keeps its copy of the identity on
+/// `users`, which provider teardown reads to find its sessions.
+#[tokio::test]
+async fn a_returning_sign_in_overtaken_by_a_reset_leaves_the_new_owner_alone() {
+    use sea_orm::{QuerySelect, TransactionTrait};
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider("directory").await;
+    let first = fx.user("first@example.test", RoleType::User).await;
+    let second = fx.user("second@example.test", RoleType::User).await;
+    fx.service
+        .resolve_user(
+            provider.id,
+            &claims("subject-1", "first@example.test"),
+            &no_groups(),
+        )
+        .await
+        .unwrap();
+
+    // The reset and the identity's move to the second account, held open
+    // while the returning sign-in runs.
+    let moved = fx.db.db.begin().await.unwrap();
+    users::Entity::find_by_id(first.id)
+        .lock_exclusive()
+        .one(&moved)
+        .await
+        .unwrap();
+    user_oidc_identities::Entity::delete_many()
+        .filter(user_oidc_identities::Column::UserId.eq(first.id))
+        .exec(&moved)
+        .await
+        .unwrap();
+    let mut cleared: users::ActiveModel = users::Entity::find_by_id(first.id)
+        .one(&moved)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    cleared.oidc_provider_id = Set(None);
+    cleared.oidc_subject = Set(None);
+    cleared.update(&moved).await.unwrap();
+    user_oidc_identities::ActiveModel {
+        user_id: Set(second.id),
+        provider_id: Set(provider.id),
+        subject: Set("subject-1".to_string()),
+        ..Default::default()
+    }
+    .insert(&moved)
+    .await
+    .unwrap();
+    let mut owner: users::ActiveModel = second.clone().into();
+    owner.oidc_provider_id = Set(Some(provider.id));
+    owner.oidc_subject = Set(Some("subject-1".to_string()));
+    owner.update(&moved).await.unwrap();
+
+    let returning_claims = claims("subject-1", "first@example.test");
+    let groups = no_groups();
+    let (returning, ()) = tokio::join!(
+        fx.service
+            .resolve_user(provider.id, &returning_claims, &groups),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            moved.commit().await.unwrap();
+        }
+    );
+    assert!(
+        matches!(
+            returning,
+            Err(OidcError::LinkResetDuringLogin { user_id, provider_id })
+                if user_id == first.id && provider_id == provider.id
+        ),
+        "{:?}",
+        returning.as_ref().err()
+    );
+    let reload = |id: i32| {
+        let db = fx.db.db.clone();
+        async move {
+            users::Entity::find_by_id(id)
+                .one(db.as_ref())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let second_now = reload(second.id).await;
+    assert_eq!(second_now.oidc_provider_id, Some(provider.id));
+    assert_eq!(second_now.oidc_subject.as_deref(), Some("subject-1"));
+    let first_now = reload(first.id).await;
+    assert_eq!(first_now.oidc_provider_id, None);
+    assert_eq!(first_now.oidc_subject, None);
+}
+
+/// Linking an identity and syncing the roles its sign-in resolved to commit
+/// together: a role sync that fails leaves no binding, so no link exists
+/// without the audit record the callback writes after a successful
+/// resolution, and a retry links (and is audited) as a first sign-in.
+#[tokio::test]
+async fn a_failed_role_sync_leaves_no_link() {
+    use sea_orm::ConnectionTrait;
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    // Confirmation on and `admin` as the default role: the sign-in records
+    // a request, which the dropped table makes fail.
+    let provider = fx.provider_with("directory", true, "admin").await;
+    let account = fx.user("person@example.test", RoleType::User).await;
+    fx.db
+        .db
+        .execute_unprepared("DROP TABLE sso_role_elevations")
+        .await
+        .unwrap();
+
+    let failed = fx
+        .service
+        .resolve_user(
+            provider.id,
+            &claims("subject-1", "person@example.test"),
+            &no_groups(),
+        )
+        .await;
+    assert!(
+        matches!(failed, Err(OidcError::Database(_))),
+        "{:?}",
+        failed.as_ref().err()
+    );
+    assert!(fx.identities(account.id).await.is_empty());
+    let user = users::Entity::find_by_id(account.id)
+        .one(fx.db.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(user.oidc_provider_id, None);
+    assert_eq!(user.oidc_subject, None);
 }

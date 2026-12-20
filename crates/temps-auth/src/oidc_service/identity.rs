@@ -218,8 +218,39 @@ impl OidcService {
                     provider_id,
                 });
             }
-            let user = record_latest_identity(self.db.as_ref(), user, provider_id, sub).await?;
-            let pending_elevation = self.apply_sso_role(&provider, user.id, role).await?;
+            // The lookup above took no lock. Under the user's row lock (the
+            // one a link reset holds) the binding is checked again before
+            // the identity pair on `users` is written: a reset that landed
+            // since cleared that pair, and the same identity may already
+            // be bound to another account whose copy this must not clear.
+            let txn = self.db.begin().await?;
+            let user = users::Entity::find_by_id(user.id)
+                .lock_exclusive()
+                .one(&txn)
+                .await?
+                .ok_or(OidcError::UserNotFound { user_id: user.id })?;
+            let still_bound = user_oidc_identities::Entity::find()
+                .filter(user_oidc_identities::Column::UserId.eq(user.id))
+                .filter(user_oidc_identities::Column::ProviderId.eq(provider_id))
+                .filter(user_oidc_identities::Column::Subject.eq(sub))
+                .one(&txn)
+                .await?
+                .is_some();
+            if !still_bound || user.deleted_at.is_some() {
+                return Err(OidcError::LinkResetDuringLogin {
+                    user_id: user.id,
+                    provider_id,
+                });
+            }
+            let user = record_latest_identity(&txn, user, provider_id, sub).await?;
+            let pending_elevation =
+                super::role_elevation::apply_sso_role_on(&txn, &provider, user.id, role).await?;
+            txn.commit().await?;
+            super::role_elevation::log_pending_elevation(
+                provider_id,
+                user.id,
+                pending_elevation.as_ref(),
+            );
             return Ok(OidcResolvedUser {
                 user,
                 resolution: OidcResolution::Returning,
@@ -278,10 +309,9 @@ impl OidcService {
             // `email_verified` untouched so the DB still records the
             // truth as we observed it from the IdP.
             let idp_verified = claims.email_verified() == Some(true);
-            let (linked, resolution) = self
-                .link_identity(&provider, user.id, &email, sub, idp_verified)
+            let (linked, resolution, pending_elevation) = self
+                .link_identity(&provider, user.id, &email, sub, idp_verified, role)
                 .await?;
-            let pending_elevation = self.apply_sso_role(&provider, linked.id, role).await?;
             return Ok(OidcResolvedUser {
                 user: linked,
                 resolution,
@@ -373,8 +403,14 @@ impl OidcService {
             active.email_verified = Set(true);
             user = active.update(&txn).await?;
         }
+        let pending_elevation =
+            super::role_elevation::apply_sso_role_on(&txn, &provider, user.id, role).await?;
         txn.commit().await?;
-        let pending_elevation = self.apply_sso_role(&provider, user.id, role).await?;
+        super::role_elevation::log_pending_elevation(
+            provider_id,
+            user.id,
+            pending_elevation.as_ref(),
+        );
 
         Ok(OidcResolvedUser {
             user,
@@ -388,7 +424,8 @@ impl OidcService {
     ///
     /// Everything runs under the user's exclusive row lock, so two sign-ins
     /// racing to claim the account are decided one after the other, and a
-    /// refusal writes nothing: the transaction is dropped.
+    /// refusal writes nothing: the transaction is dropped. The role sync for
+    /// `role` commits in the same transaction.
     async fn link_identity(
         &self,
         provider: &oidc_providers::Model,
@@ -396,7 +433,15 @@ impl OidcService {
         email: &str,
         sub: &str,
         idp_verified: bool,
-    ) -> Result<(users::Model, OidcResolution), OidcError> {
+        role: temps_entities::types::RoleType,
+    ) -> Result<
+        (
+            users::Model,
+            OidcResolution,
+            Option<super::role_elevation::PendingElevation>,
+        ),
+        OidcError,
+    > {
         let txn = self.db.begin().await?;
         // Re-read under the lock: the account the caller matched may have
         // been deleted or given another address since.
@@ -502,8 +547,19 @@ impl OidcService {
             active.email_verified = Set(true);
             linked = active.update(&txn).await?;
         }
+        // The roles the sign-in resolved to commit with the binding, so a
+        // failed role sync leaves no link behind (one that would be
+        // committed without its audit record, and read as a returning
+        // sign-in by the retry).
+        let pending_elevation =
+            super::role_elevation::apply_sso_role_on(&txn, provider, linked.id, role).await?;
         txn.commit().await?;
-        Ok((linked, resolution))
+        super::role_elevation::log_pending_elevation(
+            provider.id,
+            linked.id,
+            pending_elevation.as_ref(),
+        );
+        Ok((linked, resolution, pending_elevation))
     }
 
     /// Remove every identity bound to `user_id`, end all of the user's
