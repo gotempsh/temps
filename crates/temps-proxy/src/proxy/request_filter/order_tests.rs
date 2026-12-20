@@ -257,6 +257,7 @@ pub(in crate::proxy) fn environment(id: i32, project_id: i32) -> environments::M
         last_activity_at: None,
         ingress_mode: IngressMode::default(),
         egress_recording: false,
+        credential_delivery: Default::default(),
         workload_mode: Default::default(),
     }
 }

@@ -30,6 +30,7 @@ import { EnvironmentIngressCard } from './EnvironmentIngressCard'
 import { EnvironmentVolumesCard } from './EnvironmentVolumesCard'
 import { PurgeAssetCacheCard } from './PurgeAssetCacheCard'
 import { InternalAccessCard } from '../InternalAccessCard'
+import { CredentialDeliveryCard } from '@/components/workloads/CredentialDeliveryCard'
 import { environmentEgress } from '@/components/workloads/egress-recording'
 import { OutboundActivityCard } from '@/components/workloads/OutboundActivityCard'
 import { OutboundRecordingCard } from '@/components/workloads/OutboundRecordingCard'
@@ -303,6 +304,12 @@ export function EnvironmentDetail({
 
       <EnvironmentIngressCard
         key={`ingress:${environment.id}`}
+        projectId={project.id}
+        environmentId={environment.id}
+      />
+
+      <CredentialDeliveryCard
+        key={`credential-delivery:${environment.id}`}
         projectId={project.id}
         environmentId={environment.id}
       />

@@ -26,6 +26,13 @@
 //! hold a credential (`DATABASE_URL`, `API_TOKEN`), for redaction and
 //! masking. It does not move them into files: an application reading
 //! `DATABASE_URL` from its environment keeps working.
+//!
+//! Moving them is a choice the owner of the workload makes
+//! ([`CredentialDelivery`], ADR-137): [`deliver_credentials`] takes the
+//! final variables of a `Baked` workload and, under
+//! [`CredentialDelivery::File`], turns every credential-like one into a
+//! file under [`SECRETS_DIR`], so no credential is part of the instance's
+//! configured environment.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -127,6 +134,11 @@ pub enum EnvError {
     },
     #[error("secret '{name}' resolved to a value with a NUL byte (source {source_ref})")]
     NulInSecret { name: String, source_ref: String },
+    #[error(
+        "variable '{name}' holds a credential and this workload delivers credentials as files, \
+         but its name cannot be a file name: expected [A-Za-z_][A-Za-z0-9_]*. Rename the variable"
+    )]
+    NotAFileName { name: String },
 }
 
 /// Whether a variable's name says it holds a credential. Moved here from
@@ -141,6 +153,201 @@ pub fn is_secret_variable(name: &str) -> bool {
     ["PASSWORD", "SECRET", "TOKEN", "KEY", "URL"]
         .iter()
         .any(|marker| name.contains(marker))
+}
+
+/// Where a `Baked` workload's secret files are mounted.
+pub const SECRETS_DIR: &str = "/run/secrets";
+
+/// How a `Baked` workload receives the variables that hold credentials
+/// (ADR-137). Declared secrets are files in every mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum CredentialDelivery {
+    /// Every variable is part of the instance's configured environment.
+    #[default]
+    Env,
+    /// Credential-like variables are files under [`SECRETS_DIR`] and are
+    /// absent from the configured environment.
+    File,
+}
+
+/// Prefixes frameworks compile into the browser bundle: such a value is
+/// public by construction, so its name alone does not make it a credential.
+const PUBLIC_PREFIXES: &[&str] = &[
+    "NEXT_PUBLIC_",
+    "NUXT_PUBLIC_",
+    "EXPO_PUBLIC_",
+    "REACT_APP_",
+    "PUBLIC_",
+    "VITE_",
+];
+
+/// Shortest credential value searched for inside other variables. Shorter
+/// values (`1`, `true`) occur in unrelated settings by accident.
+const MIN_EMBEDDED_LEN: usize = 8;
+
+/// Whether [`CredentialDelivery::File`] moves a variable for its name alone.
+///
+/// The masking rule ([`is_secret_variable`]) with the names that are not
+/// credentials by construction taken out: a `*_FILE` variable holds a path
+/// (the convention this delivery itself follows), and a variable with a
+/// browser-bundle prefix is public.
+pub fn is_credential_variable(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if upper.ends_with("_FILE") || PUBLIC_PREFIXES.iter().any(|p| upper.starts_with(p)) {
+        return false;
+    }
+    is_secret_variable(name)
+}
+
+/// Whether a value carries a credential whatever its variable is called: a
+/// URL with a password in its authority (`scheme://user:password@host`), or
+/// a PEM private key.
+pub fn value_embeds_credential(value: &str) -> bool {
+    if value.contains("-----BEGIN") && value.contains("PRIVATE KEY-----") {
+        return true;
+    }
+    let Some((_, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    authority
+        .rsplit_once('@')
+        .and_then(|(userinfo, _)| userinfo.split_once(':'))
+        .is_some_and(|(_, password)| !password.is_empty())
+}
+
+/// What a driver creates the instance with, after [`deliver_credentials`].
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Delivered {
+    /// The configured environment.
+    pub env: BTreeMap<String, String>,
+    /// Files under [`SECRETS_DIR`], by file name: the declared secrets and,
+    /// under [`CredentialDelivery::File`], the moved variables.
+    pub secret_files: BTreeMap<String, String>,
+    /// Names of the variables that became files, sorted.
+    pub moved: Vec<String>,
+    /// Names of moved variables whose file is a declared secret of the same
+    /// name: the declared secret's value is the one delivered.
+    pub shadowed: Vec<String>,
+}
+
+// Names only: the values are credentials.
+impl fmt::Debug for Delivered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Delivered")
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field(
+                "secret_files",
+                &self.secret_files.keys().collect::<Vec<_>>(),
+            )
+            .field("moved", &self.moved)
+            .field("shadowed", &self.shadowed)
+            .finish()
+    }
+}
+
+/// Decide what reaches the configured environment and what becomes a file.
+///
+/// Under [`CredentialDelivery::Env`] nothing changes: `vars` is the
+/// environment and `declared_secrets` are the files.
+///
+/// Under [`CredentialDelivery::File`] a variable becomes the file
+/// `SECRETS_DIR/<NAME>` when any of these holds:
+///
+/// 1. its name is credential-like ([`is_credential_variable`]) and
+///    `is_public` does not vouch for it (the caller's list of variables it
+///    set itself and knows to be public, such as the platform's API URL);
+/// 2. its value embeds a credential ([`value_embeds_credential`]);
+/// 3. its value contains the value of a variable moved by 1 or 2, or of a
+///    declared secret (a header built from a token, a connection string
+///    built from a password).
+///
+/// Rules 2 and 3 apply whatever `is_public` says. For every moved variable
+/// `<NAME>_FILE` is set to the file's path unless the workload sets that
+/// name itself, so an application or an image entrypoint that follows the
+/// `*_FILE` convention finds it. Nothing of a moved value stays in the
+/// environment.
+pub fn deliver_credentials(
+    mode: CredentialDelivery,
+    vars: impl IntoIterator<Item = (String, String)>,
+    declared_secrets: impl IntoIterator<Item = (String, String)>,
+    is_public: &dyn Fn(&str) -> bool,
+) -> Result<Delivered, EnvError> {
+    let mut env: BTreeMap<String, String> = vars.into_iter().collect();
+    let mut secret_files: BTreeMap<String, String> = declared_secrets.into_iter().collect();
+    if mode == CredentialDelivery::Env {
+        return Ok(Delivered {
+            env,
+            secret_files,
+            ..Default::default()
+        });
+    }
+
+    let mut moved: BTreeSet<String> = env
+        .iter()
+        .filter(|(name, value)| {
+            (is_credential_variable(name) && !is_public(name)) || value_embeds_credential(value)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    // Rule 3, to a fixed point: a variable moved for what it contains can
+    // itself be contained in another.
+    let mut needles: Vec<String> = secret_files
+        .values()
+        .chain(moved.iter().filter_map(|name| env.get(name)))
+        .filter(|value| value.len() >= MIN_EMBEDDED_LEN)
+        .cloned()
+        .collect();
+    let mut checked = 0;
+    while checked < needles.len() {
+        let newly: Vec<String> = env
+            .iter()
+            .filter(|(name, value)| {
+                !moved.contains(*name)
+                    && needles[checked..]
+                        .iter()
+                        .any(|needle| value.contains(needle.as_str()))
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        checked = needles.len();
+        for name in newly {
+            if let Some(value) = env.get(&name) {
+                if value.len() >= MIN_EMBEDDED_LEN {
+                    needles.push(value.clone());
+                }
+            }
+            moved.insert(name);
+        }
+    }
+
+    let mut shadowed = Vec::new();
+    for name in &moved {
+        // The name is the file name; a variable is not validated the way a
+        // declared secret's key is, so check it here rather than leave it
+        // in the environment or let it name a path.
+        if !valid_name(name) {
+            return Err(EnvError::NotAFileName { name: name.clone() });
+        }
+        let Some(value) = env.remove(name) else {
+            continue;
+        };
+        if secret_files.contains_key(name) {
+            shadowed.push(name.clone());
+        } else {
+            secret_files.insert(name.clone(), value);
+        }
+    }
+    for name in &moved {
+        env.entry(format!("{name}_FILE"))
+            .or_insert_with(|| format!("{SECRETS_DIR}/{name}"));
+    }
+    Ok(Delivered {
+        env,
+        secret_files,
+        moved: moved.into_iter().collect(),
+        shadowed,
+    })
 }
 
 fn valid_name(name: &str) -> bool {
@@ -583,6 +790,238 @@ mod tests {
         }
         for name in ["PORT", "S3_KEY_PREFIX", "LOG_LEVEL", "NODE_ENV"] {
             assert!(!is_secret_variable(name), "{name}");
+        }
+    }
+
+    fn vars(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn nothing_public(_: &str) -> bool {
+        false
+    }
+
+    #[test]
+    fn env_delivery_changes_nothing() {
+        let input = vars(&[
+            ("DATABASE_URL", "postgres://app:pw-123456@db:5432/app"),
+            ("API_TOKEN", "tok-abcdef123"),
+            ("PORT", "3000"),
+        ]);
+        let delivered = deliver_credentials(
+            CredentialDelivery::Env,
+            input.clone(),
+            vars(&[("TLS_CERT", "declared-secret-1")]),
+            &nothing_public,
+        )
+        .unwrap();
+        assert_eq!(delivered.env, input.into_iter().collect());
+        assert_eq!(
+            delivered.secret_files,
+            vars(&[("TLS_CERT", "declared-secret-1")])
+                .into_iter()
+                .collect()
+        );
+        assert!(delivered.moved.is_empty());
+        assert!(delivered.shadowed.is_empty());
+    }
+
+    #[test]
+    fn file_delivery_leaves_no_credential_value_in_the_environment() {
+        let delivered = deliver_credentials(
+            CredentialDelivery::File,
+            vars(&[
+                ("DATABASE_URL", "postgres://app:pw-123456@db:5432/app"),
+                ("API_TOKEN", "tok-abcdef123"),
+                ("PORT", "3000"),
+                ("LOG_LEVEL", "info"),
+            ]),
+            vars(&[("TLS_CERT", "declared-secret-1")]),
+            &nothing_public,
+        )
+        .unwrap();
+        assert_eq!(
+            delivered.env,
+            vars(&[
+                ("API_TOKEN_FILE", "/run/secrets/API_TOKEN"),
+                ("DATABASE_URL_FILE", "/run/secrets/DATABASE_URL"),
+                ("LOG_LEVEL", "info"),
+                ("PORT", "3000"),
+            ])
+            .into_iter()
+            .collect()
+        );
+        assert_eq!(
+            delivered.secret_files,
+            vars(&[
+                ("API_TOKEN", "tok-abcdef123"),
+                ("DATABASE_URL", "postgres://app:pw-123456@db:5432/app"),
+                ("TLS_CERT", "declared-secret-1"),
+            ])
+            .into_iter()
+            .collect()
+        );
+        assert_eq!(delivered.moved, ["API_TOKEN", "DATABASE_URL"]);
+        for value in delivered.env.values() {
+            assert!(!value.contains("pw-123456") && !value.contains("tok-abcdef123"));
+        }
+    }
+
+    #[test]
+    fn a_value_built_from_a_credential_moves_whatever_its_name() {
+        let delivered = deliver_credentials(
+            CredentialDelivery::File,
+            vars(&[
+                ("API_TOKEN", "tok-abcdef123"),
+                // Neither name is credential-like.
+                ("EXPORTER_HEADERS", "authorization=Bearer tok-abcdef123"),
+                ("FORWARDED", "x=authorization=Bearer tok-abcdef123;y=1"),
+                ("CONNECTION", "amqp://app:broker-pw-77@queue:5672"),
+                (
+                    "SIGNING_PEM",
+                    "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----",
+                ),
+                // Contains a declared secret's value.
+                ("DSN", "host=db password=declared-secret-1"),
+                ("MODE", "web"),
+            ]),
+            vars(&[("DB_PASSWORD", "declared-secret-1")]),
+            &nothing_public,
+        )
+        .unwrap();
+        assert_eq!(
+            delivered.moved,
+            [
+                "API_TOKEN",
+                "CONNECTION",
+                "DSN",
+                "EXPORTER_HEADERS",
+                "FORWARDED",
+                "SIGNING_PEM"
+            ]
+        );
+        assert_eq!(delivered.env["MODE"], "web");
+        for name in &delivered.moved {
+            assert!(!delivered.env.contains_key(name), "{name}");
+            assert_eq!(
+                delivered.env[&format!("{name}_FILE")],
+                format!("/run/secrets/{name}")
+            );
+        }
+    }
+
+    #[test]
+    fn public_and_path_variables_stay_unless_their_value_is_a_credential() {
+        let platform = |name: &str| name == "TEMPS_API_URL";
+        let delivered = deliver_credentials(
+            CredentialDelivery::File,
+            vars(&[
+                ("TEMPS_API_URL", "https://temps.internal/api"),
+                ("NEXT_PUBLIC_SITE_URL", "https://app.example.com"),
+                ("VITE_MAPS_KEY", "public-browser-key"),
+                ("DB_PASSWORD_FILE", "/etc/app/db-password"),
+                // Public by name, a credential by value.
+                (
+                    "NEXT_PUBLIC_API_URL",
+                    "https://app:hunter2-long@api.example.com",
+                ),
+            ]),
+            Vec::new(),
+            &platform,
+        )
+        .unwrap();
+        assert_eq!(delivered.moved, ["NEXT_PUBLIC_API_URL"]);
+        assert_eq!(delivered.env["TEMPS_API_URL"], "https://temps.internal/api");
+        assert_eq!(delivered.env["VITE_MAPS_KEY"], "public-browser-key");
+        assert_eq!(delivered.env["DB_PASSWORD_FILE"], "/etc/app/db-password");
+        // Without the caller vouching for it the same name moves.
+        let delivered = deliver_credentials(
+            CredentialDelivery::File,
+            vars(&[("TEMPS_API_URL", "https://temps.internal/api")]),
+            Vec::new(),
+            &nothing_public,
+        )
+        .unwrap();
+        assert_eq!(delivered.moved, ["TEMPS_API_URL"]);
+    }
+
+    #[test]
+    fn a_declared_secret_keeps_its_file_and_the_workload_keeps_its_own_pointer() {
+        let delivered = deliver_credentials(
+            CredentialDelivery::File,
+            vars(&[
+                ("API_TOKEN", "variable-value-1"),
+                ("API_TOKEN_FILE", "/custom/token"),
+            ]),
+            vars(&[("API_TOKEN", "declared-value-1")]),
+            &nothing_public,
+        )
+        .unwrap();
+        assert_eq!(delivered.secret_files["API_TOKEN"], "declared-value-1");
+        assert_eq!(delivered.shadowed, ["API_TOKEN"]);
+        assert_eq!(delivered.env["API_TOKEN_FILE"], "/custom/token");
+        assert!(!delivered.env.contains_key("API_TOKEN"));
+    }
+
+    #[test]
+    fn a_credential_whose_name_cannot_be_a_file_is_refused_not_left_in_the_environment() {
+        let error = deliver_credentials(
+            CredentialDelivery::File,
+            vars(&[("../API_TOKEN", "tok-abcdef123")]),
+            Vec::new(),
+            &nothing_public,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            EnvError::NotAFileName {
+                name: "../API_TOKEN".into()
+            }
+        );
+        // The same name is delivered as before under `env`.
+        assert!(deliver_credentials(
+            CredentialDelivery::Env,
+            vars(&[("../API_TOKEN", "tok-abcdef123")]),
+            Vec::new(),
+            &nothing_public,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn delivered_debug_prints_names_only() {
+        let delivered = deliver_credentials(
+            CredentialDelivery::File,
+            vars(&[("API_TOKEN", "tok-abcdef123")]),
+            Vec::new(),
+            &nothing_public,
+        )
+        .unwrap();
+        let printed = format!("{delivered:?}");
+        assert!(printed.contains("API_TOKEN"), "{printed}");
+        assert!(!printed.contains("tok-abcdef123"), "{printed}");
+    }
+
+    #[test]
+    fn embedded_credentials_are_recognised_by_value() {
+        for value in [
+            "postgres://app:hunter2@db.internal:5432/app",
+            "redis://:s3cret@cache:6379/0",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----",
+        ] {
+            assert!(value_embeds_credential(value), "{value}");
+        }
+        for value in [
+            "postgres://localhost/app",
+            "postgres://app@db/app",
+            "https://api.example.com/v1?redirect=https://user:pw@elsewhere",
+            "plain value",
+            "",
+        ] {
+            assert!(!value_embeds_credential(value), "{value}");
         }
     }
 

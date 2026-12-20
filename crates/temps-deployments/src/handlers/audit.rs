@@ -68,6 +68,18 @@ pub struct EnvironmentTeardownAudit {
     pub environment_id: i32,
 }
 
+/// Someone changed how an environment's deployments receive credentials
+/// (ADR-137). Going back to `env` is the rollback, so both modes are
+/// recorded.
+#[derive(Debug, Clone, Serialize)]
+pub struct EnvironmentCredentialDeliveryChangedAudit {
+    pub context: AuditContext,
+    pub project_id: i32,
+    pub environment_id: i32,
+    pub previous_mode: String,
+    pub mode: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DeploymentPromotedAudit {
     pub context: AuditContext,
@@ -252,6 +264,10 @@ impl_audit_operation!(
     "DEPLOYMENT_DOCKER_SOCKET_MOUNTED"
 );
 impl_audit_operation!(EnvironmentTeardownAudit, "ENVIRONMENT_TEARDOWN");
+impl_audit_operation!(
+    EnvironmentCredentialDeliveryChangedAudit,
+    "ENVIRONMENT_CREDENTIAL_DELIVERY_CHANGED"
+);
 impl_audit_operation!(ContainerActionAudit, "CONTAINER_ACTION");
 impl_audit_operation!(
     ContainerEnvironmentVariableRevealedAudit,

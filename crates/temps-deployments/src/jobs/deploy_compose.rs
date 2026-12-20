@@ -254,6 +254,11 @@ pub struct DeployComposeJob {
     /// `enforce` refuses a project the plane cannot express before the
     /// running stack is touched.
     workload_mode: EnvironmentWorkloadMode,
+    /// The environment's `credential_delivery` (ADR-137). A Compose stack
+    /// cannot deliver credentials as files, so anything but `env` is
+    /// refused before the running stack is touched.
+    credential_delivery:
+        temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery,
     /// Where the stack runs: its pinned home (see `services::compose_placement`).
     host: ComposeStackHost,
     /// The host a requested move leaves: the stack is stopped there (volumes
@@ -290,6 +295,8 @@ pub struct DeployComposeJobBuilder {
     log_id: Option<String>,
     log_service: Option<Arc<LogService>>,
     workload_mode: EnvironmentWorkloadMode,
+    credential_delivery:
+        temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery,
     host: ComposeStackHost,
     vacate_host: Option<ComposeStackHost>,
     pin_home: bool,
@@ -328,11 +335,21 @@ impl DeployComposeJobBuilder {
             log_id: None,
             log_service: None,
             workload_mode: EnvironmentWorkloadMode::Legacy,
+            credential_delivery: Default::default(),
             host: ComposeStackHost::ControlPlane,
             vacate_host: None,
             pin_home: false,
             placement_drift: None,
         }
+    }
+
+    /// The environment's credential delivery (default `env`).
+    pub fn credential_delivery(
+        mut self,
+        delivery: temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery,
+    ) -> Self {
+        self.credential_delivery = delivery;
+        self
     }
 
     /// The environment's ADR-055 workload mode (default `legacy`).
@@ -508,6 +525,7 @@ impl DeployComposeJobBuilder {
                 &uuid::Uuid::new_v4().simple().to_string(),
             ),
             workload_mode: self.workload_mode,
+            credential_delivery: self.credential_delivery,
             host: self.host,
             vacate_host: self.vacate_host,
             pin_home: self.pin_home,
@@ -1412,6 +1430,23 @@ impl DeployComposeJob {
         }
     }
 
+    /// Why this stack is not deployed under the environment's credential
+    /// delivery, when it is not.
+    fn credential_delivery_refusal(&self) -> Option<String> {
+        use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
+        match self.credential_delivery {
+            EnvironmentCredentialDelivery::Env => None,
+            EnvironmentCredentialDelivery::File => Some(format!(
+                "Environment {} delivers credentials as files (credential_delivery: file), \
+                 which a Docker Compose stack cannot do: {}. Set this environment's credential \
+                 delivery back to env to deploy it",
+                self.environment_id,
+                crate::services::credential_delivery::CredentialDeliveryUnsupported::ComposeStack
+                    .message()
+            )),
+        }
+    }
+
     async fn execute_locked(
         &self,
         mut context: WorkflowContext,
@@ -1419,6 +1454,21 @@ impl DeployComposeJob {
         let project_name = format!("temps-{}-{}", self.project_id, self.environment_id);
         if self.cancellation_requested.load(Ordering::Acquire) {
             return Err(WorkflowError::WorkflowCancelled);
+        }
+
+        // The environment asks for credentials as files, which a Compose
+        // stack cannot honour: its compose file decides which variable
+        // reaches which service. Refused here, before the running stack is
+        // touched, rather than deployed with the credentials in the
+        // containers' environment after all.
+        if let Some(message) = self.credential_delivery_refusal() {
+            if let Some(ref log_id) = self.log_id {
+                let _ = self
+                    .log_service
+                    .log_error(log_id, &format!("ERROR: {}", message))
+                    .await;
+            }
+            return Err(WorkflowError::JobValidationFailed(message));
         }
 
         // Refuse before touching the repo checkout, the compose file, or the
@@ -2855,6 +2905,22 @@ mod tests {
             .log_service(Arc::new(LogService::new(std::env::temp_dir())))
             .build()
             .expect("complete builder should produce a deployment job")
+    }
+
+    /// ADR-137: a Compose stack cannot deliver credentials as files, so an
+    /// environment that asks for it is refused instead of being deployed
+    /// with them in the containers' environment.
+    #[tokio::test]
+    async fn a_stack_is_refused_when_its_environment_delivers_credentials_as_files() {
+        use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
+        let mut job = test_job_with_disabled_docker(test_db());
+        assert_eq!(job.credential_delivery, EnvironmentCredentialDelivery::Env);
+        assert_eq!(job.credential_delivery_refusal(), None);
+
+        job.credential_delivery = EnvironmentCredentialDelivery::File;
+        let refusal = job.credential_delivery_refusal().expect("refused");
+        assert!(refusal.contains("credential_delivery: file"), "{refusal}");
+        assert!(refusal.contains("back to env"), "{refusal}");
     }
 
     /// ADR-055 §14: `legacy` never translates; `shadow` translates and only

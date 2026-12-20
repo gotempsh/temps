@@ -1136,6 +1136,11 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_egress_records",
     "get_environment_egress_recording",
     "list_environment_egress_records",
+    // How an environment's containers receive credential-like variables
+    // (ADR-137): the mode, whether files can be selected and why not. A
+    // setting, never a variable's name or value. Changing it is withheld
+    // (see `EXCLUDED`).
+    "get_environment_credential_delivery",
     "get_ingress_settings",
     "get_rule",
     "get_workload_mode",

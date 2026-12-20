@@ -1032,6 +1032,42 @@ mod tests {
         }
     }
 
+    /// The legacy deployer and the workload plane both build their create
+    /// request here, so this is where "a credential delivered as a file is
+    /// not in the container's configuration" (ADR-137) is held: the request
+    /// carries the spec's variables and the bind, never a file's content.
+    #[test]
+    fn the_create_request_carries_the_variables_and_never_a_secret_files_value() {
+        let mut spec = spec();
+        spec.env = vec![
+            ("PORT".into(), "3000".into()),
+            (
+                "DATABASE_URL_FILE".into(),
+                "/run/secrets/DATABASE_URL".into(),
+            ),
+        ];
+        spec.secret_files = vec![temps_workload::SecretFile {
+            name: "DATABASE_URL".into(),
+            value: "postgres://app:s3cr3t-pw-example@db.internal:5432/app".into(),
+        }];
+        let body = container_create_body(
+            &spec,
+            &attach(),
+            vec!["/var/lib/temps/secrets/shop-production-31:/run/secrets:ro".into()],
+        );
+
+        assert_eq!(
+            body.env,
+            Some(vec![
+                "PORT=3000".to_string(),
+                "DATABASE_URL_FILE=/run/secrets/DATABASE_URL".to_string(),
+            ])
+        );
+        let request = serde_json::to_string(&body).unwrap();
+        assert!(!request.contains("s3cr3t-pw-example"), "{request}");
+        assert!(request.contains(":/run/secrets:ro"), "{request}");
+    }
+
     /// A deployment resolves the host by `host.docker.internal` on Linux
     /// too, which is where its `TEMPS_API_URL` points without an external
     /// URL; a sandbox does not get the entry.

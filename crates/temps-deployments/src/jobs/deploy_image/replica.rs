@@ -353,11 +353,16 @@ impl DeployImageJob {
         )
         .await?;
 
+        // Last, so it sees every variable the replica gets, whoever set it.
+        let (environment_vars, secrets) = self
+            .deliver_replica_credentials(context, environment_vars)
+            .await?;
+
         let request = DeployRequest {
             image_name: image_tag.to_string(),
             container_name,
             environment_vars,
-            secrets: self.config.secrets.clone(),
+            secrets,
             port_mappings,
             network_name: None,
             extra_networks: Vec::new(),
@@ -398,6 +403,65 @@ impl DeployImageJob {
             health,
             node_name,
         })
+    }
+
+    /// Split the replica's variables into the container's configured
+    /// environment and its secret files, per the environment's
+    /// `credential_delivery` (ADR-137).
+    ///
+    /// Under `env` the variables and the declared secrets are returned as
+    /// they are. Under `file` every variable that holds a credential leaves
+    /// the environment and becomes a file beside the declared secrets, so
+    /// the request this host, a worker or the workload plane creates the
+    /// container from carries none of them as a variable. The deployment
+    /// log names what moved, never a value.
+    async fn deliver_replica_credentials(
+        &self,
+        context: &WorkflowContext,
+        environment_vars: HashMap<String, String>,
+    ) -> Result<(HashMap<String, String>, HashMap<String, String>), WorkflowError> {
+        let delivered = crate::services::credential_delivery::deliver(
+            self.config.credential_delivery,
+            environment_vars,
+            self.config.secrets.clone(),
+        )
+        .map_err(|error| {
+            WorkflowError::JobValidationFailed(format!(
+                "Deployment {} cannot deliver its credentials as files: {error}",
+                context.deployment_id
+            ))
+        })?;
+        if !delivered.moved.is_empty() {
+            self.log_at(
+                context,
+                LogLevel::Info,
+                format!(
+                    "Delivering {} credential variable(s) as files under {} instead of the \
+                     container environment: {}. Each has a <NAME>_FILE variable with its path",
+                    delivered.moved.len(),
+                    temps_workload_env::SECRETS_DIR,
+                    delivered.moved.join(", ")
+                ),
+            )
+            .await?;
+        }
+        if !delivered.shadowed.is_empty() {
+            self.log_at(
+                context,
+                LogLevel::Warning,
+                format!(
+                    "Variable(s) {} share a name with a secret: the secret's value is the one \
+                     delivered at {}/<NAME>, and the variable's value is not delivered",
+                    delivered.shadowed.join(", "),
+                    temps_workload_env::SECRETS_DIR
+                ),
+            )
+            .await?;
+        }
+        Ok((
+            delivered.env.into_iter().collect(),
+            delivered.secret_files.into_iter().collect(),
+        ))
     }
 
     /// The health probe to run: the repository's `.temps.yaml` when the build
@@ -1926,6 +1990,218 @@ mod tests {
     }
 
     // Prepare phase: every failure happens before the create call.
+
+    const DATABASE_URL: &str = "postgres://app:db-password-41c7@db:5432/app";
+    const REMOTE_DATABASE_URL: &str = "postgres://app:db-password-41c7@db.temps.local:5432/app";
+    const DEPLOYMENT_TOKEN: &str = "dt_0123456789abcdef0123456789abcdef";
+    const TLS_KEY: &str = "declared-secret-value-9e2b";
+
+    /// A job whose replicas get linked-service, platform and user variables
+    /// and one declared secret, with the environment's credential delivery.
+    fn job_delivering(
+        delivery: Option<
+            temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery,
+        >,
+        deployer: &Arc<ScriptedDeployer>,
+    ) -> DeployImageJob {
+        let variables = |database_url: &str| {
+            HashMap::from([
+                ("DATABASE_URL".to_string(), database_url.to_string()),
+                ("TEMPS_API_TOKEN".to_string(), DEPLOYMENT_TOKEN.to_string()),
+                ("CRON_SECRET".to_string(), DEPLOYMENT_TOKEN.to_string()),
+                (
+                    "OTEL_EXPORTER_OTLP_HEADERS".to_string(),
+                    format!("x-temps-project=web,authorization=Bearer {DEPLOYMENT_TOKEN}"),
+                ),
+                (
+                    "TEMPS_API_URL".to_string(),
+                    "https://temps.internal/api".to_string(),
+                ),
+                ("LOG_LEVEL".to_string(), "info".to_string()),
+            ])
+        };
+        let mut builder = builder()
+            .environment_variables(variables(DATABASE_URL))
+            .remote_environment_variables(Some(variables(REMOTE_DATABASE_URL)))
+            .secrets(HashMap::from([(
+                "TLS_KEY".to_string(),
+                TLS_KEY.to_string(),
+            )]));
+        if let Some(delivery) = delivery {
+            builder = builder.credential_delivery(delivery);
+        }
+        builder.build(deployer.clone()).unwrap()
+    }
+
+    const CREDENTIAL_VALUES: [&str; 4] = [
+        "db-password-41c7",
+        DEPLOYMENT_TOKEN,
+        TLS_KEY,
+        "authorization=Bearer",
+    ];
+
+    /// ADR-137: an environment on `env` delivery (every environment from
+    /// before the column, and the column default) creates its containers
+    /// from exactly the request it did before.
+    #[tokio::test]
+    async fn env_delivery_leaves_the_create_request_unchanged() {
+        use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
+        let deployer = Arc::new(ScriptedDeployer::default());
+        let context = context_writing_to(&Arc::default());
+        for assignment in [NodeAssignment::Local, remote_on("10.0.0.9")] {
+            let untouched = job_delivering(None, &deployer)
+                .prepare_replica("app:1", &context, 0, &assignment)
+                .await
+                .unwrap()
+                .request;
+            let explicit = job_delivering(Some(EnvironmentCredentialDelivery::Env), &deployer)
+                .prepare_replica("app:1", &context, 0, &assignment)
+                .await
+                .unwrap()
+                .request;
+            assert_eq!(untouched.environment_vars, explicit.environment_vars);
+            assert_eq!(untouched.secrets, explicit.secrets);
+
+            let database_url = if assignment.is_local() {
+                DATABASE_URL
+            } else {
+                REMOTE_DATABASE_URL
+            };
+            assert_eq!(untouched.environment_vars["DATABASE_URL"], database_url);
+            assert_eq!(
+                untouched.environment_vars["TEMPS_API_TOKEN"],
+                DEPLOYMENT_TOKEN
+            );
+            assert_eq!(untouched.environment_vars["CRON_SECRET"], DEPLOYMENT_TOKEN);
+            assert!(
+                untouched.environment_vars["OTEL_EXPORTER_OTLP_HEADERS"].contains(DEPLOYMENT_TOKEN)
+            );
+            assert!(
+                !untouched
+                    .environment_vars
+                    .keys()
+                    .any(|name| name.ends_with("_FILE")),
+                "no file pointer is added under env delivery"
+            );
+            assert_eq!(
+                untouched.secrets,
+                HashMap::from([("TLS_KEY".to_string(), TLS_KEY.to_string())]),
+                "only the declared secret is a file"
+            );
+        }
+    }
+
+    /// ADR-137: under `file` delivery the request a container is created
+    /// from, on this host or on a worker, carries no credential as a
+    /// variable. The deployment token follows the same path as every other
+    /// credential.
+    #[tokio::test]
+    async fn file_delivery_keeps_every_credential_out_of_the_create_request_environment() {
+        use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
+        let deployer = Arc::new(ScriptedDeployer::default());
+        for assignment in [NodeAssignment::Local, remote_on("10.0.0.9")] {
+            let writer = Arc::new(RecordingLogWriter::default());
+            let context = context_writing_to(&writer);
+            let before = job_delivering(None, &deployer)
+                .prepare_replica("app:1", &context, 0, &assignment)
+                .await
+                .unwrap()
+                .request;
+            let request = job_delivering(Some(EnvironmentCredentialDelivery::File), &deployer)
+                .prepare_replica("app:1", &context, 0, &assignment)
+                .await
+                .unwrap()
+                .request;
+
+            let moved = [
+                "CRON_SECRET",
+                "DATABASE_URL",
+                "OTEL_EXPORTER_OTLP_HEADERS",
+                "TEMPS_API_TOKEN",
+            ];
+            for name in moved {
+                assert!(
+                    !request.environment_vars.contains_key(name),
+                    "{name} is still a variable"
+                );
+                assert_eq!(
+                    request.secrets.get(name),
+                    before.environment_vars.get(name),
+                    "{name}'s file holds the value the variable had"
+                );
+                assert_eq!(
+                    request.environment_vars[&format!("{name}_FILE")],
+                    format!("/run/secrets/{name}")
+                );
+            }
+            for (name, value) in &request.environment_vars {
+                for credential in CREDENTIAL_VALUES {
+                    assert!(
+                        !value.contains(credential),
+                        "{name} still carries a credential"
+                    );
+                }
+            }
+            assert_eq!(request.secrets["TLS_KEY"], TLS_KEY, "declared secrets stay");
+            assert_eq!(request.secrets.len(), moved.len() + 1);
+
+            // Everything that is not a credential is delivered as before.
+            for (name, value) in &before.environment_vars {
+                if !moved.contains(&name.as_str()) {
+                    assert_eq!(request.environment_vars.get(name), Some(value), "{name}");
+                }
+            }
+            assert_eq!(
+                request.environment_vars["TEMPS_API_URL"],
+                "https://temps.internal/api"
+            );
+
+            // The deployment log names what moved and never a value.
+            let lines = writer.lines.lock().unwrap().join("\n");
+            assert!(
+                lines.contains(
+                    "Delivering 4 credential variable(s) as files under /run/secrets instead \
+                     of the container environment: CRON_SECRET, DATABASE_URL, \
+                     OTEL_EXPORTER_OTLP_HEADERS, TEMPS_API_TOKEN"
+                ),
+                "{lines}"
+            );
+            for credential in CREDENTIAL_VALUES {
+                assert!(!lines.contains(credential), "the log carries a credential");
+            }
+        }
+    }
+
+    /// A credential whose name cannot be a file name is refused before a
+    /// container exists, instead of being left in the environment.
+    #[tokio::test]
+    async fn file_delivery_refuses_a_credential_it_cannot_name_before_anything_is_created() {
+        use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
+        let deployer = Arc::new(ScriptedDeployer::default());
+        let job = builder()
+            .environment_variables(HashMap::from([(
+                "API-TOKEN".to_string(),
+                "tok-abcdef123456".to_string(),
+            )]))
+            .credential_delivery(EnvironmentCredentialDelivery::File)
+            .build(deployer.clone())
+            .unwrap();
+        let context = context_writing_to(&Arc::default());
+
+        let error = deploy(&job, &context, &deployer, &NodeAssignment::Local, false)
+            .await
+            .unwrap_err();
+
+        match error {
+            WorkflowError::JobValidationFailed(message) => {
+                assert!(message.contains("Deployment 7"), "{message}");
+                assert!(message.contains("'API-TOKEN'"), "{message}");
+                assert!(!message.contains("tok-abcdef123456"), "{message}");
+            }
+            other => panic!("expected JobValidationFailed, got {other:?}"),
+        }
+        assert_nothing_created(&job, &deployer);
+    }
 
     #[tokio::test]
     async fn an_invalid_health_probe_fails_before_anything_is_created() {

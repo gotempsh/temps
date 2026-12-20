@@ -32,6 +32,7 @@ import { promptText, promptPassword, promptConfirm, promptSelect, promptCheckbox
 import { newline, header, icons, json, colors, success, warning, keyValue, info, error as errorOutput, failure, cancelled } from '../../ui/output.js'
 import { formatMicrocores, parseMillicores } from '../../lib/cpu.js'
 import { registerEnvironmentWorkloadCommands } from './workload.js'
+import { registerEnvironmentCredentialDeliveryCommands } from './credential-delivery.js'
 import { registerEnvironmentRecordingCommands } from './recording.js'
 import { addValueSourceOptions, resolveValueSource, valueSourceInput, type ValueSourceIO } from '../../lib/value-source.js'
 
@@ -229,6 +230,7 @@ export function registerEnvironmentsCommands(program: Command): void {
   // Placement, isolation, volumes and ingress login (ADR-055)
   registerEnvironmentWorkloadCommands(environments)
   registerEnvironmentRecordingCommands(environments)
+  registerEnvironmentCredentialDeliveryCommands(environments)
 
   // Cron jobs subcommand
   const crons = environments

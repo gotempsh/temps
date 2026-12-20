@@ -615,6 +615,12 @@ pub struct DeploymentJobConfig {
     /// egress recorder, from the environment's `egress_recording`. Replicas
     /// on a worker are never given this host's recorder.
     pub recorded_egress: crate::services::egress_recording::RecordedEgress,
+    /// How replicas receive the variables that hold credentials, from the
+    /// environment's `credential_delivery` (ADR-137). `Env` (the default)
+    /// is the request exactly as before; `File` moves them out of the
+    /// container's configured environment into `/run/secrets`, whichever
+    /// host or runtime creates the container.
+    pub credential_delivery: temps_workload_env::CredentialDelivery,
     /// Anti-affinity: avoid placing two replicas on the same node.
     /// When true, the scheduler spreads replicas across different nodes.
     pub anti_affinity: bool,
@@ -691,6 +697,7 @@ impl Default for DeploymentJobConfig {
             cross_node_service_blockers: Vec::new(),
             cluster_dns_hosts: Default::default(),
             recorded_egress: Default::default(),
+            credential_delivery: Default::default(),
             anti_affinity: true,
             exclude_node_ids: Vec::new(),
             workload_mode: Default::default(),
@@ -5260,6 +5267,17 @@ impl DeployImageJobBuilder {
         recorded_egress: crate::services::egress_recording::RecordedEgress,
     ) -> Self {
         self.config.recorded_egress = recorded_egress;
+        self
+    }
+
+    /// Set how replicas receive credentials (the environment's
+    /// `credential_delivery`).
+    pub fn credential_delivery(
+        mut self,
+        delivery: temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery,
+    ) -> Self {
+        self.config.credential_delivery =
+            crate::services::credential_delivery::workload_delivery(delivery);
         self
     }
 

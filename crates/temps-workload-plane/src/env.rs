@@ -13,12 +13,54 @@ use async_trait::async_trait;
 use temps_workload::{EnvSpec, SecretFile, SecretRef};
 use temps_workload_env::{is_secret_variable, Redactor, SecretResolver};
 
+/// What an import gives the instance: variables for its environment and,
+/// when its source delivers credentials as files (ADR-137), the files.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ImportedEnv {
+    pub vars: Vec<(String, String)>,
+    /// Delivered at `/run/secrets/<name>`.
+    pub secret_files: Vec<SecretFile>,
+}
+
+impl From<Vec<(String, String)>> for ImportedEnv {
+    fn from(vars: Vec<(String, String)>) -> Self {
+        Self {
+            vars,
+            secret_files: Vec::new(),
+        }
+    }
+}
+
+// Names only: the values are secrets.
+impl std::fmt::Debug for ImportedEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportedEnv")
+            .field(
+                "vars",
+                &self
+                    .vars
+                    .iter()
+                    .map(|(k, _)| k.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .field(
+                "secret_files",
+                &self
+                    .secret_files
+                    .iter()
+                    .map(|file| file.name.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
 /// Resolves secret references and imports. Implemented by the product that
 /// knows where its variables are stored.
 #[async_trait]
 pub trait EnvSource: SecretResolver {
-    /// Every variable of `source` (`deployment_container:<id>`), in order.
-    async fn import(&self, source: &str) -> Result<Vec<(String, String)>, String>;
+    /// Everything of `source` (`deployment_container:<id>`), in order.
+    async fn import(&self, source: &str) -> Result<ImportedEnv, String>;
 }
 
 /// Resolves nothing. For planes whose workloads carry only plain variables.
@@ -36,7 +78,7 @@ impl SecretResolver for NoEnvSource {
 
 #[async_trait]
 impl EnvSource for NoEnvSource {
-    async fn import(&self, source: &str) -> Result<Vec<(String, String)>, String> {
+    async fn import(&self, source: &str) -> Result<ImportedEnv, String> {
         Err(format!("no import source is configured for '{source}'"))
     }
 }
@@ -122,7 +164,13 @@ pub(crate) async fn resolve_with_staged(
             .import(import)
             .await
             .map_err(|reason| format!("import '{import}' failed: {reason}"))?;
-        vars.extend(imported);
+        vars.extend(imported.vars);
+        files.extend(
+            imported
+                .secret_files
+                .into_iter()
+                .map(|file| (file.name.clone(), file)),
+        );
     }
     vars.extend(spec.vars.iter().map(|(k, v)| (k.clone(), v.clone())));
     if let Some((name, _)) = vars.iter().find(|(_, v)| v.contains('\0')) {
@@ -164,15 +212,65 @@ mod tests {
 
     #[async_trait]
     impl EnvSource for Imports {
-        async fn import(&self, source: &str) -> Result<Vec<(String, String)>, String> {
+        async fn import(&self, source: &str) -> Result<ImportedEnv, String> {
             match source {
                 "deployment_container:1" => Ok(vec![
                     ("MODE".into(), "web".into()),
                     ("API_TOKEN".into(), "tok-abcdef123".into()),
-                ]),
+                ]
+                .into()),
+                // A source that delivers its credentials as files.
+                "deployment_container:2" => Ok(ImportedEnv {
+                    vars: vec![
+                        ("MODE".into(), "web".into()),
+                        ("API_TOKEN_FILE".into(), "/run/secrets/API_TOKEN".into()),
+                    ],
+                    secret_files: vec![SecretFile {
+                        name: "API_TOKEN".into(),
+                        value: "tok-abcdef123".into(),
+                    }],
+                }),
                 other => Err(format!("unknown source {other}")),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_imports_secret_files_reach_the_instance_and_stay_out_of_its_variables() {
+        let spec = EnvSpec {
+            imports: vec!["deployment_container:2".into()],
+            ..Default::default()
+        };
+        let resolved = resolve(&spec, &Imports).await.expect("resolved");
+        assert_eq!(
+            resolved.env,
+            vec![
+                (
+                    "API_TOKEN_FILE".to_string(),
+                    "/run/secrets/API_TOKEN".to_string()
+                ),
+                ("MODE".to_string(), "web".to_string()),
+            ]
+        );
+        assert_eq!(
+            resolved.secret_files,
+            vec![SecretFile {
+                name: "API_TOKEN".into(),
+                value: "tok-abcdef123".into(),
+            }]
+        );
+        assert_eq!(
+            resolved.redactor.redact("token=tok-abcdef123"),
+            "token=[redacted]"
+        );
+        let printed = format!(
+            "{:?}",
+            Imports
+                .import("deployment_container:2")
+                .await
+                .expect("imported")
+        );
+        assert!(!printed.contains("tok-abcdef123"), "{printed}");
     }
 
     #[tokio::test]

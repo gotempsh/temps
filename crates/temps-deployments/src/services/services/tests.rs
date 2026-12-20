@@ -6025,14 +6025,52 @@ async fn a_job_beside_a_worker_container_gets_its_deployments_variables(
     );
     service.set_workflow_planner(Arc::new(planner));
 
-    let vars: HashMap<String, String> = service
+    let imported = service
         .job_import_env_variables(project.id, environment.id, container.container_id.clone())
-        .await?
-        .into_iter()
-        .collect();
+        .await?;
+    assert!(
+        imported.secret_files.is_empty(),
+        "an environment on env delivery imports variables only"
+    );
+    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
     assert_eq!(vars.get("APP_SECRET").map(String::as_str), Some(SEEDED));
     assert_eq!(vars.get("HOST").map(String::as_str), Some("0.0.0.0"));
     assert!(vars.contains_key("TEMPS_ASSET_PREFIX"), "{:?}", vars.keys());
+
+    // ADR-137: once the environment delivers credentials as files, the run
+    // gets them as files too, and its variables carry none of them. That
+    // holds for a container on this host as well, whose configured
+    // environment no longer has them to read.
+    let mut active: environments::ActiveModel = environment.clone().into();
+    active.credential_delivery =
+        Set(temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery::File);
+    active.update(db.as_ref()).await?;
+    for node_id in [Some(node.id), None] {
+        let mut active: deployment_containers::ActiveModel = container.clone().into();
+        active.node_id = Set(node_id);
+        active.update(db.as_ref()).await?;
+        let imported = service
+            .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+            .await?;
+        let vars: HashMap<String, String> = imported.vars.into_iter().collect();
+        assert!(!vars.contains_key("APP_SECRET"), "node {node_id:?}");
+        assert!(
+            vars.values().all(|value| !value.contains(SEEDED)),
+            "node {node_id:?}: a variable still carries the credential"
+        );
+        assert_eq!(
+            vars.get("APP_SECRET_FILE").map(String::as_str),
+            Some("/run/secrets/APP_SECRET"),
+            "node {node_id:?}"
+        );
+        assert_eq!(vars.get("HOST").map(String::as_str), Some("0.0.0.0"));
+        let file = imported
+            .secret_files
+            .iter()
+            .find(|file| file.name == "APP_SECRET")
+            .unwrap_or_else(|| panic!("node {node_id:?}: no file for APP_SECRET"));
+        assert_eq!(file.value, SEEDED);
+    }
 
     // An unknown container is not found, by name.
     let other = service

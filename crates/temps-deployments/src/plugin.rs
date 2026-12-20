@@ -1664,6 +1664,19 @@ impl TempsPlugin for DeploymentsPlugin {
                     project_access_checker:
                         context.get_service::<dyn temps_core::ProjectAccessChecker>(),
                 },
+            )))
+            // How the environment's deployments receive credentials (ADR-137).
+            .merge(handlers::credential_delivery::routes().with_state(Arc::new(
+                handlers::credential_delivery::CredentialDeliveryAppState {
+                    service: Arc::new(
+                        crate::services::credential_delivery::EnvironmentCredentialDeliveryService::new(
+                            context.require_service::<sea_orm::DatabaseConnection>(),
+                        ),
+                    ),
+                    audit_service: context.require_service::<dyn temps_core::AuditLogger>(),
+                    project_access_checker:
+                        context.get_service::<dyn temps_core::ProjectAccessChecker>(),
+                },
             )));
 
         Some(PluginRoutes::new(routes))
@@ -1725,6 +1738,8 @@ impl TempsPlugin for DeploymentsPlugin {
                 <handlers::workload_volumes::WorkloadVolumesApiDoc as UtoimaOpenApi>::openapi(),
                 compose_placement_schema,
                 <handlers::egress_recording::EnvironmentEgressApiDoc as UtoimaOpenApi>::openapi(),
+                <handlers::credential_delivery::CredentialDeliveryApiDoc as UtoimaOpenApi>::openapi(
+                ),
             ],
         ))
     }

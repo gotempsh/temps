@@ -391,6 +391,8 @@ pub mod workload_volumes;
 pub mod functions;
 // ADR-055 Phase 10: Firecracker for deployments
 pub mod environment_workload_isolation;
+// ADR-137: how an environment's deployments receive credentials
+pub mod environment_credential_delivery;
 
 pub mod access_bundle_revision_services;
 pub mod access_bundle_revisions;
