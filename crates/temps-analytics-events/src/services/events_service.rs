@@ -62,7 +62,16 @@ pub struct AnalyticsEventsService {
     /// Where `flag_exposure` events go for running experiments (ADR-126 D7),
     /// set once when the insights plugin initialises.
     exposure_sink: std::sync::OnceLock<Arc<dyn temps_core::flag_exposure::FlagExposureSink>>,
+    /// Test seam: runs after an event reads an existing visitor row and
+    /// before it writes it back, to land another event's write in that gap.
+    #[cfg(test)]
+    after_visitor_read: Option<VisitorReadHook>,
 }
+
+#[cfg(test)]
+type VisitorReadHook = Arc<
+    dyn Fn(i32) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
 
 impl AnalyticsEventsService {
     pub fn new(db: Arc<DatabaseConnection>) -> Self {
@@ -95,6 +104,8 @@ impl AnalyticsEventsService {
             traffic_filters,
             referrer_excluded_page_views,
             exposure_sink: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            after_visitor_read: None,
         }
     }
 
@@ -1723,6 +1734,10 @@ WHERE project_id = $1
                                 active_visitor.first_utm_campaign =
                                     sea_orm::ActiveValue::Set(Some(c.clone()));
                             }
+                        }
+                        #[cfg(test)]
+                        if let Some(hook) = &self.after_visitor_read {
+                            hook(v.id).await;
                         }
                         // The retention sweep can delete a visitor between the
                         // read above and this write; see `touch_visitor`.
@@ -8980,5 +8995,120 @@ pub(crate) mod tests {
             Some(later_ip.id),
             "another visitor's row is untouched"
         );
+    }
+
+    /// Two events read the same visitor with no location. The one that
+    /// writes first keeps its location; the other, holding the stale empty
+    /// read, must not replace it.
+    #[tokio::test]
+    async fn a_concurrent_event_does_not_replace_the_first_filled_location() {
+        use sea_orm::sea_query::Expr;
+        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+        use temps_entities::{projects, visitor};
+        use temps_geo::{GeoIpService, IpAddressService};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("visitor-location-race".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("visitor-location-race".to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+        let ips = IpAddressService::new(
+            db.clone(),
+            Arc::new(GeoIpService::Mock(temps_geo::MockGeoIpService::new())),
+        );
+        let first_ip = ips.get_or_create_ip("127.0.0.1").await.expect("first ip");
+        let later_ip = ips.get_or_create_ip("127.0.0.2").await.expect("later ip");
+        assert_ne!(first_ip.id, later_ip.id);
+
+        let row = visitor::ActiveModel {
+            visitor_id: Set("speed-created-visitor".to_string()),
+            project_id: Set(project.id),
+            ip_address_id: Set(None),
+            first_seen: Set(Utc::now()),
+            last_seen: Set(Utc::now()),
+            is_crawler: Set(false),
+            has_activity: Set(false),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("visitor");
+
+        // The other event's fill lands after this event read the empty row.
+        let other_event = db.clone();
+        let first_location = first_ip.id;
+        let mut service = AnalyticsEventsService::new(db.clone());
+        service.after_visitor_read = Some(Arc::new(move |row_id| {
+            let db = other_event.clone();
+            Box::pin(async move {
+                visitor::Entity::update_many()
+                    .col_expr(visitor::Column::IpAddressId, Expr::value(first_location))
+                    .filter(visitor::Column::Id.eq(row_id))
+                    .exec(db.as_ref())
+                    .await
+                    .expect("other event's fill");
+            })
+        }));
+
+        service
+            .record_event(
+                project.id,
+                None,
+                None,
+                Some("speed-created-visitor-session".to_string()),
+                Some("speed-created-visitor".to_string()),
+                "page_view",
+                serde_json::json!({}),
+                "/",
+                "",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(later_ip.id),
+                None,
+                Some("Mozilla/5.0".to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("record_event");
+
+        let stored = visitor::Entity::find_by_id(row.id)
+            .one(db.as_ref())
+            .await
+            .expect("query")
+            .expect("visitor row");
+        assert_eq!(
+            stored.ip_address_id,
+            Some(first_ip.id),
+            "the location written first is kept"
+        );
+        assert!(stored.has_activity, "the event still refreshed the visitor");
     }
 }
