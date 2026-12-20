@@ -64,7 +64,7 @@ An agent key is a Temps API key, like a project-scoped one:
   check, not the boundary.
 - **Everything else is the existing API key:**
   - hash-only storage, shown once with `Cache-Control: no-store`;
-  - `expires_at`, `last_used_at` and revoke (not rotate: see "Phase 2 as built");
+  - `expires_at`, `last_used_at`, revoke and rotate (see "Phase 2 as built");
   - `user_id` and `created_by_user_id`;
   - the normal audit log for issuing and revoking;
   - the API keys page.
@@ -505,9 +505,12 @@ Where the implementation differs from the text above, and why:
 - **Only HTTPS is relayed.** The local proxy and the listener accept only
   `CONNECT`, so every byte after the first head is the agent's own TLS and no
   later request on a connection is read without its token. The CLI sets
-  `HTTPS_PROXY` (plus `NODE_USE_ENV_PROXY=1` for Node's `fetch`) and
-  `NO_PROXY` for loopback, not `HTTP_PROXY`: plain HTTP goes direct, and no
-  vault credential is ever added to it.
+  `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` in both cases (plus
+  `NODE_USE_ENV_PROXY=1` for Node's `fetch`) and `NO_PROXY`/`no_proxy` to
+  loopback only, dropping whatever proxy variables the caller had in any
+  spelling, so an inherited `no_proxy=*` cannot route the command around the
+  vault. A plain HTTP request sent through the local proxy is refused, since
+  only `CONNECT` is accepted; no vault credential is ever added to one.
 - **Placeholders** are one fixed, non-secret value. A service with a known
   provider adds that provider's variable (`ANTHROPIC_API_KEY`, ...), and
   `temps vault run --env NAME` adds others. Names the CLI sets itself are
@@ -525,9 +528,20 @@ Where the implementation differs from the text above, and why:
   issued. `temps vault run` stops
   renewing only when the key is refused (401, 403), the session is gone (404)
   or ended (409); any other refusal is retried until the session expires.
-- **Rotation is refused** for agent keys (409): a new secret would leave the
-  key's live sessions running on the old one's authority. Issue a new key
-  for the bundle and revoke the old one, which ends its sessions.
+- **Rotating an agent key** keeps its bundle and expiry and mints a new
+  `tkv_` secret. Its live sessions ran on the old secret's authority, so the
+  hash change ends them and their grants in the same transaction, like a
+  revocation; the agent starts a new session with the new secret. Only an
+  administrator rotates an agent key or moves its expiry (403 otherwise):
+  agent keys are an administrator's to issue, and the permission ceiling
+  that bounds other rotations has nothing to compare for a role with no
+  permissions.
+- **The route allowlist** matches the method and the route, not a path
+  prefix: `POST /vault-agent/sessions`,
+  `POST /vault-agent/sessions/{id}/renew` and
+  `DELETE /vault-agent/sessions/{id}`. Renewing and ending a session also
+  require the session to belong to the calling key's consumer, so two keys
+  of one bundle cannot touch each other's sessions.
 - **Issuing a key needs the same MFA step-up** as creating any other API key
   (`SensitiveAction::CreateApiKey`), since the key outlives the browser
   session that made it.
@@ -555,11 +569,35 @@ Where the implementation differs from the text above, and why:
   it never puts the secret in shell history; the key is shown next to it
   once, to store as `TEMPS_API_KEY`.
 - **Revocation** is enforced at three levels. Deactivating or deleting the key
-  revokes its link, sessions and grants in the same transaction (triggers).
+  revokes its link, sessions and grants in the same transaction (triggers),
+  whether through its vault's tab or the general API keys list. Moving the
+  expiry earlier cuts the key's live sessions and grants to the new expiry,
+  and an expiry already past ends them (an update cannot clear the expiry or
+  set it more than 90 days after creation). Deleting a key also deletes its
+  sessions and grants outright: until the access data model's copy
+  (ADR-131) completes, their foreign keys to the consumer are not there to
+  cascade, and a session cut from its link would fail the agent session
+  check. The API keys endpoints wake the agent proxy after any change to an
+  agent key, so it drops ended sessions at once.
   The agent proxy applies every start, end and revoke made through the API
   before answering, and re-reads all live sessions every 10 seconds, so a
   change made elsewhere (the key expiring, the issuer losing the admin role)
   is enforced there. Snapshot leases last 30 seconds, which bounds the rest.
+- **Path logging** (`log_path`) is a field of the service's policy, so it
+  applies to every prefix of that service, and changing it is a policy
+  change: a new service version, recorded in the service's audit event with
+  the new value. Policy prefixes have no wildcards, so "what a wildcard
+  matched" is every segment after the longest matching prefix, and that is
+  what stays `*`. The data plane's refusal reasons are free text, not codes,
+  so a reason is kept with every path, URL, query, assignment and token-like
+  word in it masked. The raw path is held in memory only until the event's
+  rule is resolved, never stored or printed. Every request's rule is stored
+  as its grant.
+- **A sandbox on a worker node** has no access log rows yet (its credential
+  proxy runs there and nothing ships its events to the control plane). The
+  list response says so in a typed `coverage` field (`recorded: false` and
+  the reason) when it is filtered to such a sandbox, and the console shows
+  "Requests not recorded" instead of an empty log.
 - **GitHub repository services** are refused for agents (409): they use the
   host's GitHub connection, which an agent outside Temps cannot use yet.
 - **Console:** besides the "Agent vault access" key type on the API key page,
