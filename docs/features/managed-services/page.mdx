@@ -115,7 +115,9 @@ Once created, Temps generates a connection string you can use in your applicatio
 import { Pool } from 'pg';
 
 const pool = new Pool({
-  connectionString: process.env.POSTGRES_URL,
+  // A cluster's POSTGRES_URL lists several hosts, which node-postgres cannot
+  // parse; a cluster also sets POSTGRES_PRIMARY_URL, a single-host address.
+  connectionString: process.env.POSTGRES_PRIMARY_URL ?? process.env.POSTGRES_URL,
 });
 
 // Query example
@@ -137,7 +139,7 @@ cursor.execute('SELECT * FROM users WHERE id = %s', (user_id,))
 
 Temps injects it as `POSTGRES_URL` when you link the service to a project, not as `DATABASE_URL`. If your app reads `DATABASE_URL`, add a variable alias when you link: `temps services link --id <service-id> --project <project> --env-alias DATABASE_URL=POSTGRES_URL`.
 
-The address has no `sslmode`, so an app encrypts the connection only if its driver asks for it.
+The address has no `sslmode`, so an app encrypts the connection only if its driver asks for it. See [Connection Security](#security-best-practices) for when the database offers TLS and how to verify it.
 </Note>
 
 ### Linking to Projects
@@ -775,9 +777,28 @@ sudo ufw allow in on br-0123456789ab from 172.20.0.0/16 to 172.20.0.1 proto tcp 
 
 <Properties>
   <Property name="Connection Security">
-    - Always use SSL/TLS connections (`sslmode=require` for PostgreSQL)
     - Store credentials in environment variables, never in code
-    - Use the Temps-provided connection strings (automatically secured)
+    - The connection strings Temps injects carry no `sslmode`, so the driver's
+      default decides whether a connection is encrypted: node-postgres and JDBC
+      connect in plaintext unless asked, and libpq-based drivers such as
+      psycopg try TLS but fall back to plaintext (`sslmode=prefer`)
+    - A PostgreSQL service's TLS is set on its page under **Connection
+      encryption (TLS)**, or with `temps services get-tls` / `update-tls`. New
+      PostgreSQL services start at **Available**: the database offers TLS with
+      a certificate from the Temps managed-services CA and still accepts
+      plaintext. Older services, standalone services on worker nodes and
+      imported containers stay **Off**. **Required** is not supported yet. Redis,
+      MariaDB and MongoDB do not offer TLS yet
+    - To encrypt and verify the server when TLS is **Available**, download the
+      CA (**Download CA certificate**, or `temps services
+      get-managed-ca-certificate`) and add
+      `?sslmode=verify-full&sslrootcert=<ca-file>` to the URL; with
+      node-postgres, pass the CA as `ssl: { ca }`. `sslmode=require` encrypts
+      without checking the server's identity
+    - Asking for TLS from a standalone service whose TLS is **Off** fails the
+      connection, because the server has none to offer. A cluster's data nodes
+      always offer TLS, but with **Off** their certificate is self-signed, so
+      `require` works and `verify-full` does not
   </Property>
   <Property name="Network Access">
     - Services are only accessible from projects within your Temps instance

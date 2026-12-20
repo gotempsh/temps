@@ -896,7 +896,7 @@ A bulk request is audit-logged once, with the selection it was given and the gro
 
 ### Auto-Resolution
 
-A project can resolve issues that have stopped happening. It's off by default. Turn it on under **Errors → Settings → Automation**: in the **Auto-resolve** card, switch on **Resolve issues with no new events** and set how many hours without a new event counts as quiet, from 1 to 720 (30 days).
+A project can resolve issues that have stopped happening. It's off by default. Turn it on under **Errors → Settings → Automation**: in the **Auto-resolve** card, switch on **Resolve issues with no new events**, set how many hours without a new event counts as quiet, from 1 to 720 (30 days), and click **Save**. Nothing changes until you save.
 
 Temps checks every 10 minutes and resolves unresolved errors and performance issues whose last event is older than that window. A new event reopens the group as a regression. A group whose status changed within the window is left alone.
 

@@ -42,7 +42,7 @@ Key settings in your `config/database.php`:
 'connections' => [
     'pgsql' => [
         'driver' => 'pgsql',
-        'url' => env('POSTGRES_URL'),
+        'url' => env('POSTGRES_URL', env('DATABASE_URL')),
         'host' => env('DB_HOST', '127.0.0.1'),
         'port' => env('DB_PORT', '5432'),
         'database' => env('DB_DATABASE', 'laravel'),
@@ -137,7 +137,7 @@ bunx @temps-sdk/cli services link --id <service-id> -p my-laravel-app
 
 Once linked, Temps injects `POSTGRES_URL`, `POSTGRES_HOST`, `POSTGRES_PORT`,
 `POSTGRES_DB`, `POSTGRES_USER` and `POSTGRES_PASSWORD`. It doesn't inject
-`DATABASE_URL`, which is why `config/database.php` reads `POSTGRES_URL`.
+`DATABASE_URL`, which is why `config/database.php` reads `POSTGRES_URL` first.
 
 ### Using MariaDB instead
 
