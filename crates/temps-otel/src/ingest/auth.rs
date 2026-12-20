@@ -153,6 +153,49 @@ enum CachedAuthError {
         message: String,
         kind: StorageErrorKind,
     },
+    /// The key exists and is refused for what it may do (its grants, its
+    /// owner's project access). Carries its allowed networks so each request
+    /// sharing the lookup decides for its own source whether it may see
+    /// that reason or only the answer an unknown key gets.
+    KeyRefused {
+        key_id: i32,
+        sources: AllowedSources,
+        error: Box<CachedAuthError>,
+    },
+}
+
+/// What the shared lookup of an API key fails with.
+enum ApiKeyLookupError {
+    /// See [`CachedAuthError::KeyRefused`].
+    KeyRefused {
+        key_id: i32,
+        sources: AllowedSources,
+        error: OtelError,
+    },
+    Failed(OtelError),
+}
+
+impl From<OtelError> for ApiKeyLookupError {
+    fn from(error: OtelError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<ApiKeyLookupError> for CachedAuthError {
+    fn from(error: ApiKeyLookupError) -> Self {
+        match error {
+            ApiKeyLookupError::KeyRefused {
+                key_id,
+                sources,
+                error,
+            } => Self::KeyRefused {
+                key_id,
+                sources,
+                error: Box::new(error.into()),
+            },
+            ApiKeyLookupError::Failed(error) => error.into(),
+        }
+    }
 }
 
 impl From<OtelError> for CachedAuthError {
@@ -192,6 +235,7 @@ impl From<&CachedAuthError> for OtelError {
                 message: message.clone(),
                 kind: *kind,
             },
+            CachedAuthError::KeyRefused { error, .. } => Self::from(error.as_ref()),
         }
     }
 }
@@ -557,13 +601,25 @@ impl OtelAuthService {
         let cached = self
             .auth_cache
             .try_get_with(cache_key, async {
-                self.lookup_api_key(key_hash, project_id, source)
+                self.lookup_api_key(key_hash, project_id)
                     .await
                     .map(|(auth, sources)| CachedAuth::Project(auth, sources))
                     .map_err(CachedAuthError::from)
             })
             .await
-            .map_err(|error| OtelError::from(error.as_ref()))?;
+            .map_err(|error| match error.as_ref() {
+                // Concurrent requests for one key share this lookup and its
+                // failure: each decides here, for its own source, whether it
+                // may see why the key was refused.
+                CachedAuthError::KeyRefused {
+                    key_id,
+                    sources,
+                    error,
+                } => refuse_outside_sources(sources, source, *key_id, INVALID_API_KEY)
+                    .err()
+                    .unwrap_or_else(|| OtelError::from(error.as_ref())),
+                other => OtelError::from(other),
+            })?;
 
         // Unreachable in practice: see the matching comment in
         // `authenticate_service_token` — `AuthCacheKey::ApiKey` never shares
@@ -583,18 +639,18 @@ impl OtelAuthService {
         Ok(auth)
     }
 
-    /// `source` only decides how a key that is refused anyway is refused:
-    /// one presented from outside its allowed networks gets the answer an
-    /// unknown key gets, never a reason that shows the key exists. A key
-    /// that passes is cached with its networks and checked against each
-    /// request's source by the caller, so concurrent requests sharing this
-    /// lookup never refuse a valid key for another request's address.
+    /// Independent of any request's source, because concurrent requests for
+    /// one key share it: a key that passes is cached with its networks, and
+    /// a key refused for what it may do comes back as
+    /// [`ApiKeyLookupError::KeyRefused`] with them. The caller checks each
+    /// request's source against them, so one presented from outside its
+    /// allowed networks gets the answer an unknown key gets, never a reason
+    /// that shows the key exists, and never another request's answer.
     async fn lookup_api_key(
         &self,
         key_hash: String,
         project_id: i32,
-        source: Option<IpAddr>,
-    ) -> Result<(ProjectAuth, AllowedSources), OtelError> {
+    ) -> Result<(ProjectAuth, AllowedSources), ApiKeyLookupError> {
         // Look up the key and confirm the target project exists. The JOIN on a
         // bound constant only proves project existence — the user→project
         // access check happens below via the ADR-028 ProjectAccessChecker,
@@ -675,8 +731,11 @@ impl OtelAuthService {
                         .await
                 };
                 if let Err(error) = refused {
-                    refuse_outside_sources(&sources, source, key_id, INVALID_API_KEY)?;
-                    return Err(error);
+                    return Err(ApiKeyLookupError::KeyRefused {
+                        key_id,
+                        sources,
+                        error,
+                    });
                 }
 
                 Ok((
@@ -692,7 +751,8 @@ impl OtelAuthService {
             }
             None => Err(OtelError::AuthFailed {
                 reason: INVALID_API_KEY.into(),
-            }),
+            }
+            .into()),
         }
     }
 
@@ -1470,6 +1530,107 @@ mod tests {
                 assert_eq!(reason, "OTel ingestion requires otel:write")
             }
             other => panic!("not refused for its grants: {other:?}"),
+        }
+    }
+
+    /// Requests for one key that overlap share its lookup, and with it a
+    /// refusal for what the key may do. The one from outside the key's
+    /// networks still gets the answer an unknown key gets, not the reason
+    /// the lookup produced for the one from inside them.
+    #[tokio::test]
+    async fn overlapping_requests_sharing_a_refused_lookup_are_each_refused_for_their_own_source() {
+        use sea_orm::MockDatabase;
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        /// Denies access, after holding the lookup open until released.
+        struct GatedChecker {
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Semaphore,
+            calls: AtomicU32,
+        }
+
+        #[async_trait::async_trait]
+        impl temps_core::ProjectAccessChecker for GatedChecker {
+            async fn user_can_access_project(
+                &self,
+                _user_id: i32,
+                _project_id: i32,
+            ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_one();
+                self.release.acquire().await?.forget();
+                Ok(false)
+            }
+
+            async fn effective_project_permissions(
+                &self,
+                _user_id: i32,
+                _project_id: i32,
+            ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(None)
+            }
+        }
+
+        let row = || {
+            let mut row: BTreeMap<&str, sea_orm::Value> = BTreeMap::new();
+            row.insert("key_id", 17_i32.into());
+            row.insert("user_id", 19_i32.into());
+            // An admin key whose owner is no longer an admin: the checker
+            // decides, and denies.
+            row.insert("role_type", "admin".into());
+            row.insert("permissions", Option::<String>::None.into());
+            row.insert("project_name", "demo".into());
+            row.insert("owner_is_admin", false.into());
+            row.insert(
+                "allowed_cidrs",
+                Some(vec!["203.0.113.0/24".to_string()]).into(),
+            );
+            row
+        };
+        // A second row so a request that did not share the lookup is caught
+        // by the call count below, not by a missing mock result.
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![row()], vec![row()]])
+                .into_connection(),
+        );
+        let service = OtelAuthService::new(db);
+        let checker = Arc::new(GatedChecker {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+            calls: AtomicU32::new(0),
+        });
+        service.set_project_access_checker(checker.clone());
+        let ip = |address: &str| Some(address.parse::<IpAddr>().unwrap());
+
+        let (inside, outside) = tokio::join!(
+            service.authenticate("tk_abcdefghij", Some(23), ip("203.0.113.9")),
+            async {
+                // The lookup started for the request from inside is open.
+                checker.entered.notified().await;
+                let (outside, ()) = tokio::join!(
+                    service.authenticate("tk_abcdefghij", Some(23), ip("198.51.100.7")),
+                    async {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        checker.release.add_permits(2);
+                    }
+                );
+                outside
+            }
+        );
+        assert_eq!(
+            checker.calls.load(Ordering::SeqCst),
+            1,
+            "the two requests did not share one lookup"
+        );
+        match outside {
+            Err(OtelError::AuthFailed { reason }) => assert_eq!(reason, INVALID_API_KEY),
+            other => panic!("the request from outside saw another answer: {other:?}"),
+        }
+        match inside {
+            Err(OtelError::AuthFailed { reason }) => assert_ne!(reason, INVALID_API_KEY),
+            other => panic!("the request from inside was not refused for access: {other:?}"),
         }
     }
 
