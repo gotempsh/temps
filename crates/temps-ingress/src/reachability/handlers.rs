@@ -618,7 +618,7 @@ async fn undo_reachability_run(
     if let Some(action) = undo_audience_action(&pending) {
         require_sensitive_action(state.sensitive_action_authorizer.as_ref(), &auth, action).await?;
     }
-    let run = state
+    let attempt = state
         .service
         .undo(project_id, environment_id, run_id)
         .await?;
@@ -627,14 +627,56 @@ async fn undo_reachability_run(
         "REACHABILITY_RUN_UNDONE",
         &auth,
         &metadata,
-        &run,
-        serde_json::json!({
-            "removed": pending.iter().map(RunResource::describe).collect::<Vec<_>>(),
-            "state": run.state.as_str(),
-        }),
+        &attempt.run,
+        undo_audit_details(&attempt.results, attempt.run.state),
     )
     .await;
-    Ok(Json(run))
+    Ok(Json(attempt.run))
+}
+
+/// What an undo attempt did, for its audit record: from this attempt's own
+/// per-resource results, never from what was left to undo before it, so a
+/// resource kept on purpose or one whose removal failed is never logged as
+/// removed.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct UndoAuditDetails {
+    /// Removed, or put back as it was.
+    removed: Vec<String>,
+    /// Left in place on purpose.
+    kept: Vec<UndoAuditNote>,
+    /// Not removed: undo again to retry.
+    failed: Vec<UndoAuditNote>,
+    state: &'static str,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct UndoAuditNote {
+    resource: String,
+    reason: String,
+}
+
+fn undo_audit_details(results: &[UndoResult], state: RunState) -> serde_json::Value {
+    let mut details = UndoAuditDetails {
+        removed: Vec::new(),
+        kept: Vec::new(),
+        failed: Vec::new(),
+        state: state.as_str(),
+    };
+    for result in results {
+        let resource = result.resource.describe();
+        match (&result.kept, result.ok) {
+            (Some(reason), _) => details.kept.push(UndoAuditNote {
+                resource,
+                reason: reason.clone(),
+            }),
+            (None, true) => details.removed.push(resource),
+            (None, false) => details.failed.push(UndoAuditNote {
+                resource,
+                reason: result.error.clone().unwrap_or_default(),
+            }),
+        }
+    }
+    serde_json::to_value(&details).unwrap_or_default()
 }
 
 /// Answer a conflict: a DNS record someone else changed while the run was
@@ -946,6 +988,65 @@ mod tests {
             domain: "app.example.com".into(),
         };
         assert!(undo_audience_action(&[attached, gate]).is_none());
+    }
+
+    /// The undo audit lists what this attempt actually removed: a record
+    /// kept on purpose is listed as kept with its reason, a failed removal
+    /// as failed, and neither as removed.
+    #[test]
+    fn the_undo_audit_lists_only_what_was_removed() {
+        let attached = RunResource::CustomDomain {
+            id: 50,
+            domain: "myapp.example.com".into(),
+        };
+        let certificate = RunResource::Certificate {
+            domain: "myapp.example.com".into(),
+            domain_id: None,
+        };
+        let record = RunResource::DnsRecord {
+            hostname: "myapp.example.com".into(),
+            label: "myapp".into(),
+            record_type: "A".into(),
+            content: Some("203.0.113.5".into()),
+        };
+        let results = vec![
+            UndoResult {
+                resource: certificate.clone(),
+                label: "Kept the certificate record for myapp.example.com".into(),
+                ok: true,
+                error: None,
+                kept: Some("recorded before ids were kept".into()),
+            },
+            UndoResult {
+                resource: record.clone(),
+                label: "Removed the record".into(),
+                ok: false,
+                error: Some("the provider is down".into()),
+                kept: None,
+            },
+            UndoResult {
+                resource: attached.clone(),
+                label: "Detached myapp.example.com".into(),
+                ok: true,
+                error: None,
+                kept: None,
+            },
+        ];
+        assert_eq!(
+            undo_audit_details(&results, RunState::Failed),
+            serde_json::json!({
+                "removed": [attached.describe()],
+                "kept": [{
+                    "resource": certificate.describe(),
+                    "reason": "recorded before ids were kept",
+                }],
+                "failed": [{
+                    "resource": record.describe(),
+                    "reason": "the provider is down",
+                }],
+                "state": "failed",
+            })
+        );
     }
 
     fn edge_rule(purpose: EdgeRulePurpose) -> RunResource {

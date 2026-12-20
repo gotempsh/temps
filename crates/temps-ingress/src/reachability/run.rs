@@ -363,9 +363,14 @@ pub trait RunOps: Send + Sync {
         challenge: &str,
     ) -> Result<(), String>;
     /// Undo of a certificate record the run created: the row with id
-    /// `domain_id` only (or, for a journal that never kept it, the row stored
-    /// with exactly `host`), and only while it is still the run's.
-    async fn delete_certificate(&self, host: &str, domain_id: Option<i32>) -> Result<(), String>;
+    /// `domain_id` only, and only while it is still the run's. A journal
+    /// that never kept the id, or a row that is no longer the run's, is
+    /// [`CertificateUndo::Kept`]: settled, never retried.
+    async fn delete_certificate(
+        &self,
+        host: &str,
+        domain_id: Option<i32>,
+    ) -> Result<CertificateUndo, String>;
     async fn resolve(&self, host: &str) -> Vec<IpAddr>;
     async fn reachability(&self, host: &str) -> AddressReachability;
     /// Who `host` is for now, on the environment it is attached to.
@@ -1055,7 +1060,8 @@ pub async fn resolve_pending(
     if entry.state != JournalState::Pending {
         return match entry.state {
             JournalState::Done => Resolution::Done,
-            JournalState::Absent => Resolution::Absent,
+            // Settled by undo, which left it on purpose: nothing to do.
+            JournalState::Absent | JournalState::Kept => Resolution::Absent,
             _ => Resolution::Conflict,
         };
     }
@@ -1384,7 +1390,7 @@ impl Runner<'_> {
         self.record
             .journal
             .iter()
-            .any(|e| e.key == key && e.state != JournalState::Absent)
+            .any(|e| e.key == key && !matches!(e.state, JournalState::Absent | JournalState::Kept))
     }
 
     /// Before a creating call: reuse what an earlier attempt made, else
@@ -2722,6 +2728,16 @@ pub async fn resume(
     .await
 }
 
+/// What undoing a certificate record did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertificateUndo {
+    /// Deleted, or already gone.
+    Removed,
+    /// Left in place on purpose, for the reason given: Temps cannot show it
+    /// is still the record the run created. Retrying would decide the same.
+    Kept(String),
+}
+
 /// Why undo stopped before the oldest entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stop {
@@ -2884,7 +2900,7 @@ pub async fn undo(
     for index in (0..journal.len()).rev() {
         let entry = &mut journal[index];
         let resource = match entry.state {
-            JournalState::Absent => continue,
+            JournalState::Absent | JournalState::Kept => continue,
             // Temps wrote nothing there.
             JournalState::Conflict if entry.unwritten => continue,
             JournalState::Conflict => {
@@ -2974,6 +2990,7 @@ pub async fn undo(
                     entry.state = JournalState::Absent;
                     entry.at = now;
                     results.push(UndoResult {
+                        kept: Some(label.clone()),
                         label,
                         resource: resource.clone(),
                         ok: true,
@@ -3000,6 +3017,7 @@ pub async fn undo(
                     resource: resource.clone(),
                     ok: true,
                     error: None,
+                    kept: None,
                 });
                 continue;
             }
@@ -3013,6 +3031,7 @@ pub async fn undo(
                     resource: resource.clone(),
                     ok: true,
                     error: None,
+                    kept: None,
                 });
                 continue;
             }
@@ -3033,6 +3052,10 @@ pub async fn undo(
                     resource: resource.clone(),
                     ok: true,
                     error: None,
+                    kept: Some(format!(
+                        "tunnel {} still uses it",
+                        kept_tunnel.as_deref().unwrap_or_default()
+                    )),
                 });
                 continue;
             }
@@ -3163,6 +3186,7 @@ pub async fn undo(
                         resource: resource.clone(),
                         ok: true,
                         error: None,
+                        kept: None,
                     });
                     continue;
                 }
@@ -3269,6 +3293,8 @@ pub async fn undo(
             _ => {}
         }
         let entry = &mut journal[index];
+        // Set when undo leaves the resource in place on purpose.
+        let mut kept: Option<String> = None;
         let outcome = match (&provider, &resource) {
             (Some(provider), resource) => provider.remove(resource).await,
             (None, resource) => match resource {
@@ -3320,7 +3346,14 @@ pub async fn undo(
                     hostname, before, ..
                 } => ops.set_http_policy(hostname, *before).await,
                 RunResource::Certificate { domain, domain_id } => {
-                    ops.delete_certificate(domain, *domain_id).await
+                    match ops.delete_certificate(domain, *domain_id).await {
+                        Ok(CertificateUndo::Removed) => Ok(()),
+                        Ok(CertificateUndo::Kept(why)) => {
+                            kept = Some(why);
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
                 // Only a provider removes its own resources.
                 RunResource::TailscaleServe { .. }
@@ -3361,7 +3394,16 @@ pub async fn undo(
             } => format!("Put {hostname} back to {}", policy_text(*before)),
             other => format!("Removed {}", other.describe()),
         };
-        if outcome.is_ok() {
+        let label = match (&resource, &kept) {
+            (RunResource::Certificate { domain, .. }, Some(_)) => {
+                format!("Kept the certificate record for {domain}")
+            }
+            _ => label,
+        };
+        if kept.is_some() {
+            entry.state = JournalState::Kept;
+            entry.at = now;
+        } else if outcome.is_ok() {
             entry.state = JournalState::Absent;
             entry.at = now;
         } else {
@@ -3381,6 +3423,7 @@ pub async fn undo(
             label,
             ok: outcome.is_ok(),
             error: outcome.err(),
+            kept,
         });
         if let Some(why) = failed_tunnel {
             // Its DNS provider, older, is what removing it needs.
@@ -3406,6 +3449,9 @@ mod tests {
 
     /// The id the fake gives the certificate record a run creates.
     const FAKE_CERTIFICATE_ROW: i32 = 70;
+
+    /// Why the fake's undo keeps a certificate record without an id.
+    const LEGACY_CERTIFICATE_KEPT: &str = "it was recorded before Temps kept record ids";
 
     /// [`super::decide`] with the providers every test run has.
     fn decide(
@@ -3770,9 +3816,13 @@ mod tests {
             &self,
             host: &str,
             domain_id: Option<i32>,
-        ) -> Result<(), String> {
+        ) -> Result<CertificateUndo, String> {
             self.log(format!("delete_certificate {host} {domain_id:?}"));
-            Ok(())
+            // As the live undo: without the row's id, it is kept.
+            Ok(match domain_id {
+                Some(_) => CertificateUndo::Removed,
+                None => CertificateUndo::Kept(LEGACY_CERTIFICATE_KEPT.into()),
+            })
         }
         async fn resolve(&self, _host: &str) -> Vec<IpAddr> {
             self.log("resolve");
@@ -5086,6 +5136,70 @@ mod tests {
                 ops.calls()
             );
         }
+    }
+
+    /// A certificate entry journaled before record ids were kept is kept
+    /// by undo, a settled outcome: the rest of the run is undone, the entry
+    /// says it was kept and why, it no longer counts as created, and a
+    /// second undo has nothing left to do.
+    #[tokio::test]
+    async fn undo_keeps_a_legacy_certificate_entry_and_finishes() {
+        let ops = Fake::default();
+        let certificate = Intent::Certificate {
+            domain: "myapp.example.com".into(),
+        };
+        let attached = Intent::CustomDomain {
+            domain: "myapp.example.com".into(),
+            environment_id: 7,
+        };
+        let mut journal = vec![
+            done(
+                attached,
+                RunResource::CustomDomain {
+                    id: 50,
+                    domain: "myapp.example.com".into(),
+                },
+            ),
+            done(
+                certificate,
+                RunResource::Certificate {
+                    domain: "myapp.example.com".into(),
+                    domain_id: None,
+                },
+            ),
+        ];
+
+        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
+        assert_eq!(outcome.stopped, None);
+        assert!(
+            outcome.results.iter().all(|r| r.ok),
+            "{:?}",
+            outcome.results
+        );
+        let kept: Vec<&UndoResult> = outcome
+            .results
+            .iter()
+            .filter(|r| r.kept.is_some())
+            .collect();
+        assert_eq!(kept.len(), 1, "{:?}", outcome.results);
+        assert_eq!(
+            kept[0].label,
+            "Kept the certificate record for myapp.example.com"
+        );
+        assert_eq!(kept[0].kept.as_deref(), Some(LEGACY_CERTIFICATE_KEPT));
+        assert_eq!(journal[0].state, JournalState::Absent);
+        assert_eq!(journal[1].state, JournalState::Kept);
+        assert!(created(&journal).is_empty(), "{:?}", created(&journal));
+        assert!(ops.calls().contains(&"detach_domain 50".to_string()));
+
+        let again = undo(&mut journal, &ops, 0, &Journaled::default()).await;
+        assert_eq!(again, UndoOutcome::default());
+        let deletes = ops
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("delete_certificate"))
+            .count();
+        assert_eq!(deletes, 1, "{:?}", ops.calls());
     }
 
     /// A create refused because another request stored the same name in

@@ -71,7 +71,7 @@ use super::model::{
     DecideRequest, DnsRecordState, EnvironmentReachability, GateAllowList, GateKind, Intent,
     JournalEntry, PlanOptionKind, PlanRequest, PlannedRecord, PreviousChoice, ReachabilityChoices,
     ReachabilityPlan, ResumeRequest, RunResource, RunState, RunStep, RunStepStatus, RunView,
-    StepKind,
+    StepKind, UndoResult,
 };
 use super::plan::{
     access_choice, access_policy_answer, AccessChoice, AccessProviderFact, FIELD_ACCESS_PROVIDER,
@@ -86,8 +86,8 @@ use super::plan::{
 };
 use super::run::{
     created, decide, execute, reconcile_journal, resume, undo, AccessRun, CertificateState,
-    NewTunnel, ProviderRun, RunInput, RunOps, RunRecord, RunSink, ServeTarget, ServicePlan, Stop,
-    Timing, TunnelStatus, WriteError, ZoneState,
+    CertificateUndo, NewTunnel, ProviderRun, RunInput, RunOps, RunRecord, RunSink, ServeTarget,
+    ServicePlan, Stop, Timing, TunnelStatus, UndoOutcome, WriteError, ZoneState,
 };
 use super::token_check::{
     check_token, check_token_matching, TokenCheckRequest, TokenCheckResult, ZoneMatch,
@@ -2924,7 +2924,7 @@ impl ReachabilityService {
         project_id: i32,
         environment_id: i32,
         run_id: i32,
-    ) -> Result<RunView, ReachabilityError> {
+    ) -> Result<UndoAttempt, ReachabilityError> {
         let row = self.find_run(project_id, environment_id, run_id).await?;
         let state = RunState::parse(&row.state);
         let record = record_to_change(&row)?;
@@ -2959,46 +2959,22 @@ impl ReachabilityService {
         };
         let outcome = undo(&mut journal, &ops, row.id, &sink).await;
         drop(claim);
+        let settled = settle_undo(state, &outcome);
         let mut all = record.undo.clone();
-        let failed: Vec<String> = outcome
-            .results
-            .iter()
-            .filter(|r| !r.ok)
-            .map(|r| format!("{}: {}", r.label, r.error.clone().unwrap_or_default()))
-            .collect();
-        all.extend(outcome.results);
+        all.extend(outcome.results.iter().cloned());
         let mut active: reachability_runs::ActiveModel = row.into();
         active.journal = Set(serde_json::to_value(&journal).unwrap_or(Value::Array(vec![])));
         active.undo = Set(Some(serde_json::to_value(&all).unwrap_or(Value::Null)));
-        if let Some(stopped) = outcome.stopped {
-            let (state, why) = match stopped {
-                Stop::Conflict(why) => (RunState::UndoPaused, why),
-                Stop::Pending(why) => (RunState::Recovering, why),
-                Stop::Failed(why) => (state, why),
-            };
-            active.state = Set(state.as_str().to_string());
-            active.error = Set(Some(if failed.is_empty() {
-                format!("Undo stopped: {why}")
-            } else {
-                format!(
-                    "Undo stopped: {why} Also not removed: {}.",
-                    failed.join("; ")
-                )
-            }));
-        } else if failed.is_empty() {
-            active.state = Set(RunState::Undone.as_str().to_string());
-            active.error = Set(None);
+        active.state = Set(settled.state.as_str().to_string());
+        active.error = Set(settled.error);
+        if settled.undone {
             active.live_url = Set(None);
-        } else {
-            active.error = Set(Some(format!(
-                "Could not remove everything: {}. Undo again to retry those.",
-                failed.join("; ")
-            )));
         }
-        active.updated_at = Set(Utc::now());
-        active.finished_at = Set(Some(Utc::now()));
         let saved = active.update(self.deps.db.as_ref()).await?;
-        Ok(run_view(&saved))
+        Ok(UndoAttempt {
+            run: run_view(&saved),
+            results: outcome.results,
+        })
     }
 
     /// Answer a run's conflict (ADR 064 D4), journaled with its entry.
@@ -3081,7 +3057,10 @@ impl ReachabilityService {
         let saved = active.update(self.deps.db.as_ref()).await?;
         info!(run_id, key = %request.key, decision = ?request.decision, "reachability conflict decided");
         if undoing && left == 0 {
-            return self.undo(project_id, environment_id, run_id).await;
+            return self
+                .undo(project_id, environment_id, run_id)
+                .await
+                .map(|attempt| attempt.run);
         }
         Ok(run_view(&saved))
     }
@@ -3400,25 +3379,89 @@ impl LiveOps {
     }
 }
 
+/// What one undo attempt did: the run as it is now, and what this attempt
+/// did to each resource (the run's `undo` also holds earlier attempts').
+#[derive(Debug, Clone)]
+pub struct UndoAttempt {
+    pub run: RunView,
+    pub results: Vec<UndoResult>,
+}
+
+/// Where a run stands after an undo attempt that started in `state`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UndoSettlement {
+    pub state: RunState,
+    pub error: Option<String>,
+    /// Everything is settled: the run is undone and no longer live.
+    pub undone: bool,
+}
+
+/// Settle a run after an undo attempt. A resource kept on purpose is
+/// settled like one removed: it never keeps the run from being undone, nor
+/// leaves undo to be retried; only a removal that failed does.
+pub(crate) fn settle_undo(state: RunState, outcome: &UndoOutcome) -> UndoSettlement {
+    let failed: Vec<String> = outcome
+        .results
+        .iter()
+        .filter(|r| !r.ok)
+        .map(|r| format!("{}: {}", r.label, r.error.clone().unwrap_or_default()))
+        .collect();
+    if let Some(stopped) = &outcome.stopped {
+        let (state, why) = match stopped {
+            Stop::Conflict(why) => (RunState::UndoPaused, why),
+            Stop::Pending(why) => (RunState::Recovering, why),
+            Stop::Failed(why) => (state, why),
+        };
+        let error = if failed.is_empty() {
+            format!("Undo stopped: {why}")
+        } else {
+            format!(
+                "Undo stopped: {why} Also not removed: {}.",
+                failed.join("; ")
+            )
+        };
+        return UndoSettlement {
+            state,
+            error: Some(error),
+            undone: false,
+        };
+    }
+    if failed.is_empty() {
+        return UndoSettlement {
+            state: RunState::Undone,
+            error: None,
+            undone: true,
+        };
+    }
+    UndoSettlement {
+        state,
+        error: Some(format!(
+            "Could not remove everything: {}. Undo again to retry those.",
+            failed.join("; ")
+        )),
+        undone: false,
+    }
+}
+
 /// Undo a run's certificate record: delete the `domains` row the run created,
 /// by its id, and its certificates; never a row created later under any
 /// spelling of the name, and never one whose certificate was replaced by an
-/// import since. A journal written before the id was kept cannot say which
-/// row the run made, and a name proves nothing (the row may have been
-/// deleted and re-created by someone else since), so that row is kept and
-/// undo says so.
+/// import since. Those are kept, a settled outcome undo does not retry:
+/// a journal written before the id was kept cannot say which row the run
+/// made (a name proves nothing: the row may have been deleted and
+/// re-created by someone else since), and a replaced row is no longer the
+/// run's. The reason tells the user they can delete it from Domains.
 pub(crate) async fn delete_run_certificate(
     domains: &DomainService,
     host: &str,
     domain_id: Option<i32>,
-) -> Result<(), String> {
+) -> Result<CertificateUndo, String> {
     let Some(domain_id) = domain_id else {
-        return Err(format!(
-            "Temps left the certificate record for {host}: this setup was recorded before \
-             Temps kept the id of the record it creates, so it cannot tell its own record \
-             from one created later under the same name. Delete it from Domains if you no \
-             longer need it."
-        ));
+        return Ok(CertificateUndo::Kept(format!(
+            "this setup was recorded before Temps kept the id of the record it creates, so it \
+             cannot tell its own record for {host} from one created later under the same \
+             name. Delete it from Domains if you no longer need it."
+        )));
     };
     match domains
         .delete_created_domain(domain_id, host)
@@ -3426,12 +3469,13 @@ pub(crate) async fn delete_run_certificate(
         .map_err(text)?
     {
         temps_domains::CreatedDomainRemoval::Deleted { .. }
-        | temps_domains::CreatedDomainRemoval::AlreadyGone => Ok(()),
-        temps_domains::CreatedDomainRemoval::Replaced { domain_id, reason } => Err(format!(
-            "Temps left the certificate record for {host} (domain {domain_id}): {reason}, so \
-             it is no longer the one this setup created. Delete it from Domains if you no \
-             longer need it."
-        )),
+        | temps_domains::CreatedDomainRemoval::AlreadyGone => Ok(CertificateUndo::Removed),
+        temps_domains::CreatedDomainRemoval::Replaced { domain_id, reason } => {
+            Ok(CertificateUndo::Kept(format!(
+                "domain {domain_id} is no longer the record this setup created: {reason}. \
+                 Delete it from Domains if you no longer need it."
+            )))
+        }
     }
 }
 
@@ -3987,7 +4031,11 @@ impl RunOps for LiveOps {
             })
     }
 
-    async fn delete_certificate(&self, host: &str, domain_id: Option<i32>) -> Result<(), String> {
+    async fn delete_certificate(
+        &self,
+        host: &str,
+        domain_id: Option<i32>,
+    ) -> Result<CertificateUndo, String> {
         delete_run_certificate(&self.deps.domains, host, domain_id).await
     }
 
@@ -5055,6 +5103,61 @@ mod tests {
         names
     }
 
+    fn undo_result(ok: bool, kept: Option<&str>) -> UndoResult {
+        UndoResult {
+            resource: RunResource::Certificate {
+                domain: "myapp.example.com".into(),
+                domain_id: None,
+            },
+            label: "Kept the certificate record for myapp.example.com".into(),
+            ok,
+            error: (!ok).then(|| "database is down".to_string()),
+            kept: kept.map(str::to_string),
+        }
+    }
+
+    /// A resource undo kept on purpose settles the run like one it removed:
+    /// the run is undone and no longer live, and undo is not offered again.
+    /// Only a removal that failed leaves the run to retry.
+    #[test]
+    fn a_kept_resource_lets_the_run_be_undone() {
+        let kept = UndoOutcome {
+            results: vec![undo_result(true, Some("recorded before ids were kept"))],
+            stopped: None,
+        };
+        assert_eq!(
+            settle_undo(RunState::Succeeded, &kept),
+            UndoSettlement {
+                state: RunState::Undone,
+                error: None,
+                undone: true,
+            }
+        );
+
+        let failed = UndoOutcome {
+            results: vec![undo_result(false, None)],
+            stopped: None,
+        };
+        let settled = settle_undo(RunState::Succeeded, &failed);
+        assert_eq!(settled.state, RunState::Succeeded);
+        assert!(!settled.undone);
+        assert!(
+            settled
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Undo again")),
+            "{settled:?}"
+        );
+    }
+
+    /// Why undo kept a certificate record, failing unless it kept it.
+    fn kept_reason(result: Result<CertificateUndo, String>) -> String {
+        match result {
+            Ok(CertificateUndo::Kept(reason)) => reason,
+            other => panic!("expected the record to be kept, got {other:?}"),
+        }
+    }
+
     /// Undo deletes the row its run created, by id, with its certificate,
     /// and nothing else: not a legacy row differing only in case, not a row
     /// created later under the same name after the run's was deleted, and
@@ -5121,18 +5224,17 @@ mod tests {
         let mut active: domains::ActiveModel = imported.clone().into();
         active.verification_method = Set("manual".to_string());
         active.update(db).await.unwrap();
-        let kept = delete_run_certificate(&domains_service, "api.example.test", Some(imported.id))
-            .await
-            .unwrap_err();
+        let kept = kept_reason(
+            delete_run_certificate(&domains_service, "api.example.test", Some(imported.id)).await,
+        );
         assert!(kept.contains("imported"), "{kept}");
         assert!(row_exists(db, imported.id).await);
 
         // A journal written before ids were kept cannot prove which row its
         // run made: undo keeps it and says so.
         let old = domain_row("Old.Example.TEST").insert(db).await.unwrap();
-        let kept = delete_run_certificate(&domains_service, "Old.Example.TEST", None)
-            .await
-            .unwrap_err();
+        let kept =
+            kept_reason(delete_run_certificate(&domains_service, "Old.Example.TEST", None).await);
         assert!(kept.contains("cannot tell"), "{kept}");
         assert!(row_exists(db, old.id).await);
     }
@@ -5166,9 +5268,7 @@ mod tests {
             .unwrap();
 
         for spelling in ["App.Example.TEST", "app.example.test"] {
-            let kept = delete_run_certificate(&domains_service, spelling, None)
-                .await
-                .unwrap_err();
+            let kept = kept_reason(delete_run_certificate(&domains_service, spelling, None).await);
             assert!(kept.contains("cannot tell"), "{kept}");
         }
         assert!(row_exists(db, replacement.id).await);
@@ -5239,7 +5339,7 @@ mod tests {
         assert!(blocked, "undo never waited for the importing transaction");
         import.commit().await.unwrap();
 
-        let kept = undo.await.unwrap().unwrap_err();
+        let kept = kept_reason(undo.await.unwrap());
         assert!(kept.contains("imported"), "{kept}");
         let row = domains::Entity::find_by_id(created.id)
             .one(db.as_ref())

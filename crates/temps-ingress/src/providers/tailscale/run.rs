@@ -638,6 +638,7 @@ impl<'a> TailscaleRun<'a> {
                 resource: resource.clone(),
                 ok: true,
                 error: None,
+                kept: None,
             })))
         };
         if entry.deleting && entry.undo_decision == Some(Decision::Keep) {
@@ -654,6 +655,7 @@ impl<'a> TailscaleRun<'a> {
                 resource: resource.clone(),
                 ok: outcome.is_ok(),
                 error: outcome.err(),
+                kept: None,
             })));
         }
         if entry.deleting {
@@ -732,6 +734,7 @@ impl<'a> TailscaleRun<'a> {
             resource: resource.clone(),
             ok: outcome.is_ok(),
             error: outcome.err(),
+            kept: None,
         })))
     }
 
@@ -763,6 +766,7 @@ impl<'a> TailscaleRun<'a> {
                 resource: resource.clone(),
                 ok: true,
                 error: None,
+                kept: Some(why),
             })))
         };
         let failed = |what: &str, error: String| {
@@ -789,6 +793,7 @@ impl<'a> TailscaleRun<'a> {
                         resource: resource.clone(),
                         ok: true,
                         error: None,
+                        kept: None,
                     })))
                 }
                 Ok(ServiceDeletion::Gone) => {

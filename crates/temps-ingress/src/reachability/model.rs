@@ -1401,6 +1401,11 @@ pub enum JournalState {
     /// A record the run changes holds a value neither it nor its `before`
     /// had: someone else wrote it. Nothing touches it until a user decides.
     Conflict,
+    /// Undo left it in place on purpose and is done with it: Temps cannot
+    /// show it is still the one the run created (a certificate record
+    /// journaled before its id was kept, or one an import replaced since).
+    /// Its [`UndoResult::kept`] says why; nothing retries it.
+    Kept,
 }
 
 /// A user's answer to a conflict (ADR 064 D4), journaled with the entry.
@@ -1504,8 +1509,13 @@ impl JournalEntry {
 pub struct UndoResult {
     pub resource: RunResource,
     pub label: String,
+    /// The resource is settled: removed, put back, or kept on purpose.
     pub ok: bool,
     pub error: Option<String>,
+    /// Set when undo left the resource in place on purpose, with why and
+    /// what the user can do about it; it was not removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
