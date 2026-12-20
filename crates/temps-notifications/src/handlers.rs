@@ -7,7 +7,7 @@ use crate::routing::{
     CreateNotificationRoute, NotificationRoute, NotificationRouteCoverage, NotificationRouteError,
     NotificationRoutePage, NotificationRouteProject, NotificationRouteTestResult,
     NotificationRoutingService, RouteQuery, RouteTestDelivery, RouteTestDeliveryStatus,
-    UpdateNotificationRoute,
+    RouteVisibility, UpdateNotificationRoute,
 };
 use crate::services::{
     NotificationPreferences, NotificationPreferencesError, NotificationPreferencesService,
@@ -93,6 +93,63 @@ async fn authorize_route_projects(
         project_access_guard!(auth, project_id, *checker);
     }
     Ok(())
+}
+
+/// The projects a route read may show this caller, decided by the same
+/// three limits the project guards apply: a project-scoped credential, a
+/// plugin's grant, and team membership. Fails closed when membership cannot
+/// be checked.
+async fn route_visibility(
+    auth: &temps_authz::AuthContext,
+    checker: &Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+    routing: &NotificationRoutingService,
+) -> Result<RouteVisibility, Problem> {
+    let credential_project = auth.project_id();
+    let granted =
+        auth.delegated_project_filter(&temps_authz::Permission::NotificationProvidersRead);
+    let membership = match (checker, auth.user_id_opt()) {
+        (Some(checker), Some(user_id))
+            if !auth.is_deployment_token() && !auth.bypasses_project_membership() =>
+        {
+            Some((checker, user_id))
+        }
+        _ => None,
+    };
+    if credential_project.is_none() && granted.is_none() && membership.is_none() {
+        return Ok(RouteVisibility::All);
+    }
+    let mut visible: Vec<i32> = routing
+        .referenced_project_ids()
+        .await
+        .map_err(notification_route_problem)?
+        .into_iter()
+        .filter(|project_id| credential_project.is_none_or(|own| own == *project_id))
+        .filter(|project_id| {
+            granted
+                .as_ref()
+                .is_none_or(|granted| granted.contains(project_id))
+        })
+        .collect();
+    if let Some((checker, user_id)) = membership {
+        let access = checker
+            .user_can_access_projects(user_id, &visible)
+            .await
+            .map_err(|error| {
+                error!(user_id, error = %error, "Could not check project access for notification routes; denying");
+                ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .type_(NOTIFICATION_ROUTE_PROBLEM_TYPE)
+                    .title("Notification route access check failed")
+                    .detail("Could not check which projects' notification routes you can access")
+                    .build()
+            })?;
+        visible.retain(|project_id| access.get(project_id).copied().unwrap_or(false));
+    }
+    Ok(RouteVisibility::Only(visible.into_iter().collect()))
+}
+
+/// The projects a route forwards now, for authorizing a change to it.
+fn route_project_ids(route: &NotificationRoute) -> Vec<i32> {
+    route.projects.iter().map(|row| row.project_id).collect()
 }
 // ── Audit types ──────────────────────────────────────────────────────────────
 
@@ -2443,6 +2500,9 @@ fn notification_route_problem(error: NotificationRouteError) -> Problem {
         NotificationRouteError::DuplicateName { .. } => {
             (StatusCode::CONFLICT, "Notification route already exists")
         }
+        NotificationRouteError::ProjectsChanged { .. } => {
+            (StatusCode::CONFLICT, "Notification route changed")
+        }
         NotificationRouteError::Database { .. }
         | NotificationRouteError::CatchAllRouteDatabase { .. } => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2484,12 +2544,24 @@ async fn list_notification_routes(
 ) -> Result<Json<NotificationRoutePage>, Problem> {
     permission_guard!(auth, NotificationProvidersRead);
     let (page, page_size) = pagination.normalize();
-    app_state
+    let visibility = route_visibility(
+        &auth,
+        &app_state.project_access_checker,
+        &app_state.notification_routing_service,
+    )
+    .await?;
+    let routes = app_state
         .notification_routing_service
-        .list(page, page_size)
+        .list_visible(page, page_size, &visibility)
         .await
-        .map(Json)
-        .map_err(notification_route_problem)
+        .map_err(notification_route_problem)?;
+    auth.record_delegated_listing(
+        routes
+            .items
+            .iter()
+            .flat_map(|route| route.projects.iter().map(|row| row.project_id)),
+    );
+    Ok(Json(routes))
 }
 
 #[utoipa::path(
@@ -2510,12 +2582,19 @@ async fn get_notification_route(
     RequireAuth(auth): RequireAuth,
 ) -> Result<Json<NotificationRoute>, Problem> {
     permission_guard!(auth, NotificationProvidersRead);
-    app_state
+    let visibility = route_visibility(
+        &auth,
+        &app_state.project_access_checker,
+        &app_state.notification_routing_service,
+    )
+    .await?;
+    let route = app_state
         .notification_routing_service
-        .get(id)
+        .get_visible(id, &visibility)
         .await
-        .map(Json)
-        .map_err(notification_route_problem)
+        .map_err(notification_route_problem)?;
+    auth.record_delegated_listing(route.projects.iter().map(|row| row.project_id));
+    Ok(Json(route))
 }
 
 #[utoipa::path(
@@ -2577,7 +2656,7 @@ async fn create_notification_route(
         (status = 200, description = "Route updated", body = NotificationRoute),
         (status = 400, description = "Invalid route"),
         (status = 404, description = "Route not found"),
-        (status = 409, description = "Route name already exists"),
+        (status = 409, description = "Route name already exists, or the route forwards other projects than when the request was authorized"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Notification Routes",
@@ -2598,19 +2677,22 @@ async fn update_notification_route(
         .get(id)
         .await
         .map_err(notification_route_problem)?;
+    let authorized = route_project_ids(&current);
     authorize_route_projects(
         &auth,
         &app_state.project_access_checker,
-        current
-            .projects
+        authorized
             .iter()
-            .chain(request.projects.iter().flatten())
-            .map(|row| row.project_id),
+            .copied()
+            .chain(request.projects.iter().flatten().map(|row| row.project_id)),
     )
     .await?;
+    // The update refuses (409) if the route was moved to other projects
+    // after this check: the access just checked must be to the projects it
+    // changes.
     let route = app_state
         .notification_routing_service
-        .update(
+        .update_authorized(
             id,
             UpdateNotificationRoute {
                 name: request.name,
@@ -2621,6 +2703,7 @@ async fn update_notification_route(
                 projects: request.projects,
                 sources: request.sources,
             },
+            &authorized,
         )
         .await
         .map_err(notification_route_problem)?;
@@ -2642,6 +2725,7 @@ async fn update_notification_route(
     responses(
         (status = 204, description = "Route deleted"),
         (status = 404, description = "Route not found"),
+        (status = 409, description = "The route forwards other projects than when the request was authorized"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Notification Routes",
@@ -2661,15 +2745,16 @@ async fn delete_notification_route(
         .get(id)
         .await
         .map_err(notification_route_problem)?;
+    let authorized = route_project_ids(&current);
     authorize_route_projects(
         &auth,
         &app_state.project_access_checker,
-        current.projects.iter().map(|row| row.project_id),
+        authorized.iter().copied(),
     )
     .await?;
     app_state
         .notification_routing_service
-        .delete(id)
+        .delete_authorized(id, &authorized)
         .await
         .map_err(notification_route_problem)?;
     let audit = NotificationRouteAudit {
@@ -4475,6 +4560,158 @@ mod tests {
             .expect("the other project's route survives");
         let (status, body) = delete(own_route_id).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+        test_db.cleanup_all_tables().await.ok();
+    }
+
+    /// A member of one team reads the routes of an instance: the projects
+    /// and environments of another team's project never appear in a list or
+    /// a detail, a route only for that project is not found, and a route that
+    /// mixes both is shown partial and cannot be saved by them.
+    #[tokio::test]
+    async fn route_reads_show_a_member_only_projects_they_can_access() {
+        let Some((test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let (own_project, _) =
+            crate::routing::tests::insert_project(test_db.db.as_ref(), "member-own").await;
+        let (other_project, other_environment) =
+            crate::routing::tests::insert_project(test_db.db.as_ref(), "member-other").await;
+        let state = Arc::new(
+            state
+                .as_ref()
+                .clone()
+                .with_project_access_checker(Some(Arc::new(AllowedProjects(vec![own_project])))),
+        );
+        let (_, provider) = create_webhook(
+            &state,
+            serde_json::json!({"name": "visibility hook", "config": {"url": "https://hooks.example.com/v"}}),
+        )
+        .await;
+        let provider_id = provider["id"].as_i64().expect("an id");
+        let route_body = |name: &str, projects: serde_json::Value| {
+            serde_json::json!({
+                "name": name,
+                "min_severity": "debug",
+                "max_severity": "emergency",
+                "provider_ids": [provider_id],
+                "projects": projects,
+            })
+        };
+        let other_row =
+            serde_json::json!({"project_id": other_project, "environment_id": other_environment});
+        let (status, hidden) = create_route(
+            &state,
+            test_auth_context(),
+            route_body("Other team", serde_json::json!([other_row])),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{hidden}");
+        let (status, mixed) = create_route(
+            &state,
+            test_auth_context(),
+            route_body(
+                "Both teams",
+                serde_json::json!([{"project_id": own_project}, other_row]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{mixed}");
+        let hidden_id = hidden["id"].as_i64().expect("an id") as i32;
+        let mixed_id = mixed["id"].as_i64().expect("an id") as i32;
+
+        let mentions_other = |body: &serde_json::Value| {
+            body.to_string()
+                .contains(&format!("\"project_id\":{other_project}"))
+                || body
+                    .to_string()
+                    .contains(&format!("\"environment_id\":{other_environment}"))
+        };
+        let pagination: temps_core::PaginationParams =
+            serde_json::from_value(serde_json::json!({"page": 1, "page_size": 100}))
+                .expect("pagination parses");
+        let (status, page) = outcome(
+            list_notification_routes(
+                State(state.clone()),
+                RequireAuth(member_auth_context()),
+                Query(pagination),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(!mentions_other(&page), "{page}");
+        let listed: Vec<i64> = page["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter_map(|route| route["id"].as_i64())
+            .collect();
+        assert!(!listed.contains(&i64::from(hidden_id)), "{page}");
+        assert!(listed.contains(&i64::from(mixed_id)), "{page}");
+
+        let detail = |id: i32| {
+            let state = state.clone();
+            async move {
+                outcome(
+                    get_notification_route(
+                        State(state),
+                        Path(id),
+                        RequireAuth(member_auth_context()),
+                    )
+                    .await,
+                )
+                .await
+            }
+        };
+        let (status, body) = detail(hidden_id).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(!mentions_other(&body), "{body}");
+        let (status, body) = detail(mixed_id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!mentions_other(&body), "{body}");
+        assert_eq!(body["has_hidden_projects"], true);
+        assert_eq!(
+            body["projects"],
+            serde_json::json!([{"project_id": own_project, "environment_id": null}])
+        );
+
+        // Saving the partial route would act on the hidden project: refused.
+        let request: UpdateNotificationRouteRequest =
+            serde_json::from_value(serde_json::json!({"name": "Renamed by member"}))
+                .expect("update request should parse");
+        let (status, problem) = outcome(
+            update_notification_route(
+                State(state.clone()),
+                Path(mixed_id),
+                RequireAuth(member_auth_context()),
+                Extension(test_request_metadata()),
+                Json(request),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        let stored = state
+            .notification_routing_service
+            .get(mixed_id)
+            .await
+            .expect("route loads");
+        assert_eq!(stored.name, "Both teams");
+
+        // An administrator still sees every project.
+        let (status, body) = outcome(
+            get_notification_route(
+                State(state.clone()),
+                Path(mixed_id),
+                RequireAuth(test_auth_context()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(mentions_other(&body), "{body}");
+        assert_eq!(body["has_hidden_projects"], false);
 
         test_db.cleanup_all_tables().await.ok();
     }

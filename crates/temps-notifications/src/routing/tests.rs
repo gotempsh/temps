@@ -1152,6 +1152,196 @@ async fn a_rename_saved_during_a_disable_keeps_the_route_disabled() {
     test_db.cleanup().await;
 }
 
+/// A save is authorized against the projects the route forwarded when the
+/// handler read it. When an administrator moves the route to another project
+/// before the save takes its lock, the save (and a delete) must be refused,
+/// never replace the destinations of a project the caller was not checked for.
+#[tokio::test]
+async fn a_save_authorized_for_projects_the_route_no_longer_forwards_is_refused() {
+    let mut test_db = routing_test_database_or_skip!();
+    let db = test_db.db.as_ref();
+    let now = Utc::now();
+    let insert_provider = |name: &'static str| notification_providers::ActiveModel {
+        name: Set(name.to_string()),
+        provider_type: Set("webhook".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    let admin_hook = insert_provider("admin hook")
+        .insert(db)
+        .await
+        .expect("provider");
+    let member_hook = insert_provider("member hook")
+        .insert(db)
+        .await
+        .expect("provider");
+    let (checked_project, _) = insert_project(db, "checked-project").await;
+    let (moved_to_project, _) = insert_project(db, "moved-to-project").await;
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+    let route = service
+        .create(CreateNotificationRoute {
+            name: "Moved route".to_string(),
+            enabled: true,
+            min_severity: "debug".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![admin_hook.id],
+            projects: vec![row(checked_project, None)],
+            ..Default::default()
+        })
+        .await
+        .expect("route should create");
+
+    // The caller was checked for `checked_project`; the route then moves.
+    service
+        .update(
+            route.id,
+            UpdateNotificationRoute {
+                projects: Some(vec![row(moved_to_project, None)]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the administrator's move saves");
+
+    let redirect = UpdateNotificationRoute {
+        provider_ids: Some(vec![member_hook.id]),
+        ..Default::default()
+    };
+    let refused = service
+        .update_authorized(route.id, redirect.clone(), &[checked_project])
+        .await;
+    assert!(
+        matches!(refused, Err(NotificationRouteError::ProjectsChanged { route_id }) if route_id == route.id),
+        "{refused:?}"
+    );
+    let refused = service
+        .delete_authorized(route.id, &[checked_project])
+        .await;
+    assert!(
+        matches!(refused, Err(NotificationRouteError::ProjectsChanged { route_id }) if route_id == route.id),
+        "{refused:?}"
+    );
+    let stored = service.get(route.id).await.expect("the route survives");
+    assert_eq!(stored.provider_ids, vec![admin_hook.id]);
+    assert_eq!(stored.projects, vec![row(moved_to_project, None)]);
+
+    // Checked for what it forwards now, both go through.
+    let saved = service
+        .update_authorized(route.id, redirect, &[moved_to_project])
+        .await
+        .expect("a save checked for the current projects goes through");
+    assert_eq!(saved.provider_ids, vec![member_hook.id]);
+    service
+        .delete_authorized(route.id, &[moved_to_project])
+        .await
+        .expect("a delete checked for the current projects goes through");
+
+    test_db.cleanup().await;
+}
+
+/// A route read shows only the projects the caller may see: a route that
+/// forwards none of them is left out of the list and the count, and one that
+/// forwards some of them shows only those, marked as having hidden ones.
+#[tokio::test]
+async fn route_reads_hide_projects_the_caller_cannot_see() {
+    let mut test_db = routing_test_database_or_skip!();
+    let db = test_db.db.as_ref();
+    let now = Utc::now();
+    let provider = notification_providers::ActiveModel {
+        name: Set("hook".to_string()),
+        provider_type: Set("webhook".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("provider");
+    let (own, _) = insert_project(db, "visible-project").await;
+    let (other, other_environment) = insert_project(db, "hidden-project").await;
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+    let create = |name: &'static str, projects: Vec<NotificationRouteProject>| {
+        let service = service.clone();
+        async move {
+            service
+                .create(CreateNotificationRoute {
+                    name: name.to_string(),
+                    enabled: true,
+                    min_severity: "debug".to_string(),
+                    max_severity: "emergency".to_string(),
+                    provider_ids: vec![provider.id],
+                    projects,
+                    ..Default::default()
+                })
+                .await
+                .expect("route should create")
+        }
+    };
+    let everything = create("a every project", vec![]).await;
+    let mixed = create(
+        "b mixed",
+        vec![row(own, None), row(other, Some(other_environment))],
+    )
+    .await;
+    let hidden = create("c hidden", vec![row(other, Some(other_environment))]).await;
+    let mine = create("d mine", vec![row(own, None)]).await;
+
+    let visibility = RouteVisibility::Only([own].into_iter().collect());
+    let page = service
+        .list_visible(1, 20, &visibility)
+        .await
+        .expect("routes list");
+    assert_eq!(page.total, 3);
+    let ids: Vec<i32> = page.items.iter().map(|route| route.id).collect();
+    assert_eq!(ids, vec![everything.id, mixed.id, mine.id]);
+    let shown_mixed = &page.items[1];
+    assert_eq!(shown_mixed.projects, vec![row(own, None)]);
+    assert!(shown_mixed.has_hidden_projects);
+    assert!(!page.items[0].has_hidden_projects);
+    assert!(!page.items[2].has_hidden_projects);
+
+    let detail = service
+        .get_visible(mixed.id, &visibility)
+        .await
+        .expect("the mixed route shows");
+    assert_eq!(detail.projects, vec![row(own, None)]);
+    assert!(detail.has_hidden_projects);
+    let refused = service.get_visible(hidden.id, &visibility).await;
+    assert!(
+        matches!(refused, Err(NotificationRouteError::RouteNotFound { route_id }) if route_id == hidden.id),
+        "{refused:?}"
+    );
+
+    // Seeing no project at all still shows the routes no project limits.
+    let page = service
+        .list_visible(1, 20, &RouteVisibility::Only(HashSet::new()))
+        .await
+        .expect("routes list");
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].id, everything.id);
+
+    // Every project: everything, unchanged.
+    let page = service
+        .list_visible(1, 20, &RouteVisibility::All)
+        .await
+        .expect("routes list");
+    assert_eq!(page.total, 4);
+    assert!(page.items.iter().all(|route| !route.has_hidden_projects));
+    let mut referenced = service
+        .referenced_project_ids()
+        .await
+        .expect("projects list");
+    referenced.sort_unstable();
+    assert_eq!(referenced, vec![own.min(other), own.max(other)]);
+
+    test_db.cleanup().await;
+}
+
 #[tokio::test]
 async fn a_route_update_during_resolution_is_seen_whole_or_not_at_all() {
     let test_db = routing_test_database_or_skip!();

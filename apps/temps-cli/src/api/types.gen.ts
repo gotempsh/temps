@@ -28539,6 +28539,12 @@ export type NotificationProviderResponse = {
 export type NotificationRoute = {
     created_at: string;
     enabled: boolean;
+    /**
+     * The route also forwards projects the caller cannot access. They are
+     * left out of `projects`, and the caller cannot save or delete the
+     * route: only someone who can access every project it forwards can.
+     */
+    has_hidden_projects: boolean;
     id: number;
     max_severity: string;
     min_severity: string;
@@ -80977,6 +80983,10 @@ export type DeleteNotificationRouteErrors = {
      */
     404: unknown;
     /**
+     * The route forwards other projects than when the request was authorized
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -81045,7 +81055,7 @@ export type UpdateNotificationRouteErrors = {
      */
     404: unknown;
     /**
-     * Route name already exists
+     * Route name already exists, or the route forwards other projects than when the request was authorized
      */
     409: unknown;
     /**

@@ -60897,6 +60897,10 @@
           "enabled": {
             "type": "boolean"
           },
+          "has_hidden_projects": {
+            "description": "The route also forwards projects the caller cannot access. They are\nleft out of `projects`, and the caller cannot save or delete the\nroute: only someone who can access every project it forwards can.",
+            "type": "boolean"
+          },
           "id": {
             "format": "int32",
             "type": "integer"
@@ -60950,6 +60954,7 @@
           "projects",
           "project_filter",
           "sources",
+          "has_hidden_projects",
           "created_at",
           "updated_at"
         ],
@@ -158040,6 +158045,9 @@
           "404": {
             "description": "Route not found"
           },
+          "409": {
+            "description": "The route forwards other projects than when the request was authorized"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -158138,7 +158146,7 @@
             "description": "Route not found"
           },
           "409": {
-            "description": "Route name already exists"
+            "description": "Route name already exists, or the route forwards other projects than when the request was authorized"
           },
           "500": {
             "description": "Internal server error"
