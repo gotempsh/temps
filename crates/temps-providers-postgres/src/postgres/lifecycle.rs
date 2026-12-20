@@ -26,6 +26,15 @@ use urlencoding;
 /// service is configured with is published to it.
 pub const POSTGRES_CONTAINER_PORT: &str = "5432/tcp";
 
+/// Where a managed PostgreSQL container must be bound for the service to
+/// answer at its stored port; nothing for an imported, operator-owned one.
+fn postgres_desired_ports(config: &PostgresConfig) -> Vec<(&'static str, &str)> {
+    match config.container_name {
+        Some(_) => Vec::new(),
+        None => vec![(POSTGRES_CONTAINER_PORT, config.port.as_str())],
+    }
+}
+
 /// `HostConfig.init` for a standalone PostgreSQL container: always on.
 ///
 /// Docker's init (tini) becomes PID 1 and reaps every process orphaned
@@ -244,12 +253,14 @@ impl PostgresService {
                     return Ok(());
                 };
                 if !crate::externalsvc::may_replace_existing_container() {
-                    crate::externalsvc::left_without_lifecycle_intent(
+                    return crate::externalsvc::leave_as_found(
+                        docker,
                         &self.name,
                         &container_name,
                         &drift,
-                    );
-                    return Ok(());
+                        &postgres_desired_ports(config),
+                    )
+                    .await;
                 }
                 info!(
                     "Container {} has host port drift ({}), recreating it; its data volume is kept",
@@ -278,12 +289,14 @@ impl PostgresService {
                 .await;
             }
             if !crate::externalsvc::may_replace_existing_container() {
-                crate::externalsvc::left_without_lifecycle_intent(
+                return crate::externalsvc::leave_as_found(
+                    docker,
                     &self.name,
                     &container_name,
                     &format!("its image is {existing_image}, not {}", config.docker_image),
-                );
-                return Ok(());
+                    &postgres_desired_ports(config),
+                )
+                .await;
             }
             info!(
                 "Container {} exists with different image ({}), recreating it with {}",

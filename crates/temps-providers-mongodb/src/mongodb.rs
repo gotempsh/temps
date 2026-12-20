@@ -2549,6 +2549,10 @@ pub fn mongodb_volume_names(name: &str) -> [String; 1] {
 
 #[async_trait]
 impl ExternalService for MongodbService {
+    fn validate_config(&self, service_config: &ServiceConfig) -> Result<()> {
+        self.get_mongodb_config(service_config.clone()).map(|_| ())
+    }
+
     fn recreate_plan(
         &self,
         _service_config: &ServiceConfig,
@@ -2601,6 +2605,19 @@ impl ExternalService for MongodbService {
 
         // Parse input config and transform to runtime config
         let mongodb_config = self.get_mongodb_config(service_config.clone())?;
+        // An init that only loads the configuration (resolving a linked
+        // deployment's environment, a preview) is followed by connections
+        // to the stored port: refused while the container is still bound to
+        // another one, an edit not applied yet, never sent elsewhere.
+        if !super::may_replace_existing_container() && mongodb_config.container_name.is_none() {
+            super::ensure_bound_where_stored(
+                &self.docker,
+                &self.name,
+                &self.get_container_name(),
+                &[(MONGODB_CONTAINER_PORT, &mongodb_config.port)],
+            )
+            .await?;
+        }
         *self.config.write().await = Some(mongodb_config.clone());
 
         // Serialize the full runtime config to save to database
@@ -4403,6 +4420,85 @@ mod tests {
                 .map(|runtime| runtime.port.as_str()),
             Some(persisted_port.to_string().as_str())
         );
+    }
+
+    /// Review of #2555: an `init` with no lifecycle intent (a linked
+    /// deployment's environment, a preview) loaded the stored port and the
+    /// caller then connected there with the root password, although the
+    /// container was still bound to its previous port (an edit that was
+    /// rolled back): whatever listened on the edited port got the
+    /// credentials. MongoDB's `init` never touches the container, so it
+    /// checks: a container bound elsewhere is the port not applied. A
+    /// lifecycle `init` (an update or start, which applies the port on
+    /// start) and the port the container is bound to load as before.
+    #[tokio::test]
+    async fn a_configuration_only_init_refuses_a_port_the_container_is_not_bound_to() {
+        use temps_providers_core::externalsvc::recreate_guard::test_support::{
+            docker_or_skip, run_container, RunScope,
+        };
+        let Some(docker) = docker_or_skip("mongo_unapplied_port").await else {
+            return;
+        };
+        let scope = RunScope::new(&docker, "mgport");
+        let name = scope.name("svc");
+        let container = mongodb_container_name(&name);
+        let bound = find_available_port_async(&docker, 27100)
+            .await
+            .expect("a free port");
+        // Stands in for the service's container: only its binding matters.
+        run_container(
+            &docker,
+            &container,
+            "busybox:latest",
+            &[],
+            Some(vec!["sleep".to_string(), "300".to_string()]),
+            Vec::new(),
+            Some((MONGODB_CONTAINER_PORT, bound)),
+        )
+        .await;
+        let edited = find_available_port_async(&docker, bound + 1)
+            .await
+            .expect("another free port");
+        let service = MongodbService::new(name.clone(), Arc::new(docker.clone()));
+        let config = |port: u16| ServiceConfig {
+            name: name.clone(),
+            service_type: ServiceType::Mongodb,
+            version: None,
+            parameters: serde_json::json!({
+                "host": "localhost",
+                "port": port.to_string(),
+                "database": "admin",
+                "username": "root",
+                "password": "stored-password",
+                "docker_image": "gotempsh/mongodb-walg:8.0"
+            }),
+        };
+
+        let only_loaded = service.init(config(edited)).await;
+        let on_its_port = service.init(config(bound)).await;
+        let in_a_lifecycle =
+            crate::with_service_was_stopped(false, service.init(config(edited))).await;
+        let _ = docker
+            .remove_container(
+                &container,
+                Some(bollard::query_parameters::RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+
+        let error = only_loaded.expect_err("the edited port is not where the service answers");
+        let EngineError::HostPortNotApplied { ports, reason, .. } = &error else {
+            panic!("expected HostPortNotApplied, got {error:#}");
+        };
+        assert!(
+            ports.contains(&bound.to_string()) && ports.contains(&edited.to_string()),
+            "{ports}"
+        );
+        assert!(reason.contains(crate::NOT_APPLIED_ONLY_LOADED), "{reason}");
+        on_its_port.expect("the port the container is bound to loads");
+        in_a_lifecycle.expect("an update applies the port on start, not in init");
     }
 
     /// Removing a service whose container is already gone is not a failure.

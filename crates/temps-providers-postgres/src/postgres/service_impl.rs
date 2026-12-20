@@ -19,6 +19,10 @@ use urlencoding;
 
 #[async_trait]
 impl ExternalService for PostgresService {
+    fn validate_config(&self, service_config: &ServiceConfig) -> Result<()> {
+        self.get_postgres_config(service_config.clone()).map(|_| ())
+    }
+
     fn recreate_plan(
         &self,
         service_config: &ServiceConfig,

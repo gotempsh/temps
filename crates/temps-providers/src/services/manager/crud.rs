@@ -1028,23 +1028,39 @@ impl ExternalServiceManager {
             &new_config.parameters,
         )?;
 
+        // An explicit image change is a lifecycle operation: it may replace
+        // the container (an `upgrade` outside this scope only loads the
+        // configuration and leaves the container as found). A stopped
+        // service's container is replaced as one that was stopped.
+        let was_stopped = service.status == "stopped";
         // A same-version rejection becomes the `UpgradeRejected` variant the
         // handler matches on.
-        service_instance
-            .upgrade(old_config, new_config.clone())
-            .await
-            .map_err(|e| match e {
-                EngineError::UpgradeRejected(rejected) => ExternalServiceError::UpgradeRejected {
+        crate::externalsvc::with_service_was_stopped(
+            was_stopped,
+            service_instance.upgrade(old_config, new_config.clone()),
+        )
+        .await
+        .map_err(|e| match e {
+            EngineError::UpgradeRejected(rejected) => ExternalServiceError::UpgradeRejected {
+                id: service_id,
+                reason: rejected.to_string(),
+            },
+            other => ExternalServiceError::from_engine(service_id, other, |e| {
+                ExternalServiceError::InitializationFailed {
                     id: service_id,
-                    reason: rejected.to_string(),
-                },
-                other => ExternalServiceError::from_engine(service_id, other, |e| {
-                    ExternalServiceError::InitializationFailed {
-                        id: service_id,
-                        reason: format!("Upgrade failed: {}", e),
-                    }
-                }),
-            })?;
+                    reason: format!("Upgrade failed: {}", e),
+                }
+            }),
+        })?;
+
+        // Never saved or reported as done unless the container runs it.
+        self.ensure_container_runs_image(
+            service_id,
+            &service.name,
+            &service_instance.get_docker_container_name(),
+            &new_docker_image,
+        )
+        .await?;
 
         // Update the service configuration in the database with the new Docker image
         let encrypted_config = self.encrypt_parameters(&new_parameters)?;
@@ -1065,6 +1081,36 @@ impl ExternalServiceManager {
         }
 
         self.get_service_info(service_id).await
+    }
+
+    /// Refuse to record an image change of service `service_id` that its
+    /// container `container_name` does not run: an engine's `upgrade` that
+    /// returned without replacing the container (one that found nothing to
+    /// do, or was told not to) must not be saved and audited as applied,
+    /// which would also make a retry answer "already selected".
+    pub(super) async fn ensure_container_runs_image(
+        &self,
+        service_id: i32,
+        service_name: &str,
+        container_name: &str,
+        image: &str,
+    ) -> Result<(), ExternalServiceError> {
+        let docker = self.require_docker()?;
+        match crate::externalsvc::recreate_guard::created_image(docker.as_ref(), container_name)
+            .await
+        {
+            Some(running) if running == image => Ok(()),
+            running => Err(ExternalServiceError::InitializationFailed {
+                id: service_id,
+                reason: format!(
+                    "the image change of service '{service_name}' to '{image}' finished, but its \
+                     container '{container_name}' runs {}; the new image was not saved",
+                    running
+                        .map(|running| format!("'{running}'"))
+                        .unwrap_or_else(|| "nothing that could be inspected".to_string())
+                ),
+            }),
+        }
     }
 
     /// Update a service's parameters, name or image and apply them.
@@ -1213,11 +1259,12 @@ impl ExternalServiceManager {
         // or stopping the service when that container would not see the
         // current one's data (#1415).
         if existing_params.get("docker_image") != previous_image.as_ref() {
-            self.ensure_recreate_keeps_data(&service, &existing_params, "changing its image")
-                .await?;
-            // Pulled before saving or stopping anything: a tag that cannot
-            // be pulled must not leave the service stopped (#2555 review).
+            // Checked (a string, an image the engine allows) and pulled
+            // before saving or stopping anything: an image that cannot be
+            // used must not leave the service stopped (#2555 review).
             self.ensure_new_image_available(&service, &existing_params)
+                .await?;
+            self.ensure_recreate_keeps_data(&service, &existing_params, "changing its image")
                 .await?;
         } else if let Some(port) =
             parameter_strategies::changed_port_parameter(&stored_params, &existing_params)

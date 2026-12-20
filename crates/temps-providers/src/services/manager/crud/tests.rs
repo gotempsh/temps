@@ -3331,3 +3331,86 @@ fn a_cleanup_failure_still_names_what_offline_nodes_kept() {
             .contains("offline")
     );
 }
+
+/// Review of #2555: a same-major image upgrade ran outside any lifecycle
+/// scope, so the engine left the container as found and returned; the new
+/// image was saved and audited as applied while the old one kept running,
+/// and a retry answered "already selected". The upgrade now carries its
+/// intent, and an image change is recorded only once the container runs it.
+#[tokio::test]
+async fn an_image_change_the_container_does_not_run_is_not_recorded() {
+    let fake = temps_docker_capture::FakeDocker::start()
+        .await
+        .expect("start the fake Docker API");
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/containers/postgres-orders/json",
+        200,
+        serde_json::json!({
+            "Id": "orders",
+            "Name": "/postgres-orders",
+            "Config": { "Image": "gotempsh/postgres-walg:18-bookworm" }
+        }),
+    );
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/containers/postgres-gone/json",
+        404,
+        serde_json::json!({ "message": "No such container: postgres-gone" }),
+    );
+    let db =
+        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection());
+    let manager = ExternalServiceManager::new(
+        db.clone(),
+        Arc::new(temps_core::EncryptionService::new_from_password(
+            "image-change-check-test",
+        )),
+        Arc::new(fake.docker()),
+        Arc::new(temps_dns::DnsRegistry::new(db)),
+    );
+
+    let error = manager
+        .ensure_container_runs_image(
+            7,
+            "orders",
+            "postgres-orders",
+            "gotempsh/pgvector-walg:pg18",
+        )
+        .await
+        .expect_err("the container still runs the previous image");
+    match error {
+        ExternalServiceError::InitializationFailed { id, reason } => {
+            assert_eq!(id, 7);
+            assert!(reason.contains("gotempsh/pgvector-walg:pg18"), "{reason}");
+            assert!(
+                reason.contains("'gotempsh/postgres-walg:18-bookworm'"),
+                "{reason}"
+            );
+            assert!(reason.contains("not saved"), "{reason}");
+        }
+        other => panic!("expected InitializationFailed, got {other:?}"),
+    }
+
+    manager
+        .ensure_container_runs_image(
+            7,
+            "orders",
+            "postgres-orders",
+            "gotempsh/postgres-walg:18-bookworm",
+        )
+        .await
+        .expect("the container runs the new image");
+
+    let missing = manager
+        .ensure_container_runs_image(
+            7,
+            "orders",
+            "postgres-gone",
+            "gotempsh/postgres-walg:18-bookworm",
+        )
+        .await
+        .expect_err("a container that cannot be inspected does not run it");
+    assert!(missing
+        .to_string()
+        .contains("nothing that could be inspected"));
+}

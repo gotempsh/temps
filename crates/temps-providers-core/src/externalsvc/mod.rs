@@ -284,6 +284,58 @@ pub fn left_without_lifecycle_intent(service_name: &str, container_name: &str, w
     );
 }
 
+/// What an `init` without a lifecycle intent ([`may_replace_existing_container`])
+/// does with an existing container that would need replacing (`why`): it
+/// leaves it exactly as found. If the container is not bound where the
+/// service is stored (`desired_ports`, `(container port, host port)` pairs;
+/// empty for an imported container), that is an error, never success: the
+/// caller would go on to connect, with the service's credentials, to the
+/// edited host port, where the service does not answer and something else
+/// may (#2555 review). A failed inspection reads as no drift, as for the
+/// lifecycle paths.
+pub async fn leave_as_found(
+    docker: &bollard::Docker,
+    service_name: &str,
+    container_name: &str,
+    why: &str,
+    desired_ports: &[(&str, &str)],
+) -> Result<(), EngineError> {
+    left_without_lifecycle_intent(service_name, container_name, why);
+    ensure_bound_where_stored(docker, service_name, container_name, desired_ports).await
+}
+
+/// The check [`leave_as_found`] ends with, for an engine whose `init` never
+/// touches a container (MongoDB applies drift on start): an existing
+/// container not bound where the service is stored is
+/// [`EngineError::HostPortNotApplied`], so a caller that only loaded the
+/// configuration never connects to the edited port. No container, or an
+/// empty `desired_ports` (imported), is fine.
+pub async fn ensure_bound_where_stored(
+    docker: &bollard::Docker,
+    service_name: &str,
+    container_name: &str,
+    desired_ports: &[(&str, &str)],
+) -> Result<(), EngineError> {
+    if desired_ports.is_empty() {
+        return Ok(());
+    }
+    match port_util::container_host_port_drift(docker, container_name, desired_ports).await {
+        None => Ok(()),
+        Some(ports) => Err(EngineError::HostPortNotApplied {
+            service: service_name.to_string(),
+            container: container_name.to_string(),
+            ports,
+            reason: format!("{NOT_APPLIED_ONLY_LOADED}; {NOT_APPLIED_LEFT_AS_FOUND}"),
+        }),
+    }
+}
+
+/// The `reason` of [`EngineError::HostPortNotApplied`] from
+/// [`leave_as_found`].
+pub const NOT_APPLIED_ONLY_LOADED: &str =
+    "this request only loads the service's configuration and never replaces its container, \
+     so nothing connects to the edited port";
+
 /// Added to the `reason` of [`EngineError::HostPortNotApplied`] when no
 /// lifecycle intent was given ([`OriginalAfterUnappliedPort::LeaveAsFound`]).
 pub const NOT_APPLIED_LEFT_AS_FOUND: &str =
@@ -1308,6 +1360,86 @@ mod env_recreate_tests {
 }
 
 #[cfg(test)]
+mod left_as_found_tests {
+    use super::*;
+
+    /// Review of #2555: an `init` without a lifecycle intent left a
+    /// container bound to its previous port as found and reported success,
+    /// so the caller connected to the edited port. Left as found is only
+    /// success when the container is bound where the service is stored.
+    #[tokio::test]
+    async fn a_container_left_on_another_port_is_the_port_not_applied() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/redis-cache/json",
+            200,
+            serde_json::json!({
+                "Id": "cache",
+                "Name": "/redis-cache",
+                "HostConfig": {
+                    "PortBindings": {
+                        "6379/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "6460" }]
+                    }
+                }
+            }),
+        );
+        let docker = fake.docker();
+
+        let error = leave_as_found(
+            &docker,
+            "cache",
+            "redis-cache",
+            "host port drift",
+            &[("6379/tcp", "6390")],
+        )
+        .await
+        .expect_err("the edited port is not where the service answers");
+        let EngineError::HostPortNotApplied {
+            service,
+            container,
+            ports,
+            reason,
+        } = &error
+        else {
+            panic!("expected HostPortNotApplied, got {error:#}");
+        };
+        assert_eq!(service, "cache");
+        assert_eq!(container, "redis-cache");
+        assert!(ports.contains("6460") && ports.contains("6390"), "{ports}");
+        assert!(reason.contains(NOT_APPLIED_ONLY_LOADED), "{reason}");
+        assert!(reason.contains(NOT_APPLIED_LEFT_AS_FOUND), "{reason}");
+
+        leave_as_found(
+            &docker,
+            "cache",
+            "redis-cache",
+            "its image changed",
+            &[("6379/tcp", "6460")],
+        )
+        .await
+        .expect("bound where it is stored: left as found");
+
+        // An imported container (nothing to compare) and one that does not
+        // exist (nothing listens anywhere) are fine.
+        let calls = fake.calls().len();
+        ensure_bound_where_stored(&docker, "cache", "redis-cache", &[])
+            .await
+            .expect("imported");
+        assert_eq!(
+            fake.calls().len(),
+            calls,
+            "an imported container is not inspected"
+        );
+        ensure_bound_where_stored(&docker, "cache", "redis-gone", &[("6379/tcp", "6390")])
+            .await
+            .expect("no container");
+    }
+}
+
+#[cfg(test)]
 mod s3_endpoint_tests {
     use super::{canonical_container_name, endpoint_port};
 
@@ -2089,6 +2221,15 @@ pub trait ExternalService: Send + Sync {
         recreate_guard::ReplacementStorage,
     )> {
         None
+    }
+
+    /// Check `service_config` the way `init` parses it (its image against
+    /// the engine's image policy, its required fields), without Docker. An
+    /// update calls it before it saves, stops or pulls anything, so an image
+    /// the engine would refuse is a 400 and never reaches the host. The
+    /// default accepts everything.
+    fn validate_config(&self, _service_config: &ServiceConfig) -> Result<()> {
+        Ok(())
     }
 
     /// Docker container and volume names this service owns, derived from its

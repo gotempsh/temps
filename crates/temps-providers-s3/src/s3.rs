@@ -796,8 +796,14 @@ echo '[restore] complete'"#;
                     return Ok(());
                 };
                 if !super::may_replace_existing_container() {
-                    super::left_without_lifecycle_intent(&self.name, &container_name, &drift);
-                    return Ok(());
+                    return super::leave_as_found(
+                        docker,
+                        &self.name,
+                        &container_name,
+                        &drift,
+                        &[(MINIO_API_CONTAINER_PORT, &config.port)],
+                    )
+                    .await;
                 }
                 info!(
                     "Container {} has host port drift ({}), recreating it; its data volume is kept",
@@ -820,12 +826,14 @@ echo '[restore] complete'"#;
             }
 
             if !super::may_replace_existing_container() {
-                super::left_without_lifecycle_intent(
+                return super::leave_as_found(
+                    docker,
                     &self.name,
                     &container_name,
                     &format!("its image is {existing_image}, not {}", config.docker_image),
-                );
-                return Ok(());
+                    &[(MINIO_API_CONTAINER_PORT, &config.port)],
+                )
+                .await;
             }
             info!(
                 "Container {} already exists with different image (current: {}, requested: {}), recreating it",
@@ -1401,6 +1409,10 @@ pub fn minio_volume_names(name: &str) -> [String; 1] {
 
 #[async_trait]
 impl ExternalService for S3Service {
+    fn validate_config(&self, service_config: &ServiceConfig) -> Result<()> {
+        self.get_s3_config(service_config.clone()).map(|_| ())
+    }
+
     fn recreate_plan(
         &self,
         _service_config: &ServiceConfig,

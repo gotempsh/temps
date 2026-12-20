@@ -175,6 +175,15 @@ const RECONFIGURE_OPERATION: &str = "applying its current configuration";
 /// is configured with is published to it.
 const REDIS_CONTAINER_PORT: &str = "6379/tcp";
 
+/// Where a managed Redis container must be bound for the service to answer
+/// at its stored port; nothing for an imported, operator-owned container.
+fn redis_desired_ports(config: &RedisConfig) -> Vec<(&'static str, &str)> {
+    match config.container_name {
+        Some(_) => Vec::new(),
+        None => vec![(REDIS_CONTAINER_PORT, config.port.as_str())],
+    }
+}
+
 /// Environment of a Redis container: the password, then the operator's
 /// overrides (which never name a `REDIS*` variable: the policy refuses them).
 fn redis_container_env(config: &RedisConfig, password: &str) -> Vec<String> {
@@ -655,12 +664,14 @@ impl RedisService {
                     return Ok(());
                 };
                 if !super::may_replace_existing_container() {
-                    super::left_without_lifecycle_intent(
+                    return super::leave_as_found(
+                        docker,
                         &self.instance_name(),
                         &container_name,
                         &drift,
-                    );
-                    return Ok(());
+                        &redis_desired_ports(config),
+                    )
+                    .await;
                 }
                 info!(
                     "Container {} has configuration drift ({}), recreating it",
@@ -689,12 +700,14 @@ impl RedisService {
             }
 
             if !super::may_replace_existing_container() {
-                super::left_without_lifecycle_intent(
+                return super::leave_as_found(
+                    docker,
                     &self.instance_name(),
                     &container_name,
                     &format!("its image is {existing_image}, not {}", config.docker_image),
-                );
-                return Ok(());
+                    &redis_desired_ports(config),
+                )
+                .await;
             }
             info!(
                 "Container {} already exists with different image (current: {}, requested: {}), recreating it",
@@ -2274,6 +2287,10 @@ pub fn redis_volume_names(name: &str) -> [String; 1] {
 
 #[async_trait]
 impl ExternalService for RedisService {
+    fn validate_config(&self, service_config: &ServiceConfig) -> Result<()> {
+        self.get_redis_config(service_config.clone()).map(|_| ())
+    }
+
     fn recreate_plan(
         &self,
         _service_config: &ServiceConfig,
@@ -3927,12 +3944,18 @@ mod tests {
     }
 
     /// Review of #2555: an initialization nobody asked to start or update
-    /// the service with (an environment-variable preview, a Reader's
-    /// connection lookup) replaced a stopped container whose saved port had
-    /// been edited, and started the replacement, before anything asked
-    /// whether the service was meant to run. Without a lifecycle intent the
-    /// existing container is left exactly as found: nothing is created,
-    /// removed or started.
+    /// the service with (an environment-variable preview, a linked
+    /// deployment's environment) replaced a stopped container whose saved
+    /// port had been edited, and started the replacement. Without a
+    /// lifecycle intent the existing container is left exactly as found:
+    /// nothing is created, removed or started.
+    ///
+    /// And, from the next round: left as found, a container still bound to
+    /// its previous port (an edit that was rolled back) is not success
+    /// either. The caller would connect with the service's password to the
+    /// edited port, where something else may listen. It fails closed with
+    /// the port not applied; an image change alone, on the right port, does
+    /// not.
     #[tokio::test]
     async fn an_edited_port_without_a_lifecycle_intent_replaces_nothing() {
         let (docker, creates) = daemon_with_container(
@@ -3943,30 +3966,42 @@ mod tests {
         )
         .await;
         let service = RedisService::new("cache".to_string(), Arc::new(docker.clone()));
-        for config in [
-            RedisConfig {
-                host: "localhost".to_string(),
-                port: "6390".to_string(),
-                password: "pw".to_string(),
-                docker_image: "redis:7.4.10-alpine".to_string(),
-                container_name: None,
-                env_overrides: BTreeMap::new(),
-            },
-            // An edited image is no different.
-            RedisConfig {
-                host: "localhost".to_string(),
-                port: "6460".to_string(),
-                password: "pw".to_string(),
-                docker_image: "redis:8.2-alpine".to_string(),
-                container_name: None,
-                env_overrides: BTreeMap::new(),
-            },
+        let config = |port: &str, image: &str| RedisConfig {
+            host: "localhost".to_string(),
+            port: port.to_string(),
+            password: "pw".to_string(),
+            docker_image: image.to_string(),
+            container_name: None,
+            env_overrides: BTreeMap::new(),
+        };
+
+        for edited in [
+            config("6390", "redis:7.4.10-alpine"),
+            // A new image and port together: the port still decides.
+            config("6390", "redis:8.2-alpine"),
         ] {
-            service
-                .create_container_once(&docker, &config, "pw", &ServiceResourceLimits::default())
+            let error = service
+                .create_container_once(&docker, &edited, "pw", &ServiceResourceLimits::default())
                 .await
-                .expect("the existing container is left as found");
+                .expect_err("the edited port is not where the service answers");
+            let EngineError::HostPortNotApplied { ports, reason, .. } = &error else {
+                panic!("expected HostPortNotApplied, got {error:#}");
+            };
+            assert!(ports.contains("6460") && ports.contains("6390"), "{ports}");
+            assert!(reason.contains(crate::NOT_APPLIED_ONLY_LOADED), "{reason}");
         }
+
+        // An edited image on the port the container is bound to: left as
+        // found, nothing to refuse.
+        service
+            .create_container_once(
+                &docker,
+                &config("6460", "redis:8.2-alpine"),
+                "pw",
+                &ServiceResourceLimits::default(),
+            )
+            .await
+            .expect("the existing container is left as found");
 
         assert!(
             creates.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),

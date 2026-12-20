@@ -32,29 +32,76 @@ impl ExternalServiceManager {
             })
     }
 
-    /// Make sure the image an update moves `service` to is on this host,
-    /// pulling it if needed, before the update is saved or the running
-    /// container stopped. An image that cannot be pulled (a tag that does
-    /// not exist, a registry refusing access) is refused here as a
-    /// validation error: once saved, the update would stop the container
-    /// and fail to create its replacement, leaving the service down while
-    /// its row still says running. A no-op for a remote or cluster service,
-    /// whose own paths pull, and when the parameters name no image.
+    /// Make sure the image an update moves `service` to may be used and is
+    /// on this host, before the update is saved or the running container
+    /// stopped, in this order:
+    ///
+    /// 1. `docker_image` is a non-empty string, for every engine (a number,
+    ///    as `--set docker_image=8` sends, used to read as "no image", get
+    ///    saved, and fail only once the container was stopped);
+    /// 2. the engine accepts the configuration with it
+    ///    ([`ExternalService::validate_config`]): an image outside its policy
+    ///    is refused here and never pulled;
+    /// 3. it is pulled: an image that cannot be (a tag that does not exist,
+    ///    a registry refusing access) would otherwise leave the service down
+    ///    while its row still says running.
+    ///
+    /// Each refusal is a validation error (400). Steps 2 and 3 are skipped
+    /// for a remote or cluster service, whose own paths check and pull, and
+    /// when the parameters name no image (the engine's default).
     pub(super) async fn ensure_new_image_available(
         &self,
         service: &external_services::Model,
         parameters: &HashMap<String, serde_json::Value>,
     ) -> Result<(), ExternalServiceError> {
+        let image = match parameters.get("docker_image") {
+            None | Some(serde_json::Value::Null) => return Ok(()),
+            Some(serde_json::Value::String(image)) if !image.trim().is_empty() => image,
+            Some(other) => {
+                return Err(ExternalServiceError::ParameterValidationFailed {
+                    service_id: service.id,
+                    reason: format!(
+                        "docker_image must be a non-empty string naming an image (for example \
+                         \"redis:8\"), not {other}; nothing was saved and the service was not stopped"
+                    ),
+                })
+            }
+        };
         if service.node_id.is_some() || service.topology == "cluster" {
             return Ok(());
         }
-        let Some(image) = parameters
-            .get("docker_image")
-            .and_then(|image| image.as_str())
-            .filter(|image| !image.trim().is_empty())
-        else {
-            return Ok(());
+        let service_type = ServiceType::from_str(&service.service_type).map_err(|_| {
+            ExternalServiceError::InvalidServiceType {
+                id: service.id,
+                service_type: service.service_type.clone(),
+            }
+        })?;
+        let instance = self.create_service_instance_for_parameters(
+            service.name.clone(),
+            service_type,
+            parameters,
+        )?;
+        let config = ServiceConfig {
+            name: service.name.clone(),
+            service_type,
+            version: service.version.clone(),
+            parameters: serde_json::to_value(parameters).map_err(|e| {
+                ExternalServiceError::InternalError {
+                    reason: format!(
+                        "Failed to serialize parameters of service {}: {}",
+                        service.id, e
+                    ),
+                }
+            })?,
         };
+        instance.validate_config(&config).map_err(|error| {
+            ExternalServiceError::ParameterValidationFailed {
+                service_id: service.id,
+                reason: format!(
+                    "image '{image}' cannot be used: {error}; nothing was saved or pulled and the service was not stopped"
+                ),
+            }
+        })?;
         let docker = self.require_docker()?;
         crate::utils::pull_image_with_retry(docker.as_ref(), image, None)
             .await
@@ -735,13 +782,10 @@ mod tests {
     use std::sync::Arc;
     use temps_entities::external_services;
 
-    /// Review of #2555: an update to an image tag that is not on the host
-    /// and cannot be pulled was saved, the running container stopped, and
-    /// only then the pull failed: the service stayed down while its row
-    /// said running. The image is pulled first now, and a failed pull is
-    /// refused as invalid without stopping, removing or creating anything.
-    #[tokio::test]
-    async fn an_image_that_cannot_be_pulled_is_refused_before_anything_stops() {
+    /// A manager on a fake Docker API where no image exists or can be
+    /// pulled, with the calls it received.
+    async fn manager_without_images() -> (ExternalServiceManager, temps_docker_capture::FakeDocker)
+    {
         let fake = temps_docker_capture::FakeDocker::start()
             .await
             .expect("start the fake Docker API");
@@ -768,14 +812,28 @@ mod tests {
             Arc::new(fake.docker()),
             Arc::new(temps_dns::DnsRegistry::new(db)),
         );
-        let service = encrypted_service_model(7, serde_json::json!({}));
-        let parameters = HashMap::from([(
-            "docker_image".to_string(),
-            serde_json::json!("temps-missing:9"),
-        )]);
+        (manager, fake)
+    }
+
+    fn image(value: serde_json::Value) -> HashMap<String, serde_json::Value> {
+        HashMap::from([("docker_image".to_string(), value)])
+    }
+
+    /// Review of #2555: an update to an image tag that is not on the host
+    /// and cannot be pulled was saved, the running container stopped, and
+    /// only then the pull failed: the service stayed down while its row
+    /// said running. The image is pulled first now, and a failed pull is
+    /// refused as invalid without stopping, removing or creating anything.
+    #[tokio::test]
+    async fn an_image_that_cannot_be_pulled_is_refused_before_anything_stops() {
+        let (manager, fake) = manager_without_images().await;
+        let service = external_services::Model {
+            service_type: "redis".to_string(),
+            ..encrypted_service_model(7, serde_json::json!({}))
+        };
 
         let error = manager
-            .ensure_new_image_available(&service, &parameters)
+            .ensure_new_image_available(&service, &image(serde_json::json!("temps-missing:9")))
             .await
             .expect_err("an unpullable image is refused");
 
@@ -802,10 +860,68 @@ mod tests {
         };
         let calls_before = fake.calls().len();
         manager
-            .ensure_new_image_available(&remote, &parameters)
+            .ensure_new_image_available(&remote, &image(serde_json::json!("temps-missing:9")))
             .await
             .expect("a remote service is not checked on this host");
         assert_eq!(fake.calls().len(), calls_before);
+    }
+
+    /// Review of #2555: the pull ran before the engine's own image policy,
+    /// so an image PostgreSQL refuses (`postgres:18` is not on its allowed
+    /// list) was pulled onto the host first. And `docker_image` sent as a
+    /// number (`--set docker_image=8`) read as "no image", was saved, and
+    /// failed only once the container was stopped. Both are refused as
+    /// invalid with no Docker call at all, for a remote service too.
+    #[tokio::test]
+    async fn a_disallowed_or_malformed_image_is_refused_before_any_pull() {
+        let (manager, fake) = manager_without_images().await;
+        let postgres = encrypted_service_model(7, serde_json::json!({}));
+
+        let disallowed = manager
+            .ensure_new_image_available(&postgres, &image(serde_json::json!("postgres:18")))
+            .await
+            .expect_err("an image outside the engine's policy is refused");
+        match disallowed {
+            ExternalServiceError::ParameterValidationFailed { service_id, reason } => {
+                assert_eq!(service_id, 7);
+                assert!(reason.contains("postgres:18"), "{reason}");
+                assert!(reason.contains("is not supported"), "{reason}");
+                assert!(reason.contains("nothing was saved or pulled"), "{reason}");
+            }
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+
+        let remote = external_services::Model {
+            node_id: Some(3),
+            ..postgres.clone()
+        };
+        for service in [&postgres, &remote] {
+            for malformed in [
+                serde_json::json!(8),
+                serde_json::json!(""),
+                serde_json::json!("  "),
+                serde_json::json!({ "image": "redis:8" }),
+            ] {
+                let error = manager
+                    .ensure_new_image_available(service, &image(malformed.clone()))
+                    .await
+                    .expect_err("a docker_image that is not an image name is refused");
+                assert!(
+                    matches!(
+                        &error,
+                        ExternalServiceError::ParameterValidationFailed { reason, .. }
+                            if reason.contains("non-empty string")
+                    ),
+                    "{malformed}: {error:?}"
+                );
+            }
+        }
+
+        assert!(
+            fake.calls().is_empty(),
+            "nothing was pulled or inspected: {:?}",
+            fake.calls()
+        );
     }
 
     #[tokio::test]

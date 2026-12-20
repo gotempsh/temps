@@ -32,6 +32,15 @@ const MARIADB_INTERNAL_PORT: &str = "3306";
 /// The port MariaDB listens on inside its container; the host port the
 /// service is configured with is published to it.
 const MARIADB_CONTAINER_PORT: &str = "3306/tcp";
+
+/// Where a managed MariaDB container must be bound for the service to answer
+/// at its stored port; nothing for an imported, operator-owned container.
+fn mariadb_desired_ports(config: &MariaDbConfig) -> Vec<(&'static str, &str)> {
+    match config.container_name {
+        Some(_) => Vec::new(),
+        None => vec![(MARIADB_CONTAINER_PORT, config.port.as_str())],
+    }
+}
 const MARIADB_IMAGE_REFERENCE_EXAMPLE: &str =
     "ghcr.io/gotempsh/mariadb-walg@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -1192,8 +1201,14 @@ impl MariaDbService {
                     return Ok(());
                 };
                 if !super::may_replace_existing_container() {
-                    super::left_without_lifecycle_intent(&self.name, &container_name, &drift);
-                    return Ok(());
+                    return super::leave_as_found(
+                        docker,
+                        &self.name,
+                        &container_name,
+                        &drift,
+                        &mariadb_desired_ports(config),
+                    )
+                    .await;
                 }
                 info!(
                     "Container {} has configuration drift ({}), recreating it",
@@ -1201,12 +1216,14 @@ impl MariaDbService {
                 );
             } else {
                 if !super::may_replace_existing_container() {
-                    super::left_without_lifecycle_intent(
+                    return super::leave_as_found(
+                        docker,
                         &self.name,
                         &container_name,
                         &format!("its image is {existing_image}, not {}", config.docker_image),
-                    );
-                    return Ok(());
+                        &mariadb_desired_ports(config),
+                    )
+                    .await;
                 }
                 info!(
                     "Container {} already exists with different image (current: {}, requested: {}), recreating it",
@@ -4030,6 +4047,10 @@ pub fn mariadb_volume_names(name: &str) -> [String; 1] {
 
 #[async_trait]
 impl ExternalService for MariaDbService {
+    fn validate_config(&self, service_config: &ServiceConfig) -> Result<()> {
+        self.get_mariadb_config(service_config.clone()).map(|_| ())
+    }
+
     fn recreate_plan(
         &self,
         _service_config: &ServiceConfig,
@@ -5161,15 +5182,22 @@ mod tests {
         let service = MariaDbService::new("orders".to_string(), Arc::new(docker.clone()));
 
         // Without a lifecycle intent (an environment-variable preview, a
-        // connection lookup) the container is left exactly as found.
-        service
+        // linked deployment's environment) the container is left exactly as
+        // found, and its edited port, which it is not bound to, is reported
+        // as not applied: nothing may connect to it.
+        let error = service
             .create_container(
                 &docker,
                 &port_test_config("3399"),
                 &ServiceResourceLimits::default(),
             )
             .await
-            .expect("nothing is replaced without a lifecycle intent");
+            .expect_err("the edited port is not where the service answers");
+        let EngineError::HostPortNotApplied { ports, reason, .. } = &error else {
+            panic!("expected HostPortNotApplied, got {error:#}");
+        };
+        assert!(ports.contains("3307") && ports.contains("3399"), "{ports}");
+        assert!(reason.contains(crate::NOT_APPLIED_ONLY_LOADED), "{reason}");
         assert!(
             creates.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
             "no replacement is created without a lifecycle intent"

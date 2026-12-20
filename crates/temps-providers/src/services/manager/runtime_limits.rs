@@ -609,6 +609,85 @@ impl ExternalServiceManager {
             .await
     }
 
+    /// Apply a shared-memory size saved while `service` was not running,
+    /// before it starts: when its existing container (`container_name`) was
+    /// created with another /dev/shm size than the stored limits ask for, it
+    /// is recreated through the recreate guard, which starts the new one and
+    /// records the service as started. Returns whether it was recreated; when
+    /// not, the caller starts the container as usual.
+    ///
+    /// Nothing is done for an imported container (its mounts are not Temps'
+    /// to recreate), one on a worker or of a cluster, a size never set, or a
+    /// container that does not exist (it is created with the stored size). A
+    /// refusal leaves the container untouched, so the start goes on with the
+    /// old size and the reason is logged; any other recreate failure ends the
+    /// start with the guard's account.
+    pub(super) async fn apply_saved_shm_before_start(
+        &self,
+        service: &external_services::Model,
+        parameters: &HashMap<String, serde_json::Value>,
+        container_name: &str,
+        held: &TlsLockHeld<'_>,
+    ) -> Result<bool, ExternalServiceError> {
+        if parameters.contains_key("container_name")
+            || Self::recreate_supported_here(service, ContainerRecreate::SHM_SIZE).is_err()
+        {
+            return Ok(false);
+        }
+        let desired = crate::externalsvc::ServiceResourceLimits::from_parameters(
+            &serde_json::json!({ "resources": parameters.get("resources") }),
+        )
+        .shm_size_mb;
+        if desired.is_none() {
+            return Ok(false);
+        }
+        let docker = self.docker.require()?;
+        let live = match docker
+            .inspect_container(
+                container_name,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+        {
+            Ok(info) => info.host_config.and_then(|hc| hc.shm_size),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => return Ok(false),
+            Err(e) => {
+                return Err(ExternalServiceError::DockerError {
+                    id: service.id,
+                    reason: format!(
+                        "Failed to inspect container '{}' of service '{}' for its shared memory size before starting it: {}",
+                        container_name, service.name, e
+                    ),
+                })
+            }
+        };
+        if !shm_differs(desired, live) {
+            return Ok(false);
+        }
+        info!(
+            service_id = service.id,
+            container = %container_name,
+            "Applying the shared memory size saved while the service was not running"
+        );
+        match self
+            .recreate_service_container_holding(service, ContainerRecreate::SHM_SIZE, held)
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(error @ ExternalServiceError::DataSafetyRefusal { .. }) => {
+                tracing::warn!(
+                    service_id = service.id,
+                    error = %error,
+                    "The saved shared memory size was not applied; starting the existing container with its old size"
+                );
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Delete and recreate a standalone, control-plane service's container
     /// through the recreate guard, keeping its volumes and configuration, so
     /// a create-time-only setting (`what`) takes effect. See
@@ -1008,8 +1087,16 @@ impl ExternalServiceManager {
         // Best-effort: the limits are already persisted, so a recreate failure
         // must not roll them back. We log and fall through to report the
         // per-member outcome — the operator can recreate manually.
+        //
+        // Only a running service is recreated. A recreate starts the new
+        // container, so a stopped service (including one whose edit waited
+        // behind a stop for the service's lock, and reads the row as it is
+        // now) keeps the saved size until it next starts, where
+        // `apply_saved_shm_before_start` applies it.
         let mut shm_not_applied = None;
-        if shm_changed {
+        if shm_changed && !shm_change_recreates_now(&service) {
+            shm_not_applied = Some(shm_saved_for_next_start(&service));
+        } else if shm_changed {
             if let Err(e) = self
                 .recreate_service_container_for_shm(&service, held)
                 .await
@@ -1039,6 +1126,33 @@ impl ExternalServiceManager {
             applied,
             shm_not_applied,
         })
+    }
+}
+
+/// Whether a shared-memory size edit of `service` recreates its container
+/// now. A recreate starts the new container, so only a running service is
+/// recreated; any other keeps the saved size for its next start.
+fn shm_change_recreates_now(service: &external_services::Model) -> bool {
+    service.status == "running"
+}
+
+/// The `shm_not_applied` of an edit that saved a new shared-memory size of a
+/// service that is not running.
+fn shm_saved_for_next_start(service: &external_services::Model) -> String {
+    format!(
+        "service '{}' is {}: its new shared memory size was saved and applies when it next starts; its container was not recreated or started",
+        service.name, service.status
+    )
+}
+
+/// Whether a container created with `live_bytes` of /dev/shm (Docker's
+/// `HostConfig.shm_size`, `None` or 0 when unknown) differs from the
+/// `desired_mb` the service's stored limits ask for. An unset size never
+/// differs: Docker keeps whatever it chose.
+pub(super) fn shm_differs(desired_mb: Option<i64>, live_bytes: Option<i64>) -> bool {
+    match (desired_mb, live_bytes) {
+        (Some(mb), Some(live)) if live > 0 => mb.saturating_mul(1024 * 1024) != live,
+        _ => false,
     }
 }
 
@@ -1685,6 +1799,246 @@ mod tests {
 
         let update = build_container_update_body(&limits);
         assert_eq!(update.nano_cpus, Some(0));
+    }
+
+    /// A manager over `db` and a fake Docker API, holding the key
+    /// [`encrypted_service_model`] encrypts parameters with.
+    async fn shm_manager(
+        db: sea_orm::MockDatabase,
+    ) -> (ExternalServiceManager, temps_docker_capture::FakeDocker) {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let db = Arc::new(db.into_connection());
+        let manager = ExternalServiceManager::new(
+            db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "service-parameter-reveal-test",
+            )),
+            Arc::new(fake.docker()),
+            Arc::new(temps_dns::DnsRegistry::new(db)),
+        );
+        (manager, fake)
+    }
+
+    /// A Redis service in `status` whose stored limits ask for 64 MiB of
+    /// /dev/shm.
+    fn redis_with_shm(status: &str) -> external_services::Model {
+        let mut service =
+            encrypted_service_model(7, serde_json::json!({ "resources": { "shm_size_mb": 64 } }));
+        service.name = "redis-cache".to_string();
+        service.service_type = "redis".to_string();
+        service.status = status.to_string();
+        service
+    }
+
+    /// The rows a resource-limit edit of `service` reads: no active major
+    /// upgrade, the service, the row locked and returned by the save, and
+    /// the service again to resolve its container.
+    fn limits_edit_db(service: &external_services::Model) -> sea_orm::MockDatabase {
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::postgres_major_upgrades::Model>::new()])
+            .append_query_results([
+                vec![service.clone()],
+                vec![service.clone()],
+                vec![service.clone()],
+                vec![service.clone()],
+                vec![service.clone()],
+            ])
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 0,
+            }])
+    }
+
+    fn mib(mb: i64) -> i64 {
+        mb * 1024 * 1024
+    }
+
+    /// The container every lookup finds, created with 64 MiB of /dev/shm and
+    /// not running.
+    fn answer_stopped_container(fake: &temps_docker_capture::FakeDocker) {
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/",
+            200,
+            serde_json::json!({
+                "Id": "stopped-redis",
+                "Name": "/redis-cache",
+                "State": { "Running": false, "Status": "exited" },
+                "HostConfig": { "ShmSize": mib(64) },
+            }),
+        );
+    }
+
+    /// Nothing removed, created, started or restarted a container.
+    fn assert_no_container_changed(fake: &temps_docker_capture::FakeDocker) {
+        let changed: Vec<_> = fake
+            .calls()
+            .into_iter()
+            .filter(|call| call.method != "GET")
+            .map(|call| call.to_string())
+            .collect();
+        assert!(changed.is_empty(), "{changed:?}");
+    }
+
+    fn shm_256() -> crate::externalsvc::ServiceResourceLimits {
+        crate::externalsvc::ServiceResourceLimits {
+            shm_size_mb: Some(256),
+            ..Default::default()
+        }
+    }
+
+    /// Review of #2555: a /dev/shm size change of a stopped service
+    /// recreated its container through initialisation, which starts it, so
+    /// a limits edit undid a completed stop. It is saved and applies on the
+    /// next start.
+    #[tokio::test]
+    async fn a_shm_change_of_a_stopped_service_starts_nothing() {
+        let service = redis_with_shm("stopped");
+        let (manager, fake) = shm_manager(limits_edit_db(&service)).await;
+        answer_stopped_container(&fake);
+
+        let response = manager
+            .update_service_resource_limits(7, shm_256())
+            .await
+            .expect("the limits are saved");
+
+        let reason = response
+            .shm_not_applied
+            .expect("the size is not applied now");
+        assert!(reason.contains("applies when it next starts"), "{reason}");
+        assert!(reason.contains("'redis-cache' is stopped"), "{reason}");
+        assert_no_container_changed(&fake);
+    }
+
+    /// An edit queued behind a stop reads the service as the stop left it
+    /// once it gets the service's lock, so it starts nothing either.
+    #[tokio::test]
+    async fn a_shm_change_queued_behind_a_stop_keeps_the_service_stopped() {
+        // The row as the stop wrote it, by the time the edit reads it.
+        let service = redis_with_shm("stopped");
+        let (manager, fake) = shm_manager(limits_edit_db(&service)).await;
+        answer_stopped_container(&fake);
+        let manager = Arc::new(manager);
+
+        let lock = manager.service_lock_for_test(7).await;
+        let stopping = lock.lock().await;
+        let edit = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.update_service_resource_limits(7, shm_256()).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!edit.is_finished(), "the edit waits for the stop");
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        drop(stopping);
+
+        let response = edit
+            .await
+            .expect("the edit task completes")
+            .expect("the limits are saved");
+        let reason = response
+            .shm_not_applied
+            .expect("the size is not applied now");
+        assert!(reason.contains("applies when it next starts"), "{reason}");
+        assert_no_container_changed(&fake);
+    }
+
+    #[test]
+    fn only_a_running_service_is_recreated_for_a_shm_change() {
+        assert!(shm_change_recreates_now(&redis_with_shm("running")));
+        for status in ["stopped", "error", "starting", "creating"] {
+            assert!(
+                !shm_change_recreates_now(&redis_with_shm(status)),
+                "{status}"
+            );
+        }
+
+        assert!(shm_differs(Some(256), Some(mib(64))));
+        assert!(!shm_differs(Some(64), Some(mib(64))));
+        assert!(
+            !shm_differs(None, Some(mib(64))),
+            "an unset size never differs"
+        );
+        assert!(
+            !shm_differs(Some(256), Some(0)),
+            "an unknown live size never differs"
+        );
+        assert!(!shm_differs(Some(256), None));
+    }
+
+    /// The saved size is applied when the service starts: a container
+    /// created with another size goes to the recreate (which reaches the
+    /// stored configuration, here an empty database), any other case
+    /// leaves the start to go on as usual without touching a container.
+    #[tokio::test]
+    async fn a_saved_shm_size_is_applied_on_the_next_start() {
+        let (manager, fake) = shm_manager(sea_orm::MockDatabase::new(
+            sea_orm::DatabaseBackend::Postgres,
+        ))
+        .await;
+        for (container, shm) in [("redis-same", 256), ("redis-other", 64)] {
+            fake.respond(
+                temps_docker_capture::Method::GET,
+                &format!("/containers/{container}/json"),
+                200,
+                serde_json::json!({
+                    "Id": container,
+                    "Name": format!("/{container}"),
+                    "State": { "Running": false, "Status": "exited" },
+                    "HostConfig": { "ShmSize": mib(shm) },
+                }),
+            );
+        }
+        let lock = manager.service_lock_for_test(7).await;
+        let held = lock.lock().await;
+        let service = redis_with_shm("stopped");
+        let params = |value: serde_json::Value| -> HashMap<String, serde_json::Value> {
+            serde_json::from_value(value).expect("parameters are an object")
+        };
+        let sized = params(serde_json::json!({ "resources": { "shm_size_mb": 256 } }));
+
+        // Nothing to apply, or nothing Temps may recreate: not even inspected.
+        let imported = params(serde_json::json!({
+            "container_name": "redis-other",
+            "resources": { "shm_size_mb": 256 },
+        }));
+        let mut remote = service.clone();
+        remote.node_id = Some(3);
+        let mut cluster = service.clone();
+        cluster.topology = "cluster".to_string();
+        for (service, parameters) in [
+            (&service, params(serde_json::json!({}))),
+            (&service, imported),
+            (&remote, sized.clone()),
+            (&cluster, sized.clone()),
+        ] {
+            let recreated = manager
+                .apply_saved_shm_before_start(service, &parameters, "redis-other", &held)
+                .await
+                .expect("nothing to apply");
+            assert!(!recreated);
+        }
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+
+        // The container already has the size, or does not exist.
+        for container in ["redis-same", "redis-gone"] {
+            let recreated = manager
+                .apply_saved_shm_before_start(&service, &sized, container, &held)
+                .await
+                .expect("nothing to apply");
+            assert!(!recreated, "{container}");
+        }
+
+        // Another size: the recreate runs.
+        let applying = manager
+            .apply_saved_shm_before_start(&service, &sized, "redis-other", &held)
+            .await;
+        assert!(
+            matches!(applying, Err(ExternalServiceError::DatabaseError { .. })),
+            "the recreate reads the stored configuration: {applying:?}"
+        );
+        assert_no_container_changed(&fake);
     }
 
     // ── End container stats helpers ──────────────────────────────────────────

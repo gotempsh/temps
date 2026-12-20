@@ -939,15 +939,17 @@ impl RustfsService {
             // container; an `init` that only loads the configuration leaves
             // a stopped or drifted one exactly as it is.
             if !super::may_replace_existing_container() {
-                super::left_without_lifecycle_intent(
+                return super::leave_as_found(
+                    docker,
                     &self.instance_name(),
                     &container_name,
                     &format!(
                         "running: {is_running}, image: {existing_image}, requested image: {}",
                         config.docker_image
                     ),
-                );
-                return Ok(());
+                    &rustfs_desired_ports(config),
+                )
+                .await;
             }
             // A stopped or drifted container is replaced so it picks up the
             // current specification (credentials, ingest keys, init, env), as
@@ -2206,6 +2208,10 @@ pub fn rustfs_volume_names(name: &str) -> [String; 2] {
 
 #[async_trait]
 impl ExternalService for RustfsService {
+    fn validate_config(&self, service_config: &ServiceConfig) -> Result<()> {
+        self.get_rustfs_config(service_config.clone()).map(|_| ())
+    }
+
     fn recreate_plan(
         &self,
         _service_config: &ServiceConfig,
@@ -4094,11 +4100,20 @@ mod tests {
 
         // An `init` with no lifecycle intent (resolving or previewing a
         // project's environment) only loads the configuration: the stopped
-        // container is neither replaced nor started.
-        provider
+        // container is neither replaced nor started, and its edited port,
+        // which it is not bound to, is reported as not applied so nothing
+        // connects to it.
+        let loaded = provider
             .init(config.clone())
             .await
-            .expect("loading the configuration succeeds");
+            .expect_err("the edited port is not where the service answers");
+        let EngineError::HostPortNotApplied { reason, .. } = &loaded else {
+            panic!("expected HostPortNotApplied, got: {loaded:#}");
+        };
+        assert!(
+            reason.contains(temps_providers_core::externalsvc::NOT_APPLIED_ONLY_LOADED),
+            "{reason}"
+        );
         let untouched = docker
             .inspect_container(&container, None::<InspectContainerOptions>)
             .await

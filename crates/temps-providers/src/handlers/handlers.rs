@@ -2875,6 +2875,26 @@ async fn start_service(
         temps_auth::Permission::ExternalServicesWrite,
     )
     .await?;
+    // The start, its status write and its audit run on a task of their
+    // own: a client that disconnects after the container started must not
+    // leave the row and the audit log behind what runs.
+    let service = run_to_completion(
+        "start a service",
+        id,
+        start_and_audit(app_state, auth, metadata, id),
+    )
+    .await?;
+    Ok((StatusCode::OK, Json(service)))
+}
+
+/// [`start_service`]'s work: start the service once the caller may still
+/// change it, then audit it.
+async fn start_and_audit(
+    app_state: Arc<AppState>,
+    auth: temps_auth::AuthContext,
+    metadata: RequestMetadata,
+    id: i32,
+) -> Result<crate::services::ExternalServiceInfo, Problem> {
     match app_state
         .external_service_manager
         .get_service_details(id)
@@ -2913,7 +2933,7 @@ async fn start_service(
                         error!("Failed to create audit log: {}", e);
                     }
 
-                    Ok((StatusCode::OK, Json(service)))
+                    Ok(service)
                 }
                 Err(e) => {
                     error!("Failed to start service: {}", e);
@@ -3344,6 +3364,26 @@ async fn stop_service(
         temps_auth::Permission::ExternalServicesWrite,
     )
     .await?;
+    // The stop, its status write and its audit run on a task of their own:
+    // a client that disconnects after Docker stopped the container must not
+    // leave the row saying running, unaudited.
+    let service = run_to_completion(
+        "stop a service",
+        id,
+        stop_and_audit(app_state, auth, metadata, id),
+    )
+    .await?;
+    Ok((StatusCode::OK, Json(service)))
+}
+
+/// [`stop_service`]'s work: stop the service once the caller may still
+/// change it, then audit it.
+async fn stop_and_audit(
+    app_state: Arc<AppState>,
+    auth: temps_auth::AuthContext,
+    metadata: RequestMetadata,
+    id: i32,
+) -> Result<crate::services::ExternalServiceInfo, Problem> {
     match app_state
         .external_service_manager
         .get_service_details(id)
@@ -3382,7 +3422,7 @@ async fn stop_service(
                         error!("Failed to create audit log: {}", e);
                     }
 
-                    Ok((StatusCode::OK, Json(service)))
+                    Ok(service)
                 }
                 Err(e) => {
                     error!("Failed to stop service: {}", e);
@@ -5628,6 +5668,18 @@ mod tests {
     /// grants `external_services:read` and nothing else, and the audit log
     /// that would record a write.
     fn read_only_project_state() -> (Arc<AppState>, Arc<RecordingAuditLogger>) {
+        project_state_with(|db, _| db)
+    }
+
+    /// [`read_only_project_state`], with `more` appended to the database
+    /// after the permission check's two reads; it gets the service row with
+    /// an encrypted (empty) configuration.
+    fn project_state_with(
+        more: impl FnOnce(MockDatabase, external_services::Model) -> MockDatabase,
+    ) -> (Arc<AppState>, Arc<RecordingAuditLogger>) {
+        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+            "log-ingestion-authorization-test",
+        ));
         let now = chrono::Utc::now();
         let service = external_services::Model {
             id: 17,
@@ -5675,15 +5727,23 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
+        let configured = external_services::Model {
+            config: Some(
+                encryption_service
+                    .encrypt_string("{}")
+                    .expect("encrypt an empty configuration"),
+            ),
+            ..service.clone()
+        };
         let db = Arc::new(
-            MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-                .append_query_results([vec![service]])
-                .append_query_results([vec![linked_service]])
-                .into_connection(),
+            more(
+                MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results([vec![service]])
+                    .append_query_results([vec![linked_service]]),
+                configured,
+            )
+            .into_connection(),
         );
-        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
-            "log-ingestion-authorization-test",
-        ));
         let docker = Arc::new(
             bollard::Docker::connect_with_local_defaults()
                 .expect("Docker client configuration should be available"),
@@ -5856,6 +5916,58 @@ mod tests {
                     .expect("recording audit mutex should not be poisoned")
                     .is_empty(),
                 "a denied change writes nothing and audits nothing"
+            );
+        }
+    }
+
+    /// Review of #2555: start and stop awaited the lifecycle action in the
+    /// request future, so a client that disconnected after Docker stopped
+    /// (or started) the container but before the status write left the row
+    /// saying the opposite, unaudited. Both run on a task of their own:
+    /// still queued on the service's lock after their request went away,
+    /// they take it next.
+    #[tokio::test]
+    async fn a_start_or_stop_outlives_its_request() {
+        for operation in ["start", "stop"] {
+            // The permission check's reads, then the service details
+            // (info, parameters) and, for a stop, the service and the
+            // duplicate-name check before the lock.
+            let (state, _audit) = project_state_with(|db, service| {
+                db.append_query_results([vec![service.clone()]])
+                    .append_query_results([vec![service.clone()]])
+                    .append_query_results([vec![service]])
+                    .append_query_results([Vec::<external_services::Model>::new()])
+            });
+            let lock = state
+                .external_service_manager
+                .service_lock_for_test(17)
+                .await;
+            let held = lock.lock().await;
+            let auth = RequireAuth(test_auth_context_with_role(temps_auth::Role::Admin));
+            let metadata = Extension(test_request_metadata());
+            let request = tokio::time::timeout(std::time::Duration::from_millis(200), async {
+                match operation {
+                    "start" => start_service(State(state.clone()), Path(17), auth, metadata)
+                        .await
+                        .map(|_| ()),
+                    _ => stop_service(State(state.clone()), Path(17), auth, metadata)
+                        .await
+                        .map(|_| ()),
+                }
+            })
+            .await;
+            assert!(
+                request.is_err(),
+                "the {operation} request gives up while it waits: {:?}",
+                request.map(|result| result.map_err(|problem| problem.body))
+            );
+
+            drop(held);
+            // The lock goes to the first waiter: the action the request left
+            // behind, not this check.
+            assert!(
+                lock.try_lock().is_err(),
+                "the {operation} still waits for the lock after its request went away"
             );
         }
     }

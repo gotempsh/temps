@@ -669,6 +669,21 @@ impl ExternalServiceManager {
                     }
                 }
             }
+            // A shared-memory size saved while the service was not running
+            // is applied now: its container keeps the size it was created
+            // with until it is recreated, and a start is the moment the
+            // operator asked for it to run again.
+            if self
+                .apply_saved_shm_before_start(
+                    &service,
+                    &parameters,
+                    &service_instance.get_docker_container_name(),
+                    &held,
+                )
+                .await?
+            {
+                return self.get_service_info(service_id).await;
+            }
             let start_result = if managed_postgres {
                 // ADR 093: start-time drift repair must know the TLS state
                 // (and have the certificate) or it cannot apply it.
