@@ -506,6 +506,53 @@ async fn a_change_that_cannot_be_audited_is_not_kept() {
     test.cleanup().await;
 }
 
+/// The record is written through the settings transaction, so a change the
+/// database refuses at commit leaves neither the setting nor its audit row,
+/// and nobody is told of a change that did not happen. A deferred check fails
+/// the settings row only at `COMMIT`, after the record was written.
+#[tokio::test]
+async fn a_change_whose_commit_fails_leaves_no_audit_record() {
+    let Some(mut test) = test_db().await else {
+        return;
+    };
+    // One statement per call: a prepared statement holds a single command.
+    test.execute_sql(
+        "CREATE FUNCTION refuse_settings_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'settings commit refused'; END $$",
+    )
+    .await
+    .unwrap();
+    test.execute_sql(
+        "CREATE CONSTRAINT TRIGGER refuse_settings_commit
+         AFTER INSERT OR UPDATE ON security_notification_settings
+         DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW EXECUTE FUNCTION refuse_settings_commit()",
+    )
+    .await
+    .unwrap();
+    let audit = Arc::new(RecordingSink::default());
+    let state = state_over(test.connection_arc(), audit.clone());
+
+    let (status, problem) = send(
+        state.clone(),
+        "PUT",
+        Some(turn("administrator_granted", false)),
+        Some(auth(temps_authz::Role::Admin)),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
+    let stored = audit_logs::Entity::find()
+        .all(test.connection())
+        .await
+        .unwrap();
+    assert!(stored.is_empty(), "{stored:?}");
+    assert!(audit.events().is_empty(), "nothing is announced");
+    let (_, body) = send(state, "GET", None, Some(auth(temps_authz::Role::Admin))).await;
+    assert_eq!(event(&body, "administrator_granted")["enabled"], true);
+    test.cleanup().await;
+}
+
 /// The change and its record share one connection: a pool of one, a
 /// supported size, can still save a change. Writing the record through a
 /// second connection would wait for the one the settings transaction holds
