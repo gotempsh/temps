@@ -3,7 +3,15 @@
 
 import { afterEach, beforeEach, describe, expect, test, spyOn } from 'bun:test'
 import { TOKEN_ENV_VAR } from './clients/codex.js'
-import { codexTokenExportLine, formatMcpAccess, mintedKeyName, originOf, registerMcpCommands } from './index.js'
+import {
+  codexTokenExportLine,
+  formatMcpAccess,
+  mcpRemoveLine,
+  mintedKeyExpiryNotice,
+  mintedKeyName,
+  originOf,
+  registerMcpCommands,
+} from './index.js'
 import * as ledger from './minted-keys.js'
 import { keyDigest, type MintedKey } from './minted-keys.js'
 
@@ -39,6 +47,37 @@ afterEach(() => {
 // prefix, or host-only match -- otherwise a mistyped, malicious, or
 // scheme-downgraded URL could be treated as matching a saved, trusted
 // context and inherit its credential.
+describe('mintedKeyExpiryNotice', () => {
+  const EXPIRES = '2027-03-20T12:00:00Z'
+
+  test("a plugin's key is renewed by removing and adding the plugin's own entry, not the Temps one", () => {
+    const notice = mintedKeyExpiryNotice(
+      { clientId: 'claude-code', plugin: 'notes', url: 'https://other.example.test' },
+      EXPIRES,
+    )
+    expect(notice).toContain(
+      'run temps mcp remove claude-code --plugin notes, then temps mcp add claude-code --plugin notes --url https://other.example.test',
+    )
+  })
+
+  test('the Temps entry of the default instance is renewed with neither --plugin nor --url', () => {
+    const notice = mintedKeyExpiryNotice({ clientId: 'cursor' }, EXPIRES)
+    expect(notice).toContain('run temps mcp remove cursor, then temps mcp add cursor')
+    expect(notice).not.toContain('--plugin')
+    expect(notice).not.toContain('--url')
+  })
+
+  test('a key with no expiry, or an unreadable one, has no notice', () => {
+    expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, null)).toBeNull()
+    expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, 'not a date')).toBeNull()
+  })
+
+  test("a plugin's entry is removed with --plugin", () => {
+    expect(mcpRemoveLine({ clientId: 'cursor', plugin: 'notes' })).toBe('temps mcp remove cursor --plugin notes')
+    expect(mcpRemoveLine({ clientId: 'cursor' })).toBe('temps mcp remove cursor')
+  })
+})
+
 describe('originOf', () => {
   test('extracts scheme+host+port from a URL', () => {
     expect(originOf('http://localhost:3000/mcp')).toBe('http://localhost:3000')
@@ -579,12 +618,19 @@ describe('the key an install replaces or leaves behind', () => {
   test('the minted key expiry, and how to renew it, is told only when that key is installed', async () => {
     const fresh = await add({})
     expect(fresh.printed).toContain('Its API key expires on')
-    expect(fresh.printed).toContain('temps mcp remove cursor, then temps mcp add cursor')
+    // Installed with --url: the add it suggests targets that same instance.
+    expect(fresh.printed).toContain(`temps mcp remove cursor, then temps mcp add cursor --url ${ORIGIN}`)
     // The entry in place kept its own key and the minted one was deleted:
     // the minted key's date is not that key's.
     const kept = await add({ before: 'tk_old_secret', result: ALREADY })
     expect(kept.deleted).toEqual([50])
     expect(kept.printed).not.toContain('expires on')
+  })
+
+  test('with no --url, renewing is told against the default instance', async () => {
+    const { printed } = await add({ ambient: true })
+    expect(printed).toContain('temps mcp remove cursor, then temps mcp add cursor')
+    expect(printed).not.toContain('--url')
   })
 
   test('an entry already in place whose key still works is kept, and nothing is said of its key', async () => {

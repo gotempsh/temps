@@ -663,7 +663,7 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
   let result = installed.result
   if (result.success && result.alreadyInstalled) {
     // The app kept its entry, and with it the key that entry sends.
-    result = await replaceRejectedKey(adapter, { url, apiKey: key, bridge }, before, mintedKey).catch(
+    result = await replaceRejectedKey(adapter, plugin, { url, apiKey: key, bridge }, before, mintedKey).catch(
       async (error: unknown) => {
         if (mintedKeyId !== undefined) await deleteMintedKey(mintedKeyId)
         throw error
@@ -688,7 +688,9 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
   } else {
     success(`${adapter.label} configured.`)
     // Only now is the minted key the one the app sends.
-    const expiry = mintedKey ? mintedKeyExpiryNotice(adapter.id, mintedKeyExpiresAt) : null
+    const expiry = mintedKey
+      ? mintedKeyExpiryNotice({ clientId: adapter.id, plugin, url: target.url }, mintedKeyExpiresAt)
+      : null
     if (expiry) info(expiry)
     const origin = originOf(mcpBaseUrl)
     // The login this command works with, for keys on this same instance.
@@ -789,27 +791,52 @@ function sentKey(adapter: McpClientAdapter, installed: string | undefined, entry
  * replaced with one that sends the key asked for now. A key that works, or
  * that cannot be checked, is left alone; the latter is said.
  */
+/** The install a hint names: the app, the plugin whose own entry it is, and the instance. */
+export interface McpInstall {
+  clientId: string
+  plugin?: string
+  /** The instance chosen with --url or the picker; none means the default one. */
+  url?: string
+}
+
+/**
+ * The `mcp remove` line for this install's own entry. A plugin's entry is
+ * removed only with --plugin: without it the app's Temps entry goes instead.
+ */
+export function mcpRemoveLine({ clientId, plugin }: McpInstall): string {
+  return `temps mcp remove ${clientId}${plugin === undefined ? '' : ` --plugin ${plugin}`}`
+}
+
+/**
+ * The `mcp add` line that makes this install again: the same plugin, and the
+ * same instance, since without --url it would configure the default one.
+ */
+export function mcpAddLine({ clientId, plugin, url }: McpInstall): string {
+  return `temps mcp add ${clientId}${plugin === undefined ? '' : ` --plugin ${plugin}`}${url ? ` --url ${url}` : ''}`
+}
+
 /**
  * What to say about a minted key's expiry once the app is configured with
  * it: when it stops working, and how to renew it before then. Running
  * `mcp add` again keeps a key the server still accepts, so renewing is a
- * remove and an add.
+ * remove and an add of this same install.
  */
-export function mintedKeyExpiryNotice(clientId: string, expiresAt: string | null): string | null {
+export function mintedKeyExpiryNotice(install: McpInstall, expiresAt: string | null): string | null {
   if (!expiresAt) return null
   const day = new Date(expiresAt)
   if (Number.isNaN(day.getTime())) return null
-  return `Its API key expires on ${day.toLocaleDateString()}. To renew it, run temps mcp remove ${clientId}, then temps mcp add ${clientId}`
+  return `Its API key expires on ${day.toLocaleDateString()}. To renew it, run ${mcpRemoveLine(install)}, then ${mcpAddLine(install)}`
 }
 
 async function replaceRejectedKey(
   adapter: McpClientAdapter,
+  plugin: string | undefined,
   entry: McpServerEntry,
   installed: string | undefined,
   minted: boolean,
 ): Promise<InstallResult> {
   const kept: InstallResult = { success: true, alreadyInstalled: true }
-  const again = `run temps mcp remove ${adapter.id}, then this again`
+  const again = `run ${mcpRemoveLine({ clientId: adapter.id, plugin })}, then this again`
   const sends = sentKey(adapter, installed, entry)
   if (sends === undefined) {
     warning(
