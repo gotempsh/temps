@@ -78,6 +78,7 @@ fn classify(error: CloudError, request: &ScopedS3CredentialRequest) -> ScopedS3C
         | CloudError::ConfigurationBlocked { .. }
         | CloudError::FeatureDisabled { .. }
         | CloudError::EnrollmentRefused { .. }
+        | CloudError::LinkedToDifferentOrganization { .. }
         | CloudError::InvalidBackendUrl { .. }
         | CloudError::ClientConfiguration { .. }
         | CloudError::InvalidBackupTarget { .. }

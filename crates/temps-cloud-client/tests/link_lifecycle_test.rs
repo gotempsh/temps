@@ -45,8 +45,10 @@ async fn serve(stub: Stub) -> String {
                 if delay > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                 }
+                // One organization: enrolling again (recovering a refused
+                // credential) renews this instance's link within it.
                 Json(serde_json::json!({
-                    "tenant_id": Uuid::new_v4(),
+                    "tenant_id": Uuid::from_u128(0x0a),
                     "instance_token": "inst_live"
                 }))
             }),

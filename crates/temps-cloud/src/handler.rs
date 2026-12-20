@@ -195,10 +195,35 @@ impl AuditOperation for CloudLinkAudit {
 }
 
 fn problem(error: CloudServiceError) -> Problem {
+    // Linking to another organization while linked is the operator's to fix,
+    // and the console needs both organizations and the way out, not prose
+    // alone. Never a credential: only the two organization ids.
+    if let CloudServiceError::Client(
+        temps_cloud_client::CloudError::LinkedToDifferentOrganization {
+            linked_tenant_id,
+            requested_tenant_id,
+        },
+    ) = &error
+    {
+        return ErrorBuilder::new(StatusCode::CONFLICT)
+            .type_("https://temps.sh/probs/cloud-link-organization-change")
+            .title("Disconnect from Cloud First")
+            .detail(error.to_string())
+            .value("error_code", "CLOUD_LINKED_TO_DIFFERENT_ORGANIZATION")
+            .value("linked_organization_id", linked_tenant_id)
+            .value("requested_organization_id", requested_tenant_id)
+            .value("action", "disconnect")
+            .build();
+    }
     let status = match &error {
         CloudServiceError::Client(temps_cloud_client::CloudError::EnrollmentRefused { .. }) => {
             StatusCode::UNPROCESSABLE_ENTITY
         }
+        // Answered above with its own metadata; kept here so the match stays
+        // exhaustive and a new variant cannot fall through unmapped.
+        CloudServiceError::Client(
+            temps_cloud_client::CloudError::LinkedToDifferentOrganization { .. },
+        ) => StatusCode::CONFLICT,
         CloudServiceError::Client(
             temps_cloud_client::CloudError::Unreachable { .. }
             | temps_cloud_client::CloudError::BackupUploadIdleTimeout { .. },
@@ -367,9 +392,10 @@ async fn enroll_cloud(
     // The handle is dropped, not awaited: dropping it detaches the task rather
     // than cancelling it, which is exactly the fire-and-forget semantics the ADR
     // requires. It is returned at all so a test can join it deterministically.
-    let _activation = if may_start_activation(&auth, enrollment) {
+    let _activation = if may_start_activation(&auth, enrollment.kind) {
         start_telemetry_activation(
             state.activation.clone(),
+            enrollment.credential_issued_at,
             state.audit.clone(),
             AuditContext {
                 user_id: auth.user_id(),
@@ -480,6 +506,7 @@ fn may_start_activation(
 /// path's button — which is the honest state, not a silent one.
 fn start_telemetry_activation(
     activation: Option<Arc<dyn CloudTelemetryActivationTrigger>>,
+    authorized_credential_issued_at: chrono::DateTime<chrono::Utc>,
     audit_logger: Arc<dyn AuditLogger>,
     context: AuditContext,
 ) -> Option<tokio::task::JoinHandle<()>> {
@@ -495,7 +522,10 @@ fn start_telemetry_activation(
     };
 
     Some(tokio::spawn(async move {
-        let outcome = match activation.start_purchase_activation().await {
+        let outcome = match activation
+            .start_purchase_activation(authorized_credential_issued_at)
+            .await
+        {
             Ok(outcome) => outcome,
             Err(error) => {
                 // The enrollment stands. The activation's failure surfaces on
@@ -1252,6 +1282,7 @@ mod tests {
     impl CloudTelemetryActivationTrigger for StubTrigger {
         async fn start_purchase_activation(
             &self,
+            _authorized_credential_issued_at: chrono::DateTime<chrono::Utc>,
         ) -> Result<TelemetryActivationOutcome, Box<dyn std::error::Error + Send + Sync>> {
             match &self.0 {
                 Ok(outcome) => Ok(outcome.clone()),
@@ -1286,6 +1317,7 @@ mod tests {
         let audit = RecordingAudit::new(false);
         let handle = start_telemetry_activation(
             Some(Arc::new(StubTrigger(Ok(started())))),
+            chrono::Utc::now(),
             audit.clone(),
             context(),
         )
@@ -1305,6 +1337,7 @@ mod tests {
         let audit = RecordingAudit::new(false);
         let handle = start_telemetry_activation(
             Some(Arc::new(StubTrigger(Err("the job store is unreachable")))),
+            chrono::Utc::now(),
             audit.clone(),
             context(),
         )
@@ -1327,6 +1360,7 @@ mod tests {
         let audit = RecordingAudit::new(true);
         let handle = start_telemetry_activation(
             Some(Arc::new(StubTrigger(Ok(started())))),
+            chrono::Utc::now(),
             audit.clone(),
             context(),
         )
@@ -1357,6 +1391,7 @@ mod tests {
                 Some(Arc::new(StubTrigger(Ok(
                     TelemetryActivationOutcome::Skipped(skipped.clone()),
                 )))),
+                chrono::Utc::now(),
                 audit.clone(),
                 context(),
             )
@@ -1377,7 +1412,8 @@ mod tests {
         // end of enroll having done nothing extra at all.
         let audit = RecordingAudit::new(false);
         assert!(
-            start_telemetry_activation(None, audit.clone(), context()).is_none(),
+            start_telemetry_activation(None, chrono::Utc::now(), audit.clone(), context())
+                .is_none(),
             "no trigger means no task"
         );
         assert!(audit.recorded().is_empty());
@@ -1461,19 +1497,6 @@ mod tests {
             !may_start_activation(&principal(temps_auth::Role::Admin), reconnected()),
             "a replacement installation reconnecting historical identity must not repeat purchase activation"
         );
-    }
-
-    #[test]
-    fn enrolling_a_different_tenant_is_a_new_link_and_does_trigger_one() {
-        // The other half of Finding 3: a stale credential from a previous owner
-        // must not deny a genuinely new customer the activation they paid for.
-        let rebound = temps_cloud_client::EnrollmentKind::ReboundToNewTenant {
-            previous_tenant_id: Some(uuid::Uuid::new_v4()),
-        };
-        assert!(may_start_activation(
-            &principal(temps_auth::Role::Admin),
-            rebound
-        ));
     }
 
     #[test]
@@ -1691,6 +1714,55 @@ mod tests {
         assert!(!detail.contains(secret));
         assert!(!detail.contains("do-not-leak"));
         assert!(detail.contains("server logs"));
+    }
+
+    #[test]
+    fn an_enrollment_for_another_organization_is_a_409_that_names_both_and_points_to_disconnect() {
+        let linked = uuid::Uuid::from_u128(0x0a);
+        let requested = uuid::Uuid::from_u128(0x0b);
+
+        let response = problem(CloudServiceError::Client(
+            temps_cloud_client::CloudError::LinkedToDifferentOrganization {
+                linked_tenant_id: Some(linked),
+                requested_tenant_id: requested,
+            },
+        ));
+
+        assert_eq!(response.status_code, StatusCode::CONFLICT);
+        let field = |key: &str| {
+            response
+                .body
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        };
+        assert_eq!(
+            field("title").as_deref(),
+            Some("Disconnect from Cloud First")
+        );
+        assert_eq!(
+            field("error_code").as_deref(),
+            Some("CLOUD_LINKED_TO_DIFFERENT_ORGANIZATION")
+        );
+        assert_eq!(field("linked_organization_id"), Some(linked.to_string()));
+        assert_eq!(
+            field("requested_organization_id"),
+            Some(requested.to_string())
+        );
+        assert_eq!(field("action").as_deref(), Some("disconnect"));
+        let detail = field("detail").expect("problem detail");
+        assert!(
+            detail.contains("Disconnect from Cloud first, then enroll for the new organization"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("request a new one"),
+            "the detail says the code was used: {detail}"
+        );
+        assert!(
+            !detail.contains("inst_"),
+            "no credential appears in the body"
+        );
     }
 
     #[test]

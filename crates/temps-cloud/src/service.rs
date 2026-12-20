@@ -11,7 +11,7 @@ use serde::Serialize;
 use std::sync::OnceLock;
 use temps_cloud_client::{
     BackendUrl, CloudError, CloudFeatureSwitches, CloudLink, ConsoleDispatchSlot,
-    ConsoleProxyWorker, EnrollmentKind, FirstLinkEnrollment,
+    ConsoleProxyWorker, Enrollment, FirstLinkEnrollment,
 };
 use temps_cloud_protocol::{
     ManagedBackupCapability, ManagedNotificationAccepted, ManagedNotificationRequest,
@@ -1278,12 +1278,18 @@ impl CloudService {
     /// a Cloud-managed offsite backup destination. Backup provisioning never
     /// fails enrollment itself — see [`ManagedBackupOutcome`].
     ///
-    /// The returned [`EnrollmentKind`] says whether this call *established* the
-    /// link or merely re-authenticated an existing one. It is passed straight
-    /// through from [`CloudLink::enroll`], which is the only place that can
-    /// still see the prior credential, and it exists so a caller with a side
-    /// effect that belongs to linking — ADR-042's purchase-triggered telemetry
-    /// activation — does not fire it on an ordinary credential recovery.
+    /// The returned [`Enrollment`] says whether this call *established* the
+    /// link or merely re-authenticated an existing one, and which credential it
+    /// installed. It is passed straight through from [`CloudLink::enroll`],
+    /// which is the only place that can still see the prior credential, and it
+    /// exists so a caller with a side effect that belongs to linking — ADR-042's
+    /// purchase-triggered telemetry activation — does not fire it on an
+    /// ordinary credential recovery, and binds that side effect to the
+    /// credential that authorized it.
+    ///
+    /// A linked instance refuses a code for another organization
+    /// ([`temps_cloud_client::CloudError::LinkedToDifferentOrganization`]);
+    /// switching organization is a [`Self::disconnect`] first.
     ///
     /// A settings writer can link an instance without managed backups.
     /// Replacing a link that controls a destination requires backup authority
@@ -1292,7 +1298,7 @@ impl CloudService {
         &self,
         code: &str,
         authority: BackupScheduleAuthority,
-    ) -> Result<(CloudStatus, ManagedBackupOutcome, EnrollmentKind), CloudServiceError> {
+    ) -> Result<(CloudStatus, ManagedBackupOutcome, Enrollment), CloudServiceError> {
         let enrollment = self.enroll_link(code, authority).await?;
         let backup_outcome = self
             .provision_managed_backups_after_enrollment(authority)
@@ -1319,7 +1325,7 @@ impl CloudService {
         &self,
         code: &str,
         authority: BackupScheduleAuthority,
-    ) -> Result<EnrollmentKind, CloudServiceError> {
+    ) -> Result<Enrollment, CloudServiceError> {
         let _enrollment = self.enrollment_lock.lock().await;
         let _backup = self.managed_backup_reconcile_lock.lock().await;
         self.configure_link_for_enrollment(authority).await?;
@@ -4051,7 +4057,7 @@ mod bootstrap_backend_url_tests {
             .await
             .expect("the operator enrollment task must not panic")
             .expect("the operator enrollment must succeed against the stub");
-        assert_eq!(kind, EnrollmentKind::First);
+        assert_eq!(kind.kind, temps_cloud_client::EnrollmentKind::First);
         assert!(link.is_linked());
 
         let outcome = tokio::time::timeout(Duration::from_secs(5), bootstrap)

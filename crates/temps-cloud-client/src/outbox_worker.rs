@@ -174,6 +174,11 @@ pub trait OutboxSpill: Send + Sync {
     /// Spill what is queued for `project_ids`; returns how many spans were
     /// written and settled.
     async fn spill_projects(&self, project_ids: &[i32]) -> usize;
+
+    /// Spill exactly the pending rows `row_ids` and nothing else; returns how
+    /// many spans were written and settled. For rows that may not go to the
+    /// current destination while other rows of the same projects may.
+    async fn spill_rows(&self, row_ids: &[i64]) -> usize;
 }
 
 /// A claim the ship path has not offered to Cloud yet.
@@ -413,32 +418,35 @@ pub async fn drain_until_idle(
                 );
                 continue;
             }
-            OutboxShipOutcome::DestinationChanged { project_ids, .. } => {
-                // Queued for the credential the instance held before it was
-                // re-enrolled. A tenant change is treated like a disconnect:
-                // nothing was offered, the attempt goes back, and these
-                // projects' queued spans are written to local storage rather
-                // than delivered to the new destination.
+            OutboxShipOutcome::DestinationChanged { stale_rows, .. } => {
+                // Queued under a credential the link no longer holds. Nothing
+                // was offered and the attempt goes back. Exactly those rows are
+                // written to local storage; the batch's other rows were queued
+                // under the current credential and are claimed again next.
                 release_unoffered(outbox, &ids).await;
-                let spilled = spill.spill_projects(&project_ids).await;
+                let stale_ids: Vec<i64> = stale_rows
+                    .iter()
+                    .filter_map(|position| ids.get(*position).copied())
+                    .collect();
+                let spilled = spill.spill_rows(&stale_ids).await;
                 if spilled == 0 {
                     return DrainOutcome::Failed {
                         spans: shipped_spans,
                         batches: shipped_batches,
                         reason: format!(
-                            "queued spans of projects {project_ids:?} were queued for the Temps \
-                             Cloud credential this instance held before it was re-enrolled and \
-                             could not be written back to local storage; they stay queued and \
-                             are not sent to the new destination"
+                            "{} queued span(s) were queued for a Temps Cloud credential this \
+                             instance no longer holds and could not be written back to local \
+                             storage; they stay queued and are not sent under the current one",
+                            stale_ids.len()
                         ),
                     };
                 }
                 tracing::warn!(
-                    ?project_ids,
+                    rows = stale_ids.len(),
                     spilled,
-                    "Wrote Cloud-primary spans queued before this instance was re-enrolled with \
-                     Temps Cloud back to local storage instead of sending them to the new \
-                     destination"
+                    "Wrote Cloud-primary spans queued under a Temps Cloud credential this \
+                     instance no longer holds back to local storage instead of sending them \
+                     under the current one"
                 );
                 continue;
             }
@@ -709,12 +717,27 @@ mod tests {
         async fn spill_projects(&self, _project_ids: &[i32]) -> usize {
             0
         }
+        async fn spill_rows(&self, _row_ids: &[i64]) -> usize {
+            0
+        }
     }
 
-    /// Records which projects it was asked to spill and reports `spilled`.
+    /// Records which projects and rows it was asked to spill and reports
+    /// `spilled`.
     struct RecordingSpill {
         asked: std::sync::Mutex<Vec<i32>>,
+        asked_rows: std::sync::Mutex<Vec<i64>>,
         spilled: usize,
+    }
+
+    impl RecordingSpill {
+        fn reporting(spilled: usize) -> Self {
+            Self {
+                asked: Default::default(),
+                asked_rows: Default::default(),
+                spilled,
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -724,6 +747,13 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .extend_from_slice(project_ids);
+            self.spilled
+        }
+        async fn spill_rows(&self, row_ids: &[i64]) -> usize {
+            self.asked_rows
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend_from_slice(row_ids);
             self.spilled
         }
     }
@@ -785,6 +815,14 @@ mod tests {
         project_id: i32,
         project_ref: String,
     ) -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
+        claimed_row_numbered(11, project_id, project_ref)
+    }
+
+    fn claimed_row_numbered(
+        id: i64,
+        project_id: i32,
+        project_ref: String,
+    ) -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
         let payload = serde_json::to_string(&temps_cloud_protocol::SpanRecord {
             trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".into(),
             span_id: "00f067aa0ba902b7".into(),
@@ -795,7 +833,7 @@ mod tests {
         })
         .expect("serialize span");
         std::collections::BTreeMap::from([
-            ("id", 11_i64.into()),
+            ("id", id.into()),
             ("project_id", project_id.into()),
             ("payload_bytes", (payload.len() as i32).into()),
             ("payload", payload.into()),
@@ -1209,10 +1247,7 @@ mod tests {
         let outbox = SpanOutbox::new(db.clone(), 1_000_000);
         let directory = tempfile::tempdir().expect("temp dir");
         let link = linked_link(directory.path());
-        let spill = RecordingSpill {
-            asked: Default::default(),
-            spilled: 1,
-        };
+        let spill = RecordingSpill::reporting(1);
 
         let outcome = drain_until_idle(&link, &outbox, &MeteredOnlyConsent, &spill, 1).await;
         assert_eq!(
@@ -1233,35 +1268,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_batch_queued_before_a_re_enrollment_is_spilled_not_sent_to_the_new_destination() {
-        // The row was enqueued under the credential the instance held before
-        // it was enrolled again (its project pseudonym is that credential's).
-        // A tenant change is a disconnect for what is queued: the attempt goes
-        // back and the project's queued spans are written to local storage,
-        // never re-keyed and sent to the new destination.
+    async fn only_rows_queued_under_a_previous_credential_are_spilled_from_a_mixed_batch() {
+        // Row 11 was enqueued under a credential the link no longer holds (it
+        // was left queued at a disconnect, or the credential was renewed);
+        // row 12, of the same project, under the current one. The attempt
+        // goes back, row 11 alone is written to local storage, and row 12 is
+        // left queued for the current destination rather than spilled along
+        // with its project.
         use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([
                     vec![peeked(7)],
-                    vec![claimed_row_with_ref(
-                        7,
-                        "pseudonym-under-the-previous-credential".to_string(),
-                    )],
+                    vec![
+                        claimed_row_numbered(
+                            11,
+                            7,
+                            "pseudonym-under-the-previous-credential".to_string(),
+                        ),
+                        claimed_row_numbered(12, 7, current_project_ref(7)),
+                    ],
                 ])
                 .append_exec_results([MockExecResult {
                     last_insert_id: 0,
-                    rows_affected: 1,
+                    rows_affected: 2,
                 }])
                 .into_connection(),
         );
         let outbox = SpanOutbox::new(db.clone(), 1_000_000);
         let directory = tempfile::tempdir().expect("temp dir");
         let link = linked_link(directory.path());
-        let spill = RecordingSpill {
-            asked: Default::default(),
-            spilled: 1,
-        };
+        let spill = RecordingSpill::reporting(1);
 
         let outcome = drain_until_idle(&link, &outbox, &QueryableConsent, &spill, 1).await;
 
@@ -1273,7 +1310,15 @@ mod tests {
             },
             "nothing was sent to Cloud"
         );
-        assert_eq!(*spill.asked.lock().expect("spill record"), vec![7]);
+        assert_eq!(
+            *spill.asked_rows.lock().expect("spill record"),
+            vec![11],
+            "only the row queued under the previous credential is spilled"
+        );
+        assert!(
+            spill.asked.lock().expect("spill record").is_empty(),
+            "the project's rows queued under the current credential are not spilled with it"
+        );
         drop(outbox);
         assert!(
             transaction_log(db).contains("GREATEST(attempts - 1, 0)"),

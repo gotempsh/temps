@@ -1139,6 +1139,45 @@ impl SpanOutbox {
             .collect())
     }
 
+    /// Exactly the pending rows `ids`, oldest first, for a spill that must
+    /// reach these rows and no others of the same projects.
+    ///
+    /// Does **not** settle them — the caller stores them locally first, then
+    /// calls [`Self::mark_spilled`].
+    pub async fn pending_by_ids(&self, ids: &[i64]) -> Result<Vec<ClaimedSpan>, SpanOutboxError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = ClaimedRow::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id, project_id, payload, payload_bytes, enqueued_at \
+             FROM cloud_telemetry_outbox \
+             WHERE entity_type = 'span' AND state = 'pending' AND id = ANY($1) \
+             ORDER BY enqueued_at, id",
+            vec![ids.to_vec().into()],
+        ))
+        .all(self.db.as_ref())
+        .await
+        .map_err(|source| SpanOutboxError::Claim {
+            batch_size: u32::try_from(ids.len()).unwrap_or(u32::MAX),
+            source,
+        })?;
+
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                serde_json::from_str::<SpanRecord>(&row.payload)
+                    .ok()
+                    .map(|span| ClaimedSpan {
+                        id: row.id,
+                        project_id: row.project_id,
+                        span,
+                        bytes: i64::from(row.payload_bytes),
+                    })
+            })
+            .collect())
+    }
+
     /// Delete settled rows older than [`OUTBOX_SETTLED_RETENTION`].
     ///
     /// Dead letters are excluded from the *delete* on purpose: they are the

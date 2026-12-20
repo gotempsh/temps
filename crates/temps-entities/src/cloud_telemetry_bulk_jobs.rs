@@ -151,6 +151,13 @@ pub struct Model {
     pub bytes_shipped: i64,
     /// Binds an operator-path job to the exact estimate that was confirmed.
     pub plan_hash: Option<String>,
+    /// Issue time of the Temps Cloud credential this job was approved for.
+    /// `None` for jobs created before it was recorded.
+    pub destination_credential_issued_at: Option<DBDateTime>,
+    /// Digest of the signed plan token that created this job; unique, so one
+    /// confirmed estimate creates at most one job. `None` on the purchase
+    /// path.
+    pub plan_token_digest: Option<String>,
     pub created_at: DBDateTime,
     pub started_at: Option<DBDateTime>,
     pub completed_at: Option<DBDateTime>,

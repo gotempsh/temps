@@ -170,11 +170,17 @@ pub enum OutboxShipOutcome {
     /// these projects' queued spans back to local storage instead.
     NotQueryable { spans: usize, project_ids: Vec<i32> },
     /// Some rows were queued under a different credential than the one the
-    /// link holds now: the instance was re-enrolled since, possibly for
-    /// another tenant. Nothing was offered. A queued row is never re-keyed to
-    /// a new destination; like a disconnect, the caller writes these
-    /// projects' queued spans back to local storage.
-    DestinationChanged { spans: usize, project_ids: Vec<i32> },
+    /// link holds now: they were left queued when the instance disconnected,
+    /// or the credential was renewed since. Nothing was offered. A queued row
+    /// is never re-keyed to another credential; the caller writes exactly
+    /// these rows back to local storage. Rows of the same projects queued
+    /// under the current credential are not among them and stay queued.
+    DestinationChanged {
+        spans: usize,
+        /// Positions, in the claimed batch, of the rows queued under another
+        /// credential.
+        stale_rows: Vec<usize>,
+    },
 }
 
 struct IncomingBatch {
@@ -225,9 +231,19 @@ pub struct SubmissionScopeBusy;
 /// after the first activation — a decision they made once and cannot see being
 /// undone.
 ///
-/// Ordinary enrollment distinguishes links by **tenant**, not token. Targeted
-/// reconnect is explicit because a replacement installation has no local token
-/// or tenant even though Cloud already holds the instance and its history.
+/// # An organization change is never an enrollment
+///
+/// A linked instance only re-enrolls for the organization it is linked to.
+/// A code for another organization is refused with
+/// [`CloudError::LinkedToDifferentOrganization`]: switching organization goes
+/// through disconnect, which hands every Cloud-primary project back to local
+/// storage, spills what is queued and aborts the bulk activation job, so
+/// nothing approved or queued for one organization can reach the next. The
+/// enrollment after that disconnect is a [`Self::First`].
+///
+/// Targeted reconnect is explicit because a replacement installation has no
+/// local token or tenant even though Cloud already holds the instance and its
+/// history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnrollmentKind {
     /// No credential was held before this call: the link is new.
@@ -236,20 +252,20 @@ pub enum EnrollmentKind {
     /// identity. Cloud already holds this instance's history, so purchase-time
     /// activation must not run again.
     Reconnected { instance_id: Uuid },
-    /// A credential was already held, and it was for a *different* tenant than
-    /// the one just enrolled — or for no recorded tenant at all, which a
-    /// half-written legacy state can produce and which cannot be shown to be
-    /// the same customer.
-    ReboundToNewTenant {
-        /// The tenant this instance was bound to before, when it recorded one.
-        previous_tenant_id: Option<Uuid>,
-    },
-    /// A credential was already held for this same tenant: credential recovery,
-    /// not a new link.
+    /// A credential was already held for this same organization: credential
+    /// recovery, not a new link.
     ReEnrolled { tenant_id: Uuid },
 }
 
 impl EnrollmentKind {
+    /// Classify an enrollment, or refuse one that would move a linked
+    /// instance to another organization.
+    ///
+    /// The organization is compared by id, never inferred from the
+    /// credential. A linked instance that recorded no organization cannot be
+    /// shown to be the same one, so it is refused too: disconnecting first is
+    /// always possible, while guessing wrong would carry one organization's
+    /// queued telemetry and approved spend into another's account.
     fn classify(
         was_linked: bool,
         previous_tenant_id: Option<Uuid>,
@@ -257,35 +273,34 @@ impl EnrollmentKind {
         requested_instance_id: Uuid,
         returned_instance_id: Option<Uuid>,
         reconnected: bool,
-    ) -> Self {
+    ) -> Result<Self, CloudError> {
+        if was_linked {
+            return match previous_tenant_id {
+                Some(previous) if previous == new_tenant_id => Ok(Self::ReEnrolled {
+                    tenant_id: new_tenant_id,
+                }),
+                linked_tenant_id => Err(CloudError::LinkedToDifferentOrganization {
+                    linked_tenant_id,
+                    requested_tenant_id: new_tenant_id,
+                }),
+            };
+        }
         if reconnected
             || returned_instance_id.is_some_and(|instance_id| instance_id != requested_instance_id)
         {
-            return Self::Reconnected {
+            return Ok(Self::Reconnected {
                 instance_id: returned_instance_id.unwrap_or(requested_instance_id),
-            };
+            });
         }
-        if !was_linked {
-            return Self::First;
-        }
-        match previous_tenant_id {
-            Some(previous) if previous == new_tenant_id => Self::ReEnrolled {
-                tenant_id: new_tenant_id,
-            },
-            previous => Self::ReboundToNewTenant {
-                previous_tenant_id: previous,
-            },
-        }
+        Ok(Self::First)
     }
 
     /// Whether this enrollment established a link that did not exist before.
     ///
     /// The single question every side effect that belongs to *linking* should
-    /// ask, so no caller has to re-derive it and get the `ReboundToNewTenant`
-    /// case — a new customer on an instance carrying a stale credential —
-    /// wrong.
+    /// ask, so no caller has to re-derive it.
     pub fn establishes_new_link(&self) -> bool {
-        matches!(self, Self::First | Self::ReboundToNewTenant { .. })
+        matches!(self, Self::First)
     }
 
     /// A stable, greppable name for logs and audit records.
@@ -293,9 +308,31 @@ impl EnrollmentKind {
         match self {
             Self::First => "first",
             Self::Reconnected { .. } => "reconnected",
-            Self::ReboundToNewTenant { .. } => "rebound_to_new_tenant",
             Self::ReEnrolled { .. } => "re_enrolled",
         }
+    }
+}
+
+/// A successful enrollment: what it did, and which credential it left.
+///
+/// `credential_issued_at` names the credential this enrollment installed. A
+/// side effect the enrollment authorizes (the purchase-triggered activation)
+/// carries it, so work started on its behalf is refused if the link holds a
+/// different credential by the time that work is queued or runs — a
+/// disconnect and a new enrollment in between included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Enrollment {
+    pub kind: EnrollmentKind,
+    pub credential_issued_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Clears a flag when dropped, so every return path of the function holding
+/// it resets the flag.
+struct ClearOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for ClearOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -308,7 +345,7 @@ pub enum FirstLinkEnrollment {
     /// No credential was held; the code was redeemed and this instance now
     /// holds the resulting link. Carries the kind so callers can distinguish a
     /// genuinely fresh link from a targeted reconnect.
-    Established(EnrollmentKind),
+    Established(Enrollment),
     /// A credential was already held when the call started. The code was
     /// **not** sent to the backend; nothing changed anywhere.
     AlreadyLinked,
@@ -387,6 +424,12 @@ pub struct CloudLink {
     /// Set when the backend refuses our token. Distinct from mirror health:
     /// this one needs the operator, not time.
     credential_rejected: AtomicBool,
+    /// Set from the moment [`Self::revoke`] starts handing Cloud-primary
+    /// projects back to local storage until [`Self::disconnect`] forgets the
+    /// credential (or the revoke fails). The link is still linked in that
+    /// window, so this is what stops a project being switched *to* Cloud
+    /// after the fallback has already collected the ones it reverts.
+    disconnecting: AtomicBool,
     generation: AtomicU64,
     /// Every telemetry revocation advances this channel. Flushes subscribe
     /// before starting I/O so disabling export drops the active HTTP future.
@@ -646,6 +689,7 @@ impl CloudLink {
             state_path,
             agent_version,
             credential_rejected: AtomicBool::new(false),
+            disconnecting: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             telemetry_revocations,
             flush_lock: tokio::sync::Mutex::new(()),
@@ -1256,6 +1300,13 @@ impl CloudLink {
         self.linked.load(Ordering::Acquire)
     }
 
+    /// Whether a disconnect is under way: [`Self::revoke`] has started
+    /// reverting Cloud-primary projects and the credential has not been
+    /// forgotten yet. Nothing may be switched to Cloud-primary meanwhile.
+    pub fn is_disconnecting(&self) -> bool {
+        self.disconnecting.load(Ordering::Acquire)
+    }
+
     /// Build identifier reported in [`Hello`](temps_cloud_protocol::Hello) and
     /// `EnrollRequest`, so every peer of this link agrees on what "this
     /// instance" means for support and skew diagnostics.
@@ -1342,18 +1393,23 @@ impl CloudLink {
 
     /// Redeem an operator-pasted code and persist the resulting credential.
     ///
-    /// Returns [`EnrollmentKind`], which is not decoration: this method is
-    /// deliberately **not** first-time-only — overwriting `token`/`tenant_id` on
-    /// an instance that is already linked is how credential recovery works after
-    /// a `CredentialRejected` — so a caller with a side effect that belongs to
-    /// *establishing* a link has no other way to tell the two apart. See
-    /// [`EnrollmentKind`] for why guessing is not acceptable.
+    /// Returns an [`Enrollment`], whose kind is not decoration: this method is
+    /// deliberately **not** first-time-only — overwriting the token on an
+    /// instance that is already linked to the same organization is how
+    /// credential recovery works after a `CredentialRejected` — so a caller with
+    /// a side effect that belongs to *establishing* a link has no other way to
+    /// tell the two apart. See [`EnrollmentKind`] for why guessing is not
+    /// acceptable.
+    ///
+    /// A linked instance is never moved to another organization here:
+    /// [`CloudError::LinkedToDifferentOrganization`] asks the operator to
+    /// disconnect first, and the instance keeps its current link untouched.
     ///
     /// A caller that must *not* overwrite an existing link — an unattended
     /// first-boot enrollment — uses [`Self::enroll_if_unlinked`] instead.
-    pub async fn enroll(&self, code: &str) -> Result<EnrollmentKind, CloudError> {
+    pub async fn enroll(&self, code: &str) -> Result<Enrollment, CloudError> {
         match self.enroll_with_policy(code, false).await? {
-            FirstLinkEnrollment::Established(kind) => Ok(kind),
+            FirstLinkEnrollment::Established(enrollment) => Ok(enrollment),
             // Not reachable with `first_link_only = false`; a typed refusal is
             // still the right answer if that invariant ever breaks, because the
             // caller's next step is "try again", not "crash the server".
@@ -1459,14 +1515,31 @@ impl CloudLink {
         // Read *before* the overwrite below: after it, there is no record on
         // this instance that a different credential was ever held, and a caller
         // asking "did this call establish the link?" would have to guess.
-        let kind = EnrollmentKind::classify(
+        //
+        // An organization change is refused here, before anything is written:
+        // the credential, the spools, the outbox and every approval stay as
+        // they were. Cloud only names the code's organization in this
+        // response, so this is the earliest point it can be checked.
+        let kind = match EnrollmentKind::classify(
             current.is_linked(),
             current.tenant_id,
             res.tenant_id,
             instance_id,
             res.instance_id,
             res.reconnected,
-        );
+        ) {
+            Ok(kind) => kind,
+            Err(refusal) => {
+                tracing::warn!(
+                    linked_tenant_id = ?current.tenant_id,
+                    requested_tenant_id = %res.tenant_id,
+                    "Refused a Temps Cloud enrollment code for another organization while this \
+                     instance is linked; the current link is unchanged. Disconnect from Cloud \
+                     first, then enroll for the new organization with a new code."
+                );
+                return Err(refusal);
+            }
+        };
 
         let mut next = current.clone();
         next.instance_id = res.instance_id.unwrap_or(instance_id);
@@ -1479,8 +1552,10 @@ impl CloudLink {
         next.pending_submission = None;
         // Work approved before this moment (a bulk activation job, the resume
         // cursors it left) was approved for the previous credential and is
-        // refused under this one.
-        next.credential_issued_at = Some(chrono::Utc::now());
+        // refused under this one. Microsecond precision, so the value stored on
+        // a job row compares equal to the one held here.
+        let credential_issued_at = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 6);
+        next.credential_issued_at = Some(credential_issued_at);
         // Clone → save → swap: a failed disk write cannot leave a credential
         // alive only in memory.
         self.save_state(&next)
@@ -1497,7 +1572,10 @@ impl CloudLink {
         self.linked.store(true, Ordering::Release);
         self.credential_rejected.store(false, Ordering::SeqCst);
         *self.health.write().unwrap_or_else(|p| p.into_inner()) = MirrorHealth::Healthy;
-        Ok(FirstLinkEnrollment::Established(kind))
+        Ok(FirstLinkEnrollment::Established(Enrollment {
+            kind,
+            credential_issued_at,
+        }))
     }
 
     /// Revoke the active credential at its issuing backend.
@@ -1525,6 +1603,11 @@ impl CloudLink {
         // their projects' write mode has already been permanently rewritten, so
         // the count is both recorded (for callers that can surface it) and
         // logged at ERROR here, naming what changed and how to put it back.
+        // From here until the credential is forgotten, nothing may become
+        // Cloud-primary: the fallback below collects the projects it reverts
+        // once, and a project switched after that read would be left pointing
+        // at a link that is about to disappear.
+        self.disconnecting.store(true, Ordering::Release);
         let reverted = match self.telemetry_fallback() {
             Some(fallback) => {
                 let reverted = fallback
@@ -1539,6 +1622,13 @@ impl CloudLink {
 
         let outcome = self.revoke_credential().await;
         if let Err(error) = &outcome {
+            // The credential is still live and the disconnect will not happen,
+            // so the link accepts Cloud-primary projects again. A rejected
+            // credential is the exception: the caller treats it as already
+            // revoked and goes on to forget it, which clears the flag.
+            if !matches!(error, CloudError::CredentialRejected) {
+                self.disconnecting.store(false, Ordering::Release);
+            }
             if reverted > 0 {
                 tracing::error!(
                     projects = reverted,
@@ -1804,6 +1894,9 @@ impl CloudLink {
     /// Forget the credential. Keeps the instance identity so re-linking later
     /// reattaches to the same record.
     pub fn disconnect(&self) -> Result<(), crate::state::StateError> {
+        // Whatever happens below, the disconnect that `revoke` started is over:
+        // either the credential is forgotten, or the operator retries.
+        let _disconnect_finished = ClearOnDrop(&self.disconnecting);
         self.ensure_state_readable()?;
         self.linked.store(false, Ordering::Release);
         let mut guard = self.state.write().unwrap_or_else(|p| p.into_inner());
@@ -1853,6 +1946,9 @@ impl CloudLink {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
             .and_then(|state| state.credential_issued_at)
+            // The precision a database column keeps, so a value stored on a
+            // job row compares equal to this one.
+            .map(|issued_at| chrono::SubsecRound::trunc_subsecs(issued_at, 6))
     }
 
     /// Open an isolated submission scope (ADR-042 §2).
@@ -2079,26 +2175,35 @@ impl CloudLink {
         // A queryable row carries the project pseudonym it was projected
         // with, keyed by the credential current at enqueue. One that differs
         // from the pseudonym under the credential held now was queued for an
-        // earlier enrollment, so it belongs to another destination.
-        let mut previous_destination: Vec<i32> = Vec::new();
-        for row in &claimed {
+        // earlier credential, so it is not sent under this one. Only those
+        // rows are reported: a project's rows queued under the current
+        // credential are still this destination's to receive.
+        let mut current_refs: std::collections::HashMap<i32, String> =
+            std::collections::HashMap::new();
+        let mut stale_rows: Vec<usize> = Vec::new();
+        for (position, row) in claimed.iter().enumerate() {
             let Some(project_id) = row.project_id else {
                 return OutboxShipOutcome::NotLinked;
             };
-            let Ok(current_ref) =
-                self.pseudonymize_telemetry_id("project", &project_id.to_string())
-            else {
-                return OutboxShipOutcome::NotLinked;
+            let current_ref = match current_refs.entry(project_id) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let Ok(pseudonym) =
+                        self.pseudonymize_telemetry_id("project", &project_id.to_string())
+                    else {
+                        return OutboxShipOutcome::NotLinked;
+                    };
+                    entry.insert(pseudonym)
+                }
             };
-            if row.span.project_ref != current_ref && !previous_destination.contains(&project_id) {
-                previous_destination.push(project_id);
+            if row.span.project_ref != *current_ref {
+                stale_rows.push(position);
             }
         }
-        if !previous_destination.is_empty() {
-            previous_destination.sort_unstable();
+        if !stale_rows.is_empty() {
             return OutboxShipOutcome::DestinationChanged {
                 spans: count,
-                project_ids: previous_destination,
+                stale_rows,
             };
         }
 
@@ -2604,9 +2709,9 @@ impl SubmissionScope<'_> {
                 return Ok(FlushOutcome::NotLinked);
             };
             if scope.opened_for != generation {
-                // Re-enrolled (possibly for another tenant), reconfigured, or
-                // export cycled while this batch waited for the lock: what
-                // the caller projected belongs to the previous link.
+                // Disconnected, re-enrolled, reconfigured, or export cycled
+                // while this batch waited for the lock: what the caller
+                // projected belongs to the previous link.
                 let spans = scope.queued();
                 scope.clear();
                 return Ok(FlushOutcome::LinkChanged { spans });
@@ -2943,7 +3048,8 @@ mod enrollment_kind_tests {
     fn an_instance_with_no_credential_is_a_first_enrollment() {
         let tenant = Uuid::new_v4();
         let instance = Uuid::new_v4();
-        let kind = EnrollmentKind::classify(false, None, tenant, instance, None, false);
+        let kind = EnrollmentKind::classify(false, None, tenant, instance, None, false)
+            .expect("an unlinked instance may enroll for any organization");
 
         assert_eq!(kind, EnrollmentKind::First);
         assert!(kind.establishes_new_link());
@@ -2959,7 +3065,8 @@ mod enrollment_kind_tests {
         let tenant = Uuid::new_v4();
         let instance = Uuid::new_v4();
         let kind =
-            EnrollmentKind::classify(true, Some(tenant), tenant, instance, Some(instance), false);
+            EnrollmentKind::classify(true, Some(tenant), tenant, instance, Some(instance), false)
+                .expect("re-enrolling for the same organization is allowed");
 
         assert_eq!(kind, EnrollmentKind::ReEnrolled { tenant_id: tenant });
         assert!(!kind.establishes_new_link());
@@ -2967,44 +3074,55 @@ mod enrollment_kind_tests {
     }
 
     #[test]
-    fn binding_to_a_different_tenant_is_a_new_link_even_with_a_credential_on_disk() {
-        // Functionally a new customer. The stale credential on disk says
-        // nothing about them, so treating this as "already linked" would deny
-        // a genuinely new link the side effects it is entitled to.
-        let previous = Uuid::new_v4();
-        let next = Uuid::new_v4();
+    fn a_linked_instance_is_never_classified_onto_another_organization() {
+        // Switching organization is a disconnect followed by a first
+        // enrollment. A code for another organization on a linked instance is
+        // refused with both organizations named, never classified as a link.
+        let linked = Uuid::new_v4();
+        let requested = Uuid::new_v4();
         let instance = Uuid::new_v4();
-        let kind =
-            EnrollmentKind::classify(true, Some(previous), next, instance, Some(instance), false);
 
-        assert_eq!(
-            kind,
-            EnrollmentKind::ReboundToNewTenant {
-                previous_tenant_id: Some(previous)
+        let refusal = EnrollmentKind::classify(
+            true,
+            Some(linked),
+            requested,
+            instance,
+            Some(instance),
+            false,
+        )
+        .expect_err("another organization's code must be refused while linked");
+
+        match refusal {
+            CloudError::LinkedToDifferentOrganization {
+                linked_tenant_id,
+                requested_tenant_id,
+            } => {
+                assert_eq!(linked_tenant_id, Some(linked));
+                assert_eq!(requested_tenant_id, requested);
             }
-        );
-        assert!(kind.establishes_new_link());
-        assert_eq!(kind.as_str(), "rebound_to_new_tenant");
+            other => panic!("expected an organization refusal, got {other:?}"),
+        }
     }
 
     #[test]
-    fn a_token_with_no_recorded_tenant_cannot_be_shown_to_be_the_same_customer() {
-        // A half-written legacy state can carry a token and no tenant. There is
-        // no evidence it is the same tenant, and the failure directions are not
-        // symmetric: treating it as new costs one extra activation the operator
-        // can cancel, treating it as the same silently withholds one from a
-        // customer who just paid.
+    fn a_link_with_no_recorded_organization_must_disconnect_before_enrolling_again() {
+        // A half-written older state can carry a token and no organization.
+        // It cannot be shown to be the same organization, and disconnecting
+        // first is always possible, so it is refused rather than guessed.
         let tenant = Uuid::new_v4();
         let instance = Uuid::new_v4();
-        let kind = EnrollmentKind::classify(true, None, tenant, instance, None, false);
 
-        assert_eq!(
-            kind,
-            EnrollmentKind::ReboundToNewTenant {
-                previous_tenant_id: None
+        let refusal = EnrollmentKind::classify(true, None, tenant, instance, None, false)
+            .expect_err("an unrecorded organization cannot be shown to be the same one");
+
+        assert!(matches!(
+            refusal,
+            CloudError::LinkedToDifferentOrganization {
+                linked_tenant_id: None,
+                ..
             }
-        );
-        assert!(kind.establishes_new_link());
+        ));
+        assert!(refusal.to_string().contains("Disconnect from Cloud first"));
     }
 
     #[test]
@@ -3018,7 +3136,8 @@ mod enrollment_kind_tests {
             requested_instance_id,
             Some(historical_instance_id),
             true,
-        );
+        )
+        .expect("an unlinked instance may reconnect");
 
         assert_eq!(
             kind,
@@ -3040,7 +3159,8 @@ mod enrollment_kind_tests {
             instance_id,
             Some(instance_id),
             true,
-        );
+        )
+        .expect("an unlinked instance may reconnect");
 
         assert_eq!(kind, EnrollmentKind::Reconnected { instance_id });
         assert!(!kind.establishes_new_link());
@@ -3452,8 +3572,11 @@ mod first_link_enrollment_tests {
         reassignment_support: Arc<Mutex<Vec<bool>>>,
     }
 
+    /// A code ending in `-RENEWED` belongs to the same organization as the
+    /// code without it, as a fresh code for the same account does.
     fn tenant_for(code: &str) -> Uuid {
-        Uuid::new_v5(&Uuid::NAMESPACE_OID, code.as_bytes())
+        let organization = code.strip_suffix("-RENEWED").unwrap_or(code);
+        Uuid::new_v5(&Uuid::NAMESPACE_OID, organization.as_bytes())
     }
 
     async fn serve(stub: Stub) -> Option<String> {
@@ -3543,10 +3666,16 @@ mod first_link_enrollment_tests {
             .await
             .expect("enrollment must succeed against the stub");
 
-        assert_eq!(
-            outcome,
-            FirstLinkEnrollment::Established(EnrollmentKind::First)
-        );
+        match outcome {
+            FirstLinkEnrollment::Established(enrollment) => {
+                assert_eq!(enrollment.kind, EnrollmentKind::First);
+                assert_eq!(
+                    link.credential_issued_at(),
+                    Some(enrollment.credential_issued_at)
+                );
+            }
+            other => panic!("expected a first enrollment, got {other:?}"),
+        }
         assert!(link.is_linked());
         assert_eq!(link.tenant_id(), Some(tenant_for("FIRST-CODE")));
     }
@@ -3588,7 +3717,8 @@ mod first_link_enrollment_tests {
         let kind = link
             .enroll("reconnect-abcd-efgh")
             .await
-            .expect("targeted enrollment must succeed");
+            .expect("targeted enrollment must succeed")
+            .kind;
 
         assert_eq!(
             kind,
@@ -3624,7 +3754,7 @@ mod first_link_enrollment_tests {
         };
 
         link.enroll("first-code").await.expect("first enrollment");
-        link.enroll("recovery-code")
+        link.enroll("first-code-renewed")
             .await
             .expect("credential recovery enrollment");
 
@@ -3689,7 +3819,7 @@ mod first_link_enrollment_tests {
             .enroll("operator-code")
             .await
             .expect("operator enrollment must succeed while the other is parked");
-        assert_eq!(operator, EnrollmentKind::First);
+        assert_eq!(operator.kind, EnrollmentKind::First);
         assert_eq!(link.tenant_id(), Some(tenant_for("OPERATOR-CODE")));
 
         stub.release.notify_one();
@@ -3737,16 +3867,29 @@ mod consent_reprojection_tests {
         }
     }
 
+    const ORGANIZATION: Uuid = Uuid::from_u128(0x0a);
+    const OTHER_ORGANIZATION: Uuid = Uuid::from_u128(0x0b);
+
+    fn organization_of(code: &str) -> Uuid {
+        if code.to_ascii_lowercase().starts_with("other-org") {
+            OTHER_ORGANIZATION
+        } else {
+            ORGANIZATION
+        }
+    }
+
     async fn serve(stub: Stub) -> Option<String> {
         let app = Router::new()
             .route(
                 "/v1/enroll",
                 // A distinct credential per enrollment code, as Cloud issues
                 // one per enrollment: re-enrolling changes the pseudonym key.
+                // Every code belongs to one organization except those starting
+                // `other-org`, which belong to a second one.
                 post(
                     |Json(request): Json<temps_cloud_protocol::EnrollRequest>| async move {
                         Json(serde_json::json!({
-                            "tenant_id": Uuid::new_v4(),
+                            "tenant_id": organization_of(&request.enrollment_code),
                             "instance_token": format!("inst_{}", request.enrollment_code)
                         }))
                     },
@@ -3818,6 +3961,20 @@ mod consent_reprojection_tests {
         })
         .expect("enable telemetry export");
         Some((link, directory))
+    }
+
+    /// The link persisted in `directory`, loaded again with export enabled.
+    async fn linked_again(directory: &std::path::Path, _stub: &Stub) -> Arc<CloudLink> {
+        let link = Arc::new(CloudLink::load_for_loopback_development(
+            directory.to_path_buf(),
+            "consent-reprojection-test",
+        ));
+        link.set_feature_switches(crate::CloudFeatureSwitches {
+            telemetry: true,
+            ..Default::default()
+        })
+        .expect("enable telemetry export");
+        link
     }
 
     /// The projects' allowlists as the operator has them right now; a test
@@ -4435,15 +4592,15 @@ mod consent_reprojection_tests {
     }
 
     #[tokio::test]
-    async fn a_scoped_batch_waiting_while_the_link_is_re_enrolled_for_another_tenant_is_not_sent() {
-        // A backfill batch was projected for tenant A, then waited for the
-        // flush lock while the operator re-enrolled this instance for tenant B
-        // on the same backend. It must not leave under B's credential.
+    async fn a_scoped_batch_waiting_while_the_instance_moves_to_another_organization_is_not_sent() {
+        // A backfill batch was projected for organization A, then waited for
+        // the flush lock while the operator disconnected and enrolled this
+        // instance for organization B on the same backend — the only way an
+        // organization can change. It must not leave under B's credential.
         let stub = Stub::default();
         let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
             return;
         };
-        let tenant_before = link.tenant_id();
         let held = link.flush_lock.lock().await;
         let flushing = tokio::spawn({
             let link = link.clone();
@@ -4457,14 +4614,13 @@ mod consent_reprojection_tests {
         for _ in 0..50 {
             tokio::task::yield_now().await;
         }
-        link.enroll("another-tenant-code")
+        link.disconnect().expect("disconnect");
+        let enrollment = link
+            .enroll("other-org-code")
             .await
-            .expect("re-enroll for another tenant");
-        assert_ne!(
-            link.tenant_id(),
-            tenant_before,
-            "the stub issues a new tenant"
-        );
+            .expect("an unlinked instance enrolls for another organization");
+        assert_eq!(enrollment.kind, EnrollmentKind::First);
+        assert_eq!(link.tenant_id(), Some(OTHER_ORGANIZATION));
         drop(held);
 
         let (outcome, spooled) = flushing.await.expect("the flush task completes");
@@ -4485,9 +4641,9 @@ mod consent_reprojection_tests {
             return;
         };
         let scope = link.submission_scope().expect("open a scope");
-        link.enroll("another-tenant-code")
+        link.enroll("renewal-code")
             .await
-            .expect("re-enroll for another tenant");
+            .expect("renew the credential for the same organization");
         scope.record(vec![span("historical", &[("http.route", "/old")])]);
 
         assert_eq!(scope.flush().await, FlushOutcome::LinkChanged { spans: 1 });
@@ -4503,9 +4659,9 @@ mod consent_reprojection_tests {
         link.record_for_projects(checkout_span());
         assert_eq!(link.spooled(), 1);
 
-        link.enroll("another-tenant-code")
+        link.enroll("renewal-code")
             .await
-            .expect("re-enroll for another tenant");
+            .expect("renew the credential for the same organization");
 
         assert_eq!(link.spooled(), 0);
         assert_eq!(link.flush().await, FlushOutcome::Idle);
@@ -4513,10 +4669,11 @@ mod consent_reprojection_tests {
     }
 
     #[tokio::test]
-    async fn an_outbox_batch_queued_before_a_re_enrollment_is_never_sent_to_the_new_destination() {
-        // A tenant change is a disconnect for what is already queued: a row
-        // projected under the previous credential is not re-keyed to the new
-        // one. Nothing is offered, and the worker spills the projects named.
+    async fn an_outbox_batch_queued_before_a_credential_renewal_is_never_sent_under_the_new_one() {
+        // A row projected under the previous credential is not re-keyed to the
+        // renewed one. Nothing is offered, and exactly the stale rows are
+        // reported: a row of the same project queued under the credential held
+        // now is not among them.
         let stub = Stub::default();
         let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
             return;
@@ -4525,23 +4682,29 @@ mod consent_reprojection_tests {
             outbox_row(&link, 7, span("checkout", &[("http.route", "/checkout")])),
             outbox_row(&link, 9, span("billing", &[("http.route", "/billing")])),
         ];
-        link.enroll("another-tenant-code")
+        link.enroll("renewal-code")
             .await
-            .expect("re-enroll for another tenant");
+            .expect("renew the credential for the same organization");
         let consent = Allowlists::default();
         consent.set(7, &["http.route"]);
         consent.set(9, &["http.route"]);
         let offered = AtomicBool::new(false);
+        let mut mixed = queued_before;
+        mixed.push(outbox_row(
+            &link,
+            7,
+            span("checkout", &[("http.route", "/checkout")]),
+        ));
 
         let outcome = link
-            .ship_outbox_batch(Uuid::new_v4(), queued_before, &consent, &offered)
+            .ship_outbox_batch(Uuid::new_v4(), mixed, &consent, &offered)
             .await;
 
         assert_eq!(
             outcome,
             OutboxShipOutcome::DestinationChanged {
-                spans: 2,
-                project_ids: vec![7, 9],
+                spans: 3,
+                stale_rows: vec![0, 1],
             }
         );
         assert!(!offered.load(Ordering::Acquire), "nothing was offered");
@@ -4567,6 +4730,163 @@ mod consent_reprojection_tests {
     }
 
     #[tokio::test]
+    async fn an_enrollment_code_for_another_organization_is_refused_and_changes_nothing() {
+        // The linked organization keeps its credential, its pseudonyms, its
+        // buffered mirror spans, its queued outbox rows and every approval
+        // keyed to the credential's issue time. The operator is told to
+        // disconnect first, with both organizations named.
+        let stub = Stub::default();
+        let Some((link, directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        link.record_for_projects(checkout_span());
+        let queued = vec![outbox_row(
+            &link,
+            7,
+            span("checkout", &[("http.route", "/checkout")]),
+        )];
+        let pseudonym_before = link
+            .pseudonymize_telemetry_id("project", "7")
+            .expect("pseudonymise under the linked credential");
+        let issued_before = link.credential_issued_at();
+        let generation_before = link.mirror_generation();
+
+        let refusal = link
+            .enroll("other-org-code")
+            .await
+            .expect_err("a linked instance refuses another organization's code");
+
+        match &refusal {
+            CloudError::LinkedToDifferentOrganization {
+                linked_tenant_id,
+                requested_tenant_id,
+            } => {
+                assert_eq!(*linked_tenant_id, Some(ORGANIZATION));
+                assert_eq!(*requested_tenant_id, OTHER_ORGANIZATION);
+            }
+            other => panic!("expected an organization refusal, got {other:?}"),
+        }
+        assert!(refusal
+            .to_string()
+            .contains("Disconnect from Cloud first, then enroll for the new organization"));
+        assert!(link.is_linked());
+        assert_eq!(link.tenant_id(), Some(ORGANIZATION));
+        assert_eq!(link.credential_issued_at(), issued_before);
+        assert_eq!(link.mirror_generation(), generation_before);
+        assert_eq!(
+            link.pseudonymize_telemetry_id("project", "7")
+                .expect("pseudonymise under the kept credential"),
+            pseudonym_before
+        );
+        assert_eq!(link.spooled(), 1, "buffered mirror spans are kept");
+        drop(link);
+        let restored = CloudLink::load_for_loopback_development(
+            directory.path().to_path_buf(),
+            "consent-reprojection-test",
+        );
+        assert_eq!(
+            restored.tenant_id(),
+            Some(ORGANIZATION),
+            "nothing was persisted"
+        );
+        assert_eq!(restored.credential_issued_at(), issued_before);
+        drop(restored);
+
+        // The queued row still belongs to this destination and ships.
+        let link = linked_again(directory.path(), &stub).await;
+        let consent = Allowlists::default();
+        consent.set(7, &["http.route"]);
+        let offered = AtomicBool::new(false);
+        let outcome = link
+            .ship_outbox_batch(Uuid::new_v4(), queued, &consent, &offered)
+            .await;
+        assert!(
+            matches!(outcome, OutboxShipOutcome::Shipped { spans: 1, .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn re_enrolling_for_the_same_organization_still_renews_the_credential() {
+        let stub = Stub::default();
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        let pseudonym_before = link
+            .pseudonymize_telemetry_id("project", "7")
+            .expect("pseudonymise under the first credential");
+        let issued_before = link.credential_issued_at();
+
+        let enrollment = link
+            .enroll("renewal-code")
+            .await
+            .expect("re-enrolling for the same organization is allowed");
+
+        assert_eq!(
+            enrollment.kind,
+            EnrollmentKind::ReEnrolled {
+                tenant_id: ORGANIZATION
+            }
+        );
+        assert_eq!(
+            link.credential_issued_at(),
+            Some(enrollment.credential_issued_at)
+        );
+        assert_ne!(link.credential_issued_at(), issued_before);
+        assert_ne!(
+            link.pseudonymize_telemetry_id("project", "7")
+                .expect("pseudonymise under the renewed credential"),
+            pseudonym_before,
+            "the renewed credential keys a new pseudonym"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scope_opened_before_a_disconnect_sends_nothing_even_after_relinking_elsewhere() {
+        // The scope's spans were projected for the link it was opened under.
+        // A disconnect, a backend change made while unlinked, and an
+        // enrollment at that other backend must all leave it refusing them.
+        let stub = Stub::default();
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        let scope = link.submission_scope().expect("open a scope");
+        scope.record(vec![span("historical", &[("http.route", "/old")])]);
+
+        link.disconnect().expect("disconnect");
+        assert_ne!(
+            scope.flush().await,
+            FlushOutcome::Idle,
+            "an unlinked scope reports its batch unsent"
+        );
+        scope.record(vec![span("historical", &[("http.route", "/old")])]);
+
+        let other = Stub::default();
+        let Some(other_backend) = serve(other.clone()).await else {
+            return;
+        };
+        link.configure(
+            crate::BackendUrl::loopback_development(&other_backend)
+                .expect("other stub backend URL must be accepted"),
+        )
+        .expect("an unlinked instance may change backend");
+        link.enroll("other-org-code")
+            .await
+            .expect("enroll at the other backend");
+
+        let outcome = scope.flush().await;
+        assert!(
+            matches!(
+                outcome,
+                FlushOutcome::LinkChanged { .. } | FlushOutcome::NotLinked
+            ),
+            "{outcome:?}"
+        );
+        assert!(stub.accepted().is_empty());
+        assert!(other.accepted().is_empty());
+    }
+
+    #[tokio::test]
     async fn spans_projected_before_a_re_enrollment_and_recorded_after_it_are_not_offered() {
         // The ingest path projects, writes locally (with retries), and only
         // then records the mirror copy. It captures the generation before
@@ -4578,9 +4898,9 @@ mod consent_reprojection_tests {
         };
         let generation = link.mirror_generation();
         let projected = checkout_span();
-        link.enroll("another-tenant-code")
+        link.enroll("renewal-code")
             .await
-            .expect("re-enroll for another tenant");
+            .expect("renew the credential for the same organization");
 
         link.record_for_projects_from(generation, projected);
 
@@ -4618,9 +4938,9 @@ mod consent_reprojection_tests {
         });
         // Give the drain time to start and block on the receiver lock.
         std::thread::sleep(Duration::from_millis(50));
-        link.enroll("another-tenant-code")
+        link.enroll("renewal-code")
             .await
-            .expect("re-enroll for another tenant");
+            .expect("renew the credential for the same organization");
         drop(receiver);
         draining.join().expect("the drain thread must not panic");
 

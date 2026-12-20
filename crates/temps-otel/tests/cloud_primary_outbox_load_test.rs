@@ -72,6 +72,10 @@ impl temps_cloud_client::outbox_worker::OutboxSpill for NoSpill {
     async fn spill_projects(&self, _project_ids: &[i32]) -> usize {
         0
     }
+
+    async fn spill_rows(&self, _row_ids: &[i64]) -> usize {
+        0
+    }
 }
 
 #[async_trait::async_trait]

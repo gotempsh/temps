@@ -102,6 +102,15 @@ impl From<TelemetryWriteModeError> for Problem {
                     .value("blocked_by", "credential")
                     .build()
             }
+            TelemetryWriteModeError::CredentialChanged { setup_path, .. } => {
+                ErrorBuilder::new(axum::http::StatusCode::CONFLICT)
+                    .title("Approved For A Previous Temps Cloud Link")
+                    .detail(error.to_string())
+                    .value("configured", true)
+                    .value("setup_path", setup_path)
+                    .value("blocked_by", "credential_changed")
+                    .build()
+            }
 
             TelemetryWriteModeError::FidelityDowngradeBlockedByWriteMode {
                 ref project_slug,
@@ -1075,6 +1084,10 @@ mod tests {
                 setup_path: CLOUD_SETUP_PATH,
             },
             TelemetryWriteModeError::CredentialRejected {
+                project_id: 7,
+                setup_path: CLOUD_SETUP_PATH,
+            },
+            TelemetryWriteModeError::CredentialChanged {
                 project_id: 7,
                 setup_path: CLOUD_SETUP_PATH,
             },

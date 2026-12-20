@@ -66,8 +66,10 @@ pub const PLAN_TOKEN_TTL_SECONDS: i64 = 15 * 60;
 /// Wire format marker. Bumped if the payload encoding ever changes, so an old
 /// token is rejected with "re-estimate" rather than misparsed.
 /// `v2` added each project's resume point. A `v1` token names none, so it
-/// cannot prove which range its estimate counted and is refused.
-const PLAN_TOKEN_VERSION: &str = "v2";
+/// cannot prove which range its estimate counted and is refused. `v3` added
+/// the Temps Cloud credential the estimate was made under; a `v2` token cannot
+/// show which link it approved, so it is refused too.
+const PLAN_TOKEN_VERSION: &str = "v3";
 
 /// Ceiling on how many projects one plan may name.
 ///
@@ -144,6 +146,8 @@ pub struct MintedPlan {
     /// an invoice dispute can be tied back to the estimate that authorized it.
     pub plan_hash: String,
     pub expires_at: DBDateTime,
+    /// Identity of this one token (see [`VerifiedPlan::token_digest`]).
+    pub token_digest: String,
 }
 
 /// A plan recovered from a token whose signature and expiry both checked out.
@@ -151,6 +155,15 @@ pub struct MintedPlan {
 pub struct VerifiedPlan {
     pub plan_hash: String,
     pub expires_at: DBDateTime,
+    /// Identity of this one token: a digest of everything it signs, including
+    /// its expiry, so two estimates of the same projects are different tokens
+    /// while a retry of one token is the same. Stored on the job it creates,
+    /// so a token creates at most one job.
+    pub token_digest: String,
+    /// Issue time of the Temps Cloud credential the estimate was made under;
+    /// `None` for a link that never recorded one. The job is approved for
+    /// that credential only.
+    pub approved_credential_issued_at: Option<DBDateTime>,
     /// Exactly the projects, windows and estimates that were quoted, in
     /// ascending project id.
     pub projects: Vec<BulkJobProjectPlan>,
@@ -184,6 +197,7 @@ pub fn mint_plan_token(
     key: &[u8; 32],
     projects: &[BulkJobProjectPlan],
     now: DBDateTime,
+    approved_credential_issued_at: Option<DBDateTime>,
 ) -> Result<MintedPlan, PlanTokenError> {
     if projects.is_empty() {
         return Err(PlanTokenError::NoProjects);
@@ -196,13 +210,14 @@ pub fn mint_plan_token(
     }
 
     let expires_at = now + chrono::Duration::seconds(PLAN_TOKEN_TTL_SECONDS);
-    let payload = encode_payload(expires_at, projects);
+    let payload = encode_payload(expires_at, approved_credential_issued_at, projects);
     let signature = sign(key, payload.as_bytes()).ok_or(PlanTokenError::SigningFailed)?;
 
     Ok(MintedPlan {
         token: format!("{}.{signature}", BASE64URL.encode(payload.as_bytes())),
         plan_hash: plan_hash(projects),
         expires_at,
+        token_digest: token_digest(payload.as_bytes()),
     })
 }
 
@@ -240,25 +255,44 @@ pub fn verify_plan_token(
     let payload = String::from_utf8(payload).map_err(|error| PlanTokenError::Malformed {
         reason: format!("its plan section is not valid UTF-8: {error}"),
     })?;
-    let (expires_at, projects) = decode_payload(&payload)?;
+    let decoded = decode_payload(&payload)?;
 
-    if now > expires_at {
+    if now > decoded.expires_at {
         return Err(PlanTokenError::Expired {
-            expired_at: expires_at.to_rfc3339(),
+            expired_at: decoded.expires_at.to_rfc3339(),
             ttl_seconds: PLAN_TOKEN_TTL_SECONDS,
         });
     }
 
     Ok(VerifiedPlan {
-        plan_hash: plan_hash(&projects),
-        expires_at,
-        projects,
+        plan_hash: plan_hash(&decoded.projects),
+        expires_at: decoded.expires_at,
+        token_digest: token_digest(payload.as_bytes()),
+        approved_credential_issued_at: decoded.approved_credential_issued_at,
+        projects: decoded.projects,
     })
+}
+
+/// SHA-256 over the signed payload, hex-encoded: the same token always has
+/// the same digest, and any two minted tokens differ (each has its own
+/// expiry).
+fn token_digest(payload: &[u8]) -> String {
+    hex::encode(Sha256::digest(payload))
+}
+
+struct DecodedPayload {
+    expires_at: DBDateTime,
+    approved_credential_issued_at: Option<DBDateTime>,
+    projects: Vec<BulkJobProjectPlan>,
 }
 
 // ── Encoding ───────────────────────────────────────────────────────────────
 
-/// `v2|<expires_ms>|<pid>:<from_ms>:<to_ms>:<spans>:<bytes>:<resume>;…`
+/// `v3|<expires_ms>|<credential_us>|<pid>:<from_ms>:<to_ms>:<spans>:<bytes>:<resume>;…`
+///
+/// `<credential_us>` is the issue time of the Temps Cloud credential the
+/// estimate was made under, in microseconds, or empty when the link recorded
+/// none.
 ///
 /// `<resume>` is empty for an estimate that starts at the window's start, and
 /// otherwise `<start_us>/<row_id>/<hex(span_id)>`, each segment empty when that
@@ -268,7 +302,11 @@ pub fn verify_plan_token(
 /// signed and the bytes that are parsed must be identical, and a serializer
 /// whose field order or number formatting can change between versions makes
 /// that a property of the serializer rather than of this file.
-fn encode_payload(expires_at: DBDateTime, projects: &[BulkJobProjectPlan]) -> String {
+fn encode_payload(
+    expires_at: DBDateTime,
+    approved_credential_issued_at: Option<DBDateTime>,
+    projects: &[BulkJobProjectPlan],
+) -> String {
     let entries: Vec<String> = sorted(projects)
         .into_iter()
         .map(|plan| {
@@ -284,14 +322,17 @@ fn encode_payload(expires_at: DBDateTime, projects: &[BulkJobProjectPlan]) -> St
         })
         .collect();
     format!(
-        "{PLAN_TOKEN_VERSION}|{}|{}",
+        "{PLAN_TOKEN_VERSION}|{}|{}|{}",
         expires_at.timestamp_millis(),
+        approved_credential_issued_at
+            .map(|at| at.timestamp_micros().to_string())
+            .unwrap_or_default(),
         entries.join(";")
     )
 }
 
-fn decode_payload(payload: &str) -> Result<(DBDateTime, Vec<BulkJobProjectPlan>), PlanTokenError> {
-    let mut parts = payload.splitn(3, '|');
+fn decode_payload(payload: &str) -> Result<DecodedPayload, PlanTokenError> {
+    let mut parts = payload.splitn(4, '|');
     let version = parts.next().unwrap_or_default();
     if version != PLAN_TOKEN_VERSION {
         return Err(PlanTokenError::UnsupportedVersion {
@@ -314,6 +355,26 @@ fn decode_payload(payload: &str) -> Result<(DBDateTime, Vec<BulkJobProjectPlan>)
         }
     })?;
 
+    let approved_credential_issued_at = match parts.next() {
+        None => {
+            return Err(PlanTokenError::Malformed {
+                reason: "it names no Temps Cloud credential".to_string(),
+            })
+        }
+        Some("") => None,
+        Some(micros) => Some(
+            micros
+                .parse::<i64>()
+                .ok()
+                .and_then(chrono::DateTime::from_timestamp_micros)
+                .ok_or_else(|| PlanTokenError::Malformed {
+                    reason: format!(
+                        "its Temps Cloud credential time {micros} is not a microsecond timestamp"
+                    ),
+                })?,
+        ),
+    };
+
     let body = parts.next().unwrap_or_default();
     if body.is_empty() {
         return Err(PlanTokenError::NoProjects);
@@ -331,7 +392,11 @@ fn decode_payload(payload: &str) -> Result<(DBDateTime, Vec<BulkJobProjectPlan>)
     for entry in entries {
         projects.push(decode_project(entry)?);
     }
-    Ok((expires_at, projects))
+    Ok(DecodedPayload {
+        expires_at,
+        approved_credential_issued_at,
+        projects,
+    })
 }
 
 fn decode_project(entry: &str) -> Result<BulkJobProjectPlan, PlanTokenError> {
@@ -501,7 +566,7 @@ mod tests {
         let now = at("2026-09-01T12:00:00Z");
         let projects = vec![plan(4), plan(9), plan(1)];
 
-        let minted = mint_plan_token(&KEY, &projects, now).expect("mint");
+        let minted = mint_plan_token(&KEY, &projects, now, None).expect("mint");
         let verified = verify_plan_token(&KEY, &minted.token, now).expect("verify");
 
         assert_eq!(verified.plan_hash, minted.plan_hash);
@@ -537,19 +602,20 @@ mod tests {
         };
         let projects = vec![plan(1), timescale.clone(), clickhouse.clone()];
 
-        let minted = mint_plan_token(&KEY, &projects, now).expect("mint");
+        let minted = mint_plan_token(&KEY, &projects, now, None).expect("mint");
         let verified = verify_plan_token(&KEY, &minted.token, now).expect("verify");
 
         assert_eq!(verified.projects, vec![plan(1), timescale, clickhouse]);
     }
 
     #[test]
-    fn a_v1_token_which_names_no_resume_point_is_refused() {
-        // A v1 plan cannot say which range its estimate counted, so it could
-        // be enqueued after another run moved the starting point.
+    fn a_v2_token_which_names_no_credential_is_refused() {
+        // A v2 plan cannot say which Temps Cloud credential approved it, so a
+        // disconnect and re-link between the estimate and the submit could
+        // reuse that approval for a link it was never shown.
         let now = at("2026-09-01T12:00:00Z");
         let payload = format!(
-            "v1|{}|1:{}:{}:10:20",
+            "v2|{}|1:{}:{}:10:20:",
             (now + chrono::Duration::minutes(5)).timestamp_millis(),
             at("2026-08-01T00:00:00Z").timestamp_millis(),
             at("2026-09-01T00:00:00Z").timestamp_millis(),
@@ -559,8 +625,51 @@ mod tests {
 
         assert!(matches!(
             verify_plan_token(&KEY, &token, now),
-            Err(PlanTokenError::UnsupportedVersion { version }) if version == "v1"
+            Err(PlanTokenError::UnsupportedVersion { version }) if version == "v2"
         ));
+    }
+
+    #[test]
+    fn the_credential_that_approved_a_plan_is_signed_into_it() {
+        let now = at("2026-09-01T12:00:00Z");
+        let issued = at("2026-08-30T09:10:11.123456Z");
+
+        let minted = mint_plan_token(&KEY, &[plan(1)], now, Some(issued)).expect("mint");
+        let verified = verify_plan_token(&KEY, &minted.token, now).expect("verify");
+        assert_eq!(verified.approved_credential_issued_at, Some(issued));
+        assert_eq!(verified.token_digest, minted.token_digest);
+
+        // Swapping the credential inside the token breaks the signature, so a
+        // client cannot carry an approval over to a newer link.
+        let (encoded, signature) = minted.token.rsplit_once('.').expect("well-formed token");
+        let decoded = String::from_utf8(BASE64URL.decode(encoded.as_bytes()).expect("base64"))
+            .expect("utf-8");
+        let swapped = decoded.replacen(
+            &issued.timestamp_micros().to_string(),
+            &(issued.timestamp_micros() + 1).to_string(),
+            1,
+        );
+        assert_ne!(swapped, decoded);
+        let forged = format!("{}.{signature}", BASE64URL.encode(swapped.as_bytes()));
+        assert!(matches!(
+            verify_plan_token(&KEY, &forged, now),
+            Err(PlanTokenError::SignatureMismatch)
+        ));
+    }
+
+    #[test]
+    fn a_retried_token_has_the_same_digest_and_a_fresh_estimate_a_new_one() {
+        // The digest is what makes a submit idempotent: the same token sent
+        // twice names the same job, and a new estimate is a new approval.
+        let now = at("2026-09-01T12:00:00Z");
+        let first = mint_plan_token(&KEY, &[plan(1)], now, None).expect("mint");
+        let again = verify_plan_token(&KEY, &first.token, now).expect("verify");
+        assert_eq!(again.token_digest, first.token_digest);
+
+        let later = mint_plan_token(&KEY, &[plan(1)], now + chrono::Duration::seconds(1), None)
+            .expect("mint");
+        assert_eq!(later.plan_hash, first.plan_hash, "same plan");
+        assert_ne!(later.token_digest, first.token_digest, "different approval");
     }
 
     #[test]
@@ -600,7 +709,7 @@ mod tests {
     #[test]
     fn a_token_signed_with_another_key_is_refused_and_says_to_re_estimate() {
         let now = at("2026-09-01T12:00:00Z");
-        let minted = mint_plan_token(&OTHER_KEY, &[plan(1)], now).expect("mint");
+        let minted = mint_plan_token(&OTHER_KEY, &[plan(1)], now, None).expect("mint");
 
         let error = verify_plan_token(&KEY, &minted.token, now).expect_err("must refuse");
         assert!(matches!(error, PlanTokenError::SignatureMismatch));
@@ -617,7 +726,7 @@ mod tests {
         // Without this, "you confirmed this bill" would be a claim about the
         // client rather than about the server.
         let now = at("2026-09-01T12:00:00Z");
-        let minted = mint_plan_token(&KEY, &[plan(1)], now).expect("mint");
+        let minted = mint_plan_token(&KEY, &[plan(1)], now, None).expect("mint");
         let (encoded, signature) = minted.token.rsplit_once('.').expect("well-formed token");
 
         let decoded = String::from_utf8(BASE64URL.decode(encoded.as_bytes()).expect("base64"))
@@ -635,7 +744,7 @@ mod tests {
     #[test]
     fn an_expired_token_is_refused_with_the_moment_it_expired() {
         let issued = at("2026-09-01T12:00:00Z");
-        let minted = mint_plan_token(&KEY, &[plan(1)], issued).expect("mint");
+        let minted = mint_plan_token(&KEY, &[plan(1)], issued, None).expect("mint");
 
         let just_inside = issued + chrono::Duration::seconds(PLAN_TOKEN_TTL_SECONDS);
         assert!(verify_plan_token(&KEY, &minted.token, just_inside).is_ok());
@@ -670,7 +779,7 @@ mod tests {
     fn an_empty_plan_is_refused_at_mint_time() {
         let now = at("2026-09-01T12:00:00Z");
         assert!(matches!(
-            mint_plan_token(&KEY, &[], now),
+            mint_plan_token(&KEY, &[], now, None),
             Err(PlanTokenError::NoProjects)
         ));
     }
@@ -682,7 +791,7 @@ mod tests {
             (1..=(MAX_PLAN_PROJECTS as i32 + 1)).map(plan).collect();
 
         assert!(matches!(
-            mint_plan_token(&KEY, &projects, now),
+            mint_plan_token(&KEY, &projects, now, None),
             Err(PlanTokenError::TooManyProjects {
                 max: MAX_PLAN_PROJECTS,
                 ..

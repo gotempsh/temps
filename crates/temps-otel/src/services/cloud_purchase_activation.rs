@@ -149,6 +149,26 @@ impl PurchaseActivationTrigger {
         None
     }
 
+    /// `Some` when the link no longer holds the credential a purchase was
+    /// authorized for: it is disconnecting, or it was renewed since.
+    fn credential_moved_on(
+        &self,
+        authorized_credential_issued_at: chrono::DateTime<chrono::Utc>,
+    ) -> Option<TelemetryActivationSkipped> {
+        let authorized = chrono::SubsecRound::trunc_subsecs(authorized_credential_issued_at, 6);
+        if !self.link.is_disconnecting() && self.link.credential_issued_at() == Some(authorized) {
+            return None;
+        }
+        Some(TelemetryActivationSkipped::NotConfigured {
+            reason: "The Temps Cloud link this purchase was made on changed before the \
+                     activation was queued (it was disconnected or its credential was renewed), \
+                     so nothing was activated automatically. Start the activation from the \
+                     Cloud telemetry status card for the current link."
+                .to_string(),
+            setup_path: Some(CLOUD_SETUP_PATH.to_string()),
+        })
+    }
+
     /// Estimate one project, or fall back to an unestimated plan entry.
     ///
     /// An estimate is bookkeeping about a transfer, never part of one, and on
@@ -222,8 +242,16 @@ impl PurchaseActivationTrigger {
 impl CloudTelemetryActivationTrigger for PurchaseActivationTrigger {
     async fn start_purchase_activation(
         &self,
+        authorized_credential_issued_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<TelemetryActivationOutcome, Box<dyn std::error::Error + Send + Sync>> {
         if let Some(skipped) = self.link_readiness() {
+            return Ok(TelemetryActivationOutcome::Skipped(skipped));
+        }
+        // The purchase authorized an activation for the link it was made on.
+        // If that link was disconnected or renewed since (before planning
+        // started), the approval belongs to a link this instance no longer
+        // holds, so nothing is queued.
+        if let Some(skipped) = self.credential_moved_on(authorized_credential_issued_at) {
             return Ok(TelemetryActivationOutcome::Skipped(skipped));
         }
 
@@ -331,6 +359,14 @@ impl CloudTelemetryActivationTrigger for PurchaseActivationTrigger {
                 // confirm happened.
                 plan_hash: None,
                 projects: projects.clone(),
+                // No confirmed estimate, so no plan token to be idempotent on;
+                // the active-job check is what refuses a second purchase run.
+                plan_token_digest: None,
+                // Enqueue refuses if the link moved on while this was planning.
+                approved_credential_issued_at: Some(chrono::SubsecRound::trunc_subsecs(
+                    authorized_credential_issued_at,
+                    6,
+                )),
             })
             .await
         {
@@ -341,6 +377,16 @@ impl CloudTelemetryActivationTrigger for PurchaseActivationTrigger {
                 return Ok(TelemetryActivationOutcome::Skipped(
                     TelemetryActivationSkipped::AlreadyActive {
                         batch_id: job_id.to_string(),
+                    },
+                ))
+            }
+            // The link was disconnected or renewed while the projects were
+            // being estimated: the purchase's approval does not carry over.
+            Err(error @ CloudBulkActivationError::CredentialChanged { .. }) => {
+                return Ok(TelemetryActivationOutcome::Skipped(
+                    TelemetryActivationSkipped::NotConfigured {
+                        reason: error.to_string(),
+                        setup_path: Some(CLOUD_SETUP_PATH.to_string()),
                     },
                 ))
             }
@@ -400,7 +446,7 @@ mod tests {
         let (_directory, trigger) = unlinked_trigger();
 
         let outcome = trigger
-            .start_purchase_activation()
+            .start_purchase_activation(chrono::Utc::now())
             .await
             .expect("an unlinked instance is not an error");
 
@@ -446,7 +492,7 @@ mod tests {
         );
 
         let outcome = trigger
-            .start_purchase_activation()
+            .start_purchase_activation(chrono::Utc::now())
             .await
             .expect("withheld consent is not an error");
 

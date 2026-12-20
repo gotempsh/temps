@@ -146,6 +146,17 @@ pub enum TelemetryWriteModeError {
     },
 
     #[error(
+        "Project {project_id} was not switched to Cloud-primary telemetry writes: the switch \
+         was approved for a Temps Cloud credential this instance no longer holds (it was \
+         disconnected, or enrolled again, after the approval). Nothing was changed. Start the \
+         activation again from {setup_path} so it is approved for the current link."
+    )]
+    CredentialChanged {
+        project_id: i32,
+        setup_path: &'static str,
+    },
+
+    #[error(
         "Project {project_id} cannot lower its Cloud telemetry fidelity to `{requested}` while \
          its telemetry write mode is `cloud`: its spans are not stored on this instance, and \
          `metered` spans cannot be read back, so the project's traces would exist nowhere. Set \
@@ -210,6 +221,51 @@ impl CloudLinkSnapshot {
     pub fn can_accept_spans(&self) -> bool {
         self.linked && self.telemetry_enabled && !self.credential_rejected
     }
+}
+
+/// The Cloud link as it is at this instant, read under the write-mode
+/// barrier when a project is switched to Cloud-primary.
+///
+/// A caller's [`CloudLinkSnapshot`] is taken before the switch and can be
+/// stale by the time the row is written: a disconnect may have started
+/// reverting projects in between. Re-reading the link while holding the
+/// barrier that [`TelemetryWriteModeService::revert_all_to_local`] takes
+/// exclusively closes that window.
+pub trait LiveCloudLink: Send + Sync {
+    /// The gate inputs now. `linked` is false while a disconnect is under way.
+    fn snapshot(&self) -> CloudLinkSnapshot;
+    /// Issue time of the credential the link holds now, at the precision a
+    /// job row keeps.
+    fn credential_issued_at(&self) -> Option<DBDateTime>;
+}
+
+impl LiveCloudLink for temps_cloud_client::CloudLink {
+    fn snapshot(&self) -> CloudLinkSnapshot {
+        CloudLinkSnapshot {
+            linked: self.is_linked() && !self.is_disconnecting(),
+            telemetry_enabled: self.telemetry_enabled(),
+            credential_rejected: matches!(
+                self.status(),
+                temps_cloud_client::LinkStatus::CredentialRejected { .. }
+            ),
+        }
+    }
+
+    fn credential_issued_at(&self) -> Option<DBDateTime> {
+        temps_cloud_client::CloudLink::credential_issued_at(self)
+    }
+}
+
+/// Which Temps Cloud credential a switch to Cloud-primary was approved for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredentialPin {
+    /// An operator's own request: the live link is checked, whatever its
+    /// credential.
+    Current,
+    /// Work approved earlier (a bulk activation job): the live link must
+    /// still hold the credential issued at this time (`None` for a link that
+    /// never recorded one).
+    IssuedAt(Option<DBDateTime>),
 }
 
 /// A project's Cloud telemetry settings as the API renders them.
@@ -332,6 +388,17 @@ pub struct TelemetryWriteModeService {
     /// lowers before the first one's writes. Settings writes are rare operator
     /// actions; the map holds one small entry per project ever changed.
     settings_locks: Mutex<HashMap<i32, Arc<tokio::sync::Mutex<()>>>>,
+    /// The link a switch to Cloud-primary is re-checked against while the
+    /// barrier below is held. `None` on an instance without a Cloud link and
+    /// in unit tests, where the caller's snapshot is the only input.
+    live_link: Option<Arc<dyn LiveCloudLink>>,
+    /// Shared by every switch to Cloud-primary, exclusive for
+    /// [`Self::revert_all_to_local`]. The revert's `SELECT ... FOR UPDATE`
+    /// cannot see a project another transaction is switching to `cloud` but
+    /// has not committed, so without this a switch racing a disconnect could
+    /// commit after the revert and leave the project Cloud-primary on an
+    /// unlinked instance.
+    cloud_primary_barrier: tokio::sync::RwLock<()>,
 }
 
 /// One settings request for [`TelemetryWriteModeService::update_settings`];
@@ -535,6 +602,28 @@ impl TelemetryWriteModeService {
                 .or_default()
                 .push(interval);
         }
+        // Spill ranges matter only where Cloud serves some of the window.
+        let with_cloud: Vec<i32> = grouped
+            .iter()
+            .filter(|(_, intervals)| {
+                crate::services::telemetry_spill_windows::any_cloud_interval(intervals)
+            })
+            .map(|(project_id, _)| *project_id)
+            .collect();
+        let spills = crate::services::telemetry_spill_windows::spill_windows_overlapping(
+            self.db.as_ref(),
+            &with_cloud,
+            bindable_instant(from),
+            bindable_instant(to),
+        )
+        .await?;
+        for (project_id, ranges) in &spills {
+            if let Some(intervals) = grouped.get_mut(project_id) {
+                *intervals = crate::services::telemetry_spill_windows::overlay_spill_windows(
+                    intervals, ranges,
+                );
+            }
+        }
         let mut scopes = Vec::new();
         let mut names = std::collections::BTreeMap::new();
         for p in projects {
@@ -562,7 +651,16 @@ impl TelemetryWriteModeService {
             suspension: AtomicU8::new(CloudWriteSuspension::None as u8),
             suspension_detail: Mutex::new(None),
             settings_locks: Mutex::new(HashMap::new()),
+            live_link: None,
+            cloud_primary_barrier: tokio::sync::RwLock::new(()),
         }
+    }
+
+    /// Re-check every switch to Cloud-primary against `link` as it is when
+    /// the row is written, not only against the caller's earlier snapshot.
+    pub fn with_live_link(mut self, link: Arc<dyn LiveCloudLink>) -> Self {
+        self.live_link = Some(link);
+        self
     }
 
     /// Wait for, and hold, the right to change `project_id`'s telemetry
@@ -756,7 +854,7 @@ impl TelemetryWriteModeService {
                 .await?;
         }
         if let Some(write_mode) = update.write_mode {
-            self.set_write_mode_locked(project_id, write_mode, link)
+            self.set_write_mode_locked(project_id, write_mode, link, CredentialPin::Current)
                 .await?;
         }
         if let Some(analytics_write_mode) = update.analytics_write_mode {
@@ -779,8 +877,57 @@ impl TelemetryWriteModeService {
         link: CloudLinkSnapshot,
     ) -> Result<ProjectTelemetryWriteSettings, TelemetryWriteModeError> {
         let _settings = self.lock_settings(project_id).await;
-        self.set_write_mode_locked(project_id, requested, link)
+        self.set_write_mode_locked(project_id, requested, link, CredentialPin::Current)
             .await
+    }
+
+    /// [`Self::set_write_mode`] for work approved for one Temps Cloud
+    /// credential (a bulk activation job): switching to Cloud-primary is
+    /// refused with [`TelemetryWriteModeError::CredentialChanged`] unless the
+    /// live link still holds the credential issued at
+    /// `approved_credential_issued_at`, checked while the write-mode barrier
+    /// is held.
+    pub async fn set_write_mode_for_credential(
+        &self,
+        project_id: i32,
+        requested: CloudTelemetryWriteMode,
+        link: CloudLinkSnapshot,
+        approved_credential_issued_at: Option<DBDateTime>,
+    ) -> Result<ProjectTelemetryWriteSettings, TelemetryWriteModeError> {
+        let _settings = self.lock_settings(project_id).await;
+        self.set_write_mode_locked(
+            project_id,
+            requested,
+            link,
+            CredentialPin::IssuedAt(approved_credential_issued_at),
+        )
+        .await
+    }
+
+    /// Refuse a switch to Cloud-primary the live link can no longer take.
+    ///
+    /// Called with the write-mode barrier held, so a disconnect cannot start
+    /// reverting projects between this check and the write that follows.
+    fn check_live_link(
+        &self,
+        project_id: i32,
+        project_slug: &str,
+        fidelity: CloudTelemetryFidelity,
+        pin: CredentialPin,
+    ) -> Result<(), TelemetryWriteModeError> {
+        let Some(live) = self.live_link.as_ref() else {
+            return Ok(());
+        };
+        cloud_primary_gate(project_id, project_slug, fidelity, true, live.snapshot())?;
+        if let CredentialPin::IssuedAt(approved) = pin {
+            if live.credential_issued_at() != approved {
+                return Err(TelemetryWriteModeError::CredentialChanged {
+                    project_id,
+                    setup_path: CLOUD_SETUP_PATH,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// [`Self::set_write_mode`] for a caller already holding the project's settings
@@ -790,6 +937,7 @@ impl TelemetryWriteModeService {
         project_id: i32,
         requested: CloudTelemetryWriteMode,
         link: CloudLinkSnapshot,
+        pin: CredentialPin,
     ) -> Result<ProjectTelemetryWriteSettings, TelemetryWriteModeError> {
         let row = self.project_row(project_id).await?;
 
@@ -800,6 +948,17 @@ impl TelemetryWriteModeService {
             requested.is_cloud_primary(),
             link,
         )?;
+
+        // Held across the re-check and the write of a switch to Cloud-primary;
+        // a disconnect's revert waits for it, and any switch after the revert
+        // started sees the link as unlinked.
+        let _barrier = if requested.is_cloud_primary() {
+            let guard = self.cloud_primary_barrier.read().await;
+            self.check_live_link(project_id, &row.slug, row.cloud_telemetry_fidelity, pin)?;
+            Some(guard)
+        } else {
+            None
+        };
 
         if row.cloud_telemetry_write_mode != requested {
             self.persist_mode_and_interval(
@@ -1032,6 +1191,10 @@ impl TelemetryWriteModeService {
         &self,
         reason: TelemetryWriteIntervalReason,
     ) -> Result<Vec<i32>, TelemetryWriteModeError> {
+        // Exclusive: waits for every switch to Cloud-primary already past its
+        // live-link check to commit, so the read below sees it, and any later
+        // switch re-checks a link that is already disconnecting.
+        let _barrier = self.cloud_primary_barrier.write().await;
         let txn = self
             .db
             .begin()
@@ -1292,7 +1455,24 @@ impl TelemetryWriteModeService {
         to: DBDateTime,
     ) -> Result<WindowResolution, TelemetryWriteModeError> {
         let intervals = self.intervals_covering(project_id, from, to).await?;
-        Ok(resolve_window(&intervals, from, to))
+        if !crate::services::telemetry_spill_windows::any_cloud_interval(&intervals) {
+            return Ok(resolve_window(&intervals, from, to));
+        }
+        // Spans written back from the outbox live locally inside Cloud time;
+        // their ranges are served by the local store.
+        let spills = crate::services::telemetry_spill_windows::spill_windows_overlapping(
+            self.db.as_ref(),
+            &[project_id],
+            bindable_instant(from),
+            bindable_instant(to),
+        )
+        .await
+        .map_err(|source| TelemetryWriteModeError::Read { project_id, source })?;
+        let overlaid = crate::services::telemetry_spill_windows::overlay_spill_windows(
+            &intervals,
+            spills.get(&project_id).map(Vec::as_slice).unwrap_or(&[]),
+        );
+        Ok(resolve_window(&overlaid, from, to))
     }
 
     /// Which store answers an analytics (metric/event) query for `from..to`.
@@ -1397,6 +1577,32 @@ impl TelemetryWriteModeService {
         .await
         .map_err(|source| TelemetryWriteModeError::Ledger { source })?
         .and_then(|row| row.latest);
+
+        // Spans written back from the outbox are local copies of Cloud-time
+        // spans that Cloud never received; they keep the store required for as
+        // long as retention keeps them.
+        let spilled = crate::services::telemetry_spill_windows::latest_retained_spill(
+            self.db.as_ref(),
+            retention_days,
+        )
+        .await
+        .map_err(|source| TelemetryWriteModeError::Ledger { source })?;
+        if let Some(until) = spilled.filter(|spill| latest.is_none_or(|local| *spill > local)) {
+            return Ok(LocalSpanStoreRequirement {
+                required: true,
+                reason: Some(format!(
+                    "All {cloud} project{} are Cloud-primary, but spans that were queued for \
+                     Temps Cloud and written back to this instance instead are still within its \
+                     {retention_days}-day retention (through {}). They exist only here; \
+                     decommissioning the local span store now destroys them permanently.",
+                    if cloud == 1 { "" } else { "s" },
+                    until.format("%-d %b %Y"),
+                )),
+                local_mode_projects: 0,
+                cloud_primary_projects: cloud,
+                local_history_until: Some(until),
+            });
+        }
 
         match latest {
             Some(until) => Ok(LocalSpanStoreRequirement {
@@ -1777,6 +1983,11 @@ mod tests {
                 MockDatabase::new(DatabaseBackend::Postgres)
                     .append_query_results([rows])
                     .append_query_results([vec![before, after]])
+                    // One side of the cutover is Cloud, so the spill ranges
+                    // inside it are looked up too (none here).
+                    .append_query_results([
+                        Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new(),
+                    ])
                     .into_connection(),
             );
             let service = TelemetryWriteModeService::new(db.clone());
@@ -1790,7 +2001,7 @@ mod tests {
             assert_eq!(scopes[0].window_clamped_at, Some(cutover));
             assert_eq!(scopes[0].cloud, new == CloudTelemetryWriteMode::Cloud);
             drop(service);
-            assert_eq!(Arc::try_unwrap(db).unwrap().into_transaction_log().len(), 2);
+            assert_eq!(Arc::try_unwrap(db).unwrap().into_transaction_log().len(), 3);
         }
     }
 
@@ -1908,6 +2119,190 @@ mod tests {
         // The mock has no rows, so it ends at the project read; what matters
         // is that it only got there after the first request let go.
         assert!(finished.is_err());
+    }
+
+    /// A live link a test can disconnect or renew mid-call.
+    struct FakeLiveLink {
+        linked: std::sync::atomic::AtomicBool,
+        issued_at: std::sync::Mutex<Option<DBDateTime>>,
+    }
+
+    impl FakeLiveLink {
+        fn linked_since(issued_at: DBDateTime) -> Arc<Self> {
+            Arc::new(Self {
+                linked: std::sync::atomic::AtomicBool::new(true),
+                issued_at: std::sync::Mutex::new(Some(issued_at)),
+            })
+        }
+    }
+
+    impl LiveCloudLink for FakeLiveLink {
+        fn snapshot(&self) -> CloudLinkSnapshot {
+            CloudLinkSnapshot {
+                linked: self.linked.load(std::sync::atomic::Ordering::SeqCst),
+                telemetry_enabled: true,
+                credential_rejected: false,
+            }
+        }
+
+        fn credential_issued_at(&self) -> Option<DBDateTime> {
+            *self.issued_at.lock().unwrap()
+        }
+    }
+
+    fn local_queryable_row() -> std::collections::BTreeMap<String, sea_orm::Value> {
+        std::collections::BTreeMap::from([
+            ("id".into(), 7.into()),
+            ("slug".into(), "project".into()),
+            (
+                "cloud_telemetry_fidelity".into(),
+                CloudTelemetryFidelity::Queryable.to_string().into(),
+            ),
+            (
+                "cloud_telemetry_write_mode".into(),
+                CloudTelemetryWriteMode::Local.to_string().into(),
+            ),
+            (
+                "cloud_analytics_write_mode".into(),
+                CloudAnalyticsWriteMode::Local.to_string().into(),
+            ),
+            (
+                "cloud_telemetry_attribute_allowlist".into(),
+                Vec::<String>::new().into(),
+            ),
+        ])
+    }
+
+    const LINKED: CloudLinkSnapshot = CloudLinkSnapshot {
+        linked: true,
+        telemetry_enabled: true,
+        credential_rejected: false,
+    };
+
+    /// Assert the mock ran only the project read: nothing was written.
+    fn assert_only_the_project_read(db: Arc<sea_orm::DatabaseConnection>) {
+        let log = Arc::try_unwrap(db)
+            .expect("sole test database owner")
+            .into_transaction_log();
+        let sql = format!("{log:?}");
+        assert_eq!(log.len(), 1, "only the project read ran: {sql}");
+        assert!(!sql.contains("UPDATE"), "nothing was written: {sql}");
+    }
+
+    #[tokio::test]
+    async fn a_job_switch_to_cloud_primary_is_refused_once_its_credential_was_renewed() {
+        // Review finding #10: the job's snapshot said linked, but the link now
+        // holds a different credential. The switch is refused before any
+        // write, so a stale job cannot persist Cloud-primary mode.
+        use sea_orm::MockDatabase;
+        let approved = chrono::Utc::now() - chrono::Duration::hours(1);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![local_queryable_row()]])
+                .into_connection(),
+        );
+        let live = FakeLiveLink::linked_since(approved + chrono::Duration::minutes(5));
+        let service = TelemetryWriteModeService::new(db.clone()).with_live_link(live);
+
+        let error = service
+            .set_write_mode_for_credential(
+                7,
+                CloudTelemetryWriteMode::Cloud,
+                LINKED,
+                Some(approved),
+            )
+            .await
+            .expect_err("the credential changed");
+        assert!(
+            matches!(
+                error,
+                TelemetryWriteModeError::CredentialChanged { project_id: 7, .. }
+            ),
+            "{error}"
+        );
+        drop(service);
+        assert_only_the_project_read(db);
+    }
+
+    #[tokio::test]
+    async fn a_job_switch_to_cloud_primary_is_refused_while_the_link_disconnects() {
+        // The caller's snapshot predates the disconnect; the live link is what
+        // is checked, under the barrier.
+        use sea_orm::MockDatabase;
+        let approved = chrono::Utc::now() - chrono::Duration::hours(1);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![local_queryable_row()]])
+                .into_connection(),
+        );
+        let live = FakeLiveLink::linked_since(approved);
+        live.linked
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let service = TelemetryWriteModeService::new(db.clone()).with_live_link(live);
+
+        let error = service
+            .set_write_mode_for_credential(
+                7,
+                CloudTelemetryWriteMode::Cloud,
+                LINKED,
+                Some(approved),
+            )
+            .await
+            .expect_err("the link is disconnecting");
+        assert!(
+            matches!(error, TelemetryWriteModeError::NotLinked { .. }),
+            "{error}"
+        );
+        drop(service);
+        assert_only_the_project_read(db);
+    }
+
+    #[tokio::test]
+    async fn a_switch_waiting_on_a_disconnects_revert_rechecks_the_link_and_is_refused() {
+        // The revert holds the barrier exclusively. A switch that arrives
+        // meanwhile waits, then re-reads the link, which is now unlinked:
+        // it cannot commit Cloud-primary behind the revert's back.
+        use sea_orm::MockDatabase;
+        let approved = chrono::Utc::now() - chrono::Duration::hours(1);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![local_queryable_row()]])
+                .into_connection(),
+        );
+        let live = FakeLiveLink::linked_since(approved);
+        let service =
+            Arc::new(TelemetryWriteModeService::new(db.clone()).with_live_link(live.clone()));
+
+        let revert_in_progress = service.cloud_primary_barrier.write().await;
+        let switch = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move {
+                service
+                    .set_write_mode_for_credential(
+                        7,
+                        CloudTelemetryWriteMode::Cloud,
+                        LINKED,
+                        Some(approved),
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!switch.is_finished(), "the switch waits for the revert");
+
+        live.linked
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(revert_in_progress);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), switch)
+            .await
+            .expect("the switch proceeds once the revert is done")
+            .expect("the switch task completes");
+        assert!(
+            matches!(result, Err(TelemetryWriteModeError::NotLinked { .. })),
+            "{result:?}"
+        );
+        drop(Arc::try_unwrap(service).ok().expect("sole service owner"));
+        assert_only_the_project_read(db);
     }
 
     fn allowlist_row(

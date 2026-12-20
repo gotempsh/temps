@@ -27,6 +27,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { cloudOrganizationChange } from '@/lib/cloudOrganizationChangeProblem'
 import { getErrorMessage } from '@/utils/errorHandling'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -112,6 +113,9 @@ export function CloudSettingsPage() {
   }, [setBreadcrumbs])
   usePageTitle('Temps Cloud')
 
+  const organizationChange = enroll.isError
+    ? cloudOrganizationChange(enroll.error)
+    : null
   const connected = status.data?.status === 'linked'
   const credentialRejected = status.data?.status === 'credential_rejected'
   const stateUnreadable = status.data?.status === 'state_unreadable'
@@ -134,14 +138,18 @@ export function CloudSettingsPage() {
       form.reset()
       await refresh()
       toast.success('Instance connected to Temps Cloud')
-    } catch {
-      // The app-wide mutation handler already toasts this failure.
+    } catch (error) {
+      // The app-wide mutation handler already toasts this failure. A code for
+      // another organization means this instance is linked after all, so the
+      // status is refreshed and the way out is shown below.
+      if (cloudOrganizationChange(error)) await refresh()
     }
   })
 
   const remove = async () => {
     try {
       await disconnect.mutateAsync({})
+      enroll.reset()
       await refresh()
       toast.success('Temps Cloud disconnected')
     } catch {
@@ -285,6 +293,32 @@ export function CloudSettingsPage() {
           traffic and primary telemetry storage stay on this machine.
         </p>
       </header>
+
+      {organizationChange && (
+        <Alert variant="destructive">
+          <AlertCircle className="size-4" />
+          <AlertTitle>Disconnect from Cloud first</AlertTitle>
+          <AlertDescription className="space-y-3">
+            <p className="[overflow-wrap:anywhere]">
+              {organizationChange.detail}
+            </p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setConfirmDisconnectOpen(true)}
+              disabled={disconnect.isPending}
+            >
+              {disconnect.isPending ? (
+                <Loader2 className="animate-spin" />
+              ) : (
+                <Unplug />
+              )}
+              Disconnect
+            </Button>
+          </AlertDescription>
+        </Alert>
+      )}
 
       {capability.isError && (
         <Alert variant="destructive">

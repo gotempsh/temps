@@ -100,8 +100,15 @@ pub trait CloudTelemetryActivationTrigger: Send + Sync {
     /// unauthenticated way to spend a customer's money on an arbitrary set of
     /// projects. The operator path keeps its `plan_token`-gated endpoint and is
     /// the only way to choose a scope.
+    ///
+    /// `authorized_credential_issued_at` names the credential the enrollment
+    /// that paid for this installed. The job is queued for that credential
+    /// only: if the link holds a different one by the time the job would be
+    /// queued or run (a disconnect and another enrollment in between), the
+    /// approval does not carry over and nothing is switched or shipped.
     async fn start_purchase_activation(
         &self,
+        authorized_credential_issued_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<TelemetryActivationOutcome, Box<dyn std::error::Error + Send + Sync>>;
 }
 

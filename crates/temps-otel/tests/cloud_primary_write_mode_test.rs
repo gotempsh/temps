@@ -579,6 +579,7 @@ impl Harness {
         let spiller: Arc<dyn TelemetrySpiller> = Arc::new(OutboxSpiller::new(
             outbox,
             Arc::new(storage) as Arc<dyn OtelStorage>,
+            self.db.clone(),
         ));
         Arc::new(TelemetryWriteModeService::new(self.db.clone()).with_spiller(spiller))
     }
@@ -1416,6 +1417,7 @@ async fn disconnecting_cloud_flips_every_project_closes_the_ledger_and_spills_qu
             write_modes.clone(),
             outbox.clone(),
             local_storage,
+            harness.db.clone(),
             harness.link.clone(),
             Arc::new(CloudPolicyCache::new(harness.db.clone())),
         )));
@@ -1499,6 +1501,97 @@ async fn disconnecting_cloud_flips_every_project_closes_the_ledger_and_spills_qu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spans_written_back_while_a_project_stays_cloud_primary_are_read_locally_and_keep_the_store_required(
+) {
+    // Review finding #20: a credential renewal writes a Cloud-primary
+    // project's queued spans back to the local store while the project stays
+    // Cloud-primary. The ledger still says Cloud serves that time, so without
+    // a record of the placement those spans could never be read, and the
+    // decommission signal would call the only store holding them unneeded.
+    let Some(harness) = Harness::start().await else {
+        return;
+    };
+    let project = harness
+        .project(
+            "spilled-while-cloud",
+            CloudTelemetryFidelity::Queryable,
+            CloudTelemetryWriteMode::Local,
+        )
+        .await;
+    let write_modes = harness.write_modes();
+    write_modes
+        .set_write_mode(project, CloudTelemetryWriteMode::Cloud, linked())
+        .await
+        .expect("the gate must allow a queryable, linked project");
+
+    let storage = LocalSpanStoreSpy::new();
+    let outbox = harness.outbox();
+    let service = harness.service(storage.clone(), outbox.clone(), write_modes.clone(), true);
+    service
+        .ingest_spans((0..5).map(|n| span(project, 300 + n)).collect())
+        .await
+        .expect("Cloud-primary ingest must succeed");
+    assert_eq!(harness.outbox_rows(project).await, 5);
+
+    let spiller = OutboxSpiller::new(
+        outbox.clone(),
+        Arc::new(storage.clone()) as Arc<dyn OtelStorage>,
+        harness.db.clone(),
+    );
+    let spilled =
+        temps_cloud_client::outbox_worker::OutboxSpill::spill_projects(&spiller, &[project]).await;
+    assert_eq!(spilled, 5);
+    assert_eq!(storage.spans().len(), 5);
+    assert_eq!(harness.write_mode_of(project).await, "cloud");
+
+    let window = harness
+        .db
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT window_from, window_to FROM telemetry_spill_windows WHERE project_id = $1",
+            vec![project.into()],
+        ))
+        .await
+        .expect("the spill window must be readable")
+        .expect("the spill recorded where the spans went");
+    let from: chrono::DateTime<chrono::Utc> = window.try_get("", "window_from").unwrap();
+    let to: chrono::DateTime<chrono::Utc> = window.try_get("", "window_to").unwrap();
+
+    // Reads of the spilled range go to the store that holds the spans.
+    let inside = write_modes
+        .resolve_read_window(project, from, to)
+        .await
+        .expect("the window must resolve");
+    assert_eq!(inside.source, CloudTelemetryWriteMode::Local, "{inside:?}");
+    // Later Cloud time is still Cloud's.
+    let after = write_modes
+        .resolve_read_window(
+            project,
+            to + chrono::Duration::seconds(1),
+            to + chrono::Duration::hours(1),
+        )
+        .await
+        .expect("the window must resolve");
+    assert_eq!(after.source, CloudTelemetryWriteMode::Cloud, "{after:?}");
+
+    // And the local span store is still required while they are retained.
+    let requirement = write_modes
+        .local_span_store_requirement(3_650)
+        .await
+        .expect("the requirement must resolve");
+    assert!(requirement.required, "{requirement:?}");
+    assert_eq!(requirement.local_mode_projects, 0);
+    assert_eq!(requirement.local_history_until, Some(to));
+    assert!(
+        requirement
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("written back")),
+        "{requirement:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_disconnect_gives_a_local_home_to_every_queued_span_not_only_the_declared_ones() {
     // The spill scope has to come from the queue's contents, not from which
     // projects *declare* `write_mode = cloud`. A project switched back to local
@@ -1573,6 +1666,7 @@ async fn a_disconnect_gives_a_local_home_to_every_queued_span_not_only_the_decla
             write_modes.clone(),
             outbox.clone(),
             local_storage,
+            harness.db.clone(),
             harness.link.clone(),
             Arc::new(CloudPolicyCache::new(harness.db.clone())),
         )));

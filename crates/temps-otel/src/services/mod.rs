@@ -35,6 +35,9 @@ pub mod metric_alert_evaluator;
 pub mod metric_alert_service;
 pub mod operation_trends;
 pub mod otel_service;
+/// Where spilled spans live, so reads find them and the local store stays
+/// required while they are retained.
+pub mod telemetry_spill_windows;
 /// Per-project telemetry write mode, its gate and its interval ledger
 /// (ADR-041 §1, §7, §8).
 pub mod telemetry_write_mode;

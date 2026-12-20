@@ -1684,8 +1684,10 @@ mod tests {
             .route(
                 "/v1/enroll",
                 post(|| async {
+                    // One organization: a second enrollment renews this
+                    // instance's credential within it.
                     Json(serde_json::json!({
-                        "tenant_id": uuid::Uuid::new_v4(),
+                        "tenant_id": uuid::Uuid::from_u128(0x0a),
                         "instance_token": "inst_backfill_scope_test"
                     }))
                 }),
@@ -1913,7 +1915,7 @@ mod tests {
     #[tokio::test]
     async fn a_batch_for_a_link_that_was_re_enrolled_stops_with_a_typed_error_and_sends_nothing() {
         // The scope was opened for the previous credential, so what the run
-        // projected for it may not leave under the new one.
+        // projected for it may not leave under the renewed one.
         let stub = TelemetryStub::default();
         let Some((_directory, link)) = linked_to_stub(stub.clone()).await else {
             return;
@@ -1921,9 +1923,9 @@ mod tests {
         let scope = link
             .submission_scope()
             .expect("no other submission scope is open");
-        link.enroll("another-tenant-code")
+        link.enroll("renewal-code")
             .await
-            .expect("re-enroll this instance");
+            .expect("re-enroll this instance for its own organization");
 
         let policy = CloudTelemetryPolicy::queryable(std::iter::empty());
         let error = ship_batch(

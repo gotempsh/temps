@@ -1437,6 +1437,7 @@ impl TempsPlugin for OtelPlugin {
                 Arc::new(crate::services::OutboxSpiller::new(
                     outbox,
                     local_storage.clone(),
+                    db.clone(),
                 ))
             });
 
@@ -1474,6 +1475,14 @@ impl TempsPlugin for OtelPlugin {
                 if let Some(spiller) = outbox_spiller.clone() {
                     service = service.with_spiller(
                         spiller as Arc<dyn crate::services::telemetry_write_mode::TelemetrySpiller>,
+                    );
+                }
+                // Every switch to Cloud-primary is re-checked against the link
+                // as it is when the row is written, so one racing a disconnect
+                // or approved for an earlier credential is refused.
+                if let Some(link) = cloud_link.clone() {
+                    service = service.with_live_link(
+                        link as Arc<dyn crate::services::telemetry_write_mode::LiveCloudLink>,
                     );
                 }
                 service
@@ -1825,6 +1834,7 @@ impl TempsPlugin for OtelPlugin {
                     Arc::new(crate::services::OutboxSpiller::new(
                         outbox.clone(),
                         local_storage.clone(),
+                        db.clone(),
                     ))
                 });
                 let worker_spill: Arc<dyn temps_cloud_client::outbox_worker::OutboxSpill> =

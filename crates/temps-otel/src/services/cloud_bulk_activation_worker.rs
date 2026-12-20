@@ -59,6 +59,7 @@ use std::time::Duration;
 use temps_cloud_client::CloudLink;
 use temps_core::DBDateTime;
 use temps_entities::cloud_telemetry_bulk_job_projects::Model as BulkJobProject;
+use temps_entities::cloud_telemetry_bulk_jobs::Model as BulkJob;
 use temps_entities::cloud_telemetry_write_mode::CloudTelemetryWriteMode;
 use uuid::Uuid;
 
@@ -67,7 +68,7 @@ use crate::services::cloud_backfill::{
 };
 use crate::services::cloud_backfill_progress::CloudBackfillProgressService;
 use crate::services::cloud_bulk_activation::{
-    cursor_of, BulkAbortReason, BulkSkipReason, CloudBulkActivationError,
+    cursor_of, job_targets_credential, BulkAbortReason, BulkSkipReason, CloudBulkActivationError,
     CloudBulkActivationService,
 };
 use crate::services::cloud_fidelity::{CloudPolicyCache, CloudPolicyError};
@@ -502,7 +503,7 @@ impl CloudBulkActivationWorker {
         let job_id = detail.job.id;
         // The job is bound to the credential it was approved under; every
         // project and chunk below re-checks that the link still holds it.
-        let approved_at = detail.job.created_at;
+        let approved = detail.job.clone();
         let planned = detail.projects.len();
 
         if let Err(error) = self.jobs.mark_job_running(job_id).await {
@@ -531,16 +532,9 @@ impl CloudBulkActivationWorker {
                 Err(error) => return defer("read the cancellation flag", error),
             }
 
-            if approved_before_current_credential(&self.link, approved_at) {
-                return match self
-                    .jobs
-                    .abort_job(job_id, BulkAbortReason::DestinationChanged)
-                    .await
-                {
-                    Ok(_) => BulkActivationCycle::Aborted {
-                        job_id,
-                        reason: BulkAbortReason::DestinationChanged,
-                    },
+            if let Some(reason) = no_longer_approved(&self.link, &approved) {
+                return match self.jobs.abort_job(job_id, reason).await {
+                    Ok(_) => BulkActivationCycle::Aborted { job_id, reason },
                     Err(error) => defer("abort the job", error),
                 };
             }
@@ -560,7 +554,7 @@ impl CloudBulkActivationWorker {
             };
 
             match self
-                .activate_project(job_id, approved_at, &project, shutdown)
+                .activate_project(job_id, &approved, &project, shutdown)
                 .await
             {
                 ProjectOutcome::Settled => continue,
@@ -625,7 +619,7 @@ impl CloudBulkActivationWorker {
     async fn activate_project(
         &self,
         job_id: Uuid,
-        approved_at: DBDateTime,
+        approved: &BulkJob,
         project: &BulkJobProject,
         shutdown: &tokio::sync::watch::Receiver<bool>,
     ) -> ProjectOutcome {
@@ -650,27 +644,36 @@ impl CloudBulkActivationWorker {
                 .await;
         }
 
-        // Not switched for a destination the job was not approved for.
-        if approved_before_current_credential(&self.link, approved_at) {
-            return ProjectOutcome::Abort(BulkAbortReason::DestinationChanged);
+        // Not switched for a destination the job was not approved for, nor
+        // while a disconnect is under way.
+        if let Some(reason) = no_longer_approved(&self.link, approved) {
+            return ProjectOutcome::Abort(reason);
         }
 
         if let Err(error) = self.jobs.mark_project_switching(job_id, project_id).await {
             tracing::warn!(%job_id, project_id, %error, "Could not mark a project switching");
         }
 
+        // Pinned to the credential the job was approved for, and re-checked
+        // against the live link while the write-mode barrier is held, so the
+        // switch cannot land after a disconnect started reverting projects or
+        // after the link moved to another credential.
         if let Err(error) = self
             .write_modes
-            .set_write_mode(
+            .set_write_mode_for_credential(
                 project_id,
                 CloudTelemetryWriteMode::Cloud,
                 link_snapshot(&self.link),
+                approved_credential(approved, &self.link),
             )
             .await
         {
             return match error {
                 TelemetryWriteModeError::NotLinked { .. } => {
                     ProjectOutcome::Abort(BulkAbortReason::NotLinked)
+                }
+                TelemetryWriteModeError::CredentialChanged { .. } => {
+                    ProjectOutcome::Abort(BulkAbortReason::DestinationChanged)
                 }
                 TelemetryWriteModeError::CredentialRejected { .. } => {
                     ProjectOutcome::Abort(BulkAbortReason::CredentialRejected)
@@ -697,7 +700,7 @@ impl CloudBulkActivationWorker {
             tracing::warn!(%job_id, project_id, %error, "Could not mark a project backfilling");
         }
 
-        self.backfill_project(job_id, approved_at, project, shutdown)
+        self.backfill_project(job_id, approved, project, shutdown)
             .await
     }
 
@@ -705,7 +708,7 @@ impl CloudBulkActivationWorker {
     async fn backfill_project(
         &self,
         job_id: Uuid,
-        approved_at: DBDateTime,
+        approved: &BulkJob,
         project: &BulkJobProject,
         shutdown: &tokio::sync::watch::Receiver<bool>,
     ) -> ProjectOutcome {
@@ -763,8 +766,8 @@ impl CloudBulkActivationWorker {
             if *shutdown.borrow() {
                 return ProjectOutcome::Interrupted;
             }
-            if approved_before_current_credential(&self.link, approved_at) {
-                return ProjectOutcome::Abort(BulkAbortReason::DestinationChanged);
+            if let Some(reason) = no_longer_approved(&self.link, approved) {
+                return ProjectOutcome::Abort(reason);
             }
             match self.jobs.cancel_requested(job_id).await {
                 Ok(true) => return ProjectOutcome::Cancelled,
@@ -1145,12 +1148,23 @@ fn link_snapshot(link: &CloudLink) -> CloudLinkSnapshot {
 ///
 /// Free function so the classification is testable without a worker, a
 /// database or a job.
-/// Whether the link's current credential was issued after `approved_at`: the
-/// instance was re-enrolled since the job was approved, possibly for another
-/// tenant, so the job belongs to the previous destination.
-fn approved_before_current_credential(link: &CloudLink, approved_at: DBDateTime) -> bool {
-    link.credential_issued_at()
-        .is_some_and(|issued_at| approved_at < issued_at)
+/// Why `job` may not take another step under the link as it is now, if it
+/// may not: a disconnect is under way or done, or the link holds a credential
+/// the job was not approved for.
+fn no_longer_approved(link: &CloudLink, job: &BulkJob) -> Option<BulkAbortReason> {
+    if !link.is_linked() || link.is_disconnecting() {
+        return Some(BulkAbortReason::NotLinked);
+    }
+    (!job_targets_credential(job, link.credential_issued_at()))
+        .then_some(BulkAbortReason::DestinationChanged)
+}
+
+/// The credential a write-mode switch is pinned to: the one recorded on the
+/// job, or, for a job from before that was recorded and already checked by
+/// [`no_longer_approved`], the one the link holds.
+fn approved_credential(job: &BulkJob, link: &CloudLink) -> Option<DBDateTime> {
+    job.destination_credential_issued_at
+        .or_else(|| link.credential_issued_at())
 }
 
 fn instance_wide_link_failure(link: &CloudLink) -> Option<BulkAbortReason> {

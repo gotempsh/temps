@@ -113,6 +113,38 @@ impl From<CloudBulkActivationError> for Problem {
                     .with_detail(error.to_string())
             }
 
+            // 409: the plan was approved for a Temps Cloud link that is no
+            // longer the one this instance holds (disconnected, or renewed).
+            // The client re-estimates against the current link.
+            CloudBulkActivationError::CredentialChanged { .. } => {
+                ErrorBuilder::new(axum::http::StatusCode::CONFLICT)
+                    .type_("https://temps.sh/probs/bulk-activation-credential-changed")
+                    .title("The Temps Cloud Link Changed Since This Estimate")
+                    .detail(error.to_string())
+                    .value("blocked_by", "credential_changed")
+                    .build()
+            }
+
+            // 409 with the job the plan already created, so a client whose
+            // first response was lost can open that job instead of sending
+            // the same history a second time.
+            CloudBulkActivationError::PlanAlreadySubmitted { job_id, status } => {
+                ErrorBuilder::new(axum::http::StatusCode::CONFLICT)
+                    .type_("https://temps.sh/probs/bulk-activation-plan-already-submitted")
+                    .title("This Activation Plan Was Already Submitted")
+                    .detail(
+                        CloudBulkActivationError::PlanAlreadySubmitted { job_id, status }
+                            .to_string(),
+                    )
+                    .value("batch_id", job_id.to_string())
+                    .value("status", status.to_string())
+                    .value(
+                        "status_path",
+                        format!("/otel/cloud-telemetry/bulk-jobs/{job_id}"),
+                    )
+                    .build()
+            }
+
             CloudBulkActivationError::JobNotFound { .. } => {
                 problemdetails::new(axum::http::StatusCode::NOT_FOUND)
                     .with_title("Activation Job Not Found")
@@ -550,6 +582,11 @@ pub async fn estimate_bulk_activation(
         }));
     };
 
+    // The credential this quote is for, read before the resume points are:
+    // they are delivery evidence for exactly this credential, and submitting
+    // the plan is refused if the link has been renewed or disconnected since.
+    let approved_credential_issued_at = cloud_link.credential_issued_at();
+
     let candidates = resolve_candidates(&state, scope).await?;
 
     // A project whose earlier run stopped partway resumes at that run's
@@ -652,7 +689,12 @@ pub async fn estimate_bulk_activation(
     let minted = if plan.is_empty() {
         None
     } else {
-        Some(mint_plan_token(&state.plan_signing_key, &plan, now)?)
+        Some(mint_plan_token(
+            &state.plan_signing_key,
+            &plan,
+            now,
+            approved_credential_issued_at,
+        )?)
     };
 
     let active_batch_id = state
@@ -691,7 +733,7 @@ pub async fn estimate_bulk_activation(
         (status = 400, description = "The plan token is invalid, altered or expired", body = ProblemDetails),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
-        (status = 409, description = "An activation is already running; the response carries its batch_id", body = ProblemDetails),
+        (status = 409, description = "An activation is already running, this plan was already submitted (both carry the batch_id), or the Temps Cloud link changed since the estimate", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
@@ -720,6 +762,8 @@ pub async fn create_bulk_activation_job(
             requested_by_user_id: auth.user_id_opt(),
             plan_hash: Some(plan.plan_hash.clone()),
             projects: plan.projects.clone(),
+            plan_token_digest: Some(plan.token_digest.clone()),
+            approved_credential_issued_at: plan.approved_credential_issued_at,
         })
         .await?;
 
@@ -1325,6 +1369,8 @@ mod tests {
             spans_shipped: 0,
             bytes_shipped: 0,
             plan_hash: Some("deadbeef".to_string()),
+            destination_credential_issued_at: None,
+            plan_token_digest: None,
             created_at: at("2026-09-01T12:00:00Z"),
             started_at: None,
             completed_at: None,
