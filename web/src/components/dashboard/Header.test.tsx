@@ -8,6 +8,7 @@ import { useEffect } from 'react'
 import { Link, MemoryRouter, Route, Routes } from 'react-router'
 import type { ProjectResponse } from '@/api/client'
 import { ProjectRevenue } from '@/components/project/ProjectRevenue'
+import { ProjectStorage } from '@/components/project/ProjectStorage'
 import {
   BreadcrumbProvider,
   useBreadcrumbs,
@@ -87,22 +88,25 @@ function ProjectLayout() {
     ])
   }, [setBreadcrumbs])
   return (
-    <Routes>
-      <Route
-        index
-        element={
-          <nav>
-            <Link to="revenue">Open revenue</Link>
-            <Link to="deployments/12">Open deployment</Link>
-          </nav>
-        }
-      />
-      <Route path="revenue" element={<ProjectRevenue project={project} />} />
-      <Route
-        path="deployments/:deploymentId"
-        element={<DeploymentDetails project={project} />}
-      />
-    </Routes>
+    <>
+      <nav>
+        <Link to="/projects/synthetic-api/revenue">Open revenue</Link>
+        <Link to="/projects/synthetic-api/databases">Open databases</Link>
+        <Link to="/projects/synthetic-api/deployments/12">Open deployment</Link>
+      </nav>
+      <Routes>
+        <Route index element={null} />
+        <Route path="revenue" element={<ProjectRevenue project={project} />} />
+        <Route
+          path="databases"
+          element={<ProjectStorage project={project} />}
+        />
+        <Route
+          path="deployments/:deploymentId"
+          element={<DeploymentDetails project={project} />}
+        />
+      </Routes>
+    </>
   )
 }
 
@@ -122,6 +126,14 @@ function renderProject() {
         </BreadcrumbProvider>
       </MemoryRouter>
     </QueryClientProvider>
+  )
+}
+
+async function expectLastCrumb(view: ReturnType<typeof render>, label: string) {
+  await waitFor(() =>
+    expect(
+      view.container.querySelector('[aria-current="page"]')?.textContent
+    ).toBe(label)
   )
 }
 
@@ -150,11 +162,31 @@ for (const [page, link, lastCrumb] of [
 
     fireEvent.click(view.getByRole('link', { name: link }))
     // The nested page has replaced the trail with its own.
-    await waitFor(() =>
-      expect(
-        view.container.querySelector('[aria-current="page"]')?.textContent
-      ).toBe(lastCrumb)
-    )
+    await expectLastCrumb(view, lastCrumb)
     await expectCrumbLogo(view)
   })
 }
+
+test('the logo comes back on Revenue after a project page whose trail names no project', async () => {
+  mockApi({
+    'GET /deployments/latest-media': () =>
+      jsonResponse({ projects: { 7: { url: 'https://app.example.com/' } } }),
+  })
+  const view = renderProject()
+  await expectCrumbLogo(view)
+
+  fireEvent.click(view.getByRole('link', { name: 'Open revenue' }))
+  await expectLastCrumb(view, 'Revenue')
+  await expectCrumbLogo(view)
+
+  // Databases' trail is its own label alone: no project crumb at all.
+  fireEvent.click(view.getByRole('link', { name: 'Open databases' }))
+  await expectLastCrumb(view, 'Databases')
+  expect(
+    view.queryByRole('button', { name: 'synthetic-api: switch service' })
+  ).toBeNull()
+
+  fireEvent.click(view.getByRole('link', { name: 'Open revenue' }))
+  await expectLastCrumb(view, 'Revenue')
+  await expectCrumbLogo(view)
+})

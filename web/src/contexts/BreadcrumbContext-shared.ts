@@ -12,21 +12,23 @@ export type BreadcrumbItem = {
 }
 
 /**
- * Carries each project crumb's `service` over from the trail being replaced.
+ * Gives each crumb without project details the details of a known project
+ * crumb with the same label or the same link.
  *
  * A project's page sets its crumb with the project's details, for its icon;
  * the pages nested under it (a deployment, Revenue) replace the whole trail
  * with a crumb that names the same project by its slug or path but has no
  * details. Without this the crumb's icon disappears on those pages.
+ * `known` holds the crumbs of the last trail that carried details, so they
+ * survive a page in between whose trail names no project at all.
  *
- * A crumb takes the details only from a crumb of the previous trail with the
- * same label or the same link, so another project's crumb never inherits them.
+ * Another project's crumb never matches, so it never inherits them.
  */
 export function keepProjectIcons(
-  previous: BreadcrumbItem[],
+  known: BreadcrumbItem[],
   next: BreadcrumbItem[]
 ): BreadcrumbItem[] {
-  const described = previous.filter((item) => item.service !== undefined)
+  const described = known.filter((item) => item.service !== undefined)
   if (described.length === 0) return next
   return next.map((item) => {
     if (item.service !== undefined) return item
@@ -37,6 +39,18 @@ export function keepProjectIcons(
     )
     return match ? { ...item, service: match.service } : item
   })
+}
+
+/**
+ * The project crumbs to remember after showing `trail`: its own when it has
+ * any, else the ones remembered before.
+ */
+export function rememberProjectCrumbs(
+  known: BreadcrumbItem[],
+  trail: BreadcrumbItem[]
+): BreadcrumbItem[] {
+  const described = trail.filter((item) => item.service !== undefined)
+  return described.length > 0 ? described : known
 }
 
 export type BreadcrumbContextType = {

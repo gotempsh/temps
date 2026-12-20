@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test } from 'bun:test'
-import { keepProjectIcons } from './BreadcrumbContext-shared'
+import {
+  keepProjectIcons,
+  rememberProjectCrumbs,
+} from './BreadcrumbContext-shared'
 
 const service = { id: 7, name: 'synthetic-api' }
 const projectTrail = [
@@ -52,4 +55,22 @@ test('a crumb that brings its own details keeps them, and a trail with none pass
   ).toBe(other)
   const next = [{ label: 'Revenue' }]
   expect(keepProjectIcons([{ label: 'Projects' }], next)).toBe(next)
+})
+
+test('the remembered project crumbs outlive a trail that names no project', () => {
+  const remembered = rememberProjectCrumbs([], projectTrail)
+  expect(remembered).toEqual([projectTrail[1]])
+  // A page with no project crumb (Databases) keeps what was remembered.
+  expect(rememberProjectCrumbs(remembered, [{ label: 'Databases' }])).toBe(
+    remembered
+  )
+  // A trail with its own project crumbs replaces them.
+  const other = [
+    {
+      label: 'synthetic-web',
+      href: '/projects/synthetic-web',
+      service: { id: 8, name: 'synthetic-web' },
+    },
+  ]
+  expect(rememberProjectCrumbs(remembered, other)).toEqual(other)
 })
