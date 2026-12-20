@@ -16,6 +16,7 @@ import type {
   RunView,
   SetupField,
   TailnetPrincipal,
+  UndoResult,
 } from '@/api/client'
 
 export type ReachabilityHeadline =
@@ -251,6 +252,23 @@ export function canUndoRun(run: RunView): boolean {
   if (run.state === 'undo_paused') return false
   if (run.journal?.some((e) => e.state === 'pending')) return false
   return run.created.length > 0
+}
+
+/**
+ * What undo did to each resource, by outcome: removed (or put back), kept
+ * on purpose with the reason in `kept` (a certificate record Temps cannot
+ * show is still the run's), and failed, to retry by undoing again.
+ */
+export function undoResultsByOutcome(run: RunView): {
+  removed: UndoResult[]
+  kept: UndoResult[]
+  failed: UndoResult[]
+} {
+  return {
+    removed: run.undo.filter((u) => u.ok && !u.kept),
+    kept: run.undo.filter((u) => u.ok && !!u.kept),
+    failed: run.undo.filter((u) => !u.ok),
+  }
 }
 
 /**

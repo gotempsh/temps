@@ -18,6 +18,7 @@ import {
   toggleId,
   canResumeRun,
   canUndoRun,
+  undoResultsByOutcome,
   conflictChoices,
   conflictSubject,
   conflictsToDecide,
@@ -210,6 +211,43 @@ describe('runs', () => {
     created_at: '',
     updated_at: '',
     ...overrides,
+  })
+
+  test('undo results split into removed, kept on purpose, and failed', () => {
+    const certificate = {
+      type: 'certificate' as const,
+      domain: 'app.example.com',
+    }
+    const domain = {
+      type: 'custom_domain' as const,
+      id: 4,
+      domain: 'app.example.com',
+    }
+    const undone = run({
+      state: 'undone',
+      created: [],
+      undo: [
+        { resource: domain, label: 'Detached app.example.com', ok: true },
+        {
+          resource: certificate,
+          label: 'Kept the certificate record for app.example.com',
+          ok: true,
+          kept: 'recorded before ids were kept',
+        },
+        {
+          resource: domain,
+          label: 'Removed the record',
+          ok: false,
+          error: 'the provider is down',
+        },
+      ],
+    })
+    const { removed, kept, failed } = undoResultsByOutcome(undone)
+    expect(removed.map((u) => u.label)).toEqual(['Detached app.example.com'])
+    expect(kept.map((u) => u.kept)).toEqual(['recorded before ids were kept'])
+    expect(failed.map((u) => u.error)).toEqual(['the provider is down'])
+    // A run undone with a record kept on purpose offers no second undo.
+    expect(canUndoRun(undone)).toBe(false)
   })
 
   test('undo is offered while something it created is left', () => {
