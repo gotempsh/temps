@@ -527,7 +527,11 @@ pub async fn verify_mfa_challenge(
             record_mfa_rejection(auth_state.as_ref(), &metadata, Some(user_id), "locked_out").await;
             Err(mfa_locked_problem(retry_after_seconds))
         }
-        Err(crate::auth_service::MfaChallengeError::SessionCreation { user_id, source }) => {
+        Err(crate::auth_service::MfaChallengeError::SessionCreation {
+            user_id,
+            email,
+            source,
+        }) => {
             if let crate::auth_service::AuthError::Unauthorized(detail) = *source {
                 return Err(problem_new(StatusCode::UNAUTHORIZED)
                     .with_title("OIDC Provider Revoked")
@@ -542,7 +546,7 @@ pub async fn verify_mfa_challenge(
                 auth_state.as_ref(),
                 &metadata,
                 Some(user_id),
-                "",
+                &email,
                 "password-mfa",
                 "session_creation_failed",
             )

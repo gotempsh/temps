@@ -144,6 +144,10 @@ pub enum MfaChallengeError {
     #[error("Verified MFA challenge for user {user_id} could not issue its session: {source}")]
     SessionCreation {
         user_id: i32,
+        /// The account's email, for the failed-login audit; the step rolled
+        /// back, so the caller has no user model to read it from. Kept out of
+        /// the message so it is not logged with the error.
+        email: String,
         #[source]
         source: Box<AuthError>,
     },
@@ -802,6 +806,7 @@ impl AuthService {
             .await
             .map_err(|source| MfaChallengeError::SessionCreation {
                 user_id: user.id,
+                email: user.email.clone(),
                 source: Box::new(source),
             })?;
         commit_challenge(transaction, user.id).await?;
@@ -2506,8 +2511,10 @@ mod tests {
         assert!(
             matches!(
                 &err,
-                MfaChallengeError::SessionCreation { user_id, source }
-                    if *user_id == user.id && matches!(**source, AuthError::Unauthorized(_))
+                MfaChallengeError::SessionCreation { user_id, email, source }
+                    if *user_id == user.id
+                        && *email == user.email
+                        && matches!(**source, AuthError::Unauthorized(_))
             ),
             "{err:?}"
         );
