@@ -237,3 +237,42 @@ test(
   },
   TEST_TIMEOUT
 )
+
+// The save marks the read out of date, so the next view reads the server
+// again, without reading now: a read failing right after the save would
+// replace the saved mode with an error.
+test(
+  'a save marks the identity read out of date without reading it again now',
+  async () => {
+    const { api, client, view } = mount('persistent')
+    const queryKey = getAnalyticsIdentitySettingsOptions({
+      path: { project_id: 17 },
+    }).queryKey
+    const identityReads = () =>
+      api.calls.filter(
+        (call) =>
+          call.method === 'GET' &&
+          call.path === '/projects/17/analytics/identity'
+      ).length
+    try {
+      await waitFor(
+        () => expect(guideState(view.container.textContent)).toBe('persistent'),
+        WAIT
+      )
+      const readsBeforeSave = identityReads()
+      await saveMode(view, 'cookieless')
+      await waitFor(
+        () => expect(client.getQueryState(queryKey)?.isInvalidated).toBe(true),
+        WAIT
+      )
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      })
+      expect(identityReads()).toBe(readsBeforeSave)
+      expect(guideState(view.container.textContent)).toBe('cookieless')
+    } finally {
+      api.restore()
+    }
+  },
+  TEST_TIMEOUT
+)

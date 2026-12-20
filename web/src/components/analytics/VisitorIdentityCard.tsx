@@ -63,6 +63,13 @@ export function VisitorIdentityCard({ project }: { project: ProjectResponse }) {
       // at once. Refetching instead would leave the old mode in the cache,
       // and on every view of it, until a read succeeds.
       queryClient.setQueryData(options.queryKey, result)
+      // Still marked out of date, so the next view reconciles with the
+      // server; not read again now, which on failure would replace the
+      // saved mode with an error.
+      await queryClient.invalidateQueries({
+        queryKey: options.queryKey,
+        refetchType: 'none',
+      })
     },
     onError: (error) =>
       toast.error(
