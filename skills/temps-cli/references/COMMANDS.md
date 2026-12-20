@@ -7475,7 +7475,7 @@ Role requests commands
 **Subcommands:**
 
 - `list` - List privileged roles single sign-on asked for and is holding for an administrator to confirm
-- `confirm` - Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, and a newly granted role signs them out of every session (and revokes their ingress login grants) so their next sign-in meets the requirements for it
+- `confirm` - Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, any change to their roles revokes their ingress login grants, and a newly granted role signs them out of every session so their next sign-in meets the requirements for it
 - `dismiss` - Dismiss a user's pending role request; they keep the role they hold
 
 #### `users role-requests list`
@@ -7492,7 +7492,7 @@ List privileged roles single sign-on asked for and is holding for an administrat
 
 #### `users role-requests confirm`
 
-Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, and a newly granted role signs them out of every session (and revokes their ingress login grants) so their next sign-in meets the requirements for it
+Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, any change to their roles revokes their ingress login grants, and a newly granted role signs them out of every session so their next sign-in meets the requirements for it
 
 **Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 

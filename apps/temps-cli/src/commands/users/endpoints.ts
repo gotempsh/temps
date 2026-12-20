@@ -103,9 +103,9 @@ export function registerUsersEndpoints(program: Command): void {
 
   endpoint(group, confirmSsoRoleElevation, {
     name: "role-requests confirm",
-    description: "Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, and a newly granted role signs them out of every session (and revokes their ingress login grants) so their next sign-in meets the requirements for it",
+    description: "Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, any change to their roles revokes their ingress login grants, and a newly granted role signs them out of every session so their next sign-in meets the requirements for it",
     path: { user_id: 'int' },
-    confirm: "This grants the requested privileged role, removes every other role the user holds, and signs them out everywhere.",
+    confirm: "This grants the requested privileged role and removes every other role the user holds. Any change to their roles revokes their ingress login grants, and a newly granted role also signs them out everywhere.",
   })
 
   endpoint(group, dismissSsoRoleElevation, {
