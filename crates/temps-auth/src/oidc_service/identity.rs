@@ -490,6 +490,59 @@ impl OidcService {
         })
     }
 
+    /// Keep the session (or pending MFA challenge) a sign-in just created only
+    /// if the identity it signed in with is still bound to the account.
+    ///
+    /// [`Self::reset_user_sso_link`] holds the user's row lock exclusively
+    /// for its whole transaction; this takes it shared. Either the reset
+    /// commits first, and the binding is gone, so the token is deleted here,
+    /// or this check commits first, and the reset's revocation then sees and
+    /// deletes the committed token. A sign-in that resolved its account
+    /// before a reset therefore never keeps a session past it.
+    pub async fn assert_identity_bound_for_session(
+        &self,
+        user_id: i32,
+        provider_id: i32,
+        subject: &str,
+        session_token: &str,
+    ) -> Result<(), OidcError> {
+        let txn = self.db.begin().await?;
+        users::Entity::find_by_id(user_id)
+            .lock_shared()
+            .one(&txn)
+            .await?;
+        let bound = user_oidc_identities::Entity::find()
+            .filter(user_oidc_identities::Column::UserId.eq(user_id))
+            .filter(user_oidc_identities::Column::ProviderId.eq(provider_id))
+            .filter(user_oidc_identities::Column::Subject.eq(subject))
+            .one(&txn)
+            .await?
+            .is_some();
+        if bound {
+            txn.commit().await?;
+            return Ok(());
+        }
+
+        temps_entities::sessions::Entity::delete_many()
+            .filter(
+                temps_entities::sessions::Column::SessionToken
+                    .eq(crate::auth_service::stored_session_token(session_token)),
+            )
+            .exec(&txn)
+            .await?;
+        txn.commit().await?;
+        tracing::warn!(
+            target: "temps_auth::oidc::abuse",
+            user_id,
+            provider_id,
+            "Discarded a session created by a sign-in that completed while the user's single sign-on link was being reset"
+        );
+        Err(OidcError::LinkResetDuringLogin {
+            user_id,
+            provider_id,
+        })
+    }
+
     /// Let `user_id`'s next sign-in link an identity to their account, until
     /// the returned instant. The account holder's own decision, taken from a
     /// signed-in session: nothing is removed and no session ends.

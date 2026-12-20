@@ -661,6 +661,7 @@ fn login_error_code_for(err: &OidcError) -> &'static str {
         OidcError::IssuerMatchesManagedCloudProvider { .. }
         | OidcError::ManagedIssuerAlreadyUsed { .. } => "issuer_managed_by_cloud",
         OidcError::ProviderRevokedDuringLogin { .. } => "provider_revoked",
+        OidcError::LinkResetDuringLogin { .. } => "link_reset",
         OidcError::IdentityMismatch { .. } => "identity_mismatch",
         OidcError::PrivilegedLinkNotAllowed { .. } => "link_not_allowed",
         OidcError::LinkedAccountDeleted { .. } => "account_deleted",
@@ -711,6 +712,11 @@ async fn complete_oidc_login(
     crate::sso_audit::record_linked_sign_in(state, metadata, &provider, &resolved).await;
     crate::sso_audit::record_pending_elevation(state, metadata, &provider, &resolved).await;
     let user = resolved.user;
+    // The identity this sign-in resolved the account through. Every token
+    // issued below is kept only while it is still bound to the account
+    // (`assert_identity_bound_for_session`), so a link reset that lands
+    // while this request runs ends it too.
+    let subject = claims.claims.subject().as_str().to_owned();
 
     let return_to = OidcService::sanitize_return_to(login_state.return_to);
 
@@ -815,6 +821,10 @@ async fn complete_oidc_login(
             .oidc_service
             .assert_provider_live_for_session(provider.id, &mfa_token)
             .await?;
+        state
+            .oidc_service
+            .assert_identity_bound_for_session(user.id, provider.id, &subject, &mfa_token)
+            .await?;
         let encrypted_token =
             state
                 .cookie_crypto
@@ -902,6 +912,10 @@ async fn complete_oidc_login(
     state
         .oidc_service
         .assert_provider_live_for_session(provider.id, &session_token)
+        .await?;
+    state
+        .oidc_service
+        .assert_identity_bound_for_session(user.id, provider.id, &subject, &session_token)
         .await?;
     let encrypted_token =
         state

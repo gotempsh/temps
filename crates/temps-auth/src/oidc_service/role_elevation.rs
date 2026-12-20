@@ -89,21 +89,36 @@ impl OidcService {
     /// The role sync replaces every role the claims manage (`admin`, `user`)
     /// with the granted one, as it always has; roles outside that set are
     /// left alone.
+    ///
+    /// One transaction under the user's row lock, the lock
+    /// [`Self::confirm_role_elevation`] takes: the roles are read, changed
+    /// and the request recorded or withdrawn together, so a confirmation and
+    /// a sign-in racing it end as one of them ran first. A confirmation can
+    /// never grant a request this sign-in withdrew.
     pub(super) async fn apply_sso_role(
         &self,
         provider: &oidc_providers::Model,
         user_id: i32,
         claimed: RoleType,
     ) -> Result<Option<PendingElevation>, OidcError> {
-        let user = self
-            .user_service
-            .get_user_with_roles(user_id)
-            .await
-            .map_err(|e| OidcError::DiscoveryFailed {
-                issuer: "local".into(),
-                reason: format!("failed to load roles of user {user_id} for SSO sync: {e}"),
-            })?;
-        let holds = |role: &RoleType| user.roles.iter().any(|r| r.name == role.as_str());
+        let txn = self.db.begin().await?;
+        users::Entity::find_by_id(user_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or(OidcError::UserNotFound { user_id })?;
+        let held_role_ids: Vec<i32> = user_roles::Entity::find()
+            .filter(user_roles::Column::UserId.eq(user_id))
+            .all(&txn)
+            .await?
+            .into_iter()
+            .map(|row| row.role_id)
+            .collect();
+        let held_roles = roles::Entity::find()
+            .filter(roles::Column::Id.is_in(held_role_ids))
+            .all(&txn)
+            .await?;
+        let holds = |role: &RoleType| held_roles.iter().any(|r| r.name == role.as_str());
 
         let (granted, pending) = if needs_confirmation(provider, &claimed) && !holds(&claimed) {
             let granted = unprivileged_role(provider);
@@ -118,33 +133,40 @@ impl OidcService {
             (claimed, None)
         };
 
-        for existing in &user.roles {
-            if let Ok(existing_role) = RoleType::from_str(&existing.name) {
-                if existing_role != granted {
-                    self.user_service
-                        .remove_role_from_user(user_id, existing_role.clone())
-                        .await
-                        .map_err(|e| OidcError::DiscoveryFailed {
-                            issuer: "local".into(),
-                            reason: format!(
-                                "failed to remove role {} from user {user_id} during SSO sync: {e}",
-                                existing_role.as_str()
-                            ),
-                        })?;
-                }
-            }
+        // The roles the claims manage that the sign-in does not grant.
+        let removed: Vec<i32> = held_roles
+            .iter()
+            .filter(|role| RoleType::from_str(&role.name).is_ok_and(|held| held != granted))
+            .map(|role| role.id)
+            .collect();
+        if !removed.is_empty() {
+            user_roles::Entity::delete_many()
+                .filter(user_roles::Column::UserId.eq(user_id))
+                .filter(user_roles::Column::RoleId.is_in(removed))
+                .exec(&txn)
+                .await?;
+            // Losing a role can take away the permission a Temps-login
+            // ingress grant was minted on, as `remove_role_from_user` does.
+            crate::ingress_grants::revoke_for_user(&txn, user_id).await?;
         }
         if !holds(&granted) {
-            self.user_service
-                .assign_role_by_type(user_id, granted.clone())
-                .await
-                .map_err(|e| OidcError::DiscoveryFailed {
-                    issuer: "local".into(),
-                    reason: format!(
-                        "failed to assign SSO role {} to user {user_id}: {e}",
-                        granted.as_str()
-                    ),
+            let role = roles::Entity::find()
+                .filter(roles::Column::Name.eq(granted.as_str()))
+                .one(&txn)
+                .await?
+                .ok_or_else(|| OidcError::InvalidRole {
+                    role: granted.as_str().to_string(),
                 })?;
+            let now = Utc::now();
+            user_roles::ActiveModel {
+                user_id: Set(user_id),
+                role_id: Set(role.id),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(&txn)
+            .await?;
         }
 
         match &pending {
@@ -166,24 +188,28 @@ impl OidcService {
                         ])
                         .to_owned(),
                 )
-                .exec(self.db.as_ref())
+                .exec(&txn)
                 .await?;
-                tracing::warn!(
-                    target: "temps_auth::oidc",
-                    provider_id = provider.id,
-                    user_id,
-                    requested_role = request.requested_role.as_str(),
-                    granted_role = request.granted_role.as_str(),
-                    "SSO sign-in asked for a privileged role; it waits for an administrator's confirmation"
-                );
             }
             // The sign-in no longer asks for a role it does not grant: a
             // request left from an earlier sign-in is stale.
             None => {
                 sso_role_elevations::Entity::delete_by_id(user_id)
-                    .exec(self.db.as_ref())
+                    .exec(&txn)
                     .await?;
             }
+        }
+        txn.commit().await?;
+
+        if let Some(request) = &pending {
+            tracing::warn!(
+                target: "temps_auth::oidc",
+                provider_id = provider.id,
+                user_id,
+                requested_role = request.requested_role.as_str(),
+                granted_role = request.granted_role.as_str(),
+                "SSO sign-in asked for a privileged role; it waits for an administrator's confirmation"
+            );
         }
         Ok(pending)
     }
@@ -236,14 +262,17 @@ impl OidcService {
 
     /// Grant the role `user_id`'s open request asks for and close it.
     ///
-    /// The requested role replaces the user's other roles, as the SSO role
-    /// sync does whenever the claims set a role: confirming leaves the user
-    /// with the role a sign-in would have given them had it not waited.
+    /// Confirming leaves the user with exactly the requested role: every
+    /// other role is removed, including roles outside the set the SSO role
+    /// sync manages (which a sign-in leaves alone). The administrator
+    /// confirms one role, so the account keeps none the confirmation did not
+    /// show.
     ///
-    /// One transaction under the user's row lock: the request is read,
-    /// granted and removed together, so a sign-in racing it either recorded
-    /// the request first (and it is granted here) or runs after and finds
-    /// the role already held.
+    /// One transaction under the user's row lock, which
+    /// [`Self::apply_sso_role`] also takes: a sign-in racing it either
+    /// recorded or withdrew the request first (and this grants what is left,
+    /// or finds nothing to confirm) or runs after and syncs the roles from
+    /// the confirmed state.
     pub async fn confirm_role_elevation(
         &self,
         user_id: i32,
@@ -285,11 +314,17 @@ impl OidcService {
             .insert(&txn)
             .await?;
         }
-        user_roles::Entity::delete_many()
+        let removed = user_roles::Entity::delete_many()
             .filter(user_roles::Column::UserId.eq(user_id))
             .filter(user_roles::Column::RoleId.ne(role.id))
             .exec(&txn)
-            .await?;
+            .await?
+            .rows_affected;
+        if removed > 0 {
+            // As `remove_role_from_user`: a role taken away can take the
+            // permission an ingress login grant was minted on with it.
+            crate::ingress_grants::revoke_for_user(&txn, user_id).await?;
+        }
         sso_role_elevations::Entity::delete_by_id(user_id)
             .exec(&txn)
             .await?;

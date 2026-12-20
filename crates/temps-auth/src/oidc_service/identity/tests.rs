@@ -999,3 +999,172 @@ async fn the_legacy_default_grants_claimed_roles_as_before() {
     assert_eq!(fx.role_names(existing.id).await, vec!["admin".to_string()]);
     assert!(open_elevation(&fx, existing.id).await.is_none());
 }
+
+impl Fixture {
+    async fn role_id(&self, name: &str) -> i32 {
+        temps_entities::roles::Entity::find()
+            .filter(temps_entities::roles::Column::Name.eq(name))
+            .one(self.db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap()
+            .id
+    }
+
+    /// A session row for `token`, stored as `create_session` stores it.
+    async fn session_for_token(&self, user_id: i32, token: &str) {
+        sessions::ActiveModel {
+            user_id: Set(user_id),
+            session_token: Set(crate::auth_service::stored_session_token(token)),
+            expires_at: Set(Utc::now() + ChronoDuration::days(1)),
+            mfa_pending: Set(false),
+            ..Default::default()
+        }
+        .insert(self.db.db.as_ref())
+        .await
+        .unwrap();
+    }
+
+    async fn token_exists(&self, token: &str) -> bool {
+        sessions::Entity::find()
+            .filter(
+                sessions::Column::SessionToken.eq(crate::auth_service::stored_session_token(token)),
+            )
+            .one(self.db.db.as_ref())
+            .await
+            .unwrap()
+            .is_some()
+    }
+}
+
+/// A sign-in that resolved its account before an administrator reset the
+/// link must not keep the session it creates after the reset, even once a
+/// replacement identity is bound; a sign-in whose identity is still bound
+/// keeps its session.
+#[tokio::test]
+async fn a_sign_in_racing_a_link_reset_keeps_no_session() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider("directory").await;
+    let account = fx.user("person@example.test", RoleType::User).await;
+    fx.service
+        .resolve_user(
+            provider.id,
+            &claims("subject-old", "person@example.test"),
+            &no_groups(),
+        )
+        .await
+        .unwrap();
+
+    fx.session_for_token(account.id, "bound-token").await;
+    fx.service
+        .assert_identity_bound_for_session(account.id, provider.id, "subject-old", "bound-token")
+        .await
+        .expect("a sign-in whose identity is still bound keeps its session");
+    assert!(fx.token_exists("bound-token").await);
+
+    fx.service.reset_user_sso_link(account.id).await.unwrap();
+    // A replacement identity links under the decision the reset opened.
+    fx.service
+        .resolve_user(
+            provider.id,
+            &claims("subject-new", "person@example.test"),
+            &no_groups(),
+        )
+        .await
+        .unwrap();
+
+    // The old sign-in's session lands after the reset deleted every session
+    // it could see.
+    fx.session_for_token(account.id, "raced-token").await;
+    let err = fx
+        .service
+        .assert_identity_bound_for_session(account.id, provider.id, "subject-old", "raced-token")
+        .await
+        .expect_err("a sign-in through an identity the reset removed must fail closed");
+    assert!(matches!(
+        err,
+        OidcError::LinkResetDuringLogin { user_id, provider_id }
+            if user_id == account.id && provider_id == provider.id
+    ));
+    assert!(
+        !fx.token_exists("raced-token").await,
+        "the session the losing sign-in created is deleted again"
+    );
+}
+
+/// A sign-in that withdraws a role request while an administrator is
+/// confirming it waits for the confirmation, then syncs from the confirmed
+/// state: claims that no longer name the privileged role leave the user
+/// without it, never with a role the latest sign-in withdrew.
+#[tokio::test]
+async fn a_sign_in_racing_a_confirmation_syncs_from_the_confirmed_roles() {
+    use sea_orm::{QuerySelect, TransactionTrait};
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider_with("directory", true, "user").await;
+    let account = fx.user("person@example.test", RoleType::User).await;
+    fx.service
+        .resolve_user(
+            provider.id,
+            &claims("subject-1", "person@example.test"),
+            &admin_role_claim(),
+        )
+        .await
+        .unwrap();
+    assert!(open_elevation(&fx, account.id).await.is_some());
+
+    // A confirmation in progress: it holds the user's row lock, the lock
+    // `confirm_role_elevation` takes, and grants the request under it.
+    let confirmation = fx.db.db.begin().await.unwrap();
+    users::Entity::find_by_id(account.id)
+        .lock_exclusive()
+        .one(&confirmation)
+        .await
+        .unwrap()
+        .unwrap();
+    let admin_id = fx.role_id("admin").await;
+    let user_id = fx.role_id("user").await;
+    let withdrawn = claims("subject-1", "person@example.test");
+    let no_role = no_groups();
+
+    let (signed_in, ()) = tokio::join!(
+        // The IdP no longer claims the privileged role.
+        fx.service.resolve_user(provider.id, &withdrawn, &no_role),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let now = Utc::now();
+            temps_entities::user_roles::ActiveModel {
+                user_id: Set(account.id),
+                role_id: Set(admin_id),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(&confirmation)
+            .await
+            .unwrap();
+            temps_entities::user_roles::Entity::delete_many()
+                .filter(temps_entities::user_roles::Column::UserId.eq(account.id))
+                .filter(temps_entities::user_roles::Column::RoleId.eq(user_id))
+                .exec(&confirmation)
+                .await
+                .unwrap();
+            sso_role_elevations::Entity::delete_by_id(account.id)
+                .exec(&confirmation)
+                .await
+                .unwrap();
+            confirmation.commit().await.unwrap();
+        }
+    );
+
+    assert!(signed_in.unwrap().pending_elevation.is_none());
+    assert_eq!(
+        fx.role_names(account.id).await,
+        vec!["user".to_string()],
+        "the sign-in ran after the confirmation and dropped the role its claims no longer name"
+    );
+    assert!(open_elevation(&fx, account.id).await.is_none());
+}

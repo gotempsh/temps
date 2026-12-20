@@ -127,6 +127,15 @@ pub enum OidcError {
     )]
     ProviderRevokedDuringLogin { provider_id: i32 },
 
+    /// The user's single sign-on link was reset while this sign-in was in
+    /// flight, so the session or challenge it had just created was deleted
+    /// again before the cookie was issued -- see
+    /// `OidcService::assert_identity_bound_for_session`.
+    #[error(
+        "The single sign-on link of user {user_id} at OIDC provider {provider_id} was reset while this sign-in was in progress; the session it created was discarded"
+    )]
+    LinkResetDuringLogin { user_id: i32, provider_id: i32 },
+
     /// The account matched by email is already bound to another subject at
     /// this provider, so the presented identity is not the one that owns it.
     /// Both subjects are carried for the audit record and the server log
@@ -291,6 +300,9 @@ impl From<OidcError> for Problem {
                 .with_detail(err.to_string()),
             OidcError::ProviderRevokedDuringLogin { .. } => problem_new(StatusCode::UNAUTHORIZED)
                 .with_title("Provider Revoked")
+                .with_detail(err.to_string()),
+            OidcError::LinkResetDuringLogin { .. } => problem_new(StatusCode::UNAUTHORIZED)
+                .with_title("Single Sign-On Link Reset")
                 .with_detail(err.to_string()),
             OidcError::InsufficientRole { .. } => problem_new(StatusCode::FORBIDDEN)
                 .with_title("Insufficient Role")
