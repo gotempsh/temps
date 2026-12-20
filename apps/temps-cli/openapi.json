@@ -8113,12 +8113,16 @@
             "description": "Stable name of the gated action, e.g. `create_project`.",
             "type": "string"
           },
+          "can_approve": {
+            "description": "Whether the caller may also approve it: `can_decide`, and the\ncredential that asked still stands (it was not revoked, and it is not\na token Temps minted for a workload). A request nobody can approve can\nstill be rejected. Approving also needs a second factor, which is\nchecked when they try.",
+            "type": "boolean"
+          },
           "can_cancel": {
             "description": "Whether the caller asked for it and can still withdraw it.",
             "type": "boolean"
           },
           "can_decide": {
-            "description": "Whether the caller may approve or reject it: it is pending, they hold\n`approvals:write` and they did not ask for it. Approving also needs a\nsecond factor, which is checked when they try.",
+            "description": "Whether the caller may decide it, which always includes rejecting:\nit is pending, they hold `approvals:write`, and they neither asked for\nit nor created the credential that did.",
             "type": "boolean"
           },
           "created_at": {
@@ -8249,6 +8253,7 @@
           "expires_at",
           "created_at",
           "can_decide",
+          "can_approve",
           "can_cancel"
         ],
         "type": "object"

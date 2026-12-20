@@ -1059,35 +1059,55 @@ fn whoever_stands_behind_a_request_is_not_offered_to_decide_it() {
         decided_by: None,
         credential,
     };
+    // (may decide, i.e. reject; may also approve)
     let offered = |view: ApprovalRequestView| {
-        crate::approvals::types::ApprovalRequestResponse::new(view, viewer).can_decide
+        let response = crate::approvals::types::ApprovalRequestResponse::new(view, viewer);
+        (response.can_decide, response.can_approve)
     };
 
-    assert!(offered(view(Some(REQUESTER), RequestCredential::default())));
-    assert!(!offered(view(Some(APPROVER), RequestCredential::default())));
-    assert!(!offered(view(
-        None,
-        RequestCredential {
-            created_by: Some(APPROVER),
-            ..RequestCredential::default()
-        }
-    )));
-    assert!(!offered(view(
-        None,
-        RequestCredential {
-            created_by: Some(REQUESTER),
-            revoked: true,
-            ..RequestCredential::default()
-        }
-    )));
-    // A token Temps minted for a workload: whoever reads its environment holds it.
-    assert!(!offered(view(
-        None,
-        RequestCredential {
-            unattributed: true,
-            ..RequestCredential::default()
-        }
-    )));
+    assert_eq!(
+        offered(view(Some(REQUESTER), RequestCredential::default())),
+        (true, true)
+    );
+    // Asking, or creating the credential that asked, rules out both.
+    assert_eq!(
+        offered(view(Some(APPROVER), RequestCredential::default())),
+        (false, false)
+    );
+    assert_eq!(
+        offered(view(
+            None,
+            RequestCredential {
+                created_by: Some(APPROVER),
+                ..RequestCredential::default()
+            }
+        )),
+        (false, false)
+    );
+    // A revoked credential, or a token Temps minted for a workload, cannot
+    // have its request approved; anyone else may still reject it, so it does
+    // not wait out its expiry.
+    assert_eq!(
+        offered(view(
+            None,
+            RequestCredential {
+                created_by: Some(REQUESTER),
+                revoked: true,
+                ..RequestCredential::default()
+            }
+        )),
+        (true, false)
+    );
+    assert_eq!(
+        offered(view(
+            None,
+            RequestCredential {
+                unattributed: true,
+                ..RequestCredential::default()
+            }
+        )),
+        (true, false)
+    );
 }
 
 #[tokio::test]

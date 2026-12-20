@@ -4,6 +4,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { ApprovalSettingsResponse } from '../../api/types.gen.js'
 import {
+  decisionHint,
   formatPerson,
   parseBool,
   parseListStatus,
@@ -95,5 +96,13 @@ describe('formatPerson', () => {
     expect(formatPerson({ id: 1, name: 'Ada', email: 'ada@example.com' })).toBe('Ada')
     expect(formatPerson({ id: 1, name: '', email: 'ada@example.com' })).toBe('ada@example.com')
     expect(formatPerson(null)).toBe('-')
+  })
+})
+
+describe('the decision hint', () => {
+  test('says where to approve or reject, or that only rejecting is left', () => {
+    expect(decisionHint({ can_decide: true, can_approve: true })).toContain('Approve or reject')
+    expect(decisionHint({ can_decide: true, can_approve: false })).toContain('cannot be approved')
+    expect(decisionHint({ can_decide: false, can_approve: false })).toBeUndefined()
   })
 })

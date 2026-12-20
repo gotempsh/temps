@@ -26,6 +26,7 @@ import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerifi
 import {
   APPROVAL_SETTINGS_PATH,
   approvalActionLabel,
+  approvalDecisions,
   approvalRequesterKindLabel,
   approvalStatusBadge,
 } from '@/lib/approvals'
@@ -285,7 +286,15 @@ export function ApprovalRequestsPage() {
       className: 'text-right',
       render: (request) => (
         <div className="flex flex-wrap items-center justify-end gap-2">
-          {request.can_decide && (
+          {approvalDecisions(request).rejectOnly && (
+            <span
+              className="text-xs text-muted-foreground"
+              title="The credential that asked was revoked, or is a token Temps minted for a running workload, so nobody can approve this request"
+            >
+              Cannot be approved
+            </span>
+          )}
+          {approvalDecisions(request).approve && (
             <Button
               type="button"
               size="sm"
@@ -297,7 +306,7 @@ export function ApprovalRequestsPage() {
               <span className="ml-1 max-sm:sr-only">Approve</span>
             </Button>
           )}
-          {request.can_decide && (
+          {approvalDecisions(request).reject && (
             <Button
               type="button"
               size="sm"

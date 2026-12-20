@@ -5,6 +5,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   APPROVAL_REQUESTS_PATH,
   approvalActionLabel,
+  approvalDecisions,
   approvalsForProjectPath,
   approvalRequestId,
   approvalRequesterKindLabel,
@@ -115,4 +116,30 @@ test('a project shows how many of its changes wait, and links to them', () => {
   expect(pendingApprovalsLine(1)).toContain('1 change to this service waits')
   expect(pendingApprovalsLine(3)).toContain('3 changes to this service wait')
   expect(approvalsForProjectPath(7)).toBe('/settings/approvals?project=7')
+})
+
+describe('the decisions offered on a request', () => {
+  test('a request someone else asked for can be approved or rejected', () => {
+    expect(approvalDecisions({ can_decide: true, can_approve: true })).toEqual({
+      approve: true,
+      reject: true,
+      rejectOnly: false,
+    })
+  })
+
+  test('a request whose credential no longer stands can only be rejected', () => {
+    expect(approvalDecisions({ can_decide: true, can_approve: false })).toEqual({
+      approve: false,
+      reject: true,
+      rejectOnly: true,
+    })
+  })
+
+  test('the requester, or whoever made their credential, is offered nothing', () => {
+    expect(approvalDecisions({ can_decide: false, can_approve: false })).toEqual({
+      approve: false,
+      reject: false,
+      rejectOnly: false,
+    })
+  })
 })

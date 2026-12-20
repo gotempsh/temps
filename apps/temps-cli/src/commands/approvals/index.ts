@@ -122,6 +122,21 @@ export function registerApprovalsCommands(program: Command): void {
 // Helpers
 // ============================================================================
 
+/**
+ * What the caller can do about a request, in the console. A request whose
+ * credential was revoked, or that a workload's own token asked for, can be
+ * rejected but not approved.
+ */
+export function decisionHint(request: {
+  can_decide: boolean
+  can_approve: boolean
+}): string | undefined {
+  if (!request.can_decide) return undefined
+  return request.can_approve
+    ? 'Approve or reject it in the console: Settings → Approvals'
+    : 'It cannot be approved (the credential that asked no longer stands); reject it in the console: Settings → Approvals'
+}
+
 /** A positive whole number from a flag, or an error naming the flag. */
 export function parsePositiveInt(value: string, flag: string): number {
   const parsed = Number(value)
@@ -372,8 +387,7 @@ function printRequest(request: ApprovalRequestResponse): void {
   for (const detail of request.details) {
     keyValue(detail.label, detail.value)
   }
-  if (request.can_decide) {
-    info('Approve or reject it in the console: Settings → Approvals')
-  }
+  const hint = decisionHint(request)
+  if (hint) info(hint)
   newline()
 }

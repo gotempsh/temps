@@ -145,6 +145,25 @@ export function approvalRequesterKindLabel(kind: string): string {
   return REQUESTER_KINDS[kind] ?? kind.replace(/_/g, ' ')
 }
 
+/**
+ * Which decisions the console offers on a request. Rejecting needs only
+ * `can_decide`; approving also needs `can_approve`, which the server turns off
+ * when the credential that asked was revoked or is a token Temps minted for a
+ * workload. Such a request can still be rejected, so it need not wait out its
+ * expiry; `rejectOnly` says why Approve is missing.
+ */
+export function approvalDecisions(request: {
+  can_decide: boolean
+  can_approve: boolean
+}): { approve: boolean; reject: boolean; rejectOnly: boolean } {
+  const approve = request.can_decide && request.can_approve
+  return {
+    approve,
+    reject: request.can_decide,
+    rejectOnly: request.can_decide && !approve,
+  }
+}
+
 export type ApprovalStatusTone =
   'warning-subtle' | 'success-subtle' | 'destructive-subtle' | 'neutral-subtle'
 

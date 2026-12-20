@@ -165,12 +165,16 @@ pub struct ApprovalRequestResponse {
     pub created_at: DateTime<Utc>,
     pub decided_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
-    /// Whether the caller may approve or reject it: it is pending, they hold
-    /// `approvals:write`, they did not ask for it nor create the credential
-    /// that did, and that credential was not revoked and is not a token Temps
-    /// minted for a workload. Approving also needs a
-    /// second factor, which is checked when they try.
+    /// Whether the caller may decide it, which always includes rejecting:
+    /// it is pending, they hold `approvals:write`, and they neither asked for
+    /// it nor created the credential that did.
     pub can_decide: bool,
+    /// Whether the caller may also approve it: `can_decide`, and the
+    /// credential that asked still stands (it was not revoked, and it is not
+    /// a token Temps minted for a workload). A request nobody can approve can
+    /// still be rejected. Approving also needs a second factor, which is
+    /// checked when they try.
+    pub can_approve: bool,
     /// Whether the caller asked for it and can still withdraw it.
     pub can_cancel: bool,
 }
@@ -179,11 +183,13 @@ impl ApprovalRequestResponse {
     pub fn new(view: ApprovalRequestView, viewer: ApprovalViewer) -> Self {
         // Asking, or creating the credential that asked, rules out deciding.
         let stands_behind = viewer.user_id.is_some_and(|id| view.stands_behind(id));
-        // Nobody can approve what a revoked or workload-minted credential asked.
-        let credential_blocks = view.credential.revoked || view.credential.unattributed;
+        // Nobody can approve what a revoked or workload-minted credential
+        // asked; it can still be rejected.
+        let credential_stands = !view.credential.revoked && !view.credential.unattributed;
         let row = view.request;
         let status = ApprovalRequestStatus::from_stored(&row.status, row.id);
         let pending = status == ApprovalRequestStatus::Pending && row.expires_at > Utc::now();
+        let can_decide = pending && viewer.can_decide && !stands_behind;
         let is_requester = row.requested_by.is_some() && row.requested_by == viewer.user_id;
         let details = serde_json::from_value::<Vec<ApprovalDetailResponse>>(row.details)
             .unwrap_or_else(|error| {
@@ -221,7 +227,8 @@ impl ApprovalRequestResponse {
             created_at: row.created_at,
             decided_at: row.decided_at,
             finished_at: row.finished_at,
-            can_decide: pending && viewer.can_decide && !stands_behind && !credential_blocks,
+            can_decide,
+            can_approve: can_decide && credential_stands,
             can_cancel: pending && is_requester,
         }
     }

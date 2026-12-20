@@ -3938,13 +3938,21 @@ export type ApprovalRequestResponse = {
      */
     action: string;
     /**
+     * Whether the caller may also approve it: `can_decide`, and the
+     * credential that asked still stands (it was not revoked, and it is not
+     * a token Temps minted for a workload). A request nobody can approve can
+     * still be rejected. Approving also needs a second factor, which is
+     * checked when they try.
+     */
+    can_approve: boolean;
+    /**
      * Whether the caller asked for it and can still withdraw it.
      */
     can_cancel: boolean;
     /**
-     * Whether the caller may approve or reject it: it is pending, they hold
-     * `approvals:write` and they did not ask for it. Approving also needs a
-     * second factor, which is checked when they try.
+     * Whether the caller may decide it, which always includes rejecting:
+     * it is pending, they hold `approvals:write`, and they neither asked for
+     * it nor created the credential that did.
      */
     can_decide: boolean;
     created_at: string;
