@@ -338,11 +338,36 @@ async fn build_fixture(
     build_fixture_with_audit(make_checker, Arc::new(NoopAuditLogger)).await
 }
 
+/// [`build_fixture`], or `None` (with a message) when no container runtime
+/// is available. Any other setup error, a failed migration included, fails
+/// the test.
+async fn try_build_fixture(
+    test_name: &str,
+    make_checker: impl FnOnce(i32) -> Option<Arc<dyn ProjectAccessChecker>>,
+) -> Option<Fixture> {
+    match TestDatabase::with_migrations().await {
+        Ok(test_db) => Some(fixture_on(test_db, make_checker, Arc::new(NoopAuditLogger)).await),
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Skipping {test_name}: {error}");
+            None
+        }
+        Err(error) => panic!("{test_name} database setup failed: {error}"),
+    }
+}
+
 async fn build_fixture_with_audit(
     make_checker: impl FnOnce(i32) -> Option<Arc<dyn ProjectAccessChecker>>,
     audit_service: Arc<dyn AuditLogger>,
 ) -> Fixture {
     let test_db = TestDatabase::with_migrations().await.unwrap();
+    fixture_on(test_db, make_checker, audit_service).await
+}
+
+async fn fixture_on(
+    test_db: TestDatabase,
+    make_checker: impl FnOnce(i32) -> Option<Arc<dyn ProjectAccessChecker>>,
+    audit_service: Arc<dyn AuditLogger>,
+) -> Fixture {
     let db = test_db.connection_arc();
     let config_service = create_mock_config_service(&db);
     let snapshot_cache = Arc::new(crate::services::StatusSnapshotCache::new(db.clone()));
@@ -1174,13 +1199,25 @@ async fn send_as(
     method: &str,
     uri: String,
 ) -> (StatusCode, serde_json::Value) {
+    send_with(fx, Some(auth), method, uri).await
+}
+
+/// Send a request through the router, as `auth` or without credentials.
+async fn send_with(
+    fx: &Fixture,
+    auth: Option<AuthContext>,
+    method: &str,
+    uri: String,
+) -> (StatusCode, serde_json::Value) {
     use tower::ServiceExt;
     let mut request = axum::http::Request::builder()
         .method(method)
         .uri(&uri)
         .body(axum::body::Body::empty())
         .expect("request");
-    request.extensions_mut().insert(auth);
+    if let Some(auth) = auth {
+        request.extensions_mut().insert(auth);
+    }
     let response = create_router::<TestAppState>()
         .with_state(fx.app_state.clone())
         .oneshot(request)
@@ -1212,7 +1249,14 @@ fn reader_key_scoped_to(project_id: i32, environment_id: Option<i32>) -> AuthCon
 /// incidents, by project and by ID, and nothing of another project.
 #[tokio::test]
 async fn project_key_reads_only_its_own_projects_uptime_monitors() {
-    let fx = build_fixture(|_| None).await;
+    let Some(fx) = try_build_fixture(
+        "project_key_reads_only_its_own_projects_uptime_monitors",
+        |_| None,
+    )
+    .await
+    else {
+        return;
+    };
     let own = reader_key_scoped_to(fx.project_id, None);
     for uri in [
         format!("/projects/{}/status", fx.project_id),
@@ -1298,7 +1342,11 @@ async fn project_key_reads_only_its_own_projects_uptime_monitors() {
 /// float, so any resolved incident turned the read into a 500.
 #[tokio::test]
 async fn incident_buckets_answer_with_a_resolved_incident() {
-    let fx = build_fixture(|_| None).await;
+    let Some(fx) =
+        try_build_fixture("incident_buckets_answer_with_a_resolved_incident", |_| None).await
+    else {
+        return;
+    };
     fx.app_state
         .status_page_service
         .incident_service()
@@ -1338,7 +1386,11 @@ async fn incident_buckets_answer_with_a_resolved_incident() {
 /// and every by-ID read of the neighbour's monitor or incident is refused.
 #[tokio::test]
 async fn project_key_reads_nothing_of_a_neighbour_project() {
-    let fx = build_fixture(|_| None).await;
+    let Some(fx) =
+        try_build_fixture("project_key_reads_nothing_of_a_neighbour_project", |_| None).await
+    else {
+        return;
+    };
     let db = fx._db.connection_arc();
     let service = &fx.app_state.status_page_service;
     let neighbour = create_test_project(&db).await;
@@ -1503,6 +1555,72 @@ async fn project_key_reads_nothing_of_a_neighbour_project() {
             body["type"], "https://temps.sh/probs/cross-project-access-denied",
             "{uri}"
         );
+    }
+}
+
+/// #2489: each of the ten status-page reads a project key may make answers
+/// 401 with Problem Details without credentials, 403 to a key scoped to
+/// another existing project, and 200 to a key scoped to the owning project.
+/// None of them hides a foreign record behind a 404: routes that name the
+/// project are refused by the key scope (`api-key-scope-denied`), and
+/// routes by monitor or incident ID resolve the owning project and are
+/// refused by its guard (`cross-project-access-denied`).
+#[tokio::test]
+async fn project_key_reads_answer_401_403_and_200_by_credential() {
+    let Some(fx) = try_build_fixture(
+        "project_key_reads_answer_401_403_and_200_by_credential",
+        |_| None,
+    )
+    .await
+    else {
+        return;
+    };
+    let other_project = create_test_project(&fx._db.connection_arc()).await;
+    let (project, monitor, incident) = (fx.project_id, fx.monitor_id, fx.incident_id);
+    const SCOPE_DENIED: &str = "https://temps.sh/probs/api-key-scope-denied";
+    const CROSS_PROJECT: &str = "https://temps.sh/probs/cross-project-access-denied";
+    let reads = [
+        (format!("/projects/{project}/status"), SCOPE_DENIED),
+        (format!("/projects/{project}/monitors"), SCOPE_DENIED),
+        (format!("/projects/{project}/incidents"), SCOPE_DENIED),
+        (
+            format!("/projects/{project}/incidents/bucketed"),
+            SCOPE_DENIED,
+        ),
+        (format!("/monitors/{monitor}"), CROSS_PROJECT),
+        (format!("/monitors/{monitor}/current-status"), CROSS_PROJECT),
+        (format!("/monitors/{monitor}/uptime"), CROSS_PROJECT),
+        (format!("/monitors/{monitor}/bucketed"), CROSS_PROJECT),
+        (format!("/incidents/{incident}"), CROSS_PROJECT),
+        (format!("/incidents/{incident}/updates"), CROSS_PROJECT),
+    ];
+    for (uri, refusal) in reads {
+        let (status, body) = send_with(&fx, None, "GET", uri.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}: {body}");
+        // The shared `RequireAuth` rejection: Problem Details with a type,
+        // title and detail (RFC 7807 makes `status` optional).
+        assert!(body["type"].is_string(), "{uri}: {body}");
+        assert_eq!(body["title"], "Authentication Required", "{uri}: {body}");
+        assert!(body["detail"].is_string(), "{uri}: {body}");
+
+        let (status, body) = send_with(
+            &fx,
+            Some(reader_key_scoped_to(other_project.id, None)),
+            "GET",
+            uri.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        assert_eq!(body["type"], refusal, "{uri}: {body}");
+
+        let (status, body) = send_with(
+            &fx,
+            Some(reader_key_scoped_to(project, None)),
+            "GET",
+            uri.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
     }
 }
 

@@ -712,6 +712,13 @@ mod tests {
         assert_eq!(listed, vec![i64::from(own_monitor)], "{body}");
         assert_eq!(body["total"], 1, "{body}");
         let (status, body) = send(format!(
+            "/projects/{project_id}/cron-monitors/{own_monitor}"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["id"], own_monitor, "{body}");
+        assert_eq!(body["project_id"], project_id, "{body}");
+        let (status, body) = send(format!(
             "/projects/{project_id}/cron-monitors/{own_monitor}/runs"
         ))
         .await;
