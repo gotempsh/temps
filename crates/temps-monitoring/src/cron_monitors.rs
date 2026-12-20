@@ -1052,13 +1052,15 @@ impl CronMonitorService {
                         .is_none_or(|previous| configured > previous);
                     if raised && active != severity.as_str() {
                         // Guarded by the severity read, so a concurrent change
-                        // is not announced twice. The announced list starts
-                        // with the old severity for an alarm that predates it.
-                        // A silenced alarm takes the new severity but is not
-                        // announced at it: the operator muted this failure,
-                        // and routes that never heard of it must not hear of
-                        // its recovery either.
-                        let changed=tx.query_one(sql(&format!("UPDATE alarms SET severity=$3,metadata=jsonb_set(COALESCE(metadata,'{{}}'::jsonb),'{{{key}}}',COALESCE(metadata->'{key}',jsonb_build_array(severity))||CASE WHEN silenced_until>now() THEN '[]'::jsonb ELSE jsonb_build_array($3::text) END),updated_at=now() WHERE id=$1 AND project_id=$2 AND alarm_type='cron_job_failed' AND status IN ('firing','acknowledged') AND severity=$4 RETURNING COALESCE(silenced_until>now(),false) AS silenced",key=crate::ANNOUNCED_SEVERITIES),vec![id.into(),monitor.project_id.into(),severity.as_str().into(),active.into()])).await?;
+                        // is not announced twice. The new severity joins the
+                        // announced list only once its notification is
+                        // delivered, after this commits (`notify_alarm_escalated`);
+                        // an alarm that predates the list starts it with its
+                        // old severity. A silenced alarm takes the new
+                        // severity but is not announced at it: the operator
+                        // muted this failure, and routes that never heard of
+                        // it must not hear of its recovery either.
+                        let changed=tx.query_one(sql(&format!("UPDATE alarms SET severity=$3,metadata=jsonb_set(COALESCE(metadata,'{{}}'::jsonb),'{{{key}}}',COALESCE(metadata->'{key}',jsonb_build_array(severity))),updated_at=now() WHERE id=$1 AND project_id=$2 AND alarm_type='cron_job_failed' AND status IN ('firing','acknowledged') AND severity=$4 RETURNING COALESCE(silenced_until>now(),false) AS silenced",key=crate::ANNOUNCED_SEVERITIES),vec![id.into(),monitor.project_id.into(),severity.as_str().into(),active.into()])).await?;
                         match changed {
                             Some(row) if row.try_get::<bool>("", "silenced")? => {
                                 tracing::info!(alarm_id = id, project_id = monitor.project_id, monitor_id = monitor.id, severity = severity.as_str(), "Cron failure alarm raised while silenced; not announced");
@@ -1086,6 +1088,8 @@ impl CronMonitorService {
 
         }
         tx.commit().await?;
+        // Each is re-checked as it is sent: an alarm resolved or silenced
+        // while an earlier one was being sent is skipped.
         for (alarm_id, request) in &escalated {
             alarms.notify_alarm_escalated(*alarm_id, request).await;
         }
@@ -1101,8 +1105,9 @@ impl CronMonitorService {
     ) -> Result<crate::FireAlarmRequest, CronMonitorError> {
         let recent = self.runs(monitor.project_id, monitor.id, 1, 0).await?;
         let mut metadata = serde_json::json!({"cron_monitor_id":monitor.id,"monitor_slug":monitor.slug,"config":monitor.config,"latest_run":recent.first(),"consecutive_failures":monitor.consecutive_failures});
-        // Its recovery is routed at every severity it is announced at.
-        metadata[crate::ANNOUNCED_SEVERITIES] = serde_json::json!([severity.as_str()]);
+        // Its recovery is routed at every severity it is delivered at; the
+        // alarm service records them as they are.
+        metadata[crate::ANNOUNCED_SEVERITIES] = serde_json::json!([]);
         Ok(crate::FireAlarmRequest {
             project_id:Some(monitor.project_id),environment_id:monitor.environment_id,
             deployment_id:None,container_id:None,service_id:None,

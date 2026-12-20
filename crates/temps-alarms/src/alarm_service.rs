@@ -563,11 +563,15 @@ pub struct BulkAlarmOutcome {
     pub remaining: u64,
 }
 
-/// Alarm metadata key listing every severity an alarm's notifications were
-/// routed at (a JSON array such as `["warning","critical"]`). A source that
-/// records it gets one recovery per listed severity, reaching every route
-/// its failure reached; the leading underscore keeps it out of rendered
-/// notifications.
+/// Alarm metadata key listing every severity at which an alarm's failure
+/// notification was delivered (a JSON array such as
+/// `["warning","critical"]`). A source opts in by putting the key in its
+/// [`FireAlarmRequest::metadata`]; [`AlarmService`] then stores it empty
+/// and adds a severity only once a notification at it was delivered, not
+/// when it was throttled or the alarm had closed. The alarm's recovery is
+/// routed at exactly those severities, and is not sent when the list is
+/// empty: no route heard of the failure. The leading underscore keeps it
+/// out of rendered notifications.
 pub const ANNOUNCED_SEVERITIES: &str = "_announced_severities";
 
 impl AlarmSeverity {
@@ -582,14 +586,21 @@ impl AlarmSeverity {
     }
 }
 
+/// Whether a request opts its alarm into [`ANNOUNCED_SEVERITIES`].
+fn tracks_announcements(metadata: Option<&serde_json::Value>) -> bool {
+    metadata.is_some_and(|metadata| metadata.get(ANNOUNCED_SEVERITIES).is_some())
+}
+
 /// The readable severities `alarm` records under [`ANNOUNCED_SEVERITIES`],
-/// least severe first and without repeats; empty when it records none.
-fn announced_severities(alarm: &alarms::Model) -> Vec<AlarmSeverity> {
-    let mut announced: Vec<AlarmSeverity> = alarm
+/// least severe first and without repeats, or `None` for an alarm that does
+/// not track them.
+fn announced_severities(alarm: &alarms::Model) -> Option<Vec<AlarmSeverity>> {
+    let recorded = alarm
         .metadata
         .as_ref()
-        .and_then(|metadata| metadata.get(ANNOUNCED_SEVERITIES))
-        .and_then(serde_json::Value::as_array)
+        .and_then(|metadata| metadata.get(ANNOUNCED_SEVERITIES))?;
+    let mut announced: Vec<AlarmSeverity> = recorded
+        .as_array()
         .into_iter()
         .flatten()
         .filter_map(serde_json::Value::as_str)
@@ -601,7 +612,7 @@ fn announced_severities(alarm: &alarms::Model) -> Vec<AlarmSeverity> {
         AlarmSeverity::Critical => 2,
     });
     announced.dedup();
-    announced
+    Some(announced)
 }
 
 /// How [`AlarmService`] delivers a fired alarm's individual notification.
@@ -671,6 +682,10 @@ impl AlarmService {
     /// emits no `Job::AlarmFired`; the caller has already updated the alarm
     /// row. The notification keeps the backoff, as
     /// [`Self::fire_alarm_with_backoff`] does.
+    ///
+    /// Sent only while the alarm is still open, unsilenced and at that
+    /// severity (see [`Self::announce`]): a caller announcing a batch after
+    /// its commit must not page for an alarm resolved in the meantime.
     pub async fn notify_alarm_escalated(&self, alarm_id: i32, request: &FireAlarmRequest) {
         info!(
             alarm_id,
@@ -679,7 +694,71 @@ impl AlarmService {
             project_id = ?request.project_id,
             "Alarm escalated"
         );
-        self.send_alarm_notification(request, alarm_id, false).await;
+        self.announce(alarm_id, request, false).await;
+    }
+
+    /// Send `request`'s notification for alarm `alarm_id` and, once it was
+    /// delivered, add its severity to the alarm's [`ANNOUNCED_SEVERITIES`].
+    ///
+    /// Holds the alarm row locked from the check to the record, and sends
+    /// nothing unless the alarm is still open, unsilenced and at
+    /// `request.severity`. A resolve therefore waits for the send and routes
+    /// its recovery at the severity just delivered, and cannot be overtaken
+    /// by a failure notification sent after it. A notification that was
+    /// throttled, or that no destination accepted, is not recorded, so no
+    /// route receives an all-clear for a failure it never received.
+    /// Failures are logged, not propagated. Returns whether it was recorded.
+    async fn announce(
+        &self,
+        alarm_id: i32,
+        request: &FireAlarmRequest,
+        bypass_backoff: bool,
+    ) -> bool {
+        use sea_orm::TransactionTrait;
+        let severity = request.severity.as_str();
+        let announced = async {
+            let txn = self.db.begin().await?;
+            let open = txn
+                .query_one(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT id FROM alarms WHERE id=$1 AND status IN ('firing','acknowledged') AND severity=$2 AND (silenced_until IS NULL OR silenced_until<=now()) FOR UPDATE",
+                    [alarm_id.into(), severity.into()],
+                ))
+                .await?;
+            if open.is_none() {
+                info!(alarm_id, severity, "Alarm no longer open, unsilenced and at this severity; not announced");
+                return Ok::<bool, sea_orm::DbErr>(false);
+            }
+            let notification = self.alarm_notification(request, bypass_backoff).await;
+            let delivered = match self
+                .notification_service
+                .send_notification_confirmed(notification)
+                .await
+            {
+                Ok(delivered) => delivered,
+                Err(e) => {
+                    error!(alarm_id, severity, error = %e, "Failed to send alarm notification");
+                    false
+                }
+            };
+            if !delivered {
+                info!(alarm_id, severity, "Alarm notification throttled or undelivered; its recovery will not be routed at this severity");
+                return Ok(false);
+            }
+            txn.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!("UPDATE alarms SET metadata=jsonb_set(COALESCE(metadata,'{{}}'::jsonb),'{{{ANNOUNCED_SEVERITIES}}}',COALESCE(metadata->'{ANNOUNCED_SEVERITIES}','[]'::jsonb)||jsonb_build_array($2::text)) WHERE id=$1"),
+                [alarm_id.into(), severity.into()],
+            ))
+            .await?;
+            txn.commit().await?;
+            Ok(true)
+        }
+        .await;
+        announced.unwrap_or_else(|e| {
+            error!(alarm_id, severity, error = %e, "Failed to record the severity an alarm was announced at");
+            false
+        })
     }
 
     /// Fire a new alarm WITHOUT sending its individual notification, but otherwise
@@ -717,6 +796,12 @@ impl AlarmService {
         }
 
         let now = Utc::now();
+        // A tracking alarm records only what is delivered, after the insert.
+        let tracks = tracks_announcements(request.metadata.as_ref());
+        let mut stored_metadata = request.metadata.clone();
+        if let Some(metadata) = stored_metadata.as_mut().filter(|_| tracks) {
+            metadata[ANNOUNCED_SEVERITIES] = serde_json::json!([]);
+        }
 
         let alarm = alarms::ActiveModel {
             project_id: Set(request.project_id),
@@ -729,7 +814,7 @@ impl AlarmService {
             status: Set(AlarmStatus::Firing.as_str().to_string()),
             title: Set(request.title.clone()),
             message: Set(Some(request.message.clone())),
-            metadata: Set(request.metadata.clone()),
+            metadata: Set(stored_metadata),
             fired_at: Set(now),
             ..Default::default()
         };
@@ -760,15 +845,18 @@ impl AlarmService {
 
         // Send the individual notification via the existing notification system,
         // unless the caller suppressed it (e.g. to send one combined digest).
-        match notify {
-            Notify::Silent => {}
-            Notify::Individual => {
-                let bypass_backoff = request.severity == AlarmSeverity::Critical;
-                self.send_alarm_notification(&request, alarm_id, bypass_backoff)
-                    .await;
+        let bypass_backoff = match notify {
+            Notify::Silent => None,
+            Notify::Individual => Some(request.severity == AlarmSeverity::Critical),
+            Notify::IndividualWithBackoff => Some(false),
+        };
+        match bypass_backoff {
+            None => {}
+            Some(bypass_backoff) if tracks => {
+                self.announce(alarm_id, &request, bypass_backoff).await;
             }
-            Notify::IndividualWithBackoff => {
-                self.send_alarm_notification(&request, alarm_id, false)
+            Some(bypass_backoff) => {
+                self.send_alarm_notification(&request, alarm_id, bypass_backoff)
                     .await;
             }
         }
@@ -916,9 +1004,11 @@ impl AlarmService {
                 operation: format!("resolve alarm {}", alarm_id),
                 reason: e.to_string(),
             })?;
-        if resolved.is_empty() {
+        // The row as the write left it: an escalation that committed after
+        // the read above added a severity its recovery must reach.
+        let Some(alarm) = resolved.into_iter().next() else {
             return Ok(());
-        }
+        };
 
         info!("Alarm resolved: id={}, type={}", alarm_id, alarm.alarm_type);
 
@@ -1884,6 +1974,11 @@ impl AlarmService {
             .filter(project_id_filter(project_id))
             .filter(alarms::Column::Id.is_in(target_ids.clone()))
             .filter(alarms::Column::Status.is_in(eligible.iter().copied()));
+        // The selection read no locks: an alarm whose severity (or any other
+        // filtered column) changed since must no longer match.
+        if let BulkAlarmSelector::Matching(filters) = &selector {
+            update = update.filter(alarm_filters_condition(filters));
+        }
         update = match action {
             BulkAlarmAction::Acknowledge => update
                 .col_expr(
@@ -2294,6 +2389,25 @@ impl AlarmService {
         alarm_id: i32,
         bypass_backoff: bool,
     ) {
+        let notification = self.alarm_notification(request, bypass_backoff).await;
+        if let Err(e) = self
+            .notification_service
+            .send_notification(notification)
+            .await
+        {
+            error!(
+                "Failed to send alarm notification for alarm {}: {}",
+                alarm_id, e
+            );
+        }
+    }
+
+    /// The notification announcing `request`'s alarm.
+    async fn alarm_notification(
+        &self,
+        request: &FireAlarmRequest,
+        bypass_backoff: bool,
+    ) -> NotificationData {
         let mut metadata = self
             .build_notification_metadata(
                 request.project_id,
@@ -2314,7 +2428,7 @@ impl AlarmService {
             }
         }
 
-        let notification = NotificationData {
+        NotificationData {
             id: uuid::Uuid::new_v4().to_string(),
             title: request.title.clone(),
             message: request.message.clone(),
@@ -2324,17 +2438,6 @@ impl AlarmService {
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: bypass_backoff,
-        };
-
-        if let Err(e) = self
-            .notification_service
-            .send_notification(notification)
-            .await
-        {
-            error!(
-                "Failed to send alarm notification for alarm {}: {}",
-                alarm_id, e
-            );
         }
     }
 
@@ -2400,12 +2503,23 @@ impl AlarmService {
     /// An alarm that records the severities it was announced at (see
     /// [`ANNOUNCED_SEVERITIES`]) sends one recovery routed at all of them, so
     /// every route that received its failure receives its recovery, and a
-    /// destination on a route covering several of them receives it once. Any
-    /// other alarm recovers once, routed as its normal priority implies
+    /// destination on a route covering several of them receives it once. It
+    /// skips the backoff, which already held back its failure: it answers a
+    /// delivered page, at most once per alarm, and an earlier alarm's
+    /// recovery under the same title must not swallow it. When it recorded
+    /// none, no route heard of the failure and none is told of the recovery.
+    /// Any other alarm recovers once, routed as its normal priority implies
     /// (`warning`). Either way the recovery carries no severity of its own,
     /// so it renders as an ordinary notice, not as a new critical event.
     async fn send_resolved_notification(&self, alarm: &alarms::Model, detail: Option<&str>) {
         let announced = announced_severities(alarm);
+        if announced.as_ref().is_some_and(Vec::is_empty) {
+            info!(
+                alarm_id = alarm.id,
+                "No failure notification of this alarm was delivered; no recovery sent"
+            );
+            return;
+        }
         let mut metadata = self
             .build_notification_metadata(alarm.project_id, alarm.service_id, alarm.environment_id)
             .await;
@@ -2429,18 +2543,25 @@ impl AlarmService {
             bypass_throttling: false,
         };
 
-        let sent = if announced.is_empty() {
-            self.notification_service
-                .send_notification(notification)
-                .await
-        } else {
-            let severities: Vec<String> = announced
-                .iter()
-                .map(|severity| severity.as_str().to_string())
-                .collect();
-            self.notification_service
-                .send_notification_routed_at(notification, &severities)
-                .await
+        let sent = match announced {
+            None => {
+                self.notification_service
+                    .send_notification(notification)
+                    .await
+            }
+            Some(announced) => {
+                let severities: Vec<String> = announced
+                    .iter()
+                    .map(|severity| severity.as_str().to_string())
+                    .collect();
+                let notification = NotificationData {
+                    bypass_throttling: true,
+                    ..notification
+                };
+                self.notification_service
+                    .send_notification_routed_at(notification, &severities)
+                    .await
+            }
         };
         if let Err(e) = sent {
             error!(
@@ -3218,11 +3339,22 @@ mod tests {
         assert!(bypassed.bypass_throttling);
     }
 
+    /// One row for the announcement's check that the alarm is still open.
+    fn open_alarm_row(id: i32) -> Vec<std::collections::BTreeMap<&'static str, sea_orm::Value>> {
+        vec![maplit::btreemap! { "id" => sea_orm::Value::Int(Some(id)) }]
+    }
+
     /// An escalation notifies at the raised severity, keeps the backoff and
-    /// creates nothing: no query, no `AlarmFired` job.
+    /// creates nothing: no insert, no `AlarmFired` job.
     #[tokio::test]
     async fn an_escalated_alarm_notifies_at_its_new_severity_without_firing_again() {
-        let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([open_alarm_row(7)])
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection();
         let notifications = Arc::new(TrackingNotificationService::new());
         let jobs = Arc::new(TrackingJobQueue::new());
         let service = AlarmService::new(Arc::new(db), notifications.clone(), jobs.clone());
@@ -3286,12 +3418,305 @@ mod tests {
             "an all-clear does not render as critical"
         );
         assert!(sent.title.starts_with("Resolved: "), "{sent:?}");
-        assert!(!sent.bypass_throttling);
+        // An earlier alarm's recovery under the same title must not hold it
+        // back for a day: it answers a page that was delivered.
+        assert!(sent.bypass_throttling);
+
+        let unheard = resolve(Some(serde_json::json!({
+            "cron_monitor_id": 3,
+            ANNOUNCED_SEVERITIES: [],
+        })))
+        .await;
+        assert!(
+            unheard.is_empty(),
+            "no route heard of the failure, so none hears of its recovery: {unheard:?}"
+        );
 
         let legacy = resolve(Some(serde_json::json!({"cron_monitor_id": 3}))).await;
         assert_eq!(legacy.len(), 1);
         assert_eq!(legacy[0].0.severity, None);
         assert_eq!(legacy[0].1, None, "a plain send, not a routed one");
+        assert!(!legacy[0].0.bypass_throttling);
+    }
+
+    /// The recovery is routed from the row the resolve wrote, not the one it
+    /// read first: an escalation committed in between reached the critical
+    /// routes, and they must hear the all-clear.
+    #[tokio::test]
+    async fn a_recovery_reaches_a_severity_announced_after_the_resolve_read_the_alarm() {
+        let alarm = |announced: serde_json::Value| alarms::Model {
+            metadata: Some(serde_json::json!({ ANNOUNCED_SEVERITIES: announced })),
+            ..sample_alarm(1, "cron_job_failed", "critical", "firing")
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[alarm(serde_json::json!(["warning"]))]])
+            .append_query_results([[alarm(serde_json::json!(["warning", "critical"]))]])
+            .into_connection();
+        let notifications = Arc::new(RecordingNotificationService::default());
+        let service = AlarmService::new(
+            Arc::new(db),
+            notifications.clone(),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        service.resolve_alarm(1, Some(1)).await.expect("resolve");
+        let sent = notifications.all();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            sent[0].1.as_deref(),
+            Some(&["warning".to_string(), "critical".to_string()][..])
+        );
+    }
+
+    /// Records every notification and reports each as delivered or not.
+    struct ConfirmingNotificationService {
+        delivered: bool,
+        sent: std::sync::Mutex<Vec<NotificationData>>,
+    }
+
+    impl ConfirmingNotificationService {
+        fn new(delivered: bool) -> Arc<Self> {
+            Arc::new(Self {
+                delivered,
+                sent: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+        fn sent(&self) -> Vec<NotificationData> {
+            self.sent
+                .lock()
+                .expect("notification mutex poisoned")
+                .clone()
+        }
+    }
+
+    #[async_trait]
+    impl NotificationService for ConfirmingNotificationService {
+        async fn send_notification(
+            &self,
+            notification: NotificationData,
+        ) -> Result<(), NotificationError> {
+            self.sent
+                .lock()
+                .expect("notification mutex poisoned")
+                .push(notification);
+            Ok(())
+        }
+        async fn send_notification_confirmed(
+            &self,
+            notification: NotificationData,
+        ) -> Result<bool, NotificationError> {
+            self.send_notification(notification).await?;
+            Ok(self.delivered)
+        }
+        async fn send_email(&self, _message: EmailMessage) -> Result<(), NotificationError> {
+            Ok(())
+        }
+        async fn is_configured(&self) -> Result<bool, NotificationError> {
+            Ok(true)
+        }
+    }
+
+    /// Every SQL statement the mock connection ran, in order.
+    fn statements(db: Arc<DatabaseConnection>) -> Vec<String> {
+        Arc::try_unwrap(db)
+            .expect("the service released its handle")
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements().iter().map(|s| s.sql.clone()))
+            .collect()
+    }
+
+    fn records_announcement(sql: &str) -> bool {
+        sql.starts_with("UPDATE alarms SET metadata") && sql.contains(ANNOUNCED_SEVERITIES)
+    }
+
+    /// An escalation queued in a batch is sent after the batch commits. An
+    /// alarm resolved, silenced or re-raised while an earlier one was being
+    /// sent no longer matches the check, and nobody is paged for it.
+    #[tokio::test]
+    async fn an_escalation_of_an_alarm_closed_since_its_batch_committed_pages_no_one() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([
+                    Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new(),
+                ])
+                .into_connection(),
+        );
+        let notifications = ConfirmingNotificationService::new(true);
+        let service = AlarmService::new(
+            db.clone(),
+            notifications.clone(),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        let request = FireAlarmRequest {
+            severity: AlarmSeverity::Critical,
+            ..sample_fire_request()
+        };
+        service.notify_alarm_escalated(7, &request).await;
+        assert!(
+            notifications.sent().is_empty(),
+            "{:?}",
+            notifications.sent()
+        );
+        drop(service);
+        let statements = statements(db);
+        let check = statements
+            .iter()
+            .find(|sql| sql.starts_with("SELECT"))
+            .expect("the alarm was checked");
+        for expected in [
+            "status IN ('firing','acknowledged')",
+            "severity=$2",
+            "silenced_until",
+            "FOR UPDATE",
+        ] {
+            assert!(check.contains(expected), "{expected} not in: {check}");
+        }
+        assert!(!statements.iter().any(|sql| records_announcement(sql)));
+    }
+
+    /// An escalation's severity is recorded for the recovery only once its
+    /// notification was delivered: a throttled one reached no route, and a
+    /// critical-only route must not get an all-clear for it.
+    #[tokio::test]
+    async fn an_escalation_is_recorded_for_the_recovery_only_once_delivered() {
+        async fn escalate(delivered: bool) -> (Vec<NotificationData>, Vec<String>) {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([open_alarm_row(7)])
+                    .append_exec_results([MockExecResult {
+                        last_insert_id: 0,
+                        rows_affected: 1,
+                    }])
+                    .into_connection(),
+            );
+            let notifications = ConfirmingNotificationService::new(delivered);
+            let service = AlarmService::new(
+                db.clone(),
+                notifications.clone(),
+                Arc::new(TrackingJobQueue::new()),
+            );
+            let request = FireAlarmRequest {
+                severity: AlarmSeverity::Critical,
+                ..sample_fire_request()
+            };
+            service.notify_alarm_escalated(7, &request).await;
+            drop(service);
+            (notifications.sent(), statements(db))
+        }
+
+        let (sent, statements) = escalate(true).await;
+        assert_eq!(sent.len(), 1);
+        assert!(
+            statements.iter().any(|sql| records_announcement(sql)),
+            "{statements:?}"
+        );
+
+        let (sent, statements) = escalate(false).await;
+        assert_eq!(sent.len(), 1, "it was still attempted");
+        assert!(
+            !statements.iter().any(|sql| records_announcement(sql)),
+            "{statements:?}"
+        );
+    }
+
+    /// A new alarm that tracks its announcements is stored with none, and
+    /// records its severity only once its failure notification is delivered.
+    #[tokio::test]
+    async fn a_throttled_failure_notification_is_not_recorded_for_the_recovery() {
+        let alarm = sample_alarm(1, "cron_job_failed", "critical", "firing");
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[maplit::btreemap! {
+                    "num_items" => sea_orm::Value::BigInt(Some(0)),
+                }]])
+                .append_query_results([[alarm]])
+                .append_query_results([open_alarm_row(1)])
+                .into_connection(),
+        );
+        let notifications = ConfirmingNotificationService::new(false);
+        let service = AlarmService::new(
+            db.clone(),
+            notifications.clone(),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        let request = FireAlarmRequest {
+            severity: AlarmSeverity::Critical,
+            metadata: Some(serde_json::json!({ ANNOUNCED_SEVERITIES: ["critical"] })),
+            ..sample_fire_request()
+        };
+        let fired = service
+            .fire_alarm_with_backoff(request)
+            .await
+            .expect("fire");
+        assert_eq!(fired, Some(1));
+        assert_eq!(notifications.sent().len(), 1);
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("the service released its handle")
+            .into_transaction_log();
+        let insert = log
+            .iter()
+            .flat_map(|transaction| transaction.statements().iter())
+            .find(|statement| statement.sql.starts_with("INSERT INTO \"alarms\""))
+            .expect("the alarm was inserted");
+        let stored = format!("{:?}", insert.values);
+        assert!(
+            stored.contains(r#""_announced_severities": Array []"#),
+            "stored as announced at nothing yet: {stored}"
+        );
+        assert!(!log
+            .iter()
+            .flat_map(|transaction| transaction.statements().iter())
+            .any(|statement| records_announcement(&statement.sql)));
+    }
+
+    /// A bulk action selects its alarms without a lock, so the write
+    /// re-applies the filter: an alarm raised to critical since the select
+    /// is not resolved by a warning-only bulk resolve.
+    #[tokio::test]
+    async fn a_bulk_action_rechecks_its_filter_in_the_write() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[maplit::btreemap! {
+                    "num_items" => sea_orm::Value::BigInt(Some(1)),
+                }]])
+                .append_query_results([[maplit::btreemap! {
+                    "id" => sea_orm::Value::Int(Some(4)),
+                }]])
+                .append_query_results([Vec::<alarms::Model>::new()])
+                .append_query_results([[maplit::btreemap! {
+                    "num_items" => sea_orm::Value::BigInt(Some(1)),
+                }]])
+                .into_connection(),
+        );
+        let service = AlarmService::new(
+            db.clone(),
+            Arc::new(TrackingNotificationService::new()),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        let outcome = service
+            .bulk_update_alarms(
+                Some(1),
+                BulkAlarmSelector::Matching(AlarmFilters {
+                    severity: Some(AlarmSeverity::Warning),
+                    ..Default::default()
+                }),
+                BulkAlarmAction::Resolve,
+                9,
+            )
+            .await
+            .expect("bulk resolve");
+        assert!(
+            outcome.updated_ids.is_empty(),
+            "the raised alarm was left alone"
+        );
+        drop(service);
+        let statements = statements(db);
+        let update = statements
+            .iter()
+            .find(|sql| sql.starts_with("UPDATE \"alarms\""))
+            .expect("the guarded update ran");
+        assert!(update.contains(r#""severity" = "#), "{update}");
     }
 
     /// A notification and, for a routed send, the severities it was routed at.
