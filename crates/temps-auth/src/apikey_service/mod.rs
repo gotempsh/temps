@@ -509,6 +509,8 @@ pub struct ValidatedApiKey {
     pub scope: Option<temps_authz::ApiKeyScope>,
     /// The vault bundle of an agent key (`tkv_`).
     pub bundle_id: Option<String>,
+    /// Which secret of an agent key authenticated, for its session starts.
+    pub credential: Option<temps_authz::AgentKeyCredential>,
 }
 
 impl ValidatedApiKey {
@@ -522,6 +524,7 @@ impl ValidatedApiKey {
         )
         .with_api_key_scope(self.scope)
         .with_api_key_bundle(self.bundle_id)
+        .with_agent_key_credential(self.credential)
     }
 }
 
@@ -1142,6 +1145,10 @@ impl ApiKeyService {
         };
 
         self.record_last_used(&api_key_model).await;
+        let credential = api_key_model
+            .bundle_id
+            .as_ref()
+            .map(|_| temps_authz::AgentKeyCredential::new(api_key_model.key_hash.clone()));
 
         Ok(ValidatedApiKey {
             user,
@@ -1151,6 +1158,7 @@ impl ApiKeyService {
             id: api_key_model.id,
             scope,
             bundle_id: api_key_model.bundle_id,
+            credential,
         })
     }
 

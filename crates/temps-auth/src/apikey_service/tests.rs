@@ -2360,6 +2360,8 @@ async fn resending_the_stored_expiry_does_not_write_it() {
         .map(|t| format!("{t:?}"))
         .find(|t| t.contains("UPDATE"))
         .expect("the key is updated");
+    // The transaction also holds the locking read; look at the UPDATE alone.
+    let update = &update[update.find("UPDATE").unwrap_or(0)..];
     let set = update.split(" WHERE ").next().unwrap_or_default();
     assert!(set.contains("is_active"), "{update}");
     assert!(!set.contains("expires_at"), "{update}");

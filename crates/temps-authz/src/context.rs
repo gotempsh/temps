@@ -10,6 +10,31 @@ use temps_entities::deployment_tokens::DeploymentTokenPermission;
 use temps_entities::users;
 use utoipa::ToSchema;
 
+/// The stored hash of the secret an agent key's request authenticated
+/// with. A session start compares it with the key's row, under the row's
+/// lock, so a request authenticated before a rotation cannot open a session
+/// after it. Never serialized or printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AgentKeyCredential(String);
+
+impl AgentKeyCredential {
+    pub fn new(stored_hash: impl Into<String>) -> Self {
+        Self(stored_hash.into())
+    }
+
+    /// Whether `stored_hash`, read from the key's row, is still the secret
+    /// this request authenticated with.
+    pub fn is_current(&self, stored_hash: &str) -> bool {
+        self.0 == stored_hash
+    }
+}
+
+impl std::fmt::Debug for AgentKeyCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AgentKeyCredential(***)")
+    }
+}
+
 /// Info extracted from a deployment token auth source.
 #[derive(Debug, Clone)]
 pub struct DeploymentTokenInfo {
@@ -84,6 +109,10 @@ pub enum AuthSource {
         /// Such a key reaches only the agent session API of that bundle.
         #[serde(default)]
         bundle_id: Option<String>,
+        /// Which secret of an agent key authenticated this request, so a
+        /// session start can refuse one a rotation replaced meanwhile.
+        #[serde(skip)]
+        credential: Option<AgentKeyCredential>,
     },
     /// Deployment token for machine-to-machine API access
     /// Used by deployed applications to access Temps APIs
@@ -209,6 +238,7 @@ impl AuthContext {
                 key_id,
                 scope: None,
                 bundle_id: None,
+                credential: None,
             },
             effective_role: role.unwrap_or(Role::Custom),
             custom_permissions: permissions,
@@ -259,6 +289,22 @@ impl AuthContext {
             *bundle_id = bundle;
         }
         self
+    }
+
+    /// Records which secret of an agent key authenticated this request.
+    pub fn with_agent_key_credential(mut self, presented: Option<AgentKeyCredential>) -> Self {
+        if let AuthSource::ApiKey { credential, .. } = &mut self.source {
+            *credential = presented;
+        }
+        self
+    }
+
+    /// Which secret of an agent key authenticated this request, when known.
+    pub fn agent_key_credential(&self) -> Option<&AgentKeyCredential> {
+        match &self.source {
+            AuthSource::ApiKey { credential, .. } => credential.as_ref(),
+            _ => None,
+        }
     }
 
     /// The vault bundle an agent key is confined to, if this is one.

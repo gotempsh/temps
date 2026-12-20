@@ -14,6 +14,7 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction,
     EntityTrait, FromQueryResult, QueryFilter, QuerySelect, Set, Statement, TransactionTrait,
 };
+use temps_authz::AgentKeyCredential;
 use temps_entities::{
     access_bundles as bundles, access_grants as grants, access_sessions as sessions,
     access_vault_links as links, access_vaults as vaults, api_keys,
@@ -92,10 +93,11 @@ impl AgentAccessService {
     pub async fn start_session(
         &self,
         api_key_id: i32,
+        credential: &AgentKeyCredential,
         bundle_id: &str,
         request: StartAgentSessionRequest,
     ) -> Result<AgentSessionResponse, AgentAccessError> {
-        self.open_session(api_key_id, bundle_id, None, request)
+        self.open_session(api_key_id, credential, bundle_id, None, request)
             .await
     }
 
@@ -108,17 +110,19 @@ impl AgentAccessService {
     pub async fn renew_session(
         &self,
         api_key_id: i32,
+        credential: &AgentKeyCredential,
         bundle_id: &str,
         session_id: &str,
         request: StartAgentSessionRequest,
     ) -> Result<AgentSessionResponse, AgentAccessError> {
-        self.open_session(api_key_id, bundle_id, Some(session_id), request)
+        self.open_session(api_key_id, credential, bundle_id, Some(session_id), request)
             .await
     }
 
     async fn open_session(
         &self,
         api_key_id: i32,
+        credential: &AgentKeyCredential,
         bundle_id: &str,
         renewing: Option<&str>,
         request: StartAgentSessionRequest,
@@ -146,7 +150,7 @@ impl AgentAccessService {
         ))
         .await
         .map_err(db("serialize agent session starts"))?;
-        let key = Self::live_key(&tx, api_key_id, bundle_id).await?;
+        let key = Self::live_key(&tx, api_key_id, credential, bundle_id).await?;
         let consumer = Self::consumer_id(key.id);
         if let Some(previous) = renewing {
             Self::require_live_session(&tx, &consumer, api_key_id, previous).await?;
@@ -379,6 +383,7 @@ impl AgentAccessService {
     async fn live_key(
         tx: &DatabaseTransaction,
         api_key_id: i32,
+        credential: &AgentKeyCredential,
         bundle_id: &str,
     ) -> Result<LiveKey, AgentAccessError> {
         let key = api_keys::Entity::find_by_id(api_key_id)
@@ -390,6 +395,12 @@ impl AgentAccessService {
         let expired = key.expires_at.is_some_and(|at| at <= Utc::now());
         if !key.is_active || expired {
             return Err(AgentAccessError::KeyInactive { api_key_id });
+        }
+        // A rotation updates this row, so it either committed
+        // before this read, and the secret differs, or waits for this
+        // session and then ends it with the key's other sessions.
+        if !credential.is_current(&key.key_hash) {
+            return Err(AgentAccessError::KeyRotated { api_key_id });
         }
         // The middleware read the bundle from the same row; a mismatch means
         // the row changed under this request.

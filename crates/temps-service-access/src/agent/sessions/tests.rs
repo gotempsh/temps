@@ -68,6 +68,19 @@ fn session_tokens_are_prefixed_and_random() {
 
 const ADMIN: i32 = 9901;
 
+/// The current secret of `key_id`, as authentication would present it.
+async fn credential(
+    db: &sea_orm::DatabaseConnection,
+    key_id: i32,
+) -> temps_authz::AgentKeyCredential {
+    let key = temps_entities::api_keys::Entity::find_by_id(key_id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    temps_authz::AgentKeyCredential::new(key.key_hash)
+}
+
 struct Fixture {
     _test: temps_test_utils::TestDatabase,
     db: Arc<sea_orm::DatabaseConnection>,
@@ -289,6 +302,7 @@ async fn an_agent_session_pins_its_bundle_and_is_served_until_it_ends() {
         .agent
         .start_session(
             f.key_id,
+            &credential(&f.db, f.key_id).await,
             &f.bundle.id,
             StartAgentSessionRequest {
                 env: vec!["EXTRA_TOKEN".into()],
@@ -372,7 +386,13 @@ async fn an_agent_session_pins_its_bundle_and_is_served_until_it_ends() {
     // serving what it has until it expires.
     let renewed = f
         .agent
-        .renew_session(f.key_id, &f.bundle.id, &session.session_id, no_env())
+        .renew_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            &session.session_id,
+            no_env(),
+        )
         .await
         .unwrap();
     assert_ne!(renewed.session_id, session.session_id);
@@ -403,7 +423,13 @@ async fn an_agent_session_pins_its_bundle_and_is_served_until_it_ends() {
     // An ended session cannot be renewed.
     let error = f
         .agent
-        .renew_session(f.key_id, &f.bundle.id, &session.session_id, no_env())
+        .renew_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            &session.session_id,
+            no_env(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -429,13 +455,23 @@ async fn revoking_the_key_ends_its_sessions_and_refuses_renewal() {
     };
     let session = f
         .agent
-        .start_session(f.key_id, &f.bundle.id, no_env())
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
         .await
         .unwrap();
     // The key works only for its own bundle.
     let error = f
         .agent
-        .start_session(f.key_id, &f.other_bundle.id, no_env())
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.other_bundle.id,
+            no_env(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -490,7 +526,13 @@ async fn revoking_the_key_ends_its_sessions_and_refuses_renewal() {
     );
     assert!(f
         .agent
-        .renew_session(f.key_id, &f.bundle.id, &session.session_id, no_env())
+        .renew_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            &session.session_id,
+            no_env()
+        )
         .await
         .is_ok());
 
@@ -511,11 +553,22 @@ async fn revoking_the_key_ends_its_sessions_and_refuses_renewal() {
     assert!(refused(&reply), "{reply}");
     for error in [
         f.agent
-            .renew_session(f.key_id, &f.bundle.id, &session.session_id, no_env())
+            .renew_session(
+                f.key_id,
+                &credential(&f.db, f.key_id).await,
+                &f.bundle.id,
+                &session.session_id,
+                no_env(),
+            )
             .await
             .unwrap_err(),
         f.agent
-            .start_session(f.key_id, &f.bundle.id, no_env())
+            .start_session(
+                f.key_id,
+                &credential(&f.db, f.key_id).await,
+                &f.bundle.id,
+                no_env(),
+            )
             .await
             .unwrap_err(),
     ] {
@@ -543,14 +596,24 @@ async fn sessions_per_key_are_capped_and_a_demoted_issuer_cuts_them() {
     for _ in 0..MAX_SESSIONS_PER_KEY {
         started.push(
             f.agent
-                .start_session(f.key_id, &f.bundle.id, no_env())
+                .start_session(
+                    f.key_id,
+                    &credential(&f.db, f.key_id).await,
+                    &f.bundle.id,
+                    no_env(),
+                )
                 .await
                 .unwrap(),
         );
     }
     let error = f
         .agent
-        .start_session(f.key_id, &f.bundle.id, no_env())
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -567,7 +630,13 @@ async fn sessions_per_key_are_capped_and_a_demoted_issuer_cuts_them() {
         for session_id in &generation {
             let renewed = f
                 .agent
-                .renew_session(f.key_id, &f.bundle.id, session_id, no_env())
+                .renew_session(
+                    f.key_id,
+                    &credential(&f.db, f.key_id).await,
+                    &f.bundle.id,
+                    session_id,
+                    no_env(),
+                )
                 .await
                 .unwrap();
             next.push(renewed.session_id);
@@ -583,7 +652,12 @@ async fn sessions_per_key_are_capped_and_a_demoted_issuer_cuts_them() {
     // The cap still holds for a new session.
     let error = f
         .agent
-        .start_session(f.key_id, &f.bundle.id, no_env())
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -622,14 +696,25 @@ async fn a_chain_of_renewals_holds_at_most_two_live_sessions() {
     };
     let first = f
         .agent
-        .start_session(f.key_id, &f.bundle.id, no_env())
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
         .await
         .unwrap();
     let mut current = first.session_id.clone();
     for _ in 0..(MAX_SESSIONS_PER_KEY * 3) {
         current = f
             .agent
-            .renew_session(f.key_id, &f.bundle.id, &current, no_env())
+            .renew_session(
+                f.key_id,
+                &credential(&f.db, f.key_id).await,
+                &f.bundle.id,
+                &current,
+                no_env(),
+            )
             .await
             .unwrap()
             .session_id;
@@ -678,7 +763,12 @@ async fn the_instance_cap_counts_every_live_session_renewals_included() {
         .unwrap();
     let seed = f
         .agent
-        .start_session(other.id, &f.bundle.id, no_env())
+        .start_session(
+            other.id,
+            &credential(&f.db, other.id).await,
+            &f.bundle.id,
+            no_env(),
+        )
         .await
         .unwrap();
     f.db.execute(sea_orm::Statement::from_sql_and_values(
@@ -701,7 +791,12 @@ async fn the_instance_cap_counts_every_live_session_renewals_included() {
 
     let last = f
         .agent
-        .start_session(f.key_id, &f.bundle.id, no_env())
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
         .await
         .unwrap();
     let full = |error: AgentAccessError| {
@@ -712,14 +807,25 @@ async fn the_instance_cap_counts_every_live_session_renewals_included() {
     };
     full(
         f.agent
-            .start_session(f.key_id, &f.bundle.id, no_env())
+            .start_session(
+                f.key_id,
+                &credential(&f.db, f.key_id).await,
+                &f.bundle.id,
+                no_env(),
+            )
             .await
             .unwrap_err(),
     );
     // Its replacement would be one more session for the proxy to serve.
     full(
         f.agent
-            .renew_session(f.key_id, &f.bundle.id, &last.session_id, no_env())
+            .renew_session(
+                f.key_id,
+                &credential(&f.db, f.key_id).await,
+                &f.bundle.id,
+                &last.session_id,
+                no_env(),
+            )
             .await
             .unwrap_err(),
     );
@@ -780,7 +886,12 @@ async fn turning_the_proxy_off_stops_serving_live_sessions() {
     };
     let session = f
         .agent
-        .start_session(f.key_id, &f.bundle.id, no_env())
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
         .await
         .unwrap();
     assert_eq!(f.agent.gateway().live_sessions(), 1);
@@ -875,7 +986,12 @@ async fn no_session_starts_while_the_agent_proxy_is_off() {
         .unwrap();
     let error = f
         .agent
-        .start_session(f.key_id, &f.bundle.id, no_env())
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(error, AgentAccessError::ProxyDisabled), "{error}");
@@ -906,7 +1022,12 @@ async fn a_session_never_outlives_its_key() {
     .unwrap();
     let session = f
         .agent
-        .start_session(f.key_id, &f.bundle.id, no_env())
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
         .await
         .unwrap();
     assert!(
@@ -916,7 +1037,13 @@ async fn a_session_never_outlives_its_key() {
     );
     let renewed = f
         .agent
-        .renew_session(f.key_id, &f.bundle.id, &session.session_id, no_env())
+        .renew_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            &session.session_id,
+            no_env(),
+        )
         .await
         .unwrap();
     assert!(renewed.expires_at <= key_expiry + Duration::seconds(1));
@@ -931,7 +1058,12 @@ async fn a_session_never_outlives_its_key() {
     .unwrap();
     let error = f
         .agent
-        .start_session(f.key_id, &f.bundle.id, no_env())
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -999,13 +1131,24 @@ async fn a_key_cannot_renew_or_end_another_key_s_session_of_the_same_bundle() {
         .unwrap();
     let session = f
         .agent
-        .start_session(f.key_id, &f.bundle.id, no_env())
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
         .await
         .unwrap();
 
     let renewed = f
         .agent
-        .renew_session(other.id, &f.bundle.id, &session.session_id, no_env())
+        .renew_session(
+            other.id,
+            &credential(&f.db, other.id).await,
+            &f.bundle.id,
+            &session.session_id,
+            no_env(),
+        )
         .await
         .unwrap_err();
     let ended = f
@@ -1034,7 +1177,13 @@ async fn a_key_cannot_renew_or_end_another_key_s_session_of_the_same_bundle() {
     // The owner still renews and ends it.
     let renewal = f
         .agent
-        .renew_session(f.key_id, &f.bundle.id, &session.session_id, no_env())
+        .renew_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            &session.session_id,
+            no_env(),
+        )
         .await
         .unwrap();
     f.agent
@@ -1058,6 +1207,55 @@ async fn session_grants(
         .unwrap()
 }
 
+/// A request that authenticated with the key's secret before a rotation
+/// committed cannot open a session after it: the rotation's cut ended the
+/// sessions present, and this one would have come after it.
+#[tokio::test]
+async fn a_request_authenticated_before_a_rotation_cannot_start_a_session_after_it() {
+    let Some(f) = fixture("agent key rotation race").await else {
+        return;
+    };
+    let before = credential(&f.db, f.key_id).await;
+    let keys = temps_auth::ApiKeyService::new(f.db.clone());
+    keys.rotate_api_key(ADMIN, f.key_id).await.unwrap();
+
+    for renewing in [false, true] {
+        let error = if renewing {
+            let live = f
+                .agent
+                .start_session(
+                    f.key_id,
+                    &credential(&f.db, f.key_id).await,
+                    &f.bundle.id,
+                    no_env(),
+                )
+                .await
+                .unwrap();
+            f.agent
+                .renew_session(f.key_id, &before, &f.bundle.id, &live.session_id, no_env())
+                .await
+                .unwrap_err()
+        } else {
+            f.agent
+                .start_session(f.key_id, &before, &f.bundle.id, no_env())
+                .await
+                .unwrap_err()
+        };
+        assert!(
+            matches!(error, AgentAccessError::KeyRotated { api_key_id } if api_key_id == f.key_id),
+            "{error}"
+        );
+    }
+    // Only the session the new secret started exists.
+    let live = sessions::Entity::find()
+        .filter(sessions::Column::ConsumerKind.eq("api_key"))
+        .filter(sessions::Column::RevokedAt.is_null())
+        .count(f.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(live, 1);
+}
+
 #[tokio::test]
 async fn rotating_an_agent_key_ends_its_sessions_and_keeps_its_bundle() {
     let Some(f) = fixture("agent key rotation").await else {
@@ -1065,7 +1263,12 @@ async fn rotating_an_agent_key_ends_its_sessions_and_keeps_its_bundle() {
     };
     let session = f
         .agent
-        .start_session(f.key_id, &f.bundle.id, no_env())
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
         .await
         .unwrap();
     assert_eq!(f.agent.gateway().live_sessions(), 1);
@@ -1088,7 +1291,13 @@ async fn rotating_an_agent_key_ends_its_sessions_and_keeps_its_bundle() {
     assert!(refused(&reply), "{reply}");
     let error = f
         .agent
-        .renew_session(f.key_id, &f.bundle.id, &session.session_id, no_env())
+        .renew_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            &session.session_id,
+            no_env(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -1108,7 +1317,12 @@ async fn rotating_an_agent_key_ends_its_sessions_and_keeps_its_bundle() {
     assert_eq!(validated.role, Some(temps_auth::Role::VaultLauncher));
     let fresh = f
         .agent
-        .start_session(f.key_id, &f.bundle.id, no_env())
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
         .await
         .unwrap();
     let reply = connect_through(&fresh, &fresh.token, "api0.example.com:443").await;
@@ -1122,7 +1336,12 @@ async fn moving_an_agent_key_s_expiry_earlier_cuts_its_sessions() {
     };
     let session = f
         .agent
-        .start_session(f.key_id, &f.bundle.id, no_env())
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
         .await
         .unwrap();
     let keys = temps_auth::ApiKeyService::new(f.db.clone());
@@ -1202,9 +1421,15 @@ async fn deleting_an_agent_key_from_the_api_keys_list_ends_its_sessions() {
     let Some(f) = fixture("agent key deleted from the key list").await else {
         return;
     };
+    let before_delete = credential(&f.db, f.key_id).await;
     let session = f
         .agent
-        .start_session(f.key_id, &f.bundle.id, no_env())
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
         .await
         .unwrap();
     assert_eq!(f.agent.gateway().live_sessions(), 1);
@@ -1222,7 +1447,13 @@ async fn deleting_an_agent_key_from_the_api_keys_list_ends_its_sessions() {
     assert!(refused(&reply), "{reply}");
     let error = f
         .agent
-        .renew_session(f.key_id, &f.bundle.id, &session.session_id, no_env())
+        .renew_session(
+            f.key_id,
+            &before_delete,
+            &f.bundle.id,
+            &session.session_id,
+            no_env(),
+        )
         .await
         .unwrap_err();
     assert!(

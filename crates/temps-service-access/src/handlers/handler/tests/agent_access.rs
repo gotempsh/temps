@@ -38,6 +38,7 @@ fn agent_key(key_id: i32, bundle_id: &str) -> AuthContext {
         key_id,
     )
     .with_api_key_bundle(Some(bundle_id.to_owned()))
+    .with_agent_key_credential(Some(temps_authz::AgentKeyCredential::new("stored-hash")))
 }
 
 async fn problem(response: axum::response::Response) -> serde_json::Value {
@@ -158,6 +159,31 @@ async fn an_agent_key_is_refused_on_every_other_access_route() {
     }
 }
 
+/// A session start must know which secret authenticated, to refuse one a
+/// rotation replaced; a context without it is refused, not trusted.
+#[tokio::test]
+async fn an_agent_key_without_its_credential_cannot_start_or_renew() {
+    for path in [
+        "/vault-agent/sessions",
+        "/vault-agent/sessions/session_x/renew",
+    ] {
+        let bare = AuthContext::new_api_key(
+            test_user(),
+            Some(Role::VaultLauncher),
+            None,
+            "agent".into(),
+            5,
+        )
+        .with_api_key_bundle(Some("bundle_x".to_owned()));
+        let response = send("POST", path, "", Some(bare), mock_state()).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert!(problem(response).await["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Agent key 5"));
+    }
+}
+
 #[tokio::test]
 async fn agent_errors_map_to_problem_details_without_storage_internals() {
     let cases = [
@@ -171,6 +197,10 @@ async fn agent_errors_map_to_problem_details_without_storage_internals() {
         (
             AgentAccessError::KeyInactive { api_key_id: 5 },
             StatusCode::FORBIDDEN,
+        ),
+        (
+            AgentAccessError::KeyRotated { api_key_id: 5 },
+            StatusCode::UNAUTHORIZED,
         ),
         (
             AgentAccessError::SessionEnded {
@@ -342,13 +372,26 @@ async fn an_administrator_issues_a_key_that_starts_and_ends_sessions() {
     assert!(secret.starts_with("tkv_"));
     assert!(!issued["command"].as_str().unwrap().contains(&secret));
     let key_id = issued["key"]["id"].as_i64().unwrap() as i32;
+    // The context authentication builds for this key: its current secret.
+    let stored_hash =
+        <temps_entities::api_keys::Entity as sea_orm::EntityTrait>::find_by_id(key_id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap()
+            .key_hash;
+    let caller = || {
+        agent_key(key_id, &bundle.id).with_agent_key_credential(Some(
+            temps_authz::AgentKeyCredential::new(stored_hash.clone()),
+        ))
+    };
 
     // Proxy off: the key gets a 503 that says where to fix it.
     let response = send(
         "POST",
         "/vault-agent/sessions",
         "",
-        Some(agent_key(key_id, &bundle.id)),
+        Some(caller()),
         state.clone(),
     )
     .await;
@@ -379,7 +422,7 @@ async fn an_administrator_issues_a_key_that_starts_and_ends_sessions() {
         "POST",
         "/vault-agent/sessions",
         r#"{"env":["EXTRA_TOKEN"]}"#,
-        Some(agent_key(key_id, &bundle.id)),
+        Some(caller()),
         state.clone(),
     )
     .await;
@@ -396,7 +439,7 @@ async fn an_administrator_issues_a_key_that_starts_and_ends_sessions() {
         "DELETE",
         &format!("/vault-agent/sessions/{session_id}"),
         "",
-        Some(agent_key(key_id, &bundle.id)),
+        Some(caller()),
         state.clone(),
     )
     .await;

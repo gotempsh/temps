@@ -44,6 +44,9 @@ impl From<AgentAccessError> for Problem {
                 "Agent key is revoked or expired",
                 false,
             ),
+            AgentAccessError::KeyRotated { .. } => {
+                (StatusCode::UNAUTHORIZED, "Agent key was rotated", false)
+            }
             AgentAccessError::LinkRevoked { .. } => (
                 StatusCode::FORBIDDEN,
                 "Agent key is no longer linked to its vault",
@@ -123,6 +126,22 @@ fn require_agent_key(auth: &AuthContext) -> Result<(i32, String), Problem> {
                 .detail("Only an agent key (tkv_) starts, renews and ends agent sessions")
                 .build()
         })
+}
+
+/// Which secret of the agent key authenticated: a session starts only while
+/// it is still the key's secret. Unknown means it cannot be checked, so the
+/// request is refused rather than trusted.
+fn presented_credential(
+    auth: &AuthContext,
+    key_id: i32,
+) -> Result<temps_authz::AgentKeyCredential, Problem> {
+    auth.agent_key_credential().cloned().ok_or_else(|| {
+        temps_core::error_builder::unauthorized()
+            .detail(format!(
+                "Agent key {key_id} did not authenticate with its secret; sign in with the key again"
+            ))
+            .build()
+    })
 }
 
 /// The optional session request body, read after the caller is authorized:
@@ -286,10 +305,11 @@ pub async fn start_agent_session(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, VaultAgentSessionsWrite);
     let (key_id, bundle_id) = require_agent_key(&auth)?;
+    let credential = presented_credential(&auth, key_id)?;
     let request = session_request(&body)?;
     let session = state
         .agent
-        .start_session(key_id, &bundle_id, request)
+        .start_session(key_id, &credential, &bundle_id, request)
         .await?;
     audit(
         &state,
@@ -326,10 +346,11 @@ pub async fn renew_agent_session(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, VaultAgentSessionsWrite);
     let (key_id, bundle_id) = require_agent_key(&auth)?;
+    let credential = presented_credential(&auth, key_id)?;
     let request = session_request(&body)?;
     let session = state
         .agent
-        .renew_session(key_id, &bundle_id, &session_id, request)
+        .renew_session(key_id, &credential, &bundle_id, &session_id, request)
         .await?;
     audit(
         &state,
