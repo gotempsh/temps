@@ -50,8 +50,8 @@ pub struct DeploymentTokenResponse {
     pub created_at: UtcDateTime,
     pub created_by: Option<i32>,
     /// Whether this is the token Temps minted and injects into this
-    /// project's deployments as `TEMPS_API_TOKEN` (also `CRON_SECRET` and the
-    /// OTLP exporter's credential). Its state is respected on every deploy:
+    /// project's deployments as `TEMPS_API_TOKEN` (also the OTLP exporter's
+    /// credential). Its state is respected on every deploy:
     /// narrowed permissions are kept, and while it is deactivated or expired
     /// deployments get no token. Once it is deleted, the next deploy mints a
     /// new full-access one, unless an environment's deploy falls back to a
@@ -489,6 +489,24 @@ impl std::fmt::Display for WithheldDeploymentTokenReason {
                 write!(f, "it was revoked or expired at {expires_at}")
             }
         }
+    }
+}
+
+/// The injected token `token` withheld from deployments, or `None` when it
+/// is active and unexpired.
+fn withheld(token: &DeploymentTokenModel) -> Option<DeploymentTokenForDeploy> {
+    if !token.is_active {
+        return Some(DeploymentTokenForDeploy::Withheld {
+            token_id: token.id,
+            reason: WithheldDeploymentTokenReason::Deactivated,
+        });
+    }
+    match token.expires_at {
+        Some(expires_at) if expires_at <= Utc::now() => Some(DeploymentTokenForDeploy::Withheld {
+            token_id: token.id,
+            reason: WithheldDeploymentTokenReason::Expired { expires_at },
+        }),
+        _ => None,
     }
 }
 
@@ -1031,15 +1049,54 @@ impl DeploymentTokenService {
         }
     }
 
-    async fn reuse_or_create_deployment_token(
+    /// The injected token of a scope as it stands, for a caller that must
+    /// never mint one or change it: the cron scheduler, for a deployment
+    /// made before the variables its containers got were recorded.
+    ///
+    /// `None` when the scope has no injected token, or it has no stored
+    /// value (a legacy row, which only a deploy regenerates). A deactivated
+    /// or expired one is [withheld](DeploymentTokenForDeploy::Withheld).
+    pub async fn find_deployment_token(
         &self,
         project_id: i32,
         environment_id: Option<i32>,
-        deployment_id: Option<i32>,
-    ) -> Result<DeploymentTokenForDeploy, DeploymentTokenServiceError> {
+    ) -> Result<Option<DeploymentTokenForDeploy>, DeploymentTokenServiceError> {
+        let Some(token_model) = self.injected_token(project_id, environment_id).await? else {
+            return Ok(None);
+        };
+        if let Some(withheld) = withheld(&token_model) {
+            return Ok(Some(withheld));
+        }
+        let Some(encrypted_token) = token_model.encrypted_token.as_deref() else {
+            return Ok(None);
+        };
+        let token = self
+            .encryption_service
+            .decrypt_string(encrypted_token)
+            .map_err(|e| {
+                DeploymentTokenServiceError::InternalServerError(format!(
+                    "Failed to decrypt deployment token {} of project {}: {}",
+                    token_model.id, project_id, e
+                ))
+            })?;
+        Ok(Some(DeploymentTokenForDeploy::Issued(
+            IssuedDeploymentToken {
+                token,
+                token_id: token_model.id,
+                can_write_telemetry: token_grants_events_write(token_model.permissions.as_ref()),
+                can_upload_source_maps: token_grants_full_access(token_model.permissions.as_ref()),
+            },
+        )))
+    }
+
+    /// The injected token for `environment_id`, else the project-wide one.
+    async fn injected_token(
+        &self,
+        project_id: i32,
+        environment_id: Option<i32>,
+    ) -> Result<Option<DeploymentTokenModel>, DeploymentTokenServiceError> {
         use temps_entities::deployment_tokens::Column;
 
-        // The injected token for this environment, else the project-wide one.
         let mut query = DeploymentTokenEntity::find()
             .filter(Column::ProjectId.eq(project_id))
             .filter(Column::AutoInjected.eq(true))
@@ -1058,28 +1115,24 @@ impl DeploymentTokenService {
         // project-wide token ahead of the environment's own: say NULLS LAST.
         // Among several (older releases minted a replacement whenever the
         // previous one was unusable), the newest is the one in use.
-        let existing_token = query
+        Ok(query
             .order_by_with_nulls(Column::EnvironmentId, Order::Desc, NullOrdering::Last)
             .order_by_desc(Column::CreatedAt)
             .order_by_desc(Column::Id)
             .one(self.db.as_ref())
-            .await?;
+            .await?)
+    }
 
-        if let Some(token_model) = existing_token.as_ref() {
-            if !token_model.is_active {
-                return Ok(DeploymentTokenForDeploy::Withheld {
-                    token_id: token_model.id,
-                    reason: WithheldDeploymentTokenReason::Deactivated,
-                });
-            }
-            if let Some(expires_at) = token_model.expires_at {
-                if expires_at <= Utc::now() {
-                    return Ok(DeploymentTokenForDeploy::Withheld {
-                        token_id: token_model.id,
-                        reason: WithheldDeploymentTokenReason::Expired { expires_at },
-                    });
-                }
-            }
+    async fn reuse_or_create_deployment_token(
+        &self,
+        project_id: i32,
+        environment_id: Option<i32>,
+        deployment_id: Option<i32>,
+    ) -> Result<DeploymentTokenForDeploy, DeploymentTokenServiceError> {
+        let existing_token = self.injected_token(project_id, environment_id).await?;
+
+        if let Some(withheld) = existing_token.as_ref().and_then(withheld) {
+            return Ok(withheld);
         }
 
         if let Some(token_model) = existing_token {

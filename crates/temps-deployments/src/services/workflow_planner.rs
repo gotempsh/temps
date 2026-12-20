@@ -558,16 +558,15 @@ impl WorkflowPlanner {
     ///      Docusaurus                                    → `REACT_APP_SENTRY_DSN`
     ///      Angular and all backend / generic presets     → no extra var (use `SENTRY_DSN`)
     /// 4. Deployment token environment variables (TEMPS_API_URL and TEMPS_API_TOKEN) - for API access from deployed apps
-    /// 5. Cron secret (`CRON_SECRET`) - derived from the deployment token, used to authenticate
-    ///    cron job HTTP requests via `Authorization: Bearer <CRON_SECRET>` header
+    /// 5. Cron secret (`CRON_SECRET`) - a per-deployment secret derived from the instance key,
+    ///    not the deployment token, used to authenticate cron job HTTP requests via the
+    ///    `Authorization: Bearer <CRON_SECRET>` header
     /// 6. OpenTelemetry environment variables for automatic instrumentation:
     ///    - `OTEL_EXPORTER_OTLP_ENDPOINT` - OTLP endpoint URL
     ///    - `OTEL_EXPORTER_OTLP_PROTOCOL` - always `http/protobuf`
     ///    - `OTEL_EXPORTER_OTLP_HEADERS` - auth header with deployment token
     ///    - `OTEL_SERVICE_NAME` - project name
     ///    - `OTEL_SERVICE_VERSION` - commit SHA (when available)
-    /// 7. `CRON_SECRET` - the deployment token value, so deployed apps can verify
-    ///    that incoming cron requests are authentic
     ///
     /// IMPORTANT: If any external service fails to provide env vars, the entire deployment will fail
     /// with a meaningful error message. This prevents silent failures where containers would be
@@ -939,6 +938,11 @@ impl WorkflowPlanner {
         }
 
         super::env_resolver::apply_plugin_secret(
+            &mut env_vars_map,
+            &self.encryption_service,
+            deployment.id,
+        );
+        super::env_resolver::apply_cron_secret(
             &mut env_vars_map,
             &self.encryption_service,
             deployment.id,

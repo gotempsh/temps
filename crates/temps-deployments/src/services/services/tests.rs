@@ -3136,7 +3136,9 @@ async fn test_rollback_to_deployment() -> Result<(), Box<dyn std::error::Error>>
 
 /// A rollback and a promotion record the variables their containers were
 /// started with, as a normal deployment does: that is where a cron finds the
-/// `CRON_SECRET` the app compares with.
+/// `CRON_SECRET` the app compares with. It is the deployment's own secret,
+/// not its API token, so an environment whose token was deactivated still
+/// gets one and its crons stay authenticated.
 #[tokio::test]
 async fn rollback_and_promotion_record_the_cron_secret_they_start_with(
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -3183,6 +3185,27 @@ async fn rollback_and_promotion_record_the_cron_secret_they_start_with(
         },
     ));
 
+    // The promotion target's token is deactivated: its deployments get no
+    // API token, but still a cron secret.
+    let withheld = tokens
+        .get_or_create_deployment_token(project.id, Some(target_environment.id), None)
+        .await?;
+    let crate::services::deployment_token_service::DeploymentTokenForDeploy::Issued(withheld) =
+        withheld
+    else {
+        return Err("the new token is issued".into());
+    };
+    tokens
+        .update_token(
+            project.id,
+            withheld.token_id,
+            crate::services::deployment_token_service::UpdateDeploymentTokenRequest {
+                is_active: Some(false),
+                ..Default::default()
+            },
+        )
+        .await?;
+
     let rolled_back = service
         .rollback_to_deployment(project.id, source.id)
         .await?;
@@ -3191,9 +3214,15 @@ async fn rollback_and_promotion_record_the_cron_secret_they_start_with(
         .await?;
 
     let mut recorded = Vec::new();
-    for (deployment_id, environment_id) in [
-        (rolled_back.id, environment.id),
-        (promoted.id, target_environment.id),
+    for (deployment_id, api_token) in [
+        (
+            rolled_back.id,
+            tokens
+                .get_or_create_deployment_token(project.id, Some(environment.id), None)
+                .await?
+                .into_token(),
+        ),
+        (promoted.id, None),
     ] {
         let config = temps_entities::deployment_jobs::Entity::find()
             .filter(temps_entities::deployment_jobs::Column::DeploymentId.eq(deployment_id))
@@ -3202,25 +3231,28 @@ async fn rollback_and_promotion_record_the_cron_secret_they_start_with(
             .await?
             .and_then(|job| job.job_config)
             .ok_or("the deploy job records no variables")?;
-        let secret = crate::services::sensitive_envelope::read_sealed(
+        let mut variables = crate::services::sensitive_envelope::read_sealed(
             &config,
             Some(&encryption_service),
             "environment_variables",
-        )?
-        .remove("CRON_SECRET")
-        .ok_or("no CRON_SECRET among the recorded variables")?;
+        )?;
+        let secret = variables
+            .remove("CRON_SECRET")
+            .ok_or("no CRON_SECRET among the recorded variables")?;
         assert_eq!(
             secret,
-            tokens
-                .get_or_create_deployment_token(project.id, Some(environment_id), None)
-                .await?
-                .into_token()
-                .ok_or("the deployment is issued a token")?
+            crate::services::env_resolver::cron_secret(&encryption_service, deployment_id)
         );
+        assert_eq!(
+            variables.remove("TEMPS_API_TOKEN"),
+            api_token,
+            "the API token is injected only where it is not withheld"
+        );
+        assert_ne!(Some(&secret), api_token.as_ref(), "it is not the API token");
         assert!(!config.to_string().contains(&secret), "stored sealed");
         recorded.push(secret);
     }
-    assert_ne!(recorded[0], recorded[1], "each environment has its own");
+    assert_ne!(recorded[0], recorded[1], "each deployment has its own");
 
     Ok(())
 }

@@ -181,7 +181,7 @@ export function injectedTokenTitle(
   const afterDelete = hasProjectWideFallback(token, tokens)
     ? 'once deleted, deploys of its environment use the project-wide injected token'
     : 'delete it to have a new full-access one minted on the next deploy'
-  return `Temps injects this token into the project's deployments as TEMPS_API_TOKEN and CRON_SECRET. Narrowed permissions are kept. Deactivate it to stop injecting a token; ${afterDelete}.`
+  return `Temps injects this token into the project's deployments as TEMPS_API_TOKEN. Narrowed permissions are kept. Deactivate it to stop injecting a token; ${afterDelete}.`
 }
 
 /**

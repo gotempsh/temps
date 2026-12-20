@@ -335,12 +335,11 @@ async fn a_restricted_deployed_token_is_still_what_a_cron_sends() {
     assert_eq!(app.calls(), vec![Some(bearer(&restricted))]);
 }
 
-/// Without a value it can read, a cron is still called, with the token it
-/// sent before: nothing stored (a rollback or promotion made by an older
-/// version), no `CRON_SECRET` among the variables, or an envelope this
-/// instance cannot open.
+/// A deployment made by a version that recorded no variables for its
+/// containers (a rollback or promotion made by an older version) got the
+/// environment's injected token, so its crons are sent that one.
 #[tokio::test]
-async fn without_a_stored_secret_a_cron_sends_the_current_token() {
+async fn without_recorded_variables_a_cron_sends_the_injected_token() {
     let Some(test_db) = database().await else {
         return;
     };
@@ -349,11 +348,7 @@ async fn without_a_stored_secret_a_cron_sends_the_current_token() {
         .await
         .expect("fixtures");
     let token = current_token(&db, &environment).await;
-    for config in [
-        None,
-        Some(serde_json::json!({ "environment_variables": { "PORT": "3000" } })),
-        Some(serde_json::json!({ "environment_variables_encrypted": "not an envelope" })),
-    ] {
+    for config in [None, Some(serde_json::json!({ "image": "app:1" }))] {
         let app = App::started_with(&token).await;
         let id = deploy(
             db.as_ref(),
@@ -369,6 +364,165 @@ async fn without_a_stored_secret_a_cron_sends_the_current_token() {
             .unwrap_or_else(|error| panic!("{config:?}: {error}"));
         assert_eq!(app.calls(), vec![Some(bearer(&token))], "{config:?}");
     }
+}
+
+/// #2585: recorded variables without a `CRON_SECRET`, or an envelope this
+/// instance cannot open, send nothing: never the environment's token, which
+/// the app may not have been started with.
+#[tokio::test]
+async fn recorded_variables_without_a_readable_secret_send_no_token() {
+    let Some(test_db) = database().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (_project, environment) = create_test_project_and_environment(db.as_ref())
+        .await
+        .expect("fixtures");
+    let token = current_token(&db, &environment).await;
+    for config in [
+        serde_json::json!({ "environment_variables": { "PORT": "3000" } }),
+        serde_json::json!({ "environment_variables_encrypted": "not an envelope" }),
+    ] {
+        let app = App::started_with(&token).await;
+        let id = deploy(
+            db.as_ref(),
+            &environment,
+            &app,
+            "DeployImageJob",
+            Some(config.clone()),
+        )
+        .await;
+        serve(db.as_ref(), &environment, id).await;
+        assert!(
+            run_cron(&db, &environment).await.is_err(),
+            "{config:?}: the app refuses a call without its secret"
+        );
+        assert_eq!(app.calls(), vec![None], "{config:?}");
+    }
+}
+
+/// The variables a deployment made while its token was withheld recorded:
+/// no `TEMPS_API_TOKEN` and, from a version that took `CRON_SECRET` from the
+/// token, no `CRON_SECRET` either.
+fn sealed_without_secret() -> serde_json::Value {
+    let mut config = serde_json::Map::new();
+    crate::services::sensitive_envelope::write_sealed(
+        &mut config,
+        &test_encryption_service(),
+        "environment_variables",
+        &HashMap::from([("PORT".to_string(), "3000".to_string())]),
+    )
+    .expect("seal");
+    serde_json::Value::Object(config)
+}
+
+async fn token_count(db: &DatabaseConnection, project_id: i32) -> u64 {
+    temps_entities::deployment_tokens::Entity::find()
+        .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
+        .count(db)
+        .await
+        .expect("count tokens")
+}
+
+/// #2585: a cron never mints a token. An app deployed while its token was
+/// deactivated, whose token was then deleted, is not sent a new full-access
+/// one; reactivating a deactivated token does not start sending it to an app
+/// that was started without it; and an app with its own recorded secret gets
+/// that, whatever happened to the token.
+#[tokio::test]
+async fn a_cron_never_mints_a_token_or_sends_one_the_app_was_not_started_with() {
+    let Some(test_db) = database().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (project, environment) = create_test_project_and_environment(db.as_ref())
+        .await
+        .expect("fixtures");
+    let tokens = create_test_deployment_token_service(db.clone());
+    let set_active = |token_id: i32, is_active: bool| {
+        let tokens = &tokens;
+        async move {
+            tokens
+                .update_token(
+                    project.id,
+                    token_id,
+                    crate::services::deployment_token_service::UpdateDeploymentTokenRequest {
+                        is_active: Some(is_active),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("update token");
+        }
+    };
+    let DeploymentTokenForDeploy::Issued(issued) = tokens
+        .get_or_create_deployment_token(project.id, Some(environment.id), None)
+        .await
+        .expect("token")
+    else {
+        panic!("a new token is issued");
+    };
+    set_active(issued.token_id, false).await;
+
+    // Deployed while the token was withheld.
+    let app = App::started_with("the app's own secret").await;
+    let id = deploy(
+        db.as_ref(),
+        &environment,
+        &app,
+        "DeployImageJob",
+        Some(sealed_without_secret()),
+    )
+    .await;
+    serve(db.as_ref(), &environment, id).await;
+
+    // Reactivated: still not sent to an app started without it.
+    set_active(issued.token_id, true).await;
+    assert!(run_cron(&db, &environment).await.is_err());
+    assert_eq!(app.calls(), vec![None]);
+
+    // Deactivated and deleted: nothing is minted, nothing is sent.
+    set_active(issued.token_id, false).await;
+    tokens
+        .delete_token(project.id, issued.token_id)
+        .await
+        .expect("delete token");
+    assert_eq!(token_count(db.as_ref(), project.id).await, 0);
+    assert!(run_cron(&db, &environment).await.is_err());
+    assert_eq!(app.calls(), vec![None, None]);
+    assert_eq!(
+        token_count(db.as_ref(), project.id).await,
+        0,
+        "the cron minted no token"
+    );
+
+    // Nor for a deployment that recorded nothing.
+    let legacy = App::started_with("whatever it was started with").await;
+    let id = deploy(db.as_ref(), &environment, &legacy, "DeployImageJob", None).await;
+    serve(db.as_ref(), &environment, id).await;
+    assert!(run_cron(&db, &environment).await.is_err());
+    assert_eq!(legacy.calls(), vec![None]);
+    assert_eq!(token_count(db.as_ref(), project.id).await, 0);
+
+    // A deployment with its own secret is sent that one.
+    let current = App::started_with("the redeploy's own secret").await;
+    let id = deploy(
+        db.as_ref(),
+        &environment,
+        &current,
+        "DeployImageJob",
+        Some(sealed("environment_variables", "the redeploy's own secret")),
+    )
+    .await;
+    serve(db.as_ref(), &environment, id).await;
+    run_cron(&db, &environment)
+        .await
+        .expect("the app accepts it");
+    assert_eq!(
+        current.calls(),
+        vec![Some(bearer("the redeploy's own secret"))]
+    );
+    assert_eq!(token_count(db.as_ref(), project.id).await, 0);
 }
 
 /// Two environments of one project each get their own value, though a newer

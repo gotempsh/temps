@@ -125,6 +125,10 @@ test('says what deleting the injected token leads to on the next deploy', () => 
   expect(injectedTokenTitle(projectWide, [projectWide])).toContain(
     'minted on the next deploy'
   )
+  // Crons authenticate with a secret of each deployment's own, not this token.
+  expect(injectedTokenTitle(projectWide, [projectWide])).not.toContain(
+    'CRON_SECRET'
+  )
 })
 
 test('the activate toggle says what it does to deploys, and is not offered for an expired token', () => {

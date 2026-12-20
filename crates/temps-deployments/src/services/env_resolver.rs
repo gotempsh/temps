@@ -214,12 +214,11 @@ pub(super) struct InjectedDeploymentToken {
     pub uploads_source_maps: bool,
 }
 
-/// Puts the deployment's Temps API token in `env_vars` as `TEMPS_API_TOKEN`
-/// and `CRON_SECRET`, and says what the OTLP exporter and the source-map
-/// upload may use.
+/// Puts the deployment's Temps API token in `env_vars` as `TEMPS_API_TOKEN`,
+/// and says what the OTLP exporter and the source-map upload may use.
 ///
 /// A token withheld by its owner (deactivated, revoked or expired) or one
-/// that could not be provided leaves both variables as the project set them;
+/// that could not be provided leaves the variable as the project set it;
 /// a `TEMPS_API_TOKEN` the project set itself then still serves the OTLP
 /// exporter, as it did before. A token narrowed below `events:write` is
 /// injected but kept from the exporter, whose exports ingest would refuse,
@@ -243,9 +242,6 @@ pub(super) fn insert_deployment_token(
                 "Injecting the project's deployment token"
             );
             env_vars.insert("TEMPS_API_TOKEN".to_string(), issued.token.clone());
-            // The cron scheduler sends `Authorization: Bearer <CRON_SECRET>`
-            // and the deployed app verifies it against this value.
-            env_vars.insert("CRON_SECRET".to_string(), issued.token.clone());
             if !issued.can_write_telemetry {
                 info!(
                     project_id,
@@ -277,8 +273,8 @@ pub(super) fn insert_deployment_token(
                 token_id,
                 %reason,
                 "The project's deployment token is not injected because {reason}; \
-                 TEMPS_API_TOKEN and CRON_SECRET are left as the project set them. Reactivate \
-                 the token, or delete it to have a new one minted on the next deploy"
+                 TEMPS_API_TOKEN is left as the project set it. Reactivate the token, or \
+                 delete it to have a new one minted on the next deploy"
             );
             project_token()
         }
@@ -287,8 +283,8 @@ pub(super) fn insert_deployment_token(
                 project_id,
                 environment_id,
                 %error,
-                "Failed to get or create the deployment token; TEMPS_API_TOKEN and \
-                 CRON_SECRET will NOT be included"
+                "Failed to get or create the deployment token; TEMPS_API_TOKEN will NOT \
+                 be included"
             );
             project_token()
         }
@@ -520,6 +516,38 @@ pub(super) fn apply_plugin_secret(
     resolved.insert(
         temps_core::PLUGIN_SECRET_ENV.to_string(),
         temps_core::plugin_service_secret(encryption, deployment_id),
+    );
+}
+
+/// The variable a deployed app compares a cron call's `Authorization`
+/// header with.
+pub(crate) const CRON_SECRET_ENV: &str = "CRON_SECRET";
+
+/// The secret the cron scheduler sends deployment `deployment_id`, as
+/// lowercase hex.
+///
+/// Derived from this instance's encryption key and the deployment's id, like
+/// the plugin secret but under a label of its own, so nothing is stored and
+/// no other deployment can compute it. It is not a Temps API credential and
+/// grants nothing on the API, and it does not depend on the project's
+/// deployment token: deactivating, narrowing or deleting that token leaves
+/// the app's crons authenticated. The scheduler sends the value recorded with
+/// the variables the deployment was started with, so deployments made when
+/// this was the deployment token keep getting theirs.
+pub(crate) fn cron_secret(encryption: &EncryptionService, deployment_id: i32) -> String {
+    hex::encode(encryption.derive_subkey(&format!("temps-cron-auth-v1:deployment:{deployment_id}")))
+}
+
+/// Give a deployment the secret its cron calls carry ([`cron_secret`]). Temps
+/// sets it, so a value a tenant set under the same name is replaced.
+pub(super) fn apply_cron_secret(
+    resolved: &mut HashMap<String, String>,
+    encryption: &EncryptionService,
+    deployment_id: i32,
+) {
+    resolved.insert(
+        CRON_SECRET_ENV.to_string(),
+        cron_secret(encryption, deployment_id),
     );
 }
 
@@ -853,6 +881,7 @@ impl DeploymentEnvResolver {
         }
 
         apply_plugin_secret(&mut env_vars_map, &self.encryption_service, deployment.id);
+        apply_cron_secret(&mut env_vars_map, &self.encryption_service, deployment.id);
 
         // 4. Get or create deployment token for API access
         // This provides TEMPS_API_URL and TEMPS_API_TOKEN environment variables
@@ -962,16 +991,17 @@ mod tests {
     use temps_entities::preset::Preset;
 
     use super::{
-        apply_deployment_owned_variables, apply_managed_service_bindings,
-        apply_secrets_manager_layer, insert_deployment_token, merge_environment_variable_layers,
-        merge_managed_service_environment, otel_exporter_headers, otlp_endpoint,
-        select_effective_environment_variables, DeploymentEnvResolutionError,
-        InjectedDeploymentToken,
+        apply_cron_secret, apply_deployment_owned_variables, apply_managed_service_bindings,
+        apply_secrets_manager_layer, cron_secret, insert_deployment_token,
+        merge_environment_variable_layers, merge_managed_service_environment,
+        otel_exporter_headers, otlp_endpoint, select_effective_environment_variables,
+        DeploymentEnvResolutionError, InjectedDeploymentToken, CRON_SECRET_ENV,
     };
     use crate::services::deployment_token_service::{
         DeploymentTokenForDeploy, DeploymentTokenServiceError, IssuedDeploymentToken,
         WithheldDeploymentTokenReason,
     };
+    use temps_core::EncryptionService;
 
     fn issued(can_write_telemetry: bool, can_upload_source_maps: bool) -> DeploymentTokenForDeploy {
         DeploymentTokenForDeploy::Issued(IssuedDeploymentToken {
@@ -982,7 +1012,7 @@ mod tests {
         })
     }
 
-    /// The issued token becomes TEMPS_API_TOKEN and CRON_SECRET, the OTLP
+    /// The issued token becomes TEMPS_API_TOKEN, never CRON_SECRET, the OTLP
     /// exporter's credential only when it may write telemetry, and the
     /// source-map upload's only with full access.
     #[test]
@@ -995,9 +1025,9 @@ mod tests {
             env.get("TEMPS_API_TOKEN").map(String::as_str),
             Some("dt_issued")
         );
-        assert_eq!(
-            env.get("CRON_SECRET").map(String::as_str),
-            Some("dt_issued")
+        assert!(
+            !env.contains_key("CRON_SECRET"),
+            "the API token does not double as the cron secret"
         );
 
         let mut env = HashMap::new();
@@ -1068,6 +1098,37 @@ mod tests {
             );
             assert!(!env.contains_key("CRON_SECRET"));
         }
+    }
+
+    /// #2585: a deployment's cron secret is its own, whatever happened to the
+    /// project's deployment token, and replaces a value the project set.
+    #[test]
+    fn the_cron_secret_is_the_deployments_own_whatever_the_token() {
+        let instance = EncryptionService::new(&"7a".repeat(32)).expect("a key");
+        let mut outcomes = not_issued();
+        outcomes.push(Ok(issued(true, true)));
+        for outcome in outcomes {
+            let mut env = HashMap::from([(
+                CRON_SECRET_ENV.to_string(),
+                "set by the project".to_string(),
+            )]);
+            insert_deployment_token(&mut env, outcome, 1, 2);
+            apply_cron_secret(&mut env, &instance, 41);
+            let secret = env.get(CRON_SECRET_ENV).expect("a cron secret");
+            assert_eq!(secret, &cron_secret(&instance, 41));
+            assert_eq!(secret.len(), 64);
+            assert!(secret.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            assert_ne!(env.get("TEMPS_API_TOKEN"), Some(secret));
+        }
+        // Another deployment, or another instance, derives another one, and
+        // it is not the plugin secret.
+        assert_ne!(cron_secret(&instance, 41), cron_secret(&instance, 42));
+        let other = EncryptionService::new(&"3c".repeat(32)).expect("a key");
+        assert_ne!(cron_secret(&instance, 41), cron_secret(&other, 41));
+        assert_ne!(
+            cron_secret(&instance, 41),
+            temps_core::plugin_service_secret(&instance, 41)
+        );
     }
 
     fn keycloak_release_json() -> serde_json::Value {
