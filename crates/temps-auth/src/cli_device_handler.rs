@@ -571,6 +571,32 @@ pub async fn cli_device_approve(
             },
         )?;
 
+    // The approval minted an API key carrying the approver's role, so it is
+    // recorded as a key creation too: under the login row alone an
+    // administrator key would appear in the trail as a sign-in. It is
+    // recorded as soon as the key exists, before the steps below that can
+    // still fail and leave the key behind.
+    let key_audit = ApiKeyCreatedAudit {
+        context: AuditContext {
+            user_id: user.id,
+            ip_address: Some(metadata.ip_address.to_string()),
+            user_agent: metadata.user_agent.as_str().to_string(),
+        },
+        owner_user_id: user.id,
+        api_key_id: created.id,
+        api_key_name: created.name.clone(),
+        project_id: created.project_id,
+        environment_id: created.environment_id,
+        role_type: role_name.clone(),
+        permissions: None,
+    };
+    if let Err(e) = state.audit_service.create_audit_log(&key_audit).await {
+        error!(
+            api_key_id = created.id,
+            "Failed to create CLI device API key audit log: {}", e
+        );
+    }
+
     // Encrypt the minted API key before persisting it. The column name
     // (`api_key_plaintext`) is historical — the value is now AES-256-GCM
     // ciphertext via EncryptionService. A DB read alone (leaked backup,
@@ -611,30 +637,6 @@ pub async fn cli_device_approve(
     };
     if let Err(e) = state.audit_service.create_audit_log(&audit).await {
         error!("Failed to create CLI device approve audit log: {}", e);
-    }
-
-    // The approval minted an API key carrying the approver's role, so it is
-    // recorded as a key creation too: under the login row alone an
-    // administrator key would appear in the trail as a sign-in.
-    let key_audit = ApiKeyCreatedAudit {
-        context: AuditContext {
-            user_id: user.id,
-            ip_address: Some(metadata.ip_address.to_string()),
-            user_agent: metadata.user_agent.as_str().to_string(),
-        },
-        owner_user_id: user.id,
-        api_key_id: created.id,
-        api_key_name: created.name.clone(),
-        project_id: created.project_id,
-        environment_id: created.environment_id,
-        role_type: role_name.clone(),
-        permissions: None,
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&key_audit).await {
-        error!(
-            api_key_id = created.id,
-            "Failed to create CLI device API key audit log: {}", e
-        );
     }
 
     Ok(Json(CliDeviceApproveResponse {
