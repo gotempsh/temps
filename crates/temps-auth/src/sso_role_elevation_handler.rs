@@ -14,7 +14,7 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 use serde::Serialize;
 use temps_core::problemdetails::Problem;
-use temps_core::{AuditContext, PaginationParams, RequestMetadata, SensitiveAction, UtcDateTime};
+use temps_core::{AuditContext, RequestMetadata, SensitiveAction, UtcDateTime};
 use tracing::{error, info};
 use utoipa::ToSchema;
 
@@ -83,7 +83,7 @@ pub struct SsoRoleElevationResolvedResponse {
     get,
     path = "/users/sso-role-elevations",
     operation_id = "list_sso_role_elevations",
-    params(PaginationParams),
+    params(crate::types::PageParams),
     responses(
         (status = 200, description = "Open requests", body = SsoRoleElevationListResponse),
         (status = 401, description = "Unauthorized"),
@@ -95,7 +95,7 @@ pub struct SsoRoleElevationResolvedResponse {
 pub(crate) async fn list_sso_role_elevations(
     State(app_state): State<Arc<AuthState>>,
     RequireAuth(auth): RequireAuth,
-    Query(pagination): Query<PaginationParams>,
+    Query(pagination): Query<crate::types::PageParams>,
 ) -> Result<Json<SsoRoleElevationListResponse>, Problem> {
     permission_guard!(auth, UsersManage);
     let (page, page_size) = pagination.normalize();
@@ -221,6 +221,7 @@ pub(crate) async fn dismiss_sso_role_elevation(
     Extension(metadata): Extension<RequestMetadata>,
     Path(user_id): Path<i32>,
 ) -> Result<(StatusCode, Json<SsoRoleElevationResolvedResponse>), Problem> {
+    permission_guard!(auth, UsersManage);
     admin_gate(&auth, user_id, "dismissal")?;
     let ResolvedElevation {
         user,

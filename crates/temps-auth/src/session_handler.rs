@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 use serde::Serialize;
 use temps_core::problemdetails::{new as problem_new, Problem};
-use temps_core::{AuditContext, AuditOperation, PaginationParams, RequestMetadata, UtcDateTime};
+use temps_core::{AuditContext, AuditOperation, RequestMetadata, UtcDateTime};
 use tracing::{error, info};
 use utoipa::ToSchema;
 
@@ -19,7 +19,7 @@ use crate::context::{AuthContext, AuthSource};
 use crate::handlers::authorize_admin_target;
 use crate::state::AuthState;
 use crate::user_service::{RevokedAccess, UserSessionView};
-use crate::RequireAuth;
+use crate::{permission_guard, RequireAuth};
 
 /// One of the caller's sessions. The token is never returned.
 #[derive(Debug, Serialize, ToSchema)]
@@ -165,7 +165,7 @@ fn audit_context(user_id: i32, metadata: &RequestMetadata) -> AuditContext {
     get,
     path = "/users/me/sessions",
     operation_id = "list_own_sessions",
-    params(PaginationParams),
+    params(crate::types::PageParams),
     responses(
         (status = 200, description = "The caller's sessions", body = UserSessionListResponse),
         (status = 401, description = "Unauthorized"),
@@ -177,7 +177,7 @@ fn audit_context(user_id: i32, metadata: &RequestMetadata) -> AuditContext {
 pub(crate) async fn list_own_sessions(
     State(state): State<Arc<AuthState>>,
     RequireAuth(auth): RequireAuth,
-    Query(pagination): Query<PaginationParams>,
+    Query(pagination): Query<crate::types::PageParams>,
 ) -> Result<Json<UserSessionListResponse>, Problem> {
     let (user_id, current) = require_session(&auth)?;
     let (page, page_size) = pagination.normalize();
@@ -296,6 +296,7 @@ pub(crate) async fn revoke_user_sessions(
     Extension(metadata): Extension<RequestMetadata>,
     Path(user_id): Path<i32>,
 ) -> Result<Json<SessionsRevokedResponse>, Problem> {
+    permission_guard!(auth, UsersManage);
     authorize_admin_target(&auth, user_id).map_err(|denied| {
         error!(
             "Denied revoking the sessions of user {user_id} by user {}: {denied:?}",
