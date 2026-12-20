@@ -1538,5 +1538,83 @@ mod tests {
                 .any(|(operation, _)| operation == "LOGIN_SUCCESS"));
             test_db.cleanup().await;
         }
+
+        /// The key exists from the moment it is minted, so its record is
+        /// written then: a step after it that fails (here the device-session
+        /// update) leaves the key behind, never unrecorded.
+        #[tokio::test]
+        async fn a_device_approval_that_fails_after_minting_still_audits_the_key() {
+            use sea_orm::ConnectionTrait;
+
+            let mut test_db = match TestDatabase::with_migrations().await {
+                Ok(db) => db,
+                Err(error)
+                    if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+                {
+                    println!("Docker not available, skipping test: {error}");
+                    return;
+                }
+                Err(error) => panic!("test database setup failed: {error}"),
+            };
+            let db = test_db.db.clone();
+            let audit = Arc::new(crate::http_test_support::RecordingAudit::default());
+            let state = crate::http_test_support::auth_state_with_audit(db.clone(), audit.clone());
+            let app = router(state.clone(), db.clone());
+            state.user_service.initialize_roles().await.unwrap();
+            let admin =
+                insert_user(&db, &format!("admin-{}@example.com", uuid::Uuid::new_v4())).await;
+            state
+                .user_service
+                .assign_role_by_type(admin.id, RoleType::Admin)
+                .await
+                .unwrap();
+            let cookie = session_cookie(&state, admin.id).await;
+
+            let (status, started) = send(
+                &app,
+                "POST",
+                "/auth/cli/device/start",
+                None,
+                Some(serde_json::json!({ "client_name": "test-host" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "device start: {started}");
+
+            // From here on, approving the session cannot be stored.
+            db.execute_unprepared(
+                "CREATE FUNCTION refuse_cli_session_update() RETURNS trigger \
+                 LANGUAGE plpgsql AS $$ BEGIN \
+                 RAISE EXCEPTION 'session update refused by the test'; END $$; \
+                 CREATE TRIGGER refuse_cli_session_update BEFORE UPDATE ON cli_login_sessions \
+                 FOR EACH ROW EXECUTE FUNCTION refuse_cli_session_update();",
+            )
+            .await
+            .unwrap();
+
+            let (status, approved) = send(
+                &app,
+                "POST",
+                "/auth/cli/device/approve",
+                Some(("cookie", &cookie)),
+                Some(serde_json::json!({ "user_code": started["user_code"] })),
+            )
+            .await;
+            assert_ne!(status, StatusCode::OK, "the approval must fail: {approved}");
+
+            let events = audit.events();
+            let (_, key_audit) = events
+                .iter()
+                .find(|(operation, _)| operation == "API_KEY_CREATED")
+                .unwrap_or_else(|| panic!("the minted key went unrecorded: {events:?}"));
+            assert_eq!(key_audit["owner_user_id"], admin.id);
+            assert_eq!(key_audit["role_type"], "admin");
+            assert!(
+                !events
+                    .iter()
+                    .any(|(operation, _)| operation == "LOGIN_SUCCESS"),
+                "a failed approval is not a sign-in: {events:?}"
+            );
+            test_db.cleanup().await;
+        }
     }
 }
