@@ -66,8 +66,10 @@ pub enum SchemaError {
          service or bundle version that has no recorded revision, which the previous schema \
          allowed (a version newer than the service's or bundle's current one, or zero) and \
          which cannot be enforced: grants {grants:?}, sessions {sessions:?} (at most {listed} of \
-         each are listed). Delete them, or set their version to one their service or bundle \
-         has recorded, then restart Temps or run `temps migrate` to finish the upgrade",
+         each are listed). For each, set its version to a recorded one only when the original \
+         approval names that revision; otherwise delete the record and ask for fresh consent if \
+         the access is still needed. Then restart Temps or run `temps migrate` to finish the \
+         upgrade",
         listed = temps_migrations::UNRECORDED_LISTED
     )]
     AccessUnrecordedReferences {

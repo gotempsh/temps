@@ -106,12 +106,18 @@ pub async fn run_access_data_model_backfill_until(
     }
     // A row no revision can record fails validation on every run; name it
     // instead, so an operator can fix it.
-    let unrecorded = temps_migrations::unrecorded_references(db)
+    let unrecorded = match temps_migrations::unrecorded_references(db, stop)
         .await
         .map_err(|source| SchemaError::AccessReferenceCheck {
             operation: "look for grants and sessions whose version has no recorded revision",
             source,
-        })?;
+        })? {
+        temps_migrations::UnrecordedScan::Stopped => {
+            summary.stopped = true;
+            return Ok(summary);
+        }
+        temps_migrations::UnrecordedScan::Scanned(unrecorded) => unrecorded,
+    };
     if !unrecorded.is_empty() {
         return Err(SchemaError::AccessUnrecordedReferences {
             grants: unrecorded.grants,
@@ -127,20 +133,23 @@ pub async fn run_access_data_model_backfill_until(
 }
 
 /// Whether every constraint of phase 2's references is present and
-/// validated: one catalog read, so a complete run does nothing else.
+/// validated on the table it belongs to: one catalog read, so a complete run
+/// does nothing else. A constraint is matched by its table and its name, so
+/// one of the same name on another table never stands in for it.
 async fn references_validated(db: &DatabaseConnection) -> SchemaResult<bool> {
-    let names: Vec<String> = temps_migrations::ACCESS_REFERENCE_CONSTRAINTS
-        .iter()
-        .map(|(constraint, _)| (*constraint).to_string())
-        .collect();
-    let expected = names.len() as i64;
+    let (constraints, tables): (Vec<String>, Vec<String>) =
+        temps_migrations::ACCESS_REFERENCE_CONSTRAINTS
+            .iter()
+            .map(|(constraint, table)| ((*constraint).to_string(), (*table).to_string()))
+            .unzip();
     let row = db
         .query_one(sea_orm::Statement::from_sql_and_values(
             sea_orm::DatabaseBackend::Postgres,
-            "SELECT count(*) AS validated FROM pg_constraint c \
-             JOIN pg_namespace n ON n.oid = c.connamespace \
-             WHERE n.nspname = current_schema() AND c.conname = ANY($1) AND c.convalidated",
-            [names.into()],
+            "SELECT bool_and(EXISTS (SELECT 1 FROM pg_constraint c \
+               WHERE c.conrelid = to_regclass(expected.relation) \
+                 AND c.conname = expected.constraint_name AND c.convalidated)) AS validated \
+             FROM unnest($1::text[], $2::text[]) AS expected(constraint_name, relation)",
+            [constraints.into(), tables.into()],
         ))
         .await
         .map_err(|source| SchemaError::AccessReferenceCheck {
@@ -148,14 +157,15 @@ async fn references_validated(db: &DatabaseConnection) -> SchemaResult<bool> {
             source,
         })?;
     let validated = row
-        .map(|row| row.try_get::<i64>("", "validated"))
+        .map(|row| row.try_get::<Option<bool>>("", "validated"))
         .transpose()
         .map_err(|source| SchemaError::AccessReferenceCheck {
             operation: "decode which access reference constraints are validated",
             source,
         })?
-        .unwrap_or(0);
-    Ok(validated == expected)
+        .flatten()
+        .unwrap_or(false);
+    Ok(validated)
 }
 
 /// How often an in-flight validation looks at `stop`.
@@ -219,12 +229,30 @@ fn run_statements<'c>(
     sqlx::Executor::execute(connection, sql)
 }
 
-/// Whether `error` is PostgreSQL reporting a cancelled statement (57014).
-fn is_query_cancelled(error: &sqlx::Error) -> bool {
-    error
-        .as_database_error()
-        .and_then(|error| error.code())
-        .is_some_and(|code| code == "57014")
+/// How long one validation may run before PostgreSQL ends it.
+const VALIDATION_STATEMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Whether `error` is PostgreSQL reporting a statement cancelled at a
+/// client's request, for a statement that ran for `ran_for`. A statement
+/// timeout fails with the same SQLSTATE (57014), so it is told apart by the
+/// server's message ("due to statement timeout", against "due to user
+/// request"), and, where the server translates its messages, by whether
+/// the statement could have reached its timeout at all.
+fn is_user_cancel(error: &sqlx::Error, ran_for: std::time::Duration) -> bool {
+    let Some(error) = error.as_database_error() else {
+        return false;
+    };
+    if error.code().as_deref() != Some("57014") {
+        return false;
+    }
+    let message = error.message();
+    if message.contains("statement timeout") {
+        false
+    } else if message.contains("user request") {
+        true
+    } else {
+        ran_for < VALIDATION_STATEMENT_TIMEOUT
+    }
 }
 
 /// Validate the constraints phase 2 added `NOT VALID`. Each is one
@@ -244,14 +272,18 @@ async fn validate_access_references(
 
 /// [`validate_access_references`] with the cancel request given, so a test
 /// can make it fail. A validation counts as stopped only when PostgreSQL
-/// accepted the cancel and the statement then failed as cancelled: a cancel
-/// is only a request, so any other failure (a lost connection, a constraint
-/// that does not hold) is returned as the error it is, and the caller
-/// reports an outcome it cannot vouch for instead of a clean stop.
+/// accepted the cancel and the statement then failed as cancelled at that
+/// request: a cancel is only a request, so any other failure (a lost
+/// connection, a constraint that does not hold, a statement timeout) is
+/// returned as the error it is, and the caller reports an outcome it cannot
+/// vouch for instead of a clean stop.
 ///
 /// A backend a cancel was aimed at is closed, never handed back to the
 /// pool: a request that got no reply in time may still reach PostgreSQL
-/// later, and would cancel whatever the pooled backend ran next.
+/// later, and would cancel whatever the pooled backend ran next. For the
+/// same reason a validation that finished while such a request was
+/// unanswered is rolled back, not committed: the request could land on the
+/// `COMMIT` and fail it, and a stop was asked for anyway.
 async fn validate_access_references_with(
     db: &DatabaseConnection,
     stop: &(dyn Fn() -> bool + Send + Sync),
@@ -272,12 +304,14 @@ async fn validate_access_references_with(
         let mut tx = connection.begin().await.map_err(failed)?;
         let pid = backend_pid(&mut tx).await.map_err(failed)?;
         let sql = format!(
-            "SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='600s'; \
-             ALTER TABLE {table} VALIDATE CONSTRAINT {constraint}"
+            "SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='{}s'; \
+             ALTER TABLE {table} VALIDATE CONSTRAINT {constraint}",
+            VALIDATION_STATEMENT_TIMEOUT.as_secs()
         );
         // Sent on a task of its own, so the validation keeps being polled
         // while the request connects.
         let mut cancelling: Option<tokio::task::JoinHandle<Result<bool, String>>> = None;
+        let started = std::time::Instant::now();
         let result = {
             let validate = run_statements(&mut tx, &sql);
             tokio::pin!(validate);
@@ -292,6 +326,7 @@ async fn validate_access_references_with(
                 }
             }
         };
+        let ran_for = started.elapsed();
         let cancel_outcome = match cancelling {
             Some(request) => Some(
                 request
@@ -300,13 +335,26 @@ async fn validate_access_references_with(
             ),
             None => None,
         };
+        let cancel_unanswered = matches!(cancel_outcome, Some(Err(_)));
         let outcome = match result {
-            // Finished before the cancel reached it: keep it, and stop at
-            // the next constraint. The cancel was waited for above, while
-            // this transaction holds the backend idle, where PostgreSQL
-            // ignores one that arrives, so an answered request cannot
-            // cancel the `COMMIT`.
-            Ok(_) => tx.commit().await,
+            // Finished before the cancel reached it, and the cancel was
+            // answered (waited for above, while this transaction holds the
+            // backend idle, where PostgreSQL ignores one that arrives): keep
+            // it, and stop at the next constraint.
+            Ok(_) if !cancel_unanswered => tx.commit().await.map(|()| true),
+            // Finished, but a cancel may still be on its way and land on the
+            // `COMMIT`: leave it to the next run.
+            Ok(_) => {
+                if let Err(rollback) = tx.rollback().await {
+                    tracing::debug!(
+                        constraint,
+                        table,
+                        error = %rollback,
+                        "Could not roll back a validation; its backend, which is closed, ends the transaction"
+                    );
+                }
+                Ok(false)
+            }
             Err(error) => {
                 if let Err(rollback) = tx.rollback().await {
                     tracing::debug!(
@@ -327,32 +375,36 @@ async fn validate_access_references_with(
                     table,
                     pid,
                     reason,
-                    "A cancel's outcome is unknown; closing the backend it was aimed at \
-                     instead of reusing it"
+                    "A cancel's outcome is unknown; rolling back and closing the backend it was \
+                     aimed at instead of reusing it"
                 );
             }
         }
         drop(connection);
-        if let Err(error) = outcome {
-            if matches!(cancel_outcome, Some(Ok(true))) && is_query_cancelled(&error) {
-                tracing::info!(
-                    constraint,
-                    table,
-                    "Stopped validating an access reference; the next run validates it"
-                );
-                return Ok(false);
+        match outcome {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(error) => {
+                if matches!(cancel_outcome, Some(Ok(true))) && is_user_cancel(&error, ran_for) {
+                    tracing::info!(
+                        constraint,
+                        table,
+                        "Stopped validating an access reference; the next run validates it"
+                    );
+                    return Ok(false);
+                }
+                if let Some(cancel) = cancel_outcome {
+                    tracing::warn!(
+                        constraint,
+                        table,
+                        cancel = ?cancel,
+                        error = %error,
+                        "A stop was requested while validating an access reference, but the \
+                         validation failed without a confirmed cancellation"
+                    );
+                }
+                return Err(failed(error));
             }
-            if let Some(cancel) = cancel_outcome {
-                tracing::warn!(
-                    constraint,
-                    table,
-                    cancel = ?cancel,
-                    error = %error,
-                    "A stop was requested while validating an access reference, but the \
-                     validation failed without a confirmed cancellation"
-                );
-            }
-            return Err(failed(error));
         }
     }
     Ok(true)
@@ -482,14 +534,21 @@ UPDATE access_sessions SET access_consumer_id = NULL WHERE id = '';
                 if grants == &["grant_ahead".to_string()] && sessions.is_empty()),
             "{error}"
         );
-        assert!(error.to_string().contains("grant_ahead"), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("grant_ahead"), "{message}");
+        // Pointing the grant at whichever revision exists would make it
+        // claim an approval nobody gave.
+        assert!(
+            message.contains("only when the original approval names that revision")
+                && message.contains("delete the record and ask for fresh consent"),
+            "{message}"
+        );
         assert!(!unvalidated(&db).await.is_empty());
 
-        db.execute_unprepared(
-            "UPDATE access_grants SET service_version = 1 WHERE id = 'grant_ahead'",
-        )
-        .await
-        .unwrap();
+        // The approval named no recorded revision: the grant goes.
+        db.execute_unprepared("DELETE FROM access_grants WHERE id = 'grant_ahead'")
+            .await
+            .unwrap();
         let summary = run_access_data_model_backfill_until(db.as_ref(), &|| false)
             .await
             .unwrap();
@@ -725,6 +784,109 @@ UPDATE access_sessions SET access_consumer_id = NULL WHERE id = '';
         assert!(!message.contains("add the"), "{message}");
     }
 
+    /// A constraint counts as validated only on its own table: a validated
+    /// constraint of the same name on another table does not stand in for
+    /// one still `NOT VALID`.
+    #[tokio::test]
+    async fn a_same_named_constraint_on_another_table_is_not_taken_as_validated() {
+        let Some(mut test) = database().await else {
+            return;
+        };
+        let db = test.connection_arc();
+        references_to_validate(db.as_ref()).await;
+        let (left, _) = temps_migrations::ACCESS_REFERENCE_CONSTRAINTS[2];
+        for &(constraint, table) in temps_migrations::ACCESS_REFERENCE_CONSTRAINTS {
+            if constraint != left {
+                db.execute_unprepared(&format!(
+                    "ALTER TABLE {table} VALIDATE CONSTRAINT {constraint}"
+                ))
+                .await
+                .unwrap();
+            }
+        }
+        assert_eq!(unvalidated(&db).await, [left]);
+        db.execute_unprepared(&format!(
+            "CREATE TABLE access_reference_decoy (x integer CONSTRAINT {left} CHECK (x > 0))"
+        ))
+        .await
+        .unwrap();
+        assert!(
+            !references_validated(db.as_ref()).await.unwrap(),
+            "{left} is still NOT VALID on its own table"
+        );
+
+        let summary = run_access_data_model_backfill_until(db.as_ref(), &|| false)
+            .await
+            .unwrap();
+        assert!(summary.references_validated, "{summary:?}");
+        assert!(references_validated(db.as_ref()).await.unwrap());
+        drop(db);
+        test.cleanup().await;
+    }
+
+    /// A statement timeout fails with the same SQLSTATE as a cancel (57014),
+    /// and is never taken for one, however early it fires; a cancel is.
+    #[tokio::test]
+    async fn a_statement_timeout_is_not_taken_for_a_cancel() {
+        use sqlx::Connection;
+        let Some(mut test) = database().await else {
+            return;
+        };
+        let mut connection = sqlx::PgConnection::connect(&test.database_url)
+            .await
+            .unwrap();
+        sqlx::query("SET statement_timeout = '50ms'")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        let timeout = sqlx::query("SELECT pg_sleep(5)")
+            .execute(&mut connection)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            timeout
+                .as_database_error()
+                .and_then(|e| e.code())
+                .as_deref(),
+            Some("57014"),
+            "{timeout}"
+        );
+        assert!(
+            !is_user_cancel(&timeout, std::time::Duration::ZERO),
+            "{timeout}"
+        );
+
+        sqlx::query("SET statement_timeout = 0")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut connection)
+            .await
+            .unwrap();
+        let url = test.database_url.clone();
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let mut other = sqlx::PgConnection::connect(&url).await.unwrap();
+            sqlx::query_scalar::<_, bool>("SELECT pg_cancel_backend($1)")
+                .bind(pid)
+                .fetch_one(&mut other)
+                .await
+                .unwrap()
+        });
+        let cancelled = sqlx::query("SELECT pg_sleep(5)")
+            .execute(&mut connection)
+            .await
+            .unwrap_err();
+        assert!(canceller.await.unwrap());
+        assert!(
+            is_user_cancel(&cancelled, std::time::Duration::from_millis(300)),
+            "{cancelled}"
+        );
+        drop(connection);
+        test.cleanup().await;
+    }
+
     /// A validation that finishes while its cancel is still connecting
     /// waits for that cancel before it commits and hands the backend back,
     /// so the late cancel never lands on the next statement the pooled
@@ -824,8 +986,10 @@ UPDATE access_sessions SET access_consumer_id = NULL WHERE id = '';
     }
 
     /// A cancel that gets no reply in time may still be on its way: the
-    /// backend it was aimed at is closed instead of going back to the pool,
-    /// so the cancel cannot land on whatever the pool runs next.
+    /// validation it was aimed at is rolled back even though it finished,
+    /// since the cancel could land on its `COMMIT`, and the backend is
+    /// closed instead of going back to the pool, so the cancel cannot land
+    /// on whatever the pool runs next.
     #[tokio::test]
     async fn an_unanswered_cancel_never_reaches_the_next_statement() {
         use sqlx::Connection;
@@ -898,12 +1062,12 @@ UPDATE access_sessions SET access_consumer_id = NULL WHERE id = '';
             .expect("the validation returns")
             .unwrap()
             .unwrap();
-        assert!(!finished, "it stops after the constraint it finished");
+        assert!(!finished, "it stops at the constraint it finished");
         drop(holder);
         assert_eq!(
             unvalidated(&db).await.len(),
-            temps_migrations::ACCESS_REFERENCE_CONSTRAINTS.len() - 1,
-            "the constraint that finished was committed"
+            temps_migrations::ACCESS_REFERENCE_CONSTRAINTS.len(),
+            "the constraint that finished is left to the next run, not committed"
         );
 
         // The pool's next statement is under way when the lost request

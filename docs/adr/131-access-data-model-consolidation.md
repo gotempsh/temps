@@ -353,8 +353,12 @@ compares the two merges; only merging branches that are up to date with
     never reached, and phase 1 recovers only versions below the current
     one, so no revision can exist for it and its foreign key would fail to
     validate on every run. The post-copy step looks for these before it
-    validates and fails with an error naming up to 20 of them, which an
-    operator deletes or points at a recorded version.
+    validates and fails with an error naming up to 20 of them. An operator
+    points one at a recorded version only when the original approval names
+    that revision; changing the version alone would make the record claim
+    an approval nobody gave. Otherwise the record is deleted, and fresh
+    consent asked for if the access is still needed. The scan walks both
+    tables in batches and checks for a stop before each.
   - The post-copy step checks for a stop before each transaction and
     cancels a validation under way when asked to stop, since one can scan a
     table for minutes. The cancel goes over a connection of its own
@@ -428,6 +432,13 @@ compares the two merges; only merging branches that are up to date with
   table is gone, and that phase's `down` rebuilds the assignments from it.
   Grant rows cannot carry this: their `created_by` and `created_at` are the
   grant's, not the approval's.
+- The same migration archives every row of `sandbox_access_authorizations`
+  into `access_legacy_authorizations`, with every column it has (its
+  `approved_by`, `approved_at`, `request_id` and `requested_ttl` among
+  them), under the same rules: no foreign keys, never pruned, and restored
+  by that phase's `down` before it rebuilds the authorizations table.
+  Sessions and grants carry none of these fields, so without the archive
+  dropping the table would lose the consent history ADR-103 keeps.
 - The compatibility views and the arrays are dropped one release after
   phase 3.
 

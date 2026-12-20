@@ -165,37 +165,106 @@ impl UnrecordedReferences {
 /// How many IDs of each kind [`unrecorded_references`] lists.
 pub const UNRECORDED_LISTED: i64 = 20;
 
-/// The [`UnrecordedReferences`] of the schema: one anti-join per table,
-/// through the revisions' primary keys. Rows with a NULL in the reference
-/// are skipped, as the foreign keys skip them.
+/// Rows of a table read per batch of [`unrecorded_references`].
+const UNRECORDED_BATCH: i64 = 5_000;
+
+/// What [`unrecorded_references`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnrecordedScan {
+    /// Asked to stop before the scan reached the end of both tables; a
+    /// rerun scans them again.
+    Stopped,
+    /// Both tables were scanned.
+    Scanned(UnrecordedReferences),
+}
+
+/// Each table, with the statement that reads one batch after a key: the last
+/// key of the batch (none once the table is walked) and, in ID order, up to
+/// `$3` IDs in it whose reference no revision records. The batch is read by
+/// primary key and each of its rows looked up through the revisions' primary
+/// key. Rows with a NULL in the reference are skipped, as the foreign keys
+/// skip them.
+const UNRECORDED_TABLES: [(&str, &str); 2] = [
+    (
+        "access_grants",
+        "WITH batch AS MATERIALIZED (\
+          SELECT id, service_id, service_version FROM access_grants \
+          WHERE ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2) \
+         SELECT (SELECT max(id) FROM batch) AS last_id, ARRAY(\
+          SELECT b.id FROM batch b WHERE NOT EXISTS (\
+           SELECT 1 FROM access_service_revisions r \
+           WHERE r.service_id = b.service_id AND r.revision = b.service_version) \
+          ORDER BY b.id LIMIT $3) AS unrecorded",
+    ),
+    (
+        "access_sessions",
+        "WITH batch AS MATERIALIZED (\
+          SELECT id, bundle_id, bundle_version FROM access_sessions \
+          WHERE ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2) \
+         SELECT (SELECT max(id) FROM batch) AS last_id, ARRAY(\
+          SELECT b.id FROM batch b \
+          WHERE b.bundle_id IS NOT NULL AND b.bundle_version IS NOT NULL AND NOT EXISTS (\
+           SELECT 1 FROM access_bundle_revisions r \
+           WHERE r.bundle_id = b.bundle_id AND r.revision = b.bundle_version) \
+          ORDER BY b.id LIMIT $3) AS unrecorded",
+    ),
+];
+
+/// The [`UnrecordedReferences`] of the schema. Walks each table by primary
+/// key in batches of its own short transaction, bounded by a lock and a
+/// statement timeout, and checks `stop` before each: a scan of a large
+/// table can take longer than a shutdown or handover waits. A table stops
+/// being read once [`UNRECORDED_LISTED`] of its IDs are found.
 pub async fn unrecorded_references(
     db: &sea_orm::DatabaseConnection,
-) -> Result<UnrecordedReferences, DbErr> {
-    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-    let ids = |sql: &'static str| async move {
-        db.query_all(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            sql,
-            [UNRECORDED_LISTED.into()],
-        ))
-        .await?
-        .iter()
-        .map(|row| row.try_get::<String>("", "id"))
-        .collect::<Result<Vec<_>, _>>()
-    };
-    Ok(UnrecordedReferences {
-        grants: ids("SELECT g.id FROM access_grants g WHERE NOT EXISTS (\
-                SELECT 1 FROM access_service_revisions r \
-                WHERE r.service_id = g.service_id AND r.revision = g.service_version) \
-              ORDER BY g.id LIMIT $1")
-        .await?,
-        sessions: ids("SELECT s.id FROM access_sessions s \
-              WHERE s.bundle_id IS NOT NULL AND s.bundle_version IS NOT NULL AND NOT EXISTS (\
-                SELECT 1 FROM access_bundle_revisions r \
-                WHERE r.bundle_id = s.bundle_id AND r.revision = s.bundle_version) \
-              ORDER BY s.id LIMIT $1")
-        .await?,
-    })
+    stop: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<UnrecordedScan, DbErr> {
+    unrecorded_references_in_batches(db, UNRECORDED_BATCH, stop).await
+}
+
+pub(crate) async fn unrecorded_references_in_batches(
+    db: &sea_orm::DatabaseConnection,
+    batch_size: i64,
+    stop: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<UnrecordedScan, DbErr> {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
+    let mut found = UnrecordedReferences::default();
+    for (table, sql) in UNRECORDED_TABLES {
+        let listed = match table {
+            "access_grants" => &mut found.grants,
+            _ => &mut found.sessions,
+        };
+        // None until a batch has run: '' is a valid key.
+        let mut after: Option<String> = None;
+        while (listed.len() as i64) < UNRECORDED_LISTED {
+            if stop() {
+                return Ok(UnrecordedScan::Stopped);
+            }
+            let tx = db.begin().await?;
+            tx.execute_unprepared("SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='60s'")
+                .await?;
+            let wanted = UNRECORDED_LISTED - listed.len() as i64;
+            let row = tx
+                .query_one(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    sql,
+                    [after.clone().into(), batch_size.into(), wanted.into()],
+                ))
+                .await?
+                .ok_or_else(|| {
+                    DbErr::Custom(format!(
+                        "Looking for unrecorded revisions in {table} after id {after:?} returned no row"
+                    ))
+                })?;
+            let last: Option<String> = row.try_get("", "last_id")?;
+            let unrecorded: Vec<String> = row.try_get("", "unrecorded")?;
+            tx.commit().await?;
+            listed.extend(unrecorded);
+            let Some(last) = last else { break };
+            after = Some(last);
+        }
+    }
+    Ok(UnrecordedScan::Scanned(found))
 }
 
 /// The columns of the old tables, exactly as the previous binary knows them.
@@ -593,6 +662,75 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
         )
         .await
         .remove(0)
+    }
+
+    /// The scan for versions no revision records reads its tables in
+    /// batches: any batch size lists the same IDs, and a stop between two
+    /// batches ends it before the tables are walked.
+    #[tokio::test]
+    async fn the_unrecorded_scan_lists_the_same_ids_in_any_batch_and_stops_between_them() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model unrecorded scan: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        db.execute_unprepared(
+            r#"INSERT INTO users(id,name,email) VALUES(9971,'Fixture','unrecorded-scan@example.com');
+               INSERT INTO projects(id,name,repo_name,repo_owner,directory,main_branch,preset,slug,created_at,updated_at)
+                VALUES(9971,'Fixture','repo','owner','/','main','nodejs','unrecorded-scan',now(),now());
+               INSERT INTO sandboxes(id,public_id,name,user_id,project_id,status,backend)
+                VALUES(9971,'sbx_unrecorded','Scan',9971,9971,'running','docker');
+               INSERT INTO access_services(id,project_id,name,policy,max_ttl_seconds,enabled,credential_encrypted,version)
+                VALUES('svc_unrecorded',9971,'Scan','{"v":1}',600,true,'encrypted-fixture',1);
+               INSERT INTO access_vaults(id,project_id,name,service_ids)
+                VALUES('vault_unrecorded',9971,'Scan',ARRAY['svc_unrecorded']);
+               INSERT INTO access_bundles(id,project_id,vault_id,name,service_ids,ttl_seconds,version)
+                VALUES('bundle_unrecorded',9971,'vault_unrecorded','Scan',ARRAY['svc_unrecorded'],60,1);
+               INSERT INTO access_grants(id,project_id,service_id,sandbox_id,service_version,policy_snapshot,created_by,expires_at)
+                SELECT 'grant_scan_' || n, 9971, 'svc_unrecorded', 9971, v, '{"v":1}', 9971, now()+interval '1 hour'
+                FROM (VALUES (1, 1), (2, 5), (3, 1), (4, 7), (5, 1)) AS g(n, v);
+               INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_version,consumer_kind,consumer_id,sandbox_id,created_by,consent,grant_ids,created_at,expires_at)
+                SELECT 'session_scan_' || n, 9971, 'vault_unrecorded', 'bundle_unrecorded', 'Scan', v, 'sandbox',
+                       'sbx_unrecorded', 9971, 9971, '{}', ARRAY['grant_scan_1'], now(), now()+interval '1 hour'
+                FROM (VALUES (1, 1), (2, 9), (3, 1)) AS s(n, v);"#,
+        )
+        .await
+        .unwrap();
+
+        let expected = UnrecordedScan::Scanned(UnrecordedReferences {
+            grants: vec!["grant_scan_2".into(), "grant_scan_4".into()],
+            sessions: vec!["session_scan_2".into()],
+        });
+        for batch_size in [1, 2, UNRECORDED_BATCH] {
+            assert_eq!(
+                unrecorded_references_in_batches(db.as_ref(), batch_size, &|| false)
+                    .await
+                    .unwrap(),
+                expected,
+                "batches of {batch_size}"
+            );
+        }
+
+        // Asked to stop after two batches of one grant, with three grants
+        // and every session still to read.
+        let checks = AtomicUsize::new(0);
+        let after_two = || checks.fetch_add(1, Ordering::SeqCst) >= 2;
+        assert_eq!(
+            unrecorded_references_in_batches(db.as_ref(), 1, &after_two)
+                .await
+                .unwrap(),
+            UnrecordedScan::Stopped
+        );
+        assert_eq!(checks.load(Ordering::SeqCst), 3, "no batch after the stop");
+        drop(db);
+        test.cleanup().await;
     }
 
     #[tokio::test]
