@@ -81,17 +81,22 @@ async fn an_agent_key_authenticates_only_as_its_bundle_launcher() {
             assert!(!auth.has_permission(&permission), "{permission}");
         }
     }
-    // Every route but its own session routes is refused, user/me included.
-    assert!(temps_authz::enforce_api_key_path(&auth, "/api/vault-agent/sessions").is_ok());
-    for path in [
-        "/api/user/me",
-        "/api/api-keys",
-        "/api/vaults",
-        "/api/projects/1",
+    // Only its three session requests are allowed; routes any
+    // authenticated caller reaches are refused.
+    assert!(
+        temps_authz::enforce_api_key_request(&auth, "POST", "/api/vault-agent/sessions").is_ok()
+    );
+    for (method, path) in [
+        ("GET", "/api/user/me"),
+        ("GET", "/api/platform/version"),
+        ("GET", "/api/api-keys"),
+        ("GET", "/api/vaults"),
+        ("GET", "/api/projects/1"),
+        ("GET", "/api/vault-agent/sessions"),
     ] {
         assert!(
-            temps_authz::enforce_api_key_path(&auth, path).is_err(),
-            "{path}"
+            temps_authz::enforce_api_key_request(&auth, method, path).is_err(),
+            "{method} {path}"
         );
     }
     // The unscoped validator, used by adapters that cannot confine a key,
@@ -253,4 +258,56 @@ async fn an_agent_key_stops_working_when_its_issuer_is_no_longer_an_admin() {
         panic!("a demoted issuer's agent key must be refused");
     };
     assert!(error.to_string().contains("no longer an admin"), "{error}");
+}
+
+/// The allowlist runs in the authentication middleware, before any handler:
+/// routes that accept any authenticated caller refuse an agent key, while
+/// an ordinary key of the same issuer still reaches them.
+#[tokio::test]
+async fn an_agent_key_is_refused_before_the_handler_on_routes_any_caller_reaches() {
+    use crate::http_test_support::{auth_state, router, send_with_headers};
+    let (db, service, issuer, bundle_id) = setup().await;
+    let (_, secret) = ApiKeyService::insert_agent_key(
+        db.db.as_ref(),
+        issuer.id,
+        "laptop agent",
+        &bundle_id,
+        Utc::now() + Duration::days(30),
+    )
+    .await
+    .unwrap();
+    let ordinary = service
+        .create_api_key(
+            issuer.id,
+            CreateApiKeyRequest {
+                project_id: None,
+                environment_id: None,
+                name: "cli".to_string(),
+                role_type: "admin".to_string(),
+                permissions: None,
+                expires_at: Some(Utc::now() + Duration::days(30)),
+            },
+        )
+        .await
+        .unwrap();
+    let router = router(auth_state(db.db.clone()), db.db.clone());
+    let agent = format!("Bearer {}", secret.expose());
+    for (method, path) in [("GET", "/user/me"), ("POST", "/logout")] {
+        let (status, body) =
+            send_with_headers(&router, method, path, &[("authorization", &agent)], None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+        assert_eq!(
+            body["type"], "https://temps.sh/probs/api-key-scope-denied",
+            "{method} {path}: {body}"
+        );
+    }
+    let (status, body) = send_with_headers(
+        &router,
+        "GET",
+        "/user/me",
+        &[("authorization", &format!("Bearer {}", ordinary.api_key))],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

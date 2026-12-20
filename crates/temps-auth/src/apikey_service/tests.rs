@@ -151,12 +151,18 @@ async fn scoped_api_key_lifecycle_preserves_scope_and_permissions() {
     let restored: crate::AuthContext = serde_json::from_str(&serialized).unwrap();
     assert_eq!(restored.api_key_scope(), auth.api_key_scope());
 
-    assert!(
-        temps_authz::enforce_api_key_path(&auth, "/api/projects/7001/trigger-pipeline").is_ok()
-    );
-    assert!(
-        temps_authz::enforce_api_key_path(&auth, "/api/projects/7002/trigger-pipeline").is_err()
-    );
+    assert!(temps_authz::enforce_api_key_request(
+        &auth,
+        "POST",
+        "/api/projects/7001/trigger-pipeline"
+    )
+    .is_ok());
+    assert!(temps_authz::enforce_api_key_request(
+        &auth,
+        "POST",
+        "/api/projects/7002/trigger-pipeline"
+    )
+    .is_err());
     use axum::extract::FromRequestParts;
     let mut parts = axum::http::Request::builder()
         .uri("/projects/7001/trigger-pipeline")

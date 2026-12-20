@@ -426,7 +426,8 @@ impl RouterHostApi {
         // acts for it. Over HTTP the authentication middleware checks the
         // path; it does not for a context injected here, so it is checked
         // before the router is asked.
-        let outside_key_scope = temps_auth::enforce_api_key_path(&auth, &call.path).err();
+        let outside_key_scope =
+            temps_auth::enforce_api_key_request(&auth, call.method.as_str(), &call.path).err();
         let (auth, delegation) = match grant {
             None => (auth, None),
             Some(grant) => {
