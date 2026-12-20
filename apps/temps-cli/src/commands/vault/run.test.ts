@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import tls from 'node:tls'
 import {
   AgentApiError,
+  AgentSessionApi,
   DUPLICATE_SIGNAL_MS,
   FORCE_WINDOW_MS,
   childEnvironment,
@@ -240,6 +241,29 @@ describe('temps vault run', () => {
     expect(values).not.toContain('corp-proxy')
     for (const name of ['SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS', 'REQUESTS_CA_BUNDLE']) {
       expect(env[name]).toBe('/tmp/ca.pem')
+    }
+  })
+
+  test('never sends the agent key over plain HTTP beyond this machine', async () => {
+    let called = false
+    const fetchImpl = (async () => {
+      called = true
+      return new Response('{}')
+    }) as unknown as typeof fetch
+    for (const url of ['http://temps.example.com', 'http://10.0.0.5:8080', 'ftp://temps.example.com']) {
+      expect(() => new AgentSessionApi(url, KEY, fetchImpl)).toThrow(/https:\/\//)
+      await expect(
+        runUnderVault({ baseUrl: url, apiKey: KEY, command: ['true'], fetchImpl, log: () => {} }),
+      ).rejects.toThrow(/Refusing to send the agent key/)
+    }
+    expect(called).toBe(false)
+    for (const url of [
+      'https://temps.example.com',
+      'http://localhost:8080',
+      'http://127.0.0.1:8080',
+      'http://[::1]:8080',
+    ]) {
+      expect(() => new AgentSessionApi(url, KEY, fetchImpl)).not.toThrow()
     }
   })
 

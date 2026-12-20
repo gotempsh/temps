@@ -84,13 +84,39 @@ export class AgentApiError extends Error {
   }
 }
 
+/** Hosts plain HTTP may reach: the agent key never leaves this machine. */
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  return host === 'localhost' || host === '::1' || /^127(\.\d{1,3}){3}$/.test(host)
+}
+
+/**
+ * Refuses a console URL the agent key would cross the network in clear to:
+ * HTTPS, or plain HTTP to this machine only (local development).
+ */
+export function assertKeySafeBaseUrl(baseUrl: string): void {
+  let url: URL
+  try {
+    url = new URL(baseUrl)
+  } catch {
+    throw new Error(`The Temps URL ${JSON.stringify(baseUrl)} is not a valid URL`)
+  }
+  if (url.protocol === 'https:') return
+  if (url.protocol === 'http:' && isLoopbackHost(url.hostname)) return
+  throw new Error(
+    `Refusing to send the agent key to ${url.origin}: use an https:// Temps URL (plain http:// is accepted only for localhost)`,
+  )
+}
+
 /** The three session endpoints, called with the agent key. */
 export class AgentSessionApi {
   constructor(
     private readonly baseUrl: string,
     private readonly apiKey: string,
     private readonly fetchImpl: typeof fetch = fetch,
-  ) {}
+  ) {
+    assertKeySafeBaseUrl(baseUrl)
+  }
 
   start(env: string[]): Promise<AgentSessionResponse> {
     return this.call('POST', '/vault-agent/sessions', { env })
