@@ -778,6 +778,10 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // disk, Docker, who holds ports 80/443, its addresses and Tailscale
     // status. Hardware and network facts only, no secrets.
     "get_host_facts",
+    // Which roles run on which machines, and whether workloads share a
+    // machine with the installation key (ADR-134). It names where the key
+    // was read from, never the key, a path or the database URL.
+    "get_topology",
     // The first-run record: which welcome steps are done or left for later
     // and the default way projects are reached. No secrets.
     "get_onboarding",
