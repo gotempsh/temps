@@ -692,6 +692,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "turning security notifications off silences the alerts that tell administrators about changes to who administers the instance; an assistant acting in an administrator's session must not be able to do it, so it stays an operator action in the console and CLI",
+        &["update_security_notifications"],
+    ),
+    (
         "untyped config: a credential inside it is invisible to the secret-slot layer and would be typed into the chat; the assistant uses the typed create_*_provider / update_*_provider operations, whose credentials are SecretString",
         &["create_notification_provider", "update_notification_provider"],
     ),

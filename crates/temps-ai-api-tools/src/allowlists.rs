@@ -1102,6 +1102,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // Databases and notifications
     "get_query_container_info",
     "get_notification_delivery_coverage",
+    // Which security notifications are on and whether they reach anyone; no
+    // secret in the response.
+    "get_security_notifications",
     // ── Workload plane (ADR-055): placement, volumes, node resources,
     //    workload modes and network policy, read only ──
     "admin_environment_pinning_recommendation",
