@@ -1068,6 +1068,44 @@ async fn an_end_the_proxy_could_not_confirm_is_reported_and_can_be_repeated() {
     assert!(refused(&reply), "{reply}");
 }
 
+/// While the access data model's copy runs, a bundle or service from
+/// before the upgrade may have no revision yet. Its agent key still starts
+/// sessions, from the bundle's services and the services' live policies.
+#[tokio::test]
+async fn a_bundle_the_copy_has_not_reached_still_starts_sessions() {
+    let Some(f) = fixture("agent session before the copy").await else {
+        return;
+    };
+    f.db.execute_unprepared(&format!(
+        "INSERT INTO access_foundation_backfill(phase) VALUES ('bundles') ON CONFLICT DO NOTHING;
+         DELETE FROM access_bundle_revision_services WHERE bundle_id = '{bundle}';
+         DELETE FROM access_bundle_revisions WHERE bundle_id = '{bundle}';
+         DELETE FROM access_service_revisions WHERE service_id = ANY(ARRAY[{services}]);",
+        bundle = f.bundle.id,
+        services = f
+            .service_ids
+            .iter()
+            .map(|id| format!("'{id}'"))
+            .collect::<Vec<_>>()
+            .join(","),
+    ))
+    .await
+    .unwrap();
+
+    let session = f
+        .agent
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(session.services.len(), f.service_ids.len());
+    assert_eq!(f.agent.gateway().live_sessions(), 1);
+}
+
 #[tokio::test]
 async fn no_session_starts_while_the_agent_proxy_is_off() {
     let Some(f) = fixture("agent proxy off").await else {

@@ -88,6 +88,8 @@ pub struct AgentGateway {
     /// How long a session start or end waits for the proxy, in milliseconds:
     /// [`APPLY_DEADLINE`], shortened only by tests.
     apply_deadline_ms: std::sync::atomic::AtomicU64,
+    /// Whether the access data model's copy is complete (ADR-131).
+    foundation_copy: crate::foundation_copy::FoundationCopy,
     /// Tests: a reconciliation holds the state and waits while this is set,
     /// as a slow one would.
     #[cfg(test)]
@@ -115,6 +117,7 @@ impl AgentGateway {
             apply_deadline_ms: std::sync::atomic::AtomicU64::new(
                 u64::try_from(APPLY_DEADLINE.as_millis()).unwrap_or(u64::MAX),
             ),
+            foundation_copy: Default::default(),
             #[cfg(test)]
             stalled: std::sync::atomic::AtomicBool::new(false),
         })
@@ -300,7 +303,7 @@ impl AgentGateway {
         }
         let registered = self.registered(&mut state).await?;
         let boot_id = registered.authority.boot_id;
-        let (row, rows) = plan::read(self.db.as_ref(), boot_id).await?;
+        let (row, rows) = plan::read(self.db.as_ref(), &self.foundation_copy, boot_id).await?;
         state.version += 1;
         let planned = plan::prepare(
             rows,

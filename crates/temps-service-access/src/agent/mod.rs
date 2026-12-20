@@ -52,6 +52,8 @@ pub struct AgentAccessService {
     /// listener, so applies run in commit order and the last one applies the
     /// latest settings.
     proxy_apply: tokio::sync::Mutex<()>,
+    /// Whether the access data model's copy is complete (ADR-131).
+    foundation_copy: crate::foundation_copy::FoundationCopy,
 }
 
 impl AgentAccessService {
@@ -65,6 +67,7 @@ impl AgentAccessService {
             config,
             gateway,
             proxy_apply: tokio::sync::Mutex::new(()),
+            foundation_copy: Default::default(),
         }
     }
 

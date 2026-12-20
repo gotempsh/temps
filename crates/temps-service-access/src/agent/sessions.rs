@@ -78,6 +78,25 @@ ORDER BY svc.id
 FOR SHARE OF svc
 "#;
 
+/// The same, until the access data model's copy (ADR-131) completes: a
+/// bundle or service from before the upgrade may have no revision yet, so
+/// the bundle's services come from its `service_ids`, which phase 2 keeps
+/// exact, and a service without a recorded revision answers with its live
+/// policy, as every pre-copy reader does.
+const BUNDLE_SERVICES_BEFORE_COPY: &str = r#"
+SELECT COALESCE(br.name, b.name) AS bundle_name, COALESCE(br.ttl_seconds, b.ttl_seconds) AS bundle_ttl,
+       svc.id AS service_id, svc.name AS service_name, svc.version AS service_version,
+       svc.enabled, svc.max_ttl_seconds, svc.credential_encrypted IS NOT NULL AS has_credential,
+       svc.policy->'github_repository' IS NOT NULL AS github, COALESCE(rev.policy, svc.policy) AS policy
+FROM access_bundles b
+LEFT JOIN access_bundle_revisions br ON br.bundle_id = b.id AND br.revision = b.version
+JOIN access_services svc ON svc.id = ANY(b.service_ids)
+LEFT JOIN access_service_revisions rev ON rev.service_id = svc.id AND rev.revision = svc.version
+WHERE b.id = $1
+ORDER BY svc.id
+FOR SHARE OF svc
+"#;
+
 /// What a key is allowed to do now, read under a share lock so a
 /// concurrent revocation waits for this transaction and then revokes what
 /// it created.
@@ -150,6 +169,13 @@ impl AgentAccessService {
         ))
         .await
         .map_err(db("serialize agent session starts"))?;
+        // Read before the rows it qualifies, so "complete" is never newer
+        // than what this transaction reads.
+        let copied = self
+            .foundation_copy
+            .complete(&tx)
+            .await
+            .map_err(db("read the access data copy's progress"))?;
         let key = Self::live_key(&tx, api_key_id, credential, bundle_id).await?;
         let consumer = Self::consumer_id(key.id);
         if let Some(previous) = renewing {
@@ -184,7 +210,11 @@ impl AgentAccessService {
             })?;
         let services = BundleService::find_by_statement(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            BUNDLE_SERVICES,
+            if copied {
+                BUNDLE_SERVICES
+            } else {
+                BUNDLE_SERVICES_BEFORE_COPY
+            },
             [bundle.id.clone().into()],
         ))
         .all(&tx)

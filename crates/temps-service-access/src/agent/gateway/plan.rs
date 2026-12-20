@@ -51,7 +51,7 @@ pub(super) struct AgentGrantRow {
 const LIVE_AGENT_GRANTS: &str = r#"
 SELECT s.id AS session_id, s.vault_id, s.access_consumer_id AS consumer_id, s.project_id,
        s.agent_token_hash AS token_hash, k.id AS api_key_id,
-       g.id AS grant_id, g.service_id, g.service_version, rev.policy, svc.max_ttl_seconds,
+       g.id AS grant_id, g.service_id, g.service_version, g.policy_snapshot AS policy, svc.max_ttl_seconds,
        g.expires_at, svc.credential_encrypted
 FROM access_sessions s
 JOIN access_vault_links l ON l.id = s.link_id AND l.revoked_at IS NULL
@@ -63,17 +63,31 @@ JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
 JOIN access_grants g ON g.id = ANY(s.grant_ids) AND g.access_consumer_id = s.access_consumer_id
      AND g.sandbox_id IS NULL
 JOIN access_services svc ON svc.id = g.service_id
-JOIN access_service_revisions rev ON rev.service_id = g.service_id AND rev.revision = g.service_version
+LEFT JOIN access_service_revisions rev ON rev.service_id = g.service_id AND rev.revision = g.service_version
 WHERE s.consumer_kind = 'api_key' AND s.sandbox_id IS NULL AND s.agent_token_hash IS NOT NULL
   AND s.revoked_at IS NULL AND s.expires_at > now() + interval '1 second'
   AND g.revoked_at IS NULL AND g.expires_at > now() + interval '1 second'
-  AND svc.enabled AND svc.version = g.service_version AND rev.policy = g.policy_snapshot
+  AND svc.enabled AND svc.version = g.service_version AND {current_policy}
   AND svc.policy->'github_repository' IS NULL AND svc.credential_encrypted IS NOT NULL
   AND EXISTS (SELECT 1 FROM user_roles ur JOIN roles role ON role.id = ur.role_id
               WHERE ur.user_id = k.user_id AND role.name = 'admin')
 ORDER BY s.created_at, s.id, g.id
 LIMIT $1
 "#;
+
+/// [`LIVE_AGENT_GRANTS`] with the check that each grant's approved policy is
+/// still its service's: against the recorded revision once the access data
+/// model's copy (ADR-131) is complete, and until then against the live
+/// service when the copy has not recorded its revision yet, so a service
+/// from before the upgrade is served like one saved after it.
+fn live_agent_grants(copied: bool) -> String {
+    let current_policy = if copied {
+        "rev.policy = g.policy_snapshot"
+    } else {
+        "COALESCE(rev.policy, svc.policy) = g.policy_snapshot"
+    };
+    LIVE_AGENT_GRANTS.replace("{current_policy}", current_policy)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlanError {
@@ -95,6 +109,7 @@ fn database(operation: &'static str) -> impl FnOnce(sea_orm::DbErr) -> PlanError
 /// revocation that commits in between is seen by both or neither.
 pub(super) async fn read(
     db: &DatabaseConnection,
+    foundation_copy: &crate::foundation_copy::FoundationCopy,
     boot_id: Uuid,
 ) -> Result<(authorities::Model, Vec<AgentGrantRow>), PlanError> {
     let tx = db
@@ -104,6 +119,11 @@ pub(super) async fn read(
         )
         .await
         .map_err(database("begin agent snapshot"))?;
+    // First in the snapshot, so "complete" is never newer than the rows.
+    let copied = foundation_copy
+        .complete(&tx)
+        .await
+        .map_err(database("read the access data copy's progress"))?;
     let authority = authorities::Entity::find_by_id(boot_id)
         .one(&tx)
         .await
@@ -113,7 +133,7 @@ pub(super) async fn read(
     let limit = (MAX_WORKER_BINDINGS * MAX_BINDING_GRANTS) as i64;
     let rows = AgentGrantRow::find_by_statement(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
-        LIVE_AGENT_GRANTS,
+        live_agent_grants(copied),
         [limit.into()],
     ))
     .all(&tx)
