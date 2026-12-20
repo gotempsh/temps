@@ -7,6 +7,7 @@ import {
   formatPerson,
   parseBool,
   parseListStatus,
+  parseNonNegativeInt,
   parsePositiveInt,
   settingsUpdate,
 } from './index.js'
@@ -45,6 +46,17 @@ describe('settingsUpdate', () => {
   test('refuses a malformed flag and names it', () => {
     expect(() => settingsUpdate(stored, { enabled: 'yes' })).toThrow('--enabled')
     expect(() => settingsUpdate(stored, { requestTtlHours: '0' })).toThrow('--request-ttl-hours')
+    expect(() => settingsUpdate(stored, { approverMfaMinAgeHours: '-1' })).toThrow(
+      '--approver-mfa-min-age-hours',
+    )
+  })
+
+  test('lets a second factor approve as soon as it is enrolled', () => {
+    expect(settingsUpdate(stored, { approverMfaMinAgeHours: '0' })).toEqual({
+      enabled: false,
+      approver_mfa_min_age_hours: 0,
+      request_ttl_hours: 24,
+    })
   })
 })
 
@@ -61,6 +73,14 @@ describe('flag parsing', () => {
     expect(() => parsePositiveInt('0', '--id')).toThrow('--id')
     expect(() => parsePositiveInt('1.5', '--id')).toThrow('--id')
     expect(() => parsePositiveInt('abc', '--id')).toThrow('--id')
+  })
+
+  test('accepts zero and positive whole numbers where zero means something', () => {
+    expect(parseNonNegativeInt('0', '--hours')).toBe(0)
+    expect(parseNonNegativeInt('48', '--hours')).toBe(48)
+    expect(() => parseNonNegativeInt('-1', '--hours')).toThrow('--hours')
+    expect(() => parseNonNegativeInt('', '--hours')).toThrow('--hours')
+    expect(() => parseNonNegativeInt('2.5', '--hours')).toThrow('--hours')
   })
 
   test('accepts true and false only', () => {

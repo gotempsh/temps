@@ -131,6 +131,18 @@ export function parsePositiveInt(value: string, flag: string): number {
   return parsed
 }
 
+/**
+ * A whole number of zero or more from a flag, or an error naming the flag.
+ * The enrolment age may be zero: the server accepts it.
+ */
+export function parseNonNegativeInt(value: string, flag: string): number {
+  const parsed = Number(value)
+  if (value.trim() === '' || !Number.isInteger(parsed) || parsed < 0) {
+    throw new Error(`${flag} must be a whole number of 0 or more, got '${value}'`)
+  }
+  return parsed
+}
+
 /** The list filter from `--status`, or an error listing the accepted values. */
 export function parseListStatus(value: string): ApprovalListStatus {
   const status = LIST_STATUSES.find((candidate) => candidate === value)
@@ -171,7 +183,7 @@ export function settingsUpdate(
     approver_mfa_min_age_hours:
       options.approverMfaMinAgeHours === undefined
         ? current.approver_mfa_min_age_hours
-        : parsePositiveInt(options.approverMfaMinAgeHours, '--approver-mfa-min-age-hours'),
+        : parseNonNegativeInt(options.approverMfaMinAgeHours, '--approver-mfa-min-age-hours'),
     request_ttl_hours:
       options.requestTtlHours === undefined
         ? current.request_ttl_hours
