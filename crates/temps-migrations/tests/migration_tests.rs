@@ -12057,7 +12057,7 @@ async fn test_status_monitor_accepted_statuses_default_and_reverse() -> anyhow::
 /// A monitor's failure threshold is NULL for existing and old-binary rows, only 2 to 10 is stored, and `down` drops it.
 #[tokio::test]
 async fn test_status_monitor_failure_threshold_default_and_reverse() -> anyhow::Result<()> {
-    const MIGRATION: &str = "m20261217_000001_status_monitor_failure_threshold";
+    const MIGRATION: &str = "m20261222_000001_status_monitor_failure_threshold";
     if external_db_configured() {
         return Ok(());
     }
