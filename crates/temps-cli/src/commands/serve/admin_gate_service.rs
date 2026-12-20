@@ -747,8 +747,14 @@ pub async fn clear_stored_lists(
         trust_forwarded_for,
     })?;
     let mut data = existing.data.clone();
-    if let Some(map) = data.as_object_mut() {
-        map.insert("admin_gate".to_string(), cleared);
+    match data.as_object_mut() {
+        Some(map) => {
+            map.insert("admin_gate".to_string(), cleared);
+        }
+        // A root that is not an object (`null`, an array) holds no setting
+        // to keep; as in `persist_to_db`, it is replaced by one holding the
+        // gate, so the empty rules are really stored and reloaded.
+        None => data = serde_json::json!({ "admin_gate": cleared }),
     }
     let mut row: temps_entities::settings::ActiveModel = existing.into();
     row.data = Set(data);
@@ -1435,6 +1441,32 @@ mod tests {
     /// it converges on, not report that nothing was stored.
     #[tokio::test]
     async fn clearing_a_missing_document_writes_explicit_empty_rules() {
+        // A root that is not an object is replaced by one holding the gate,
+        // never committed unchanged behind a success.
+        for stored in [serde_json::Value::Null, serde_json::json!([1, 2])] {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![settings_row(stored.clone())]])
+                .append_query_results(vec![vec![settings_row(stored.clone())]])
+                .into_connection();
+            assert!(
+                matches!(
+                    clear_stored_lists(&db).await.expect("clear"),
+                    ClearOutcome::WroteMissingDocument
+                ),
+                "{stored}"
+            );
+            assert_eq!(
+                written_settings(&db.into_transaction_log()),
+                vec![serde_json::json!({
+                    "admin_gate": {
+                        "allowed_ips": [],
+                        "allowed_hosts": [],
+                        "trust_forwarded_for": false
+                    }
+                })],
+                "{stored}"
+            );
+        }
         for stored in [
             serde_json::json!({ "external_url": "https://console.example.test" }),
             serde_json::json!({ "external_url": "https://console.example.test", "admin_gate": null }),
