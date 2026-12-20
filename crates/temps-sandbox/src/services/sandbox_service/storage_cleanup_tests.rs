@@ -20,7 +20,8 @@ use super::{
         provider_clone_url_names_repository, provider_for_connection,
         sandbox_image_is_trusted_for_credentials, sanitize_privileged_import_environment,
         shell_escape_service, tarball_extract_command, validate_connection_clone_origin,
-        ProjectCloneUrl, ProjectRepositoryGrant, SeedConnectionAuthority, SourceNetworkPin,
+        validate_git_credential_values, ProjectCloneUrl, ProjectRepositoryGrant,
+        SeedConnectionAuthority, SourceNetworkPin,
     },
 };
 use async_trait::async_trait;
@@ -3535,6 +3536,24 @@ fn git_import_uses_an_allowlisted_environment_without_secret_values() {
 }
 
 #[test]
+fn git_credentials_git_cannot_carry_are_refused_without_echoing_them() {
+    assert!(validate_git_credential_values("x-access-token", "ghs_a b=c%d").is_ok());
+    for (username, password) in [
+        ("x-access-token", "ghs_secret\nusername=evil"),
+        ("x-access-token", "ghs_secret\r"),
+        ("x-access-token", "ghs_\0secret"),
+        ("user\nname", "ghs_secret"),
+    ] {
+        let err = validate_git_credential_values(username, password)
+            .expect_err("an unrepresentable credential is refused");
+        let message = err.to_string();
+        assert!(message.contains("line break or NUL"), "{message}");
+        assert!(!message.contains("ghs_"), "{message}");
+        assert!(!message.contains("user"), "{message}");
+    }
+}
+
+#[test]
 fn git_credential_options_drop_other_helpers_and_add_only_the_file_reader() {
     let auth_dir = "/run/secrets/.temps-source-auth-7";
     assert_eq!(
@@ -4047,7 +4066,10 @@ async fn a_credentialed_clone_leaves_no_token_behind() {
     // (The clone runs under `sh -c`, so its options appear quoted once more.)
     let helper = "credential.helper=!sh /run/secrets/.temps-source-auth-7/credential.sh";
     let helpers = script.matches(helper).count();
-    assert!(helpers >= 2, "the clone and the fallback fetch: {script}");
+    assert_eq!(
+        helpers, 3,
+        "the clone, the fallback fetch and its checkout: {script}"
+    );
     assert_eq!(script.matches("credential.helper= ").count(), helpers);
     assert!(
         script.find("credential.helper= ").unwrap() < script.find(helper).unwrap(),

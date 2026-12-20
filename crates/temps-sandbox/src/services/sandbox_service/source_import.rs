@@ -152,6 +152,22 @@ pub(super) fn git_credential_options(auth_dir: &str, with_credentials: bool) -> 
     options
 }
 
+/// Git's credential protocol is one `key=value` per line, so a value with a
+/// line break or NUL cannot reach Git intact through the helper. Refuse it
+/// before anything is written, without echoing the value.
+pub(super) fn validate_git_credential_values(
+    username: &str,
+    password: &str,
+) -> Result<(), SandboxError> {
+    let unrepresentable = |value: &str| value.contains(['\n', '\r', '\0']);
+    if unrepresentable(username) || unrepresentable(password) {
+        return Err(SandboxError::Validation {
+            message: "git credentials may not contain a line break or NUL character".into(),
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn git_credential_helper_path(auth_dir: &str) -> String {
     format!("{auth_dir}/credential.sh")
 }
@@ -1449,6 +1465,9 @@ impl SandboxService {
         strip_git_metadata: bool,
         network_pin: Option<&SourceNetworkPin>,
     ) -> Result<(), SandboxError> {
+        if let Some((username, password)) = &creds {
+            validate_git_credential_values(username, password)?;
+        }
         // Destination creation is deliberately performed as the sandbox user.
         // The privileged phase only opens and validates an already-existing
         // directory, so a malicious symlink cannot make root create paths
@@ -1501,10 +1520,12 @@ impl SandboxService {
 
         // If revision didn't resolve to a branch/tag (e.g. raw SHA),
         // fall back to a post-clone checkout. Harmless when --branch
-        // already did the right thing.
+        // already did the right thing. The checkout gets the same
+        // credentials and network options as the fetch: in a partial clone
+        // it fetches the blobs the filter left out.
         let checkout_cmd = match revision {
             Some(r) if !r.is_empty() => format!(
-                " || ({git_environment} git -C {wd}{git_credentials} -c http.followRedirects=false{git_network_config} fetch origin {rev} && {git_environment} git -C {wd} checkout {rev})",
+                " || ({git_environment} git -C {wd}{git_credentials} -c http.followRedirects=false{git_network_config} fetch origin {rev} && {git_environment} git -C {wd}{git_credentials} -c http.followRedirects=false{git_network_config} checkout {rev})",
                 wd = shell_escape_service(&staging_dir),
                 rev = shell_escape_service(r),
             ),
