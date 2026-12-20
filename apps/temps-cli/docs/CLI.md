@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-17
+> Generated on: 2026-12-20
 
 ## Installation
 
@@ -1320,7 +1320,7 @@ Show the nodes each replica would run on now, the eligible nodes ranked, and the
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments placement recommend <environment>`
@@ -1331,7 +1331,7 @@ Recommend target nodes from where the environment actually ran (recommended, nev
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--window-days <days>` | How many days of history to consider (1-90, default 7) | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -1352,7 +1352,7 @@ Show the isolation and whether it takes effect
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments isolation set <environment> <isolation>`
@@ -1363,7 +1363,7 @@ Set the isolation: process or micro_vm (a microVM replica only runs on a node th
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `environments volumes`
@@ -1387,7 +1387,7 @@ List the environment's volumes, newest first
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--page <page>` | Page number (default 1) | - | No |
 | `--page-size <size>` | Results per page (default 20, max 100) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -1400,7 +1400,7 @@ Create a volume (attach it to mount it)
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `-n, --name <name>` | Volume name: 2-64 characters of a-z, 0-9, "_", "." or "-" | - | Yes |
 | `--size-mb <mb>` | Size in MB, when the backend supports a size | - | No |
 | `--retain` | Keep the data when the volume is deleted | - | No |
@@ -1414,7 +1414,7 @@ Show whether the next deploy mounts the attached volumes, and what to fix if not
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments volumes attach <environment> <volume>`
@@ -1425,7 +1425,7 @@ Mount a volume (id or name) into every replica at --mount-path
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--mount-path <path>` | Absolute path inside each replica | - | Yes |
 | `--read-only` | Mount it read-only | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -1438,7 +1438,7 @@ Stop mounting a volume (id or name); its data is kept
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments volumes rm <environment> <volume>` (alias: `delete`)
@@ -1449,7 +1449,7 @@ Delete a volume (id or name), and its data unless it was created with --retain
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation (alias for --force) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -1471,7 +1471,7 @@ Show the login requirement and whether the proxy enforces it now
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments ingress set <environment>`
@@ -1482,7 +1482,7 @@ Require visitors to sign in to Temps, or stop requiring it
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--require-login` | Require sign-in only when ingress mode is enforce. Check login_enforced in JSON output or Enforced now in text output | - | No |
 | `--no-require-login` | Visitors do not need to sign in | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -1495,7 +1495,7 @@ Show or set whether the environment's deployments record their outbound connecti
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--on` | Record outbound connections | - | No |
 | `--off` | Stop recording | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -1508,7 +1508,7 @@ List the outbound connections a recording environment's deployments made, newest
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--page <n>` | Page number (default 1) | - | No |
 | `--per-page <n>` | Records per page (default 20, max 100) | - | No |
 | `--outcome <outcome>` | Only allowed, refused or failed connections | - | No |
@@ -3412,6 +3412,7 @@ View platform and server information
 
 **Subcommands:**
 
+- `topology` - Show which roles run on which machines, and whether applications and builds share a machine with the control plane and its installation key
 - `host-facts` - What Temps reads about the control plane's machine: processor, memory, swap, disk, Docker, ports 80 and 443, its addresses and Tailscale
 - `operations` (`ops`) - List recent and in-flight operations: deployments, rollbacks, promotions, restores, backups, autofixes
 - `maturity` - Show the compatibility promise (stable, beta, experimental) for every feature
@@ -3426,6 +3427,16 @@ View platform and server information
 - `public-ip` - Get the server public IP address
 - `update` - Check for and apply temps releases on the server
 - `alert-rules` - Inspect and retune the control-plane's own monitoring alert rules
+
+### `platform topology`
+
+Show which roles run on which machines, and whether applications and builds share a machine with the control plane and its installation key
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
 
 ### `platform host-facts`
 

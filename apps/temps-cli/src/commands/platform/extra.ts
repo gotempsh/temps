@@ -4,14 +4,15 @@
 /**
  * Platform-wide reads: the operations feed (deployments, rollbacks,
  * restores, backups in flight), feature maturity, an IP geolocation lookup,
- * the control plane's machine, and a file from the server's static directory.
+ * the control plane's machine, which roles run on which machines, and a file
+ * from the server's static directory.
  */
 
 import type { Command } from 'commander'
 import { client } from '../../lib/api-client.js'
-import { getFeatureMaturity, getHostFacts, getIpGeolocation, listOperations } from '../../api/sdk.gen.js'
+import { getFeatureMaturity, getHostFacts, getIpGeolocation, getTopology, listOperations } from '../../api/sdk.gen.js'
 import { endpoint } from '../../lib/endpoint.js'
-import type { OperationKind, OperationStatusFilter } from '../../api/types.gen.js'
+import type { OperationKind, OperationStatusFilter, TopologyStatus } from '../../api/types.gen.js'
 import { call, connect, fail, output, parseIntegerFlag, type JsonOption } from '../../lib/command-kit.js'
 import { json, newline, header, icons, keyValue } from '../../ui/output.js'
 import { ValidationError } from '../../utils/errors.js'
@@ -50,7 +51,61 @@ export function staticFilePath(raw: string): string {
   return path
 }
 
+/**
+ * The rows `platform topology` prints under the server's own sentence: where
+ * each role runs and what the control plane's machine holds.
+ */
+export function topologyRows(status: TopologyStatus): [string, string][] {
+  const words = (value: string) => value.replaceAll('_', ' ')
+  const { control_plane: plane, workers } = status
+  const rows: [string, string][] = [
+    ['Layout', words(status.layout)],
+    ['Serve profile', status.profile],
+    ['Control plane roles', plane.roles.map(words).join(', ')],
+    ['Installation key', words(plane.key_material)],
+    ['Database', words(plane.database)],
+    ['Public proxy', words(plane.public_proxy)],
+  ]
+  for (const proxy of status.proxies) {
+    const where =
+      proxy.on_control_plane_machine === true
+        ? 'on the control plane machine'
+        : proxy.on_control_plane_machine === false
+          ? 'on its own machine'
+          : 'machine unknown'
+    const key = proxy.holds_key_material ? 'holds the installation key' : 'no installation key'
+    rows.push([`Proxy ${proxy.hostname}`, `${where}, ${key}`])
+  }
+  rows.push([
+    'Worker nodes',
+    `${workers.total} (${workers.active} active): ${workers.applications} for applications, ${workers.builders} builders, ${workers.edges} edges, ${workers.public_ingress} with public ingress`,
+  ])
+  rows.push(['Documented layouts', status.docs_url])
+  return rows
+}
+
 export function registerPlatformExtraCommands(platform: Command): void {
+  platform
+    .command('topology')
+    .description(
+      'Show which roles run on which machines, and whether applications and builds share a machine with the control plane and its installation key'
+    )
+    .option('--json', 'Output in JSON format')
+    .action(async (options: JsonOption) => {
+      await connect()
+      const status = await call('Could not read the topology', () => getTopology({ client }))
+      if (options.json) {
+        json(status)
+        return
+      }
+      newline()
+      header(`${icons.info} Topology`)
+      console.log(status.summary)
+      newline()
+      for (const [key, value] of topologyRows(status)) keyValue(key, value)
+      newline()
+    })
+
   endpoint(platform, getHostFacts, {
     name: 'host-facts',
     description:
