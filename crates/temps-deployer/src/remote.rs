@@ -5067,4 +5067,39 @@ mod tests {
         ));
         server.abort();
     }
+
+    /// ADR-133: a worker that denies `container_exec` refuses exec health
+    /// probes too. The probe fails with the typed refusal naming the worker
+    /// and the capability, not a generic exec error.
+    #[tokio::test]
+    async fn an_exec_health_probe_refused_by_the_workers_host_policy_says_why() {
+        let (url, server) = spawn_one_shot_agent(
+            "403 Forbidden",
+            "application/json",
+            br#"{"success":false,"data":null,"error":"refused","host_policy_denied":{"capability":"container_exec","node":"worker-1"}}"#,
+        )
+        .await;
+        let remote = RemoteNodeDeployer::new(url, "token".into(), "worker-1".into())
+            .unwrap()
+            .with_sealing(test_node_key().1);
+        let result = remote
+            .exec_in_container(
+                "worker-container",
+                vec!["check".into()],
+                std::time::Duration::from_secs(2),
+            )
+            .await;
+        match result {
+            Err(DeployerError::HostPolicyDenied { source }) => {
+                assert_eq!(
+                    source.capability,
+                    temps_host_policy::HostCapability::ContainerExec
+                );
+                assert_eq!(source.node, "worker-1");
+            }
+            other => panic!("expected the worker's host policy refusal, got {other:?}"),
+        }
+        let request = server.await.unwrap();
+        assert!(request.contains("/agent/containers/worker-container/health-exec"));
+    }
 }

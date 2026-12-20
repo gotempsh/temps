@@ -1426,13 +1426,20 @@ async fn wait_for_non_http_probe_observing(
                             }
                             // Runtime errors can contain command diagnostics too. Keep
                             // those in the authorized log, never in a persisted reason.
-                            let reason = if matches!(
-                                error,
-                                temps_deployer::DeployerError::ExecTimeout { .. }
-                            ) {
-                                "timeout; candidate requires stop-only cleanup"
-                            } else {
-                                "runtime could not complete the command; inspect authorized job logs"
+                            // A host policy refusal holds only the machine and the
+                            // capability, and is the one cause the operator must act
+                            // on elsewhere, so it is stated (ADR-133).
+                            let reason = match &error {
+                                temps_deployer::DeployerError::ExecTimeout { .. } => {
+                                    "timeout; candidate requires stop-only cleanup".to_string()
+                                }
+                                temps_deployer::DeployerError::HostPolicyDenied { source } => {
+                                    format!(
+                                        "{source} Use an http, tcp or process health check on this machine."
+                                    )
+                                }
+                                _ => "runtime could not complete the command; inspect authorized job logs"
+                                    .to_string(),
                             };
                             return Err(WorkflowError::JobExecutionFailed(format!(
                                 "Container {container_id} exec probe failed: {reason}"

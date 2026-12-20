@@ -11,6 +11,7 @@ struct ProbeDeployer {
     exits: Mutex<VecDeque<i64>>,
     exec_timeout: bool,
     exec_error: bool,
+    exec_host_policy_denied: bool,
 }
 
 impl ProbeDeployer {
@@ -24,6 +25,7 @@ impl ProbeDeployer {
             exits: Mutex::new(VecDeque::from([0])),
             exec_timeout: false,
             exec_error: false,
+            exec_host_policy_denied: false,
         }
     }
 }
@@ -48,6 +50,14 @@ impl ContainerDeployer for ProbeDeployer {
             return Err(DeployerError::ExecTimeout {
                 container_id: id.into(),
                 timeout_secs: timeout.as_secs(),
+            });
+        }
+        if self.exec_host_policy_denied {
+            return Err(DeployerError::HostPolicyDenied {
+                source: temps_host_policy::HostPolicyDenied {
+                    capability: temps_host_policy::HostCapability::ContainerExec,
+                    node: "worker-1".into(),
+                },
             });
         }
         if self.exec_error {
@@ -501,4 +511,31 @@ async fn health_probe_tcp_confirmation_accepts_a_banner_and_honors_deadlines() {
     )
     .await
     .is_ok());
+}
+
+/// ADR-133: an exec probe on a worker whose host policy denies
+/// `container_exec` fails at once with that reason, not a generic runtime
+/// error pointing at the job log.
+#[tokio::test]
+async fn health_probe_exec_refused_by_a_host_policy_states_the_reason() {
+    let mut deployer = ProbeDeployer::running();
+    deployer.exec_host_policy_denied = true;
+    let error = wait_for_non_http_probe(
+        &deployer,
+        "worker",
+        &probe("exec"),
+        None,
+        Duration::from_secs(3),
+        None,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("Host policy on worker-1"), "{error}");
+    assert!(error.contains("container_exec"), "{error}");
+    assert!(
+        error.contains("http, tcp or process health check"),
+        "{error}"
+    );
+    assert!(!error.contains("inspect authorized job logs"), "{error}");
 }
