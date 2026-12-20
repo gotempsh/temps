@@ -28533,6 +28533,11 @@ export type NotificationProviderResponse = {
     id: number;
     name: string;
     provider_type: string;
+    /**
+     * Set only when creating a provider gave it no route: what it would
+     * receive, and why nothing does yet.
+     */
+    route_notice?: string | null;
     updated_at: string;
 };
 
@@ -80348,6 +80353,10 @@ export type UpdateCloudflareProviderErrors = {
      */
     400: unknown;
     /**
+     * Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project
+     */
+    403: unknown;
+    /**
      * Provider not found
      */
     404: unknown;
@@ -80415,6 +80424,10 @@ export type UpdateNotificationEmailProviderErrors = {
      */
     400: unknown;
     /**
+     * Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project
+     */
+    403: unknown;
+    /**
      * Provider not found
      */
     404: unknown;
@@ -80481,6 +80494,10 @@ export type UpdateSlackProviderErrors = {
      * Invalid minimum severity or provider configuration
      */
     400: unknown;
+    /**
+     * Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project
+     */
+    403: unknown;
     /**
      * Provider not found
      */
@@ -80632,6 +80649,10 @@ export type UpdateWebhookProviderErrors = {
      */
     400: unknown;
     /**
+     * Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project
+     */
+    403: unknown;
+    /**
      * Provider not found
      */
     404: unknown;
@@ -80667,6 +80688,10 @@ export type DeleteNotificationProviderData = {
 };
 
 export type DeleteNotificationProviderErrors = {
+    /**
+     * Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project
+     */
+    403: unknown;
     /**
      * Provider not found
      */
@@ -80739,6 +80764,10 @@ export type UpdateNotificationProviderErrors = {
      * Invalid minimum severity or masked provider configuration
      */
     400: unknown;
+    /**
+     * Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project
+     */
+    403: unknown;
     /**
      * Provider not found
      */
@@ -80881,6 +80910,10 @@ export type CreateNotificationRouteErrors = {
      */
     400: unknown;
     /**
+     * Your access is limited to some projects, and the route forwards a project you cannot access, or every project
+     */
+    403: unknown;
+    /**
      * Route name already exists
      */
     409: unknown;
@@ -80979,6 +81012,10 @@ export type DeleteNotificationRouteData = {
 
 export type DeleteNotificationRouteErrors = {
     /**
+     * Your access is limited to some projects, and the route forwards a project you cannot access, or every project
+     */
+    403: unknown;
+    /**
      * Route not found
      */
     404: unknown;
@@ -81050,6 +81087,10 @@ export type UpdateNotificationRouteErrors = {
      * Invalid route
      */
     400: unknown;
+    /**
+     * Your access is limited to some projects, and the route forwards a project you cannot access, or every project
+     */
+    403: unknown;
     /**
      * Route not found
      */

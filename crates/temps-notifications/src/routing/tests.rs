@@ -1342,6 +1342,63 @@ async fn route_reads_hide_projects_the_caller_cannot_see() {
     test_db.cleanup().await;
 }
 
+/// A route whose only visible row is an environment deleted since matches
+/// nothing the caller sees: it is left out of both the count and the page,
+/// and its detail is not found, so the two never disagree.
+#[tokio::test]
+async fn a_route_whose_visible_environment_was_deleted_is_hidden_from_count_and_page() {
+    let mut test_db = routing_test_database_or_skip!();
+    let db = test_db.db.as_ref();
+    let now = Utc::now();
+    let provider = notification_providers::ActiveModel {
+        name: Set("hook".to_string()),
+        provider_type: Set("webhook".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("provider");
+    let (own, own_environment) = insert_project(db, "deleted-env-own").await;
+    let (other, _) = insert_project(db, "deleted-env-other").await;
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+    let route = service
+        .create(CreateNotificationRoute {
+            name: "Own environment and other project".to_string(),
+            enabled: true,
+            min_severity: "debug".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![provider.id],
+            projects: vec![row(own, Some(own_environment)), row(other, None)],
+            ..Default::default()
+        })
+        .await
+        .expect("route should create");
+    db.execute_unprepared(&format!(
+        "UPDATE environments SET deleted_at = NOW() WHERE id = {own_environment}"
+    ))
+    .await
+    .expect("delete the environment");
+
+    let visibility = RouteVisibility::Only([own].into_iter().collect());
+    let page = service
+        .list_visible(1, 20, &visibility)
+        .await
+        .expect("routes list");
+    assert_eq!(page.total, 0, "{page:?}");
+    assert!(page.items.is_empty(), "{page:?}");
+    let detail = service.get_visible(route.id, &visibility).await;
+    assert!(
+        matches!(detail, Err(NotificationRouteError::RouteNotFound { route_id }) if route_id == route.id),
+        "{detail:?}"
+    );
+
+    test_db.cleanup().await;
+}
+
 #[tokio::test]
 async fn a_route_update_during_resolution_is_seen_whole_or_not_at_all() {
     let test_db = routing_test_database_or_skip!();
@@ -1386,6 +1443,7 @@ async fn a_route_update_during_resolution_is_seen_whole_or_not_at_all() {
         .routed_providers_between(
             Some(NotificationSeverity::Critical),
             &notification_in(Some(project_a), None, None),
+            &RouteVisibility::All,
             || async move {
                 editor
                     .update(

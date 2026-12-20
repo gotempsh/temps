@@ -52,6 +52,34 @@ pub struct NotificationRoute {
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// Which notifications the route created with a new provider forwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatchAllScope {
+    /// Every notification: the provider's creator may act on every project.
+    Global,
+    /// Only these projects' notifications, each whole; none creates no route.
+    Projects(Vec<i32>),
+}
+
+/// A route that delivers to a provider, with the projects it forwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderRouteScope {
+    pub route_id: i32,
+    /// False: the route forwards every project's notifications.
+    pub project_filter: bool,
+    pub project_ids: Vec<i32>,
+}
+
+/// SQL conditions on `notification_route_projects` keeping only rows that
+/// still match something: a project not deleted, and no environment or one
+/// not deleted. Every read of route projects applies them, so a count and the
+/// rows it counts agree.
+const LIVE_ROUTE_PROJECT: &str = "notification_route_projects.project_id IN \
+     (SELECT id FROM projects WHERE is_deleted = false)";
+const LIVE_ROUTE_ENVIRONMENT: &str = "(notification_route_projects.environment_id IS NULL \
+     OR notification_route_projects.environment_id IN \
+     (SELECT id FROM environments WHERE deleted_at IS NULL))";
+
 /// Which projects the caller of a route read may see.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteVisibility {
@@ -414,18 +442,39 @@ impl NotificationRoutingService {
         format!("All notifications - {truncated_name}{suffix}")
     }
 
+    /// Creates the route a new provider starts with, forwarding what `scope`
+    /// allows. Returns whether one was created: none for a scope of no
+    /// projects, which would forward nothing.
     pub(crate) async fn create_catch_all_route_for_provider<C>(
         db: &C,
         provider_id: i32,
         provider_name: &str,
-    ) -> Result<(), NotificationRouteError>
+        scope: &CatchAllScope,
+    ) -> Result<bool, NotificationRouteError>
     where
         C: sea_orm::ConnectionTrait,
     {
+        let projects: Vec<NotificationRouteProject> = match scope {
+            CatchAllScope::Global => Vec::new(),
+            CatchAllScope::Projects(project_ids) if project_ids.is_empty() => return Ok(false),
+            CatchAllScope::Projects(project_ids) => {
+                let mut project_ids = project_ids.clone();
+                project_ids.sort_unstable();
+                project_ids.dedup();
+                project_ids
+                    .into_iter()
+                    .map(|project_id| NotificationRouteProject {
+                        project_id,
+                        environment_id: None,
+                    })
+                    .collect()
+            }
+        };
         let now = Utc::now();
         let route = notification_routes::ActiveModel {
             name: Set(Self::catch_all_route_name(provider_id, provider_name)),
             enabled: Set(true),
+            project_filter: Set(!projects.is_empty()),
             min_severity: Set(NotificationSeverity::Debug.as_str().to_string()),
             max_severity: Set(NotificationSeverity::Emergency.as_str().to_string()),
             catch_all_provider_id: Set(Some(provider_id)),
@@ -453,8 +502,11 @@ impl NotificationRoutingService {
             operation: "assign provider to",
             source,
         })?;
+        if !projects.is_empty() {
+            Self::replace_projects(db, route.id, &projects).await?;
+        }
 
-        Ok(())
+        Ok(true)
     }
 
     /// Keeps route names (and the provider-name-derived catch-all names) to
@@ -703,15 +755,8 @@ impl NotificationRoutingService {
         // Rows of a soft-deleted project or environment match nothing and could not be saved back.
         let rows = notification_route_projects::Entity::find()
             .filter(notification_route_projects::Column::RouteId.is_in(route_ids.iter().copied()))
-            .filter(Expr::cust(
-                "notification_route_projects.project_id IN \
-                 (SELECT id FROM projects WHERE is_deleted = false)",
-            ))
-            .filter(Expr::cust(
-                "(notification_route_projects.environment_id IS NULL \
-                 OR notification_route_projects.environment_id IN \
-                 (SELECT id FROM environments WHERE deleted_at IS NULL))",
-            ))
+            .filter(Expr::cust(LIVE_ROUTE_PROJECT))
+            .filter(Expr::cust(LIVE_ROUTE_ENVIRONMENT))
             .all(db)
             .await
             .map_err(|source| NotificationRouteError::Database {
@@ -894,6 +939,85 @@ impl NotificationRoutingService {
             })
     }
 
+    /// Every project not deleted, for deciding whether a caller may act on
+    /// all of them (a route that forwards every project).
+    pub async fn all_project_ids(&self) -> Result<Vec<i32>, NotificationRouteError> {
+        projects::Entity::find()
+            .select_only()
+            .column(projects::Column::Id)
+            .filter(projects::Column::IsDeleted.eq(false))
+            .order_by_asc(projects::Column::Id)
+            .into_tuple::<i32>()
+            .all(self.db.as_ref())
+            .await
+            .map_err(|source| NotificationRouteError::Database {
+                route_id: None,
+                operation: "list the projects for",
+                source,
+            })
+    }
+
+    /// The routes that deliver to `provider_id`, with the projects each
+    /// forwards: whose notifications a change to the provider redirects.
+    pub async fn routes_using_provider(
+        &self,
+        provider_id: i32,
+    ) -> Result<Vec<ProviderRouteScope>, NotificationRouteError> {
+        let snapshot = self.read_snapshot(None).await?;
+        let route_ids: Vec<i32> = notification_route_providers::Entity::find()
+            .filter(notification_route_providers::Column::ProviderId.eq(provider_id))
+            .all(&snapshot)
+            .await
+            .map_err(|source| NotificationRouteError::Database {
+                route_id: None,
+                operation: "load the routes of a provider for",
+                source,
+            })?
+            .into_iter()
+            .map(|assignment| assignment.route_id)
+            .collect();
+        let routes = if route_ids.is_empty() {
+            Vec::new()
+        } else {
+            notification_routes::Entity::find()
+                .filter(notification_routes::Column::Id.is_in(route_ids.iter().copied()))
+                .order_by_asc(notification_routes::Column::Id)
+                .all(&snapshot)
+                .await
+                .map_err(|source| NotificationRouteError::Database {
+                    route_id: None,
+                    operation: "load the routes of a provider for",
+                    source,
+                })?
+        };
+        let mut projects = Self::load_projects(&snapshot, &route_ids, None).await?;
+        snapshot
+            .commit()
+            .await
+            .map_err(|source| NotificationRouteError::Database {
+                route_id: None,
+                operation: "finish loading the routes of a provider for",
+                source,
+            })?;
+        Ok(routes
+            .into_iter()
+            .map(|route| {
+                let mut project_ids: Vec<i32> = projects
+                    .remove(&route.id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|row| row.project_id)
+                    .collect();
+                project_ids.dedup();
+                ProviderRouteScope {
+                    route_id: route.id,
+                    project_filter: route.project_filter,
+                    project_ids,
+                }
+            })
+            .collect())
+    }
+
     /// One read-only snapshot, so a route, its destinations and its projects
     /// are read as one save left them: a save committed between the reads
     /// can never pair one route's destinations with another state's projects.
@@ -931,13 +1055,19 @@ impl NotificationRoutingService {
         if let RouteVisibility::Only(visible) = visibility {
             // Shown: no project filter, a filter whose projects were all
             // deleted (it forwards nothing), or at least one visible project.
+            // Only rows that still match something count, as when the
+            // projects are loaded, so the count and the page agree.
             let with_projects = sea_orm::sea_query::Query::select()
                 .column(notification_route_projects::Column::RouteId)
                 .from(notification_route_projects::Entity)
+                .and_where(Expr::cust(LIVE_ROUTE_PROJECT))
+                .and_where(Expr::cust(LIVE_ROUTE_ENVIRONMENT))
                 .to_owned();
             let with_visible_projects = sea_orm::sea_query::Query::select()
                 .column(notification_route_projects::Column::RouteId)
                 .from(notification_route_projects::Entity)
+                .and_where(Expr::cust(LIVE_ROUTE_PROJECT))
+                .and_where(Expr::cust(LIVE_ROUTE_ENVIRONMENT))
                 .and_where(
                     notification_route_projects::Column::ProjectId.is_in(visible.iter().copied()),
                 )
@@ -1415,8 +1545,10 @@ impl NotificationRoutingService {
         severity: Option<NotificationSeverity>,
         query: &RouteQuery,
     ) -> Result<(Vec<i32>, Vec<notification_providers::Model>), NotificationRouteError> {
-        self.routed_providers_between(severity, query, || std::future::ready(()))
-            .await
+        self.routed_providers_between(severity, query, &RouteVisibility::All, || {
+            std::future::ready(())
+        })
+        .await
     }
 
     /// [`Self::routed_providers`], running `between` after the routes are
@@ -1428,6 +1560,7 @@ impl NotificationRoutingService {
         &self,
         severity: Option<NotificationSeverity>,
         query: &RouteQuery,
+        visibility: &RouteVisibility,
         between: F,
     ) -> Result<(Vec<i32>, Vec<notification_providers::Model>), NotificationRouteError>
     where
@@ -1489,7 +1622,10 @@ impl NotificationRoutingService {
             .into_iter()
             .filter(|route| {
                 let rows = projects.remove(&route.id).unwrap_or_default();
+                // A route forwarding a project the caller cannot see is not
+                // theirs to count on (nor to learn about).
                 query.matches_projects(route.project_filter, &rows)
+                    && rows.iter().all(|row| visibility.sees(row.project_id))
             })
             .map(|route| route.id)
             .collect();
@@ -1550,7 +1686,22 @@ impl NotificationRoutingService {
         severity: NotificationSeverity,
         query: &RouteQuery,
     ) -> Result<NotificationRouteCoverage, NotificationRouteError> {
-        let (route_ids, providers) = self.routed_providers(Some(severity), query).await?;
+        self.coverage_visible(severity, query, &RouteVisibility::All)
+            .await
+    }
+
+    /// [`Self::coverage`] counting only the routes `visibility` shows whole:
+    /// a route that also forwards a project the caller cannot see is left
+    /// out of the routes, and its destinations out of the providers.
+    pub async fn coverage_visible(
+        &self,
+        severity: NotificationSeverity,
+        query: &RouteQuery,
+        visibility: &RouteVisibility,
+    ) -> Result<NotificationRouteCoverage, NotificationRouteError> {
+        let (route_ids, providers) = self
+            .routed_providers_between(Some(severity), query, visibility, || std::future::ready(()))
+            .await?;
         let any_provider_configured = notification_providers::Entity::find()
             .filter(notification_providers::Column::ProviderType.ne("cloud"))
             .count(self.db.as_ref())

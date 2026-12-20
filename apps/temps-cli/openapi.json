@@ -60872,6 +60872,13 @@
           "provider_type": {
             "type": "string"
           },
+          "route_notice": {
+            "description": "Set only when creating a provider gave it no route: what it would\nreceive, and why nothing does yet.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "updated_at": {
             "format": "date-time",
             "type": "string"
@@ -157089,6 +157096,9 @@
           "400": {
             "description": "Invalid minimum severity or provider configuration"
           },
+          "403": {
+            "description": "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"
+          },
           "404": {
             "description": "Provider not found"
           },
@@ -157193,6 +157203,9 @@
           "400": {
             "description": "Invalid minimum severity or provider configuration"
           },
+          "403": {
+            "description": "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"
+          },
           "404": {
             "description": "Provider not found"
           },
@@ -157296,6 +157309,9 @@
           },
           "400": {
             "description": "Invalid minimum severity or provider configuration"
+          },
+          "403": {
+            "description": "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"
           },
           "404": {
             "description": "Provider not found"
@@ -157518,6 +157534,9 @@
           "400": {
             "description": "Invalid minimum severity or provider configuration"
           },
+          "403": {
+            "description": "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"
+          },
           "404": {
             "description": "Provider not found"
           },
@@ -157558,6 +157577,9 @@
         "responses": {
           "204": {
             "description": "Successfully deleted provider"
+          },
+          "403": {
+            "description": "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"
           },
           "404": {
             "description": "Provider not found"
@@ -157660,6 +157682,9 @@
           },
           "400": {
             "description": "Invalid minimum severity or masked provider configuration"
+          },
+          "403": {
+            "description": "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"
           },
           "404": {
             "description": "Provider not found"
@@ -157880,6 +157905,9 @@
           "400": {
             "description": "Invalid route"
           },
+          "403": {
+            "description": "Your access is limited to some projects, and the route forwards a project you cannot access, or every project"
+          },
           "409": {
             "description": "Route name already exists"
           },
@@ -158042,6 +158070,9 @@
           "204": {
             "description": "Route deleted"
           },
+          "403": {
+            "description": "Your access is limited to some projects, and the route forwards a project you cannot access, or every project"
+          },
           "404": {
             "description": "Route not found"
           },
@@ -158141,6 +158172,9 @@
           },
           "400": {
             "description": "Invalid route"
+          },
+          "403": {
+            "description": "Your access is limited to some projects, and the route forwards a project you cannot access, or every project"
           },
           "404": {
             "description": "Route not found"

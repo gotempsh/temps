@@ -7,7 +7,7 @@ use crate::routing::{
     CreateNotificationRoute, NotificationRoute, NotificationRouteCoverage, NotificationRouteError,
     NotificationRoutePage, NotificationRouteProject, NotificationRouteTestResult,
     NotificationRoutingService, RouteQuery, RouteTestDelivery, RouteTestDeliveryStatus,
-    RouteVisibility, UpdateNotificationRoute,
+    UpdateNotificationRoute,
 };
 use crate::services::{
     NotificationPreferences, NotificationPreferencesError, NotificationPreferencesService,
@@ -24,14 +24,20 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use temps_authz::permission_guard;
 use temps_authz::RequireAuth;
-use temps_authz::{permission_guard, project_access_guard, project_scope_guard};
 use temps_core::error_builder::ErrorBuilder;
 use temps_core::problemdetails::Problem;
 use temps_core::secret_string::SecretString;
 use temps_core::{AuditContext, AuditLogger, AuditOperation, RequestMetadata};
 use tracing::{error, info, warn};
 use utoipa::OpenApi;
+
+mod route_access;
+use route_access::{
+    authorize_provider_change, authorize_requested_projects, authorize_route,
+    authorize_route_projects, route_visibility,
+};
 
 #[derive(Clone)]
 pub struct NotificationState {
@@ -75,82 +81,19 @@ impl NotificationState {
     }
 }
 
-/// Refuses a route project filter, or a coverage question, about a project
-/// the caller cannot access: a route filtered to a project sends that
-/// project's notifications to the route's destinations, so a caller confined
-/// to some projects (a plugin's grant, a team membership) must not name
-/// another, nor edit a route that already forwards one.
-async fn authorize_route_projects(
-    auth: &temps_authz::AuthContext,
-    checker: &Option<Arc<dyn temps_core::ProjectAccessChecker>>,
-    project_ids: impl IntoIterator<Item = i32>,
-) -> Result<(), Problem> {
-    let mut project_ids: Vec<i32> = project_ids.into_iter().collect();
-    project_ids.sort_unstable();
-    project_ids.dedup();
-    for project_id in project_ids {
-        project_scope_guard!(auth, project_id);
-        project_access_guard!(auth, project_id, *checker);
+/// What the response to a new provider says about its starting route: nothing
+/// when it got one, and why it got none when the creator may access no
+/// project.
+fn catch_all_notice(scope: &crate::routing::CatchAllScope, route_created: bool) -> Option<String> {
+    match (scope, route_created) {
+        (_, true) | (crate::routing::CatchAllScope::Global, false) => None,
+        (crate::routing::CatchAllScope::Projects(_), false) => Some(
+            "No route was created for this provider: you can access no project, so it receives no notifications until a route sends it some"
+                .to_string(),
+        ),
     }
-    Ok(())
 }
 
-/// The projects a route read may show this caller, decided by the same
-/// three limits the project guards apply: a project-scoped credential, a
-/// plugin's grant, and team membership. Fails closed when membership cannot
-/// be checked.
-async fn route_visibility(
-    auth: &temps_authz::AuthContext,
-    checker: &Option<Arc<dyn temps_core::ProjectAccessChecker>>,
-    routing: &NotificationRoutingService,
-) -> Result<RouteVisibility, Problem> {
-    let credential_project = auth.project_id();
-    let granted =
-        auth.delegated_project_filter(&temps_authz::Permission::NotificationProvidersRead);
-    let membership = match (checker, auth.user_id_opt()) {
-        (Some(checker), Some(user_id))
-            if !auth.is_deployment_token() && !auth.bypasses_project_membership() =>
-        {
-            Some((checker, user_id))
-        }
-        _ => None,
-    };
-    if credential_project.is_none() && granted.is_none() && membership.is_none() {
-        return Ok(RouteVisibility::All);
-    }
-    let mut visible: Vec<i32> = routing
-        .referenced_project_ids()
-        .await
-        .map_err(notification_route_problem)?
-        .into_iter()
-        .filter(|project_id| credential_project.is_none_or(|own| own == *project_id))
-        .filter(|project_id| {
-            granted
-                .as_ref()
-                .is_none_or(|granted| granted.contains(project_id))
-        })
-        .collect();
-    if let Some((checker, user_id)) = membership {
-        let access = checker
-            .user_can_access_projects(user_id, &visible)
-            .await
-            .map_err(|error| {
-                error!(user_id, error = %error, "Could not check project access for notification routes; denying");
-                ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .type_(NOTIFICATION_ROUTE_PROBLEM_TYPE)
-                    .title("Notification route access check failed")
-                    .detail("Could not check which projects' notification routes you can access")
-                    .build()
-            })?;
-        visible.retain(|project_id| access.get(project_id).copied().unwrap_or(false));
-    }
-    Ok(RouteVisibility::Only(visible.into_iter().collect()))
-}
-
-/// The projects a route forwards now, for authorizing a change to it.
-fn route_project_ids(route: &NotificationRoute) -> Vec<i32> {
-    route.projects.iter().map(|row| row.project_id).collect()
-}
 // ── Audit types ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -355,6 +298,10 @@ pub struct NotificationProviderResponse {
     pub enabled: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
+    /// Set only when creating a provider gave it no route: what it would
+    /// receive, and why nothing does yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_notice: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
@@ -739,6 +686,7 @@ async fn list_notification_providers(
                     enabled: p.enabled,
                     created_at: p.created_at,
                     updated_at: p.updated_at,
+                    route_notice: None,
                 });
             }
             Ok((StatusCode::OK, Json(response_vec)))
@@ -797,6 +745,7 @@ async fn get_notification_provider(
                 enabled: provider.enabled,
                 created_at: provider.created_at,
                 updated_at: provider.updated_at,
+                route_notice: None,
             };
             Ok((StatusCode::OK, Json(response)).into_response())
         }
@@ -917,18 +866,25 @@ async fn create_notification_provider(
     Json(request): Json<CreateProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersCreate);
+    let scope = route_access::catch_all_scope(
+        &auth,
+        &app_state.project_access_checker,
+        &app_state.notification_routing_service,
+    )
+    .await?;
     info!("Creating notification provider {}", request.name);
     match app_state
         .notification_service
-        .add_provider(
+        .add_provider_scoped(
             request.name,
             request.provider_type,
             request.config,
             request.enabled.unwrap_or(true),
+            &scope,
         )
         .await
     {
-        Ok(provider) => {
+        Ok((provider, route_created)) => {
             let audit = NotificationProviderAudit {
                 context: make_audit_context(&auth, &metadata),
                 provider_id: provider.id,
@@ -957,6 +913,7 @@ async fn create_notification_provider(
                 enabled: provider.enabled,
                 created_at: provider.created_at,
                 updated_at: provider.updated_at,
+                route_notice: catch_all_notice(&scope, route_created),
             };
             Ok((StatusCode::CREATED, Json(response)))
         }
@@ -1067,6 +1024,7 @@ fn notification_provider_create_problem(
     responses(
         (status = 200, description = "Successfully updated provider", body = NotificationProviderResponse),
         (status = 400, description = "Invalid minimum severity or masked provider configuration"),
+        (status = 403, description = "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"),
         (status = 404, description = "Provider not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -1086,6 +1044,14 @@ async fn update_notification_provider(
     Json(request): Json<UpdateProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
+    // A provider's destination is where every route using it delivers.
+    authorize_provider_change(
+        &auth,
+        &app_state.project_access_checker,
+        &app_state.notification_routing_service,
+        id,
+    )
+    .await?;
     info!("Updating notification provider {}", id);
     match app_state
         .notification_service
@@ -1121,6 +1087,7 @@ async fn update_notification_provider(
                 enabled: provider.enabled,
                 created_at: provider.created_at,
                 updated_at: provider.updated_at,
+                route_notice: None,
             };
             Ok((StatusCode::OK, Json(response)))
         }
@@ -1141,6 +1108,7 @@ async fn update_notification_provider(
     path = "/notification-providers/{id}",
     responses(
         (status = 204, description = "Successfully deleted provider"),
+        (status = 403, description = "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"),
         (status = 404, description = "Provider not found"),
         (status = 409, description = "A route lists only this provider; deleting it would leave the route with none"),
         (status = 500, description = "Internal server error")
@@ -1160,6 +1128,14 @@ async fn delete_notification_provider(
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersDelete);
+    // A provider's destination is where every route using it delivers.
+    authorize_provider_change(
+        &auth,
+        &app_state.project_access_checker,
+        &app_state.notification_routing_service,
+        id,
+    )
+    .await?;
     info!("Deleting notification provider {}", id);
     match app_state.notification_service.delete_provider(id).await {
         Ok(true) => {
@@ -1280,15 +1256,21 @@ async fn create_slack_provider(
     Json(request): Json<CreateSlackProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersCreate);
+    let scope = route_access::catch_all_scope(
+        &auth,
+        &app_state.project_access_checker,
+        &app_state.notification_routing_service,
+    )
+    .await?;
     info!("Creating Slack notification provider {}", request.name);
     let enabled = request.enabled.unwrap_or(true);
     let config = request.config.into_stored_value();
     match app_state
         .notification_service
-        .add_provider(request.name, "slack".to_string(), config, enabled)
+        .add_provider_scoped(request.name, "slack".to_string(), config, enabled, &scope)
         .await
     {
-        Ok(provider) => {
+        Ok((provider, route_created)) => {
             let audit = NotificationProviderAudit {
                 context: make_audit_context(&auth, &metadata),
                 provider_id: provider.id,
@@ -1317,6 +1299,7 @@ async fn create_slack_provider(
                 enabled: provider.enabled,
                 created_at: provider.created_at,
                 updated_at: provider.updated_at,
+                route_notice: catch_all_notice(&scope, route_created),
             };
             Ok((StatusCode::CREATED, Json(response)))
         }
@@ -1349,15 +1332,21 @@ async fn create_notification_email_provider(
     Json(request): Json<CreateNotificationEmailProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersCreate);
+    let scope = route_access::catch_all_scope(
+        &auth,
+        &app_state.project_access_checker,
+        &app_state.notification_routing_service,
+    )
+    .await?;
     info!("Creating Email notification provider {}", request.name);
     let enabled = request.enabled.unwrap_or(true);
     let config = request.config.into_stored_value();
     match app_state
         .notification_service
-        .add_provider(request.name, "email".to_string(), config, enabled)
+        .add_provider_scoped(request.name, "email".to_string(), config, enabled, &scope)
         .await
     {
-        Ok(provider) => {
+        Ok((provider, route_created)) => {
             let audit = NotificationProviderAudit {
                 context: make_audit_context(&auth, &metadata),
                 provider_id: provider.id,
@@ -1386,6 +1375,7 @@ async fn create_notification_email_provider(
                 enabled: provider.enabled,
                 created_at: provider.created_at,
                 updated_at: provider.updated_at,
+                route_notice: catch_all_notice(&scope, route_created),
             };
             Ok((StatusCode::CREATED, Json(response)))
         }
@@ -1404,6 +1394,7 @@ async fn create_notification_email_provider(
     responses(
         (status = 200, description = "Successfully updated Slack provider", body = NotificationProviderResponse),
         (status = 400, description = "Invalid minimum severity or provider configuration"),
+        (status = 403, description = "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"),
         (status = 404, description = "Provider not found"),
         (status = 409, description = "The provider is of another type; nothing was changed"),
         (status = 500, description = "Internal server error")
@@ -1424,6 +1415,14 @@ async fn update_slack_provider(
     Json(request): Json<UpdateSlackProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
+    // A provider's destination is where every route using it delivers.
+    authorize_provider_change(
+        &auth,
+        &app_state.project_access_checker,
+        &app_state.notification_routing_service,
+        id,
+    )
+    .await?;
     info!("Updating Slack notification provider {}", id);
     let update_request = UpdateProviderRequest {
         name: request.name,
@@ -1464,6 +1463,7 @@ async fn update_slack_provider(
                 enabled: provider.enabled,
                 created_at: provider.created_at,
                 updated_at: provider.updated_at,
+                route_notice: None,
             };
             Ok((StatusCode::OK, Json(response)))
         }
@@ -1486,6 +1486,7 @@ async fn update_slack_provider(
     responses(
         (status = 200, description = "Successfully updated Email provider", body = NotificationProviderResponse),
         (status = 400, description = "Invalid minimum severity or provider configuration"),
+        (status = 403, description = "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"),
         (status = 404, description = "Provider not found"),
         (status = 409, description = "The provider is of another type; nothing was changed"),
         (status = 500, description = "Internal server error")
@@ -1506,6 +1507,14 @@ async fn update_notification_email_provider(
     Json(request): Json<UpdateNotificationEmailProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
+    // A provider's destination is where every route using it delivers.
+    authorize_provider_change(
+        &auth,
+        &app_state.project_access_checker,
+        &app_state.notification_routing_service,
+        id,
+    )
+    .await?;
     info!("Updating Email notification provider {}", id);
     let update_request = UpdateProviderRequest {
         name: request.name,
@@ -1546,6 +1555,7 @@ async fn update_notification_email_provider(
                 enabled: provider.enabled,
                 created_at: provider.created_at,
                 updated_at: provider.updated_at,
+                route_notice: None,
             };
             Ok((StatusCode::OK, Json(response)))
         }
@@ -1587,6 +1597,12 @@ async fn create_webhook_provider(
     Json(request): Json<CreateWebhookProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersCreate);
+    let scope = route_access::catch_all_scope(
+        &auth,
+        &app_state.project_access_checker,
+        &app_state.notification_routing_service,
+    )
+    .await?;
     info!("Creating Webhook notification provider {}", request.name);
 
     // URL (scheme, address, resolution), method and timeout are checked by
@@ -1595,10 +1611,10 @@ async fn create_webhook_provider(
     let config = request.config.into_stored_value();
     match app_state
         .notification_service
-        .add_provider(request.name, "webhook".to_string(), config, enabled)
+        .add_provider_scoped(request.name, "webhook".to_string(), config, enabled, &scope)
         .await
     {
-        Ok(provider) => {
+        Ok((provider, route_created)) => {
             let audit = NotificationProviderAudit {
                 context: make_audit_context(&auth, &metadata),
                 provider_id: provider.id,
@@ -1627,6 +1643,7 @@ async fn create_webhook_provider(
                 enabled: provider.enabled,
                 created_at: provider.created_at,
                 updated_at: provider.updated_at,
+                route_notice: catch_all_notice(&scope, route_created),
             };
             Ok((StatusCode::CREATED, Json(response)))
         }
@@ -1645,6 +1662,7 @@ async fn create_webhook_provider(
     responses(
         (status = 200, description = "Successfully updated Webhook provider", body = NotificationProviderResponse),
         (status = 400, description = "Invalid minimum severity or provider configuration"),
+        (status = 403, description = "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"),
         (status = 404, description = "Provider not found"),
         (status = 409, description = "The provider is of another type; nothing was changed"),
         (status = 500, description = "Internal server error")
@@ -1665,6 +1683,14 @@ async fn update_webhook_provider(
     Json(request): Json<UpdateWebhookProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
+    // A provider's destination is where every route using it delivers.
+    authorize_provider_change(
+        &auth,
+        &app_state.project_access_checker,
+        &app_state.notification_routing_service,
+        id,
+    )
+    .await?;
     info!("Updating Webhook notification provider {}", id);
 
     // URL, method and timeout are checked by the service after the masked
@@ -1708,6 +1734,7 @@ async fn update_webhook_provider(
                 enabled: provider.enabled,
                 created_at: provider.created_at,
                 updated_at: provider.updated_at,
+                route_notice: None,
             };
             Ok((StatusCode::OK, Json(response)))
         }
@@ -1747,15 +1774,27 @@ async fn create_cloudflare_provider(
     Json(request): Json<CreateCloudflareProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersCreate);
+    let scope = route_access::catch_all_scope(
+        &auth,
+        &app_state.project_access_checker,
+        &app_state.notification_routing_service,
+    )
+    .await?;
     info!("Creating Cloudflare notification provider {}", request.name);
     let enabled = request.enabled.unwrap_or(true);
     let config = request.config.into_stored_value();
     match app_state
         .notification_service
-        .add_provider(request.name, "cloudflare".to_string(), config, enabled)
+        .add_provider_scoped(
+            request.name,
+            "cloudflare".to_string(),
+            config,
+            enabled,
+            &scope,
+        )
         .await
     {
-        Ok(provider) => {
+        Ok((provider, route_created)) => {
             let audit = NotificationProviderAudit {
                 context: make_audit_context(&auth, &metadata),
                 provider_id: provider.id,
@@ -1784,6 +1823,7 @@ async fn create_cloudflare_provider(
                 enabled: provider.enabled,
                 created_at: provider.created_at,
                 updated_at: provider.updated_at,
+                route_notice: catch_all_notice(&scope, route_created),
             };
             Ok((StatusCode::CREATED, Json(response)))
         }
@@ -1802,6 +1842,7 @@ async fn create_cloudflare_provider(
     responses(
         (status = 200, description = "Successfully updated Cloudflare provider", body = NotificationProviderResponse),
         (status = 400, description = "Invalid minimum severity or provider configuration"),
+        (status = 403, description = "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"),
         (status = 404, description = "Provider not found"),
         (status = 409, description = "The provider is of another type; nothing was changed"),
         (status = 500, description = "Internal server error")
@@ -1822,6 +1863,14 @@ async fn update_cloudflare_provider(
     Json(request): Json<UpdateCloudflareProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
+    // A provider's destination is where every route using it delivers.
+    authorize_provider_change(
+        &auth,
+        &app_state.project_access_checker,
+        &app_state.notification_routing_service,
+        id,
+    )
+    .await?;
     info!("Updating Cloudflare notification provider {}", id);
     let update_request = UpdateProviderRequest {
         name: request.name,
@@ -1862,6 +1911,7 @@ async fn update_cloudflare_provider(
                 enabled: provider.enabled,
                 created_at: provider.created_at,
                 updated_at: provider.updated_at,
+                route_notice: None,
             };
             Ok((StatusCode::OK, Json(response)))
         }
@@ -1903,16 +1953,23 @@ async fn create_telegram_provider(
     Json(request): Json<CreateTelegramProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersCreate);
+    let scope = route_access::catch_all_scope(
+        &auth,
+        &app_state.project_access_checker,
+        &app_state.notification_routing_service,
+    )
+    .await?;
     info!("Creating Telegram notification provider {}", request.name);
     let enabled = request.enabled.unwrap_or(true);
     let config = request.config.into_stored_value();
-    let provider = app_state
+    let (provider, route_created) = app_state
         .notification_service
-        .add_provider(
+        .add_provider_scoped(
             request.name,
             TELEGRAM_PROVIDER_TYPE.to_string(),
             config,
             enabled,
+            &scope,
         )
         .await
         .map_err(|e| {
@@ -1932,7 +1989,8 @@ async fn create_telegram_provider(
         error!("Failed to create audit log: {}", e);
     }
 
-    let response = provider_response(&app_state, provider)?;
+    let mut response = provider_response(&app_state, provider)?;
+    response.route_notice = catch_all_notice(&scope, route_created);
     Ok((StatusCode::CREATED, Json(response)))
 }
 
@@ -1966,6 +2024,14 @@ async fn update_telegram_provider(
     Json(request): Json<UpdateTelegramProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
+    // A provider's destination is where every route using it delivers.
+    authorize_provider_change(
+        &auth,
+        &app_state.project_access_checker,
+        &app_state.notification_routing_service,
+        id,
+    )
+    .await?;
     info!("Updating Telegram notification provider {}", id);
     let update_request = UpdateProviderRequest {
         name: request.name,
@@ -2031,6 +2097,7 @@ fn provider_response(
         enabled: provider.enabled,
         created_at: provider.created_at,
         updated_at: provider.updated_at,
+        route_notice: None,
     })
 }
 
@@ -2605,6 +2672,7 @@ async fn get_notification_route(
         (status = 201, description = "Route created", body = NotificationRoute),
         (status = 400, description = "Invalid route"),
         (status = 409, description = "Route name already exists"),
+        (status = 403, description = "Your access is limited to some projects, and the route forwards a project you cannot access, or every project"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Notification Routes",
@@ -2617,12 +2685,8 @@ async fn create_notification_route(
     Json(request): Json<CreateNotificationRouteRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersCreate);
-    authorize_route_projects(
-        &auth,
-        &app_state.project_access_checker,
-        request.projects.iter().map(|row| row.project_id),
-    )
-    .await?;
+    authorize_requested_projects(&auth, &app_state.project_access_checker, &request.projects)
+        .await?;
     let route = app_state
         .notification_routing_service
         .create(CreateNotificationRoute {
@@ -2655,6 +2719,7 @@ async fn create_notification_route(
     responses(
         (status = 200, description = "Route updated", body = NotificationRoute),
         (status = 400, description = "Invalid route"),
+        (status = 403, description = "Your access is limited to some projects, and the route forwards a project you cannot access, or every project"),
         (status = 404, description = "Route not found"),
         (status = 409, description = "Route name already exists, or the route forwards other projects than when the request was authorized"),
         (status = 500, description = "Internal server error")
@@ -2670,23 +2735,19 @@ async fn update_notification_route(
     Json(request): Json<UpdateNotificationRouteRequest>,
 ) -> Result<Json<NotificationRoute>, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
-    // Both the projects the route forwards now (its destinations or filters
-    // may change) and the ones it is given.
-    let current = app_state
-        .notification_routing_service
-        .get(id)
-        .await
-        .map_err(notification_route_problem)?;
-    let authorized = route_project_ids(&current);
-    authorize_route_projects(
+    // The route as it forwards now (a route only for projects the caller
+    // cannot see is not found, one also forwarding such a project or every
+    // project is refused), and the projects it is given.
+    let authorized = authorize_route(
         &auth,
         &app_state.project_access_checker,
-        authorized
-            .iter()
-            .copied()
-            .chain(request.projects.iter().flatten().map(|row| row.project_id)),
+        &app_state.notification_routing_service,
+        id,
     )
     .await?;
+    if let Some(projects) = request.projects.as_deref() {
+        authorize_requested_projects(&auth, &app_state.project_access_checker, projects).await?;
+    }
     // The update refuses (409) if the route was moved to other projects
     // after this check: the access just checked must be to the projects it
     // changes.
@@ -2724,6 +2785,7 @@ async fn update_notification_route(
     params(("id" = i32, Path, description = "Route ID")),
     responses(
         (status = 204, description = "Route deleted"),
+        (status = 403, description = "Your access is limited to some projects, and the route forwards a project you cannot access, or every project"),
         (status = 404, description = "Route not found"),
         (status = 409, description = "The route forwards other projects than when the request was authorized"),
         (status = 500, description = "Internal server error")
@@ -2740,16 +2802,11 @@ async fn delete_notification_route(
     permission_guard!(auth, NotificationProvidersDelete);
     // Deleting a route stops the notifications of every project it forwards,
     // so it needs access to each of them, as editing the route does.
-    let current = app_state
-        .notification_routing_service
-        .get(id)
-        .await
-        .map_err(notification_route_problem)?;
-    let authorized = route_project_ids(&current);
-    authorize_route_projects(
+    let authorized = authorize_route(
         &auth,
         &app_state.project_access_checker,
-        authorized.iter().copied(),
+        &app_state.notification_routing_service,
+        id,
     )
     .await?;
     app_state
@@ -2886,9 +2943,17 @@ async fn get_notification_delivery_coverage(
     if query.without_environment {
         route_query = route_query.without_environment();
     }
+    // Only the routes the caller sees whole count: one that also forwards a
+    // project they cannot access is neither listed nor counted as delivering.
+    let visibility = route_visibility(
+        &auth,
+        &app_state.project_access_checker,
+        &app_state.notification_routing_service,
+    )
+    .await?;
     let coverage = app_state
         .notification_routing_service
-        .coverage(severity, &route_query)
+        .coverage_visible(severity, &route_query, &visibility)
         .await
         .map_err(notification_route_problem)?;
     Ok(Json(delivery_coverage_response(
@@ -2921,9 +2986,18 @@ async fn test_notification_route(
     // Sends real messages to every destination on the route, like the
     // provider test, so it requires write.
     permission_guard!(auth, NotificationProvidersWrite);
+    // Checked before anything is sent: a route only for projects the caller
+    // cannot see is not found, one also forwarding such a project is refused.
+    let authorized = authorize_route(
+        &auth,
+        &app_state.project_access_checker,
+        &app_state.notification_routing_service,
+        id,
+    )
+    .await?;
     let result = app_state
         .notification_service
-        .test_route(id)
+        .test_route_authorized(id, &authorized)
         .await
         .map_err(notification_route_problem)?;
     let audit = NotificationRouteAudit {
@@ -4473,7 +4547,9 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
 
-        // An admin's route for the other project cannot be redirected by the member.
+        // An admin's route for the other project cannot be redirected by the
+        // member: it forwards only a project they cannot see, so for them it
+        // does not exist.
         let (status, other_route) = create_route(
             &state,
             test_auth_context(),
@@ -4488,7 +4564,7 @@ mod tests {
             serde_json::json!({"name": "Redirected"}),
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        assert_eq!(status, StatusCode::NOT_FOUND, "{problem}");
         let unchanged = state
             .notification_routing_service
             .get(other_route_id)
@@ -4548,11 +4624,7 @@ mod tests {
             }
         };
         let (status, problem) = delete(other_route_id).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
-        assert_eq!(
-            problem["type"],
-            "https://temps.sh/probs/project-access-denied"
-        );
+        assert_eq!(status, StatusCode::NOT_FOUND, "{problem}");
         state
             .notification_routing_service
             .get(other_route_id)
@@ -4712,6 +4784,343 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(mentions_other(&body), "{body}");
         assert_eq!(body["has_hidden_projects"], false);
+
+        test_db.cleanup_all_tables().await.ok();
+    }
+
+    /// A member confined to `own_project`, with state that checks it, a
+    /// recorder of audited operations, and a route of `other_project`.
+    async fn member_state(
+        test_db: &TestDatabase,
+        state: &Arc<NotificationState>,
+        own: &str,
+        other: &str,
+    ) -> (Arc<NotificationState>, RecordingAuditLogger, i32, i32) {
+        let (own_project, _) =
+            crate::routing::tests::insert_project(test_db.db.as_ref(), own).await;
+        let (other_project, _) =
+            crate::routing::tests::insert_project(test_db.db.as_ref(), other).await;
+        let recorder = RecordingAuditLogger::default();
+        let mut confined = state
+            .as_ref()
+            .clone()
+            .with_project_access_checker(Some(Arc::new(AllowedProjects(vec![own_project]))));
+        confined.audit_service = Arc::new(recorder.clone());
+        (Arc::new(confined), recorder, own_project, other_project)
+    }
+
+    /// A provider created by an administrator through the service, with no
+    /// starting route, so each test decides which routes deliver to it.
+    async fn routeless_provider(state: &Arc<NotificationState>, name: &str) -> i32 {
+        state
+            .notification_service
+            .add_provider_scoped(
+                name.to_string(),
+                "webhook".to_string(),
+                serde_json::json!({"url": format!("https://hooks.example.com/{name}")}),
+                true,
+                &crate::routing::CatchAllScope::Projects(Vec::new()),
+            )
+            .await
+            .expect("provider should create")
+            .0
+            .id
+    }
+
+    async fn admin_route(
+        state: &Arc<NotificationState>,
+        name: &str,
+        provider_id: i32,
+        projects: Vec<NotificationRouteProject>,
+    ) -> i32 {
+        state
+            .notification_routing_service
+            .create(CreateNotificationRoute {
+                name: name.to_string(),
+                enabled: true,
+                min_severity: "debug".to_string(),
+                max_severity: "emergency".to_string(),
+                provider_ids: vec![provider_id],
+                projects,
+                ..Default::default()
+            })
+            .await
+            .expect("route should create")
+            .id
+    }
+
+    fn whole(project_id: i32) -> NotificationRouteProject {
+        NotificationRouteProject {
+            project_id,
+            environment_id: None,
+        }
+    }
+
+    /// Testing a route sends real messages and returns its destinations: a
+    /// member cannot test a route of a project they cannot access (not
+    /// found), one that also forwards such a project, or one for every
+    /// project (refused), and nothing is sent or audited when refused.
+    #[tokio::test]
+    async fn a_member_cannot_test_a_route_of_a_project_they_cannot_access() {
+        let Some((test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let (state, recorder, own_project, other_project) =
+            member_state(&test_db, &state, "test-own", "test-other").await;
+        let provider = routeless_provider(&state, "route-test-hook").await;
+        let hidden = admin_route(&state, "Other only", provider, vec![whole(other_project)]).await;
+        let mixed = admin_route(
+            &state,
+            "Both",
+            provider,
+            vec![whole(own_project), whole(other_project)],
+        )
+        .await;
+        let every = admin_route(&state, "Every project", provider, vec![]).await;
+        let test = |id: i32| {
+            let state = state.clone();
+            async move {
+                outcome(
+                    test_notification_route(
+                        State(state),
+                        Path(id),
+                        RequireAuth(member_auth_context()),
+                        Extension(test_request_metadata()),
+                    )
+                    .await,
+                )
+                .await
+            }
+        };
+        let (status, body) = test(hidden).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(!body.to_string().contains("route-test-hook"), "{body}");
+        let (status, body) = test(mixed).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = test(every).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            recorder.operations.lock().unwrap().is_empty(),
+            "a refused test sends and audits nothing"
+        );
+
+        test_db.cleanup_all_tables().await.ok();
+    }
+
+    /// A provider's destination is where every route using it delivers: a
+    /// member cannot repoint, disable or delete one that a route of a project
+    /// they cannot access (or of every project) uses, and can change one
+    /// whose routes forward only their projects.
+    #[tokio::test]
+    async fn a_member_cannot_change_a_provider_routes_of_other_projects_use() {
+        let Some((test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let (state, _, own_project, other_project) =
+            member_state(&test_db, &state, "provider-own", "provider-other").await;
+        let shared = routeless_provider(&state, "shared-hook").await;
+        admin_route(
+            &state,
+            "Shared",
+            shared,
+            vec![whole(own_project), whole(other_project)],
+        )
+        .await;
+        let global = routeless_provider(&state, "global-hook").await;
+        admin_route(&state, "Global", global, vec![]).await;
+        let own = routeless_provider(&state, "own-hook").await;
+        admin_route(&state, "Own", own, vec![whole(own_project)]).await;
+
+        let update = |id: i32, body: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                let request: UpdateWebhookProviderRequest =
+                    serde_json::from_value(body).expect("update request should parse");
+                outcome(
+                    update_webhook_provider(
+                        State(state),
+                        Path(id),
+                        RequireAuth(member_auth_context()),
+                        Extension(test_request_metadata()),
+                        Json(request),
+                    )
+                    .await,
+                )
+                .await
+            }
+        };
+        let repoint = serde_json::json!({"config": {"url": "https://hooks.example.com/member"}});
+        let (status, body) = update(shared, repoint.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = update(shared, serde_json::json!({"enabled": false})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = update(global, repoint.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            revealed(&state, shared, "url").await,
+            "https://hooks.example.com/shared-hook"
+        );
+        let unchanged = read_back_provider(&state, shared).await;
+        assert_eq!(unchanged["enabled"], true);
+
+        let user = test_auth_context().user.expect("a session user");
+        let key = temps_authz::AuthContext::new_api_key(
+            user,
+            None,
+            Some(vec![temps_authz::Permission::NotificationProvidersDelete]),
+            "provider cleanup".to_string(),
+            1,
+        );
+        let (status, body) = outcome(
+            delete_notification_provider(
+                State(state.clone()),
+                Path(shared),
+                RequireAuth(key),
+                Extension(test_request_metadata()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        read_back_provider(&state, shared).await;
+
+        let (status, body) = update(own, repoint).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        test_db.cleanup_all_tables().await.ok();
+    }
+
+    /// A new provider starts with a route. A member's must forward only the
+    /// projects they can access, so another project's alarm never reaches
+    /// it; a member who can access none gets no route, and is told so.
+    #[tokio::test]
+    async fn a_members_new_provider_receives_only_their_projects() {
+        let Some((test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let (state, _, own_project, other_project) =
+            member_state(&test_db, &state, "create-own", "create-other").await;
+        let create = |state: Arc<NotificationState>, name: &'static str| async move {
+            let request: CreateWebhookProviderRequest = serde_json::from_value(serde_json::json!({
+                "name": name,
+                "config": {"url": format!("https://hooks.example.com/{name}")},
+            }))
+            .expect("create request should parse");
+            outcome(
+                create_webhook_provider(
+                    State(state),
+                    RequireAuth(member_auth_context()),
+                    Extension(test_request_metadata()),
+                    Json(request),
+                )
+                .await,
+            )
+            .await
+        };
+        let (status, body) = create(state.clone(), "member-hook").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(body.get("route_notice").is_none(), "{body}");
+        let provider_id = body["id"].as_i64().expect("an id") as i32;
+        let routes = state
+            .notification_routing_service
+            .routes_using_provider(provider_id)
+            .await
+            .expect("routes load");
+        assert_eq!(routes.len(), 1);
+        assert!(routes[0].project_filter);
+        assert_eq!(routes[0].project_ids, vec![own_project]);
+        let reached = |project_id: i32| {
+            let state = state.clone();
+            async move {
+                state
+                    .notification_routing_service
+                    .resolve_provider_models(
+                        crate::types::NotificationSeverity::Critical,
+                        &RouteQuery::partial(Some(project_id), None, None),
+                    )
+                    .await
+                    .expect("routes resolve")
+                    .iter()
+                    .any(|provider| provider.id == provider_id)
+            }
+        };
+        assert!(reached(own_project).await);
+        assert!(
+            !reached(other_project).await,
+            "another project's alarm must not reach it"
+        );
+
+        let nowhere = Arc::new(
+            state
+                .as_ref()
+                .clone()
+                .with_project_access_checker(Some(Arc::new(AllowedProjects(vec![])))),
+        );
+        let (status, body) = create(nowhere.clone(), "nowhere-hook").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(
+            body["route_notice"]
+                .as_str()
+                .is_some_and(|notice| notice.contains("No route")),
+            "{body}"
+        );
+        let provider_id = body["id"].as_i64().expect("an id") as i32;
+        assert!(nowhere
+            .notification_routing_service
+            .routes_using_provider(provider_id)
+            .await
+            .expect("routes load")
+            .is_empty());
+
+        test_db.cleanup_all_tables().await.ok();
+    }
+
+    /// Coverage without a project matches routes of any project: a member
+    /// must not count (nor learn the id of) a route of a project they cannot
+    /// access.
+    #[tokio::test]
+    async fn coverage_counts_for_a_member_only_routes_they_see_whole() {
+        let Some((test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let (state, _, own_project, other_project) =
+            member_state(&test_db, &state, "coverage-own", "coverage-other").await;
+        let provider = routeless_provider(&state, "coverage-hook").await;
+        let other_route = admin_route(&state, "Other", provider, vec![whole(other_project)]).await;
+        let coverage = |auth: temps_authz::AuthContext| {
+            let state = state.clone();
+            async move {
+                let query: NotificationDeliveryCoverageQuery =
+                    serde_json::from_value(serde_json::json!({"severity": "error"}))
+                        .expect("coverage query should parse");
+                outcome(
+                    get_notification_delivery_coverage(
+                        State(state),
+                        RequireAuth(auth),
+                        Query(query),
+                    )
+                    .await,
+                )
+                .await
+            }
+        };
+        let (status, body) = coverage(member_auth_context()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["configured"], false, "{body}");
+        assert_eq!(body["route_ids"], serde_json::json!([]), "{body}");
+        let (_, body) = coverage(test_auth_context()).await;
+        assert_eq!(body["configured"], true, "{body}");
+        assert_eq!(
+            body["route_ids"],
+            serde_json::json!([other_route]),
+            "{body}"
+        );
+
+        // Their own project's route counts for them.
+        let own_route = admin_route(&state, "Own", provider, vec![whole(own_project)]).await;
+        let (_, body) = coverage(member_auth_context()).await;
+        assert_eq!(body["configured"], true, "{body}");
+        assert_eq!(body["route_ids"], serde_json::json!([own_route]), "{body}");
 
         test_db.cleanup_all_tables().await.ok();
     }

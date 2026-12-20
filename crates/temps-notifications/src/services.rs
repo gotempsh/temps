@@ -3150,6 +3150,30 @@ impl NotificationService {
         p_config: T,
         p_enabled: bool,
     ) -> std::result::Result<notification_providers::Model, NotificationProviderCreateError> {
+        self.add_provider_scoped(
+            p_name,
+            p_provider_type,
+            p_config,
+            p_enabled,
+            &crate::routing::CatchAllScope::Global,
+        )
+        .await
+        .map(|(provider, _)| provider)
+    }
+
+    /// [`Self::add_provider`] whose starting route forwards only what
+    /// `scope` allows: every notification for a caller who may act on every
+    /// project, otherwise only the projects they may access. Returns whether
+    /// that route was created (not when `scope` has no project).
+    pub async fn add_provider_scoped<T: Serialize>(
+        &self,
+        p_name: String,
+        p_provider_type: String,
+        p_config: T,
+        p_enabled: bool,
+        scope: &crate::routing::CatchAllScope,
+    ) -> std::result::Result<(notification_providers::Model, bool), NotificationProviderCreateError>
+    {
         let config_value = serde_json::to_value(&p_config).map_err(|source| {
             NotificationProviderCreateError::Serialization {
                 provider_name: p_name.clone(),
@@ -3214,10 +3238,11 @@ impl NotificationService {
             }
         })?;
 
-        NotificationRoutingService::create_catch_all_route_for_provider(
+        let route_created = NotificationRoutingService::create_catch_all_route_for_provider(
             &transaction,
             provider.id,
             &provider.name,
+            scope,
         )
         .await
         .map_err(|source| NotificationProviderCreateError::CatchAllRoute {
@@ -3236,7 +3261,7 @@ impl NotificationService {
                 source,
             })?;
 
-        Ok(provider)
+        Ok((provider, route_created))
     }
 
     pub async fn update_provider(
@@ -3665,7 +3690,39 @@ impl NotificationService {
         &self,
         route_id: i32,
     ) -> std::result::Result<NotificationRouteTestResult, NotificationRouteError> {
+        self.test_route_checked(route_id, None).await
+    }
+
+    /// [`Self::test_route`] only if the route still forwards exactly
+    /// `authorized_projects`, the projects the caller's access was checked
+    /// against: a route moved to other projects since is refused
+    /// ([`NotificationRouteError::ProjectsChanged`]) before anything is sent.
+    pub async fn test_route_authorized(
+        &self,
+        route_id: i32,
+        authorized_projects: &[i32],
+    ) -> std::result::Result<NotificationRouteTestResult, NotificationRouteError> {
+        self.test_route_checked(route_id, Some(authorized_projects))
+            .await
+    }
+
+    async fn test_route_checked(
+        &self,
+        route_id: i32,
+        authorized_projects: Option<&[i32]>,
+    ) -> std::result::Result<NotificationRouteTestResult, NotificationRouteError> {
         let (route, providers) = self.routing_service.route_with_providers(route_id).await?;
+        if let Some(authorized) = authorized_projects {
+            let mut authorized = authorized.to_vec();
+            authorized.sort_unstable();
+            authorized.dedup();
+            let mut current: Vec<i32> = route.projects.iter().map(|row| row.project_id).collect();
+            current.sort_unstable();
+            current.dedup();
+            if current != authorized {
+                return Err(NotificationRouteError::ProjectsChanged { route_id });
+            }
+        }
         let severity = NotificationRoutingService::parse_severity(&route.min_severity)?;
         let notification = Notification::new(
             format!("Temps test notification: route \"{}\"", route.name),
