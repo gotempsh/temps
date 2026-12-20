@@ -13719,11 +13719,13 @@ export type DeploymentTokenResponse = {
      * narrowed permissions are kept, and while it is deactivated or expired
      * Temps injects no token in its place (a `TEMPS_API_TOKEN` the project set
      * itself is left as it is). An environment's own injected token is used
-     * before a project-wide one, so withholding the project-wide one does not
-     * affect it. Once it is deleted, the next deploy mints a new full-access
-     * one, unless an environment's deploy falls back to a project-wide
-     * injected token. At most one token per project and environment (or
-     * project-wide) carries it.
+     * before a project-wide one, so withholding or deleting the project-wide
+     * one does not affect an environment that has its own. When a deploy finds
+     * neither (the environment's was deleted and there is no project-wide
+     * one, or the project-wide one was deleted and the environment has none
+     * of its own), it mints a new full-access token for the environment. At
+     * most one token per project and environment (or project-wide) carries
+     * it.
      */
     auto_injected: boolean;
     created_at: string;

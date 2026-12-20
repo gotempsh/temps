@@ -28019,7 +28019,7 @@
       "DeploymentTokenResponse": {
         "properties": {
           "auto_injected": {
-            "description": "Whether this is the token Temps minted and injects into this\nproject's deployments as `TEMPS_API_TOKEN` (also the OTLP exporter's\ncredential). Its state is respected on every deploy:\nnarrowed permissions are kept, and while it is deactivated or expired\nTemps injects no token in its place (a `TEMPS_API_TOKEN` the project set\nitself is left as it is). An environment's own injected token is used\nbefore a project-wide one, so withholding the project-wide one does not\naffect it. Once it is deleted, the next deploy mints a new full-access\none, unless an environment's deploy falls back to a project-wide\ninjected token. At most one token per project and environment (or\nproject-wide) carries it.",
+            "description": "Whether this is the token Temps minted and injects into this\nproject's deployments as `TEMPS_API_TOKEN` (also the OTLP exporter's\ncredential). Its state is respected on every deploy:\nnarrowed permissions are kept, and while it is deactivated or expired\nTemps injects no token in its place (a `TEMPS_API_TOKEN` the project set\nitself is left as it is). An environment's own injected token is used\nbefore a project-wide one, so withholding or deleting the project-wide\none does not affect an environment that has its own. When a deploy finds\nneither (the environment's was deleted and there is no project-wide\none, or the project-wide one was deleted and the environment has none\nof its own), it mints a new full-access token for the environment. At\nmost one token per project and environment (or project-wide) carries\nit.",
             "type": "boolean"
           },
           "created_at": {
