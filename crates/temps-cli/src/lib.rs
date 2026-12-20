@@ -917,6 +917,7 @@ mod command_tree_tests {
             "edge",
             "firecracker install-launcher",
             "firecracker setup",
+            "host-policy check",
             "join",
             "microsandbox setup",
             "migrate",

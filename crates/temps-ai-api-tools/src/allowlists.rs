@@ -1086,6 +1086,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "NodeDockerDiskUsageGet",
     "admin_list_nodes",
     "admin_get_node",
+    // What each machine's host policy file refuses (ADR-133), SettingsRead:
+    // capability and Compose check names and machine names, no secrets.
+    "get_host_policy",
     "admin_list_node_containers",
     "admin_drain_status",
     "admin_get_node_public_ingress_settings",
