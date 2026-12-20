@@ -22,7 +22,6 @@ temps-analytics = { path = "../temps-analytics" }
 temps-analytics-backend = { path = "../temps-analytics-backend" }
 temps-config = { path = "../temps-config" }
 temps-clickhouse = { path = "../temps-clickhouse" }
-dashmap = { workspace = true }
 
 # ClickHouse Rust client. Always linked. The actual ClickHouse backend is
 # only constructed at runtime when ServerConfig::is_clickhouse_enabled()
@@ -56,6 +55,8 @@ chrono = { workspace = true }
 
 # Bounded TTL cache for per-project traffic settings read on ingest
 moka = { workspace = true }
+# Lock-free project table for the visitor-creation budget read on ingest
+arc-swap = { workspace = true }
 ipnet = { workspace = true }
 
 # User agent parsing

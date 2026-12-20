@@ -12910,11 +12910,11 @@ name = "temps-analytics-events"
 version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "async-trait",
  "axum",
  "chrono",
  "clickhouse",
- "dashmap 6.2.1",
  "ipnet",
  "moka",
  "sea-orm 1.1.20",
