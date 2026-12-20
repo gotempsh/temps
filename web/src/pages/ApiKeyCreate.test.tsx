@@ -426,7 +426,10 @@ test('a link with an invalid network blocks Create until the list is fixed or cl
     fireEvent.click(createButton(view))
   })
   await waitFor(() => expect(created).not.toBeNull())
-  expect(created?.['allowed_cidrs']).toEqual(['203.0.113.0/24'])
+  // Assigned in the mock's callback, which the compiler cannot see: without
+  // the annotation it narrows `created` to the `null` it started as.
+  const sent = created as Record<string, unknown> | null
+  expect(sent?.['allowed_cidrs']).toEqual(['203.0.113.0/24'])
   api.restore()
 })
 
