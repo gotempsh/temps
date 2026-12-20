@@ -220,23 +220,38 @@ test('a severity chosen in the form is sent on create', async () => {
   )
 })
 
-test('editing a critical monitor keeps its severity instead of resetting it to warning', async () => {
+test('an edit that leaves the severity alone does not send it', async () => {
   const bodies: Record<string, unknown>[] = []
   serveMonitorWrites(bodies)
   const view = renderCronForm('/check-ins/4/edit')
   const severity = await view.findByLabelText('Alarm severity')
   expect(severity.textContent).toBe('Critical')
-  fireEvent.change(view.getByLabelText('Failures before alert'), {
-    target: { value: '3' },
+  fireEvent.change(view.getByLabelText('Maximum runtime (minutes)'), {
+    target: { value: '45' },
   })
   await act(async () => {
     fireEvent.submit(severity.closest('form')!)
   })
   await waitFor(() => expect(bodies.length).toBe(1))
-  expect(bodies[0].config).toMatchObject({
-    failure_issue_threshold: 3,
-    severity: 'critical',
+  const config = bodies[0].config as Record<string, unknown>
+  expect(config.max_runtime).toBe(45)
+  // A severity loaded earlier could undo a change made since in another tab.
+  expect('severity' in config).toBe(false)
+})
+
+test('an edit that changes the severity sends it', async () => {
+  const bodies: Record<string, unknown>[] = []
+  serveMonitorWrites(bodies)
+  const view = renderCronForm('/check-ins/4/edit')
+  const severity = await view.findByLabelText('Alarm severity')
+  expect(severity.textContent).toBe('Critical')
+  fireEvent.keyDown(severity, { key: 'ArrowDown' })
+  fireEvent.click(await view.findByRole('option', { name: 'Info' }))
+  await act(async () => {
+    fireEvent.submit(severity.closest('form')!)
   })
+  await waitFor(() => expect(bodies.length).toBe(1))
+  expect((bodies[0].config as Record<string, unknown>).severity).toBe('info')
 })
 
 test('a monitor page checks notification delivery at the monitor severity', async () => {

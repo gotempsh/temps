@@ -780,6 +780,9 @@ function CronForm({
         severity: values.severity,
       }
       if (monitor) {
+        // A severity loaded in an older tab must not undo a newer change,
+        // so it is sent only when edited here.
+        if (!form.getFieldState('severity').isDirty) delete config.severity
         const result = await updateCronMonitor({
           path: { project_id: project.id, monitor_id: monitor.id },
           body: { config },
@@ -1011,7 +1014,9 @@ function CronForm({
             <Select
               value={severity}
               onValueChange={(value) =>
-                form.setValue('severity', value as CronFormValues['severity'])
+                form.setValue('severity', value as CronFormValues['severity'], {
+                  shouldDirty: true,
+                })
               }
             >
               <SelectTrigger {...props}>
