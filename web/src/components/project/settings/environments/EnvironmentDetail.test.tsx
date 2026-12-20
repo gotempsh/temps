@@ -325,61 +325,53 @@ test('fields edited while a save is on its way keep the newer edit', async () =>
   expect(shownLimits(view)).toBe('Off')
 })
 
-for (const [answeredAt, why] of [
-  ['2026-01-01T00:00:01Z', 'older than the switch'],
-  ['2026-01-01T00:00:03Z', 'newer, but read before the switch'],
-] as const) {
-  test(`a configuration answer ${why} leaves container exec on`, async () => {
-    const answer = held()
-    const sent: Settings[] = []
-    const config = {
-      ...environment.deployment_config,
-      containerExecEnabled: false,
-    }
-    mockApi({
-      'PUT /projects/3/environments/7/settings': async (request) => {
-        const body = (await request.json()) as Settings
-        sent.push(body)
-        if ('container_exec_enabled' in body) {
-          return jsonResponse({
-            ...environment,
-            updated_at: '2026-01-01T00:00:02Z',
-            deployment_config: { ...config, containerExecEnabled: true },
-          })
-        }
-        await answer.pending
+test('a configuration answer older than the switch leaves container exec on', async () => {
+  const answer = held()
+  const sent: Settings[] = []
+  const config = {
+    ...environment.deployment_config,
+    containerExecEnabled: false,
+  }
+  mockApi({
+    'PUT /projects/3/environments/7/settings': async (request) => {
+      const body = (await request.json()) as Settings
+      sent.push(body)
+      if ('container_exec_enabled' in body) {
         return jsonResponse({
           ...environment,
-          updated_at: answeredAt,
-          deployment_config: { ...config, security: body.security },
+          updated_at: '2026-01-01T00:00:02Z',
+          deployment_config: { ...config, containerExecEnabled: true },
         })
-      },
-    })
-    const view = renderDetail({
-      ...environment,
-      updated_at: '2026-01-01T00:00:00Z',
-      deployment_config: config,
-    } as EnvironmentResponse)
-    const exec = () =>
-      view.getByRole('switch', { name: 'Allow container exec' })
-
-    chooseLimits(view, 'Off')
-    saveConfiguration(view)
-    await waitFor(() => expect(sent).toHaveLength(1))
-    await act(async () => {
-      fireEvent.click(exec())
-    })
-    await waitFor(() =>
-      expect(exec().getAttribute('aria-checked')).toBe('true')
-    )
-
-    await act(async () => {
-      answer.release()
-      await new Promise((resolve) => setTimeout(resolve, 50))
-    })
-    expect(exec().getAttribute('aria-checked')).toBe('true')
+      }
+      await answer.pending
+      return jsonResponse({
+        ...environment,
+        updated_at: '2026-01-01T00:00:01Z',
+        deployment_config: { ...config, security: body.security },
+      })
+    },
   })
-}
+  const view = renderDetail({
+    ...environment,
+    updated_at: '2026-01-01T00:00:00Z',
+    deployment_config: config,
+  } as EnvironmentResponse)
+  const exec = () => view.getByRole('switch', { name: 'Allow container exec' })
+
+  chooseLimits(view, 'Off')
+  saveConfiguration(view)
+  await waitFor(() => expect(sent).toHaveLength(1))
+  await act(async () => {
+    fireEvent.click(exec())
+  })
+  await waitFor(() => expect(exec().getAttribute('aria-checked')).toBe('true'))
+
+  await act(async () => {
+    answer.release()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  })
+  expect(exec().getAttribute('aria-checked')).toBe('true')
+})
 
 test('an exec answer older than a configuration answer still sets container exec', async () => {
   // The server applied the switch first, so its answer is the older one, and
@@ -434,4 +426,40 @@ test('an exec answer older than a configuration answer still sets container exec
   await act(async () => execAnswer.release())
   await waitFor(() => expect(exec().getAttribute('aria-checked')).toBe('true'))
   await waitFor(() => expect(exec().hasAttribute('disabled')).toBe(false))
+})
+
+test('a configuration answer shows container exec turned on elsewhere', async () => {
+  // Another operator enabled exec; this tab then saves an unrelated change.
+  const config = {
+    ...environment.deployment_config,
+    containerExecEnabled: false,
+  }
+  const sent: Settings[] = []
+  mockApi({
+    'PUT /projects/3/environments/7/settings': async (request) => {
+      const body = (await request.json()) as Settings
+      sent.push(body)
+      return jsonResponse({
+        ...environment,
+        updated_at: '2026-01-01T00:00:02Z',
+        deployment_config: {
+          ...config,
+          containerExecEnabled: true,
+          security: body.security,
+        },
+      })
+    },
+  })
+  const view = renderDetail({
+    ...environment,
+    updated_at: '2026-01-01T00:00:00Z',
+    deployment_config: config,
+  } as EnvironmentResponse)
+  const exec = () => view.getByRole('switch', { name: 'Allow container exec' })
+  expect(exec().getAttribute('aria-checked')).toBe('false')
+
+  chooseLimits(view, 'Off')
+  saveConfiguration(view)
+  await waitFor(() => expect(sent).toHaveLength(1))
+  await waitFor(() => expect(exec().getAttribute('aria-checked')).toBe('true'))
 })

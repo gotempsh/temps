@@ -409,6 +409,92 @@ test("a save's answer shows a Shield mode set elsewhere, and a later save keeps 
   expect(settingsSent[0]).toEqual({ vulnerability_scanning_enabled: true })
 })
 
+test('the security save builds on an address the settings answer brought', async () => {
+  const blocked = ['198.51.100.7']
+  const sent: unknown[] = []
+  const limited = withSecurity({ rateLimiting: { enabled: true } })
+  mockApi({
+    // Another operator blocked an address since the page was read.
+    'POST /projects/7/settings': async (request) =>
+      jsonResponse({
+        ...withSecurity({
+          rateLimiting: { enabled: true, blacklistIps: blocked },
+        }),
+        ...(await request.json()),
+      }),
+    'PATCH /projects/7/deployment-config': async (request) => {
+      const { security } = await request.json()
+      sent.push(security)
+      return jsonResponse(withSecurity(security))
+    },
+  })
+  const view = renderSettings(limited)
+  fireEvent.click(view.getByRole('switch', { name: SCANNING }))
+  fireEvent.change(view.getByLabelText('Max requests per minute'), {
+    target: { value: '30' },
+  })
+  clickSave(view)
+  await waitFor(() => expect(sent).toHaveLength(1))
+  expect(sent[0]).toEqual({
+    rateLimiting: {
+      enabled: true,
+      maxRequestsPerMinute: 30,
+      whitelistIps: [],
+      blacklistIps: blocked,
+    },
+  })
+})
+
+test('an untouched blank limit follows one set elsewhere and stays saved', async () => {
+  const at = (seconds: number) =>
+    `2026-01-01T00:00:0${seconds}Z` as ProjectResponse['updated_at']
+  const sent = recordSecurity()
+  const view = renderSettings({
+    ...withSecurity({ rateLimiting: { enabled: true } }),
+    updated_at: at(0),
+  })
+  const minute = () =>
+    view.getByLabelText('Max requests per minute') as HTMLInputElement
+  expect(minute().value).toBe('')
+  expect(view.getByText('All changes saved')).toBeTruthy()
+
+  // A refresh brings 20 a minute, set by another operator.
+  view.rerender(
+    settings({
+      ...withSecurity({
+        rateLimiting: { enabled: true, maxRequestsPerMinute: 20 },
+      }),
+      updated_at: at(1),
+    })
+  )
+  await waitFor(() => expect(minute().value).toBe('20'))
+  expect(view.getByText('All changes saved')).toBeTruthy()
+
+  fireEvent.change(view.getByLabelText('Max requests per hour'), {
+    target: { value: '600' },
+  })
+  clickSave(view)
+  await waitFor(() => expect(sent).toHaveLength(1))
+  expect(sent[0]).toEqual({
+    rateLimiting: {
+      enabled: true,
+      maxRequestsPerMinute: 20,
+      maxRequestsPerHour: 600,
+      whitelistIps: [],
+      blacklistIps: [],
+    },
+  })
+})
+
+test('a limit typed and cleared again leaves nothing to save', () => {
+  const view = renderSettings(withSecurity({ rateLimiting: { enabled: true } }))
+  const minute = view.getByLabelText('Max requests per minute')
+  fireEvent.change(minute, { target: { value: '30' } })
+  expect(view.getByText('You have unsaved changes')).toBeTruthy()
+  fireEvent.change(minute, { target: { value: '' } })
+  expect(view.getByText('All changes saved')).toBeTruthy()
+})
+
 test('switching to another project shows its own switches', () => {
   const view = renderSettings(
     withSecurity({

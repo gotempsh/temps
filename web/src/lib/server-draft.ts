@@ -7,7 +7,18 @@
  * decide which copy is newer and what of the draft it replaces.
  */
 
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+/**
+ * Nothing set: an emptied number input holds NaN, a text input '', and the
+ * server leaves the field out. All of them are the same blank field.
+ */
+const isBlank = (value: unknown) =>
+  value === undefined ||
+  value === null ||
+  value === '' ||
+  (typeof value === 'number' && Number.isNaN(value))
+
+const same = (a: unknown, b: unknown) =>
+  (isBlank(a) && isBlank(b)) || JSON.stringify(a) === JSON.stringify(b)
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)

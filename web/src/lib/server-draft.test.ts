@@ -50,6 +50,21 @@ describe('rebaseDraft', () => {
       on: false,
     })
   })
+  test('every kind of blank is the same untouched field', () => {
+    // An emptied number input holds NaN; the server leaves the field out.
+    expect(
+      rebaseDraft({ minute: NaN }, { minute: undefined }, { minute: 20 })
+    ).toEqual({ minute: 20 })
+    expect(rebaseDraft({ name: '' }, { name: null }, { name: 'web' })).toEqual({
+      name: 'web',
+    })
+    // A value is still an edit over a blank.
+    expect(rebaseDraft({ minute: 5 }, { minute: NaN }, { minute: 20 })).toEqual(
+      {
+        minute: 5,
+      }
+    )
+  })
 })
 
 describe('supersedes', () => {

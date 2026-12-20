@@ -60,6 +60,13 @@ interface FormData {
   vulnerability_scanning_enabled?: boolean
 }
 
+/**
+ * A limit input's value: blank is no limit, as the stored configuration has
+ * it, so an untouched blank field is neither a change nor kept over one.
+ */
+const limitInput = (value: unknown) =>
+  value === '' || value == null ? undefined : Number(value)
+
 function projectToForm(project: ProjectResponse): FormData {
   return {
     shield_mode: project.shield_mode ?? 'log',
@@ -163,7 +170,8 @@ export function ProjectSecuritySettings({
     if (!project?.id) return
     const projectId = project.id
     // Compared with the form's own baseline, which is what it shows as saved.
-    const { source, baseline } = server.current
+    const submittedFrom = server.current
+    const { baseline } = submittedFrom
 
     // Changed project-level settings (Shield mode + AI opt-ins).
     const projectSettings: {
@@ -187,14 +195,30 @@ export function ProjectSecuritySettings({
     const settingsFields = Object.keys(projectSettings) as Array<
       keyof typeof projectSettings
     >
-    // Left out unless the form changed it: saving anything else must not
-    // touch either feature.
-    const security = securityToPayload(
-      source.deployment_config?.security,
-      baseline.security,
-      data.security,
-      'service'
-    )
+
+    /**
+     * The security configuration to save, built over the newest copy, which
+     * the settings' answer may have brought: what the form changed, on that
+     * copy's other values. Left out unless the form changed it, so saving
+     * anything else touches neither feature.
+     */
+    const securityToSave = () => {
+      // Not another project's copy, if the page has moved on meanwhile.
+      const newest =
+        syncedProjectId.current === projectId ? server.current : submittedFrom
+      const edited = rebaseDraft(
+        data.security,
+        submittedFrom.baseline.security,
+        newest.baseline.security
+      )
+      const payload = securityToPayload(
+        newest.source.deployment_config?.security,
+        newest.baseline.security,
+        edited,
+        'service'
+      )
+      return payload && { payload, edited }
+    }
 
     /**
      * `answer` saved `sent` of `data`: a field still as sent takes the
@@ -226,12 +250,13 @@ export function ProjectSecuritySettings({
         // Saved even if the security configuration fails next.
         saved(answer, projectSettings)
       }
+      const security = securityToSave()
       if (security) {
         const answer = await toast
           .promise(
             updateDeploymentConfig.mutateAsync({
               path: { project_id: projectId },
-              body: { security },
+              body: { security: security.payload },
             }),
             {
               loading: 'Updating security configuration...',
@@ -239,7 +264,7 @@ export function ProjectSecuritySettings({
             }
           )
           .unwrap()
-        saved(answer, { security: data.security })
+        saved(answer, { security: security.edited })
       }
     } catch (error) {
       // The mutations' `meta.errorTitle` already told the user. The form keeps
@@ -595,7 +620,7 @@ export function ProjectSecuritySettings({
                     min="1"
                     placeholder="Inherit from global"
                     {...register('security.rateLimiting.maxRequestsPerMinute', {
-                      valueAsNumber: true,
+                      setValueAs: limitInput,
                     })}
                   />
                   <p className="text-sm text-muted-foreground">
@@ -613,7 +638,7 @@ export function ProjectSecuritySettings({
                     min="1"
                     placeholder="Inherit from global"
                     {...register('security.rateLimiting.maxRequestsPerHour', {
-                      valueAsNumber: true,
+                      setValueAs: limitInput,
                     })}
                   />
                   <p className="text-sm text-muted-foreground">
