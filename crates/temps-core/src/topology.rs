@@ -44,43 +44,38 @@ impl DatabaseAddress {
     /// when the URL cannot be parsed, so the caller reports "unknown"
     /// instead of guessing.
     ///
-    /// The address is chosen the way libpq and SQLx choose it: `hostaddr`
-    /// when set (the host name is then only used for authentication), else
-    /// the `host` parameter, else the URL's host. A host that is empty
-    /// (`postgres:///temps`) or a socket directory (`?host=/var/run/postgresql`,
-    /// or the percent-encoded `postgres://temps@%2Fvar%2Frun%2Fpostgresql/temps`)
-    /// connects over a Unix socket and is local. A comma-separated list is
-    /// local only when every entry is.
+    /// The address is chosen the way the server's driver (SQLx) chooses it:
+    /// the URL's host, then every `host` or `hostaddr` query parameter in
+    /// the order written, the last one winning. A socket directory, as the
+    /// URL's host (percent-encoded, `postgres://temps@%2Fvar%2Frun%2Fpostgresql/temps`)
+    /// or a `host` parameter starting with `/`, wins over any host name and
+    /// is local, as is an empty host (`postgres:///temps`). A comma-separated
+    /// host list is read as one name, as the driver reads it.
     pub fn from_database_url(database_url: &str) -> Option<Self> {
         let url = url::Url::parse(database_url).ok()?;
         if !matches!(url.scheme(), "postgres" | "postgresql") {
             return None;
         }
-        let parameter = |name: &str| {
-            url.query_pairs()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.into_owned())
-                .filter(|value| !value.is_empty())
-        };
-        let address = parameter("hostaddr")
-            .or_else(|| parameter("host"))
-            .unwrap_or_else(|| {
-                percent_encoding::percent_decode_str(url.host_str().unwrap_or_default())
-                    .decode_utf8_lossy()
-                    .into_owned()
-            });
-        Some(Self::from_hosts(&address))
-    }
-
-    fn from_hosts(hosts: &str) -> Self {
-        if hosts
-            .split(',')
-            .all(|host| Self::from_host(host.trim()) == Self::Local)
-        {
-            Self::Local
+        let url_host = url.host_str().unwrap_or_default();
+        let mut socket = percent_encoding::percent_decode_str(url_host)
+            .decode_utf8_lossy()
+            .starts_with('/');
+        let mut host = if socket {
+            String::new()
         } else {
-            Self::Other
+            url_host.to_string()
+        };
+        for (key, value) in url.query_pairs() {
+            match &*key {
+                "host" if value.starts_with('/') => socket = true,
+                "host" | "hostaddr" => host = value.into_owned(),
+                _ => {}
+            }
         }
+        if socket {
+            return Some(Self::Local);
+        }
+        Some(Self::from_host(&host))
     }
 
     fn from_host(host: &str) -> Self {
@@ -132,9 +127,13 @@ mod tests {
             // The socket directory percent-encoded in the authority, as SQLx
             // writes it.
             "postgres://temps@%2Fvar%2Frun%2Fpostgresql/temps",
-            // The driver connects to `hostaddr`, whatever `host` names.
+            // The last `host` or `hostaddr` is the one the driver connects to.
             "postgres://temps:secret@db.internal.example/temps?hostaddr=127.0.0.1",
-            "postgres://temps:secret@db.internal.example/temps?host=localhost,127.0.0.1",
+            "postgres://temps:secret@10.0.0.5/temps?host=10.0.0.5&hostaddr=127.0.0.1",
+            "postgres://temps:secret@10.0.0.5/temps?hostaddr=10.0.0.5&host=localhost",
+            // A socket directory wins over any host given after it.
+            "postgres://temps@%2Fvar%2Frun%2Fpostgresql/temps?hostaddr=10.0.0.5",
+            "postgres://temps:secret@10.0.0.5/temps?host=/var/run/postgresql&host=10.0.0.6",
         ] {
             assert_eq!(
                 DatabaseAddress::from_database_url(url),
@@ -153,10 +152,12 @@ mod tests {
             // A container name resolves on this machine or another one.
             "postgres://temps:secret@postgres:5432/temps",
             "postgres://temps:secret@localhost/temps?host=db.internal.example",
-            // `hostaddr` wins over a local host name.
+            // The last `host` or `hostaddr` is the one the driver connects to.
             "postgres://temps:secret@localhost/temps?hostaddr=10.0.0.5",
-            // One remote entry in a host list is enough to leave this machine.
-            "postgres://temps:secret@localhost/temps?host=localhost,db.internal.example",
+            "postgres://temps:secret@10.0.0.5/temps?hostaddr=127.0.0.1&host=10.0.0.5",
+            "postgres://temps:secret@localhost/temps?host=localhost&hostaddr=10.0.0.5",
+            // The driver does not split a host list; it names no local host.
+            "postgres://temps:secret@localhost/temps?host=localhost,127.0.0.1",
         ] {
             assert_eq!(
                 DatabaseAddress::from_database_url(url),
