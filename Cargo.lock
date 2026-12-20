@@ -13353,6 +13353,7 @@ dependencies = [
  "temps-flags",
  "temps-geo",
  "temps-git",
+ "temps-host-policy",
  "temps-import",
  "temps-infra",
  "temps-ingress",
@@ -13560,6 +13561,7 @@ dependencies = [
  "temps-config",
  "temps-core",
  "temps-entities",
+ "temps-host-policy",
  "temps-test-utils",
  "tokio",
  "tower",
@@ -13703,6 +13705,7 @@ dependencies = [
  "temps-docker-util",
  "temps-entities",
  "temps-file-store",
+ "temps-host-policy",
  "temps-network",
  "temps-node-dns",
  "temps-presets",
@@ -13797,6 +13800,7 @@ dependencies = [
  "temps-error-tracking",
  "temps-file-store",
  "temps-git",
+ "temps-host-policy",
  "temps-log-aggregator",
  "temps-metrics",
  "temps-migrations",
@@ -14492,6 +14496,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "temps-host-policy"
+version = "0.1.0-beta.68"
+dependencies = [
+ "http 1.6.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "temps-core",
+ "temps-entities",
+ "thiserror 2.0.21",
+ "toml 1.1.6+spec-1.1.0",
+ "tracing",
+]
+
+[[package]]
 name = "temps-import"
 version = "0.1.0-beta.68"
 dependencies = [
@@ -14516,6 +14535,7 @@ dependencies = [
  "temps-entities",
  "temps-environments",
  "temps-git",
+ "temps-host-policy",
  "temps-import-caprover",
  "temps-import-coolify",
  "temps-import-docker",
@@ -15160,6 +15180,7 @@ dependencies = [
  "temps-docker-capture",
  "temps-docker-util",
  "temps-entities",
+ "temps-host-policy",
  "temps-metrics",
  "temps-network",
  "temps-node-dns",
@@ -15245,6 +15266,7 @@ dependencies = [
  "temps-deployer",
  "temps-dns",
  "temps-entities",
+ "temps-host-policy",
  "temps-log-aggregator",
  "temps-metrics",
  "temps-migrations",
@@ -15527,6 +15549,7 @@ dependencies = [
  "temps-entities",
  "temps-environments",
  "temps-git",
+ "temps-host-policy",
  "temps-migrations",
  "temps-presets",
  "temps-providers",

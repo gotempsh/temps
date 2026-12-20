@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "temps-host-policy"
+version.workspace = true
+edition.workspace = true
+description = "Host policy file: capabilities and Compose exceptions a machine refuses, read once at startup and not changeable through the API"
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+# `Problem` for the typed refusal, and the control plane's node name.
+temps-core = { path = "../temps-core" }
+# The Compose check catalog the file pins by name.
+temps-entities = { path = "../temps-entities" }
+
+serde.workspace = true
+serde_json.workspace = true
+# The policy file format.
+toml.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+http.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
