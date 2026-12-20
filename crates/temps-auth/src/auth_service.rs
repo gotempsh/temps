@@ -754,7 +754,9 @@ impl AuthService {
         session_token: &str,
         code: &str,
     ) -> Result<(temps_entities::users::Model, Option<String>), MfaChallengeError> {
-        let (transaction, user, origin) = self.spend_mfa_challenge(session_token, code).await?;
+        let transaction = self.begin_challenge().await?;
+        let (transaction, user, origin) =
+            spend_mfa_challenge(transaction, &self.encryption_service, session_token, code).await?;
         commit_challenge(transaction, user.id).await?;
         Ok((user, origin))
     }
@@ -775,12 +777,21 @@ impl AuthService {
     /// single sign-on is also refused when its provider was revoked
     /// ([`MfaChallengeError::SessionCreation`] wrapping
     /// [`AuthError::Unauthorized`]).
+    ///
+    /// The challenge's provider row is locked before the user and challenge
+    /// rows, the order every other sign-in path and provider teardown take
+    /// them in. Teardown locks the provider and then deletes the provider's
+    /// challenges, so locking the challenge first and the provider second
+    /// would let the two wait on each other.
     pub(crate) async fn complete_mfa_sign_in(
         &self,
         session_token: &str,
         code: &str,
     ) -> Result<(temps_entities::users::Model, String), MfaChallengeError> {
-        let (transaction, user, origin) = self.spend_mfa_challenge(session_token, code).await?;
+        let transaction = self.begin_challenge().await?;
+        lock_challenge_provider(&transaction, session_token).await?;
+        let (transaction, user, origin) =
+            spend_mfa_challenge(transaction, &self.encryption_service, session_token, code).await?;
         let session = self
             .create_session_on(
                 &transaction,
@@ -797,55 +808,16 @@ impl AuthService {
         Ok((user, session))
     }
 
-    /// Run [`spend_challenge`] in a new transaction. A verified challenge
-    /// returns that transaction still open, for the caller to finish and
-    /// commit; every other outcome commits its counters here and returns the
-    /// matching error.
-    async fn spend_mfa_challenge(
-        &self,
-        session_token: &str,
-        code: &str,
-    ) -> Result<
-        (
-            sea_orm::DatabaseTransaction,
-            temps_entities::users::Model,
-            Option<String>,
-        ),
-        MfaChallengeError,
-    > {
-        let transaction = self
-            .db
+    /// Open the transaction a sign-in challenge is spent in.
+    async fn begin_challenge(&self) -> Result<sea_orm::DatabaseTransaction, MfaChallengeError> {
+        self.db
             .begin()
             .await
             .map_err(|source| MfaChallengeError::Database {
                 operation: "start the MFA challenge transaction",
                 user_id: None,
                 source,
-            })?;
-        // An error drops the transaction, which rolls it back.
-        let outcome =
-            spend_challenge(&transaction, &self.encryption_service, session_token, code).await?;
-        let (user_id, error) = match outcome {
-            ChallengeOutcome::Verified(user, origin) => return Ok((transaction, *user, origin)),
-            ChallengeOutcome::Rejected { user_id } => {
-                (user_id, MfaChallengeError::InvalidCode { user_id })
-            }
-            ChallengeOutcome::Exhausted { user_id } => {
-                (user_id, MfaChallengeError::ChallengeExhausted { user_id })
-            }
-            ChallengeOutcome::Locked {
-                user_id,
-                retry_after_seconds,
-            } => (
-                user_id,
-                MfaChallengeError::LockedOut {
-                    user_id,
-                    retry_after_seconds,
-                },
-            ),
-        };
-        commit_challenge(transaction, user_id).await?;
-        Err(error)
+            })
     }
 
     // Register a new user with email/password
@@ -1648,6 +1620,89 @@ impl AuthService {
     async fn get_settings(&self) -> Result<temps_config::AppSettings, sea_orm::DbErr> {
         get_settings_on(self.db.as_ref()).await
     }
+}
+
+/// Run [`spend_challenge`] in `transaction`. A verified challenge returns
+/// that transaction still open, for the caller to finish and commit; every
+/// other outcome commits its counters here and returns the matching error.
+async fn spend_mfa_challenge(
+    transaction: sea_orm::DatabaseTransaction,
+    encryption: &temps_core::EncryptionService,
+    session_token: &str,
+    code: &str,
+) -> Result<
+    (
+        sea_orm::DatabaseTransaction,
+        temps_entities::users::Model,
+        Option<String>,
+    ),
+    MfaChallengeError,
+> {
+    // An error drops the transaction, which rolls it back.
+    let outcome = spend_challenge(&transaction, encryption, session_token, code).await?;
+    let (user_id, error) = match outcome {
+        ChallengeOutcome::Verified(user, origin) => return Ok((transaction, *user, origin)),
+        ChallengeOutcome::Rejected { user_id } => {
+            (user_id, MfaChallengeError::InvalidCode { user_id })
+        }
+        ChallengeOutcome::Exhausted { user_id } => {
+            (user_id, MfaChallengeError::ChallengeExhausted { user_id })
+        }
+        ChallengeOutcome::Locked {
+            user_id,
+            retry_after_seconds,
+        } => (
+            user_id,
+            MfaChallengeError::LockedOut {
+                user_id,
+                retry_after_seconds,
+            },
+        ),
+    };
+    commit_challenge(transaction, user_id).await?;
+    Err(error)
+}
+
+/// Take a shared lock on the provider that issued a single sign-on
+/// challenge, before anything else in the transaction is locked. The
+/// challenge row is read without a lock just to learn its origin, which is
+/// set when the challenge is issued and never changes; a challenge that is
+/// missing, expired or not from single sign-on locks nothing here, and
+/// [`spend_challenge`] reports it as before.
+async fn lock_challenge_provider(
+    transaction: &sea_orm::DatabaseTransaction,
+    session_token: &str,
+) -> Result<(), MfaChallengeError> {
+    let origin = temps_entities::sessions::Entity::find()
+        .filter(
+            temps_entities::sessions::Column::SessionToken.eq(stored_session_token(session_token)),
+        )
+        .filter(temps_entities::sessions::Column::MfaPending.eq(true))
+        .one(transaction)
+        .await
+        .map_err(|source| MfaChallengeError::Database {
+            operation: "read the pending session's origin",
+            user_id: None,
+            source,
+        })?
+        .and_then(|pending| pending.mfa_pending_origin);
+    let Some(provider_id) = origin
+        .as_deref()
+        .and_then(|origin| origin.strip_prefix("oidc:"))
+        .and_then(|id| id.parse::<i32>().ok())
+    else {
+        return Ok(());
+    };
+    temps_entities::oidc_providers::Entity::find_by_id(provider_id)
+        .lock_shared()
+        .one(transaction)
+        .await
+        .map_err(|source| MfaChallengeError::Database {
+            operation: "lock the challenge's single sign-on provider",
+            user_id: None,
+            source,
+        })?;
+    Ok(())
 }
 
 /// Commit a sign-in challenge transaction.
@@ -2490,6 +2545,80 @@ mod tests {
             0,
             "no session outlives the revocation"
         );
+    }
+
+    /// Provider teardown locks the provider row and then deletes its pending
+    /// challenges. Completing a challenge locks that provider before the
+    /// challenge row, so the two queue behind each other instead of each
+    /// holding the lock the other needs: the teardown commits and the code
+    /// arriving meanwhile finds its challenge gone.
+    #[tokio::test]
+    async fn completing_a_challenge_during_provider_teardown_waits_for_it() {
+        let Some((db, auth)) = setup_test_env_with_mfa_setting(false).await else {
+            return;
+        };
+        let oidc = crate::oidc_service::OidcService::new(
+            db.db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "mfa-oidc-test",
+            )),
+            Arc::new(crate::UserService::new(
+                db.db.clone(),
+                crate::mfa_guard::test_support::encryption(),
+            )),
+        );
+        let provider = oidc
+            .upsert_managed_cloud_provider(crate::oidc_service::ManagedCloudOidcConfig {
+                issuer: "https://cloud.example.com".into(),
+                client_id: "client".into(),
+                client_secret: "test-secret".into(),
+            })
+            .await
+            .expect("provider is provisioned");
+        let user =
+            create_test_user_with_mfa(&db.db, "mfa-teardown@example.com", "Password123!", true)
+                .await;
+        let secret = user.mfa_secret.clone().unwrap();
+        let origin = format!("oidc:{}", provider.id);
+        let pending = auth.create_mfa_session(user.id, &origin).await.unwrap();
+        let code = current_totp_code(&secret);
+
+        // The teardown's order: the provider row exclusively, then the
+        // provider's challenges.
+        let teardown = db.db.begin().await.unwrap();
+        temps_entities::oidc_providers::Entity::find_by_id(provider.id)
+            .lock_exclusive()
+            .one(&teardown)
+            .await
+            .unwrap();
+        let (completed, torn_down) =
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                tokio::join!(auth.complete_mfa_sign_in(&pending, &code), async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    sessions::Entity::delete_many()
+                        .filter(sessions::Column::MfaPendingOrigin.eq(origin.clone()))
+                        .exec(&teardown)
+                        .await?;
+                    let mut disabled: temps_entities::oidc_providers::ActiveModel =
+                        provider.clone().into();
+                    disabled.enabled = Set(false);
+                    disabled.update(&teardown).await?;
+                    teardown.commit().await
+                })
+            })
+            .await
+            .expect("neither side waits on the other forever");
+        torn_down.expect("the teardown commits; it is not chosen as a deadlock victim");
+        assert!(
+            matches!(completed, Err(MfaChallengeError::InvalidOrExpiredSession)),
+            "the code finds its challenge deleted: {completed:?}"
+        );
+        let sessions = sessions::Entity::find()
+            .filter(sessions::Column::UserId.eq(user.id))
+            .count(db.db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(sessions, 0, "no session or challenge survives the teardown");
     }
 
     #[tokio::test]
