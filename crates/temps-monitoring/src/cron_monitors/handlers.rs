@@ -530,6 +530,281 @@ mod tests {
             StatusCode::FORBIDDEN
         );
     }
+    /// #2489: a read-only key scoped to one project lists that project's
+    /// check-in monitors, and cannot read another project or change one.
+    #[tokio::test]
+    async fn project_key_reads_only_its_own_projects_cron_monitors() {
+        use sea_orm::Value;
+        use std::collections::BTreeMap;
+        let key = |project_id| {
+            let user = session(temps_authz::Role::Reader)
+                .user
+                .expect("a session has a user");
+            temps_authz::AuthContext::new_api_key(
+                user,
+                Some(temps_authz::Role::Reader),
+                None,
+                "tkp_synthetic".into(),
+                1,
+            )
+            .with_api_key_scope(Some(temps_authz::ApiKeyScope {
+                project_id,
+                environment_id: None,
+            }))
+        };
+        let send = |method: &'static str, uri: &'static str| async move {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![BTreeMap::from([(
+                        "id".to_string(),
+                        Value::Int(Some(1)),
+                    )])]])
+                    .append_query_results([vec![BTreeMap::from([(
+                        "n".to_string(),
+                        Value::BigInt(Some(0)),
+                    )])]])
+                    .append_query_results([Vec::<BTreeMap<String, Value>>::new()])
+                    .into_connection(),
+            );
+            let state = Arc::new(CronMonitorsState {
+                service: Arc::new(CronMonitorService::new(db.clone())),
+                alarms: Arc::new(crate::AlarmService::new(
+                    db,
+                    Arc::new(super::super::tests::Notifications),
+                    Arc::new(super::super::tests::Queue),
+                )),
+                audit: Arc::new(NoAudit),
+                project_access_checker: None,
+            });
+            let mut request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"enabled":false}"#))
+                .unwrap();
+            request.extensions_mut().insert(key(1));
+            let response = routes().with_state(state).oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+            (status, body)
+        };
+        let (status, body) = send("GET", "/projects/1/cron-monitors").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for (method, uri) in [
+            ("GET", "/projects/2/cron-monitors"),
+            ("GET", "/projects/2/cron-monitors/3/runs"),
+            ("PATCH", "/projects/1/cron-monitors/3"),
+            ("DELETE", "/projects/1/cron-monitors/3"),
+        ] {
+            let (status, body) = send(method, uri).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+            assert_eq!(
+                body["type"], "https://temps.sh/probs/api-key-scope-denied",
+                "{method} {uri}"
+            );
+        }
+    }
+    /// #2489: the scope checks only the project in the path, so a key reading
+    /// its own project's check-in monitors with a neighbour's monitor ID gets
+    /// nothing of the neighbour: its monitor is not listed, and neither it nor
+    /// its runs are found through the key's project.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn project_key_cannot_read_a_neighbours_cron_monitors_through_its_own_project() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
+                eprintln!("Skipping neighbour cron monitor test: {e}");
+                return;
+            }
+            Err(e) => panic!("neighbour cron monitor test database setup failed: {e}"),
+        };
+        let mut projects = Vec::new();
+        for _ in 0..2 {
+            let project = temps_entities::projects::ActiveModel {
+                name: Set("Synthetic monitors".into()),
+                slug: Set(uuid::Uuid::new_v4().to_string()),
+                repo_name: Set("synthetic".into()),
+                repo_owner: Set("synthetic".into()),
+                directory: Set("/synthetic".into()),
+                main_branch: Set("main".into()),
+                preset: Set(temps_entities::preset::Preset::NextJs),
+                created_at: Set(Utc::now()),
+                updated_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(db.connection())
+            .await
+            .expect("insert project");
+            projects.push(project.id);
+        }
+        let (project_id, other_project) = (projects[0], projects[1]);
+        let service = Arc::new(CronMonitorService::new(db.connection_arc()));
+        let mut monitor_of = std::collections::HashMap::new();
+        for (project, slug, id) in [
+            (project_id, "own-nightly", '1'),
+            (other_project, "neighbour-nightly", '2'),
+        ] {
+            let check_in = super::super::MonitorCheckIn {
+                id: id.to_string().repeat(32),
+                slug: slug.into(),
+                status: "ok".into(),
+                duration: None,
+                config: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "schedule": {"type": "crontab", "value": "0 3 * * *"},
+                    }))
+                    .expect("a monitor config"),
+                ),
+                release: None,
+                environment: None,
+                trace_id: None,
+                span_id: None,
+            };
+            service
+                .ingest_at(project, None, None, vec![check_in], Utc::now())
+                .await
+                .expect("check in");
+            let listed = service
+                .list_monitors(project, 1, 20)
+                .await
+                .expect("list monitors");
+            monitor_of.insert(project, listed.items[0].id);
+        }
+        let (own_monitor, other_monitor) = (monitor_of[&project_id], monitor_of[&other_project]);
+        let state = Arc::new(CronMonitorsState {
+            service,
+            alarms: Arc::new(crate::AlarmService::new(
+                db.connection_arc(),
+                Arc::new(super::super::tests::Notifications),
+                Arc::new(super::super::tests::Queue),
+            )),
+            audit: Arc::new(NoAudit),
+            project_access_checker: None,
+        });
+        let user = session(temps_authz::Role::Reader)
+            .user
+            .expect("a session has a user");
+        let key = temps_authz::AuthContext::new_api_key(
+            user,
+            Some(temps_authz::Role::Reader),
+            None,
+            "tkp_synthetic".into(),
+            1,
+        )
+        .with_api_key_scope(Some(temps_authz::ApiKeyScope {
+            project_id,
+            environment_id: None,
+        }));
+        let send = |uri: String| {
+            let router = routes().with_state(state.clone());
+            let key = key.clone();
+            async move {
+                let mut request = Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .body(Body::empty())
+                    .expect("request");
+                request.extensions_mut().insert(key);
+                let response = router.oneshot(request).await.expect("router answers");
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("body");
+                let body: serde_json::Value =
+                    serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                (status, body)
+            }
+        };
+
+        // The key's own monitor and its run are readable, so the refusals
+        // below are about the neighbour, not a broken route.
+        let (status, body) = send(format!("/projects/{project_id}/cron-monitors")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let listed: Vec<i64> = body["items"]
+            .as_array()
+            .expect("a list of monitors")
+            .iter()
+            .filter_map(|monitor| monitor["id"].as_i64())
+            .collect();
+        assert_eq!(listed, vec![i64::from(own_monitor)], "{body}");
+        assert_eq!(body["total"], 1, "{body}");
+        let (status, body) = send(format!(
+            "/projects/{project_id}/cron-monitors/{own_monitor}"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["id"], own_monitor, "{body}");
+        assert_eq!(body["project_id"], project_id, "{body}");
+        let (status, body) = send(format!(
+            "/projects/{project_id}/cron-monitors/{own_monitor}/runs"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 1, "{body}");
+
+        for uri in [
+            format!("/projects/{project_id}/cron-monitors/{other_monitor}"),
+            format!("/projects/{project_id}/cron-monitors/{other_monitor}/runs"),
+        ] {
+            let (status, body) = send(uri.clone()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        }
+    }
+    /// #2435: the list serves and echoes the clamped page size (the service
+    /// itself rejects a size outside 1-100, so the handler must clamp first).
+    #[tokio::test]
+    async fn the_list_serves_and_echoes_the_clamped_page_size() {
+        use axum::response::IntoResponse;
+        use sea_orm::Value;
+        use std::collections::BTreeMap;
+        for (requested, served) in [(0u64, 1u64), (101, 100)] {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![BTreeMap::from([(
+                        "id".to_string(),
+                        Value::Int(Some(1)),
+                    )])]])
+                    .append_query_results([vec![BTreeMap::from([(
+                        "n".to_string(),
+                        Value::BigInt(Some(0)),
+                    )])]])
+                    .append_query_results([Vec::<BTreeMap<String, Value>>::new()])
+                    .into_connection(),
+            );
+            let state = Arc::new(CronMonitorsState {
+                service: Arc::new(CronMonitorService::new(db.clone())),
+                alarms: Arc::new(crate::AlarmService::new(
+                    db,
+                    Arc::new(super::super::tests::Notifications),
+                    Arc::new(super::super::tests::Queue),
+                )),
+                audit: Arc::new(NoAudit),
+                project_access_checker: None,
+            });
+            let response = list(
+                RequireAuth(session(temps_authz::Role::Admin)),
+                State(state),
+                Path(1),
+                Query(CronMonitorQuery {
+                    page: None,
+                    page_size: Some(requested),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK, "requested {requested}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["page_size"], served, "requested {requested}");
+        }
+    }
     /// Accepts, refuses or never answers the recovery it is given.
     enum Recovery {
         Fails,
@@ -700,55 +975,5 @@ mod tests {
             operation.await.expect("audited in time").as_deref(),
             Some("CRON_MONITOR_DELETED")
         );
-    }
-    /// #2435: the list serves and echoes the clamped page size (the service
-    /// itself rejects a size outside 1-100, so the handler must clamp first).
-    #[tokio::test]
-    async fn the_list_serves_and_echoes_the_clamped_page_size() {
-        use axum::response::IntoResponse;
-        use sea_orm::Value;
-        use std::collections::BTreeMap;
-        for (requested, served) in [(0u64, 1u64), (101, 100)] {
-            let db = Arc::new(
-                MockDatabase::new(DatabaseBackend::Postgres)
-                    .append_query_results([vec![BTreeMap::from([(
-                        "id".to_string(),
-                        Value::Int(Some(1)),
-                    )])]])
-                    .append_query_results([vec![BTreeMap::from([(
-                        "n".to_string(),
-                        Value::BigInt(Some(0)),
-                    )])]])
-                    .append_query_results([Vec::<BTreeMap<String, Value>>::new()])
-                    .into_connection(),
-            );
-            let state = Arc::new(CronMonitorsState {
-                service: Arc::new(CronMonitorService::new(db.clone())),
-                alarms: Arc::new(crate::AlarmService::new(
-                    db,
-                    Arc::new(super::super::tests::Notifications),
-                    Arc::new(super::super::tests::Queue),
-                )),
-                audit: Arc::new(NoAudit),
-                project_access_checker: None,
-            });
-            let response = list(
-                RequireAuth(session(temps_authz::Role::Admin)),
-                State(state),
-                Path(1),
-                Query(CronMonitorQuery {
-                    page: None,
-                    page_size: Some(requested),
-                }),
-            )
-            .await
-            .into_response();
-            assert_eq!(response.status(), StatusCode::OK, "requested {requested}");
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(json["page_size"], served, "requested {requested}");
-        }
     }
 }

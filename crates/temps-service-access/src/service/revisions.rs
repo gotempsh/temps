@@ -296,7 +296,7 @@ INSERT INTO access_bundles(id,vault_id,name,service_ids,ttl_seconds,version)
             id: format!("grant_revisions_{version}"),
             project_id: Some(9961),
             service_id: "svc_revisions".into(),
-            sandbox_id: 9961,
+            sandbox_id: Some(9961),
             service_version: version,
             policy_snapshot: serde_json::json!({ "v": version }),
             created_by: None,

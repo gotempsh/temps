@@ -149,7 +149,7 @@ impl ServiceAccessService {
         {
             if existing.project_id != project_id
                 || existing.vault_id != vault_id
-                || existing.sandbox_id != sandbox.id
+                || existing.sandbox_id != Some(sandbox.id)
                 || existing.created_by != Some(user_id)
                 || existing.consent != consent
             {
@@ -266,7 +266,8 @@ impl ServiceAccessService {
             bundle_version: Set(bundle.version),
             consumer_kind: Set("sandbox".into()),
             consumer_id: Set(sandbox.public_id),
-            sandbox_id: Set(sandbox.id),
+            sandbox_id: Set(Some(sandbox.id)),
+            agent_token_hash: Set(None),
             created_by: Set(Some(user_id)),
             consent: Set(consent),
             grant_ids: Set(grant_ids),
@@ -447,7 +448,11 @@ impl ServiceAccessService {
                 grant_response(grant, policy, &service, &row.consumer_id, now)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        self.observe_grants(row.project_id, row.sandbox_id, &mut grants)
+        // Visible sessions join their sandbox, so this is a sandbox session.
+        let sandbox_id = row
+            .sandbox_id
+            .ok_or_else(|| not_found("session", id.into(), project_id))?;
+        self.observe_grants(row.project_id, sandbox_id, &mut grants)
             .await?;
         let names =
             Self::approved_bundle_names(self.db.as_ref(), std::slice::from_ref(&row), project_id)

@@ -448,7 +448,7 @@ impl ServiceAccessService {
             id: Set(format!("grant_{}", uuid::Uuid::new_v4().simple())),
             project_id: Set(Some(project_id)),
             service_id: Set(service.id.clone()),
-            sandbox_id: Set(sandbox.id),
+            sandbox_id: Set(Some(sandbox.id)),
             service_version: Set(service.version),
             policy_snapshot: Set(service.policy.clone()),
             created_by: Set(Some(user_id)),
