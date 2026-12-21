@@ -21,6 +21,7 @@ sea-orm = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 
@@ -28,7 +29,9 @@ uuid = { workspace = true }
 async-trait = { workspace = true }
 maplit = { workspace = true }
 temps-test-utils = { path = "../temps-test-utils" }
-tokio = { workspace = true }
+# `test-util` gives the paused clock used to exercise a notification that hangs
+# without waiting for its timeout.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

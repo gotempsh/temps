@@ -122,8 +122,11 @@ impl CronMonitorService {
         project: i32,
         environment: Option<i32>,
     ) -> Result<(), CronMonitorError> {
-        if db.query_one(sql("SELECT id FROM projects WHERE id=$1 AND NOT is_deleted AND deleted_at IS NULL AND ($2::int IS NULL OR EXISTS(SELECT 1 FROM environments WHERE id=$2 AND project_id=$1 AND deleted_at IS NULL))",vec![project.into(),environment.into()])).await?.is_none() {
-            return Err(CronMonitorError::ScopeNotFound {project_id:project, environment_id:environment});
+        if !Self::scope_is_live(db, project, environment).await? {
+            return Err(CronMonitorError::ScopeNotFound {
+                project_id: project,
+                environment_id: environment,
+            });
         }
         Ok(())
     }
@@ -330,6 +333,10 @@ impl CronMonitorService {
         // resolve its open alarm while the job still fails. Its open alarm is
         // queued instead, and `sync_alarms` raises it as it does for an SDK
         // check-in that changes the severity.
+        //
+        // An edit only ever changes an alarm that is open: without one there
+        // is nothing to queue, and queueing a failing monitor would raise
+        // again a failure an operator has resolved.
         let health_config_changed = changed_config
             && without_severity(stored.as_ref(), id)? != without_severity(config.as_ref(), id)?;
         let severity_changed = changed_config
@@ -346,7 +353,7 @@ impl CronMonitorService {
         };
         let json = serde_json::to_value(&config)
             .map_err(|_| CronMonitorError::Invalid { reason: "configuration could not be encoded".into() })?;
-        tx.execute(sql("UPDATE cron_monitors SET enabled=$2,config=$3,managed_config=managed_config OR $4,next_expected_at=$5,status=CASE WHEN $6 THEN 'unknown' ELSE status END,consecutive_failures=CASE WHEN $6 THEN 0 ELSE consecutive_failures END,consecutive_successes=CASE WHEN $6 THEN 0 ELSE consecutive_successes END,alarm_pending=alarm_pending OR $6 OR NOT $2 OR ($7 AND status='failing') WHERE id=$1",vec![id.into(),enabled.into(),json.into(),changed_config.into(),next.into(),reset.into(),severity_changed.into()])).await?;
+        tx.execute(sql(&format!("UPDATE cron_monitors SET enabled=$2,config=$3,managed_config=managed_config OR $4,next_expected_at=$5,status=CASE WHEN $6 THEN 'unknown' ELSE status END,consecutive_failures=CASE WHEN $6 THEN 0 ELSE consecutive_failures END,consecutive_successes=CASE WHEN $6 THEN 0 ELSE consecutive_successes END,alarm_pending=alarm_pending OR (($6 OR $7 OR NOT $2) AND {LINKED_ALARM_OPEN}) WHERE id=$1"),vec![id.into(),enabled.into(),json.into(),changed_config.into(),next.into(),reset.into(),severity_changed.into()])).await?;
         if reset {
             if let Some(config) = &config {
                 tx.execute(sql("UPDATE cron_monitor_runs SET deadline_at=CASE WHEN $3 THEN $4 ELSE started_at END + $2::int * INTERVAL '1 minute' WHERE monitor_id=$1 AND status='in_progress'",vec![id.into(),(config.max_runtime as i32).into(),(!old_enabled && enabled).into(),now.into()])).await?;
@@ -361,34 +368,34 @@ impl CronMonitorService {
 
         }.await.map_err(|error: CronMonitorError| error.with_context("update_monitor", Some(project), Some(id)))
     }
+    /// Delete a monitor and close its alarm, in one transaction. Returns the
+    /// recovery the caller sends with [`CronMonitorService::deliver`].
     pub async fn delete_monitor(
         &self,
         project: i32,
         id: i32,
         alarms: &crate::AlarmService,
-    ) -> Result<(), CronMonitorError> {
-        // Its recovery is sent once the locks are released, and also when the
-        // deletion fails after closing the alarm.
-        let mut closed = None;
-        let deleted = async {
+    ) -> Result<Option<AlarmNotice>, CronMonitorError> {
+        async {
             let tx = self.management_lock(project).await?;
             let monitor = Self::locked_monitor(&tx, project, id).await?;
-            if let Some(alarm) = monitor.alarm_id {
-                closed = alarms.close_alarm(alarm, Some(project)).await?;
-            }
+            let closed = match monitor.alarm_id {
+                Some(alarm) => alarms.close_alarm_in(&tx, alarm, Some(project)).await?,
+                None => None,
+            };
             tx.execute(sql(
                 "DELETE FROM cron_monitors WHERE id=$1",
                 vec![id.into()],
             ))
             .await?;
             tx.commit().await?;
-            Ok(())
+            Ok(match closed {
+                Some(alarm) => Some(Self::publish_closed(alarms, alarm).await),
+                None => None,
+            })
         }
-        .await;
-        if let Some(alarm) = &closed {
-            alarms.notify_alarm_closed(alarm).await;
-        }
-        deleted.map_err(|error: CronMonitorError| {
+        .await
+        .map_err(|error: CronMonitorError| {
             error.with_context("delete_monitor", Some(project), Some(id))
         })
     }
@@ -398,6 +405,74 @@ impl CronMonitorService {
 mod tests {
     use super::*;
     use sea_orm::{ActiveModelTrait, Set};
+    /// An edit queues its monitor only for an alarm that is still open, so it
+    /// cannot raise again a failure an operator resolved. (Its effect on a
+    /// real database: `an_edit_does_not_reopen_an_alarm_resolved_by_hand`.)
+    #[tokio::test]
+    async fn an_edit_queues_a_monitor_only_for_its_open_alarm() {
+        let now = Utc::now();
+        let monitor: std::collections::BTreeMap<&str, sea_orm::Value> = [
+            ("id", 4.into()),
+            ("project_id", 9.into()),
+            ("environment_id", None::<i32>.into()),
+            ("slug", "synthetic-job".into()),
+            (
+                "config",
+                serde_json::json!({
+                    "schedule": {"type": "interval", "value": 5, "unit": "minute"},
+                    "severity": "critical",
+                })
+                .into(),
+            ),
+            ("status", "failing".into()),
+            ("consecutive_failures", 1.into()),
+            ("consecutive_successes", 0.into()),
+            ("next_expected_at", now.into()),
+            ("next_check_at", now.into()),
+            ("last_check_in_at", None::<DateTime<Utc>>.into()),
+            ("enabled", true.into()),
+            ("managed_config", true.into()),
+            ("alarm_id", 7.into()),
+        ]
+        .into();
+        for edit in [
+            serde_json::json!({"config": {"severity": "info"}}),
+            serde_json::json!({"config": {"failure_issue_threshold": 3}}),
+        ] {
+            let live = std::collections::BTreeMap::from([("live", 1.into())]);
+            let done = sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            };
+            let db = Arc::new(
+                sea_orm::MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([[live], [monitor.clone()], [monitor.clone()]])
+                    .append_exec_results(vec![done; 5])
+                    .into_connection(),
+            );
+            CronMonitorService::new(db.clone())
+                .update_monitor(9, 4, serde_json::from_value(edit).unwrap())
+                .await
+                .unwrap();
+            let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
+            let update = log
+                .iter()
+                .flat_map(|transaction| transaction.statements())
+                .find(|statement| {
+                    statement
+                        .sql
+                        .starts_with("UPDATE cron_monitors SET enabled")
+                })
+                .unwrap();
+            assert!(
+                update.sql.contains(&format!(
+                    "alarm_pending=alarm_pending OR (($6 OR $7 OR NOT $2) AND {LINKED_ALARM_OPEN})"
+                )),
+                "{}",
+                update.sql
+            );
+        }
+    }
     #[tokio::test]
     async fn management_owns_configuration_pauses_and_detects_never_started_jobs() {
         let db = match temps_test_utils::TestDatabase::with_migrations().await {
@@ -493,7 +568,7 @@ mod tests {
             Arc::new(super::super::tests::Notifications),
             Arc::new(super::super::tests::Queue),
         );
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         assert!(service
             .get_monitor(project.id, monitor.id)
             .await
@@ -513,7 +588,7 @@ mod tests {
             .unwrap();
         assert_eq!(paused.status, "paused");
         assert!(paused.next_expected_at.is_none());
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         assert!(service
             .get_monitor(project.id, monitor.id)
             .await

@@ -12,6 +12,7 @@ use temps_core::{
     problemdetails::{self, Problem},
     AuditContext, AuditOperation, RequestMetadata,
 };
+use tracing::Instrument;
 use utoipa::{IntoParams, OpenApi};
 
 pub struct CronMonitorsState {
@@ -216,19 +217,39 @@ pub async fn delete(
     permission_guard!(auth, EnvironmentsWrite);
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
-    state
-        .service
-        .delete_monitor(project_id, monitor_id, &state.alarms)
-        .await?;
-    audit(
-        &state,
-        auth.user_id(),
-        metadata,
-        project_id,
-        monitor_id,
-        "CRON_MONITOR_DELETED",
-    )
-    .await;
+    // In a task of its own: a client that disconnects drops this handler, and
+    // a committed deletion must still be audited. The recovery comes last and
+    // is not waited for, since providers can be slow.
+    let user_id = auth.user_id();
+    let deletion = tokio::spawn(
+        async move {
+            let recovery = state
+                .service
+                .delete_monitor(project_id, monitor_id, &state.alarms)
+                .await?;
+            audit(
+                &state,
+                user_id,
+                metadata,
+                project_id,
+                monitor_id,
+                "CRON_MONITOR_DELETED",
+            )
+            .await;
+            if let Some(notice) = recovery {
+                tokio::spawn(async move { state.service.deliver(&state.alarms, notice).await });
+            }
+            Ok::<(), CronMonitorError>(())
+        }
+        .in_current_span(),
+    );
+    deletion.await.map_err(|error| {
+        tracing::error!(project_id, monitor_id, %error, "Cron monitor deletion task failed");
+        temps_core::error_builder::internal_server_error()
+            .title("Cron monitor operation failed")
+            .detail(format!("Deleting cron monitor {monitor_id} of project {project_id} did not finish; check the server logs for details"))
+            .build()
+    })??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -507,6 +528,177 @@ mod tests {
         assert_eq!(
             call(Some(auth), "GET", "/projects/1/cron-monitors").await,
             StatusCode::FORBIDDEN
+        );
+    }
+    /// Accepts, refuses or never answers the recovery it is given.
+    enum Recovery {
+        Fails,
+        Hangs,
+    }
+    #[async_trait::async_trait]
+    impl temps_core::notifications::NotificationService for Recovery {
+        async fn send_notification(
+            &self,
+            _: temps_core::notifications::NotificationData,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            match self {
+                Self::Fails => Err(temps_core::notifications::NotificationError::SendError(
+                    "synthetic refusal".into(),
+                )),
+                Self::Hangs => std::future::pending().await,
+            }
+        }
+        async fn send_email(
+            &self,
+            _: temps_core::notifications::EmailMessage,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+        async fn is_configured(
+            &self,
+        ) -> Result<bool, temps_core::notifications::NotificationError> {
+            Ok(true)
+        }
+    }
+    /// Sends the operations it is given on, after yielding as a write to a
+    /// database does.
+    struct Audited(tokio::sync::mpsc::Sender<String>);
+    #[async_trait::async_trait]
+    impl temps_core::AuditLogger for Audited {
+        async fn create_audit_log(
+            &self,
+            operation: &dyn AuditOperation,
+        ) -> temps_core::AuditResult<()> {
+            tokio::task::yield_now().await;
+            self.0.try_send(operation.operation_type()).unwrap();
+            Ok(())
+        }
+    }
+    /// A monitor whose open alarm announced its failure, ready to delete.
+    fn deletable(
+        recovery: Recovery,
+    ) -> (Arc<CronMonitorsState>, tokio::sync::mpsc::Receiver<String>) {
+        use sea_orm::Value;
+        use std::collections::BTreeMap;
+        type Row = BTreeMap<&'static str, Value>;
+        let now = Utc::now();
+        let monitor: Row = [
+            ("id", 2.into()),
+            ("project_id", 1.into()),
+            ("environment_id", None::<i32>.into()),
+            ("slug", "synthetic-job".into()),
+            ("config", serde_json::Value::Null.into()),
+            ("status", "failing".into()),
+            ("consecutive_failures", 1.into()),
+            ("consecutive_successes", 0.into()),
+            ("next_expected_at", now.into()),
+            ("next_check_at", now.into()),
+            ("last_check_in_at", None::<DateTime<Utc>>.into()),
+            ("enabled", true.into()),
+            ("managed_config", false.into()),
+            ("alarm_id", 7.into()),
+        ]
+        .into();
+        let alarm = temps_entities::alarms::Model {
+            id: 7,
+            project_id: Some(1),
+            environment_id: None,
+            deployment_id: None,
+            container_id: None,
+            service_id: None,
+            alarm_type: "cron_job_failed".into(),
+            severity: "warning".into(),
+            status: "firing".into(),
+            title: "Synthetic".into(),
+            message: None,
+            metadata: Some(serde_json::json!({
+                crate::ANNOUNCED_DESTINATIONS: ["severity:warning"]
+            })),
+            fired_at: now,
+            acknowledged_at: None,
+            acknowledged_by: None,
+            resolved_at: None,
+            silenced_until: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let done = sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![Row::from([("live", 1.into())])], vec![monitor]])
+                .append_query_results([[alarm.clone()], [alarm]])
+                .append_query_results([Vec::<Row>::new()])
+                .append_exec_results(vec![done; 2])
+                .into_connection(),
+        );
+        let (audited, operations) = tokio::sync::mpsc::channel(4);
+        let state = Arc::new(CronMonitorsState {
+            service: Arc::new(CronMonitorService::new(db.clone())),
+            alarms: Arc::new(crate::AlarmService::new(
+                db,
+                Arc::new(recovery),
+                Arc::new(super::super::tests::Queue),
+            )),
+            audit: Arc::new(Audited(audited)),
+            project_access_checker: None,
+        });
+        (state, operations)
+    }
+    fn delete_request(
+        state: Arc<CronMonitorsState>,
+    ) -> impl std::future::Future<Output = Result<StatusCode, Problem>> {
+        delete(
+            RequireAuth(session(temps_authz::Role::Admin)),
+            State(state),
+            Path((1, 2)),
+            Extension(RequestMetadata {
+                ip_address: "127.0.0.1".into(),
+                user_agent: "test".into(),
+                headers: Default::default(),
+                visitor_id_cookie: None,
+                session_id_cookie: None,
+                base_url: "http://localhost".into(),
+                scheme: "http".into(),
+                host: "localhost".into(),
+                is_secure: false,
+            }),
+        )
+    }
+    /// A deletion is audited and answered whatever becomes of the recovery
+    /// notification of the alarm it closes.
+    #[tokio::test(start_paused = true)]
+    async fn a_deletion_is_audited_when_its_recovery_hangs_or_fails() {
+        for recovery in [Recovery::Hangs, Recovery::Fails] {
+            let (state, mut audited) = deletable(recovery);
+            let status = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                delete_request(state.clone()),
+            )
+            .await
+            .expect("the response does not wait for the recovery");
+            assert!(matches!(status, Ok(StatusCode::NO_CONTENT)));
+            assert_eq!(
+                audited.try_recv().as_deref(),
+                Ok("CRON_MONITOR_DELETED"),
+                "audited before the response"
+            );
+        }
+    }
+    /// A client that disconnects drops the handler, but not the deletion it
+    /// started nor the audit of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_deletion_is_audited_when_its_client_disconnects() {
+        let (state, mut audited) = deletable(Recovery::Hangs);
+        let mut request = Box::pin(delete_request(state));
+        assert!(futures::poll!(&mut request).is_pending());
+        drop(request);
+        let operation = tokio::time::timeout(std::time::Duration::from_secs(5), audited.recv());
+        assert_eq!(
+            operation.await.expect("audited in time").as_deref(),
+            Some("CRON_MONITOR_DELETED")
         );
     }
     /// #2435: the list serves and echoes the clamped page size (the service

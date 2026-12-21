@@ -3,8 +3,10 @@
 
 //! Native external cron monitoring. Wire adapters submit check-ins; this service
 //! owns schedules, run state and deadlines independently of any SDK protocol.
+mod alarm_sync;
 pub mod handlers;
 mod management;
+pub use alarm_sync::AlarmNotice;
 pub use management::*;
 
 use chrono::{DateTime, Datelike, Duration, Utc};
@@ -550,6 +552,14 @@ fn sql(text: &str, values: Vec<sea_orm::Value>) -> Statement {
     Statement::from_sql_and_values(DatabaseBackend::Postgres, text, values)
 }
 
+/// SQL condition that a monitor's project, and its environment when it has
+/// one, are not deleted, given the expressions of their IDs.
+fn live_scope(project: &str, environment: &str) -> String {
+    format!("EXISTS(SELECT 1 FROM projects WHERE id={project} AND NOT is_deleted AND deleted_at IS NULL) AND ({environment} IS NULL OR EXISTS(SELECT 1 FROM environments WHERE id={environment} AND project_id={project} AND deleted_at IS NULL))")
+}
+/// SQL condition that the alarm a monitor links to is open.
+const LINKED_ALARM_OPEN: &str = "EXISTS(SELECT 1 FROM alarms a WHERE a.id=cron_monitors.alarm_id AND a.status IN ('firing','acknowledged'))";
+
 #[derive(Debug, Default)]
 pub struct CheckInIngestResult {
     pub accepted: u64,
@@ -562,6 +572,20 @@ pub struct CronMonitorService {
 impl CronMonitorService {
     pub fn new(db: Arc<DatabaseConnection>) -> Self {
         Self { db }
+    }
+    /// Whether `project`, and `environment` when there is one, are not deleted.
+    async fn scope_is_live<C: ConnectionTrait>(
+        db: &C,
+        project: i32,
+        environment: Option<i32>,
+    ) -> Result<bool, DbErr> {
+        Ok(db
+            .query_one(sql(
+                &format!("SELECT 1 AS live WHERE {}", live_scope("$1", "$2::int")),
+                vec![project.into(), environment.into()],
+            ))
+            .await?
+            .is_some())
     }
     /// At most 100 check-ins in one transaction, 100 monitors per project and
     /// 10000 retained runs per monitor. Replays of a terminal ID are no-ops.
@@ -788,13 +812,15 @@ impl CronMonitorService {
     ) -> Result<(), CronMonitorError> {
         // A failing monitor's open alarm carries the configured severity, and
         // only a pending row is synchronized: queue it when the severity
-        // changes, even on a start check-in that records no result.
+        // changes, even on a start check-in that records no result. Without
+        // an open alarm there is nothing to change, and queueing it would
+        // raise again a failure an operator has resolved.
         let severity_changed = MonitorSeverity::configured(&monitor.config) != config.severity;
         monitor.config = serde_json::to_value(config).map_err(|_| CronMonitorError::Invalid {
             reason: "configuration".into(),
         })?;
         monitor.next_expected_at = config.next_after(now)?;
-        tx.execute(sql("UPDATE cron_monitors SET config=$2,next_expected_at=$3,alarm_pending=alarm_pending OR status='unconfigured' OR ($6 AND status='failing'),status=CASE WHEN status='unconfigured' THEN CASE WHEN consecutive_failures >= $4 THEN 'failing' WHEN consecutive_successes >= $5 THEN 'ok' ELSE 'unknown' END ELSE status END WHERE id=$1",vec![monitor.id.into(),monitor.config.clone().into(),monitor.next_expected_at.into(),(config.failure_issue_threshold as i32).into(),(config.recovery_threshold as i32).into(),severity_changed.into()])).await?;
+        tx.execute(sql(&format!("UPDATE cron_monitors SET config=$2,next_expected_at=$3,alarm_pending=alarm_pending OR status='unconfigured' OR ($6 AND {LINKED_ALARM_OPEN}),status=CASE WHEN status='unconfigured' THEN CASE WHEN consecutive_failures >= $4 THEN 'failing' WHEN consecutive_successes >= $5 THEN 'ok' ELSE 'unknown' END ELSE status END WHERE id=$1"),vec![monitor.id.into(),monitor.config.clone().into(),monitor.next_expected_at.into(),(config.failure_issue_threshold as i32).into(),(config.recovery_threshold as i32).into(),severity_changed.into()])).await?;
         Ok(())
     }
     async fn initialize_deadlines(
@@ -929,8 +955,7 @@ impl CronMonitorService {
         let tx = self.db.begin().await?;
         let due=CronMonitor::find_by_statement(sql("SELECT * FROM cron_monitors WHERE enabled AND next_check_at <= $1 ORDER BY next_check_at LIMIT 100 FOR UPDATE SKIP LOCKED",vec![now.into()])).all(&tx).await?;
         for monitor in &due {
-            let live=tx.query_one(sql("SELECT id FROM projects WHERE id=$1 AND is_deleted=FALSE AND deleted_at IS NULL AND ($2::int IS NULL OR EXISTS(SELECT 1 FROM environments WHERE id=$2 AND project_id=$1 AND deleted_at IS NULL))",vec![monitor.project_id.into(),monitor.environment_id.into()])).await?;
-            if live.is_none() {
+            if !Self::scope_is_live(&tx, monitor.project_id, monitor.environment_id).await? {
                 // Park deleted scopes out of the due index. A future valid
                 // check-in after restoration reschedules the monitor normally.
                 tx.execute(sql("UPDATE cron_monitors SET next_check_at='9999-12-31 00:00:00+00',alarm_pending=false WHERE id=$1",vec![monitor.id.into()])).await?;
@@ -999,181 +1024,20 @@ impl CronMonitorService {
         limit: u64,
         offset: u64,
     ) -> Result<Vec<CronMonitorRun>, CronMonitorError> {
-        async {
-        Ok(CronMonitorRun::find_by_statement(sql("SELECT r.* FROM cron_monitor_runs r JOIN cron_monitors m ON m.id=r.monitor_id WHERE m.project_id=$1 AND m.id=$2 ORDER BY r.id DESC LIMIT $3 OFFSET $4",vec![project.into(),monitor.into(),(limit.clamp(1,100) as i64).into(),(offset.min(i64::MAX as u64) as i64).into()])).all(self.db.as_ref()).await?)
-
-        }.await.map_err(|error: CronMonitorError| error.with_context("runs", Some(project), Some(monitor)))
+        Self::runs_in(self.db.as_ref(), project, monitor, limit, offset)
+            .await
+            .map_err(|error| {
+                CronMonitorError::from(error).with_context("runs", Some(project), Some(monitor))
+            })
     }
-    /// Durable pending flags retry alarm publication after process/storage failures.
-    /// Native alarms expose failures in the existing console and notification routes.
-    ///
-    /// Alarm state is committed first; notifications are sent after, with no
-    /// transaction open. Whatever a failure or a restart leaves unsent is
-    /// still recorded as owed (a pending monitor for a recovery, the alarm's
-    /// [`crate::ANNOUNCEMENT_DUE`] for a page), so the next sweep sends it.
-    pub async fn sync_alarms(&self, alarms: &crate::AlarmService) -> Result<(), CronMonitorError> {
-        async {
-            let settled = self.settle_alarms(alarms).await;
-            let mut result = Ok(());
-            for (monitor_id, project_id, alarm_id) in settled.as_deref().unwrap_or_default() {
-                // Recovers at every destination that accepted its failure.
-                if let Err(source) = alarms.resolve_alarm(*alarm_id, Some(*project_id)).await {
-                    let error = CronMonitorError::from(source).with_context("resolve cron failure alarm", Some(*project_id), Some(*monitor_id));
-                    tracing::error!(%error, alarm_id, monitor_id, "Cron failure alarm not resolved; the next sweep retries it");
-                    result = Err(error);
-                }
-            }
-            self.announce_owed(alarms).await?;
-            settled?;
-            result
-        }.await.map_err(|error: CronMonitorError| error.with_context("sync_alarms", None, None))
-    }
-    /// Bring the alarms of pending monitors in line with their status:
-    /// failing ones have an open alarm at their severity, owing its
-    /// notification when new or raised. Returns the open alarms of recovered
-    /// ones as (monitor, project, alarm); those monitors stay pending until a
-    /// sweep finds the alarm closed.
-    async fn settle_alarms(
-        &self,
-        alarms: &crate::AlarmService,
-    ) -> Result<Vec<(i32, i32, i32)>, CronMonitorError> {
-        let tx = self.db.begin().await?;
-        let mut recovered_alarms = Vec::new();
-        let pending=tx.query_all(sql("SELECT m.*,a.id AS active_alarm_id,a.severity AS active_alarm_severity FROM cron_monitors m LEFT JOIN alarms a ON a.id=m.alarm_id AND a.project_id=m.project_id AND a.alarm_type='cron_job_failed' AND a.status IN ('firing','acknowledged') AND a.metadata->>'cron_monitor_id'=m.id::text WHERE m.alarm_pending ORDER BY m.id LIMIT 100 FOR UPDATE OF m SKIP LOCKED",vec![])).await?;
-        for row in pending {
-            let monitor = CronMonitor::from_query_result(&row, "")?;
-            let project_id = monitor.project_id;
-            let monitor_id = monitor.id;
-            async {
-            // The bounded batch joins active alarms. A manually resolved
-            // historical link cannot suppress the next failing run.
-            let mut alarm_id: Option<i32> = row.try_get("", "active_alarm_id")?;
-            let mut active_severity: Option<String> = row.try_get("", "active_alarm_severity")?;
-            if monitor.enabled && monitor.status == "failing" {
-                let configured = MonitorSeverity::configured(&monitor.config);
-                let severity: crate::AlarmSeverity = configured.into();
-                if alarm_id.is_none() {
-                    // Recover the link if the process stopped after AlarmService
-                    // committed but before this transaction committed its pointer.
-                    let recovered=tx.query_one(sql("SELECT id,severity FROM alarms WHERE project_id=$1 AND alarm_type='cron_job_failed' AND status IN ('firing','acknowledged') AND metadata->>'cron_monitor_id'=$2 ORDER BY id DESC LIMIT 1",vec![monitor.project_id.into(),monitor.id.to_string().into()])).await?;
-                    if let Some(recovered) = recovered {
-                        alarm_id = Some(recovered.try_get("", "id")?);
-                        active_severity = Some(recovered.try_get("", "severity")?);
-                    }
-                }
-                if alarm_id.is_none() {
-                    let request = self.failure_alarm_request(&monitor, severity).await?;
-                    alarm_id=alarms.fire_alarm_unannounced(request).await.map_err(|source| CronMonitorError::from(source).with_context("raise cron failure alarm", Some(monitor.project_id), Some(monitor.id)))?;
-                } else if let (Some(id), Some(active)) = (alarm_id, active_severity.as_deref()) {
-                    // An SDK check-in rewrites an unmanaged monitor's config
-                    // without resetting it, so its open alarm outlives a
-                    // severity change. A raised severity is carried onto the
-                    // open alarm and announced, since routes that match only
-                    // the new severity never heard of this failure. A lowered
-                    // one waits for the next alarm: the routes that heard of
-                    // this failure must still hear of its recovery.
-                    let raised = MonitorSeverity::of_alarm(active)
-                        .is_none_or(|previous| configured > previous);
-                    if raised && active != severity.as_str() {
-                        // Guarded by the severity read, so a concurrent change
-                        // is not announced twice. An alarm that predates the
-                        // announced list starts it with every destination of
-                        // its old severity. A silenced alarm takes the new
-                        // severity but owes no announcement at it: the
-                        // operator muted this failure, and routes that never
-                        // heard of it must not hear of its recovery either.
-                        let changed=tx.query_one(sql(&format!("UPDATE alarms SET severity=$3,metadata=jsonb_set(COALESCE(metadata,'{{}}'::jsonb)-'{due}','{{{key}}}',COALESCE(metadata->'{key}',jsonb_build_array('{prefix}'||severity)))||CASE WHEN silenced_until>now() THEN '{{}}'::jsonb ELSE jsonb_build_object('{due}','{{}}'::jsonb) END,updated_at=now() WHERE id=$1 AND project_id=$2 AND alarm_type='cron_job_failed' AND status IN ('firing','acknowledged') AND severity=$4 RETURNING COALESCE(silenced_until>now(),false) AS silenced",key=crate::ANNOUNCED_DESTINATIONS,due=crate::ANNOUNCEMENT_DUE,prefix=temps_core::notifications::SEVERITY_DESTINATION),vec![id.into(),monitor.project_id.into(),severity.as_str().into(),active.into()])).await?;
-                        if let Some(row) = changed {
-                            let silenced: bool = row.try_get("", "silenced")?;
-                            tracing::info!(alarm_id = id, project_id = monitor.project_id, monitor_id = monitor.id, severity = severity.as_str(), silenced, "Cron failure alarm raised; announced unless silenced");
-                        }
-                    }
-                }
-            } else if monitor.status == "ok" || monitor.status == "unknown" || !monitor.enabled {
-                if let Some(id) = alarm_id {
-                    recovered_alarms.push((monitor.id, monitor.project_id, id));
-                    return Ok(());
-                }
-            }
-            let retry = monitor.enabled && monitor.status == "failing" && alarm_id.is_none();
-            tx.execute(sql(
-                "UPDATE cron_monitors SET alarm_id=$2,alarm_pending=$3 WHERE id=$1",
-                vec![monitor.id.into(), alarm_id.into(), retry.into()],
-            ))
-            .await?;
-                Ok::<(), CronMonitorError>(())
-            }.await.map_err(|error| error.with_context("synchronize monitor alarm", Some(project_id), Some(monitor_id)))?;
-        }
-        tx.commit().await?;
-        Ok(recovered_alarms)
-    }
-    /// Send the failure notifications open alarms of failing monitors owe
-    /// and are due: never tried first, then the longest due, so ones nobody
-    /// accepts cannot starve the rest. At most 100 per sweep.
-    async fn announce_owed(&self, alarms: &crate::AlarmService) -> Result<(), CronMonitorError> {
-        let due = crate::ANNOUNCEMENT_DUE;
-        let owed=self.db.query_all(sql(&format!("SELECT m.*,a.id AS due_alarm_id,a.severity AS due_severity FROM cron_monitors m JOIN alarms a ON a.id=m.alarm_id AND a.project_id=m.project_id WHERE m.enabled AND m.status='failing' AND a.alarm_type='cron_job_failed' AND a.status IN ('firing','acknowledged') AND a.metadata->'{due}' IS NOT NULL AND COALESCE((a.metadata->'{due}'->>'retry_at')::timestamptz<=now(),true) ORDER BY (a.metadata->'{due}'->>'retry_at')::timestamptz NULLS FIRST,a.id LIMIT 100"),vec![])).await?;
-        for row in owed {
-            let monitor = CronMonitor::from_query_result(&row, "")?;
-            let alarm_id: i32 = row.try_get("", "due_alarm_id")?;
-            let severity: String = row.try_get("", "due_severity")?;
-            let severity = crate::AlarmSeverity::parse(&severity)
-                .unwrap_or_else(|| MonitorSeverity::configured(&monitor.config).into());
-            let announced = async {
-                let request = self.failure_alarm_request(&monitor, severity).await?;
-                alarms
-                    .announce_alarm(alarm_id, &request)
-                    .await
-                    .map_err(CronMonitorError::from)
-            }
-            .await;
-            // One alarm's failure must not hold back the others' pages.
-            if let Err(error) = announced {
-                let error = error.with_context(
-                    "announce cron failure alarm",
-                    Some(monitor.project_id),
-                    Some(monitor.id),
-                );
-                tracing::error!(%error, alarm_id, monitor_id = monitor.id, "Cron failure alarm not announced; the next sweep retries it");
-            }
-        }
-        Ok(())
-    }
-    /// The alarm a failing monitor raises, or announces when escalated.
-    async fn failure_alarm_request(
-        &self,
-        monitor: &CronMonitor,
-        severity: crate::AlarmSeverity,
-    ) -> Result<crate::FireAlarmRequest, CronMonitorError> {
-        let recent = self.runs(monitor.project_id, monitor.id, 1, 0).await?;
-        let metadata = serde_json::json!({"cron_monitor_id":monitor.id,"monitor_slug":monitor.slug,"config":monitor.config,"latest_run":recent.first(),"consecutive_failures":monitor.consecutive_failures});
-        Ok(crate::FireAlarmRequest {
-            project_id:Some(monitor.project_id),environment_id:monitor.environment_id,
-            deployment_id:None,container_id:None,service_id:None,
-            alarm_type:crate::AlarmType::CronJobFailed,severity,
-            // Notifications are throttled by title: the monitor ID keeps a
-            // slug shared by another project or environment from throttling
-            // this monitor's alarms.
-            title:format!("Cron monitor {} (#{}) is failing", monitor.slug, monitor.id),
-            message:format!("Latest run: {}. Consecutive failures: {}; consecutive successes: {}. Recovery requires {} successful runs.",recent.first().map(|run|run.status.as_str()).unwrap_or("unknown"),monitor.consecutive_failures,monitor.consecutive_successes,monitor.config["recovery_threshold"]),
-            metadata:Some(metadata),
-        })
-    }
-    pub fn start(self: &Arc<Self>, alarms: Arc<crate::AlarmService>) {
-        let service = self.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                interval.tick().await;
-                if let Err(error) = service.detect_due(Utc::now()).await {
-                    tracing::error!(error = %error, "Cron monitor deadline detection failed");
-                }
-                if let Err(error) = service.sync_alarms(&alarms).await {
-                    tracing::error!(error = %error, "Cron monitor alarm synchronization failed");
-                }
-            }
-        });
+    async fn runs_in<C: ConnectionTrait>(
+        db: &C,
+        project: i32,
+        monitor: i32,
+        limit: u64,
+        offset: u64,
+    ) -> Result<Vec<CronMonitorRun>, DbErr> {
+        CronMonitorRun::find_by_statement(sql("SELECT r.* FROM cron_monitor_runs r JOIN cron_monitors m ON m.id=r.monitor_id WHERE m.project_id=$1 AND m.id=$2 ORDER BY r.id DESC LIMIT $3 OFFSET $4",vec![project.into(),monitor.into(),(limit.clamp(1,100) as i64).into(),(offset.min(i64::MAX as u64) as i64).into()])).all(db).await
     }
 }
 
@@ -1387,7 +1251,7 @@ mod tests {
             )
             .await
             .unwrap();
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         let (fired, total) = alarms
             .list_alarms(Some(project.id), crate::AlarmFilters::default(), 1, 20)
             .await
@@ -1487,7 +1351,7 @@ mod tests {
             )
             .await
             .unwrap();
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         let (before, neighbour_before) = open_alarms().await;
         assert_eq!(before.severity, "warning");
         assert_eq!(neighbour_before.severity, "info");
@@ -1503,7 +1367,7 @@ mod tests {
             )
             .await
             .unwrap();
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         let (after, neighbour_after) = open_alarms().await;
         assert_eq!(after.id, before.id, "the open alarm is kept, not re-fired");
         assert_eq!(after.status, "firing");
@@ -1514,7 +1378,9 @@ mod tests {
         assert_eq!(neighbour_after.updated_at, neighbour_before.updated_at);
     }
     /// A project in a fresh database, or `None` when no container runtime is available.
-    async fn severity_project(name: &str) -> Option<(temps_test_utils::TestDatabase, i32)> {
+    pub(super) async fn severity_project(
+        name: &str,
+    ) -> Option<(temps_test_utils::TestDatabase, i32)> {
         let db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(db) => db,
             Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
@@ -1541,7 +1407,7 @@ mod tests {
         Some((db, project.id))
     }
     /// An SDK check-in configuring a five-minute interval at `severity`.
-    fn severity_check_in(
+    pub(super) fn severity_check_in(
         slug: &str,
         id: char,
         status: &str,
@@ -1565,7 +1431,7 @@ mod tests {
             span_id: None,
         }
     }
-    fn severity_epoch() -> DateTime<Utc> {
+    pub(super) fn severity_epoch() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-10-19T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc)
@@ -1592,7 +1458,7 @@ mod tests {
             )
             .await
             .unwrap();
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         // An on-time start records no result, so nothing else queues the sync.
         service
             .ingest_at(
@@ -1609,7 +1475,7 @@ mod tests {
             )
             .await
             .unwrap();
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         let (open, total) = alarms
             .list_alarms(Some(project), crate::AlarmFilters::default(), 1, 20)
             .await
@@ -1648,11 +1514,11 @@ mod tests {
             }
         };
         fail('a', None, 0).await;
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         assert_eq!(sent.severities(), vec![Some("warning".to_string())]);
 
         fail('b', Some("critical"), 5).await;
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         let notices = sent.all();
         assert_eq!(notices.len(), 2, "{notices:?}");
         assert_eq!(notices[1].severity.as_deref(), Some("critical"));
@@ -1662,7 +1528,7 @@ mod tests {
         // Lowering it waits for the next alarm: the critical route that was
         // paged must still hear of this failure's recovery.
         fail('c', Some("info"), 10).await;
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         assert_eq!(sent.all().len(), 2, "lowering the severity notifies no one");
         let (open, total) = alarms
             .list_alarms(Some(project), crate::AlarmFilters::default(), 1, 20)
@@ -1688,7 +1554,7 @@ mod tests {
             )
             .await
             .unwrap();
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         // One recovery, routed at both, rendered as an ordinary notice.
         let recoveries: Vec<_> = sent.all().into_iter().skip(2).collect();
         assert_eq!(recoveries.len(), 1, "{recoveries:?}");
@@ -1732,7 +1598,7 @@ mod tests {
             }
         };
         check_in('a', "error", "warning", 0).await;
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         assert_eq!(sent.severities(), vec![Some("warning".to_string())]);
         let (open, _) = alarms
             .list_alarms(Some(project), crate::AlarmFilters::default(), 1, 20)
@@ -1744,7 +1610,7 @@ mod tests {
             .unwrap();
 
         check_in('b', "error", "critical", 5).await;
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         assert_eq!(sent.all().len(), 1, "a silenced alarm pages no one");
         let (open, total) = alarms
             .list_alarms(Some(project), crate::AlarmFilters::default(), 1, 20)
@@ -1754,7 +1620,7 @@ mod tests {
         assert_eq!(open[0].severity, "critical", "it still shows its severity");
 
         check_in('c', "ok", "critical", 10).await;
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         let recoveries: Vec<_> = sent.all().into_iter().skip(1).collect();
         assert_eq!(recoveries.len(), 1, "{recoveries:?}");
         assert!(recoveries[0].title.starts_with("Resolved: "));
@@ -1786,7 +1652,7 @@ mod tests {
             )
             .await
             .unwrap();
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         assert_eq!(sent.severities(), vec![Some("warning".to_string())]);
         let monitor = service.list(project, 20, 0).await.unwrap().remove(0);
 
@@ -1806,7 +1672,7 @@ mod tests {
             updated.status, "failing",
             "a severity change keeps the health"
         );
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         let notices = sent.all();
         assert_eq!(notices.len(), 2, "{notices:?}");
         assert!(
@@ -1861,7 +1727,7 @@ mod tests {
             )
             .await
             .unwrap();
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         let (open, _) = alarms
             .list_alarms(Some(project), crate::AlarmFilters::default(), 1, 20)
             .await
@@ -1921,7 +1787,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         let notices = sent.all();
         assert_eq!(notices.len(), 2, "{notices:?}");
         // Notifications are throttled by title, so equal titles would let
@@ -1960,7 +1826,7 @@ mod tests {
             )
             .await
             .unwrap();
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         let fired = sent.all();
         assert_eq!(fired.len(), 1, "{fired:?}");
         assert_eq!(fired[0].severity.as_deref(), Some("critical"));
@@ -1982,7 +1848,7 @@ mod tests {
             )
             .await
             .unwrap();
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         let notices = sent.all();
         assert_eq!(notices.len(), 2, "{notices:?}");
         assert!(
@@ -1994,314 +1860,6 @@ mod tests {
         // does not itself render as a critical event.
         assert_eq!(sent.routed_at()[1], Some(vec!["critical".to_string()]));
         assert_eq!(notices[1].severity, None);
-    }
-    /// Fails the first `failures` pages as a lookup the pool had no
-    /// connection for would, then accepts them as `provider:1`. Each send
-    /// also runs `SELECT 'during send'` on `db`: a mock database logs it
-    /// inside a transaction exactly when one is open.
-    struct Flaky {
-        db: Arc<DatabaseConnection>,
-        failures: std::sync::Mutex<u32>,
-        pages: std::sync::Mutex<Vec<String>>,
-        recoveries: std::sync::Mutex<Vec<Vec<String>>>,
-    }
-    impl Flaky {
-        fn new(db: Arc<DatabaseConnection>, failures: u32) -> Arc<Self> {
-            Arc::new(Self {
-                db,
-                failures: std::sync::Mutex::new(failures),
-                pages: Default::default(),
-                recoveries: Default::default(),
-            })
-        }
-        fn pages(&self) -> usize {
-            self.pages.lock().unwrap().len()
-        }
-        async fn probe(&self) {
-            let _ = self.db.execute(sql("SELECT 'during send'", vec![])).await;
-        }
-    }
-    #[async_trait::async_trait]
-    impl temps_core::notifications::NotificationService for Flaky {
-        async fn send_notification(
-            &self,
-            _: temps_core::notifications::NotificationData,
-        ) -> Result<(), temps_core::notifications::NotificationError> {
-            panic!("a cron alarm is not sent untracked")
-        }
-        async fn send_notification_tracked(
-            &self,
-            notification: temps_core::notifications::NotificationData,
-            _: bool,
-        ) -> Result<
-            temps_core::notifications::TrackedDelivery,
-            temps_core::notifications::NotificationError,
-        > {
-            self.probe().await;
-            self.pages.lock().unwrap().push(notification.title);
-            let mut failures = self.failures.lock().unwrap();
-            if *failures > 0 {
-                *failures -= 1;
-                return Err(temps_core::notifications::NotificationError::SendError(
-                    "load the previous notification: pool timed out".into(),
-                ));
-            }
-            Ok(temps_core::notifications::TrackedDelivery::Accepted(vec![
-                "provider:1".into(),
-            ]))
-        }
-        async fn send_notification_to(
-            &self,
-            _: temps_core::notifications::NotificationData,
-            destinations: &[String],
-            _: &str,
-        ) -> Result<(), temps_core::notifications::NotificationError> {
-            self.probe().await;
-            self.recoveries.lock().unwrap().push(destinations.to_vec());
-            Ok(())
-        }
-        async fn send_email(
-            &self,
-            _: temps_core::notifications::EmailMessage,
-        ) -> Result<(), temps_core::notifications::NotificationError> {
-            Ok(())
-        }
-        async fn is_configured(
-            &self,
-        ) -> Result<bool, temps_core::notifications::NotificationError> {
-            Ok(true)
-        }
-    }
-    type MockRow = std::collections::BTreeMap<&'static str, sea_orm::Value>;
-    fn mock_monitor(status: &str, extra: &[(&'static str, sea_orm::Value)]) -> MockRow {
-        let now = Utc::now();
-        let mut row: MockRow = [
-            ("id", 4.into()),
-            ("project_id", 9.into()),
-            ("environment_id", None::<i32>.into()),
-            ("slug", "synthetic-sweep".into()),
-            (
-                "config",
-                serde_json::json!({"severity": "critical", "recovery_threshold": 1}).into(),
-            ),
-            ("status", status.into()),
-            ("consecutive_failures", 1.into()),
-            ("consecutive_successes", 0.into()),
-            ("next_expected_at", now.into()),
-            ("next_check_at", now.into()),
-            ("last_check_in_at", None::<DateTime<Utc>>.into()),
-            ("enabled", true.into()),
-            ("managed_config", false.into()),
-            ("alarm_id", None::<i32>.into()),
-        ]
-        .into();
-        row.extend(extra.iter().cloned());
-        row
-    }
-    fn mock_alarm(status: &str, metadata: serde_json::Value) -> temps_entities::alarms::Model {
-        temps_entities::alarms::Model {
-            id: 7,
-            project_id: Some(9),
-            environment_id: None,
-            deployment_id: None,
-            container_id: None,
-            service_id: None,
-            alarm_type: "cron_job_failed".into(),
-            severity: "critical".into(),
-            status: status.into(),
-            title: "Cron monitor synthetic-sweep (#4) is failing".into(),
-            message: None,
-            metadata: Some(metadata),
-            fired_at: Utc::now(),
-            acknowledged_at: None,
-            acknowledged_by: None,
-            resolved_at: None,
-            silenced_until: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        }
-    }
-    /// A sweep commits monitor and alarm state before it sends anything, so
-    /// a page never waits for a connection the sweep itself holds. A page
-    /// that could not be sent is not recorded as announced: the alarm owes
-    /// it, and the next sweep sends it again.
-    #[tokio::test]
-    async fn a_failed_page_is_retried_by_the_next_sweep_with_no_transaction_open() {
-        let none = Vec::<MockRow>::new;
-        let due = [
-            ("due_alarm_id", 7.into()),
-            ("due_severity", "critical".into()),
-        ];
-        let active = [
-            ("active_alarm_id", 7.into()),
-            ("active_alarm_severity", "critical".into()),
-        ];
-        let not_open = [
-            ("active_alarm_id", None::<i32>.into()),
-            ("active_alarm_severity", None::<String>.into()),
-        ];
-        let owing = |due: serde_json::Value| {
-            mock_alarm(
-                "firing",
-                serde_json::json!({"_announced_destinations": [], "_announcement_due": due}),
-            )
-        };
-        let paged = |status| {
-            mock_alarm(
-                status,
-                serde_json::json!({"_announced_destinations": ["provider:1"]}),
-            )
-        };
-        let db = Arc::new(
-            sea_orm::MockDatabase::new(DatabaseBackend::Postgres)
-                // First sweep: the failing monitor has no alarm, open or
-                // unlinked, no run and no cooldown, so one is inserted.
-                .append_query_results([vec![mock_monitor("failing", &not_open)]])
-                .append_query_results([none(), none()])
-                .append_query_results([[MockRow::from([("num_items", 0_i64.into())])]])
-                .append_query_results([[owing(serde_json::json!({}))]])
-                // It owes its page: monitor, run, alarm and project.
-                .append_query_results([vec![mock_monitor("failing", &due)], none()])
-                .append_query_results([[owing(serde_json::json!({}))]])
-                .append_query_results([none()])
-                // Second sweep: nothing pending, the page still owed; the
-                // last row is the record of who accepted it.
-                .append_query_results([none(), vec![mock_monitor("failing", &due)], none()])
-                .append_query_results([[owing(
-                    serde_json::json!({"attempts": 1, "retry_at": Utc::now()}),
-                )]])
-                .append_query_results([none(), vec![MockRow::from([("id", 7.into())])]])
-                // Third sweep: recovered. The alarm is read, closed and its
-                // project read; no page is owed.
-                .append_query_results([vec![mock_monitor("ok", &active)]])
-                .append_query_results([[paged("firing")], [paged("resolved")]])
-                .append_query_results([none(), none()])
-                .append_exec_results(vec![
-                    sea_orm::MockExecResult {
-                        last_insert_id: 0,
-                        rows_affected: 1,
-                    };
-                    8
-                ])
-                .into_connection(),
-        );
-        let service = CronMonitorService::new(db.clone());
-        let sent = Flaky::new(db.clone(), 1);
-        let alarms = crate::AlarmService::new(db.clone(), sent.clone(), Arc::new(Queue));
-
-        service.sync_alarms(&alarms).await.unwrap();
-        assert_eq!(sent.pages(), 1);
-        service.sync_alarms(&alarms).await.unwrap();
-        assert_eq!(sent.pages(), 2, "the failed page is sent again");
-        service.sync_alarms(&alarms).await.unwrap();
-        assert_eq!(sent.pages(), 2);
-        assert_eq!(
-            *sent.recoveries.lock().unwrap(),
-            vec![vec!["provider:1".to_string()]]
-        );
-
-        drop((service, alarms, sent));
-        let log = Arc::try_unwrap(db)
-            .expect("the services released their handles")
-            .into_transaction_log();
-        let sent_in: Vec<usize> = log
-            .iter()
-            .filter(|transaction| {
-                transaction
-                    .statements()
-                    .iter()
-                    .any(|statement| statement.sql == "SELECT 'during send'")
-            })
-            .map(|transaction| transaction.statements().len())
-            .collect();
-        assert_eq!(
-            sent_in,
-            vec![1, 1, 1],
-            "each send ran outside any transaction: {log:?}"
-        );
-        let writes: Vec<&str> = log
-            .iter()
-            .flat_map(|transaction| transaction.statements())
-            .map(|statement| statement.sql.as_str())
-            .filter(|sql| sql.starts_with("UPDATE alarms"))
-            .collect();
-        assert_eq!(writes.len(), 2, "{writes:?}");
-        assert!(
-            writes[0].contains("jsonb_set(metadata,'{_announcement_due}'"),
-            "the failed page stays owed: {writes:?}"
-        );
-        assert!(
-            writes[1].contains("_announced_destinations"),
-            "the accepted one is recorded: {writes:?}"
-        );
-    }
-    /// The same against a real database, through the alarm's own state: a
-    /// page is retried until accepted and then not repeated, and one still
-    /// owed when an operator resolves the alarm is dropped with it, without
-    /// raising the alarm again.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_owed_page_is_retried_until_accepted_or_the_alarm_is_resolved() {
-        let Some((db, project)) = severity_project("Synthetic owed page").await else {
-            return;
-        };
-        let service = CronMonitorService::new(db.connection_arc());
-        let sent = Flaky::new(db.connection_arc(), 1);
-        let alarms = crate::AlarmService::new(db.connection_arc(), sent.clone(), Arc::new(Queue))
-            .with_cooldown(Duration::zero());
-        let fail = |slug: &'static str, id: char| {
-            let service = &service;
-            async move {
-                service
-                    .ingest_at(
-                        project,
-                        None,
-                        None,
-                        vec![severity_check_in(slug, id, "error", Some("critical"))],
-                        severity_epoch(),
-                    )
-                    .await
-                    .unwrap();
-            }
-        };
-        let list = || alarms.list_alarms(Some(project), crate::AlarmFilters::default(), 1, 20);
-
-        fail("synthetic-owed", 'a').await;
-        service.sync_alarms(&alarms).await.unwrap();
-        let (open, _) = list().await.unwrap();
-        let metadata = open[0].metadata.clone().unwrap();
-        assert_eq!(metadata["_announced_destinations"], serde_json::json!([]));
-        assert_eq!(metadata["_announcement_due"]["attempts"], 1);
-
-        service.sync_alarms(&alarms).await.unwrap();
-        assert_eq!(sent.pages(), 2);
-        let (open, total) = list().await.unwrap();
-        assert_eq!(total, 1, "the retry announces the same alarm");
-        let metadata = open[0].metadata.clone().unwrap();
-        assert_eq!(
-            metadata["_announced_destinations"],
-            serde_json::json!(["provider:1"])
-        );
-        assert!(metadata.get("_announcement_due").is_none(), "{metadata}");
-        service.sync_alarms(&alarms).await.unwrap();
-        assert_eq!(sent.pages(), 2, "an accepted page is not repeated");
-
-        *sent.failures.lock().unwrap() = 1;
-        fail("synthetic-dropped", 'b').await;
-        service.sync_alarms(&alarms).await.unwrap();
-        assert_eq!(sent.pages(), 3);
-        let (open, _) = list().await.unwrap();
-        let dropped = open
-            .iter()
-            .find(|alarm| alarm.title.contains("synthetic-dropped"))
-            .unwrap();
-        alarms
-            .resolve_alarm(dropped.id, Some(project))
-            .await
-            .unwrap();
-        service.sync_alarms(&alarms).await.unwrap();
-        assert_eq!(sent.pages(), 3);
-        assert_eq!(list().await.unwrap().1, 2, "it is not raised again");
-        assert!(sent.recoveries.lock().unwrap().is_empty());
     }
     /// Records every notification sent and, for a routed send, the
     /// severities it was routed at.
@@ -3141,8 +2699,8 @@ mod tests {
             Arc::new(Notifications),
             Arc::new(Queue),
         );
-        service.sync_alarms(&alarms).await.unwrap();
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
+        service.sync_and_deliver(&alarms).await;
         let (native_alarms, total) = alarms
             .list_alarms(Some(project.id), crate::AlarmFilters::default(), 1, 20)
             .await
@@ -3179,8 +2737,9 @@ mod tests {
             .unwrap();
         db.connection()
             .execute(sql(
-                "UPDATE alarms SET fired_at=NOW()-INTERVAL '6 minutes' WHERE id=$1",
-                vec![old_alarm.into()],
+                "UPDATE alarms SET fired_at=NOW()-INTERVAL '6 minutes',resolved_at=$2 WHERE id=$1",
+                // The runs below are stamped with the test's own clock.
+                vec![old_alarm.into(), (now + Duration::minutes(5)).into()],
             ))
             .await
             .unwrap();
@@ -3195,12 +2754,12 @@ mod tests {
             )
             .await
             .unwrap();
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         let replacement = service.list(project.id, 100, 0).await.unwrap()[0]
             .alarm_id
             .unwrap();
         assert_ne!(replacement, old_alarm);
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         assert_eq!(
             service.list(project.id, 100, 0).await.unwrap()[0].alarm_id,
             Some(replacement)
@@ -3223,7 +2782,7 @@ mod tests {
             )
             .await
             .unwrap();
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         let active = db
             .connection()
             .query_one(sql(
@@ -3250,7 +2809,7 @@ mod tests {
             )
             .await
             .unwrap();
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         // Native history cannot be queried through another project.
         assert!(service
             .runs(project.id + 1, id, 100, 0)
@@ -3278,7 +2837,7 @@ mod tests {
                 expected
             );
         }
-        service.sync_alarms(&alarms).await.unwrap();
+        service.sync_and_deliver(&alarms).await;
         let active = db
             .connection()
             .query_one(sql(
