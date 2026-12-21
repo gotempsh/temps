@@ -14616,3 +14616,109 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
     assert_eq!(existing_webhook_outbox_tables(&db).await?, outbox);
     Ok(())
 }
+
+async fn domains_lower_index_exists(db: &DatabaseConnection) -> anyhow::Result<bool> {
+    Ok(db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 AS present FROM pg_indexes \
+             WHERE tablename = 'domains' AND indexname = 'idx_domains_lower_domain'"
+                .to_string(),
+        ))
+        .await?
+        .is_some())
+}
+
+/// Every certificate lookup filters `domains` on `lower(domain)`, so a
+/// legacy capitalized row still answers for its lowercase host. The index
+/// serves that predicate, and leaves the rows themselves untouched.
+#[tokio::test]
+async fn test_domains_lower_domain_index_migration_up_and_down() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!(
+            "Skipping test_domains_lower_domain_index_migration_up_and_down: external database configured"
+        );
+        return Ok(());
+    }
+
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!(
+                "Skipping test_domains_lower_domain_index_migration_up_and_down: Docker unavailable: {error}"
+            );
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db_url = format!("postgresql://postgres:postgres@localhost:{port}/postgres");
+    let db = connect_with_retries(&db_url).await?;
+
+    let target = "m20261222_000001_index_domains_lower_domain";
+    let pre_target_count = Migrator::migrations()
+        .iter()
+        .position(|migration| migration.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not found in Migrator"));
+    Migrator::up(&db, Some(pre_target_count as u32)).await?;
+    assert!(!domains_lower_index_exists(&db).await?);
+    db.execute_unprepared(
+        "INSERT INTO domains \
+             (domain, status, is_wildcard, verification_method, created_at, updated_at) VALUES \
+             ('Legacy.Example.TEST', 'active', false, 'http-01', now(), now()), \
+             ('legacy.example.test', 'pending', false, 'http-01', now(), now())",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    assert!(domains_lower_index_exists(&db).await?);
+    // The planner prefers a scan of a near-empty table, so ask it with
+    // sequential scans off: the index must be able to answer.
+    let txn = db.begin().await?;
+    txn.execute_unprepared("SET LOCAL enable_seqscan = off")
+        .await?;
+    let plan = txn
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "EXPLAIN SELECT id FROM domains WHERE lower(domain) = 'legacy.example.test'"
+                .to_string(),
+        ))
+        .await?
+        .iter()
+        .map(|row| row.try_get_by_index::<String>(0))
+        .collect::<Result<Vec<_>, _>>()?
+        .join("\n");
+    txn.rollback().await?;
+    assert!(plan.contains("idx_domains_lower_domain"), "{plan}");
+
+    let names = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT domain FROM domains ORDER BY id".to_string(),
+        ))
+        .await?
+        .iter()
+        .map(|row| row.try_get::<String>("", "domain"))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(names, ["Legacy.Example.TEST", "legacy.example.test"]);
+
+    roll_back_through(&db, target).await?;
+    assert!(!domains_lower_index_exists(&db).await?);
+    Migrator::up(&db, None).await?;
+    assert!(domains_lower_index_exists(&db).await?);
+    Ok(())
+}
