@@ -183,10 +183,12 @@ impl TailscaleOps for LiveOps {
         changed_at: temps_core::DBDateTime,
         address_ids: &[String],
     ) -> Result<Vec<String>, String> {
-        // The run's own addresses: those its journal names, and the one
-        // attached to its own environment now. Never another project's,
-        // which may have taken the hostname since.
-        let mut ids = address_ids.to_vec();
+        // The run's own addresses: those its journal names that are still
+        // its own, and the one attached to its own environment now. Never
+        // another project's, which may have taken the hostname since, or
+        // been given the very address the journal names (a reassigned
+        // domain keeps its id): undo then finds it moved.
+        let mut ids = self.still_own_address_ids(address_ids).await?;
         if let Some(own) = self.own_address(hostname).await? {
             ids.push(temps_core::worker_ingress::private_address_id(true, own.id));
         }

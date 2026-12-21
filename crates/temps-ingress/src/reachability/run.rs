@@ -1922,17 +1922,23 @@ impl Runner<'_> {
         Ok(after)
     }
 
-    /// The audience to attach `address` with: the signed-in one this run
-    /// sets, when it sets one.
-    fn signed_in_on_attach(&self, address: &str) -> Result<Option<AddressAudience>, String> {
+    /// The audience to attach `address` with: the restricted one this run
+    /// sets (signed-in, private or tailnet), when it sets one, so the row
+    /// is never public, not even if the run stops right after inserting it
+    /// (a route table serves a new row at once, pending or not). A tailnet
+    /// audience is attached with nobody on its list, so it admits nobody
+    /// until setting the audience writes who it admits.
+    fn restricted_on_attach(&self, address: &str) -> Result<Option<AddressAudience>, String> {
         let sets_audience = self
             .input
             .steps
             .iter()
             .any(|step| step.kind == StepKind::SetAudience);
         match self.input.audience.clone() {
-            Some((after, _)) if sets_audience && after.audience == Audience::SignedIn => {
-                self.bound_to_access(after, address).map(Some)
+            Some((after, _)) if sets_audience && after.audience != Audience::Public => {
+                let mut initial = self.bound_to_access(after, address)?;
+                initial.principals.clear();
+                Ok(Some(initial))
             }
             _ => Ok(None),
         }
@@ -2233,10 +2239,12 @@ impl Runner<'_> {
                         Err(error) => return Outcome::Failed(error),
                     }
                 }
-                // ADR 065: an address this run makes signed-in is attached
-                // with its gate already set, so no route table ever serves
-                // it open between this step and SetAudience.
-                let initial = match self.signed_in_on_attach(&address) {
+                // ADR 065: an address this run restricts (signed-in,
+                // private, tailnet) is attached already restricted, so no
+                // route table ever serves it open between this step and
+                // SetAudience, nor after a crash between the insert and the
+                // journal recording it.
+                let initial = match self.restricted_on_attach(&address) {
                     Ok(initial) => initial,
                     Err(error) => return Outcome::Failed(error),
                 };
@@ -4777,6 +4785,64 @@ mod tests {
         );
     }
 
+    /// A private run attaches its address private in the insert itself: a
+    /// run that stops right after inserting it (before its journal records
+    /// the row) never leaves a public route behind. A tailnet run attaches
+    /// it with nobody on its list, then writes who it admits.
+    #[tokio::test]
+    async fn a_private_run_attaches_its_address_already_private() {
+        let ops = Fake {
+            reachable: true,
+            ..Default::default()
+        };
+        let input = private_input(16);
+        let record = execute(&input, &ops, &Saved::default(), timing()).await;
+        assert_eq!(record.state, RunState::Succeeded, "{:?}", record.error);
+        let calls = ops.calls();
+        let (planned, _) = input.audience.clone().expect("audience");
+        let attach = calls
+            .iter()
+            .position(|c| c.starts_with("attach_domain"))
+            .expect("attached");
+        assert_eq!(
+            calls[attach],
+            format!("attach_domain as {}", planned.describe()),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.starts_with("set_address_audience")),
+            "{calls:?}"
+        );
+
+        let mut tailnet = private_input(17);
+        let principal =
+            temps_core::tailnet::TailnetPrincipal::parse("ana@example.com").expect("principal");
+        if let Some((after, _)) = tailnet.audience.as_mut() {
+            after.audience = Audience::TailnetUsers;
+            after.principals = vec![principal.clone()];
+        }
+        let ops = Fake {
+            reachable: true,
+            ..Default::default()
+        };
+        let record = execute(&tailnet, &ops, &Saved::default(), timing()).await;
+        assert_eq!(record.state, RunState::Succeeded, "{:?}", record.error);
+        let calls = ops.calls();
+        let attach = calls
+            .iter()
+            .find(|c| c.starts_with("attach_domain"))
+            .expect("attached");
+        let mut admitting_nobody = tailnet.audience.clone().expect("audience").0;
+        admitting_nobody.principals.clear();
+        assert_eq!(
+            *attach,
+            format!("attach_domain as {}", admitting_nobody.describe()),
+            "{calls:?}"
+        );
+        let audience = ops.audience.lock().expect("lock").clone().expect("set");
+        assert_eq!(audience.principals, vec![principal]);
+    }
+
     /// ADR 065 D9: the app is created and journaled before the address is
     /// attached, and the address records it, so the listener checks that
     /// app's AUD.
@@ -6031,15 +6097,12 @@ mod tests {
             calls.contains(&"issue over dns-01".to_string()),
             "{calls:?}"
         );
-        assert!(
-            calls.contains(&"set_address_audience private to 100.64.0.0/10".to_string()),
-            "{calls:?}"
-        );
-        // The audience is set before DNS leads anyone there.
+        // The address is attached private: the audience is set with the
+        // row, before DNS leads anyone there.
         let audience_at = calls
             .iter()
-            .position(|c| c.starts_with("set_address_audience"))
-            .expect("audience set");
+            .position(|c| c == "attach_domain as private to 100.64.0.0/10")
+            .expect("attached private");
         let dns_at = calls
             .iter()
             .position(|c| c.starts_with("write_dns_record"))
@@ -9019,20 +9082,22 @@ mod tests {
             !undone.iter().any(|c| c.starts_with("set_address_audience")),
             "{undone:?}"
         );
-        for kind in ["custom_domain", "address_audience"] {
-            let result = outcome
+        // The address was attached already private, so who it is for goes
+        // (or stays) with it: kept, with why.
+        let result = outcome
+            .results
+            .iter()
+            .find(|r| matches!(r.resource, RunResource::CustomDomain { .. }))
+            .unwrap_or_else(|| panic!("no address result in {:?}", outcome.results));
+        assert_eq!(result.kept.as_deref(), Some(why), "{result:?}");
+        assert!(
+            outcome
                 .results
                 .iter()
-                .find(|r| {
-                    matches!(
-                        (&r.resource, kind),
-                        (RunResource::CustomDomain { .. }, "custom_domain")
-                            | (RunResource::AddressAudience { .. }, "address_audience")
-                    )
-                })
-                .unwrap_or_else(|| panic!("no {kind} result in {:?}", outcome.results));
-            assert_eq!(result.kept.as_deref(), Some(why), "{result:?}");
-        }
+                .all(|r| r.kept.as_deref() == Some(why)),
+            "{:?}",
+            outcome.results
+        );
     }
 
     /// Another operator added the same address between the run's check and

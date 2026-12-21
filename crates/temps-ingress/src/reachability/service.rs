@@ -3602,6 +3602,64 @@ impl LiveOps {
             .map_err(text)
     }
 
+    /// Of `ids` (address ids a run journaled, [`private_address_id`]), the
+    /// ones still the run's: a custom domain still attached to the run's
+    /// project and environment, or a domain of the run's environment.
+    /// Reassigning a custom domain keeps its id, so an id the journal names
+    /// may be another project's address now: it is dropped, and nothing
+    /// that serves it is ever read for this run, or named to its readers.
+    pub(crate) async fn still_own_address_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<String>, String> {
+        use sea_orm::QuerySelect;
+        let (Some(project_id), Some(environment_id)) = (self.project_id, self.environment_id)
+        else {
+            return Ok(Vec::new());
+        };
+        // The numeric ids of `ids` written as `private_address_id(custom, n)`.
+        let numbered = |custom: bool| -> Vec<i32> {
+            ids.iter()
+                .filter_map(|id| {
+                    let (_, n) = id.split_once(':')?;
+                    let n: i32 = n.parse().ok()?;
+                    (private_address_id(custom, n) == *id).then_some(n)
+                })
+                .collect()
+        };
+        let custom = numbered(true);
+        let environment = numbered(false);
+        let mut own = Vec::new();
+        if !custom.is_empty() {
+            let rows: Vec<i32> = project_custom_domains::Entity::find()
+                .select_only()
+                .column(project_custom_domains::Column::Id)
+                .filter(project_custom_domains::Column::Id.is_in(custom))
+                .filter(project_custom_domains::Column::ProjectId.eq(project_id))
+                .filter(project_custom_domains::Column::EnvironmentId.eq(environment_id))
+                .into_tuple()
+                .all(self.deps.db.as_ref())
+                .await
+                .map_err(text)?;
+            own.extend(rows.into_iter().map(|id| private_address_id(true, id)));
+        }
+        if !environment.is_empty() {
+            let rows: Vec<i32> = environment_domains::Entity::find()
+                .select_only()
+                .column(environment_domains::Column::Id)
+                .filter(environment_domains::Column::Id.is_in(environment))
+                .filter(environment_domains::Column::EnvironmentId.eq(environment_id))
+                .into_tuple()
+                .all(self.deps.db.as_ref())
+                .await
+                .map_err(text)?;
+            own.extend(rows.into_iter().map(|id| private_address_id(false, id)));
+        }
+        own.sort();
+        own.dedup();
+        Ok(own)
+    }
+
     fn dns_scope(&self) -> OwnershipScope {
         OwnershipScope {
             project_id: self.project_id,
@@ -4130,19 +4188,26 @@ impl RunOps for LiveOps {
         };
         refuse_signed_in_wildcard(host, initial)?;
         // Tailnet principals live in their own table, keyed by the row's
-        // id: only an audience without them is written with the row.
-        if initial.audience == Audience::TailnetUsers {
-            return Err("A tailnet audience is set after attaching, not with it.".into());
-        }
+        // id: a tailnet row is inserted with none, so it admits nobody
+        // until setting the audience writes who it admits (ADR 065 D6).
+        let restricted = initial.audience != Audience::Public;
         let initial = initial.clone();
-        self.deps
+        let id = self
+            .deps
             .custom_domains
             .create_custom_domain_shaped(project_id, environment_id, host.to_string(), move |row| {
                 set_address_audience_on(row, &AddressAudience::public(), &initial)
             })
             .await
             .map(|d| d.id)
-            .map_err(text)
+            .map_err(text)?;
+        if restricted {
+            // ADR 068 D3, as when an audience is set: a restricted
+            // environment loses its public tunnel host now.
+            let connectors = self.deps.connectors.clone();
+            tokio::spawn(async move { connectors.reconcile_all().await });
+        }
+        Ok(id)
     }
 
     async fn detach_domain(&self, id: i32, hostname: &str) -> Result<DomainDetach, String> {
@@ -6955,6 +7020,159 @@ mod tests {
             .await
             .expect("read")
             .is_some());
+    }
+
+    /// A hostname project A attached, then reassigned to project B (the same
+    /// row, so the same id A's journal names), which serves it through
+    /// Serve on its own worker. Undoing A's run finds the address moved:
+    /// B's setup is never consulted, and nothing about it (its worker, its
+    /// Serve entry) reaches A's results, error or audit.
+    #[tokio::test]
+    async fn undoing_a_run_finds_a_reassigned_address_moved_and_never_names_its_new_setup() {
+        use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+        let Some((test_db, service)) = reachability_service(
+            "undoing_a_run_finds_a_reassigned_address_moved_and_never_names_its_new_setup",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let (project_a, environment_a) = seed_environment(db, "moved-a").await;
+        let (project_b, environment_b) = seed_environment(db, "moved-b").await;
+        let theirs = seed_worker(db, "their-worker", "10.100.0.21").await;
+        let address = seed_custom_domain(db, project_a, environment_a, "myapp.example.com").await;
+        let changed = Utc::now() - chrono::Duration::hours(1);
+        let row = seed_run_started_now(
+            db,
+            project_a,
+            environment_a,
+            &[JournalEntry {
+                at: changed,
+                pending_since: Some(changed),
+                ..attached(address.id, "myapp.example.com")
+            }],
+        )
+        .await;
+        // Reassigned to B: the same row, the same id.
+        let mut moved: project_custom_domains::ActiveModel = address.clone().into();
+        moved.project_id = Set(project_b);
+        moved.environment_id = Set(environment_b);
+        moved.update(db).await.expect("reassigned to B");
+        let mut entry: tailnet_serve_entries::ActiveModel =
+            seed_serve_entry(db, &format!("custom:{}", address.id), "myapp.example.com")
+                .await
+                .into();
+        entry.node_id = Set(theirs.id);
+        entry.node_name = Set("their-worker".into());
+        let entry = entry.update(db).await.expect("their entry");
+        let their_run =
+            seed_run_in(db, project_b, environment_b, RunState::Succeeded, &[], None).await;
+        // B set it up after A's run changed it.
+        seed_serve_ref(db, entry.id, their_run.id).await;
+
+        let attempt = service
+            .undo(project_a, environment_a, row.id)
+            .await
+            .expect("undo");
+        let domain = attempt
+            .results
+            .iter()
+            .find(|r| matches!(r.resource, RunResource::CustomDomain { .. }))
+            .expect("the address's result");
+        assert_eq!(
+            domain.kept.as_deref(),
+            Some(super::super::run::ADDRESS_MOVED),
+            "{domain:?}"
+        );
+        for result in &attempt.results {
+            let shown = format!("{result:?}");
+            assert!(!shown.contains("their-worker"), "{shown}");
+        }
+        let stored = reachability_runs::Entity::find_by_id(row.id)
+            .one(db)
+            .await
+            .expect("read")
+            .expect("run");
+        let stored = format!("{:?} {:?}", stored.undo, stored.error);
+        assert!(!stored.contains("their-worker"), "{stored}");
+        // B's address and its entry are untouched.
+        let now = project_custom_domains::Entity::find_by_id(address.id)
+            .one(db)
+            .await
+            .expect("read")
+            .expect("B's address");
+        assert_eq!(
+            (now.project_id, now.environment_id),
+            (project_b, environment_b)
+        );
+        assert!(tailnet_serve_entries::Entity::find_by_id(entry.id)
+            .one(db)
+            .await
+            .expect("read")
+            .is_some());
+    }
+
+    /// A private or tailnet address is inserted already restricted: a run
+    /// that stops right after the insert, before its journal records the
+    /// row, leaves no public route behind. A tailnet row is inserted with
+    /// nobody on its list, so it admits nobody until its list is written.
+    #[tokio::test]
+    async fn an_address_attached_private_is_never_left_public() {
+        use sea_orm::EntityTrait;
+        let Some((test_db, service)) =
+            reachability_service("an_address_attached_private_is_never_left_public").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let (project_id, environment_id) = seed_environment(db, "attach-private").await;
+        let worker = seed_worker(db, "private-worker", "10.100.0.31").await;
+        let ops = service.ops(Some(project_id), Some(environment_id));
+        let private = AddressAudience {
+            audience: Audience::Private,
+            network_range: Some("100.64.0.0/10".into()),
+            private_node_id: Some(worker.id),
+            private_listener: Some("100.101.102.103".into()),
+            ..AddressAudience::default()
+        };
+        let tailnet = AddressAudience {
+            audience: Audience::TailnetUsers,
+            ..private.clone()
+        };
+        for (host, audience, stored) in [
+            (
+                "private.example.com",
+                &private,
+                temps_entities::audience::PRIVATE,
+            ),
+            (
+                "tailnet.example.com",
+                &tailnet,
+                temps_entities::audience::TAILNET_USERS,
+            ),
+        ] {
+            // The run stops here: nothing else is written.
+            let id = ops
+                .attach_domain(project_id, environment_id, host, Some(audience))
+                .await
+                .expect("attached");
+            let row = project_custom_domains::Entity::find_by_id(id)
+                .one(db)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(row.audience, stored, "{host}");
+            assert_eq!(row.private_range.as_deref(), Some("100.64.0.0/10"));
+            assert_eq!(row.private_node_id, Some(worker.id));
+            assert!(
+                super::super::principals::load(db, &private_address_id(true, id))
+                    .await
+                    .expect("principals")
+                    .is_empty(),
+                "{host}"
+            );
+        }
     }
 
     /// A worker node named `name` at `ip`.
