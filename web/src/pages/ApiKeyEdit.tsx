@@ -98,6 +98,15 @@ export default function ApiKeyEdit() {
       toast.success('API key updated successfully')
       navigate('/settings/keys')
     },
+    // An update saved before the agent proxy confirmed the cut stands: show
+    // the stored key again.
+    onSettled: (_data, error) => {
+      if (!error) return
+      void invalidateApiKeyQueries(queryClient)
+      void queryClient.invalidateQueries({
+        queryKey: getApiKeyQueryKey({ path: { id: apiKeyId } }),
+      })
+    },
   })
 
   const handleSubmit = (e: React.FormEvent) => {
