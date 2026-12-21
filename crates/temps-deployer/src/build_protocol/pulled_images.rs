@@ -19,8 +19,15 @@
 //! unknown until the build runs. A reference whose registry depends on an
 //! unknown value is counted in [`PulledImages::unresolved`] instead of being
 //! guessed at: a caller handing out credentials sends none for it.
+//!
+//! The Dockerfile comes from a repository and is read inside the control
+//! plane, where a few `ARG A=$A$A` lines would otherwise double a value into
+//! gigabytes. What expansion produces and stores is therefore bounded (see
+//! [`Expander`]), and a Dockerfile that goes over reports no images at all
+//! ([`PulledImages::over_limit`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use super::{
     instruction_flags, mount_fields, parser_directive, split_first_word, DockerfileInstructions,
@@ -47,6 +54,20 @@ const PLATFORM_ARGS: &[&str] = &[
 /// appear in neither a Dockerfile nor an image reference.
 const UNKNOWN: char = '\0';
 
+/// Longest value one word may expand to, and longest word that is expanded.
+const MAX_EXPANDED_VALUE_BYTES: usize = 64 * 1024;
+
+/// Most bytes all of a Dockerfile's expansions and declarations may add up
+/// to. Never refunded when a value is replaced or its stage ends, so it
+/// bounds the copying as well as the memory.
+const MAX_EXPANDED_TOTAL_BYTES: usize = 1024 * 1024;
+
+/// Deepest `${A:-${B:-...}}` nesting that is followed. Each level recurses.
+const MAX_REFERENCE_DEPTH: usize = 16;
+
+/// Counted for each declaration besides its name: what its map entry costs.
+const DECLARATION_OVERHEAD_BYTES: usize = 64;
+
 /// What [`dockerfile_pulled_images`] found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PulledImages {
@@ -57,6 +78,20 @@ pub struct PulledImages {
     /// before the build (`FROM ${TARGETARCH}-registry.example.com/app`, an
     /// `ENV` in a `--from`), or could not be read at all.
     pub unresolved: usize,
+    /// The Dockerfile's variables expand to more than is followed, so reading
+    /// it stopped. `images` is empty then, even if some were found before: a
+    /// caller handing out credentials sends none.
+    pub over_limit: bool,
+}
+
+/// Why a word has no expanded value.
+#[derive(Debug, PartialEq, Eq)]
+enum ExpandError {
+    /// It cannot be read: an unterminated quote or `${`, or a form this does
+    /// not model. Only this word is affected.
+    Unreadable,
+    /// A limit was reached. The whole Dockerfile is given up on.
+    OverLimit,
 }
 
 /// The images building `contents` with `build_args` pulls. See the module
@@ -65,6 +100,14 @@ pub fn dockerfile_pulled_images(
     contents: &str,
     build_args: &HashMap<String, String>,
 ) -> PulledImages {
+    scan(contents, build_args).unwrap_or_else(|_| PulledImages {
+        over_limit: true,
+        ..Default::default()
+    })
+}
+
+/// [`dockerfile_pulled_images`], failing only with [`ExpandError::OverLimit`].
+fn scan(contents: &str, build_args: &HashMap<String, String>) -> Result<PulledImages, ExpandError> {
     let mut pulled = PulledImages::default();
     let contents = contents.trim_start_matches('\u{feff}');
 
@@ -82,6 +125,13 @@ pub fn dockerfile_pulled_images(
 
     let mut instructions = DockerfileInstructions::new(contents);
     let escape = instructions.escape;
+    let mut expander = Expander::new(escape);
+    // Shared, not copied, by every `ARG` that declares one: these values were
+    // supplied by the caller, not grown by the Dockerfile.
+    let build_args: HashMap<&str, Rc<str>> = build_args
+        .iter()
+        .map(|(name, value)| (name.as_str(), Rc::from(value.as_str())))
+        .collect();
     let mut global = Scope::global();
     let mut stage: Option<Scope> = None;
     let mut stage_names: Vec<Option<String>> = Vec::new();
@@ -107,21 +157,20 @@ pub fn dockerfile_pulled_images(
                 }
                 _ => None,
             };
-            match expand(base, escape, &|name| global.lookup_global(name)) {
-                Some(base) if !is_stage(&base, &stage_names) => pulled.add(base),
-                Some(_) => {}
-                None => pulled.unresolved += 1,
-            }
+            let base = expander.expand(base, &|name| global.lookup_global(name));
+            pulled.add_expanded(base, &stage_names)?;
             stage_names.push(name);
             stage = Some(Scope::default());
         } else if keyword.eq_ignore_ascii_case("ARG") {
             match stage.as_mut() {
-                Some(stage) => stage.declare(rest, escape, build_args, Some(&global)),
-                None => global.declare(rest, escape, build_args, None),
+                Some(stage) => {
+                    stage.declare(rest, &mut expander, &build_args, Some(&global))?;
+                }
+                None => global.declare(rest, &mut expander, &build_args, None)?,
             }
         } else if keyword.eq_ignore_ascii_case("ENV") {
             if let Some(stage) = stage.as_mut() {
-                stage.shadow(rest);
+                stage.shadow(rest, &mut expander)?;
             }
         } else if keyword.eq_ignore_ascii_case("COPY") || keyword.eq_ignore_ascii_case("RUN") {
             let Some(scope) = stage.as_ref() else {
@@ -132,18 +181,31 @@ pub fn dockerfile_pulled_images(
                 .iter()
                 .filter_map(|flag| pulled_source(flag, is_copy))
             {
-                match expand(&source, escape, &|name| scope.lookup_stage(name)) {
-                    Some(source) if !is_stage(&source, &stage_names) => pulled.add(source),
-                    Some(_) => {}
-                    None => pulled.unresolved += 1,
-                }
+                let source = expander.expand(&source, &|name| scope.lookup_stage(name));
+                pulled.add_expanded(source, &stage_names)?;
             }
         }
     }
-    pulled
+    Ok(pulled)
 }
 
 impl PulledImages {
+    /// Record what a reference expanded to, unless it names an earlier stage.
+    /// An unreadable one is counted; one over a limit is passed on.
+    fn add_expanded(
+        &mut self,
+        reference: Result<String, ExpandError>,
+        stage_names: &[Option<String>],
+    ) -> Result<(), ExpandError> {
+        match reference {
+            Ok(image) if !is_stage(&image, stage_names) => self.add(image),
+            Ok(_) => {}
+            Err(ExpandError::Unreadable) => self.unresolved += 1,
+            Err(ExpandError::OverLimit) => return Err(ExpandError::OverLimit),
+        }
+        Ok(())
+    }
+
     /// Record an expanded reference, or count it as unresolved when an
     /// unknown value decides its registry: anywhere before its first `/`, or
     /// anywhere at all when it has none (the value may hold a `/`).
@@ -187,7 +249,8 @@ enum Lookup {
     /// stand as [`UNKNOWN`] (`registry.example.com/app:${TARGETARCH}`), so a
     /// reference built from it keeps its known registry; the value always
     /// has at least one known character, so it is known to be non-empty.
-    Set(String),
+    /// Shared, so looking a value up does not copy it.
+    Set(Rc<str>),
     /// Declared without a value, or not declared where that means unset.
     Unset,
     /// Not known before the build.
@@ -218,7 +281,7 @@ impl Scope {
     /// unknown.
     fn lookup_stage(&self, name: &str) -> Lookup {
         match self.0.get(name) {
-            Some(Lookup::Set(value)) => Lookup::Set(value.clone()),
+            Some(Lookup::Set(value)) => Lookup::Set(Rc::clone(value)),
             Some(Lookup::Unset | Lookup::Unknown) | None => Lookup::Unknown,
         }
     }
@@ -236,10 +299,10 @@ impl Scope {
     fn declare(
         &mut self,
         arguments: &str,
-        escape: char,
-        build_args: &HashMap<String, String>,
+        expander: &mut Expander,
+        build_args: &HashMap<&str, Rc<str>>,
         global: Option<&Scope>,
-    ) {
+    ) -> Result<(), ExpandError> {
         for word in arguments.split_whitespace() {
             let (name, default) = match word.split_once('=') {
                 Some((name, default)) => (name, Some(default)),
@@ -248,18 +311,20 @@ impl Scope {
             if name.is_empty() {
                 continue;
             }
+            expander.charge_declaration(name)?;
             let value = if let Some(value) = build_args.get(name) {
-                Lookup::Set(value.clone())
+                Lookup::Set(Rc::clone(value))
             } else if let Some(default) = default {
                 let lookup = |reference: &str| self.lookup(reference, global.is_some());
                 // An unknown part stays in the value, as it does inline in a
                 // `FROM`: only where it lands decides whether the registry
                 // is known. A value with nothing known in it may be empty.
-                match expand(default, escape, &lookup) {
-                    Some(value) if value.is_empty() || value.chars().any(|c| c != UNKNOWN) => {
-                        Lookup::Set(value)
+                match expander.expand(default, &lookup) {
+                    Ok(value) if value.is_empty() || value.chars().any(|c| c != UNKNOWN) => {
+                        Lookup::Set(value.into())
                     }
-                    _ => Lookup::Unknown,
+                    Ok(_) | Err(ExpandError::Unreadable) => Lookup::Unknown,
+                    Err(ExpandError::OverLimit) => return Err(ExpandError::OverLimit),
                 }
             } else if let Some(inherited) = global.and_then(|global| global.0.get(name)) {
                 inherited.clone()
@@ -270,111 +335,181 @@ impl Scope {
             };
             self.0.insert(name.to_string(), value);
         }
+        Ok(())
     }
 
     /// An `ENV` in a stage replaces the `ARG` of the same name, with a
     /// value this does not follow.
-    fn shadow(&mut self, arguments: &str) {
+    fn shadow(&mut self, arguments: &str, expander: &mut Expander) -> Result<(), ExpandError> {
         for word in arguments.split_whitespace() {
             let name = word.split('=').next().unwrap_or_default();
             if !name.is_empty() {
+                expander.charge_declaration(name)?;
                 self.0.insert(name.to_string(), Lookup::Unknown);
             }
         }
+        Ok(())
     }
 }
 
-/// `word` with quotes removed, escapes applied and variable references
-/// expanded through `lookup`, an unknown value standing as [`UNKNOWN`].
-/// `None` when the word cannot be read: an unterminated quote or `${`, or a
-/// form this does not model.
-fn expand(word: &str, escape: char, lookup: &dyn Fn(&str) -> Lookup) -> Option<String> {
-    let mut out = String::new();
-    let mut chars = word.chars().peekable();
-    let mut quote: Option<char> = None;
-    while let Some(ch) = chars.next() {
-        match (quote, ch) {
-            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
-            (Some('\''), _) => out.push(ch),
-            (None, '\'' | '"') => quote = Some(ch),
-            (_, _) if ch == escape => out.push(chars.next()?),
-            (_, '$') => out.push_str(&expand_reference(&mut chars, escape, lookup)?),
-            _ => out.push(ch),
+/// Expands words within the limits above. A limit is checked before the bytes
+/// that would cross it are copied, so no value ever grows past one.
+struct Expander {
+    escape: char,
+    /// What is left of [`MAX_EXPANDED_TOTAL_BYTES`].
+    remaining: usize,
+}
+
+impl Expander {
+    fn new(escape: char) -> Self {
+        Self {
+            escape,
+            remaining: MAX_EXPANDED_TOTAL_BYTES,
         }
     }
-    quote.is_none().then_some(out)
-}
 
-/// The value of the reference after a `$`: `$NAME`, `${NAME}`,
-/// `${NAME:-word}`, `${NAME-word}`, `${NAME:+word}` or `${NAME+word}`. A
-/// lone `$` stays as it is.
-fn expand_reference(
-    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-    escape: char,
-    lookup: &dyn Fn(&str) -> Lookup,
-) -> Option<String> {
-    let is_name = |ch: &char| ch.is_ascii_alphanumeric() || *ch == '_';
-    if chars.next_if_eq(&'{').is_none() {
+    fn charge(&mut self, bytes: usize) -> Result<(), ExpandError> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes)
+            .ok_or(ExpandError::OverLimit)?;
+        Ok(())
+    }
+
+    fn charge_declaration(&mut self, name: &str) -> Result<(), ExpandError> {
+        self.charge(name.len().saturating_add(DECLARATION_OVERHEAD_BYTES))
+    }
+
+    fn push_str(&mut self, out: &mut String, text: &str) -> Result<(), ExpandError> {
+        if text.len() > MAX_EXPANDED_VALUE_BYTES.saturating_sub(out.len()) {
+            return Err(ExpandError::OverLimit);
+        }
+        self.charge(text.len())?;
+        out.push_str(text);
+        Ok(())
+    }
+
+    fn push(&mut self, out: &mut String, ch: char) -> Result<(), ExpandError> {
+        self.push_str(out, ch.encode_utf8(&mut [0; 4]))
+    }
+
+    fn push_value(&mut self, out: &mut String, value: Lookup) -> Result<(), ExpandError> {
+        match value {
+            Lookup::Set(value) => self.push_str(out, &value),
+            Lookup::Unset => Ok(()),
+            Lookup::Unknown => self.push(out, UNKNOWN),
+        }
+    }
+
+    /// `word` with quotes removed, escapes applied and variable references
+    /// expanded through `lookup`, an unknown value standing as [`UNKNOWN`].
+    fn expand(
+        &mut self,
+        word: &str,
+        lookup: &dyn Fn(&str) -> Lookup,
+    ) -> Result<String, ExpandError> {
+        self.expand_nested(word, 0, lookup)
+    }
+
+    /// [`Self::expand`] for a word inside `depth` enclosing `${...}`.
+    fn expand_nested(
+        &mut self,
+        word: &str,
+        depth: usize,
+        lookup: &dyn Fn(&str) -> Lookup,
+    ) -> Result<String, ExpandError> {
+        if depth > MAX_REFERENCE_DEPTH || word.len() > MAX_EXPANDED_VALUE_BYTES {
+            return Err(ExpandError::OverLimit);
+        }
+        let mut out = String::new();
+        let mut chars = word.chars().peekable();
+        let mut quote: Option<char> = None;
+        while let Some(ch) = chars.next() {
+            match (quote, ch) {
+                (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+                (Some('\''), _) => self.push(&mut out, ch)?,
+                (None, '\'' | '"') => quote = Some(ch),
+                (_, _) if ch == self.escape => {
+                    let escaped = chars.next().ok_or(ExpandError::Unreadable)?;
+                    self.push(&mut out, escaped)?;
+                }
+                (_, '$') => self.expand_reference(&mut out, &mut chars, depth, lookup)?,
+                _ => self.push(&mut out, ch)?,
+            }
+        }
+        match quote {
+            None => Ok(out),
+            Some(_) => Err(ExpandError::Unreadable),
+        }
+    }
+
+    /// Append the value of the reference after a `$`: `$NAME`, `${NAME}`,
+    /// `${NAME:-word}`, `${NAME-word}`, `${NAME:+word}` or `${NAME+word}`. A
+    /// lone `$` stays as it is.
+    fn expand_reference(
+        &mut self,
+        out: &mut String,
+        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+        depth: usize,
+        lookup: &dyn Fn(&str) -> Lookup,
+    ) -> Result<(), ExpandError> {
+        let is_name = |ch: &char| ch.is_ascii_alphanumeric() || *ch == '_';
+        if chars.next_if_eq(&'{').is_none() {
+            let mut name = String::new();
+            while let Some(ch) = chars.next_if(is_name) {
+                name.push(ch);
+            }
+            if name.is_empty() {
+                return self.push(out, '$');
+            }
+            return self.push_value(out, lookup(&name));
+        }
         let mut name = String::new();
         while let Some(ch) = chars.next_if(is_name) {
             name.push(ch);
         }
         if name.is_empty() {
-            return Some("$".to_string());
+            return Err(ExpandError::Unreadable);
         }
-        return Some(value_of(lookup(&name)));
-    }
-    let mut name = String::new();
-    while let Some(ch) = chars.next_if(is_name) {
-        name.push(ch);
-    }
-    if name.is_empty() {
-        return None;
-    }
-    let colon = chars.next_if_eq(&':').is_some();
-    let operator = match chars.next()? {
-        '}' if !colon => return Some(value_of(lookup(&name))),
-        operator @ ('-' | '+') => operator,
-        _ => return None,
-    };
-    // The word runs to the matching `}`; nested references are expanded.
-    let mut word = String::new();
-    let mut depth = 0_usize;
-    loop {
-        let ch = chars.next()?;
-        if ch == escape {
+        let colon = chars.next_if_eq(&':').is_some();
+        let operator = match chars.next().ok_or(ExpandError::Unreadable)? {
+            '}' if !colon => return self.push_value(out, lookup(&name)),
+            operator @ ('-' | '+') => operator,
+            _ => return Err(ExpandError::Unreadable),
+        };
+        // The word runs to the matching `}`; nested references are expanded.
+        // It is part of an expanded word, so it is no longer than one.
+        let mut word = String::new();
+        let mut braces = 0_usize;
+        loop {
+            let ch = chars.next().ok_or(ExpandError::Unreadable)?;
+            if ch == self.escape {
+                word.push(ch);
+                word.push(chars.next().ok_or(ExpandError::Unreadable)?);
+                continue;
+            }
+            match ch {
+                '{' => braces += 1,
+                '}' if braces == 0 => break,
+                '}' => braces -= 1,
+                _ => {}
+            }
             word.push(ch);
-            word.push(chars.next()?);
-            continue;
         }
-        match ch {
-            '{' => depth += 1,
-            '}' if depth == 0 => break,
-            '}' => depth -= 1,
-            _ => {}
+        // Expanded even when it is not used, as BuildKit does, so it counts
+        // towards the limits either way.
+        let word = self.expand_nested(&word, depth + 1, lookup)?;
+        // `:-`/`:+` treat an empty value like an unset one; `-`/`+` do not.
+        let value = match lookup(&name) {
+            Lookup::Unknown => return self.push(out, UNKNOWN),
+            Lookup::Set(value) if !(colon && value.is_empty()) => Some(value),
+            Lookup::Set(_) | Lookup::Unset => None,
+        };
+        match (value, operator) {
+            (Some(value), '-') => self.push_str(out, &value),
+            (None, '-') | (Some(_), _) => self.push_str(out, &word),
+            (None, _) => Ok(()),
         }
-        word.push(ch);
-    }
-    let word = expand(&word, escape, lookup)?;
-    // `:-`/`:+` treat an empty value like an unset one; `-`/`+` do not.
-    let value = match lookup(&name) {
-        Lookup::Unknown => return Some(UNKNOWN.to_string()),
-        Lookup::Set(value) if !(colon && value.is_empty()) => Some(value),
-        Lookup::Set(_) | Lookup::Unset => None,
-    };
-    Some(match (value, operator) {
-        (Some(value), '-') => value,
-        (None, '-') => word,
-        (Some(_), _) => word,
-        (None, _) => String::new(),
-    })
-}
-
-fn value_of(lookup: Lookup) -> String {
-    match lookup {
-        Lookup::Set(value) => value,
-        Lookup::Unset => String::new(),
-        Lookup::Unknown => UNKNOWN.to_string(),
     }
 }
 
@@ -563,6 +698,119 @@ mod tests {
                 pulled.images
             );
         }
+    }
+
+    /// Values that double line by line, whatever form the reference takes,
+    /// stop the scan before they are built, and nothing found so far is
+    /// reported either: the build gets no credentials.
+    #[test]
+    fn args_that_grow_past_the_limits_stop_the_scan_and_report_no_image() {
+        let from = "FROM registry.example.com/base\n";
+        let doubling = |first: &str, line: &str| format!("{first}{}", line.repeat(40));
+        for (case, dockerfile) in [
+            (
+                "a plain reference",
+                doubling("ARG A=x\n", "ARG A=$A$A\n") + from,
+            ),
+            (
+                "distinct names",
+                (1..40).fold("ARG A0=x\n".to_string(), |file, i| {
+                    format!("{file}ARG A{i}=$A{0}$A{0}\n", i - 1)
+                }) + from,
+            ),
+            (
+                "an alternative value",
+                doubling("ARG A=x\n", "ARG A=${A:+$A$A}\n") + from,
+            ),
+            (
+                "a default value",
+                doubling("ARG A=x\n", "ARG A=${NONE:-$A$A}\n") + from,
+            ),
+            (
+                "an alternative that is dropped",
+                "ARG A=x\n".to_string()
+                    + &"ARG A=$A$A\n".repeat(16)
+                    + "ARG B=${NONE:+$A$A}\n"
+                    + from,
+            ),
+            (
+                "an unknown value",
+                doubling("ARG A=x$TARGETARCH\n", "ARG A=$A$A\n") + from,
+            ),
+            (
+                "a stage, after an image was found",
+                from.to_string() + &doubling("ARG A=x\n", "ARG A=$A$A\n"),
+            ),
+            (
+                "the reference itself",
+                "ARG A=x\n".to_string() + &"ARG A=$A$A\n".repeat(16) + "FROM $A$A\n" + from,
+            ),
+        ] {
+            assert_eq!(
+                images(&dockerfile, &[]),
+                PulledImages {
+                    over_limit: true,
+                    ..Default::default()
+                },
+                "{case}"
+            );
+        }
+    }
+
+    /// Values that each stay within the limit still add up, also when one
+    /// replaces another, and so do names without a value.
+    #[test]
+    fn many_args_within_the_value_limit_reach_the_total_limit() {
+        let value = "x".repeat(MAX_EXPANDED_VALUE_BYTES);
+        let copies = MAX_EXPANDED_TOTAL_BYTES / MAX_EXPANDED_VALUE_BYTES;
+        let names = MAX_EXPANDED_TOTAL_BYTES / DECLARATION_OVERHEAD_BYTES;
+        for dockerfile in [
+            format!("ARG A={value}\n{}", "ARG B=$A\n".repeat(copies)),
+            format!("ARG{}\n", " N".repeat(names)),
+            format!("FROM node\nENV{}\n", " N=1".repeat(names)),
+        ] {
+            let pulled = images(&(dockerfile + "FROM registry.example.com/base\n"), &[]);
+            assert!(pulled.over_limit);
+            assert!(pulled.images.is_empty());
+        }
+    }
+
+    /// Nesting is followed to a fixed depth, so it cannot exhaust the stack.
+    #[test]
+    fn references_nested_past_the_limit_stop_the_scan() {
+        let nested = |depth: usize| {
+            format!(
+                "ARG A=x\nFROM {}registry.example.com/base{}\n",
+                "${A:+".repeat(depth),
+                "}".repeat(depth)
+            )
+        };
+        let followed = images(&nested(MAX_REFERENCE_DEPTH), &[]);
+        assert_eq!(followed.images, set(&["registry.example.com/base"]));
+        assert!(!followed.over_limit);
+        assert!(images(&nested(MAX_REFERENCE_DEPTH + 1), &[]).over_limit);
+    }
+
+    /// The limits are about what the Dockerfile grows: a value of exactly the
+    /// limit is kept, and a large build argument it only declares is not
+    /// counted, in however many stages.
+    #[test]
+    fn values_within_the_limits_do_not_stop_the_scan() {
+        let value = "x".repeat(MAX_EXPANDED_VALUE_BYTES);
+        let pulled = images(
+            &format!("ARG A={value}\nFROM registry.example.com/base\n"),
+            &[],
+        );
+        assert_eq!(pulled.images, set(&["registry.example.com/base"]));
+
+        let large = "x".repeat(MAX_EXPANDED_TOTAL_BYTES);
+        let dockerfile = format!(
+            "ARG BUNDLE\n{}",
+            "FROM registry.example.com/base\nARG BUNDLE\n".repeat(10)
+        );
+        let pulled = images(&dockerfile, &[("BUNDLE", large.as_str())]);
+        assert_eq!(pulled.images, set(&["registry.example.com/base"]));
+        assert!(!pulled.over_limit);
     }
 
     /// A `FROM` inside a heredoc body is data, not a stage.

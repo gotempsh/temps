@@ -34,6 +34,17 @@ pub(super) fn scope_registry_credentials(
     let pulled = temps_deployer::build_protocol::dockerfile_pulled_images(dockerfile, build_args);
     let credentials = configured.scoped_to(&pulled);
     let mut notes = Vec::new();
+    if pulled.over_limit {
+        notes.push((
+            LogLevel::Warning,
+            format!(
+                "The Dockerfile's ARG values expand to more than Temps follows to find the \
+                 registries it pulls from, so the configured credentials for {} are not sent: \
+                 its images are pulled anonymously.",
+                configured.registries().collect::<Vec<_>>().join(", ")
+            ),
+        ));
+    }
     if !credentials.is_empty() {
         notes.push((
             LogLevel::Info,
@@ -205,6 +216,26 @@ mod tests {
             "FROM node:22\nENV TOOLS=registry.example.com/tools\nCOPY --from=$TOOLS /a /b\n",
             &HashMap::new(),
         );
+        assert!(scoped.credentials.is_empty());
+        let [(LogLevel::Warning, warning)] = scoped.notes.as_slice() else {
+            panic!("one warning: {}", notes(&scoped));
+        };
+        assert!(
+            warning.contains("credentials for registry.example.com are not sent"),
+            "{warning}"
+        );
+        assert!(!warning.contains("registry-pw-5be1"), "{warning}");
+    }
+
+    /// A Dockerfile whose `ARG`s grow without bound gets no credentials, even
+    /// though it pulls from the registry, and the build log says why.
+    #[test]
+    fn args_that_expand_past_the_limit_get_no_credentials_and_a_warning() {
+        let dockerfile = format!(
+            "FROM registry.example.com/base\nARG A=x\n{}",
+            "ARG A=$A$A\n".repeat(40)
+        );
+        let scoped = scope_registry_credentials(&configured(), &dockerfile, &HashMap::new());
         assert!(scoped.credentials.is_empty());
         let [(LogLevel::Warning, warning)] = scoped.notes.as_slice() else {
             panic!("one warning: {}", notes(&scoped));
