@@ -57,6 +57,56 @@ pub enum CloudServiceError {
     ConsoleOidcProvisioning(#[from] temps_auth::oidc_errors::OidcError),
     #[error("Managed console-access OIDC provisioning is not configured on this instance")]
     ConsoleOidcUnavailable,
+    /// A disconnect that switched Cloud-primary projects back to local span
+    /// storage, then stopped at a later step. The projects stay local (the
+    /// safe direction: their telemetry is stored here) and the link stays
+    /// active, so the operator can retry.
+    #[error(
+        "Disconnect stopped while {failed_step}, after {projects_reverted} project(s) were switched back to storing telemetry on this instance; that change was kept and the Cloud link is still active. Retry the disconnect. Cause: {source}"
+    )]
+    DisconnectIncomplete {
+        /// Projects switched back since the disconnect was first attempted.
+        projects_reverted: usize,
+        /// Of those, the ones this attempt switched back (the rest were
+        /// already reported by an earlier attempt).
+        reverted_by_this_attempt: usize,
+        failed_step: &'static str,
+        #[source]
+        source: Box<CloudServiceError>,
+    },
+}
+
+/// What a completed [`CloudService::disconnect`] did.
+#[derive(Debug)]
+pub struct Disconnected {
+    pub status: CloudStatus,
+    pub backup_credential_revoked: bool,
+    pub console_oidc_revoked: bool,
+    /// Projects switched back to local span storage since the disconnect was
+    /// first attempted, including by attempts that stopped at a later step.
+    pub projects_reverted: usize,
+    /// Of those, the ones this attempt switched back.
+    pub reverted_by_this_attempt: usize,
+}
+
+/// Wrap a failure after the disconnect's telemetry fallback, so it says how
+/// many projects already moved to local storage and which step failed.
+fn disconnect_incomplete(
+    projects_reverted: usize,
+    reverted_by_this_attempt: usize,
+    failed_step: &'static str,
+) -> impl FnOnce(CloudServiceError) -> CloudServiceError {
+    move |source| {
+        if projects_reverted == 0 {
+            return source;
+        }
+        CloudServiceError::DisconnectIncomplete {
+            projects_reverted,
+            reverted_by_this_attempt,
+            failed_step,
+            source: Box::new(source),
+        }
+    }
 }
 
 /// Outcome of attempting to provision a Cloud-managed backup source as part
@@ -921,9 +971,29 @@ impl CloudService {
             }
         } else {
             self.set_configuration_issue(None);
+            self.record_link_binding().await;
         }
         self.start_flusher();
         Ok(())
+    }
+
+    /// Record the link this server applied as its database's link, so a tool
+    /// that loads a link from a data directory can tell whether it is this
+    /// database's. Best effort: a failure leaves the previous record, which
+    /// that tool then refuses to send under, so nothing leaves under a link
+    /// the database has not been seen with.
+    async fn record_link_binding(&self) {
+        let Some(destination) = self.link.destination() else {
+            return;
+        };
+        if let Err(error) =
+            crate::link_binding::record_link_binding(self.db.as_ref(), &destination).await
+        {
+            tracing::warn!(
+                %error,
+                "Could not record which Cloud link belongs to this database; the standalone Cloud telemetry backfill refuses to send until the server records it"
+            );
+        }
     }
 
     pub async fn capability(&self) -> CloudCapability {
@@ -1329,10 +1399,13 @@ impl CloudService {
         let _enrollment = self.enrollment_lock.lock().await;
         let _backup = self.managed_backup_reconcile_lock.lock().await;
         self.configure_link_for_enrollment(authority).await?;
-        self.link
+        let enrollment = self
+            .link
             .enroll(code)
             .await
-            .map_err(CloudServiceError::Client)
+            .map_err(CloudServiceError::Client)?;
+        self.record_link_binding().await;
+        Ok(enrollment)
     }
 
     /// [`Self::enroll_link`] for a caller with no operator behind it: redeems
@@ -1358,10 +1431,13 @@ impl CloudService {
         let _backup = self.managed_backup_reconcile_lock.lock().await;
         self.configure_link_for_enrollment(BackupScheduleAuthority::InstanceAdmin)
             .await?;
-        self.link
+        let enrollment = self
+            .link
             .enroll_if_unlinked(code)
             .await
-            .map_err(CloudServiceError::Client)
+            .map_err(CloudServiceError::Client)?;
+        self.record_link_binding().await;
+        Ok(enrollment)
     }
 
     /// Apply the `TEMPS_CLOUD_BACKEND_URL` one-shot bootstrap input: validate
@@ -1655,7 +1731,7 @@ impl CloudService {
     pub async fn disconnect(
         &self,
         authority: BackupScheduleAuthority,
-    ) -> Result<(CloudStatus, bool, bool), CloudServiceError> {
+    ) -> Result<Disconnected, CloudServiceError> {
         if !authority.is_instance_admin() {
             return Err(CloudServiceError::ManagedBackupAdminRequired);
         }
@@ -1677,11 +1753,22 @@ impl CloudService {
             .prepare_disconnect()
             .await
             .map_err(CloudServiceError::Client)?;
+        // Every failure from here on leaves the projects the fallback moved
+        // on local storage, which is kept: it is the safe direction. Each says
+        // how many moved and which step failed, so the operator learns of the
+        // change from the error rather than from project settings later.
+        let projects_reverted = prepared.projects_reverted_since_first_attempt();
+        let reverted_by_this_attempt = prepared.projects_reverted();
+        let stopped = |failed_step| {
+            disconnect_incomplete(projects_reverted, reverted_by_this_attempt, failed_step)
+        };
         // Before the credential is revoked: a schedule that keeps firing
         // against a dead destination fails every night, and the source
         // cleanup below refuses to remove a destination a schedule still
         // points at. A failure here leaves the link intact and is reported.
-        self.release_managed_backup_schedules().await?;
+        self.release_managed_backup_schedules()
+            .await
+            .map_err(stopped("releasing the managed backup schedules"))?;
         // ADR-045 §4: revoke the managed console-access OIDC provider (and
         // its sessions) before the credential itself, the same ordering
         // `remove_managed_backup_source` already follows below.
@@ -1694,7 +1781,10 @@ impl CloudService {
         // row recording a revocation and nothing to retry. Leaving the link
         // intact instead means the operator sees the error and can retry the
         // disconnect once the database is reachable again.
-        let console_oidc_revoked = self.revoke_console_oidc_provider().await?;
+        let console_oidc_revoked = self
+            .revoke_console_oidc_provider()
+            .await
+            .map_err(stopped("revoking the managed console-access provider"))?;
         self.console_access_tx.send_if_modified(|current| {
             if *current {
                 *current = false;
@@ -1705,13 +1795,26 @@ impl CloudService {
         });
         match prepared.revoke().await {
             Ok(()) | Err(CloudError::CredentialRejected) => {}
-            Err(error) => return Err(CloudServiceError::Client(error)),
+            Err(error) => {
+                return Err(stopped("revoking the Cloud credential")(
+                    CloudServiceError::Client(error),
+                ))
+            }
         }
-        self.link.disconnect().map_err(CloudServiceError::State)?;
+        self.link
+            .disconnect()
+            .map_err(CloudServiceError::State)
+            .map_err(stopped("forgetting the Cloud credential"))?;
         let removed = self.remove_managed_backup_source().await?;
         self.set_managed_backup_setup(default_managed_backup_setup(false));
         let status = self.status().await?;
-        Ok((status, removed, console_oidc_revoked))
+        Ok(Disconnected {
+            status,
+            backup_credential_revoked: removed,
+            console_oidc_revoked,
+            projects_reverted,
+            reverted_by_this_attempt,
+        })
     }
 
     async fn has_managed_backup_source(&self) -> Result<bool, CloudServiceError> {
@@ -1944,7 +2047,14 @@ fn managed_backup_credentials_from_capability(
     })
 }
 
-fn parse_backend(value: &str, allow_loopback_development: bool) -> Result<BackendUrl, CloudError> {
+/// The backend `value` names, validated as the server validates
+/// `cloud.backend_url`: loopback origins only when loopback development is
+/// allowed. Public so a tool comparing a stored link with the settings row
+/// reads the setting exactly as `temps serve` does.
+pub fn parse_backend(
+    value: &str,
+    allow_loopback_development: bool,
+) -> Result<BackendUrl, CloudError> {
     if allow_loopback_development {
         BackendUrl::loopback_development(value)
     } else {
@@ -3479,6 +3589,55 @@ mod tests {
         }
     }
 
+    /// The standalone Cloud backfill proves the link it loaded from a data
+    /// directory is this database's by comparing it with what the server
+    /// recorded. The server records it once it has applied the link at
+    /// startup, and records nothing when the settings name a backend the link
+    /// was not issued by (the pairing startup refuses).
+    #[tokio::test]
+    async fn startup_records_the_applied_link_as_this_databases_and_only_that_one() {
+        let Some(test_db) = postgres_or_skip("link binding at startup").await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+
+        // Settings still name the default backend, which did not issue the
+        // link's credential: configure refuses, nothing is recorded.
+        let (_mismatched_dir, mismatched) = linked_cloud_service(db.clone());
+        mismatched.initialize().await.expect("startup degrades");
+        mismatched.shutdown().await;
+        assert_eq!(
+            crate::link_binding::recorded_link_binding(db.as_ref())
+                .await
+                .expect("binding read"),
+            None
+        );
+
+        let (_dir, service) = linked_cloud_service(db.clone());
+        let origin = service
+            .link
+            .destination()
+            .expect("the test link is linked")
+            .base_url;
+        service
+            .config
+            .set_cloud_backend_url(&origin)
+            .await
+            .expect("backend saved");
+        service
+            .initialize()
+            .await
+            .expect("startup applies the link");
+        service.shutdown().await;
+
+        assert_eq!(
+            crate::link_binding::recorded_link_binding(db.as_ref())
+                .await
+                .expect("binding read"),
+            service.link.destination()
+        );
+    }
+
     /// A service over a real database: real `ConfigService` settings row,
     /// real `OidcService` tables, link not enrolled.
     fn real_service(db: Arc<sea_orm::DatabaseConnection>) -> CloudService {
@@ -3788,6 +3947,106 @@ mod tests {
         assert!(service.link.is_linked());
         assert!(!service.link.is_disconnecting());
         assert_eq!(service.console_access_enabled(), console_access);
+    }
+
+    /// Switches the given number of Cloud-primary projects back to local
+    /// storage on its first run, and finds none left on later runs, as the
+    /// real fallback would.
+    struct RevertingTelemetryFallback {
+        remaining: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl temps_cloud_client::CloudTelemetryFallback for RevertingTelemetryFallback {
+        async fn revert_to_local(
+            &self,
+            _reason: temps_cloud_client::CloudFallbackReason,
+        ) -> Result<usize, temps_cloud_client::CloudFallbackFailed> {
+            Ok(self.remaining.swap(0, std::sync::atomic::Ordering::AcqRel))
+        }
+    }
+
+    /// An OIDC service whose database fails every query, so revoking the
+    /// managed console-access provider fails.
+    fn failing_oidc_service() -> Arc<temps_auth::oidc_service::OidcService> {
+        let oidc_db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_errors(vec![
+                    sea_orm::DbErr::Custom(
+                        "connection reset while revoking the managed provider".to_string(),
+                    ),
+                    sea_orm::DbErr::Custom(
+                        "connection reset while revoking the managed provider".to_string(),
+                    ),
+                ])
+                .into_connection(),
+        );
+        Arc::new(temps_auth::oidc_service::OidcService::new(
+            oidc_db.clone(),
+            Arc::new(EncryptionService::new_from_password("oidc-revocation-test")),
+            Arc::new(temps_auth::UserService::new(
+                oidc_db,
+                Arc::new(
+                    temps_core::EncryptionService::new(&"7a".repeat(32))
+                        .expect("fixed test key must be valid"),
+                ),
+            )),
+        ))
+    }
+
+    /// The telemetry fallback runs first, so a later step that fails leaves
+    /// projects on local storage behind a link still active. That is kept
+    /// (the safe direction), but the error says how many moved and what
+    /// failed, and a retry, whose own fallback finds nothing left to move,
+    /// still reports them.
+    #[tokio::test]
+    async fn a_disconnect_stopped_after_its_fallback_reports_the_projects_it_moved_and_so_does_the_retry(
+    ) {
+        // One managed-backup lookup per attempt, each finding nothing.
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![
+                    Vec::<temps_entities::s3_sources::Model>::new(),
+                    Vec::<temps_entities::s3_sources::Model>::new(),
+                ])
+                .into_connection(),
+        );
+        let (_temp, service) = linked_cloud_service(db);
+        service
+            .link
+            .set_telemetry_fallback(Arc::new(RevertingTelemetryFallback {
+                remaining: std::sync::atomic::AtomicUsize::new(3),
+            }));
+        service.set_oidc_service(failing_oidc_service());
+
+        for (attempt, reverted_by_this_attempt) in [(1, 3), (2, 0)] {
+            let error = service
+                .disconnect(BackupScheduleAuthority::InstanceAdmin)
+                .await
+                .expect_err("a failed console-provider revocation fails the disconnect");
+            match &error {
+                CloudServiceError::DisconnectIncomplete {
+                    projects_reverted,
+                    reverted_by_this_attempt: by_attempt,
+                    failed_step,
+                    source,
+                } => {
+                    assert_eq!(*projects_reverted, 3, "attempt {attempt}: {error}");
+                    assert_eq!(*by_attempt, reverted_by_this_attempt, "attempt {attempt}");
+                    assert_eq!(*failed_step, "revoking the managed console-access provider");
+                    assert!(
+                        matches!(**source, CloudServiceError::ConsoleOidcProvisioning(_)),
+                        "attempt {attempt}: {source}"
+                    );
+                }
+                other => panic!("attempt {attempt}: expected DisconnectIncomplete, got {other}"),
+            }
+            assert!(
+                error.to_string().contains("3 project(s)"),
+                "the message names the count: {error}"
+            );
+            assert!(service.link.is_linked(), "the link stays active to retry");
+        }
     }
 
     /// SECURITY: disconnecting must not report success while the managed

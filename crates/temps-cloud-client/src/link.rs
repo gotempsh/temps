@@ -41,6 +41,10 @@ use crate::state::{EnrollmentState, PendingSubmission};
 use crate::status::{LinkStatus, MirrorHealth};
 use crate::{BackendUrl, CloudClient, CloudError, CloudFeatureSwitches};
 
+mod destination;
+use destination::refuse_origin_change;
+pub use destination::LinkedDestination;
+
 /// Spans per shipment. Small enough that one failure loses little progress.
 const BATCH_SIZE: usize = 500;
 /// Number of producer batches accepted before the mirror starts shedding load.
@@ -181,12 +185,21 @@ pub struct PreparedDisconnect<'a> {
     link: &'a CloudLink,
     disconnecting: DisconnectingGuard<'a>,
     reverted: usize,
+    reverted_since_first_attempt: usize,
 }
 
 impl PreparedDisconnect<'_> {
     /// How many projects were switched back to local span storage.
     pub fn projects_reverted(&self) -> usize {
         self.reverted
+    }
+
+    /// How many projects this disconnect has switched back to local span
+    /// storage, counting earlier attempts that stopped before the credential
+    /// was forgotten. A retry finds those projects already local and reverts
+    /// none itself; this is what it reports.
+    pub fn projects_reverted_since_first_attempt(&self) -> usize {
+        self.reverted_since_first_attempt
     }
 
     /// Revoke the credential at its issuing backend. Local state is left for
@@ -591,6 +604,11 @@ pub struct CloudLink {
     /// so the error can name the settings change that already happened instead
     /// of leaving the operator to discover it in project settings later.
     telemetry_reverted_projects: AtomicUsize,
+    /// Projects switched back to local span storage by disconnect attempts
+    /// since the last completed disconnect. An attempt that stops after its
+    /// fallback (a later step failed) leaves them local; the retry reverts
+    /// none itself and reports this instead. Cleared by [`CloudLink::disconnect`].
+    disconnect_reverted_projects: AtomicUsize,
     /// Counts telemetry-export switch-offs, so the outbox worker can run the
     /// (async) fallback that [`CloudLink::set_feature_switches`] cannot run
     /// itself. A fallback is owed while this is ahead of
@@ -843,6 +861,7 @@ impl CloudLink {
             telemetry_fallback: RwLock::new(None),
             consent: RwLock::new(None),
             telemetry_reverted_projects: AtomicUsize::new(0),
+            disconnect_reverted_projects: AtomicUsize::new(0),
             telemetry_fallback_requested: AtomicU64::new(0),
             telemetry_fallback_completed: AtomicU64::new(0),
             credential_change: Arc::new(tokio::sync::RwLock::new(())),
@@ -1523,12 +1542,7 @@ impl CloudLink {
         let next_url = backend.as_str().to_string();
         let next_allows_loopback = backend.allows_loopback_development();
         if let Some(existing) = guard.as_ref() {
-            if existing.is_linked() && existing.base_url != next_url {
-                return Err(crate::state::StateError::BackendChangeRequiresDisconnect {
-                    current: existing.base_url.clone(),
-                    requested: next_url,
-                });
-            }
+            refuse_origin_change(existing, &next_url)?;
             // Nothing changes, so there is nothing to persist and no new
             // generation: every enrollment configures the link first, and a
             // bump here would refuse the batches of a running job as
@@ -1837,10 +1851,15 @@ impl CloudLink {
             }
             None => 0,
         };
+        let reverted_since_first_attempt = self
+            .disconnect_reverted_projects
+            .fetch_add(reverted, Ordering::AcqRel)
+            .saturating_add(reverted);
         Ok(PreparedDisconnect {
             link: self,
             disconnecting,
             reverted,
+            reverted_since_first_attempt,
         })
     }
 
@@ -2109,6 +2128,8 @@ impl CloudLink {
         self.clear_scoped_submission();
         self.bump_generation_under_spool_lock(true);
         self.credential_rejected.store(false, Ordering::SeqCst);
+        self.disconnect_reverted_projects
+            .store(0, Ordering::Release);
         *self.health.write().unwrap_or_else(|p| p.into_inner()) = MirrorHealth::Healthy;
         Ok(())
     }

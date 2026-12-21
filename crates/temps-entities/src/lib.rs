@@ -70,6 +70,7 @@ pub mod cli_login_sessions;
 pub mod cloud_analytics_write_mode;
 pub mod cloud_backup_mirror_cursors;
 pub mod cloud_backup_mirror_states;
+pub mod cloud_link_binding;
 pub mod cloud_telemetry_backfills;
 pub mod cloud_telemetry_bulk_job_projects;
 pub mod cloud_telemetry_bulk_jobs;

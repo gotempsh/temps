@@ -61,7 +61,7 @@ pub use installation_secrets::{
 pub use retention::{settings_retention_resolver, RETENTION_REFRESH_INTERVAL};
 pub use service::{
     anonymous_telemetry_preference, installation_mode, stateless_instance_id,
-    stateless_telemetry_anonymous_id, stored_clickhouse_compression,
+    stateless_telemetry_anonymous_id, stored_clickhouse_compression, stored_cloud_backend_url,
     stored_cloud_telemetry_enabled, CloudExternalUrl, ClusterCaRotationResult, ClusterNetworkState,
     ConfigService, ConfigServiceError, EffectiveTelemetryPolicies, InstallationMode,
     RetentionPolicy, ServerConfig, SettingsRevisionCheck, SettingsUpdateResult,

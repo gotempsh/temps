@@ -166,6 +166,26 @@ fn backfill_data_dir(
     })
 }
 
+/// Whether this database belongs to a stateless control plane, refusing a run
+/// whose own stateless setting disagrees with it.
+async fn stateless_matches_database(
+    db: &sea_orm::DatabaseConnection,
+    bootstrap_stateless: bool,
+) -> anyhow::Result<bool> {
+    let persisted_mode = temps_config::installation_mode(db).await?;
+    if persisted_mode.is_stateless() && !bootstrap_stateless {
+        return Err(anyhow::anyhow!(
+            "This database belongs to a stateless control plane. Re-run the Cloud telemetry backfill with TEMPS_STATELESS=true and the original injected configuration."
+        ));
+    }
+    if bootstrap_stateless && !persisted_mode.is_stateless() {
+        return Err(anyhow::anyhow!(
+            "Cloud telemetry backfill requires a database already bound to a stateless control plane; complete stateless adoption with `temps serve` first."
+        ));
+    }
+    Ok(persisted_mode.is_stateless())
+}
+
 async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
     print_header();
 
@@ -193,18 +213,7 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
         None
     };
     let db = temps_database::connect_without_migrations(database_url).await?;
-    let persisted_mode = temps_config::installation_mode(db.as_ref()).await?;
-    if persisted_mode.is_stateless() && !bootstrap_stateless {
-        return Err(anyhow::anyhow!(
-            "This database belongs to a stateless control plane. Re-run the Cloud telemetry backfill with TEMPS_STATELESS=true and the original injected configuration."
-        ));
-    }
-    if bootstrap_stateless && !persisted_mode.is_stateless() {
-        return Err(anyhow::anyhow!(
-            "Cloud telemetry backfill requires a database already bound to a stateless control plane; complete stateless adoption with `temps serve` first."
-        ));
-    }
-    let stateless = persisted_mode.is_stateless();
+    let stateless = stateless_matches_database(db.as_ref(), bootstrap_stateless).await?;
     // After the mode checks, which only read, so a run they reject creates
     // no secret files; before migrations, so a missing or malformed key
     // fails with nothing changed.
@@ -225,7 +234,13 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
     let policies = CloudPolicyCache::new(db.clone());
     let policy = policies.resolve_project(args.project).await?;
 
+    // Proven before anything is sent, reported in the plan either way, and
+    // enforced only after `--dry-run` returns: an estimate sends nothing, so
+    // it stays available while the operator fixes what did not match.
+    let destination = backfill_destination(&link, db.as_ref(), &data_dir).await;
+
     print_plan(&args, &source, &policy, from, to);
+    print_destination(&destination);
 
     // Always estimate first: it is the `--dry-run` answer, the progress bar's
     // denominator, and — because it refuses on the same conditions a real run
@@ -243,6 +258,9 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
         );
         return Ok(());
     }
+
+    // The destination printed with the plan; a live run needs it proven.
+    destination?;
 
     if estimate.spans == 0 {
         println!(
@@ -647,6 +665,132 @@ async fn apply_stored_telemetry_switch(
     Ok(())
 }
 
+/// Why a live send was refused: the loaded Cloud link cannot be shown to be
+/// the one this database's server uses, or it would send somewhere other than
+/// the backend this database names.
+#[derive(Debug, PartialEq, thiserror::Error)]
+enum DestinationRefused {
+    #[error(
+        "Could not read {what} from the database, so the destination cannot be checked: {reason}"
+    )]
+    Unreadable { what: &'static str, reason: String },
+    #[error(
+        "This database names {configured:?} as its Temps Cloud backend, which is not a valid backend: {reason}"
+    )]
+    InvalidBackend { configured: String, reason: String },
+    #[error(
+        "The Cloud link in {data_dir} holds no credential, so there is nowhere to send spans. Link this instance first, or pass the --data-dir of the server that uses this database."
+    )]
+    NotLinked { data_dir: String },
+    #[error("The Cloud link in {data_dir} could not be read: {reason}")]
+    LinkUnreadable { data_dir: String, reason: String },
+    #[error(
+        "This database names {configured} as its Temps Cloud backend, but the Cloud link in {data_dir} was issued by {link_origin}. `temps serve` refuses this pairing at startup; this run sends nothing either. Pass the --data-dir of the server that uses this database, or fix the backend in Cloud settings."
+    )]
+    BackendMismatch {
+        configured: String,
+        link_origin: String,
+        data_dir: String,
+    },
+    #[error(
+        "This database has no record of which Cloud link its server uses, so the link in {data_dir} (instance {link_instance_id}) cannot be shown to be its own. Start `temps serve` with this database once, so it records its link, then re-run."
+    )]
+    NoRecordedLink {
+        data_dir: String,
+        link_instance_id: uuid::Uuid,
+    },
+    #[error(
+        "The Cloud link in {data_dir} is instance {link_instance_id} at {link_origin}, but this database's server uses instance {recorded_instance_id} at {recorded_origin}. Sending would ship this database's spans under another installation's credential. Pass the --data-dir of the server that uses this database."
+    )]
+    LinkBelongsElsewhere {
+        data_dir: String,
+        link_instance_id: uuid::Uuid,
+        link_origin: String,
+        recorded_instance_id: uuid::Uuid,
+        recorded_origin: String,
+    },
+}
+
+/// Where a live run would send this database's spans, proven before anything
+/// is sent: the loaded link holds a credential, the backend this database's
+/// settings name is the one that credential was issued by (the comparison
+/// `temps serve` makes at startup), and the link is the one this database's
+/// server recorded as its own. A key that decrypts the link proves only that
+/// the data directory and the key belong together, not that either belongs
+/// to this database.
+async fn backfill_destination(
+    link: &temps_cloud_client::CloudLink,
+    db: &sea_orm::DatabaseConnection,
+    data_dir: &Path,
+) -> Result<temps_cloud_client::LinkedDestination, DestinationRefused> {
+    let data_dir_text = data_dir.display().to_string();
+    let configured = temps_config::stored_cloud_backend_url(db)
+        .await
+        .map_err(|error| DestinationRefused::Unreadable {
+            what: "the configured Temps Cloud backend",
+            reason: error.to_string(),
+        })?;
+    let backend = temps_cloud::parse_backend(&configured, link.allows_loopback_development())
+        .map_err(|error| DestinationRefused::InvalidBackend {
+            configured: configured.clone(),
+            reason: error.to_string(),
+        })?;
+    let linked = match link.linked_destination(&backend) {
+        Ok(Some(linked)) => linked,
+        Ok(None) => {
+            return Err(DestinationRefused::NotLinked {
+                data_dir: data_dir_text,
+            })
+        }
+        Err(temps_cloud_client::state::StateError::BackendChangeRequiresDisconnect {
+            current,
+            requested,
+        }) => {
+            return Err(DestinationRefused::BackendMismatch {
+                configured: requested,
+                link_origin: current,
+                data_dir: data_dir_text,
+            })
+        }
+        Err(error) => {
+            return Err(DestinationRefused::LinkUnreadable {
+                data_dir: data_dir_text,
+                reason: error.to_string(),
+            })
+        }
+    };
+    let recorded = temps_cloud::recorded_link_binding(db)
+        .await
+        .map_err(|error| DestinationRefused::Unreadable {
+            what: "which Cloud link this database's server uses",
+            reason: error.to_string(),
+        })?;
+    link_is_this_databases(linked, recorded, data_dir_text)
+}
+
+fn link_is_this_databases(
+    linked: temps_cloud_client::LinkedDestination,
+    recorded: Option<temps_cloud_client::LinkedDestination>,
+    data_dir: String,
+) -> Result<temps_cloud_client::LinkedDestination, DestinationRefused> {
+    let Some(recorded) = recorded else {
+        return Err(DestinationRefused::NoRecordedLink {
+            data_dir,
+            link_instance_id: linked.instance_id,
+        });
+    };
+    if recorded != linked {
+        return Err(DestinationRefused::LinkBelongsElsewhere {
+            data_dir,
+            link_instance_id: linked.instance_id,
+            link_origin: linked.base_url,
+            recorded_instance_id: recorded.instance_id,
+            recorded_origin: recorded.base_url,
+        });
+    }
+    Ok(linked)
+}
+
 fn checkpoint_path(args: &CloudTelemetryBackfillArgs, data_dir: &Path) -> PathBuf {
     args.state_file
         .clone()
@@ -758,6 +902,26 @@ fn print_plan(
                 .join(", ")
                 .bright_cyan()
         );
+    }
+    println!();
+}
+
+fn print_destination(
+    destination: &Result<temps_cloud_client::LinkedDestination, DestinationRefused>,
+) {
+    match destination {
+        Ok(destination) => println!(
+            "{} Sending to: {} (Cloud instance {})",
+            "→".bright_blue(),
+            destination.base_url.bright_cyan(),
+            destination.instance_id.to_string().bright_cyan()
+        ),
+        Err(refused) => println!(
+            "{} Sending to: {} — {}",
+            "!".bright_yellow(),
+            "nowhere; a live run is refused".bright_yellow(),
+            refused
+        ),
     }
     println!();
 }
@@ -1153,6 +1317,186 @@ mod tests {
 
             assert_eq!(link.telemetry_enabled(), enabled);
         }
+    }
+
+    /// A link holding a credential for `base_url`, as the data directory of
+    /// an installation linked to that backend would.
+    fn linked_link(
+        base_url: &str,
+        instance_id: uuid::Uuid,
+    ) -> (tempfile::TempDir, temps_cloud_client::CloudLink) {
+        let directory = tempfile::tempdir().expect("temporary data directory");
+        let state_dir = directory.path().join("cloud-link");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        std::fs::write(
+            state_dir.join("state.json"),
+            serde_json::json!({
+                "instance_id": instance_id,
+                "base_url": base_url,
+                "allow_loopback_development": true,
+                "token": "test-link-token",
+                "tenant_id": serde_json::Value::Null,
+                "account_email": serde_json::Value::Null,
+            })
+            .to_string(),
+        )
+        .expect("state file");
+        let link = temps_cloud_client::CloudLink::load_for_loopback_development(
+            directory.path().to_path_buf(),
+            "test-agent",
+        );
+        (directory, link)
+    }
+
+    fn backend(value: &str) -> String {
+        temps_cloud::parse_backend(value, true)
+            .expect("a loopback test backend")
+            .as_str()
+            .to_string()
+    }
+
+    /// The database's settings row naming `backend_url`, then the link its
+    /// server recorded (none when `recorded` is `None`).
+    fn database_naming(
+        backend_url: &str,
+        recorded: Option<temps_cloud_client::LinkedDestination>,
+    ) -> sea_orm::DatabaseConnection {
+        let settings = temps_entities::settings::Model {
+            id: 1,
+            data: serde_json::json!({"cloud": {"backend_url": backend_url}}),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let binding: Vec<temps_entities::cloud_link_binding::Model> = recorded
+            .into_iter()
+            .map(|recorded| temps_entities::cloud_link_binding::Model {
+                id: 1,
+                link_instance_id: recorded.instance_id,
+                backend_url: recorded.base_url,
+                recorded_at: chrono::Utc::now(),
+            })
+            .collect();
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![settings]])
+            .append_query_results(vec![binding])
+            .into_connection()
+    }
+
+    /// Installation B's database with installation A's data directory: A's
+    /// key decrypts A's link, so the run used to send B's spans with A's
+    /// token. B's server recorded its own link, which is not A's.
+    #[tokio::test]
+    async fn a_link_from_another_installations_data_directory_is_refused() {
+        let origin = backend("http://127.0.0.1:9");
+        let installation_a = uuid::Uuid::new_v4();
+        let installation_b = uuid::Uuid::new_v4();
+        let (directory, link) = linked_link(&origin, installation_a);
+        let database_b = database_naming(
+            &origin,
+            Some(temps_cloud_client::LinkedDestination {
+                instance_id: installation_b,
+                base_url: origin.clone(),
+            }),
+        );
+
+        let refused = backfill_destination(&link, &database_b, directory.path())
+            .await
+            .expect_err("another installation's link is refused");
+
+        assert!(
+            matches!(
+                &refused,
+                DestinationRefused::LinkBelongsElsewhere {
+                    link_instance_id,
+                    recorded_instance_id,
+                    ..
+                } if *link_instance_id == installation_a && *recorded_instance_id == installation_b
+            ),
+            "{refused}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_database_with_no_recorded_link_is_refused_rather_than_trusted() {
+        let origin = backend("http://127.0.0.1:9");
+        let (directory, link) = linked_link(&origin, uuid::Uuid::new_v4());
+        let database = database_naming(&origin, None);
+
+        let refused = backfill_destination(&link, &database, directory.path())
+            .await
+            .expect_err("an unrecorded pairing cannot be proven");
+
+        assert!(
+            matches!(refused, DestinationRefused::NoRecordedLink { .. }),
+            "{refused}"
+        );
+    }
+
+    /// The settings row names one backend and the link was issued by
+    /// another: `temps serve` refuses this pairing at startup, and so does a
+    /// live run, before it reads anything else.
+    #[tokio::test]
+    async fn a_link_issued_by_another_backend_than_the_configured_one_is_refused() {
+        let link_origin = backend("http://127.0.0.1:9");
+        let configured = backend("http://127.0.0.1:10");
+        let instance = uuid::Uuid::new_v4();
+        let (directory, link) = linked_link(&link_origin, instance);
+        let database = database_naming(
+            &configured,
+            Some(temps_cloud_client::LinkedDestination {
+                instance_id: instance,
+                base_url: link_origin.clone(),
+            }),
+        );
+
+        let refused = backfill_destination(&link, &database, directory.path())
+            .await
+            .expect_err("a backend mismatch is refused");
+
+        assert_eq!(
+            refused,
+            DestinationRefused::BackendMismatch {
+                configured,
+                link_origin,
+                data_dir: directory.path().display().to_string(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn the_destination_is_the_link_this_databases_server_recorded() {
+        let origin = backend("http://127.0.0.1:9");
+        let instance = uuid::Uuid::new_v4();
+        let recorded = temps_cloud_client::LinkedDestination {
+            instance_id: instance,
+            base_url: origin.clone(),
+        };
+        let (directory, link) = linked_link(&origin, instance);
+        let database = database_naming(&origin, Some(recorded.clone()));
+
+        assert_eq!(
+            backfill_destination(&link, &database, directory.path()).await,
+            Ok(recorded)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unlinked_data_directory_has_nowhere_to_send() {
+        let directory = tempfile::tempdir().expect("temporary data directory");
+        let link = temps_cloud_client::CloudLink::load_for_loopback_development(
+            directory.path().to_path_buf(),
+            "test-agent",
+        );
+        let database = database_naming(&backend("http://127.0.0.1:9"), None);
+
+        let refused = backfill_destination(&link, &database, directory.path())
+            .await
+            .expect_err("no credential, no destination");
+
+        assert!(
+            matches!(refused, DestinationRefused::NotLinked { .. }),
+            "{refused}"
+        );
     }
 
     #[tokio::test]

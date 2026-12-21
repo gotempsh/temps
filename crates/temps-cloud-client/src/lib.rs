@@ -51,7 +51,8 @@ pub use heartbeat::{ConsoleLogoutOutcome, ConsoleLogoutSink};
 pub use link::{
     CloudFallbackFailed, CloudFallbackReason, CloudLink, CloudTelemetryFallback, CredentialHold,
     CredentialScopeRefused, Enrollment, EnrollmentKind, FirstLinkEnrollment, FlushOutcome,
-    OutboxShipOutcome, PreparedDisconnect, ScopedOfferCheck, SubmissionScope, SubmissionScopeBusy,
+    LinkedDestination, OutboxShipOutcome, PreparedDisconnect, ScopedOfferCheck, SubmissionScope,
+    SubmissionScopeBusy,
 };
 pub use outbox::{
     ClaimedSpan, ClaimedTelemetryRow, DeadLetterSummary, DeliveryFailureSummary, DeliveryGap,
