@@ -5026,7 +5026,7 @@ Check whether a notification of the given severity would be delivered
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--severity <value>` | Severity of the notification to check: debug, info, warning, error, critical or emergency [required] | - | No |
-| `--project-id <n>` | Project the notification would be about; absent, routes filtered by project count as covering it | - | No |
+| `--project-id <n>` | Project the notification would be about; absent, it carries no project and routes filtered by project do not cover it | - | No |
 | `--environment-id <n>` | Environment of the project the notification would be about | - | No |
 | `--without-environment` | The notification carries no environment (a metric rule saved without one, a platform alarm), so routes narrowed to an environment do not cover it | - | No |
 | `--no-without-environment` | Set without_environment to false | - | No |

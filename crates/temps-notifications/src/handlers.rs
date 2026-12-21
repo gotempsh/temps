@@ -2830,8 +2830,9 @@ pub struct NotificationDeliveryCoverageQuery {
     /// Severity of the notification to check: debug, info, warning, error,
     /// critical or emergency.
     pub severity: String,
-    /// Project the notification would be about. Absent: routes filtered by
-    /// project count as covering it.
+    /// Project the notification would be about. Absent: the notification
+    /// carries no project (an alarm of a database linked to none), so routes
+    /// filtered by project do not cover it.
     pub project_id: Option<i32>,
     /// Environment of `project_id` the notification would be about. Absent:
     /// routes narrowed to an environment count as covering it, unless
@@ -2943,8 +2944,8 @@ async fn get_notification_delivery_coverage(
     if query.without_environment {
         route_query = route_query.without_environment();
     }
-    // Only the routes the caller sees whole count: one that also forwards a
-    // project they cannot access is neither listed nor counted as delivering.
+    // A route counts through the projects the caller can access, even when it
+    // also forwards others: those are neither matched nor named.
     let visibility = route_visibility(
         &auth,
         &app_state.project_access_checker,
@@ -5075,11 +5076,11 @@ mod tests {
         test_db.cleanup_all_tables().await.ok();
     }
 
-    /// Coverage without a project matches routes of any project: a member
-    /// must not count (nor learn the id of) a route of a project they cannot
-    /// access.
+    /// A route shared with a project the member cannot access still delivers
+    /// their own project's notifications, so it covers them, without naming
+    /// the other project. A route of only the other project never does.
     #[tokio::test]
-    async fn coverage_counts_for_a_member_only_routes_they_see_whole() {
+    async fn coverage_counts_for_a_member_routes_shared_with_a_hidden_project() {
         let Some((test_db, state)) = console_flow_state().await else {
             return;
         };
@@ -5087,12 +5088,13 @@ mod tests {
             member_state(&test_db, &state, "coverage-own", "coverage-other").await;
         let provider = routeless_provider(&state, "coverage-hook").await;
         let other_route = admin_route(&state, "Other", provider, vec![whole(other_project)]).await;
-        let coverage = |auth: temps_authz::AuthContext| {
+        let coverage = |auth: temps_authz::AuthContext, project_id: i32| {
             let state = state.clone();
             async move {
-                let query: NotificationDeliveryCoverageQuery =
-                    serde_json::from_value(serde_json::json!({"severity": "error"}))
-                        .expect("coverage query should parse");
+                let query: NotificationDeliveryCoverageQuery = serde_json::from_value(
+                    serde_json::json!({"severity": "error", "project_id": project_id}),
+                )
+                .expect("coverage query should parse");
                 outcome(
                     get_notification_delivery_coverage(
                         State(state),
@@ -5104,11 +5106,14 @@ mod tests {
                 .await
             }
         };
-        let (status, body) = coverage(member_auth_context()).await;
+        let (status, body) = coverage(member_auth_context(), own_project).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["configured"], false, "{body}");
         assert_eq!(body["route_ids"], serde_json::json!([]), "{body}");
-        let (_, body) = coverage(test_auth_context()).await;
+        assert_eq!(body["provider_ids"], serde_json::json!([]), "{body}");
+        let (status, body) = coverage(member_auth_context(), other_project).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (_, body) = coverage(test_auth_context(), other_project).await;
         assert_eq!(body["configured"], true, "{body}");
         assert_eq!(
             body["route_ids"],
@@ -5116,11 +5121,61 @@ mod tests {
             "{body}"
         );
 
-        // Their own project's route counts for them.
-        let own_route = admin_route(&state, "Own", provider, vec![whole(own_project)]).await;
-        let (_, body) = coverage(member_auth_context()).await;
+        let shared_route = admin_route(
+            &state,
+            "Shared",
+            provider,
+            vec![whole(own_project), whole(other_project)],
+        )
+        .await;
+        let (_, body) = coverage(member_auth_context(), own_project).await;
         assert_eq!(body["configured"], true, "{body}");
-        assert_eq!(body["route_ids"], serde_json::json!([own_route]), "{body}");
+        assert_eq!(
+            body["route_ids"],
+            serde_json::json!([shared_route]),
+            "{body}"
+        );
+        assert_eq!(
+            body["provider_ids"],
+            serde_json::json!([provider]),
+            "{body}"
+        );
+
+        test_db.cleanup_all_tables().await.ok();
+    }
+
+    /// A notification without a project is delivered only through routes
+    /// without a project filter, so coverage asked without one must not count
+    /// a route of some project.
+    #[tokio::test]
+    async fn coverage_without_a_project_counts_only_routes_for_every_project() {
+        let Some((test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let (project_id, _) =
+            crate::routing::tests::insert_project(test_db.db.as_ref(), "unlinked-shop").await;
+        let provider = routeless_provider(&state, "unlinked-hook").await;
+        let filtered = admin_route(&state, "Shop", provider, vec![whole(project_id)]).await;
+        let query = serde_json::json!({"severity": "critical", "source": "metric_alert"});
+
+        let (status, body) = route_coverage(&state, query.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["configured"], false, "{body}");
+        assert!(
+            body["route_ids"]
+                .as_array()
+                .is_some_and(|ids| !ids.contains(&serde_json::json!(filtered))),
+            "{body}"
+        );
+
+        let every_project = admin_route(&state, "Everything", provider, vec![]).await;
+        let (_, body) = route_coverage(&state, query).await;
+        assert_eq!(body["configured"], true, "{body}");
+        assert_eq!(
+            body["route_ids"],
+            serde_json::json!([every_project]),
+            "{body}"
+        );
 
         test_db.cleanup_all_tables().await.ok();
     }

@@ -711,10 +711,9 @@ fn coverage_and_delivery_agree_on_a_filter_of_unknown_sources() {
 }
 
 #[test]
-fn a_partial_query_treats_what_it_does_not_know_as_any() {
+fn a_partial_query_treats_an_unknown_environment_or_source_as_any() {
     let rows = [row(1, Some(10))];
     let sources = vec!["uptime".to_string()];
-    assert!(RouteQuery::partial(None, None, None).matches_projects(true, &rows));
     assert!(RouteQuery::partial(None, None, None).matches_sources(Some(&sources)));
     assert!(RouteQuery::partial(Some(1), None, None).matches_projects(true, &rows));
     assert!(!RouteQuery::partial(Some(2), None, None).matches_projects(true, &rows));
@@ -723,6 +722,47 @@ fn a_partial_query_treats_what_it_does_not_know_as_any() {
         !RouteQuery::partial(None, None, Some(NotificationSource::Platform))
             .matches_sources(Some(&sources))
     );
+}
+
+/// Coverage asked without a project is about a notification that carries
+/// none (an alarm of a database linked to no project), so it must agree with
+/// delivery: only a route without a project filter covers it.
+#[test]
+fn coverage_and_delivery_agree_on_a_notification_without_a_project() {
+    let rows = [row(1, None)];
+    let source = Some(NotificationSource::MetricAlert);
+    for query in [
+        RouteQuery::partial(None, None, source),
+        RouteQuery::partial(None, None, source).without_environment(),
+        notification_in(None, None, source),
+    ] {
+        assert!(!query.matches_projects(true, &rows), "{query:?}");
+        assert!(!query.matches_projects(true, &[]), "{query:?}");
+        assert!(query.matches_projects(false, &[]), "{query:?}");
+    }
+}
+
+/// A member of project 1 only: a route shared with project 2 delivers
+/// project 1's notifications, so it covers them; project 2's rows never
+/// match, whatever is asked.
+#[test]
+fn a_route_shared_with_a_hidden_project_covers_the_visible_one() {
+    let member = RouteVisibility::Only(HashSet::from([1]));
+    let shared = || vec![row(1, None), row(2, None)];
+    let own = RouteQuery::partial(Some(1), None, None);
+    let other = RouteQuery::partial(Some(2), None, None);
+    assert!(own.matches_visible_projects(true, shared(), &member));
+    assert!(!own.matches_visible_projects(true, vec![row(2, None)], &member));
+    assert!(!other.matches_visible_projects(true, shared(), &member));
+    assert!(!RouteQuery::any().matches_visible_projects(true, vec![row(2, None)], &member));
+    assert!(other.matches_visible_projects(true, shared(), &RouteVisibility::All));
+    assert!(own.matches_visible_projects(false, vec![], &member));
+
+    // The visible project's own environment still decides.
+    let narrowed = vec![row(1, Some(10)), row(2, None)];
+    assert!(!own
+        .without_environment()
+        .matches_visible_projects(true, narrowed, &member));
 }
 
 #[test]

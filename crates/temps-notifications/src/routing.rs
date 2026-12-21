@@ -218,18 +218,20 @@ impl RouteQuery {
         }
     }
 
-    /// What a form knows before anything is sent: each `None` is unknown and
-    /// matches any filter on that dimension.
+    /// What a form knows before anything is sent. `project_id` is always
+    /// known: `None` is a notification that carries no project, which skips
+    /// routes filtered by project as in [`Self::for_notification`]. The
+    /// environment and source may depend on the event, so `None` there is
+    /// unknown and matches any filter on that dimension.
     pub fn partial(
         project_id: Option<i32>,
         environment_id: Option<i32>,
         source: Option<NotificationSource>,
     ) -> Self {
-        let known =
-            |value: Option<i32>| value.map_or(Scope::Any, |value| Scope::Exactly(Some(value)));
         Self {
-            project: known(project_id),
-            environment: known(environment_id),
+            project: Scope::Exactly(project_id),
+            environment: environment_id
+                .map_or(Scope::Any, |environment| Scope::Exactly(Some(environment))),
             source: source.map_or(Scope::Any, |source| {
                 Scope::Exactly(Some(SourceSet::of([source])))
             }),
@@ -262,6 +264,19 @@ impl RouteQuery {
                 .filter_map(|stored| NotificationSource::parse(stored))
                 .any(|stored| accepted.contains(stored)),
         }
+    }
+
+    /// [`Self::matches_projects`] through the projects `visibility` shows: a
+    /// route that also forwards hidden projects still matches a visible one,
+    /// and one matching only through hidden projects does not match.
+    fn matches_visible_projects(
+        &self,
+        project_filter: bool,
+        mut projects: Vec<NotificationRouteProject>,
+        visibility: &RouteVisibility,
+    ) -> bool {
+        projects.retain(|row| visibility.sees(row.project_id));
+        self.matches_projects(project_filter, &projects)
     }
 
     fn matches_projects(
@@ -1622,10 +1637,7 @@ impl NotificationRoutingService {
             .into_iter()
             .filter(|route| {
                 let rows = projects.remove(&route.id).unwrap_or_default();
-                // A route forwarding a project the caller cannot see is not
-                // theirs to count on (nor to learn about).
-                query.matches_projects(route.project_filter, &rows)
-                    && rows.iter().all(|row| visibility.sees(row.project_id))
+                query.matches_visible_projects(route.project_filter, rows, visibility)
             })
             .map(|route| route.id)
             .collect();
@@ -1690,9 +1702,10 @@ impl NotificationRoutingService {
             .await
     }
 
-    /// [`Self::coverage`] counting only the routes `visibility` shows whole:
-    /// a route that also forwards a project the caller cannot see is left
-    /// out of the routes, and its destinations out of the providers.
+    /// [`Self::coverage`] matching routes only through the projects
+    /// `visibility` shows. A route shared with a hidden project delivers the
+    /// visible one's notifications, so it counts; a route that matches only
+    /// through hidden projects is left out, with its destinations.
     pub async fn coverage_visible(
         &self,
         severity: NotificationSeverity,
