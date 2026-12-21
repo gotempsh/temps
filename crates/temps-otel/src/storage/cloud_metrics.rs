@@ -545,6 +545,15 @@ pub enum MetricDrainError {
         source: temps_cloud_client::TelemetryOutboxError,
     },
 
+    #[error(
+        "Could not read the current Cloud telemetry consent of the projects in a metric batch; \
+         nothing was sent, and the batch stays queued with its attempt given back: {source}"
+    )]
+    Consent {
+        #[source]
+        source: temps_cloud_client::ConsentLookupError,
+    },
+
     #[error("Temps Cloud rejected an insert into {target_table} ({row_count} row(s)): {source}")]
     Insert {
         target_table: String,
@@ -579,9 +588,16 @@ pub struct MetricDrainOutcome {
 /// than retried — an undecodable row can never succeed. A row whose Cloud
 /// insert fails is left `pending` (via `record_attempt_failure`, called by the
 /// caller once this returns) so the shared retry/backoff curve applies.
+///
+/// Each project's current consent is read just before the inserts: a row
+/// whose project no longer allows `queryable` telemetry (its fidelity was
+/// lowered, or it was deleted) is dead-lettered, never sent. A downgrade is
+/// refused while rows are queued, but an ingest that resolved the project's
+/// policy before the downgrade can still enqueue after its check.
 pub async fn drain_metric_outbox_batch(
     link: &temps_cloud_client::CloudLink,
     outbox: &temps_cloud_client::TelemetryOutbox,
+    consent: &dyn temps_cloud_client::ConsentReprojector,
     batch_size: u32,
 ) -> Result<MetricDrainOutcome, MetricDrainError> {
     let claimed = outbox
@@ -719,6 +735,59 @@ pub async fn drain_metric_outbox_batch(
         dead_lettered_ids.extend(stale_ids);
     }
 
+    // Read as late as possible, after everything else that can refuse the
+    // batch, so a consent change made while it was being prepared applies.
+    // Unlike spans, a metric row has no metered shape to fall back to and no
+    // local write-back (it holds only Cloud's projection): one that may no
+    // longer leave is dead-lettered with the reason.
+    let mut batch_projects: Vec<i32> = by_table
+        .values()
+        .flatten()
+        .filter_map(|(id, _)| project_of.get(id).copied())
+        .collect();
+    batch_projects.sort_unstable();
+    batch_projects.dedup();
+    if !batch_projects.is_empty() {
+        let current = match consent.current_consent(&batch_projects).await {
+            Ok(current) => current,
+            Err(source) => {
+                give_back_claim(outbox, &claimed_ids).await;
+                return Err(MetricDrainError::Consent { source });
+            }
+        };
+        let mut withdrawn_ids = Vec::new();
+        for rows in by_table.values_mut() {
+            rows.retain(|(id, _)| {
+                let allowed = project_of
+                    .get(id)
+                    .is_some_and(|project_id| current.allows_queryable(*project_id));
+                if !allowed {
+                    withdrawn_ids.push(*id);
+                }
+                allowed
+            });
+        }
+        by_table.retain(|_, rows| !rows.is_empty());
+        if !withdrawn_ids.is_empty() {
+            tracing::warn!(
+                outbox_ids = ?withdrawn_ids,
+                "Temps Cloud metric outbox rows belong to projects that no longer allow \
+                 queryable Cloud telemetry; dead-lettering them rather than sending them"
+            );
+            const WITHDRAWN: &str = "captured while the project allowed queryable Cloud \
+                                     telemetry; its consent no longer does, so it is never sent";
+            if let Err(source) = outbox.dead_letter(&withdrawn_ids, WITHDRAWN).await {
+                give_back_claim(outbox, &claimed_ids).await;
+                return Err(MetricDrainError::DeadLetter {
+                    row_count: withdrawn_ids.len(),
+                    reason: WITHDRAWN,
+                    source,
+                });
+            }
+            dead_lettered_ids.extend(withdrawn_ids);
+        }
+    }
+
     let mut delivered_ids = Vec::new();
     for (target_table, rows) in by_table {
         let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
@@ -792,6 +861,7 @@ pub use temps_cloud_client::outbox_worker::{BASE_BACKOFF, IDLE_POLL_INTERVAL, MA
 pub async fn run_metric_outbox_worker(
     link: Arc<temps_cloud_client::CloudLink>,
     outbox: Arc<temps_cloud_client::TelemetryOutbox>,
+    consent: Arc<dyn temps_cloud_client::ConsentReprojector>,
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut backoff = BASE_BACKOFF;
@@ -800,7 +870,13 @@ pub async fn run_metric_outbox_worker(
             return;
         }
 
-        match drain_metric_outbox_batch(&link, &outbox, temps_cloud_client::OUTBOX_BATCH_SIZE).await
+        match drain_metric_outbox_batch(
+            &link,
+            &outbox,
+            consent.as_ref(),
+            temps_cloud_client::OUTBOX_BATCH_SIZE,
+        )
+        .await
         {
             Ok(outcome)
                 if outcome.delivered_ids.is_empty() && outcome.dead_lettered_ids.is_empty() =>
@@ -975,6 +1051,156 @@ mod tests {
         link
     }
 
+    /// Every project asked about may send queryable telemetry.
+    struct QueryableConsent;
+
+    #[async_trait::async_trait]
+    impl temps_cloud_client::ConsentReprojector for QueryableConsent {
+        async fn current_consent(
+            &self,
+            project_ids: &[i32],
+        ) -> Result<temps_cloud_client::AttributeConsent, temps_cloud_client::ConsentLookupError>
+        {
+            Ok(temps_cloud_client::AttributeConsent::new(
+                project_ids
+                    .iter()
+                    .map(|id| {
+                        (
+                            *id,
+                            temps_cloud_client::ProjectConsent::Queryable {
+                                allowed_keys: Default::default(),
+                            },
+                        )
+                    })
+                    .collect(),
+            ))
+        }
+    }
+
+    /// Every project asked about has lowered its fidelity.
+    struct MeteredOnlyConsent;
+
+    #[async_trait::async_trait]
+    impl temps_cloud_client::ConsentReprojector for MeteredOnlyConsent {
+        async fn current_consent(
+            &self,
+            project_ids: &[i32],
+        ) -> Result<temps_cloud_client::AttributeConsent, temps_cloud_client::ConsentLookupError>
+        {
+            Ok(temps_cloud_client::AttributeConsent::new(
+                project_ids
+                    .iter()
+                    .map(|id| (*id, temps_cloud_client::ProjectConsent::MeteredOnly))
+                    .collect(),
+            ))
+        }
+    }
+
+    /// The consent cannot be read.
+    struct UnreadableConsent;
+
+    #[async_trait::async_trait]
+    impl temps_cloud_client::ConsentReprojector for UnreadableConsent {
+        async fn current_consent(
+            &self,
+            project_ids: &[i32],
+        ) -> Result<temps_cloud_client::AttributeConsent, temps_cloud_client::ConsentLookupError>
+        {
+            Err(temps_cloud_client::ConsentLookupError {
+                project_ids: project_ids.to_vec(),
+                reason: "connection reset".to_string(),
+            })
+        }
+    }
+
+    /// A current-credential row for project 9, claimed as outbox row `id`.
+    fn current_row_claim(
+        link: &temps_cloud_client::CloudLink,
+        id: i64,
+    ) -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
+        let row = CloudMetricRow {
+            project_ref: link
+                .pseudonymize_telemetry_id("project", "9")
+                .expect("a linked link pseudonymizes"),
+            ..sample_metric_row()
+        };
+        metric_outbox_claim_row(
+            id,
+            9,
+            "otel_metrics",
+            serde_json::to_vec(&row).expect("serialize test row"),
+        )
+    }
+
+    /// An ingest that resolved the project's policy before its fidelity was
+    /// lowered can enqueue after the downgrade's queue check. The drain reads
+    /// the consent again before sending: the row is dead-lettered, never
+    /// inserted.
+    #[tokio::test]
+    async fn a_row_whose_project_no_longer_allows_queryable_telemetry_is_never_sent() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = linked_metric_link(&directory);
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![current_row_claim(&link, 4)]])
+                .append_query_results(vec![vec![settled_row()]])
+                .into_connection(),
+        );
+        let outbox = temps_cloud_client::TelemetryOutbox::new(
+            db,
+            temps_entities::cloud_telemetry_outbox::CloudTelemetryOutboxEntityType::Metric,
+            1_000_000,
+        );
+
+        // With queryable consent this row reaches the (unreachable) insert
+        // client; here it must not.
+        let outcome = drain_metric_outbox_batch(&link, &outbox, &MeteredOnlyConsent, 10)
+            .await
+            .expect("a withdrawn row is settled, not an error");
+
+        assert_eq!(outcome.dead_lettered_ids, vec![4]);
+        assert!(outcome.delivered_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_consent_sends_nothing_and_gives_the_attempt_back() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = linked_metric_link(&directory);
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![current_row_claim(&link, 5)]])
+                .append_exec_results(vec![sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let outbox = temps_cloud_client::TelemetryOutbox::new(
+            db.clone(),
+            temps_entities::cloud_telemetry_outbox::CloudTelemetryOutboxEntityType::Metric,
+            1_000_000,
+        );
+
+        let error = drain_metric_outbox_batch(&link, &outbox, &UnreadableConsent, 10)
+            .await
+            .expect_err("a batch whose consent cannot be read is not sent");
+
+        assert!(
+            matches!(error, MetricDrainError::Consent { .. }),
+            "{error:?}"
+        );
+        drop(outbox);
+        let log = Arc::try_unwrap(db)
+            .expect("the only handle")
+            .into_transaction_log();
+        assert_eq!(log.len(), 2, "claim, then give the attempt back: {log:?}");
+        assert!(
+            format!("{:?}", log[1]).contains("attempts = GREATEST(attempts - 1, 0)"),
+            "{:?}",
+            log[1]
+        );
+    }
+
     fn sample_metric_row() -> CloudMetricRow {
         CloudMetricRow {
             project_ref: "proj_ref_abc".to_string(),
@@ -1013,7 +1239,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let link = temps_cloud_client::CloudLink::load(dir.path().to_path_buf(), "0.1.0-test");
 
-        let outcome = drain_metric_outbox_batch(&link, &outbox, 10)
+        let outcome = drain_metric_outbox_batch(&link, &outbox, &QueryableConsent, 10)
             .await
             .expect("an all-undecodable batch is not itself an error");
 
@@ -1056,7 +1282,7 @@ mod tests {
 
         // Before, this row went to the insert client (here an unreachable
         // backend, so an `Insert` error).
-        let outcome = drain_metric_outbox_batch(&link, &outbox, 10)
+        let outcome = drain_metric_outbox_batch(&link, &outbox, &QueryableConsent, 10)
             .await
             .expect("a batch of stale rows sends nothing and is not an error");
 
@@ -1101,7 +1327,7 @@ mod tests {
             1_000_000,
         );
 
-        let error = drain_metric_outbox_batch(&link, &outbox, 10)
+        let error = drain_metric_outbox_batch(&link, &outbox, &QueryableConsent, 10)
             .await
             .expect_err("a dead-letter that failed is not progress");
 
@@ -1151,7 +1377,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let link = temps_cloud_client::CloudLink::load(dir.path().to_path_buf(), "0.1.0-test");
 
-        let error = drain_metric_outbox_batch(&link, &outbox, 10)
+        let error = drain_metric_outbox_batch(&link, &outbox, &QueryableConsent, 10)
             .await
             .expect_err("an unenrolled instance cannot build an insert client");
 

@@ -1907,10 +1907,19 @@ impl TempsPlugin for OtelPlugin {
                 let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
                 let worker_link = link.clone();
                 let worker_outbox = outbox.clone();
+                // Queued metrics are checked against each project's current
+                // consent before they ship, like queued spans.
+                let worker_consent: Arc<dyn temps_cloud_client::ConsentReprojector> =
+                    cloud_policy_cache.clone();
                 tokio::spawn(async move {
                     let _cancel = cancel;
-                    crate::storage::run_metric_outbox_worker(worker_link, worker_outbox, cancel_rx)
-                        .await;
+                    crate::storage::run_metric_outbox_worker(
+                        worker_link,
+                        worker_outbox,
+                        worker_consent,
+                        cancel_rx,
+                    )
+                    .await;
                 });
             }
 
