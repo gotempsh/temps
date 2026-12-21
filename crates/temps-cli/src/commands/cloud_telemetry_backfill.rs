@@ -155,6 +155,14 @@ struct CheckpointFile {
     /// organization at the same backend; this does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     destination_organization: Option<String>,
+    /// The project's pseudonym under the credential the spans before this
+    /// point were sent with. A credential renewal in the same organization
+    /// changes it, and Cloud files the spans under the new one: resuming
+    /// would skip spans it never received under that pseudonym. The
+    /// pseudonym is a keyed hash, so it records the credential without
+    /// revealing it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination_project_ref: Option<String>,
 }
 
 /// Where the spans of a run go, as a `--resume` checkpoint records it: the
@@ -167,17 +175,36 @@ struct CheckpointDestination {
     /// `None` for a link from before enrollments recorded their organization;
     /// a checkpoint for such a link cannot be resumed.
     organization: Option<uuid::Uuid>,
+    /// The project's pseudonym under the current credential; see
+    /// [`CheckpointFile::destination_project_ref`].
+    project_ref: String,
 }
 
 impl CheckpointDestination {
+    /// This run's destination for `project_id`: the verified link, its
+    /// organization, and the project's pseudonym under its credential.
+    fn of_link(
+        link: &temps_cloud_client::CloudLink,
+        linked: temps_cloud_client::LinkedDestination,
+        project_id: i32,
+    ) -> Result<Self, temps_cloud_client::CloudError> {
+        Ok(Self::new(
+            linked,
+            link.tenant_id(),
+            link.pseudonymize_telemetry_id("project", &project_id.to_string())?,
+        ))
+    }
+
     fn new(
         linked: temps_cloud_client::LinkedDestination,
         organization: Option<uuid::Uuid>,
+        project_ref: String,
     ) -> Self {
         Self {
             instance_id: linked.instance_id,
             base_url: linked.base_url,
             organization,
+            project_ref,
         }
     }
 }
@@ -200,9 +227,10 @@ enum CheckpointRefused {
 }
 
 /// Refuse a checkpoint whose recorded destination is not `destination`:
-/// another instance, origin or organization. One that recorded none of them,
-/// or no organization, cannot be shown to match; nor can any checkpoint while
-/// the link records no organization.
+/// another instance, origin, organization or credential (the project's
+/// pseudonym). One that recorded none of them, or no organization or
+/// pseudonym, cannot be shown to match; nor can any checkpoint while the link
+/// records no organization.
 fn check_checkpoint_destination(
     file: &CheckpointFile,
     destination: &CheckpointDestination,
@@ -215,16 +243,22 @@ fn check_checkpoint_destination(
         && file.destination_origin.as_deref() == Some(destination.base_url.as_str())
         && current_organization.is_some()
         && file.destination_organization == current_organization
+        && file.destination_project_ref.as_deref() == Some(destination.project_ref.as_str())
     {
         return Ok(());
     }
-    let describe = |instance: Option<&str>, origin: Option<&str>, organization: Option<&str>| {
+    let describe = |instance: Option<&str>,
+                    origin: Option<&str>,
+                    organization: Option<&str>,
+                    project_ref: Option<&str>| {
         const NOT_RECORDED: &str = "(not recorded)";
         format!(
-            "Temps Cloud instance {} at {} in organization {}",
+            "Temps Cloud instance {} at {} in organization {} under the credential that names \
+             the project {}",
             instance.unwrap_or(NOT_RECORDED),
             origin.unwrap_or(NOT_RECORDED),
             organization.unwrap_or(NOT_RECORDED),
+            project_ref.unwrap_or(NOT_RECORDED),
         )
     };
     Err(CheckpointRefused::DestinationChanged {
@@ -234,11 +268,13 @@ fn check_checkpoint_destination(
             file.destination_instance_id.as_deref(),
             file.destination_origin.as_deref(),
             file.destination_organization.as_deref(),
+            file.destination_project_ref.as_deref(),
         ),
         current_destination: describe(
             Some(&current_instance),
             Some(&destination.base_url),
             current_organization.as_deref(),
+            Some(&destination.project_ref),
         ),
     })
 }
@@ -357,7 +393,7 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
     }
 
     // The destination printed with the plan; a live run needs it proven.
-    let destination = CheckpointDestination::new(destination?, link.tenant_id());
+    let destination = CheckpointDestination::of_link(&link, destination?, args.project)?;
 
     if estimate.spans == 0 {
         println!(
@@ -1284,6 +1320,7 @@ fn persist_checkpoint(
         destination_instance_id: Some(destination.instance_id.to_string()),
         destination_origin: Some(destination.base_url.clone()),
         destination_organization: destination.organization.map(|id| id.to_string()),
+        destination_project_ref: Some(destination.project_ref.clone()),
     };
     fs::write(path, serde_json::to_string_pretty(&file)?)?;
     Ok(())
@@ -1376,6 +1413,7 @@ async fn persist_postgres_checkpoint(
         destination_instance_id: Some(destination.instance_id.to_string()),
         destination_origin: Some(destination.base_url.clone()),
         destination_organization: destination.organization.map(|id| id.to_string()),
+        destination_project_ref: Some(destination.project_ref.clone()),
     })?;
     db.execute(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
@@ -1816,7 +1854,46 @@ mod tests {
             instance_id: uuid::Uuid::from_u128(0x5eed),
             base_url: origin.to_string(),
             organization: Some(uuid::Uuid::from_u128(0x0a)),
+            project_ref: "project-pseudonym-under-credential-1".to_string(),
         }
+    }
+
+    /// A credential renewal in the same organization changes the project's
+    /// pseudonym, and Cloud files spans under the new one. A checkpoint from
+    /// before the renewal would skip spans Cloud never received under it, so
+    /// it is refused like another destination.
+    #[test]
+    fn a_checkpoint_from_before_a_credential_renewal_is_refused_on_resume() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("cloud-telemetry-backfill.state");
+        let mut args = args();
+        args.resume = true;
+        let (from, to) = parse_window(&args).expect("window must parse");
+        let cursor = CloudBackfillCursor {
+            last_start_time: Some(from + chrono::Duration::hours(1)),
+            last_row_id: Some(42),
+            last_span_id: None,
+        };
+        let before = checkpoint_destination("https://cloud-a.example.test/");
+        persist_checkpoint(&path, &args, from, to, &cursor, &before)
+            .expect("checkpoint must persist");
+
+        let renewed = CheckpointDestination {
+            project_ref: "project-pseudonym-under-credential-2".to_string(),
+            ..before.clone()
+        };
+        let refused = load_checkpoint_or_default(&args, &path, from, to, &renewed)
+            .expect_err("a renewed credential is another destination");
+        assert!(
+            refused
+                .to_string()
+                .contains("project-pseudonym-under-credential-2"),
+            "{refused}"
+        );
+        assert_eq!(
+            load_checkpoint_or_default(&args, &path, from, to, &before),
+            Ok(cursor)
+        );
     }
 
     /// A checkpoint is where the spans before it went. Resumed against
