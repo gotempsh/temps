@@ -71,6 +71,7 @@ describe('the Settings overview', () => {
       ['Teams', '/settings/teams'],
       ['Sign-in', '/settings/auth'],
       ['API keys', '/settings/keys'],
+      ['Vault agent proxy', '/settings/vault-agent-proxy'],
       ['Audit log', '/audit-logs'],
     ])
     expect(access.getByText('Who changed what, and when.')).toBeTruthy()

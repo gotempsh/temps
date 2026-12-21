@@ -14769,7 +14769,7 @@ async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::
     Ok(())
 }
 
-/// `vault_access_events` (ADR-130 §4) is a hypertable with 30-day retention,
+/// `vault_access_events` (ADR-132 §4) is a hypertable with 30-day retention,
 /// keyed for idempotent writes, with no column for headers, bodies or query
 /// strings, and `down` removes it.
 ///

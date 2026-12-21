@@ -18,6 +18,7 @@ import type { ProjectResponse } from '@/api/client'
 import { Status } from '@temps-sdk/ds'
 import { ExternalBadge } from '@/components/dashboard/ProjectCard'
 import { ProjectServiceSwitcher } from '@/components/project-groups/ProjectServiceSwitcher'
+import { ServiceIcon } from '@/components/project/ServiceIcon'
 import {
   AddToProjectDialog,
   useServiceGroup,
@@ -97,7 +98,7 @@ function statusHref(
 
 /**
  * The one place a project page's environment is chosen, in one quiet row:
- * `project › environment ● status` and the two actions people come for,
+ * `[icon] project › environment ● status` and the two actions people come for,
  * Visit and Deploy. Everything else (the repository, the default
  * environment, grouping) is one click away in the menu. The project's name
  * is the page's top heading. The group it belongs to is in the breadcrumb and
@@ -183,6 +184,8 @@ export function ProjectEnvironmentBar({
         aria-label="Project and environment"
         className="flex min-w-0 items-center gap-1.5"
       >
+        {/* The project's logo, as in the sidebar: same media, same fallbacks. */}
+        <ServiceIcon service={project} size="sm" />
         <h1 className="min-w-0 truncate text-sm font-semibold">
           {group ? (
             <ProjectServiceSwitcher project={project} group={group}>

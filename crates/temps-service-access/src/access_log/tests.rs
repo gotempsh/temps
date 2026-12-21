@@ -87,7 +87,8 @@ fn conversion_keeps_only_named_fields_and_allowlisted_details() {
     assert_eq!(converted.project_id, Some(7));
     assert_eq!(converted.method.as_deref(), Some("POST"));
     assert_eq!(converted.host.as_deref(), Some("api.example.com:443"));
-    assert_eq!(converted.path.as_deref(), Some("/v1/messages"));
+    // Masked by default: only a rule marked `log_path` keeps segments.
+    assert_eq!(converted.path.as_deref(), Some("/*/*"));
     assert_eq!(converted.status, Some(401));
     assert_eq!(converted.duration_ms, Some(37));
     assert!(converted.is_credential_rejection());
@@ -98,7 +99,7 @@ fn a_query_string_never_survives_even_if_the_data_plane_sent_one() {
     let event = proxy_event("proxy.deny", AuditOutcome::Denied)
         .detail("path", "/v1/models?api_key=sk-live-123#frag");
     let converted = AccessEvent::from_audit(&event);
-    assert_eq!(converted.path.as_deref(), Some("/v1/models"));
+    assert_eq!(converted.path.as_deref(), Some("/*/*"));
     assert!(!format!("{converted:?}").contains("sk-live-123"));
 }
 
@@ -133,13 +134,15 @@ fn identity_comes_from_trusted_labels_and_scope_and_ignores_garbage() {
 fn resolution() -> GrantResolution {
     GrantResolution {
         grant_id: grant_of_rule(),
-        sandbox_id: 42,
+        consumer_id: Some("consumer_sandbox_42".into()),
+        sandbox_id: Some(42),
         project_id: Some(7),
         service_id: "svc_model".into(),
         service_name: Some("Model API".into()),
         session_id: Some("session_1".into()),
         vault_id: Some("vault_1".into()),
         sandbox_link: false,
+        logged_path_prefixes: None,
     }
 }
 
@@ -161,6 +164,125 @@ fn a_grant_resolves_who_and_what_and_unmatched_events_keep_their_labels() {
     assert_eq!(refused.consumer_id.as_deref(), Some("consumer_sandbox_42"));
     assert_eq!(refused.project_id, Some(7));
     assert_eq!((refused.vault_id, refused.service_id), (None, None));
+}
+
+#[test]
+fn an_agent_keys_events_name_its_consumer_without_a_sandbox() {
+    // A grant held by an agent's key resolves to the key's consumer.
+    let mut agent = resolution();
+    agent.consumer_id = Some("consumer_api_key_5".into());
+    agent.sandbox_id = None;
+    let grants = HashMap::from([(grant_of_rule(), agent)]);
+    let event = AuditEvent::new("node:x", "proxy.inject", AuditOutcome::Success)
+        .target(format!("rule:{RULE}"))
+        .detail("label.api_key_id", "5")
+        .detail("scope", "temps:project:7");
+    let stored = StoredEvent::resolve(AccessEvent::from_audit(&event), &grants);
+    assert_eq!(stored.consumer_id.as_deref(), Some("consumer_api_key_5"));
+    assert_eq!(stored.sandbox_id, None);
+
+    // A refusal that matched no rule takes the key from the binding's label,
+    // or from a projectless binding's scope.
+    for event in [
+        AuditEvent::new("node:x", "proxy.deny", AuditOutcome::Denied)
+            .detail("label.api_key_id", "5")
+            .detail("scope", "temps:project:7"),
+        AuditEvent::new("node:x", "proxy.deny", AuditOutcome::Denied)
+            .detail("scope", "temps:api_key:5"),
+    ] {
+        let converted = AccessEvent::from_audit(&event);
+        assert_eq!(
+            (converted.api_key_id, converted.sandbox_id),
+            (Some(5), None)
+        );
+        let refused = StoredEvent::resolve(converted, &HashMap::new());
+        assert_eq!(refused.consumer_id.as_deref(), Some("consumer_api_key_5"));
+    }
+    for bad in ["0", "-1", "x"] {
+        let event = AuditEvent::new("node:x", "proxy.deny", AuditOutcome::Denied)
+            .detail("label.api_key_id", bad);
+        assert_eq!(AccessEvent::from_audit(&event).api_key_id, None);
+    }
+}
+
+#[test]
+fn session_labels_are_taken_only_from_an_agent_binding_of_their_own_consumer() {
+    let agent = |consumer: &str| {
+        AuditEvent::new("node:x", "proxy.deny", AuditOutcome::Denied)
+            .detail("label.api_key_id", "5")
+            .detail("label.consumer_id", consumer)
+            .detail("label.session_id", "session_1")
+            .detail("label.vault_id", "vault_1")
+            .detail("label.project_id", "7")
+    };
+    let trusted = AccessEvent::from_audit(&agent("consumer_api_key_5"));
+    assert_eq!(
+        (
+            trusted.session_id.as_deref(),
+            trusted.vault_id.as_deref(),
+            trusted.project_id
+        ),
+        (Some("session_1"), Some("vault_1"), Some(7))
+    );
+    // Another key's consumer, or labels on a sandbox binding: ignored.
+    let mismatched = AccessEvent::from_audit(&agent("consumer_api_key_6"));
+    assert_eq!(
+        (
+            mismatched.session_id,
+            mismatched.vault_id,
+            mismatched.project_id
+        ),
+        (None, None, None)
+    );
+    let sandbox = AccessEvent::from_audit(
+        &proxy_event("proxy.deny", AuditOutcome::Denied)
+            .detail("label.consumer_id", "consumer_sandbox_42")
+            .detail("label.vault_id", "vault_1"),
+    );
+    assert_eq!(sandbox.vault_id, None);
+    // And only in the shape Temps writes them.
+    let garbage = AccessEvent::from_audit(
+        &agent("consumer_api_key_5")
+            .detail("label.session_id", "not-a-session")
+            .detail("label.vault_id", "x".repeat(200)),
+    );
+    assert_eq!((garbage.session_id, garbage.vault_id), (None, None));
+}
+
+/// A refusal that matched no rule still counts toward its consumer's
+/// denied-requests alarm, and is stored with the vault it came through.
+#[test]
+fn an_agent_refusal_that_matched_no_rule_counts_for_its_consumer() {
+    let start = Utc::now();
+    let mut window = AlertWindow::new(start);
+    let refused = StoredEvent::resolve(
+        AccessEvent::from_audit(
+            &AuditEvent::new("node:x", "proxy.deny", AuditOutcome::Denied)
+                .detail("label.api_key_id", "5")
+                .detail("label.consumer_id", "consumer_api_key_5")
+                .detail("label.session_id", "session_1")
+                .detail("label.vault_id", "vault_1"),
+        ),
+        &HashMap::new(),
+    );
+    assert_eq!(refused.consumer_id.as_deref(), Some("consumer_api_key_5"));
+    assert_eq!(refused.vault_id.as_deref(), Some("vault_1"));
+    assert_eq!(refused.session_id.as_deref(), Some("session_1"));
+    let mut fired = Vec::new();
+    for _ in 0..DENIED_THRESHOLD {
+        fired.extend(window.observe(&refused, start));
+    }
+    assert_eq!(
+        fires(&fired),
+        [(VaultAlarm::AccessDenied, DENIED_THRESHOLD)]
+    );
+    let AlertAction::Fire(fire) = &fired[0] else {
+        panic!("expected a fire")
+    };
+    assert_eq!(
+        fire.request().metadata.unwrap()["consumer_id"],
+        "consumer_api_key_5"
+    );
 }
 
 fn stored(event: AuditEvent) -> StoredEvent {
@@ -1088,7 +1210,8 @@ async fn the_writer_stores_resolved_secret_free_rows_once_and_records_gaps() {
     let secret = "sk-live-never-stored";
     let inject = brokered("proxy.inject")
         .detail("authorization", format!("Bearer {secret}"))
-        .detail("path", format!("/v1/messages?key={secret}"));
+        // A secret in a path segment as well as in the query string.
+        .detail("path", format!("/v1/{secret}/messages?key={secret}"));
     let mut response = brokered("proxy.response")
         .detail("status", "200")
         .detail("duration_ms", "12");
@@ -1120,7 +1243,12 @@ async fn the_writer_stores_resolved_secret_free_rows_once_and_records_gaps() {
     assert_eq!(inject_row.grant_id, Some(grant_of_rule()));
     assert_eq!(inject_row.service_id.as_deref(), Some("svc_model"));
     assert_eq!(inject_row.vault_id.as_deref(), Some("vault_1"));
-    assert_eq!(inject_row.path.as_deref(), Some("/v1/messages"));
+    // The rule is not marked `log_path`: every segment is masked.
+    assert_eq!(inject_row.path.as_deref(), Some("/*/*/*"));
+    assert!(
+        !format!("{rows:?}").contains(secret),
+        "no stored field carries the secret"
+    );
     assert_eq!(rows[1].status, Some(200));
     let refused_row = &rows[2];
     assert_eq!(refused_row.outcome, "denied");
@@ -1129,7 +1257,7 @@ async fn the_writer_stores_resolved_secret_free_rows_once_and_records_gaps() {
         Some("consumer_sandbox_42")
     );
     assert_eq!(refused_row.vault_id, None);
-    assert_eq!(refused_row.detail["reason"], "no rule allows POST /admin");
+    assert_eq!(refused_row.detail["reason"], "no rule allows POST /*");
 
     // Nothing anywhere in the table carries the header, query or secret.
     let everything = db
@@ -1156,6 +1284,149 @@ async fn the_writer_stores_resolved_secret_free_rows_once_and_records_gaps() {
         .expect("a gap row");
     assert_eq!(gap.outcome, "failure");
     assert_eq!(gap.detail["dropped_events"], 128);
+    test.cleanup().await;
+}
+
+/// An agent's grant has no sandbox; its rows name the key's consumer, and
+/// the grant is found in the table, not the sandbox-only compatibility view.
+#[tokio::test]
+async fn agent_requests_are_logged_under_the_keys_consumer() {
+    let Some(mut test) = database().await else {
+        return;
+    };
+    let db = test.connection_arc();
+    seed(db.as_ref()).await;
+    db.execute_unprepared(&format!(
+        "INSERT INTO api_keys(id,name,key_hash,key_prefix,user_id,role_type,is_active,created_at,updated_at,bundle_id,expires_at) \
+           VALUES(5,'Agent','hash-agent-log','tkv_abcd',9701,'vault_launcher',true,now(),now(),'bundle_1',now()+interval '30 days'); \
+         INSERT INTO access_consumers(id,kind,api_key_id) VALUES('consumer_api_key_5','api_key',5); \
+         INSERT INTO access_vault_links(id,vault_id,access_consumer_id) VALUES('link_agent','vault_1','consumer_api_key_5'); \
+         UPDATE access_grants SET sandbox_id=NULL, access_consumer_id='consumer_api_key_5' WHERE id='{grant}'; \
+         UPDATE access_sessions SET consumer_kind='api_key', consumer_id='consumer_api_key_5', sandbox_id=NULL, \
+           link_id='link_agent', access_consumer_id='consumer_api_key_5', agent_token_hash=repeat('a',64) WHERE id='session_1'",
+        grant = grant_of_rule()
+    ))
+    .await
+    .unwrap();
+    let (mut writer, _dropped, _alarms) = writer(db.clone());
+    let inject = AuditEvent::new("node:x", "proxy.inject", AuditOutcome::Success)
+        .target(format!("rule:{RULE}"))
+        .detail("label.api_key_id", "5")
+        .detail("scope", "temps:project:7");
+    // A refusal that matched no rule names no grant: the binding's trusted
+    // labels say which session and vault it came through.
+    let mut refused = AuditEvent::new("node:x", "proxy.deny", AuditOutcome::Denied)
+        .detail("label.api_key_id", "5")
+        .detail("label.consumer_id", "consumer_api_key_5")
+        .detail("label.session_id", "session_1")
+        .detail("label.vault_id", "vault_1")
+        .detail("label.project_id", "7");
+    refused.at = inject.at + Duration::milliseconds(5);
+    writer
+        .flush(&mut vec![
+            AccessEvent::from_audit(&inject),
+            AccessEvent::from_audit(&refused),
+        ])
+        .await;
+    let rows = stored_rows(db.as_ref()).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].consumer_id.as_deref(), Some("consumer_api_key_5"));
+    assert_eq!(rows[0].sandbox_id, None);
+    assert_eq!(rows[0].session_id.as_deref(), Some("session_1"));
+    assert_eq!(rows[0].vault_id.as_deref(), Some("vault_1"));
+    assert_eq!(rows[0].service_id.as_deref(), Some("svc_model"));
+    assert_eq!(rows[1].consumer_id.as_deref(), Some("consumer_api_key_5"));
+    assert_eq!(rows[1].grant_id, None);
+    assert_eq!(rows[1].session_id.as_deref(), Some("session_1"));
+    assert_eq!(rows[1].vault_id.as_deref(), Some("vault_1"));
+    test.cleanup().await;
+}
+
+/// A rule marked `log_path` stores its own literal segments, and still
+/// masks whatever the request added past them.
+#[tokio::test]
+async fn a_rule_marked_log_path_stores_only_its_literal_segments() {
+    let Some(mut test) = database().await else {
+        return;
+    };
+    let db = test.connection_arc();
+    seed(db.as_ref()).await;
+    db.execute_unprepared(&format!(
+        "UPDATE access_grants SET policy_snapshot = '{{\"log_path\":true,\"path_prefixes\":[\"/v1\"]}}' \
+         WHERE id = '{}'",
+        grant_of_rule()
+    ))
+    .await
+    .unwrap();
+    let (mut writer, _dropped, _alarms) = writer(db.clone());
+    let secret = "abcdefghijkl";
+    let mut logged = brokered("proxy.inject").detail("path", format!("/v1/{secret}/messages"));
+    let mut outside = brokered("proxy.inject").detail("path", format!("/hooks/{secret}"));
+    outside.at = logged.at + Duration::milliseconds(5);
+    logged.at -= Duration::milliseconds(5);
+    writer
+        .flush(&mut vec![
+            AccessEvent::from_audit(&logged),
+            AccessEvent::from_audit(&outside),
+        ])
+        .await;
+    let rows = stored_rows(db.as_ref()).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].path.as_deref(), Some("/v1/*/*"));
+    assert_eq!(
+        rows[0].grant_id,
+        Some(grant_of_rule()),
+        "the rule is stored"
+    );
+    // Not under the rule's prefix: masked as any other path.
+    assert_eq!(rows[1].path.as_deref(), Some("/*/*"));
+    assert!(!format!("{rows:?}").contains(secret), "{rows:?}");
+    test.cleanup().await;
+}
+
+/// A sandbox on a worker node has no rows because nothing records them yet,
+/// and the list says so instead of reading as a sandbox that made no
+/// requests.
+#[tokio::test]
+async fn a_worker_sandbox_s_log_says_its_requests_are_not_recorded() {
+    let Some(mut test) = database().await else {
+        return;
+    };
+    let db = test.connection_arc();
+    seed(db.as_ref()).await;
+    db.execute_unprepared(
+        "INSERT INTO nodes (id, name, token_hash, address, private_address, role, status, \
+           labels, capacity, compute_cidr) VALUES (9702, 'log-worker', 'log-worker-hash', \
+           'http://127.0.0.1:9', '10.0.0.3', 'worker', 'active', '{}', '{}', '10.0.4.0/24'); \
+         UPDATE sandboxes SET node_id = 9702 WHERE id = 43",
+    )
+    .await
+    .unwrap();
+    let service = AccessLogService::new(db.clone());
+    let list = |sandbox: Option<&str>| {
+        service.list(VaultAccessEventQuery {
+            sandbox_id: sandbox.map(str::to_owned),
+            ..Default::default()
+        })
+    };
+
+    let worker = list(Some("sbx_other")).await.unwrap();
+    assert_eq!(worker.total, 0);
+    assert!(!worker.coverage.recorded);
+    assert!(
+        worker
+            .coverage
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("worker node")),
+        "{:?}",
+        worker.coverage
+    );
+    for recorded in [list(Some("sbx_log")).await, list(None).await] {
+        let recorded = recorded.unwrap();
+        assert!(recorded.coverage.recorded);
+        assert_eq!(recorded.coverage.reason, None);
+    }
     test.cleanup().await;
 }
 
@@ -2045,7 +2316,8 @@ async fn a_failed_resolution_does_not_keep_an_alarm_tracked_once_its_late_alarm_
 fn grant_row() -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
     std::collections::BTreeMap::from([
         ("grant_id", sea_orm::Value::from(grant_of_rule())),
-        ("sandbox_id", 42i32.into()),
+        ("consumer_id", Some("consumer_sandbox_42".to_owned()).into()),
+        ("sandbox_id", Some(42i32).into()),
         ("project_id", Some(7i32).into()),
         ("service_id", "svc_model".into()),
         ("service_name", Some("Model API".to_owned()).into()),
@@ -2422,6 +2694,42 @@ async fn the_event_that_brings_a_window_to_the_threshold_counts_before_it_closes
         "the window was over the threshold: its alarm is not resolved"
     );
     assert!(writer.window.is_firing(key));
+}
+
+/// An agent key's events keep its name and issuer after the key, and with it
+/// its consumer, is deleted (ADR-132 §4).
+#[tokio::test]
+async fn a_deleted_agent_key_is_still_named_in_the_log() {
+    let Some(mut test) = database().await else {
+        return;
+    };
+    let db = test.connection_arc();
+    seed(db.as_ref()).await;
+    // What the key's trigger recorded when it was issued; the key is gone.
+    db.execute_unprepared(
+        "INSERT INTO access_consumer_attributions(consumer_id,name,issued_by) \
+           VALUES('consumer_api_key_77','laptop agent',9701); \
+         INSERT INTO vault_access_events(at,event_id,action,outcome,consumer_id,vault_id,detail) \
+           VALUES(now(),'evt_agent','proxy.inject','success','consumer_api_key_77','vault_1','{}')",
+    )
+    .await
+    .unwrap();
+    let page = AccessLogService::new(db.clone())
+        .list(VaultAccessEventQuery {
+            vault_id: Some("vault_1".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let event = page
+        .items
+        .iter()
+        .find(|item| item.event_id == "evt_agent")
+        .unwrap();
+    assert_eq!(event.consumer_id.as_deref(), Some("consumer_api_key_77"));
+    assert_eq!(event.api_key_name.as_deref(), Some("laptop agent"));
+    assert_eq!(event.api_key_issuer_name.as_deref(), Some("Log user"));
+    test.cleanup().await;
 }
 
 #[test]
