@@ -602,7 +602,9 @@ fn registry_auth_key(registry_url: &str) -> Option<String> {
     // port. An `@` after an authority with a port is therefore refused
     // rather than guessed at; one after a bare host (`host?contact=a@b`) is
     // a query or path, not userinfo.
-    if authority.contains(':') && without_scheme[authority.len()..].contains('@') {
+    // The colons inside a bracketed IPv6 address are not a port's.
+    let after_address = authority.rsplit(']').next().unwrap_or_default();
+    if after_address.contains(':') && without_scheme[authority.len()..].contains('@') {
         return None;
     }
     let host = authority.to_ascii_lowercase();
@@ -1889,6 +1891,9 @@ mod tests {
                 "registry.example.com",
             ),
             ("https://[::1]:5000/v2", "[::1]:5000"),
+            // Nor is it after an IPv6 address, whose colons are not a port.
+            ("https://[::1]?contact=ops@example.com", "[::1]"),
+            ("[2001:db8::5]/v2?contact=ops@example.com", "[2001:db8::5]"),
             ("docker.io", DOCKER_HUB_AUTH_KEY),
             ("https://index.docker.io/v1/", DOCKER_HUB_AUTH_KEY),
             ("registry-1.docker.io", DOCKER_HUB_AUTH_KEY),
@@ -1916,6 +1921,7 @@ mod tests {
             "https://user:pa#ss@registry.example.com/v2",
             // ... and its digits would read as a port.
             "user:1234/word@registry.example.com",
+            "[::1]:1234/word@registry.example.com",
             "registry example.com",
             "registry.example.com:port",
         ] {
