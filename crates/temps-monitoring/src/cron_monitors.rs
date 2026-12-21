@@ -207,6 +207,21 @@ impl MonitorSeverity {
             .and_then(|value| Self::deserialize(value).ok())
             .unwrap_or_default()
     }
+    /// How `cron_monitors.pending_alarm_severity` stores it.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Critical => "critical",
+        }
+    }
+    /// The severity a failure was recorded at, `None` for one this server
+    /// cannot read.
+    fn recorded(stored: &str) -> Option<Self> {
+        [Self::Info, Self::Warning, Self::Critical]
+            .into_iter()
+            .find(|severity| severity.as_str() == stored)
+    }
 }
 impl From<MonitorSeverity> for crate::AlarmSeverity {
     fn from(severity: MonitorSeverity) -> Self {
@@ -833,7 +848,11 @@ impl CronMonitorService {
         config: &MonitorConfig,
         count: i32,
     ) -> Result<(), DbErr> {
-        tx.execute(sql("UPDATE cron_monitors SET alarm_pending=true, consecutive_failures=CASE WHEN $2 THEN 0 ELSE LEAST(consecutive_failures+$5,1000000) END, consecutive_successes=CASE WHEN $2 THEN LEAST(consecutive_successes+1,1000000) ELSE 0 END,status=CASE WHEN $2 AND consecutive_successes+1 >= $4 THEN 'ok' WHEN NOT $2 AND consecutive_failures+$5 >= $3 THEN 'failing' ELSE status END WHERE id=$1 AND enabled",vec![id.into(),ok.into(),(config.failure_issue_threshold as i32).into(),(config.recovery_threshold as i32).into(),count.into()])).await?;
+        // A failure that leaves the monitor failing records the severity it
+        // failed at, so a severity changed before the sweep raises its alarm
+        // applies from the next failure. One already waiting is kept, and a
+        // recovery clears it.
+        tx.execute(sql("UPDATE cron_monitors SET alarm_pending=true, pending_alarm_severity=CASE WHEN NOT $2 AND consecutive_failures+$5 >= $3 THEN COALESCE(pending_alarm_severity,$6) WHEN $2 AND consecutive_successes+1 >= $4 THEN NULL ELSE pending_alarm_severity END, consecutive_failures=CASE WHEN $2 THEN 0 ELSE LEAST(consecutive_failures+$5,1000000) END, consecutive_successes=CASE WHEN $2 THEN LEAST(consecutive_successes+1,1000000) ELSE 0 END,status=CASE WHEN $2 AND consecutive_successes+1 >= $4 THEN 'ok' WHEN NOT $2 AND consecutive_failures+$5 >= $3 THEN 'failing' ELSE status END WHERE id=$1 AND enabled",vec![id.into(),ok.into(),(config.failure_issue_threshold as i32).into(),(config.recovery_threshold as i32).into(),count.into(),config.severity.as_str().into()])).await?;
         Ok(())
     }
     async fn reschedule(
@@ -933,7 +952,7 @@ impl CronMonitorService {
             if !Self::scope_is_live(&tx, monitor.project_id, monitor.environment_id).await? {
                 // Park deleted scopes out of the due index. A future valid
                 // check-in after restoration reschedules the monitor normally.
-                tx.execute(sql("UPDATE cron_monitors SET next_check_at='9999-12-31 00:00:00+00',alarm_pending=false WHERE id=$1",vec![monitor.id.into()])).await?;
+                tx.execute(sql("UPDATE cron_monitors SET next_check_at='9999-12-31 00:00:00+00',alarm_pending=false,pending_alarm_severity=NULL WHERE id=$1",vec![monitor.id.into()])).await?;
                 continue;
             }
             // A stored configuration this build cannot read skips this
@@ -1021,6 +1040,16 @@ impl CronMonitorService {
             // A failure an operator resolved, or whose project or environment
             // is deleted: it raises nothing until a later run fails.
             let mut settled = false;
+            // The severity the failure was recorded at; the configured one
+            // for a failure recorded before it was kept, or by an older build.
+            let recorded: Option<String> = row.try_get("", "pending_alarm_severity")?;
+            let severity = match recorded.as_deref() {
+                Some(stored) => MonitorSeverity::recorded(stored).unwrap_or_else(|| {
+                    tracing::warn!(project_id = monitor.project_id, monitor_id = monitor.id, severity = stored, "Unknown recorded cron failure severity; raising at the configured one");
+                    MonitorSeverity::configured(&monitor.config)
+                }),
+                None => MonitorSeverity::configured(&monitor.config),
+            };
             if monitor.enabled && monitor.status == "failing" {
                 if alarm_id.is_none() {
                     // Recover the link if the process stopped after AlarmService
@@ -1039,7 +1068,7 @@ impl CronMonitorService {
                         alarm_id=alarms.fire_alarm(crate::FireAlarmRequest {
                             project_id:Some(monitor.project_id),environment_id:monitor.environment_id,
                             deployment_id:None,container_id:None,service_id:None,
-                            alarm_type:crate::AlarmType::CronJobFailed,severity:MonitorSeverity::configured(&monitor.config).into(),
+                            alarm_type:crate::AlarmType::CronJobFailed,severity:severity.into(),
                             title:format!("Cron monitor {} is failing", monitor.slug),
                             message:format!("Latest run: {}. Consecutive failures: {}; consecutive successes: {}. Recovery requires {} successful runs.",recent.first().map(|run|run.status.as_str()).unwrap_or("unknown"),monitor.consecutive_failures,monitor.consecutive_successes,monitor.config["recovery_threshold"]),
                             metadata:Some(serde_json::json!({"cron_monitor_id":monitor.id,"monitor_slug":monitor.slug,"config":monitor.config,"latest_run":recent.first(),"consecutive_failures":monitor.consecutive_failures})),
@@ -1054,7 +1083,7 @@ impl CronMonitorService {
             }
             let retry = monitor.enabled && monitor.status == "failing" && alarm_id.is_none() && !settled;
             tx.execute(sql(
-                "UPDATE cron_monitors SET alarm_id=$2,alarm_pending=$3 WHERE id=$1",
+                "UPDATE cron_monitors SET alarm_id=$2,alarm_pending=$3,pending_alarm_severity=CASE WHEN $3 THEN pending_alarm_severity END WHERE id=$1",
                 vec![monitor.id.into(), alarm_id.into(), retry.into()],
             ))
             .await?;

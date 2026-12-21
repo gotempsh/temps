@@ -77,7 +77,13 @@ fn pending(status: &str, enabled: bool, linked: Option<i32>, open: bool) -> Vec<
         ("managed_config", false.into()),
         ("alarm_id", linked.into()),
         ("active_alarm_id", linked.filter(|_| open).into()),
+        ("pending_alarm_severity", None::<String>.into()),
     ])]
+}
+/// `rows` with their failure recorded at `severity`.
+fn recorded_at(mut rows: Vec<Row>, severity: &str) -> Vec<Row> {
+    rows[0].insert("pending_alarm_severity", severity.into());
+    rows
 }
 fn alarm(id: i32, severity: &str, status: &str) -> Alarm {
     Alarm {
@@ -175,6 +181,82 @@ async fn a_failing_monitor_fires_and_pages_at_its_severity() {
         swept.left.contains("Int(Some(7)), Bool(Some(false))"),
         "{}",
         swept.left
+    );
+}
+/// A failure raises its alarm at the severity it was recorded at, not at one
+/// configured since; one this server cannot read falls back to the
+/// configured severity. The sweep clears what it recorded once nothing is
+/// left to raise.
+#[tokio::test]
+async fn a_failure_is_raised_at_the_severity_it_was_recorded_at() {
+    for (recorded, raised) in [
+        ("info", "info"),
+        ("warning", "warning"),
+        ("unheard-of", "critical"),
+    ] {
+        let monitors = mock().append_query_results([
+            recorded_at(pending("failing", true, None, false), recorded),
+            none(),
+            row("live", 1),
+            none(),
+        ]);
+        let alarms = mock()
+            .append_query_results([row("num_items", 0_i64)])
+            .append_query_results([[alarm(7, raised, "firing")]])
+            .append_query_results([none()]);
+        let swept = sweep(monitors, alarms).await;
+        assert_eq!(swept.sent, vec![page(raised)], "recorded as {recorded}");
+        assert!(
+            swept.alarms[1].contains(&format!("\"{raised}\"")),
+            "{}",
+            swept.alarms[1]
+        );
+        assert!(
+            swept.left.contains(
+                "pending_alarm_severity=CASE WHEN $3 THEN pending_alarm_severity END WHERE"
+            ),
+            "{}",
+            swept.left
+        );
+    }
+}
+/// A recorded failure keeps the severity it failed at for the sweep: set
+/// when the run leaves the monitor failing, kept when one is already
+/// waiting, and cleared by a recovery. (End to end:
+/// `a_failure_is_raised_at_the_severity_it_failed_at`.)
+#[tokio::test]
+async fn a_failure_records_the_severity_it_failed_at() {
+    let db = mock()
+        .append_exec_results([MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }])
+        .into_connection();
+    let config: MonitorConfig = serde_json::from_value(serde_json::json!({
+        "schedule": {"type": "interval", "value": 5, "unit": "minute"},
+        "severity": "critical",
+    }))
+    .unwrap();
+    let tx = db.begin().await.unwrap();
+    CronMonitorService::record_result(&tx, 4, false, &config, 1)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let log = db.into_transaction_log();
+    let update = log
+        .iter()
+        .flat_map(|transaction| transaction.statements())
+        .find(|statement| statement.sql.starts_with("UPDATE cron_monitors"))
+        .expect("the result was recorded");
+    assert!(
+        update.sql.contains("pending_alarm_severity=CASE WHEN NOT $2 AND consecutive_failures+$5 >= $3 THEN COALESCE(pending_alarm_severity,$6) WHEN $2 AND consecutive_successes+1 >= $4 THEN NULL ELSE pending_alarm_severity END"),
+        "{}",
+        update.sql
+    );
+    let values = format!("{:?}", update.values);
+    assert!(
+        values.ends_with("String(Some(\"critical\"))]))"),
+        "{values}"
     );
 }
 /// A monitor whose alarm is open neither pages again nor changes that alarm,
@@ -473,6 +555,62 @@ async fn a_managed_severity_change_leaves_the_open_alarm_alone() {
         .edit(slug, serde_json::json!({"config": {"schedule": schedule}}))
         .await;
     assert_eq!(rescheduled.status, "unknown");
+}
+/// A severity changed between a failure and the sweep that raises its alarm,
+/// by an SDK check-in or an edit, applies from the next failure: the alarm
+/// is raised at the severity the job failed at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_is_raised_at_the_severity_it_failed_at() {
+    let Some(real) = Real::new("Synthetic recorded severity").await else {
+        return;
+    };
+    let sdk = "synthetic-recorded-sdk";
+    real.check_in(sdk, 'a', "error", Some("critical")).await;
+    real.check_in(sdk, 'b', "in_progress", Some("info")).await;
+    real.sync().await;
+    assert_eq!(real.alarm_of(sdk).await.severity, "critical");
+    real.check_in(sdk, 'c', "ok", Some("info")).await;
+    real.sync().await;
+    real.check_in(sdk, 'd', "error", Some("info")).await;
+    real.sync().await;
+    let severities: Vec<_> = real.sent.all().into_iter().map(|sent| sent.1).collect();
+    let expected = ["critical", "critical", "info"].map(|severity| Some(severity.into()));
+    assert_eq!(severities, expected, "page, its all-clear, next page");
+
+    let managed = "synthetic-recorded-managed";
+    real.check_in(managed, 'e', "error", Some("critical")).await;
+    let edited = real
+        .edit(managed, serde_json::json!({"config": {"severity": "info"}}))
+        .await;
+    assert_eq!(edited.status, "failing");
+    real.sync().await;
+    assert_eq!(real.alarm_of(managed).await.severity, "critical");
+    real.check_in(managed, 'f', "ok", Some("info")).await;
+    real.sync().await;
+    real.check_in(managed, 'g', "error", Some("info")).await;
+    real.sync().await;
+    let alarms = real.alarms().await;
+    let managed_alarms: Vec<_> = alarms
+        .iter()
+        .filter(|alarm| alarm.metadata.as_ref().unwrap()["monitor_slug"] == managed)
+        .map(|alarm| (alarm.severity.as_str(), alarm.status.as_str()))
+        .collect();
+    assert_eq!(
+        managed_alarms,
+        [("info", "firing"), ("critical", "resolved")]
+    );
+    let left: Option<String> = real
+        .db
+        .query_one(sql(
+            "SELECT pending_alarm_severity FROM cron_monitors WHERE id=$1",
+            vec![real.monitor(managed).await.id.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "pending_alarm_severity")
+        .unwrap();
+    assert_eq!(left, None, "the sweep clears what it raised");
 }
 /// A monitor whose environment is deleted between its failure and the sweep
 /// raises no alarm, until it fails again after a restoration.

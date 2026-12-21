@@ -14997,3 +14997,117 @@ async fn tables_named(db: &DatabaseConnection, name: &str) -> anyhow::Result<i64
         .expect("a count")
         .try_get::<i64>("", "n")?)
 }
+
+/// `cron_monitors.pending_alarm_severity` is added nullable, so existing
+/// monitors keep NULL (the sweep then uses their configured severity), and
+/// `down` drops it and nothing else.
+#[tokio::test]
+async fn test_cron_monitor_pending_alarm_severity_is_added_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261222_000010_cron_monitor_pending_alarm_severity";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!(
+                    "Skipping cron monitor pending severity migration test: Docker unavailable"
+                );
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let before = Migrator::migrations()
+        .iter()
+        .position(|migration| migration.name() == MIGRATION)
+        .unwrap_or_else(|| panic!("migration {MIGRATION} not found in Migrator"));
+    Migrator::up(&db, Some(before as u32)).await?;
+    assert_eq!(
+        pending_severity_columns(&db).await?,
+        0,
+        "absent before the migration"
+    );
+    db.execute_unprepared(
+        "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+         created_at, updated_at, slug) \
+         VALUES ('cron-severity', 'repo', 'owner', '.', 'main', 'nodejs', now(), now(), \
+                 'cron-severity'); \
+         INSERT INTO cron_monitors (project_id, slug, config, status, next_expected_at, \
+                 next_check_at, last_check_in_at) \
+         SELECT id, 'nightly', 'null'::jsonb, 'unconfigured', now(), now(), now() \
+         FROM projects WHERE slug = 'cron-severity'",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(pending_severity_columns(&db).await?, 1);
+    assert!(column_is_nullable(&db, "cron_monitors", "pending_alarm_severity").await?);
+    let kept = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM cron_monitors WHERE slug = 'nightly' \
+             AND pending_alarm_severity IS NULL"
+                .to_string(),
+        ))
+        .await?
+        .expect("a count");
+    assert_eq!(kept.try_get::<i64>("", "n")?, 1, "no backfill");
+
+    roll_back_through(&db, MIGRATION).await?;
+    assert_eq!(
+        pending_severity_columns(&db).await?,
+        0,
+        "down drops the column"
+    );
+    let monitors = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM cron_monitors".to_string(),
+        ))
+        .await?
+        .expect("a count");
+    assert_eq!(
+        monitors.try_get::<i64>("", "n")?,
+        1,
+        "and keeps the monitor"
+    );
+    Migrator::up(&db, None).await?;
+    assert_eq!(pending_severity_columns(&db).await?, 1);
+    Ok(())
+}
+
+/// How many `cron_monitors.pending_alarm_severity` columns exist.
+async fn pending_severity_columns(db: &DatabaseConnection) -> anyhow::Result<i64> {
+    Ok(db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM information_schema.columns WHERE table_schema = 'public' \
+             AND table_name = 'cron_monitors' AND column_name = 'pending_alarm_severity'"
+                .to_string(),
+        ))
+        .await?
+        .expect("a count")
+        .try_get::<i64>("", "n")?)
+}

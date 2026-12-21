@@ -352,7 +352,7 @@ impl CronMonitorService {
         };
         let json = serde_json::to_value(&config)
             .map_err(|_| CronMonitorError::Invalid { reason: "configuration could not be encoded".into() })?;
-        tx.execute(sql("UPDATE cron_monitors SET enabled=$2,config=$3,managed_config=managed_config OR $4,next_expected_at=$5,status=CASE WHEN $6 THEN 'unknown' ELSE status END,consecutive_failures=CASE WHEN $6 THEN 0 ELSE consecutive_failures END,consecutive_successes=CASE WHEN $6 THEN 0 ELSE consecutive_successes END,alarm_pending=alarm_pending OR $6 OR NOT $2 WHERE id=$1",vec![id.into(),enabled.into(),json.into(),changed_config.into(),next.into(),reset.into()])).await?;
+        tx.execute(sql("UPDATE cron_monitors SET enabled=$2,config=$3,managed_config=managed_config OR $4,next_expected_at=$5,status=CASE WHEN $6 THEN 'unknown' ELSE status END,consecutive_failures=CASE WHEN $6 THEN 0 ELSE consecutive_failures END,consecutive_successes=CASE WHEN $6 THEN 0 ELSE consecutive_successes END,pending_alarm_severity=CASE WHEN $6 THEN NULL ELSE pending_alarm_severity END,alarm_pending=alarm_pending OR $6 OR NOT $2 WHERE id=$1",vec![id.into(),enabled.into(),json.into(),changed_config.into(),next.into(),reset.into()])).await?;
         if reset {
             if let Some(config) = &config {
                 tx.execute(sql("UPDATE cron_monitor_runs SET deadline_at=CASE WHEN $3 THEN $4 ELSE started_at END + $2::int * INTERVAL '1 minute' WHERE monitor_id=$1 AND status='in_progress'",vec![id.into(),(config.max_runtime as i32).into(),(!old_enabled && enabled).into(),now.into()])).await?;
@@ -472,6 +472,10 @@ mod tests {
             // $6 resets the health, and is the only reason but a pause to queue.
             assert!(update.contains("status=CASE WHEN $6 THEN 'unknown'"));
             assert!(update.contains("alarm_pending=alarm_pending OR $6 OR NOT $2 WHERE"));
+            // A reset ends the failure, and the severity it was recorded at.
+            assert!(update.contains(
+                "pending_alarm_severity=CASE WHEN $6 THEN NULL ELSE pending_alarm_severity END"
+            ));
             assert!(
                 update.ends_with(&format!("Bool(Some({reset}))]))")),
                 "{update}"

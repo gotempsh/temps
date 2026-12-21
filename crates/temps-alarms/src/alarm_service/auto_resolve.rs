@@ -375,8 +375,9 @@ impl AlarmService {
 
     /// The recovery of container alarms sharing a severity, carrying the
     /// recorded `resolution_detail` of each. When others `mixed` with them
-    /// recover on their own, the title says the severity: notifications are
-    /// throttled by title, so equal ones would hold each other back.
+    /// recover on their own, the title says the severity, so the messages
+    /// can be told apart. Each is throttled separately, since the throttle
+    /// key includes the severity a notification is routed at.
     async fn send_recovery_of_one_severity(
         &self,
         container_id: i32,
