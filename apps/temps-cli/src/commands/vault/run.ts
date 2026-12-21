@@ -309,6 +309,8 @@ export async function runUnderVault(options: RunOptions): Promise<number> {
   // session ends the one it replaced, so this is the current session and,
   // once renewed, the one before it: never more than two.
   let live = [current]
+  // Replacements that could not be adopted and whose end failed.
+  const stranded: string[] = []
   const caFile = join(directory, 'ca.pem')
   let proxy: LocalProxy | undefined
   let renewal: ReturnType<typeof setTimeout> | undefined
@@ -333,20 +335,31 @@ export async function runUnderVault(options: RunOptions): Promise<number> {
     const lifetime = (session: AgentSessionResponse) =>
       new Date(session.expires_at).getTime() - Date.now()
     const renew = async () => {
+      let next: AgentSessionResponse | undefined
       try {
-        const next = await api.renew(current.session_id, env)
+        next = await api.renew(current.session_id, env)
         if (stopped) {
           await api.end(next.session_id).catch(() => undefined)
           return
         }
-        live = [current, next]
         if (next.ca_certificate_pem !== current.ca_certificate_pem) {
           await writeCaFile(caFile, next)
           log('temps vault run: Temps restarted; restart the command if its HTTPS requests fail')
         }
+        live = [current, next]
         current = next
         schedule(lifetime(current) * RENEW_AT)
       } catch (error) {
+        // A replacement that could not be adopted (its CA file was not
+        // written) is ended now, or on exit if that fails: the retry renews
+        // the current session again, and the server ends only the session
+        // the renewed one replaced, never a sibling.
+        if (next && next !== current) {
+          const abandoned = next.session_id
+          await api.end(abandoned).catch(() => {
+            stranded.push(abandoned)
+          })
+        }
         const remaining = lifetime(current)
         if (renewalRefused(error) || remaining <= 0) {
           log(
@@ -392,7 +405,7 @@ export async function runUnderVault(options: RunOptions): Promise<number> {
     if (renewal) clearTimeout(renewal)
     await proxy?.close()
     const ending = endSessions(
-      live.map((session) => session.session_id),
+      [...live.map((session) => session.session_id), ...stranded],
       (sessionId) => api.end(sessionId),
     )
     let giveUp: ReturnType<typeof setTimeout> | undefined

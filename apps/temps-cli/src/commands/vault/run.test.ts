@@ -3,7 +3,7 @@
 
 import { afterAll, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import tls from 'node:tls'
@@ -47,6 +47,10 @@ interface FakeTemps {
   renewStatus: number
   /** Answers given to the next renewals, before `renewStatus` applies. */
   renewQueue: Array<{ status: number; title: string }>
+  /** The CA a renewal returns, as after a Temps restart; the listener's by default. */
+  renewCa?: string
+  /** How many session ends to answer with a 500 before succeeding. */
+  endFailures: number
   close(): void
 }
 
@@ -88,12 +92,13 @@ async function fakeTemps(): Promise<FakeTemps> {
     lifetimeMs: 600_000,
     renewStatus: 201,
     renewQueue: [],
+    endFailures: 0,
     close: () => {
       api.stop(true)
       listener.close()
     },
   }
-  const session = (body: { env?: string[] }) => {
+  const session = (body: { env?: string[] }, renewal = false) => {
     counter += 1
     return {
       session_id: `session_${counter}`,
@@ -103,7 +108,7 @@ async function fakeTemps(): Promise<FakeTemps> {
       bundle_id: 'bundle_test',
       bundle_version: 1,
       proxy: { host: '127.0.0.1', port: listenerPort, server_name: SERVER_NAME, certificate_pem: cert },
-      ca_certificate_pem: cert,
+      ca_certificate_pem: renewal && state.renewCa ? state.renewCa : cert,
       placeholders: [
         { name: 'ANTHROPIC_API_KEY', value: PLACEHOLDER },
         ...(body.env ?? []).map((name) => ({ name, value: PLACEHOLDER })),
@@ -131,9 +136,13 @@ async function fakeTemps(): Promise<FakeTemps> {
         if (state.renewStatus !== 201) {
           return Response.json({ detail: 'Agent key 5 is revoked or expired' }, { status: state.renewStatus })
         }
-        return Response.json(session(await request.json()), { status: 201 })
+        return Response.json(session(await request.json(), true), { status: 201 })
       }
       if (request.method === 'DELETE') {
+        if (state.endFailures > 0) {
+          state.endFailures -= 1
+          return Response.json({ detail: 'unavailable' }, { status: 500 })
+        }
         return new Response(null, { status: state.renewStatus === 403 ? 401 : 204 })
       }
       return new Response('not found', { status: 404 })
@@ -179,6 +188,16 @@ process.exit(7)
 }
 
 const withOpenssl = () => certificate !== undefined
+
+/** Whether `path` is a directory. */
+function readdirSafe(path: string): boolean {
+  try {
+    readdirSync(path)
+    return true
+  } catch {
+    return false
+  }
+}
 
 describe('temps vault run', () => {
   test('refuses a key that is not an agent key before calling Temps', async () => {
@@ -397,6 +416,53 @@ describe('temps vault run', () => {
         [`/api/vault-agent/sessions/session_${last - 1}`, `/api/vault-agent/sessions/session_${last}`].sort(),
       )
     } finally {
+      temps.close()
+    }
+  })
+
+  test.skipIf(!withOpenssl())('ends a renewed session whose CA file could not be written', async () => {
+    const temps = await fakeTemps()
+    temps.lifetimeMs = 1_000
+    temps.renewCa = 'the CA of a restarted Temps'
+    // The first immediate end fails, so that session is left to the exit.
+    temps.endFailures = 1
+    const root = mkdtempSync(join(scratch, 'ca-root-'))
+    const out = join(scratch, 'ca-write.json')
+    // Once the command has read its CA file, a directory takes its place,
+    // so writing a renewed session's CA fails.
+    const blocker = setInterval(() => {
+      if (!existsSync(out)) return
+      for (const entry of readdirSync(root)) {
+        const ca = join(root, entry, 'ca.pem')
+        if (existsSync(ca) && !readdirSafe(ca)) {
+          rmSync(ca)
+          mkdirSync(ca)
+        }
+      }
+    }, 5)
+    try {
+      const code = await runUnderVault({
+        baseUrl: temps.url,
+        apiKey: KEY,
+        command: [process.execPath, agentScript(scratch, 1_600), out],
+        stdio: 'ignore',
+        log: () => {},
+        tempRoot: root,
+      })
+      expect(code).toBe(7)
+      const renewals = temps.calls.filter((call) => call.includes('/renew'))
+      expect(renewals.length).toBeGreaterThanOrEqual(2)
+      // No renewal was adopted, so every replacement was refused a CA file;
+      // each is ended, the one whose first end failed again on exit.
+      expect(renewals.every((call) => call.includes('/session_1/renew'))).toBe(true)
+      const ends = temps.calls.filter((call) => call.startsWith('DELETE')).map((call) => call.split(' ')[1])
+      for (let n = 2; n <= renewals.length + 1; n++) {
+        expect(ends).toContain(`/api/vault-agent/sessions/session_${n}`)
+      }
+      expect(ends.filter((path) => path === '/api/vault-agent/sessions/session_2')).toHaveLength(2)
+      expect(ends).toContain('/api/vault-agent/sessions/session_1')
+    } finally {
+      clearInterval(blocker)
       temps.close()
     }
   })

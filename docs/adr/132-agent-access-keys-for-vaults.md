@@ -150,7 +150,9 @@ machine:
    bytes;
 5. renews the session at three quarters of its lifetime, and ends the
    sessions still live (the current one and the one it replaced, at most
-   two) when the command exits or the CLI is interrupted.
+   two) when the command exits or the CLI is interrupted. A replacement it
+   cannot adopt (its CA file could not be written) is ended at once, or on
+   exit if that end fails.
 
 The agent process is started with placeholders, never the key, the session
 token or a credential, in its environment or arguments. The local proxy and
