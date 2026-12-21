@@ -874,7 +874,8 @@ impl ExternalServiceManager {
     /// ([`crate::externalsvc::recreate_guard::recreating`]); the guard has
     /// put the original back since, so its state is read now:
     ///
-    /// - a refusal changed nothing, so nothing is recorded;
+    /// - a refusal, or an inspection that failed before anything was
+    ///   changed, leaves the service as it was, so nothing is recorded;
     /// - with the original verified back in place, the service is
     ///   `running` or `stopped` as that container is;
     /// - otherwise the original may still be set aside, or a replacement
@@ -886,7 +887,10 @@ impl ExternalServiceManager {
         container_name: &str,
         error: &crate::externalsvc::recreate_guard::RecreateGuardError,
     ) {
-        if error.is_refusal() {
+        // Nothing was changed: an inspection that failed in the preflight
+        // (Docker unreachable) says nothing about the service, which still
+        // runs as recorded (#2555 review).
+        if error.changed_nothing() {
             return;
         }
         if !error.original_in_place() {
@@ -2425,6 +2429,44 @@ mod tests {
         let written = row_writes(db);
         assert_eq!(written.len(), 1, "{written:?}");
         assert!(written[0].contains("stopped"), "{written:?}");
+    }
+
+    /// Review of #2555: an inspection that failed in the guard's preflight
+    /// (Docker's API unreachable) changed nothing, but the recovery read the
+    /// container again, failed again, and recorded an untouched running
+    /// service `failed`; a later save then restarted it. Nothing is
+    /// recorded: the service stays `running`.
+    #[tokio::test]
+    async fn a_recreate_whose_preflight_could_not_inspect_records_nothing() {
+        let service = redis_with_shm("running");
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![service.clone()]])
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }]);
+        let (manager, fake, db) = logged_manager(db).await;
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/",
+            500,
+            serde_json::json!({ "message": "the Docker daemon is not responding" }),
+        );
+        let lock = manager.service_lock_for_test(7).await;
+        let held = lock.lock().await;
+
+        let error = manager
+            .recreate_service_container_holding(&service, ContainerRecreate::SHM_SIZE, &held)
+            .await
+            .expect_err("the preflight could not inspect the container");
+
+        assert!(error.to_string().contains("not responding"), "{error}");
+        assert_no_container_changed(&fake);
+        drop(held);
+        drop(lock);
+        drop(manager);
+        let written = row_writes(db);
+        assert!(written.is_empty(), "the service stays running: {written:?}");
     }
 
     /// The guard's caller records what a failed recreate left: the

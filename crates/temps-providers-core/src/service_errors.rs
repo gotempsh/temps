@@ -747,13 +747,21 @@ impl ExternalServiceError {
             )),
             // What failed is not kept: it can be any engine error, quoting a
             // container's output.
-            EngineError::PortChangeRolledBack { restored, .. } => Some(format!(
-                "edited host port rolled back after the update failed; stored again: {}",
+            EngineError::PortChangeRolledBack {
+                restored,
+                restored_image,
+                ..
+            } => Some(format!(
+                "edited host port rolled back after the update failed; stored again: {}{}",
                 restored
                     .iter()
                     .map(|(parameter, port)| format!("{parameter} {port}"))
                     .collect::<Vec<_>>()
-                    .join(", ")
+                    .join(", "),
+                restored_image
+                    .as_deref()
+                    .map(|image| format!(", docker_image {image}"))
+                    .unwrap_or_default()
             )),
             _ => None,
         }

@@ -1174,6 +1174,36 @@ impl ExternalServiceManager {
         self.get_service_info(service_id).await
     }
 
+    /// Whether an update of `service` has anything to apply, and whether
+    /// it is an image change (`Some(image_changed)`), or `None` when it is
+    /// to be answered untouched.
+    ///
+    /// Nothing differs from what is stored (neither `image_changed` nor
+    /// `other_change`): the service is returned as it is, for every kind and
+    /// topology, without stopping, recreating or saving anything, unless its
+    /// container does not run what is stored. An earlier edit that was saved
+    /// but not applied is then applied by sending it again, never answered as
+    /// done. A container created from another image than the stored one is
+    /// an image change again: it goes to the upgrade, or the recreate of an
+    /// engine without one, with their check that the container runs the
+    /// image afterwards; a start would reuse the container on its old image
+    /// and answer 200 (#2555 review).
+    async fn edit_to_apply(
+        &self,
+        service: &external_services::Model,
+        stored_params: &HashMap<String, serde_json::Value>,
+        image_changed: bool,
+        other_change: bool,
+    ) -> Result<Option<bool>, ExternalServiceError> {
+        if image_changed || other_change {
+            return Ok(Some(image_changed));
+        }
+        Ok(self
+            .stored_configuration_unapplied(service, stored_params)
+            .await?
+            .map(|drift| drift.image))
+    }
+
     /// For an image edit of `service` (stored with `stored`, edited to
     /// `parameters`): whether its engine applies a new image through its
     /// upgrade ([`ExternalService::supports_upgrade`]). Refused, before
@@ -1592,21 +1622,15 @@ impl ExternalServiceManager {
         let image_changed = submitted_changes.contains("docker_image");
         let other_change =
             renamed || env_changed || submitted_changes.iter().any(|key| key != "docker_image");
-        // Nothing differs from what is stored: the service is returned as it
-        // is, for every kind and topology, without stopping, recreating or
-        // saving anything (#2555 review).
-        //
-        // Unless its container does not run what is stored: an earlier edit
-        // that was saved but not applied is applied by sending it again,
-        // never answered as done (#2555 review).
-        if !image_changed
-            && !other_change
-            && !self
-                .stored_configuration_unapplied(&service, &stored_params)
-                .await?
-        {
+        // A request that changes nothing stored is answered untouched,
+        // unless its container does not run what is stored
+        // ([`Self::edit_to_apply`]).
+        let Some(image_changed) = self
+            .edit_to_apply(&service, &stored_params, image_changed, other_change)
+            .await?
+        else {
             return Ok(self.get_service_info(service_id).await?);
-        }
+        };
         let engine_upgrades = !image_changed
             || self.image_edit_upgrades(&service, &stored_params, &existing_params)?;
         match update_preflight(&service, image_changed, other_change, engine_upgrades) {
@@ -1977,6 +2001,7 @@ impl ExternalServiceManager {
                         service: std::mem::take(service),
                         container: std::mem::take(container),
                         restored,
+                        restored_image: None,
                         reason: format!("the edited port was not applied ({ports}): {reason}"),
                     }),
                 }

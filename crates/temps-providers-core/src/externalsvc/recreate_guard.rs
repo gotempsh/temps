@@ -585,6 +585,14 @@ impl RecreateGuardError {
         )
     }
 
+    /// Whether the guard failed before it changed anything: a refusal from
+    /// the container's layout, or an inspection (a Docker API outage) that
+    /// failed in its preflight. The service is as it was, so a caller has no
+    /// state to record for it.
+    pub fn changed_nothing(&self) -> bool {
+        self.is_refusal() || matches!(self, RecreateGuardError::Inspect { .. })
+    }
+
     /// Whether the original container is in place exactly as it was: the
     /// guard refused before changing anything, or a rollback completed and
     /// was verified. Only then may a caller fall back to using the original

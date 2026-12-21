@@ -393,14 +393,6 @@ pub enum RuntimeProvisioningError {
         source: bollard::errors::Error,
     },
 
-    #[error("Failed to rename legacy container '{legacy}' to '{canonical}': {source}")]
-    LegacyContainerRename {
-        legacy: String,
-        canonical: String,
-        #[source]
-        source: bollard::errors::Error,
-    },
-
     #[error("External-service provider provisioning failed: {0}")]
     Provider(#[source] EngineError),
 
@@ -851,16 +843,65 @@ fn not_owned(service: &str, container: &str) -> RuntimeProvisioningError {
     })
 }
 
+/// Point `config` at the container this node runs the service of
+/// `instance` in, as it is named: the canonical name, else the legacy one
+/// (the raw service name older control planes created it under), when it
+/// carries the service's ownership labels. Neither is a container to adopt:
+/// the init that follows creates the canonical one.
+///
+/// A worker runs no imported service (an import creates the service on the
+/// control plane's host), so this is always a service Temps created, and
+/// only a container carrying its ownership labels is adopted or trusted with
+/// the credentials. A stored `container_name` is the name the agent
+/// reported when it created the container, never an import marker (#2555
+/// review).
+///
+/// A legacy container is adopted under its own name, never renamed: Docker
+/// cannot change a container's labels, and the agent labels it with the name
+/// it was created under (`sh.temps.service.name`), so a renamed container
+/// would no longer be the service's own on the next check, and the control
+/// plane, which stops and starts the legacy name while no canonical
+/// container exists, would lose it (#2555 review).
+async fn adopt_runtime_container(
+    docker: &bollard::Docker,
+    instance: &dyn ExternalService,
+    config: &mut ServiceConfig,
+) -> std::result::Result<(), RuntimeProvisioningError> {
+    let owner = instance.get_name();
+    let legacy_name = owner.clone();
+    let canonical_name = instance.get_docker_container_name();
+    let canonical = runtime_container(docker, &canonical_name, &owner).await?;
+    if canonical == RuntimeContainer::NotOwned {
+        return Err(not_owned(&config.name, &canonical_name));
+    }
+    if canonical.exists() {
+        return set_runtime_container_name(config, &canonical_name);
+    }
+    if legacy_name == canonical_name {
+        return Ok(());
+    }
+    match runtime_container(docker, &legacy_name, &owner).await? {
+        RuntimeContainer::NotOwned => Err(not_owned(&config.name, &legacy_name)),
+        RuntimeContainer::Absent => Ok(()),
+        RuntimeContainer::Owned => {
+            tracing::info!(
+                legacy_container = %legacy_name,
+                canonical_container = %canonical_name,
+                "Adopting a legacy remote external-service container under its own name"
+            );
+            set_runtime_container_name(config, &legacy_name)
+        }
+    }
+}
+
 /// Provision one project's logical resource on the worker that owns the
 /// service container.
 ///
 /// Older control planes created remote containers using the raw service name,
 /// while providers use a type-prefixed canonical name. Before initializing the
-/// provider, adopt that legacy container by renaming it in place. Docker keeps
-/// the container ID, volumes, network attachments, and published ports intact.
-/// This avoids creating a second container during the first deployment after
-/// upgrading while making subsequent provider operations use one canonical
-/// identity.
+/// provider, the container is adopted under the name it has
+/// ([`adopt_runtime_container`]), so no second container is created during
+/// the first deployment after upgrading.
 #[allow(deprecated)]
 #[allow(
     clippy::too_many_arguments,
@@ -883,54 +924,7 @@ pub async fn provision_runtime_environment(
     resolve_runtime_target(&mut config, reach.connect_address())?;
     let instance = runtime_instance(&name, service_type, &config.parameters, docker.clone())?;
 
-    // A worker runs no imported service (an import creates the service on
-    // the control plane's host), so this is always a service Temps created:
-    // only a container carrying its ownership labels is adopted, renamed or
-    // trusted with the credentials. A stored `container_name` is the name
-    // the agent reported when it created the container, never an import
-    // marker (#2555 review).
-    let owner = instance.get_name();
-    let legacy_name = owner.clone();
-    let canonical_name = instance.get_docker_container_name();
-    let canonical = runtime_container(&docker, &canonical_name, &owner).await?;
-    let legacy = if legacy_name == canonical_name {
-        RuntimeContainer::Absent
-    } else {
-        runtime_container(&docker, &legacy_name, &owner).await?
-    };
-    if canonical == RuntimeContainer::NotOwned {
-        return Err(not_owned(&config.name, &canonical_name));
-    }
-    let canonical_exists = canonical.exists();
-    let legacy_exists = legacy.exists();
-    if !canonical_exists && legacy == RuntimeContainer::NotOwned {
-        return Err(not_owned(&config.name, &legacy_name));
-    }
-    if !canonical_exists && legacy_exists {
-        tracing::info!(
-            legacy_container = %legacy_name,
-            canonical_container = %canonical_name,
-            "Adopting legacy remote external-service container name"
-        );
-        docker
-            .rename_container(
-                &legacy_name,
-                bollard::query_parameters::RenameContainerOptions {
-                    name: canonical_name.clone(),
-                },
-            )
-            .await
-            .map_err(|source| RuntimeProvisioningError::LegacyContainerRename {
-                legacy: legacy_name,
-                canonical: canonical_name.clone(),
-                source,
-            })?;
-    }
-    // From here the service's container is the canonical one (renamed in
-    // place, or created by `init` below).
-    if canonical_exists || legacy_exists {
-        set_runtime_container_name(&mut config, &canonical_name)?;
-    }
+    adopt_runtime_container(&docker, instance.as_ref(), &mut config).await?;
 
     validate_owned_container_port(&mut config, instance.as_ref(), &docker, reach)
         .await
@@ -978,8 +972,8 @@ pub async fn provision_runtime_environment(
 /// what [`provision_runtime_environment`] would return, through the engine's
 /// side-effect-free `preview_runtime_env_vars`.
 ///
-/// Unlike provisioning, a preview changes nothing on the node: it never
-/// adopts (renames) a legacy container, and it refuses a service whose
+/// Like provisioning, a preview never renames a legacy container, and it
+/// refuses a service whose
 /// container does not exist here rather than letting the engine's `init`
 /// create one.
 pub async fn preview_runtime_environment(
@@ -1802,9 +1796,9 @@ mod verified_endpoint_tests {
         assert_never_contacted(&listener).await;
     }
 
-    /// A legacy container (the raw service name) is renamed to the canonical
-    /// one only when it carries the service's ownership label: an operator's
-    /// container that happens to have the name is never adopted.
+    /// A legacy container (the raw service name) is adopted only when it
+    /// carries the service's ownership label: an operator's container that
+    /// happens to have the name is never adopted.
     #[tokio::test]
     async fn an_unlabelled_legacy_container_is_never_adopted() {
         let (listener, port) = stranger().await;
@@ -1841,6 +1835,79 @@ mod verified_endpoint_tests {
             fake.calls()
         );
         assert_never_contacted(&listener).await;
+    }
+
+    /// Review of #2555: provisioning renamed a legacy worker Redis container
+    /// `cache` to `redis-cache`. Docker keeps its labels, which name `cache`,
+    /// so the next ownership check refused `redis-cache` and provisioning
+    /// failed then and on every retry, while the control plane still
+    /// stopped and started `cache` (it resolves the legacy name while no
+    /// canonical container exists). It is adopted under its own name, as
+    /// often as it is provisioned, and nothing is renamed.
+    #[tokio::test]
+    async fn a_legacy_worker_container_is_adopted_under_its_own_name() {
+        let (_listener, port) = stranger().await;
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        redis_container(
+            &fake,
+            "cache",
+            port,
+            serde_json::json!({
+                "sh.temps.managed": "true",
+                "sh.temps.service": "true",
+                "sh.temps.service.type": "redis",
+                "sh.temps.service.name": "cache",
+            }),
+        );
+        // A rename would succeed: what is checked is that none is asked for.
+        fake.respond(
+            temps_docker_capture::Method::POST,
+            "/containers/cache/rename",
+            204,
+            serde_json::json!({}),
+        );
+        let docker = Arc::new(fake.docker());
+        let mut config = managed_worker_redis(port);
+        if let Some(parameters) = config.parameters.as_object_mut() {
+            parameters.remove("container_name");
+            parameters.remove("container_id");
+        }
+        let instance = runtime_instance(
+            "cache",
+            ServiceType::Redis,
+            &config.parameters,
+            docker.clone(),
+        )
+        .expect("a Redis engine");
+
+        for attempt in 1..=2 {
+            let mut provisioned = config.clone();
+            adopt_runtime_container(&docker, instance.as_ref(), &mut provisioned)
+                .await
+                .unwrap_or_else(|error| panic!("attempt {attempt}: {error}"));
+            assert_eq!(
+                provisioned.parameters["container_name"], "cache",
+                "attempt {attempt}"
+            );
+            validate_owned_container_port(
+                &mut provisioned,
+                instance.as_ref(),
+                &docker,
+                PublishedReach::default(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("attempt {attempt}: {error:?}"));
+        }
+        assert!(
+            !fake
+                .calls()
+                .iter()
+                .any(|call| call.to_string().contains("/rename")),
+            "nothing is renamed: {:?}",
+            fake.calls()
+        );
     }
 
     /// A running Redis container named `name` publishing `port` as the

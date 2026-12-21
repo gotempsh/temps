@@ -47,7 +47,7 @@ import {
   formatParameterValue,
   refreshParameterInputs,
   isSavedButNotApplied,
-  rolledBackPorts,
+  rolledBackParameters,
 } from './edit-service-payload'
 
 const CUSTOM_IMAGE_VALUE = '__custom__'
@@ -323,8 +323,9 @@ export function EditServiceForm({
   // mutation error handler (`meta.errorTitle` and the server's detail).
   //
   // A port the server rolled back (409 "Port Change Rolled Back") is stored
-  // as it was (`restored`): it is the baseline for that field, so the port
-  // the user asked for stays an unsaved edit and a retry sends it again.
+  // as it was (`restored`), with an image edited alongside it: they are the
+  // baseline for those fields, so what the user asked for stays an unsaved
+  // edit and a retry sends it again.
   const rebaselineOnSavedNotApplied = (
     submitted: FormValues,
     restored: Record<string, string> = {}
@@ -380,7 +381,7 @@ export function EditServiceForm({
     } catch (error) {
       // Already announced by the default mutation error handler.
       if (isSavedButNotApplied(error)) {
-        rebaselineOnSavedNotApplied(values, rolledBackPorts(error) ?? {})
+        rebaselineOnSavedNotApplied(values, rolledBackParameters(error) ?? {})
       }
     }
   }

@@ -5,7 +5,7 @@ import { expect, test } from 'bun:test'
 
 import {
   isSavedButNotApplied,
-  rolledBackPorts,
+  rolledBackParameters,
   buildUpdateParameters,
   envOverridesUnavailableReason,
   formatParameterValue,
@@ -167,13 +167,27 @@ test('a rolled-back port is told apart from a saved one, with its stored value',
     restored_ports: { port: '5432', admin_port: 3903 },
   }
   expect(isSavedButNotApplied(rolledBack)).toBe(true)
-  expect(rolledBackPorts(rolledBack)).toEqual({
+  expect(rolledBackParameters(rolledBack)).toEqual({
     port: '5432',
     admin_port: '3903',
   })
   expect(
-    rolledBackPorts({ ...rolledBack, title: 'Host Port Not Applied' })
+    rolledBackParameters({ ...rolledBack, title: 'Host Port Not Applied' })
   ).toBeNull()
-  expect(rolledBackPorts({ ...rolledBack, status: 500 })).toBeNull()
-  expect(rolledBackPorts(undefined)).toBeNull()
+  expect(rolledBackParameters({ ...rolledBack, status: 500 })).toBeNull()
+  expect(rolledBackParameters(undefined)).toBeNull()
+})
+
+// Review of #2555: a port and image edit that was rolled back stored both as
+// they were, but only the ports were read back, so the form kept the image
+// it sent as saved. The image named in `restored_parameters` is read too.
+test('an image rolled back with the port is read back with it', () => {
+  expect(
+    rolledBackParameters({
+      title: 'Port Change Rolled Back',
+      status: 409,
+      restored_ports: { port: '3306' },
+      restored_parameters: { port: '3306', docker_image: 'mariadb:11.4' },
+    })
+  ).toEqual({ port: '3306', docker_image: 'mariadb:11.4' })
 })

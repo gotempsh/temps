@@ -771,6 +771,12 @@ impl ExternalServiceManager {
                 // `provision` starts the container on a replacement, and
                 // health checks and bucket operations must follow it.
                 | "admin_port"
+                // RustFS's console port, moved by `init` like its API port
+                // when the requested one is held by another process. Left
+                // as requested, every later save found the container off the
+                // stored port and recreated a healthy service for nothing
+                // (#2555 review).
+                | "console_port"
         )
     }
 
@@ -1059,15 +1065,12 @@ mod tests {
             ExternalServiceManager::is_inferred_parameter("admin_port"),
             "a Garage admin port moved by provisioning must be written back"
         );
+        assert!(
+            ExternalServiceManager::is_inferred_parameter("console_port"),
+            "a RustFS console port moved by init must be written back"
+        );
 
-        for operator_set in [
-            "docker_image",
-            "access_key",
-            "secret_key",
-            "host",
-            "region",
-            "console_port",
-        ] {
+        for operator_set in ["docker_image", "access_key", "secret_key", "host", "region"] {
             assert!(
                 !ExternalServiceManager::is_inferred_parameter(operator_set),
                 "'{operator_set}' is operator-facing and must survive a plugin re-init"
@@ -1082,6 +1085,74 @@ mod tests {
         proposed: serde_json::Value,
     ) -> HashMap<String, serde_json::Value> {
         save_over_on(None, stored, proposed).await
+    }
+
+    /// Review of #2555: when another process held the requested RustFS
+    /// console port, `init` published the console on a fallback port but the
+    /// requested one stayed stored, so every identical save found the
+    /// container off the stored port and recreated a healthy service, still
+    /// answering 200. The port the container publishes is stored, as its API
+    /// port is: the stored and returned value is the real binding, and a
+    /// save of it finds nothing to apply.
+    #[tokio::test]
+    async fn a_console_port_moved_by_init_is_stored_as_published() {
+        let stored = serde_json::json!({
+            "port": "9100",
+            "console_port": "9101",
+            "access_key": "operator-access",
+        });
+        let row = encrypted_service_model(9, stored);
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![row.clone()], vec![row.clone()]])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 0,
+                }])
+                .append_query_results([vec![row.clone()], vec![row.clone()]])
+                .into_connection(),
+        );
+        let manager = mock_service_manager_with_db(db.clone());
+        let instance = crate::externalsvc::postgres::PostgresService::new(
+            "unused".to_string(),
+            Arc::new(bollard::Docker::connect_with_http_defaults().expect("a client")),
+        );
+        manager
+            .store_inferred_parameters(
+                9,
+                &instance,
+                HashMap::from([
+                    ("port".to_string(), "9100".to_string()),
+                    ("console_port".to_string(), "9102".to_string()),
+                    ("access_key".to_string(), "engine-default".to_string()),
+                ]),
+            )
+            .await
+            .expect("stored");
+        let encryption = Arc::clone(&manager.encryption_service);
+        drop(manager);
+        let log = Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("test database still has owners"))
+            .into_transaction_log();
+        let written: serde_json::Value = log
+            .iter()
+            .flat_map(|transaction| transaction.statements().to_vec())
+            .filter(|statement| statement.sql.starts_with("UPDATE"))
+            .flat_map(|statement| statement.values.map(|values| values.0).unwrap_or_default())
+            .find_map(|value| match value {
+                sea_orm::Value::String(Some(text)) => encryption.decrypt_string(&text).ok(),
+                _ => None,
+            })
+            .map(|json| serde_json::from_str(&json).expect("json"))
+            .expect("the configuration is written");
+        assert_eq!(
+            written["console_port"], "9102",
+            "the published console port"
+        );
+        assert_eq!(
+            written["access_key"], "operator-access",
+            "operator config kept"
+        );
     }
 
     /// [`save_over`] for a service on `node` (a worker), whose overlay

@@ -4822,3 +4822,124 @@ async fn an_image_edit_of_an_imported_service_is_refused() {
         "nothing saved: {log}"
     );
 }
+
+/// Review of #2555: a MongoDB whose stored image differs from the one its
+/// container runs (an earlier image edit saved but not applied), resent
+/// unchanged, was found drifted but applied as a configuration change: the
+/// container was stopped and MongoDB's start reused it on the old image,
+/// answering 200, an outage on every retry. The drift is an image change
+/// again and goes to the upgrade, which checks and pulls the image first:
+/// here it cannot be pulled, so the update is refused before anything is
+/// saved or stopped.
+#[tokio::test]
+async fn a_resent_image_the_container_does_not_run_goes_to_the_upgrade() {
+    let fake = temps_docker_capture::FakeDocker::start()
+        .await
+        .expect("start the fake Docker API");
+    let mut service = encrypted_service_model(
+        7,
+        serde_json::json!({
+            "port": "27017",
+            "username": "admin",
+            "password": "service-admin-password",
+            "docker_image": "mongo:8.0",
+        }),
+    );
+    service.name = "catalog".to_string();
+    service.service_type = "mongodb".to_string();
+    service.version = Some("8.0".to_string());
+    let stored: HashMap<String, serde_json::Value> =
+        serde_json::from_value(serde_json::json!({ "docker_image": "mongo:8.0" }))
+            .expect("parameters");
+    let container = fake_docker_manager(
+        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection()),
+        &fake,
+    )
+    .service_metadata(7, "catalog", ServiceType::Mongodb, &stored)
+    .expect("metadata")
+    .container_name();
+    // The container still runs the previous image, on the stored port.
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        &format!("/containers/{container}/json"),
+        200,
+        serde_json::json!({
+            "Id": "original",
+            "Name": format!("/{container}"),
+            "Config": { "Image": "mongo:7.0", "Env": [], "Labels": { "temps.name": "catalog" } },
+            "HostConfig": { "PortBindings": {
+                "27017/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "27017" }]
+            } },
+            "State": { "Running": true },
+            "Mounts": [{ "Type": "volume", "Name": format!("{container}-data"), "Destination": "/data/db" }],
+        }),
+    );
+    // The stored image cannot be pulled.
+    fake.respond(
+        temps_docker_capture::Method::POST,
+        "/images/create",
+        404,
+        serde_json::json!({ "message": "manifest unknown" }),
+    );
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/images/",
+        404,
+        serde_json::json!({ "message": "No such image" }),
+    );
+    // The update's reads, then the upgrade's.
+    let mut rows = vec![vec![service.clone()], Vec::new()];
+    rows.push(vec![service.clone()]);
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::postgres_major_upgrades::Model>::new()])
+            .append_query_results(rows)
+            .append_query_results([Vec::<temps_entities::postgres_major_upgrades::Model>::new()])
+            .append_query_results([vec![service.clone()], Vec::new()])
+            .append_query_results(std::iter::repeat_n(vec![service.clone()], 8))
+            .append_exec_results(std::iter::repeat_n(
+                sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                },
+                4,
+            ))
+            .into_connection(),
+    );
+    let manager = fake_docker_manager(db.clone(), &fake);
+    let result = manager
+        .update_service(
+            7,
+            UpdateExternalServiceRequest {
+                name: None,
+                parameters: HashMap::from([("port".to_string(), serde_json::json!("27017"))]),
+                docker_image: Some("mongo:8.0".to_string()),
+            },
+        )
+        .await;
+
+    let calls = fake.calls();
+    drop(manager);
+    let log = log_of(db);
+    let Err(error) = result else {
+        panic!("a container on another image is never answered 200");
+    };
+    assert!(
+        error.to_string().contains("mongo:8.0"),
+        "the upgrade checked the stored image: {error}\n{log}"
+    );
+    let changed: Vec<String> = calls
+        .iter()
+        .map(|call| call.to_string())
+        .filter(|call| call.contains("/containers") && !call.starts_with("GET"))
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "nothing was stopped or recreated: {changed:?}"
+    );
+    assert_eq!(
+        log.matches("sql: \"UPDATE").count(),
+        0,
+        "nothing saved: {log}"
+    );
+}

@@ -309,3 +309,77 @@ test('a rolled-back port is sent again on retry, before and after the refetch', 
   view.rerender(redisDialog(client, '6379'))
   await waitFor(() => expect(port.value).toBe('6390'))
 })
+
+// Review of #2555: a port and image edit that was rolled back stored both as
+// they were, but the form took the image it sent for the stored one, so a
+// retry after fixing the port sent only the port and the old image stayed.
+// The image named in the 409 is the baseline: the retry sends it again.
+test('a retry after a rolled-back port and image edit still sends the image', async () => {
+  const sent: Array<Record<string, unknown>> = []
+  mockApi({
+    'GET /external-services/types/mariadb/parameters': () =>
+      jsonResponse([
+        { name: 'port', type: 'string', required: false },
+        { name: 'docker_image', type: 'string', required: false },
+      ]),
+    'PUT /external-services/9': async (request) => {
+      const body = (await request.json()) as {
+        parameters: Record<string, unknown>
+      }
+      sent.push(body.parameters)
+      return sent.length === 1
+        ? jsonResponse(
+            {
+              type: 'about:blank',
+              title: 'Port Change Rolled Back',
+              status: 409,
+              detail: 'The edited host port of service orders was rolled back',
+              restored_ports: { port: '3306' },
+              restored_parameters: {
+                port: '3306',
+                docker_image: 'mariadb:11.4',
+              },
+            },
+            409
+          )
+        : jsonResponse({ ...service(9, 'orders'), service_type: 'mariadb' })
+    },
+  })
+  const client = createAppQueryClient()
+  render(
+    <QueryClientProvider client={client}>
+      <EditServiceDialog
+        open
+        onOpenChange={() => {}}
+        service={{ ...service(9, 'orders'), service_type: 'mariadb' }}
+        currentParameters={{ port: '3306', docker_image: 'mariadb:11.4' }}
+        onSuccess={() => {}}
+        onSavedNotApplied={() => {}}
+      />
+      <Toaster />
+    </QueryClientProvider>
+  )
+  const port = (await screen.findByLabelText('port')) as HTMLInputElement
+  const image = (await screen.findByLabelText(
+    'docker_image'
+  )) as HTMLInputElement
+  await waitFor(() => expect(image.value).toBe('mariadb:11.4'))
+  fireEvent.change(port, { target: { value: '3399' } })
+  fireEvent.change(image, { target: { value: 'mariadb:11.8' } })
+  fireEvent.click(await screen.findByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(sent).toHaveLength(1))
+  expect(sent[0]).toEqual({ port: '3399', docker_image: 'mariadb:11.8' })
+  expect(await screen.findByText('Failed to update service')).toBeTruthy()
+
+  // The user fixes the port and saves again.
+  fireEvent.change(port, { target: { value: '3400' } })
+  await waitFor(() =>
+    expect(
+      (screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement)
+        .disabled
+    ).toBe(false)
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(sent).toHaveLength(2))
+  expect(sent[1]).toEqual({ port: '3400', docker_image: 'mariadb:11.8' })
+})

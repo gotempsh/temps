@@ -253,6 +253,7 @@ export function Storage() {
               }
             }}
             service={selectedService}
+            onSavedNotApplied={() => refetch()}
             onSuccess={() => {
               setIsEditDialogOpen(false)
               setSelectedService(null)

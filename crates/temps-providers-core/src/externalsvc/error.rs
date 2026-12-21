@@ -190,17 +190,23 @@ pub enum EngineError {
     /// why it does not. `reason` is what failed. Unlike
     /// [`Self::HostPortNotApplied`], the edited port is not stored: a client
     /// keeps it as an unsaved edit and sends it again to retry (#2555
-    /// review).
+    /// review). An image edited with the port is stored as it was too
+    /// (`restored_image`, empty for the engine's default), which its
+    /// original container runs.
     #[error(
-        "The edited host port of service '{service}' was rolled back: it is stored with {} \
+        "The edited host port of service '{service}' was rolled back: it is stored with {}{} \
          again, where its container '{container}' was. What failed: {reason}. Save the port \
          again to retry",
-        restored_ports_text(restored)
+        restored_ports_text(restored),
+        restored_image_text(restored_image.as_deref())
     )]
     PortChangeRolledBack {
         service: String,
         container: String,
         restored: std::collections::BTreeMap<String, String>,
+        /// Boxed: keeps every engine error within the size clippy allows
+        /// for an `Err` variant.
+        restored_image: Option<Box<str>>,
         reason: String,
     },
 
@@ -470,14 +476,30 @@ impl From<&EngineError> for Problem {
             .with_detail(redact_secrets(&error.to_string()));
         // Which ports are stored again, as structured data: a client keeps
         // its edit of them unsaved, and never reads the detail.
-        let EngineError::PortChangeRolledBack { restored, .. } = error else {
+        // `restored_parameters` adds an image edited with them, stored as it
+        // was too, so a retry sends it again (#2555 review).
+        let EngineError::PortChangeRolledBack {
+            restored,
+            restored_image,
+            ..
+        } = error
+        else {
             return problem;
         };
-        let restored: serde_json::Map<String, serde_json::Value> = restored
+        let ports: serde_json::Map<String, serde_json::Value> = restored
             .iter()
             .map(|(parameter, port)| (parameter.clone(), serde_json::Value::String(port.clone())))
             .collect();
-        problem.with_value("restored_ports", serde_json::Value::Object(restored))
+        let mut parameters = ports.clone();
+        if let Some(image) = restored_image {
+            parameters.insert(
+                "docker_image".to_string(),
+                serde_json::Value::String(image.to_string()),
+            );
+        }
+        problem
+            .with_value("restored_ports", serde_json::Value::Object(ports))
+            .with_value("restored_parameters", serde_json::Value::Object(parameters))
     }
 }
 
@@ -497,6 +519,15 @@ fn applied_ports_text(stored: &std::collections::BTreeMap<String, String>) -> St
             "It is stored with the host ports its container publishes ({})",
             restored_ports_text(stored)
         )
+    }
+}
+
+/// `, and image 'mariadb:11.4'`: the image a rolled-back edit stored again.
+fn restored_image_text(image: Option<&str>) -> String {
+    match image {
+        None => String::new(),
+        Some("") => ", and the engine's default image,".to_string(),
+        Some(image) => format!(", and image '{image}',"),
     }
 }
 
@@ -537,6 +568,7 @@ mod tests {
                 ("admin_port".to_string(), "3903".to_string()),
                 ("port".to_string(), "3900".to_string()),
             ]),
+            restored_image: None,
             reason: "inspecting its container failed".to_string(),
         });
         assert_eq!(problem.status_code, StatusCode::CONFLICT);
@@ -549,6 +581,35 @@ mod tests {
         );
         let detail = body["detail"].as_str().unwrap_or_default();
         assert!(detail.contains("admin_port 3903, port 3900"), "{detail}");
+    }
+
+    /// Review of #2555: a port and image edit that was rolled back stored
+    /// both as they were, but the 409 named only the ports, so a client kept
+    /// the image it sent as saved and a retry silently dropped it. The image
+    /// stored again is in `restored_parameters`, with the ports.
+    #[test]
+    fn a_rolled_back_image_is_named_with_the_ports() {
+        let problem = Problem::from(EngineError::PortChangeRolledBack {
+            service: "orders".to_string(),
+            container: "mariadb-orders".to_string(),
+            restored: std::collections::BTreeMap::from([("port".to_string(), "3306".to_string())]),
+            restored_image: Some("mariadb:11.4".into()),
+            reason: "creating the replacement failed".to_string(),
+        });
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let body = serde_json::to_value(&problem.body).expect("a problem body");
+        assert_eq!(
+            body["restored_parameters"],
+            serde_json::json!({ "port": "3306", "docker_image": "mariadb:11.4" }),
+            "{body}"
+        );
+        assert_eq!(
+            body["restored_ports"],
+            serde_json::json!({ "port": "3306" }),
+            "older clients read the ports alone: {body}"
+        );
+        let detail = body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("image 'mariadb:11.4'"), "{detail}");
     }
 
     #[test]

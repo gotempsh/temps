@@ -18,6 +18,28 @@ use std::collections::HashMap;
 use temps_entities::external_services;
 use tracing::info;
 
+/// Why a service's container does not run its stored configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UnappliedDrift {
+    /// Every difference found, joined for the log and the error.
+    pub(super) reason: String,
+    /// The container was created from another image than the stored one.
+    /// Applying the stored configuration again is then an image change, and
+    /// goes where one goes (the engine's upgrade, with its check that the
+    /// container runs the image afterwards), never through a start that
+    /// reuses the container on its old image (#2555 review).
+    pub(super) image: bool,
+}
+
+impl UnappliedDrift {
+    fn new(reason: String) -> Self {
+        Self {
+            reason,
+            image: false,
+        }
+    }
+}
+
 impl ExternalServiceManager {
     /// Whether an update that changes nothing stored still has to apply
     /// `parameters`: its container does not run them ([`Self::unapplied_drift`]).
@@ -27,13 +49,13 @@ impl ExternalServiceManager {
         &self,
         service: &external_services::Model,
         parameters: &HashMap<String, serde_json::Value>,
-    ) -> Result<bool, ExternalServiceError> {
-        let Some(reason) = self.unapplied_drift(service, parameters).await? else {
-            return Ok(false);
+    ) -> Result<Option<UnappliedDrift>, ExternalServiceError> {
+        let Some(drift) = self.unapplied_drift(service, parameters).await? else {
+            return Ok(None);
         };
         info!(
             service_id = service.id,
-            reason = %reason,
+            reason = %drift.reason,
             "Applying the stored configuration of service {} again: its container does not run it",
             service.id
         );
@@ -42,7 +64,7 @@ impl ExternalServiceManager {
         // the data would not come along.
         self.ensure_recreate_keeps_data(service, parameters, "applying its stored configuration")
             .await?;
-        Ok(true)
+        Ok(Some(drift))
     }
 
     /// Why the container of `service` does not run its stored `parameters`
@@ -57,7 +79,7 @@ impl ExternalServiceManager {
         &self,
         service: &external_services::Model,
         parameters: &HashMap<String, serde_json::Value>,
-    ) -> Result<Option<String>, ExternalServiceError> {
+    ) -> Result<Option<UnappliedDrift>, ExternalServiceError> {
         let imported = parameters
             .get("container_name")
             .and_then(serde_json::Value::as_str)
@@ -71,13 +93,13 @@ impl ExternalServiceManager {
         // serves the stored configuration, so the same edit applies again
         // (#2555 review).
         if service.status == "failed" {
-            return Ok(Some(format!(
+            return Ok(Some(UnappliedDrift::new(format!(
                 "it is recorded failed ({})",
                 service
                     .error_message
                     .as_deref()
                     .unwrap_or("no reason was recorded")
-            )));
+            ))));
         }
         let Ok(service_type) = ServiceType::from_str(&service.service_type) else {
             return Ok(None);
@@ -100,14 +122,15 @@ impl ExternalServiceManager {
                 status_code: 404, ..
             }) => return Ok(None),
             Err(error) => {
-                return Ok(Some(format!(
+                return Ok(Some(UnappliedDrift::new(format!(
                     "its container '{container}' could not be inspected to confirm it runs \
                      the stored configuration ({error})"
-                )))
+                ))))
             }
         };
 
         let mut reasons = Vec::new();
+        let mut image = false;
         let stored = serde_json::Value::Object(
             parameters
                 .iter()
@@ -159,12 +182,16 @@ impl ExternalServiceManager {
             let expected = metadata.effective_image(stored_image);
             let actual = config.and_then(|c| c.image.as_deref()).unwrap_or_default();
             if actual != expected {
+                image = true;
                 reasons.push(format!(
                     "its container runs image '{actual}', not the stored '{expected}'"
                 ));
             }
         }
-        Ok((!reasons.is_empty()).then(|| reasons.join("; ")))
+        Ok((!reasons.is_empty()).then(|| UnappliedDrift {
+            reason: reasons.join("; "),
+            image,
+        }))
     }
 }
 
@@ -237,7 +264,8 @@ mod tests {
             manager
                 .unapplied_drift(&named("inplace"), &stored("5432"))
                 .await
-                .expect("read"),
+                .expect("read")
+                .map(|drift| drift.reason),
             None,
             "a container running the stored configuration has nothing to apply"
         );
@@ -245,12 +273,14 @@ mod tests {
             .unapplied_drift(&named("moved"), &stored("5599"))
             .await
             .expect("read")
+            .map(|drift| drift.reason)
             .expect("a container on another host port is drift");
         assert!(moved.contains("5599") && moved.contains("5432"), "{moved}");
         let envless = manager
             .unapplied_drift(&named("envless"), &stored("5432"))
             .await
             .expect("read")
+            .map(|drift| drift.reason)
             .expect("a container without a stored override is drift");
         assert!(envless.contains("FOO"), "{envless}");
         assert!(!envless.contains("bar"), "values may be secrets: {envless}");
@@ -258,7 +288,8 @@ mod tests {
             manager
                 .unapplied_drift(&named("gone"), &stored("5599"))
                 .await
-                .expect("read"),
+                .expect("read")
+                .map(|drift| drift.reason),
             None,
             "no container: the next start creates it from what is stored"
         );
@@ -266,6 +297,7 @@ mod tests {
             .unapplied_drift(&named("broken"), &stored("5432"))
             .await
             .expect("read")
+            .map(|drift| drift.reason)
             .expect("an inspection that failed proves nothing, so it is drift");
         assert!(broken.contains("could not be inspected"), "{broken}");
 
@@ -289,7 +321,8 @@ mod tests {
                 manager
                     .unapplied_drift(&service, &parameters)
                     .await
-                    .expect("read"),
+                    .expect("read")
+                    .map(|drift| drift.reason),
                 None
             );
         }
@@ -346,6 +379,7 @@ mod tests {
             .unapplied_drift(&service, &stored)
             .await
             .expect("read")
+            .map(|drift| drift.reason)
             .expect("a console bound to another host port is drift");
         assert!(drift.contains("9101"), "{drift}");
 
@@ -359,7 +393,8 @@ mod tests {
             manager
                 .unapplied_drift(&service, &stored)
                 .await
-                .expect("read"),
+                .expect("read")
+                .map(|drift| drift.reason),
             None,
             "both bindings as stored: nothing to apply"
         );
@@ -389,16 +424,38 @@ mod tests {
             .unapplied_drift(&named("imaged"), &stored("postgres:18-alpine"))
             .await
             .expect("read")
+            .map(|drift| drift.reason)
             .expect("another image is drift");
         assert!(
             drift.contains("postgres:17-alpine") && drift.contains("postgres:18-alpine"),
             "{drift}"
         );
+        let flagged = manager
+            .unapplied_drift(&named("imaged"), &stored("postgres:18-alpine"))
+            .await
+            .expect("read")
+            .expect("another image is drift");
+        assert!(
+            flagged.image,
+            "an image mismatch is told apart: {flagged:?}"
+        );
+        let failed = {
+            let mut service = named("imaged");
+            service.status = "failed".to_string();
+            service
+        };
+        let not_image = manager
+            .unapplied_drift(&failed, &stored("postgres:17-alpine"))
+            .await
+            .expect("read")
+            .expect("a failed service is drift");
+        assert!(!not_image.image, "{not_image:?}");
         assert_eq!(
             manager
                 .unapplied_drift(&named("imaged"), &stored("postgres:17-alpine"))
                 .await
-                .expect("read"),
+                .expect("read")
+                .map(|drift| drift.reason),
             None
         );
     }
@@ -424,7 +481,8 @@ mod tests {
             manager
                 .unapplied_drift(&named("inplace"), &stored)
                 .await
-                .expect("read"),
+                .expect("read")
+                .map(|drift| drift.reason),
             None
         );
         let mut failed = named("inplace");
@@ -434,6 +492,7 @@ mod tests {
             .unapplied_drift(&failed, &stored)
             .await
             .expect("read")
+            .map(|drift| drift.reason)
             .expect("a failed service is drift");
         assert!(drift.contains("recorded failed"), "{drift}");
         assert!(drift.contains("replacement container runs"), "{drift}");

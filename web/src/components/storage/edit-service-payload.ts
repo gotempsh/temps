@@ -128,32 +128,41 @@ const SAVED_BUT_NOT_APPLIED_TITLES = new Set([
 /**
  * The title of the 409 the server answers when applying an edit failed and
  * the edited host ports were stored as they were before: the rest of the
- * edit is saved, the ports in `restored_ports` are not.
+ * edit is saved, the parameters in `restored_parameters` are not.
  */
 export const PORT_CHANGE_ROLLED_BACK_TITLE = 'Port Change Rolled Back'
 
 /**
- * The host ports a failed save stored again as they were (`{ port: "5432" }`),
- * or `null` when the failure was not a rolled-back port change. The form
- * keeps those fields as unsaved edits, so a retry sends them again.
+ * The parameters a failed save stored again as they were (`{ port: "5432",
+ * docker_image: "mariadb:11.4" }`), or `null` when the failure was not a
+ * rolled-back port change. The form keeps those fields as unsaved edits, so
+ * a retry sends them again. `restored_parameters` names an image edited with
+ * the ports too; a server that sends only `restored_ports` is read as before.
  */
-export function rolledBackPorts(error: unknown): Record<string, string> | null {
+export function rolledBackParameters(
+  error: unknown
+): Record<string, string> | null {
   if (!error || typeof error !== 'object') return null
   const problem = error as {
     status?: unknown
     title?: unknown
+    restored_parameters?: unknown
     restored_ports?: unknown
   }
   if (
     problem.status !== 409 ||
-    problem.title !== PORT_CHANGE_ROLLED_BACK_TITLE ||
-    !problem.restored_ports ||
-    typeof problem.restored_ports !== 'object'
+    problem.title !== PORT_CHANGE_ROLLED_BACK_TITLE
   ) {
     return null
   }
+  const named =
+    problem.restored_parameters &&
+    typeof problem.restored_parameters === 'object'
+      ? problem.restored_parameters
+      : problem.restored_ports
+  if (!named || typeof named !== 'object') return null
   const restored: Record<string, string> = {}
-  for (const [name, value] of Object.entries(problem.restored_ports)) {
+  for (const [name, value] of Object.entries(named)) {
     if (typeof value === 'string' || typeof value === 'number') {
       restored[name] = String(value)
     }

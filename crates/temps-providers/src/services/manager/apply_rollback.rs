@@ -441,9 +441,10 @@ impl ExternalServiceManager {
                 saved.get("docker_image") != previous.get("docker_image")
             })
         };
-        if let Some(previous) = previous.filter(|previous| image_edited(previous)) {
-            self.put_previous_image_back(service_id, previous).await;
-        }
+        let restored_image = match previous.filter(|previous| image_edited(previous)) {
+            Some(previous) => self.put_previous_image_back(service_id, previous).await,
+            None => None,
+        };
         let lifecycle = match original.as_ref().filter(|o| o.running && !was_stopped) {
             // The guard did not confirm the original is back as it was: a
             // replacement it could not remove may still run on the same
@@ -494,6 +495,7 @@ impl ExternalServiceManager {
                         service: service.name.clone(),
                         container,
                         restored,
+                        restored_image: restored_image.map(String::into_boxed_str),
                         reason,
                     }),
                 }
@@ -671,12 +673,16 @@ impl ExternalServiceManager {
     /// Bring a replacement that holds the service's name into the state the
     /// service was in: a service that was stopped has a running replacement
     /// stopped, and a service that was running whose replacement does not
-    /// run is recorded `stopped`. A service that was running whose
-    /// replacement runs but failed to initialize (`initialized` false:
-    /// Garage without a quorum, a readiness probe that timed out) is
-    /// recorded `failed`: nothing
-    /// confirmed it serves, and the `running` it had described the original
-    /// (#2555 review). Returns what to add to the error.
+    /// run is recorded `stopped`.
+    ///
+    /// A replacement that failed to initialize (`initialized` false: Garage
+    /// without a quorum, a configuration upload that failed before its
+    /// start, a readiness probe that timed out) is recorded `failed`,
+    /// running or not, once a running one of a stopped service is stopped:
+    /// nothing confirmed it serves, the `running` or `stopped` the service
+    /// had described the original, and `failed` is what makes the same edit
+    /// apply again on retry instead of matching its image and ports (#2555
+    /// review). Returns what to add to the error.
     async fn settle_replacement(
         &self,
         service: &external_services::Model,
@@ -686,39 +692,57 @@ impl ExternalServiceManager {
         running: bool,
         initialized: bool,
     ) -> Option<String> {
-        match (was_stopped, running) {
-            (true, true) => {
-                let stopped = match (service.node_id, instance) {
-                    (Some(node_id), _) => match self.get_remote_client(node_id).await {
-                        Ok(client) => client
-                            .stop_service(container)
-                            .await
-                            .map_err(|stop_error| stop_error.to_string()),
-                        Err(client_error) => Err(client_error.to_string()),
-                    },
-                    (None, Some(instance)) => instance
-                        .stop()
+        if was_stopped && running {
+            let stopped = match (service.node_id, instance) {
+                (Some(node_id), _) => match self.get_remote_client(node_id).await {
+                    Ok(client) => client
+                        .stop_service(container)
                         .await
                         .map_err(|stop_error| stop_error.to_string()),
-                    (None, None) => Err("there is no engine to stop it with".to_string()),
-                };
-                match stopped {
-                    Ok(()) => None,
-                    Err(reason) => Some(
-                        self.record_state(
-                            service.id,
-                            "failed",
-                            &format!(
-                                "it was stopped before the update, and its replacement \
-                                 container '{container}' runs and could not be stopped \
-                                 ({reason}); it is recorded failed"
-                            ),
-                        )
-                        .await,
-                    ),
-                }
+                    Err(client_error) => Err(client_error.to_string()),
+                },
+                (None, Some(instance)) => instance
+                    .stop()
+                    .await
+                    .map_err(|stop_error| stop_error.to_string()),
+                (None, None) => Err("there is no engine to stop it with".to_string()),
+            };
+            if let Err(reason) = stopped {
+                return Some(
+                    self.record_state(
+                        service.id,
+                        "failed",
+                        &format!(
+                            "it was stopped before the update, and its replacement container \
+                             '{container}' runs and could not be stopped ({reason}); it is \
+                             recorded failed"
+                        ),
+                    )
+                    .await,
+                );
             }
-            (false, false) => Some(
+        }
+        if !initialized {
+            let runs = if running && !was_stopped {
+                "runs"
+            } else {
+                "is not running"
+            };
+            return Some(
+                self.record_state(
+                    service.id,
+                    "failed",
+                    &format!(
+                        "its replacement container '{container}' {runs}, but the update failed \
+                         before it finished initializing; it is recorded failed until it is \
+                         started or updated again"
+                    ),
+                )
+                .await,
+            );
+        }
+        if !was_stopped && !running {
+            return Some(
                 self.record_state(
                     service.id,
                     "stopped",
@@ -728,22 +752,9 @@ impl ExternalServiceManager {
                     ),
                 )
                 .await,
-            ),
-            (false, true) if initialized => None,
-            (false, true) => Some(
-                self.record_state(
-                    service.id,
-                    "failed",
-                    &format!(
-                        "its replacement container '{container}' runs, but the update failed \
-                         before it was confirmed serving; it is recorded failed until it is \
-                         started or updated again"
-                    ),
-                )
-                .await,
-            ),
-            (true, false) => None,
+            );
         }
+        None
     }
 
     /// The host port `container` publishes for each of `instance`'s
@@ -893,11 +904,13 @@ impl ExternalServiceManager {
     /// Store the image `previous` names again over what is stored now, when
     /// they differ: the original container, which runs it, is the one put
     /// back. Logged; a failure leaves the edited image stored.
+    /// Returns the image stored again (empty for the engine's default),
+    /// or `None` when nothing was written.
     async fn put_previous_image_back(
         &self,
         service_id: i32,
         previous: &HashMap<String, serde_json::Value>,
-    ) {
+    ) -> Option<String> {
         let stored = async {
             let mut current = self.get_service_parameters(service_id).await?;
             if current.get("docker_image") == previous.get("docker_image") {
@@ -916,19 +929,32 @@ impl ExternalServiceManager {
         }
         .await;
         match stored {
-            Ok(true) => info!(
-                service_id,
-                "Stored the previous image of service {} again: its original container, which \
-                 runs it, was put back",
-                service_id
-            ),
-            Ok(false) => {}
-            Err(store_error) => error!(
-                service_id,
-                error = %store_error,
-                "Could not store the previous image of service {} again after its update failed",
-                service_id
-            ),
+            Ok(true) => {
+                info!(
+                    service_id,
+                    "Stored the previous image of service {} again: its original container, \
+                     which runs it, was put back",
+                    service_id
+                );
+                Some(
+                    previous
+                        .get("docker_image")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+            }
+            Ok(false) => None,
+            Err(store_error) => {
+                error!(
+                    service_id,
+                    error = %store_error,
+                    "Could not store the previous image of service {} again after its update \
+                     failed",
+                    service_id
+                );
+                None
+            }
         }
     }
 
@@ -1886,6 +1912,168 @@ mod tests {
             "recorded failed: {writes:?}"
         );
         assert!(!writes[0].contains("\"config\""), "{writes:?}");
+    }
+
+    /// Review of #2555: a port and image edit whose apply failed stored both
+    /// as they were, but its 409 named only the port, so the console kept
+    /// the image it sent as saved and a retry dropped it. The error names
+    /// the image stored again with the ports.
+    #[tokio::test]
+    async fn a_rolled_back_port_and_image_edit_names_both() {
+        let with_image = |port: u16, image: &str| {
+            let mut value = parameters(port);
+            value["docker_image"] = serde_json::json!(image);
+            value
+        };
+        let saved = encrypted_service_model(7, with_image(EDITED, "postgres:99-missing"));
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(std::iter::repeat_n(vec![saved.clone()], 12))
+                .append_exec_results(std::iter::repeat_n(
+                    sea_orm::MockExecResult {
+                        last_insert_id: 0,
+                        rows_affected: 1,
+                    },
+                    6,
+                ))
+                .into_connection(),
+        );
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        original_container(&fake, false);
+        let manager = manager(db, &fake);
+        let mut service = saved.clone();
+        service.status = "stopped".to_string();
+        let previous: HashMap<String, serde_json::Value> =
+            serde_json::from_value(with_image(PREVIOUS, "postgres:18-alpine")).expect("parameters");
+
+        let error = manager
+            .roll_back_failed_apply(
+                &service,
+                ServiceType::Postgres,
+                true,
+                original(),
+                Some(&previous),
+                None,
+                "postgres-postgres-test",
+                docker_failure(),
+            )
+            .await;
+
+        let ExternalServiceError::Engine { source, .. } = &error else {
+            panic!("expected an engine error, got {error:?}");
+        };
+        let EngineError::PortChangeRolledBack {
+            restored,
+            restored_image,
+            ..
+        } = source.as_ref()
+        else {
+            panic!("expected PortChangeRolledBack, got {source:?}");
+        };
+        assert_eq!(
+            restored,
+            &BTreeMap::from([("port".to_string(), PREVIOUS.to_string())])
+        );
+        assert_eq!(restored_image.as_deref(), Some("postgres:18-alpine"));
+        let body =
+            serde_json::to_value(&temps_core::problemdetails::Problem::from(source.as_ref()).body)
+                .expect("a problem body");
+        assert_eq!(
+            body["restored_parameters"]["docker_image"],
+            "postgres:18-alpine"
+        );
+    }
+
+    /// Review of #2555: a Garage replacement created with the new image
+    /// whose configuration upload failed before its start was kept and
+    /// recorded `stopped`, as an operator's stop is. An identical retry then
+    /// matched its image and ports and answered 200 with an unconfigured,
+    /// stopped service. A replacement that never initialized is recorded
+    /// `failed`, which an identical retry applies again.
+    #[tokio::test]
+    async fn a_replacement_that_never_initialized_is_recorded_failed() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/postgres-postgres-test/json",
+            200,
+            serde_json::json!({
+                "Id": "replacement-id",
+                "Name": "/postgres-postgres-test",
+                "Config": { "Labels": { "temps.service_name": "postgres-test" } },
+                "State": { "Running": false, "Status": "created" },
+                "NetworkSettings": { "Ports": {} },
+            }),
+        );
+        let db = rollback_db();
+        let manager = manager(db.clone(), &fake);
+        let service = encrypted_service_model(7, parameters(EDITED));
+        let instance = crate::externalsvc::postgres::PostgresService::new(
+            service.name.clone(),
+            Arc::new(fake.docker()),
+        );
+
+        manager
+            .roll_back_failed_apply(
+                &service,
+                ServiceType::Postgres,
+                false,
+                original(),
+                Some(&previous()),
+                Some(&instance),
+                "postgres-postgres-test",
+                ApplyFailure::Engine {
+                    error: Box::new(EngineError::failed(
+                        "postgres-test",
+                        "uploading its configuration failed",
+                    )),
+                    prefix: "",
+                },
+            )
+            .await;
+
+        assert!(!started_original(&fake), "{:?}", fake.calls());
+        drop(manager);
+        let log = Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("the connection is still shared"))
+            .into_transaction_log();
+        let states: Vec<String> = log
+            .iter()
+            .map(|statement| format!("{statement:?}"))
+            .filter(|statement| {
+                statement.contains("sql: \"UPDATE")
+                    && ["Some(\"failed\")", "Some(\"stopped\")", "Some(\"running\")"]
+                        .iter()
+                        .any(|status| statement.contains(status))
+            })
+            .collect();
+        assert_eq!(states.len(), 1, "{states:?}");
+        assert!(
+            states[0].contains("Some(\"failed\")"),
+            "not the operator's stopped: {states:?}"
+        );
+
+        // The retry of the same edit finds it to apply.
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let drift_db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let retried = self::manager(drift_db, &fake);
+        let mut failed = service.clone();
+        failed.status = "failed".to_string();
+        let stored: HashMap<String, serde_json::Value> =
+            serde_json::from_value(parameters(EDITED)).expect("parameters");
+        assert!(retried
+            .unapplied_drift(&failed, &stored)
+            .await
+            .expect("read")
+            .is_some());
     }
 
     /// When nothing holds the container's name after the failure, there is
