@@ -144,6 +144,58 @@ struct CheckpointFile {
     window_from: Option<String>,
     window_to: Option<String>,
     project_id: Option<i32>,
+    /// The verified Cloud destination the spans before this point went to.
+    /// A checkpoint written before this was recorded has neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination_origin: Option<String>,
+}
+
+/// A `--resume` checkpoint that cannot be resumed against this run's
+/// destination: the spans before it went somewhere else (or nobody recorded
+/// where), so resuming would skip spans this destination never received.
+#[derive(Debug, PartialEq, thiserror::Error)]
+enum CheckpointRefused {
+    #[error(
+        "The --resume checkpoint for project {project_id} ({location}) was written for Temps Cloud instance {checkpoint_instance} at {checkpoint_origin}, but this run sends to instance {current_instance} at {current_origin}. Resuming would skip spans this destination never received. Run without --resume to backfill the window from its start, and remove the old checkpoint ({location}) before resuming against this destination."
+    )]
+    DestinationChanged {
+        project_id: i32,
+        location: String,
+        checkpoint_instance: String,
+        checkpoint_origin: String,
+        current_instance: uuid::Uuid,
+        current_origin: String,
+    },
+}
+
+/// Refuse a checkpoint whose recorded destination is not `destination`. One
+/// that recorded none predates the check and cannot be shown to match.
+fn check_checkpoint_destination(
+    file: &CheckpointFile,
+    destination: &temps_cloud_client::LinkedDestination,
+    project_id: i32,
+    location: &str,
+) -> Result<(), CheckpointRefused> {
+    let current_instance = destination.instance_id.to_string();
+    if file.destination_instance_id.as_deref() == Some(current_instance.as_str())
+        && file.destination_origin.as_deref() == Some(destination.base_url.as_str())
+    {
+        return Ok(());
+    }
+    let not_recorded = || "(not recorded)".to_string();
+    Err(CheckpointRefused::DestinationChanged {
+        project_id,
+        location: location.to_string(),
+        checkpoint_instance: file
+            .destination_instance_id
+            .clone()
+            .unwrap_or_else(not_recorded),
+        checkpoint_origin: file.destination_origin.clone().unwrap_or_else(not_recorded),
+        current_instance: destination.instance_id,
+        current_origin: destination.base_url.clone(),
+    })
 }
 
 pub fn run(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
@@ -260,7 +312,7 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
     }
 
     // The destination printed with the plan; a live run needs it proven.
-    destination?;
+    let destination = destination?;
 
     if estimate.spans == 0 {
         println!(
@@ -281,9 +333,9 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
 
     let state_path = checkpoint_path(&args, &data_dir);
     let mut cursor = if stateless {
-        load_postgres_checkpoint(db.as_ref(), &args, from, to).await?
+        load_postgres_checkpoint(db.as_ref(), &args, from, to, &destination).await?
     } else {
-        load_checkpoint_or_default(&args, &state_path, from, to)
+        load_checkpoint_or_default(&args, &state_path, from, to, &destination)?
     };
     if cursor != CloudBackfillCursor::default() {
         println!(
@@ -340,6 +392,7 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
         state_path: &state_path,
         args: &args,
         window: (from, to),
+        destination: &destination,
     });
 
     for (index, (chunk_from, chunk_to)) in chunks.iter().copied().enumerate() {
@@ -1029,9 +1082,10 @@ fn load_checkpoint_or_default(
     path: &Path,
     window_from: DBDateTime,
     window_to: DBDateTime,
-) -> CloudBackfillCursor {
+    destination: &temps_cloud_client::LinkedDestination,
+) -> Result<CloudBackfillCursor, CheckpointRefused> {
     if !args.resume || !path.exists() {
-        return CloudBackfillCursor::default();
+        return Ok(CloudBackfillCursor::default());
     }
 
     let file: CheckpointFile = match fs::read_to_string(path)
@@ -1044,7 +1098,7 @@ fn load_checkpoint_or_default(
                 path = %path.display(),
                 "checkpoint file unreadable; starting this backfill from the window start"
             );
-            return CloudBackfillCursor::default();
+            return Ok(CloudBackfillCursor::default());
         }
     };
 
@@ -1058,10 +1112,16 @@ fn load_checkpoint_or_default(
             path = %path.display(),
             "checkpoint is for a different project/window; ignoring it and starting fresh"
         );
-        return CloudBackfillCursor::default();
+        return Ok(CloudBackfillCursor::default());
     }
+    check_checkpoint_destination(
+        &file,
+        destination,
+        args.project,
+        &path.display().to_string(),
+    )?;
 
-    CloudBackfillCursor {
+    Ok(CloudBackfillCursor {
         last_start_time: file
             .last_start_time
             .as_deref()
@@ -1069,7 +1129,7 @@ fn load_checkpoint_or_default(
             .map(|dt| dt.with_timezone(&chrono::Utc)),
         last_row_id: file.last_row_id,
         last_span_id: file.last_span_id,
-    }
+    })
 }
 
 /// What a run has shipped so far, across its chunks.
@@ -1119,15 +1179,26 @@ struct Checkpoint<'a> {
     state_path: &'a Path,
     args: &'a CloudTelemetryBackfillArgs,
     window: (DBDateTime, DBDateTime),
+    /// Recorded with every save, so a resume against another destination is
+    /// refused.
+    destination: &'a temps_cloud_client::LinkedDestination,
 }
 
 impl Checkpoint<'_> {
     async fn save(&self, cursor: &CloudBackfillCursor) -> anyhow::Result<()> {
         let (from, to) = self.window;
         if self.stateless {
-            persist_postgres_checkpoint(self.db, self.args, from, to, cursor).await
+            persist_postgres_checkpoint(self.db, self.args, from, to, cursor, self.destination)
+                .await
         } else {
-            persist_checkpoint(self.state_path, self.args, from, to, cursor)
+            persist_checkpoint(
+                self.state_path,
+                self.args,
+                from,
+                to,
+                cursor,
+                self.destination,
+            )
         }
     }
 
@@ -1153,6 +1224,7 @@ fn persist_checkpoint(
     window_from: DBDateTime,
     window_to: DBDateTime,
     cursor: &CloudBackfillCursor,
+    destination: &temps_cloud_client::LinkedDestination,
 ) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -1164,6 +1236,8 @@ fn persist_checkpoint(
         window_from: Some(window_from.to_rfc3339()),
         window_to: Some(window_to.to_rfc3339()),
         project_id: Some(args.project),
+        destination_instance_id: Some(destination.instance_id.to_string()),
+        destination_origin: Some(destination.base_url.clone()),
     };
     fs::write(path, serde_json::to_string_pretty(&file)?)?;
     Ok(())
@@ -1174,6 +1248,7 @@ async fn load_postgres_checkpoint(
     args: &CloudTelemetryBackfillArgs,
     window_from: DBDateTime,
     window_to: DBDateTime,
+    destination: &temps_cloud_client::LinkedDestination,
 ) -> anyhow::Result<CloudBackfillCursor> {
     if !args.resume {
         return Ok(CloudBackfillCursor::default());
@@ -1208,6 +1283,15 @@ async fn load_postgres_checkpoint(
             args.project
         )
     })?;
+    check_checkpoint_destination(
+        &file,
+        destination,
+        args.project,
+        &format!(
+            "the durable checkpoint row for project {} in stateless_cloud_backfill_checkpoints",
+            args.project
+        ),
+    )?;
     Ok(CloudBackfillCursor {
         last_start_time: file
             .last_start_time
@@ -1232,6 +1316,7 @@ async fn persist_postgres_checkpoint(
     window_from: DBDateTime,
     window_to: DBDateTime,
     cursor: &CloudBackfillCursor,
+    destination: &temps_cloud_client::LinkedDestination,
 ) -> anyhow::Result<()> {
     let cursor = serde_json::to_string(&CheckpointFile {
         last_start_time: cursor
@@ -1242,6 +1327,8 @@ async fn persist_postgres_checkpoint(
         window_from: None,
         window_to: None,
         project_id: None,
+        destination_instance_id: Some(destination.instance_id.to_string()),
+        destination_origin: Some(destination.base_url.clone()),
     })?;
     db.execute(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
@@ -1656,18 +1743,113 @@ mod tests {
             last_row_id: Some(42),
             last_span_id: Some("00f067aa0ba902b7".into()),
         };
-        persist_checkpoint(&path, &args, from, to, &cursor).expect("checkpoint must persist");
+        let destination = checkpoint_destination("https://cloud-a.example.test/");
+        persist_checkpoint(&path, &args, from, to, &cursor, &destination)
+            .expect("checkpoint must persist");
 
         // Same file, different project: must not resume.
         let mut other = args.clone();
         other.project = 8;
         assert_eq!(
-            load_checkpoint_or_default(&other, &path, from, to),
-            CloudBackfillCursor::default()
+            load_checkpoint_or_default(&other, &path, from, to, &destination),
+            Ok(CloudBackfillCursor::default())
         );
 
         // Same project and window: resumes exactly where it stopped.
-        assert_eq!(load_checkpoint_or_default(&args, &path, from, to), cursor);
+        assert_eq!(
+            load_checkpoint_or_default(&args, &path, from, to, &destination),
+            Ok(cursor)
+        );
+    }
+
+    /// A verified destination: a fixed instance at `origin`.
+    fn checkpoint_destination(origin: &str) -> temps_cloud_client::LinkedDestination {
+        temps_cloud_client::LinkedDestination {
+            instance_id: uuid::Uuid::from_u128(0x5eed),
+            base_url: origin.to_string(),
+        }
+    }
+
+    /// A checkpoint is where the spans before it went. Resumed against
+    /// another destination (another origin, or another instance at the same
+    /// one), it would skip spans that destination never received, so the
+    /// resume is refused and names both.
+    #[test]
+    fn a_checkpoint_from_another_destination_is_refused_on_resume() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("cloud-telemetry-backfill.state");
+        let mut args = args();
+        args.resume = true;
+        let (from, to) = parse_window(&args).expect("window must parse");
+        let cursor = CloudBackfillCursor {
+            last_start_time: Some(from + chrono::Duration::hours(1)),
+            last_row_id: Some(42),
+            last_span_id: None,
+        };
+        let destination_a = checkpoint_destination("https://cloud-a.example.test/");
+        persist_checkpoint(&path, &args, from, to, &cursor, &destination_a)
+            .expect("checkpoint must persist");
+
+        let destination_b = checkpoint_destination("https://cloud-b.example.test/");
+        let refused = load_checkpoint_or_default(&args, &path, from, to, &destination_b)
+            .expect_err("a resume against another origin is refused");
+        let message = refused.to_string();
+        assert!(
+            message.contains("cloud-a.example.test")
+                && message.contains("cloud-b.example.test")
+                && message.contains("without --resume"),
+            "{message}"
+        );
+
+        let other_instance = temps_cloud_client::LinkedDestination {
+            instance_id: uuid::Uuid::from_u128(0xbeef),
+            ..destination_a.clone()
+        };
+        assert!(
+            matches!(
+                load_checkpoint_or_default(&args, &path, from, to, &other_instance),
+                Err(CheckpointRefused::DestinationChanged { .. })
+            ),
+            "another instance at the same origin is another destination"
+        );
+        assert_eq!(
+            load_checkpoint_or_default(&args, &path, from, to, &destination_a),
+            Ok(cursor)
+        );
+    }
+
+    /// A checkpoint written before destinations were recorded cannot be
+    /// shown to match, so it is refused like a mismatch.
+    #[test]
+    fn a_checkpoint_that_recorded_no_destination_is_refused_on_resume() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("cloud-telemetry-backfill.state");
+        let mut args = args();
+        args.resume = true;
+        let (from, to) = parse_window(&args).expect("window must parse");
+        fs::write(
+            &path,
+            serde_json::json!({
+                "last_start_time": (from + chrono::Duration::hours(1)).to_rfc3339(),
+                "last_row_id": 42,
+                "last_span_id": null,
+                "window_from": from.to_rfc3339(),
+                "window_to": to.to_rfc3339(),
+                "project_id": args.project,
+            })
+            .to_string(),
+        )
+        .expect("legacy checkpoint must write");
+
+        let refused = load_checkpoint_or_default(
+            &args,
+            &path,
+            from,
+            to,
+            &checkpoint_destination("https://cloud-a.example.test/"),
+        )
+        .expect_err("an unbound checkpoint is refused");
+        assert!(refused.to_string().contains("(not recorded)"), "{refused}");
     }
 
     #[test]
@@ -1677,6 +1859,7 @@ mod tests {
         let mut with_resume = args();
         with_resume.resume = true;
         let (from, to) = parse_window(&with_resume).expect("window must parse");
+        let destination = checkpoint_destination("https://cloud-a.example.test/");
         persist_checkpoint(
             &path,
             &with_resume,
@@ -1687,12 +1870,13 @@ mod tests {
                 last_row_id: Some(42),
                 last_span_id: None,
             },
+            &destination,
         )
         .expect("checkpoint must persist");
 
         assert_eq!(
-            load_checkpoint_or_default(&args(), &path, from, to),
-            CloudBackfillCursor::default()
+            load_checkpoint_or_default(&args(), &path, from, to, &destination),
+            Ok(CloudBackfillCursor::default())
         );
     }
 
@@ -1740,20 +1924,33 @@ mod tests {
             last_row_id: Some(91),
             last_span_id: Some("span-91".to_string()),
         };
-        persist_postgres_checkpoint(&database.db, &arguments, from, to, &expected)
+        let destination = checkpoint_destination("https://cloud-a.example.test/");
+        persist_postgres_checkpoint(&database.db, &arguments, from, to, &expected, &destination)
             .await
             .expect("persist checkpoint");
         assert_eq!(
-            load_postgres_checkpoint(&database.db, &arguments, from, to)
+            load_postgres_checkpoint(&database.db, &arguments, from, to, &destination)
                 .await
                 .expect("reload checkpoint"),
             expected
+        );
+        // The same checkpoint, resumed against another destination.
+        let elsewhere = checkpoint_destination("https://cloud-b.example.test/");
+        let refused = load_postgres_checkpoint(&database.db, &arguments, from, to, &elsewhere)
+            .await
+            .expect_err("a resume against another destination is refused");
+        assert!(
+            matches!(
+                refused.downcast_ref::<CheckpointRefused>(),
+                Some(CheckpointRefused::DestinationChanged { .. })
+            ),
+            "{refused}"
         );
         clear_postgres_checkpoint(&database.db, arguments.project)
             .await
             .expect("clear checkpoint");
         assert_eq!(
-            load_postgres_checkpoint(&database.db, &arguments, from, to)
+            load_postgres_checkpoint(&database.db, &arguments, from, to, &destination)
                 .await
                 .expect("checkpoint cleared"),
             CloudBackfillCursor::default()
@@ -1768,7 +1965,7 @@ mod tests {
             ))
             .await
             .expect("insert malformed typed checkpoint");
-        let error = load_postgres_checkpoint(&database.db, &arguments, from, to)
+        let error = load_postgres_checkpoint(&database.db, &arguments, from, to, &destination)
             .await
             .expect_err("a checkpoint with the wrong JSON shape must fail closed");
         assert!(
