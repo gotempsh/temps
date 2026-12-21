@@ -521,21 +521,28 @@ pub async fn update_agent_proxy(
     deny_deployment_token!(auth);
     permission_guard!(auth, SettingsWrite);
     require_admin(&auth)?;
-    let (status, saved) = state.agent.update_proxy_settings(patch).await?;
-    let resource = format!(
-        "vault_agent_proxy:{}:{}",
-        if saved.enabled { "on" } else { "off" },
-        saved.port
-    );
-    audit(
-        &state,
-        &auth,
-        metadata,
-        None,
-        resource.as_str(),
-        1,
-        "UPDATE_VAULT_AGENT_PROXY_SETTINGS",
-    )
-    .await;
+    // Audited by the save's own task once it commits, so a dropped request
+    // or a failed apply still leaves its entry.
+    let audit_state = Arc::clone(&state);
+    let (status, _) = state
+        .agent
+        .update_proxy_settings(patch, move |saved| async move {
+            let resource = format!(
+                "vault_agent_proxy:{}:{}",
+                if saved.enabled { "on" } else { "off" },
+                saved.port
+            );
+            audit(
+                &audit_state,
+                &auth,
+                metadata,
+                None,
+                resource.as_str(),
+                1,
+                "UPDATE_VAULT_AGENT_PROXY_SETTINGS",
+            )
+            .await;
+        })
+        .await?;
     Ok((StatusCode::OK, Json(status)))
 }

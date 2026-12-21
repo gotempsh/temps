@@ -277,6 +277,78 @@ async fn agent_errors_map_to_problem_details_without_storage_internals() {
 
 const ADMIN: i32 = 9911;
 
+/// A proxy settings save is audited once, by the work that outlives the
+/// request: also when the client goes away after the save, and never twice
+/// when the request completes.
+#[tokio::test]
+async fn a_proxy_settings_save_is_audited_once_even_if_the_request_is_dropped() {
+    if !temps_test_utils::external_database_configured()
+        && !temps_test_utils::docker_available().await
+    {
+        eprintln!("Skipping agent proxy audit test: database unavailable");
+        return;
+    }
+    let test = temps_test_utils::TestDatabase::with_migrations()
+        .await
+        .unwrap();
+    let audit = Arc::new(Audit::default());
+    let state = state_with_db(test.connection_arc(), audit.clone());
+    let mut admin = test_user();
+    admin.id = ADMIN;
+    let admin = AuthContext::new_persisted_session(admin, Role::Admin, 1);
+    let audited = || {
+        audit
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains(r#""operation":"UPDATE_VAULT_AGENT_PROXY_SETTINGS""#))
+            .count()
+    };
+
+    // The apply is held, so the request is still waiting on it when the
+    // client goes away.
+    let held = state.agent.hold_proxy_apply().await;
+    let mut request = Box::pin(send(
+        "PATCH",
+        "/vault-agent/proxy",
+        r#"{"enabled":false,"port":7443}"#,
+        Some(admin.clone()),
+        state.clone(),
+    ));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while audited() == 0 && std::time::Instant::now() < deadline {
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut request)
+                .await
+                .is_err(),
+            "the request finished while the apply was held"
+        );
+    }
+    drop(request);
+    drop(held);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(audited(), 1, "a save whose request was dropped is audited");
+
+    // A request that completes is audited once, not again by the handler.
+    let response = send(
+        "PATCH",
+        "/vault-agent/proxy",
+        r#"{"enabled":false,"port":7444}"#,
+        Some(admin),
+        state.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(audited(), 2);
+    assert!(audit
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|line| line.contains("vault_agent_proxy:off:7444")));
+}
+
 /// Issue a key, turn the proxy on, then start and end a session with the
 /// key, all through the routes: secrets come back once with `no-store` and
 /// never reach the audit log.

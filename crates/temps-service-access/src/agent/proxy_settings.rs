@@ -102,16 +102,24 @@ impl AgentAccessService {
 
     /// Saves the settings and starts, moves or stops the listener to match.
     /// The save and the apply run in a task of their own, so a request
-    /// dropped after the save still applies it.
-    pub async fn update_proxy_settings(
+    /// dropped after the save still applies it. `on_saved` runs in that task
+    /// once the save commits, before the apply: the caller's audit entry, so
+    /// it is written once whether the request is dropped or the apply fails.
+    pub async fn update_proxy_settings<F, Fut>(
         self: &Arc<Self>,
         patch: PatchAgentProxySettings,
-    ) -> Result<(AgentProxyStatus, VaultAgentProxySettings), AgentAccessError> {
+        on_saved: F,
+    ) -> Result<(AgentProxyStatus, VaultAgentProxySettings), AgentAccessError>
+    where
+        F: FnOnce(VaultAgentProxySettings) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
         validate(&patch)?;
         let service = Arc::clone(self);
-        let (current, saved) = tokio::spawn(async move { service.save_and_apply(patch).await })
-            .await
-            .map_err(|source| AgentAccessError::ProxySettingsTask { source })??;
+        let (current, saved) =
+            tokio::spawn(async move { service.save_and_apply(patch, on_saved).await })
+                .await
+                .map_err(|source| AgentAccessError::ProxySettingsTask { source })??;
         let external =
             self.config
                 .get_external_url()
@@ -123,10 +131,15 @@ impl AgentAccessService {
         Ok((self.status_of(&current, external.as_deref()), saved))
     }
 
-    async fn save_and_apply(
+    async fn save_and_apply<F, Fut>(
         &self,
         patch: PatchAgentProxySettings,
-    ) -> Result<(VaultAgentProxySettings, VaultAgentProxySettings), AgentAccessError> {
+        on_saved: F,
+    ) -> Result<(VaultAgentProxySettings, VaultAgentProxySettings), AgentAccessError>
+    where
+        F: FnOnce(VaultAgentProxySettings) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let saved = self
             .config
             .update_vault_agent_proxy_settings(|proxy| {
@@ -146,6 +159,7 @@ impl AgentAccessService {
                 source,
             })?;
         self.proxy_saved.fetch_add(1, Ordering::SeqCst);
+        on_saved(saved.clone()).await;
         let current = self.apply_stored_proxy_settings().await?;
         Ok((current, saved))
     }
@@ -192,6 +206,12 @@ impl AgentAccessService {
         }
         self.proxy_applied.fetch_max(generation, Ordering::SeqCst);
         Ok(current)
+    }
+
+    /// Holds the apply, as a save still applying would.
+    #[cfg(test)]
+    pub(crate) async fn hold_proxy_apply(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.proxy_apply.lock().await
     }
 
     /// Starts the listener the stored settings ask for, at startup, and the

@@ -203,11 +203,14 @@ async fn fixture(name: &str) -> Option<Fixture> {
         .unwrap()
         .port();
     agent
-        .update_proxy_settings(PatchAgentProxySettings {
-            enabled: Some(true),
-            port: Some(port),
-            public_host: Some("127.0.0.1".into()),
-        })
+        .update_proxy_settings(
+            PatchAgentProxySettings {
+                enabled: Some(true),
+                port: Some(port),
+                public_host: Some("127.0.0.1".into()),
+            },
+            |_| async {},
+        )
         .await
         .unwrap();
     let (key, _secret) = agent
@@ -902,7 +905,10 @@ async fn turning_the_proxy_off_stops_serving_live_sessions() {
         port: None,
         public_host: None,
     };
-    f.agent.update_proxy_settings(switch(false)).await.unwrap();
+    f.agent
+        .update_proxy_settings(switch(false), |_| async {})
+        .await
+        .unwrap();
     // Its binding is revoked at once, and the reconciler does not bring it
     // back while the proxy stays off.
     assert_eq!(f.agent.gateway().live_sessions(), 0);
@@ -915,7 +921,10 @@ async fn turning_the_proxy_off_stops_serving_live_sessions() {
     assert_eq!(f.agent.gateway().live_sessions(), 0);
 
     // The session itself still runs: turning the proxy on serves it again.
-    f.agent.update_proxy_settings(switch(true)).await.unwrap();
+    f.agent
+        .update_proxy_settings(switch(true), |_| async {})
+        .await
+        .unwrap();
     assert_eq!(f.agent.gateway().live_sessions(), 1);
 }
 
@@ -932,11 +941,14 @@ async fn an_older_proxy_save_applied_late_does_not_undo_a_newer_one() {
     let agent = Arc::clone(&f.agent);
     let older = tokio::spawn(async move {
         agent
-            .update_proxy_settings(PatchAgentProxySettings {
-                enabled: Some(false),
-                port: None,
-                public_host: None,
-            })
+            .update_proxy_settings(
+                PatchAgentProxySettings {
+                    enabled: Some(false),
+                    port: None,
+                    public_host: None,
+                },
+                |_| async {},
+            )
             .await
     });
     // The older save commits "off" and waits to apply it.
@@ -1002,11 +1014,14 @@ async fn a_disable_saved_by_a_dropped_request_still_cuts_access() {
     assert_eq!(f.agent.gateway().live_sessions(), 1);
     // Hold the apply, so the request is still applying when it is dropped.
     let held = f.agent.proxy_apply.lock().await;
-    let mut request = Box::pin(f.agent.update_proxy_settings(PatchAgentProxySettings {
-        enabled: Some(false),
-        port: None,
-        public_host: None,
-    }));
+    let mut request = Box::pin(f.agent.update_proxy_settings(
+        PatchAgentProxySettings {
+            enabled: Some(false),
+            port: None,
+            public_host: None,
+        },
+        |_| async {},
+    ));
     let deadline = std::time::Instant::now() + StdDuration::from_secs(10);
     while stored_proxy_enabled(&f).await {
         assert!(
@@ -1208,11 +1223,14 @@ async fn no_session_starts_while_the_agent_proxy_is_off() {
         return;
     };
     f.agent
-        .update_proxy_settings(PatchAgentProxySettings {
-            enabled: Some(false),
-            port: None,
-            public_host: None,
-        })
+        .update_proxy_settings(
+            PatchAgentProxySettings {
+                enabled: Some(false),
+                port: None,
+                public_host: None,
+            },
+            |_| async {},
+        )
         .await
         .unwrap();
     let error = f
