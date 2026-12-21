@@ -6,7 +6,10 @@ use std::{
     time::Duration,
 };
 
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter};
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect,
+    TransactionTrait,
+};
 use serde::Serialize;
 use std::sync::OnceLock;
 use temps_cloud_client::{
@@ -1951,9 +1954,19 @@ impl CloudService {
     /// from under an operator's backup history on disconnect would silently
     /// destroy that history instead of merely removing a credential.
     async fn remove_managed_backup_source(&self) -> Result<bool, CloudServiceError> {
+        // One transaction, with the source row locked before anything is
+        // counted. Schedules and backups reference it through foreign keys
+        // that cascade on delete, and inserting one takes a `FOR KEY SHARE`
+        // lock on the row, which conflicts with `FOR UPDATE`. Counted without
+        // the lock, a schedule or backup committed between the count and the
+        // delete was cascaded away with the source. Now an insert in flight
+        // is waited for and counted, and a later one waits for this commit
+        // and then fails its foreign-key check rather than being lost.
+        let txn = self.db.begin().await?;
         let Some(source) = temps_entities::s3_sources::Entity::find()
             .filter(temps_entities::s3_sources::Column::ManagedByCloud.eq(true))
-            .one(self.db.as_ref())
+            .lock_exclusive()
+            .one(&txn)
             .await?
         else {
             return Ok(false);
@@ -1961,17 +1974,17 @@ impl CloudService {
 
         let schedule_count = temps_entities::backup_schedules::Entity::find()
             .filter(temps_entities::backup_schedules::Column::S3SourceId.eq(source.id))
-            .count(self.db.as_ref())
+            .count(&txn)
             .await?;
         let backup_count = temps_entities::backups::Entity::find()
             .filter(temps_entities::backups::Column::S3SourceId.eq(source.id))
-            .count(self.db.as_ref())
+            .count(&txn)
             .await?;
         // Per-database dumps keep only their key: without the source they
         // could no longer be downloaded, restored or deleted from storage.
         let database_backup_count = temps_entities::database_backups::Entity::find()
             .filter(temps_entities::database_backups::Column::S3SourceId.eq(source.id))
-            .count(self.db.as_ref())
+            .count(&txn)
             .await?;
         if schedule_count > 0 || backup_count > 0 || database_backup_count > 0 {
             tracing::warn!(
@@ -1987,8 +2000,9 @@ impl CloudService {
         }
 
         temps_entities::s3_sources::Entity::delete_by_id(source.id)
-            .exec(self.db.as_ref())
+            .exec(&txn)
             .await?;
+        txn.commit().await?;
         // Nothing of this instance's is in Cloud storage any more, so the
         // mirror goes back to being gated purely on operator consent.
         self.link.set_managed_backup_destination(false);
@@ -4231,6 +4245,86 @@ mod tests {
             "the message does not claim the link is still active: {message}"
         );
         assert!(!service.link.is_linked());
+    }
+
+    /// A schedule being created for the managed destination while the
+    /// disconnect removes it was not counted (it had not committed), and the
+    /// delete then cascaded it away once it had. The removal now locks the
+    /// source first: it waits for the insert, counts it, and keeps the
+    /// source and the schedule.
+    #[tokio::test]
+    async fn a_schedule_committed_while_the_destination_is_removed_is_kept_with_it() {
+        use sea_orm::{ActiveModelTrait, ConnectionTrait};
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping the destination removal race: {error}");
+                return;
+            }
+            Err(error) => panic!("test database: {error}"),
+        };
+        let db = database.db.clone();
+        let now = chrono::Utc::now();
+        let source = temps_entities::s3_sources::ActiveModel {
+            name: sea_orm::Set(MANAGED_BACKUP_SOURCE_NAME.to_owned()),
+            bucket_name: sea_orm::Set("tenant-bucket".to_owned()),
+            region: sea_orm::Set("auto".to_owned()),
+            endpoint: sea_orm::Set(Some("https://storage.example.test".to_owned())),
+            bucket_path: sea_orm::Set("tenant".to_owned()),
+            access_key_id: sea_orm::Set("encrypted-test-key".to_owned()),
+            secret_key: sea_orm::Set("encrypted-test-secret".to_owned()),
+            force_path_style: sea_orm::Set(Some(false)),
+            is_default: sea_orm::Set(true),
+            managed_by_cloud: sea_orm::Set(true),
+            created_at: sea_orm::Set(now),
+            updated_at: sea_orm::Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("managed source inserts");
+        let (_temp, service) = linked_cloud_service(db.clone());
+        let service = Arc::new(service);
+
+        // An operator's schedule for the destination, not committed yet.
+        let creating = db.begin().await.expect("schedule transaction begins");
+        creating
+            .execute(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "INSERT INTO backup_schedules (name, backup_type, retention_period, s3_source_id, \
+                 schedule_expression, enabled, created_at, updated_at, tags) \
+                 VALUES ('nightly', 'full', 7, $1, '0 0 * * *', true, now(), now(), '[]')",
+                vec![source.id.into()],
+            ))
+            .await
+            .expect("schedule inserts");
+
+        let removal = tokio::spawn({
+            let service = service.clone();
+            async move { service.remove_managed_backup_source().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        creating.commit().await.expect("schedule commits");
+        let removed = tokio::time::timeout(std::time::Duration::from_secs(10), removal)
+            .await
+            .expect("the removal finishes")
+            .expect("the removal task completes")
+            .expect("the removal succeeds");
+
+        assert!(!removed, "a referenced destination is kept");
+        let schedules = temps_entities::backup_schedules::Entity::find()
+            .filter(temps_entities::backup_schedules::Column::S3SourceId.eq(source.id))
+            .count(db.as_ref())
+            .await
+            .expect("schedules count");
+        assert_eq!(schedules, 1, "the schedule was not cascaded away");
+        assert!(temps_entities::s3_sources::Entity::find_by_id(source.id)
+            .one(db.as_ref())
+            .await
+            .expect("source reads")
+            .is_some());
     }
 
     /// SECURITY: disconnecting must not report success while the managed
