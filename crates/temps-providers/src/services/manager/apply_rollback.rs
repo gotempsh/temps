@@ -27,6 +27,7 @@
 //! that no longer exists. When nothing does, or it cannot be read, nothing
 //! is started or put back, and the real state is recorded (#2555 review).
 
+use super::unapplied_drift::UNFINISHED_REPLACEMENT;
 use crate::externalsvc::{EngineError, ExternalService, ServiceConfig, ServiceType};
 use crate::parameter_strategies;
 use crate::services::*;
@@ -436,14 +437,29 @@ impl ExternalServiceManager {
         // review).
         // `service` is the row as the update saved it: only an update that
         // edited the image has one to put back.
-        let image_edited = |previous: &HashMap<String, serde_json::Value>| {
-            self.parameters_of(service).map_or(true, |saved| {
-                saved.get("docker_image") != previous.get("docker_image")
-            })
+        let edited = |previous: &HashMap<String, serde_json::Value>, key: &str| {
+            self.parameters_of(service)
+                .map_or(true, |saved| saved.get(key) != previous.get(key))
         };
-        let restored_image = match previous.filter(|previous| image_edited(previous)) {
+        let restored_image = match previous.filter(|previous| edited(previous, "docker_image")) {
             Some(previous) => self.put_previous_image_back(service_id, previous).await,
             None => None,
+        };
+        // So do edited environment overrides on a worker, whose container
+        // cannot be read from here: left stored, a retry sending them again
+        // found nothing to apply and answered 200 while the original ran
+        // without them. On this host the retry reads them off the container
+        // ([`Self::unapplied_drift`]), and they stay stored for the next
+        // start (#2555 review).
+        let env_key = crate::env_overrides::ENV_OVERRIDES_PARAMETER;
+        let restored_env = match previous
+            .filter(|previous| service.node_id.is_some() && edited(previous, env_key))
+        {
+            Some(previous) => {
+                self.put_previous_env_overrides_back(service_id, previous)
+                    .await
+            }
+            None => false,
         };
         let lifecycle = match original.as_ref().filter(|o| o.running && !was_stopped) {
             // The guard did not confirm the original is back as it was: a
@@ -489,6 +505,9 @@ impl ExternalServiceManager {
                     reason.push_str("; ");
                     reason.push_str(lifecycle);
                 }
+                if restored_env {
+                    reason.push_str("; its previous environment overrides are stored again too");
+                }
                 ExternalServiceError::Engine {
                     service_id: Some(service_id),
                     source: Box::new(EngineError::PortChangeRolledBack {
@@ -496,6 +515,21 @@ impl ExternalServiceManager {
                         container,
                         restored,
                         restored_image: restored_image.map(String::into_boxed_str),
+                        reason,
+                    }),
+                }
+            }
+            PortsPutBack::NotEdited | PortsPutBack::Failed if restored_env => {
+                let mut reason = reason;
+                if let Some(lifecycle) = &lifecycle {
+                    reason.push_str("; ");
+                    reason.push_str(lifecycle);
+                }
+                ExternalServiceError::Engine {
+                    service_id: Some(service_id),
+                    source: Box::new(EngineError::EnvOverridesRolledBack {
+                        service: service.name.clone(),
+                        container,
                         reason,
                     }),
                 }
@@ -677,12 +711,15 @@ impl ExternalServiceManager {
     ///
     /// A replacement that failed to initialize (`initialized` false: Garage
     /// without a quorum, a configuration upload that failed before its
-    /// start, a readiness probe that timed out) is recorded `failed`,
-    /// running or not, once a running one of a stopped service is stopped:
-    /// nothing confirmed it serves, the `running` or `stopped` the service
-    /// had described the original, and `failed` is what makes the same edit
-    /// apply again on retry instead of matching its image and ports (#2555
-    /// review). Returns what to add to the error.
+    /// start, a readiness probe that timed out) of a running service is
+    /// recorded `failed`, running or not: nothing confirmed it serves, the
+    /// `running` the service had described the original, and `failed` is
+    /// what makes the same edit apply again on retry instead of matching its
+    /// image and ports. A stopped service stays `stopped`, its running
+    /// replacement stopped, with [`UNFINISHED_REPLACEMENT`] beginning its
+    /// message: the retry applies the edit again and leaves it stopped, where
+    /// `failed` made the retry start it (#2555 review). Returns what to add
+    /// to the error.
     async fn settle_replacement(
         &self,
         service: &external_services::Model,
@@ -723,11 +760,27 @@ impl ExternalServiceManager {
             }
         }
         if !initialized {
-            let runs = if running && !was_stopped {
-                "runs"
-            } else {
-                "is not running"
-            };
+            // The operator stopped it: it stays `stopped`, so a retry keeps
+            // it stopped, and the message marks the update as unfinished, so
+            // that retry applies it again ([`UNFINISHED_REPLACEMENT`]).
+            // Recorded `failed`, the retry read the service as running and
+            // started it (#2555 review).
+            if was_stopped {
+                return Some(
+                    self.record_state(
+                        service.id,
+                        "stopped",
+                        &format!(
+                            "{UNFINISHED_REPLACEMENT}its replacement container '{container}' is \
+                             not running, and the update failed before it finished \
+                             initializing; the service stays stopped, and the same update \
+                             applies it again"
+                        ),
+                    )
+                    .await,
+                );
+            }
+            let runs = if running { "runs" } else { "is not running" };
             return Some(
                 self.record_state(
                     service.id,
@@ -901,6 +954,71 @@ impl ExternalServiceManager {
         Ok(())
     }
 
+    /// Store `key` as `previous` has it (absent included) over what is
+    /// stored now. `false` when they already match: nothing is written.
+    async fn store_previous_parameter(
+        &self,
+        service_id: i32,
+        previous: &HashMap<String, serde_json::Value>,
+        key: &str,
+    ) -> Result<bool, ExternalServiceError> {
+        let mut current = self.get_service_parameters(service_id).await?;
+        if current.get(key) == previous.get(key) {
+            return Ok(false);
+        }
+        match previous.get(key) {
+            Some(value) => current.insert(key.to_string(), value.clone()),
+            None => current.remove(key),
+        };
+        let service = self.get_service(service_id).await?;
+        let mut active: external_services::ActiveModel = service.into();
+        active.config = sea_orm::Set(Some(self.encrypt_parameters(&current)?));
+        active.updated_at = sea_orm::Set(Utc::now());
+        self.persist_service_config(service_id, active).await?;
+        Ok(true)
+    }
+
+    /// Store the environment overrides `previous` has again over what is
+    /// stored now ([`Self::roll_back_failed_apply`]). Logged; `false` when
+    /// nothing was written, or storing them failed and the edited ones are
+    /// still stored.
+    async fn put_previous_env_overrides_back(
+        &self,
+        service_id: i32,
+        previous: &HashMap<String, serde_json::Value>,
+    ) -> bool {
+        match self
+            .store_previous_parameter(
+                service_id,
+                previous,
+                crate::env_overrides::ENV_OVERRIDES_PARAMETER,
+            )
+            .await
+        {
+            Ok(stored) => {
+                if stored {
+                    info!(
+                        service_id,
+                        "Stored the previous environment overrides of service {} again: its \
+                         original container, which runs them, was put back",
+                        service_id
+                    );
+                }
+                stored
+            }
+            Err(store_error) => {
+                error!(
+                    service_id,
+                    error = %store_error,
+                    "Could not store the previous environment overrides of service {} again \
+                     after its update failed",
+                    service_id
+                );
+                false
+            }
+        }
+    }
+
     /// Store the image `previous` names again over what is stored now, when
     /// they differ: the original container, which runs it, is the one put
     /// back. Logged; a failure leaves the edited image stored.
@@ -911,24 +1029,10 @@ impl ExternalServiceManager {
         service_id: i32,
         previous: &HashMap<String, serde_json::Value>,
     ) -> Option<String> {
-        let stored = async {
-            let mut current = self.get_service_parameters(service_id).await?;
-            if current.get("docker_image") == previous.get("docker_image") {
-                return Ok(false);
-            }
-            match previous.get("docker_image") {
-                Some(image) => current.insert("docker_image".to_string(), image.clone()),
-                None => current.remove("docker_image"),
-            };
-            let service = self.get_service(service_id).await?;
-            let mut active: external_services::ActiveModel = service.into();
-            active.config = sea_orm::Set(Some(self.encrypt_parameters(&current)?));
-            active.updated_at = sea_orm::Set(Utc::now());
-            self.persist_service_config(service_id, active).await?;
-            Ok::<bool, ExternalServiceError>(true)
-        }
-        .await;
-        match stored {
+        match self
+            .store_previous_parameter(service_id, previous, "docker_image")
+            .await
+        {
             Ok(true) => {
                 info!(
                     service_id,
@@ -1657,6 +1761,95 @@ mod tests {
         assert!(log.contains("\"failed\""), "{log}");
     }
 
+    /// Review of #2555: an environment override edit on a worker whose
+    /// same-name create failed after the stop had its original started again
+    /// unchanged, and the override kept stored. A worker's container cannot
+    /// be read from here, so the identical retry found nothing to apply and
+    /// answered 200. The previous overrides are stored again and the update
+    /// reports them rolled back (409), so the retry is an edit again.
+    #[tokio::test]
+    async fn a_worker_services_unapplied_environment_overrides_are_rolled_back() {
+        let (node, _seen) = worker_agent(axum::http::StatusCode::OK, true).await;
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let mut with_override = parameters(PREVIOUS);
+        with_override["env"] = serde_json::json!({ "TZ": "UTC" });
+        let mut edited = encrypted_service_model(7, with_override);
+        edited.node_id = Some(3);
+        let mut restored = encrypted_service_model(7, parameters(PREVIOUS));
+        restored.node_id = Some(3);
+        let exec = || sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        };
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                // What holds the container's name, through the agent.
+                .append_query_results([vec![node.clone()]])
+                // The ports, unedited; then the overrides, stored again.
+                .append_query_results([
+                    vec![edited.clone()],
+                    vec![edited.clone()],
+                    vec![edited.clone()],
+                    vec![edited.clone()],
+                    vec![restored.clone()],
+                ])
+                // The original started again through its agent.
+                .append_query_results([vec![node.clone()]])
+                .append_query_results([vec![restored.clone()], vec![restored.clone()]])
+                .append_query_results([vec![node.clone()]])
+                .append_exec_results([exec(), exec(), exec(), exec()])
+                .into_connection(),
+        );
+        let manager = manager(db.clone(), &fake);
+
+        let error = manager
+            .roll_back_failed_apply(
+                &edited,
+                ServiceType::Postgres,
+                false,
+                worker_original(),
+                Some(&previous()),
+                None,
+                "postgres-postgres-test",
+                worker_create_failure(),
+            )
+            .await;
+
+        let ExternalServiceError::Engine { source, .. } = &error else {
+            panic!("expected an engine error, got {error:?}");
+        };
+        let EngineError::EnvOverridesRolledBack { reason, .. } = source.as_ref() else {
+            panic!("expected EnvOverridesRolledBack, got {source:?}");
+        };
+        assert!(reason.contains("create_service failed"), "{reason}");
+        let problem =
+            crate::handlers::handlers::external_service_problem(&error, "generic".to_string());
+        assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+        assert_eq!(
+            ServiceUpdateFailure::after_commit(error)
+                .committed_outcome()
+                .as_deref(),
+            Some(
+                "edited environment overrides rolled back after the update failed; the \
+                 previous overrides are stored again"
+            ),
+            "the audit names the rollback, never what failed"
+        );
+        drop(manager);
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .unwrap_or_else(|_| panic!("the connection is still shared"))
+                .into_transaction_log()
+        );
+        assert!(
+            log.contains("\\\"config\\\" = $2 WHERE"),
+            "the previous overrides were stored: {log}"
+        );
+    }
+
     /// When the worker cannot start the original again, the service is
     /// recorded as its agent reports it (`stopped`), and the error says so.
     #[tokio::test]
@@ -2074,6 +2267,108 @@ mod tests {
             .await
             .expect("read")
             .is_some());
+    }
+
+    /// Review of #2555: the same failure for a service the operator had
+    /// stopped recorded it `failed`. The identical retry then read it as
+    /// running (`was_stopped` is `status == "stopped"`), applied the edit and
+    /// started it. It stays `stopped`, its message marking the update
+    /// unfinished, which the retry applies again and leaves stopped.
+    #[tokio::test]
+    async fn a_stopped_service_whose_replacement_never_initialized_stays_stopped() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/postgres-postgres-test/json",
+            200,
+            serde_json::json!({
+                "Id": "replacement-id",
+                "Name": "/postgres-postgres-test",
+                "Config": { "Labels": { "temps.service_name": "postgres-test" } },
+                "State": { "Running": false, "Status": "created" },
+                "NetworkSettings": { "Ports": {} },
+            }),
+        );
+        let db = rollback_db();
+        let manager = manager(db.clone(), &fake);
+        let mut service = encrypted_service_model(7, parameters(EDITED));
+        service.status = "stopped".to_string();
+        let instance = crate::externalsvc::postgres::PostgresService::new(
+            service.name.clone(),
+            Arc::new(fake.docker()),
+        );
+
+        manager
+            .roll_back_failed_apply(
+                &service,
+                ServiceType::Postgres,
+                true,
+                original(),
+                Some(&previous()),
+                Some(&instance),
+                "postgres-postgres-test",
+                ApplyFailure::Engine {
+                    error: Box::new(EngineError::failed(
+                        "postgres-test",
+                        "uploading its configuration failed",
+                    )),
+                    prefix: "",
+                },
+            )
+            .await;
+
+        assert!(!started_original(&fake), "{:?}", fake.calls());
+        drop(manager);
+        let log = Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("the connection is still shared"))
+            .into_transaction_log();
+        let states: Vec<String> = log
+            .iter()
+            .map(|statement| format!("{statement:?}"))
+            .filter(|statement| {
+                statement.contains("sql: \"UPDATE")
+                    && ["Some(\"failed\")", "Some(\"stopped\")", "Some(\"running\")"]
+                        .iter()
+                        .any(|status| statement.contains(status))
+            })
+            .collect();
+        assert_eq!(states.len(), 1, "{states:?}");
+        assert!(
+            states[0].contains("Some(\"stopped\")") && states[0].contains(UNFINISHED_REPLACEMENT),
+            "the operator's stop is kept, and the update marked unfinished: {states:?}"
+        );
+
+        // The retry of the same edit finds it to apply, as a stopped service.
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let drift_db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let retried = self::manager(drift_db, &fake);
+        let mut unfinished = service.clone();
+        unfinished.error_message = Some(format!(
+            "{UNFINISHED_REPLACEMENT}its replacement container 'postgres-postgres-test' is not \
+             running"
+        ));
+        let stored: HashMap<String, serde_json::Value> =
+            serde_json::from_value(parameters(EDITED)).expect("parameters");
+        assert!(retried
+            .unapplied_drift(&unfinished, &stored)
+            .await
+            .expect("read")
+            .is_some());
+        // An operator's stop with no unfinished update is no drift by
+        // itself: its container is read instead (absent here).
+        let mut stopped = service.clone();
+        stopped.error_message = Some("an earlier failure".to_string());
+        assert!(retried
+            .unapplied_drift(&stopped, &stored)
+            .await
+            .expect("read")
+            .is_none());
     }
 
     /// When nothing holds the container's name after the failure, there is

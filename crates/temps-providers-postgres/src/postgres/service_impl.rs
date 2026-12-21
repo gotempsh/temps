@@ -68,6 +68,11 @@ impl ExternalService for PostgresService {
         self.get_container_name()
     }
 
+    /// An imported service's `container_name` is the container it runs in.
+    fn addresses_recorded_container(&self) -> bool {
+        true
+    }
+
     fn get_docker_internal_port(&self) -> String {
         POSTGRES_INTERNAL_PORT.to_string()
     }

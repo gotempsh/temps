@@ -134,3 +134,52 @@ test('a failed Refresh over an empty list says so, not only that there are no se
   await view.findByText("Couldn't refresh services")
   expect(view.queryByText('Failed to load services')).toBeNull()
 })
+
+test('a rolled-back edit refreshes the service card while the edit dialog stays open', async () => {
+  let listed = 0
+  const orders = (status: string) => ({
+    id: 9,
+    name: 'orders',
+    service_type: 'mariadb',
+    status,
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  })
+  const view = renderPage('/storage', {
+    'GET /external-services': () =>
+      jsonResponse([orders(++listed === 1 ? 'running' : 'failed')]),
+    'GET /external-services/types/mariadb/parameters': () =>
+      jsonResponse([{ name: 'port', type: 'string', required: false }]),
+    'PUT /external-services/9': () =>
+      jsonResponse(
+        {
+          type: 'about:blank',
+          title: 'Port Change Rolled Back',
+          status: 409,
+          detail: 'The edited host port of service orders was rolled back',
+          restored_ports: { port: '3306' },
+          restored_parameters: { port: '3306' },
+        },
+        409
+      ),
+  })
+  await view.findByText('orders')
+  expect(view.queryByText('failed')).toBeNull()
+
+  fireEvent.click(view.getByRole('button', { name: 'Edit orders' }))
+  const port = (await view.findByLabelText('port')) as HTMLInputElement
+  fireEvent.change(port, { target: { value: '3399' } })
+  await waitFor(() =>
+    expect(
+      (view.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled
+    ).toBe(false)
+  )
+  fireEvent.click(view.getByRole('button', { name: 'Save' }))
+
+  // The service's state changed with the rollback: the card shows it, and
+  // the dialog stays open on the edit to fix and send again.
+  await view.findByText('failed')
+  expect(listed).toBeGreaterThan(1)
+  expect(view.getByRole('dialog')).toBeTruthy()
+  expect(view.getByRole('button', { name: 'Save' })).toBeTruthy()
+})

@@ -474,9 +474,11 @@ impl ExternalServiceManager {
                         ),
                     });
                 }
+                self.remember_adopted_container(&client, &service, service_type, &parameters)
+                    .await;
                 return Ok(response.environment);
             }
-            return client
+            let environment = client
                 .get_runtime_env_vars(request)
                 .await
                 .map(|response| response.environment)
@@ -485,7 +487,12 @@ impl ExternalServiceManager {
                         "Failed to provision runtime environment for service {} on node {}: {}",
                         service_id_val, node_id, error
                     ),
-                });
+                })?;
+            // Its variables name the container the worker runs it in, which
+            // links from other nodes must address too (#2555 review).
+            self.remember_adopted_container(&client, &service, service_type, &parameters)
+                .await;
+            return Ok(environment);
         }
 
         // Provisioning connects as the service's administrator: only to its

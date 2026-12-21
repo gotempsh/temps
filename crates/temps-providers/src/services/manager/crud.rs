@@ -1036,17 +1036,21 @@ impl ExternalServiceManager {
         new_docker_image: String,
         held: &TlsLockHeld<'_>,
     ) -> Result<ExternalServiceInfo, ExternalServiceError> {
-        self.upgrade_service_from(service_id, new_docker_image, None, held)
+        self.upgrade_service_from(service_id, new_docker_image, None, None, held)
             .await
     }
 
     /// [`Self::upgrade_service_holding`] whose new configuration starts from
     /// `edited` (an update's merged parameters) instead of the stored ones;
-    /// `None` starts from what is stored.
+    /// `None` starts from what is stored. `running_image` is the image the
+    /// container runs when it is not the stored one (an image saved and
+    /// never applied): the upgrade goes from it, not from the stored image
+    /// to itself (#2555 review).
     async fn upgrade_service_from(
         &self,
         service_id: i32,
         new_docker_image: String,
+        running_image: Option<String>,
         edited: Option<HashMap<String, serde_json::Value>>,
         _held: &TlsLockHeld<'_>,
     ) -> Result<ExternalServiceInfo, ExternalServiceError> {
@@ -1076,7 +1080,13 @@ impl ExternalServiceManager {
             });
         }
         self.ensure_unambiguous_service_name(&service).await?;
-        let old_parameters = self.get_service_parameters(service_id).await?;
+        let mut old_parameters = self.get_service_parameters(service_id).await?;
+        if let Some(running) = running_image {
+            old_parameters.insert(
+                "docker_image".to_string(),
+                serde_json::Value::String(running),
+            );
+        }
 
         // Get old configuration
         let old_config = ServiceConfig {
@@ -1194,14 +1204,14 @@ impl ExternalServiceManager {
         stored_params: &HashMap<String, serde_json::Value>,
         image_changed: bool,
         other_change: bool,
-    ) -> Result<Option<bool>, ExternalServiceError> {
+    ) -> Result<Option<(bool, Option<String>)>, ExternalServiceError> {
         if image_changed || other_change {
-            return Ok(Some(image_changed));
+            return Ok(Some((image_changed, None)));
         }
         Ok(self
             .stored_configuration_unapplied(service, stored_params)
             .await?
-            .map(|drift| drift.image))
+            .map(|drift| (drift.image, drift.running_image)))
     }
 
     /// For an image edit of `service` (stored with `stored`, edited to
@@ -1625,7 +1635,7 @@ impl ExternalServiceManager {
         // A request that changes nothing stored is answered untouched,
         // unless its container does not run what is stored
         // ([`Self::edit_to_apply`]).
-        let Some(image_changed) = self
+        let Some((image_changed, running_image)) = self
             .edit_to_apply(&service, &stored_params, image_changed, other_change)
             .await?
         else {
@@ -1657,7 +1667,13 @@ impl ExternalServiceManager {
                     .unwrap_or_default()
                     .to_string();
                 return self
-                    .upgrade_service_from(service_id, image, Some(existing_params), held)
+                    .upgrade_service_from(
+                        service_id,
+                        image,
+                        running_image,
+                        Some(existing_params),
+                        held,
+                    )
                     .await
                     .map_err(|error| {
                         if upgrade_was_saved(&error) {
@@ -1846,6 +1862,10 @@ impl ExternalServiceManager {
         // image it does not run (#2555 review).
         if existing_params.get("docker_image") != stored_params.get("docker_image") {
             self.ensure_new_image_available(service, existing_params)
+                .await?;
+            // Recreated on the derived volume: refused while its data is
+            // elsewhere, as for a host port (#2555 review).
+            self.ensure_recreate_keeps_data(service, existing_params, "changing its image")
                 .await?;
         }
         // Enabling a MongoDB replica set also means a new container (the

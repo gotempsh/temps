@@ -1599,6 +1599,22 @@ impl ManagedS3Backend for GarageService {
 
 #[async_trait]
 impl ExternalService for GarageService {
+    /// Its one data volume, mounted where both its metadata and its data
+    /// directories live.
+    fn unguarded_storage(
+        &self,
+        _service_config: &ServiceConfig,
+    ) -> Option<super::recreate_guard::ReplacementStorage> {
+        let [volume] = garage_volume_names(&self.name);
+        Some(super::recreate_guard::ReplacementStorage {
+            data_dir: GARAGE_DATA_MOUNT.to_string(),
+            mounts: vec![super::recreate_guard::PlannedMount {
+                volume,
+                target: GARAGE_DATA_MOUNT.to_string(),
+            }],
+        })
+    }
+
     fn docker_resource_names(&self) -> Option<super::DockerResourceNames> {
         Some(super::DockerResourceNames {
             containers: vec![self.get_container_name()],

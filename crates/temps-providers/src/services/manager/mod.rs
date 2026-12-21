@@ -4,6 +4,7 @@
 //! `ExternalServiceManager` methods, grouped by concern. Each submodule adds
 //! an `impl ExternalServiceManager` block.
 
+mod adopted_container;
 mod apply_rollback;
 mod archive_target;
 mod backup_support;
@@ -51,6 +52,7 @@ mod service_addresses;
 mod stale_member_links;
 mod stats_poll;
 mod unapplied_drift;
+mod unguarded_storage;
 mod unwritable_primary;
 #[cfg(all(test, feature = "docker-tests"))]
 pub(crate) use health::{monitor_report_from_rows, MONITOR_NODES_QUERY};

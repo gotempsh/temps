@@ -4943,3 +4943,174 @@ async fn a_resent_image_the_container_does_not_run_goes_to_the_upgrade() {
         "nothing saved: {log}"
     );
 }
+
+/// Review of #2555: a PostgreSQL whose container runs an earlier image of
+/// the same major version than the stored one (an image edit saved but not
+/// applied), resent unchanged, went to the upgrade with the stored image as
+/// both the old and the new: the engine refused it as already selected, on
+/// every retry. The upgrade goes from the image the container runs.
+#[tokio::test]
+async fn a_resent_postgres_image_is_upgraded_from_the_one_the_container_runs() {
+    let fake = temps_docker_capture::FakeDocker::start()
+        .await
+        .expect("start the fake Docker API");
+    let mut service = encrypted_service_model(
+        7,
+        serde_json::json!({
+            "port": "5432",
+            "username": "postgres",
+            "password": "service-admin-password",
+            "database": "postgres",
+            "docker_image": "gotempsh/postgres-walg:17-bookworm",
+        }),
+    );
+    service.version = Some("17".to_string());
+    // The stored image is there; the container cannot be read once the
+    // engine checks its storage, which ends the upgrade before any change.
+    fake.respond(
+        temps_docker_capture::Method::POST,
+        "/images/create",
+        200,
+        serde_json::json!({}),
+    );
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/images/",
+        200,
+        serde_json::json!({ "Id": "sha256:stored" }),
+    );
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/containers/",
+        500,
+        serde_json::json!({ "message": "daemon is busy" }),
+    );
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::postgres_major_upgrades::Model>::new()])
+            .append_query_results([vec![service.clone()], Vec::new()])
+            .append_query_results(std::iter::repeat_n(vec![service.clone()], 8))
+            .into_connection(),
+    );
+    let manager = fake_docker_manager(db.clone(), &fake);
+    let lock = manager.service_tls_locks.for_service(7).await;
+    let held = lock.lock().await;
+
+    let result = manager
+        .upgrade_service_from(
+            7,
+            "gotempsh/postgres-walg:17-bookworm".to_string(),
+            Some("pgvector/pgvector:pg17".to_string()),
+            None,
+            &held,
+        )
+        .await;
+
+    let calls: Vec<String> = fake.calls().iter().map(|call| call.to_string()).collect();
+    drop(held);
+    drop(manager);
+    let log = log_of(db);
+    let Err(error) = result else {
+        panic!("the container could not be read: {calls:?}");
+    };
+    assert!(
+        !error.to_string().contains("already uses the selected"),
+        "upgraded from the image the container runs: {error}\n{log}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.starts_with("GET") && call.contains("/containers/")),
+        "the engine went on to check the container: {calls:?}\n{error}\n{log}"
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|call| !call.contains("/containers") || call.starts_with("GET")),
+        "nothing was stopped or recreated: {calls:?}"
+    );
+}
+
+/// Review of #2555: a Garage image edit stopped and force-removed its
+/// container and created one on the derived volume without checking where
+/// its data was. An image edit is held to the same storage check as a host
+/// port edit: a container keeping its data on a host directory is refused
+/// before anything is saved or stopped.
+#[tokio::test]
+async fn a_garage_image_edit_is_refused_while_its_data_is_elsewhere() {
+    let fake = temps_docker_capture::FakeDocker::start()
+        .await
+        .expect("start the fake Docker API");
+    let mut service = encrypted_service_model(7, serde_json::json!({ "backend": "garage" }));
+    service.name = "media".to_string();
+    service.service_type = "s3".to_string();
+    let stored: HashMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+        "backend": "garage",
+        "docker_image": "dxflrs/garage:v2.0.0",
+    }))
+    .expect("parameters");
+    let mut edited = stored.clone();
+    edited.insert(
+        "docker_image".to_string(),
+        serde_json::json!("dxflrs/garage:v2.1.0"),
+    );
+    let manager = fake_docker_manager(
+        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection()),
+        &fake,
+    );
+    let container = manager
+        .service_metadata(7, "media", ServiceType::S3, &stored)
+        .expect("metadata")
+        .container_name();
+    // The new image is there; the container keeps its data on the host.
+    fake.respond(
+        temps_docker_capture::Method::POST,
+        "/images/create",
+        200,
+        serde_json::json!({}),
+    );
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/images/",
+        200,
+        serde_json::json!({ "Id": "sha256:garage" }),
+    );
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        &format!("/containers/{container}/json"),
+        200,
+        serde_json::json!({
+            "Id": "garage-id",
+            "Name": format!("/{container}"),
+            "Config": { "Env": [], "Cmd": [] },
+            "State": { "Running": true },
+            "Mounts": [{
+                "Type": "bind",
+                "Source": "/srv/garage",
+                "Destination": "/var/lib/garage",
+            }],
+        }),
+    );
+
+    let error = manager
+        .refuse_edits_that_cannot_apply(&service, &stored, &edited, None)
+        .await
+        .expect_err("its data would be left behind");
+
+    assert!(
+        matches!(
+            error,
+            ExternalServiceError::DataSafetyRefusal { service_id: 7, .. }
+        ),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("changing its image"), "{error}");
+    assert!(
+        fake.calls()
+            .iter()
+            .all(|call| !call.to_string().contains("/containers")
+                || call.to_string().starts_with("GET")),
+        "nothing was stopped: {:?}",
+        fake.calls()
+    );
+}

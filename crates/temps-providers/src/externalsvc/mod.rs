@@ -404,6 +404,21 @@ pub enum RuntimeProvisioningError {
          runtime environment to preview; start or recreate the service first"
     )]
     NoContainer { service: String, container: String },
+
+    /// The service runs in a container an earlier release created under its
+    /// bare name, and its engine provisions and addresses only its own
+    /// container name ([`ExternalService::addresses_recorded_container`]).
+    #[error(
+        "Service '{service}' runs in container '{container}', which an earlier release created \
+         under the service's name, and its engine can only provision its own container \
+         '{canonical}': it would create a second, empty one beside it. Nothing was created or \
+         changed; back up the service's data and recreate the service on this node"
+    )]
+    LegacyContainerNotAddressable {
+        service: String,
+        container: String,
+        canonical: String,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -883,6 +898,17 @@ async fn adopt_runtime_container(
     match runtime_container(docker, &legacy_name, &owner).await? {
         RuntimeContainer::NotOwned => Err(not_owned(&config.name, &legacy_name)),
         RuntimeContainer::Absent => Ok(()),
+        // An engine that only knows its own container name (RustFS,
+        // Garage) would provision a second, empty container under it, and
+        // address that one: refused before anything is created (#2555
+        // review).
+        RuntimeContainer::Owned if !instance.addresses_recorded_container() => {
+            Err(RuntimeProvisioningError::LegacyContainerNotAddressable {
+                service: config.name.clone(),
+                container: legacy_name,
+                canonical: canonical_name,
+            })
+        }
         RuntimeContainer::Owned => {
             tracing::info!(
                 legacy_container = %legacy_name,
@@ -1005,6 +1031,16 @@ pub async fn preview_runtime_environment(
             container: instance.get_docker_container_name(),
         });
     };
+    // As provisioning refuses it: the preview would name a container the
+    // engine does not run in.
+    let canonical = instance.get_docker_container_name();
+    if container != canonical && !instance.addresses_recorded_container() {
+        return Err(RuntimeProvisioningError::LegacyContainerNotAddressable {
+            service: name,
+            container,
+            canonical,
+        });
+    }
     validate_owned_container_port(&mut config, instance.as_ref(), &docker, reach)
         .await
         .map_err(|error| {
@@ -1906,6 +1942,78 @@ mod verified_endpoint_tests {
                 .iter()
                 .any(|call| call.to_string().contains("/rename")),
             "nothing is renamed: {:?}",
+            fake.calls()
+        );
+    }
+
+    /// Review of #2555: a legacy RustFS worker container `assets` passed
+    /// adoption, but RustFS's `init` knows only its own container,
+    /// `rustfs-assets`: it created that one, empty, on another volume, and
+    /// the service's environment pointed at it, away from the buckets. An
+    /// engine that cannot address the legacy container is refused, before
+    /// any container is created or changed.
+    #[tokio::test]
+    async fn a_legacy_container_its_engine_cannot_address_is_refused() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/assets/json",
+            200,
+            serde_json::json!({
+                "Id": "legacy-container-id",
+                "Name": "/assets",
+                "Config": { "Labels": {
+                    "sh.temps.managed": "true",
+                    "sh.temps.service": "true",
+                    "sh.temps.service.type": "rustfs",
+                    "sh.temps.service.name": "assets",
+                } },
+                "State": { "Running": true, "Status": "running" },
+            }),
+        );
+        let config = ServiceConfig {
+            name: "assets".to_string(),
+            service_type: ServiceType::Rustfs,
+            version: None,
+            parameters: serde_json::json!({
+                "host": "localhost",
+                "port": "9000",
+                "access_key": "rustfs-access-key",
+                "secret_key": "rustfs-secret-key",
+            }),
+        };
+
+        let result = provision_runtime_environment(
+            "assets".to_string(),
+            ServiceType::Rustfs,
+            config,
+            "shop",
+            "production",
+            Arc::new(fake.docker()),
+            PublishedReach::default(),
+            None,
+        )
+        .await;
+
+        let Err(RuntimeProvisioningError::LegacyContainerNotAddressable {
+            container,
+            canonical,
+            ..
+        }) = &result
+        else {
+            panic!("expected LegacyContainerNotAddressable, got {result:?}");
+        };
+        assert_eq!(
+            (container.as_str(), canonical.as_str()),
+            ("assets", "rustfs-assets")
+        );
+        assert!(
+            fake.calls()
+                .iter()
+                .all(|call| call.to_string().starts_with("GET ")),
+            "nothing is created or changed: {:?}",
             fake.calls()
         );
     }

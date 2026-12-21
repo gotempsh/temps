@@ -29,6 +29,28 @@ pub(super) struct UnappliedDrift {
     /// container runs the image afterwards), never through a start that
     /// reuses the container on its old image (#2555 review).
     pub(super) image: bool,
+    /// The image the container runs, when it is not the stored one: what an
+    /// upgrade applying the stored image goes from. Upgrading from the
+    /// stored image to itself was refused as already selected (#2555
+    /// review).
+    pub(super) running_image: Option<String>,
+}
+
+/// Begins the message of a service that was stopped and is recorded
+/// `stopped` again after an update replaced its container and failed before
+/// the replacement finished initializing (a Garage configuration upload that
+/// failed). The operator's stop is kept, and the update is marked unfinished
+/// ([`unfinished_replacement`]), so the same update applies it again and
+/// leaves the service stopped (#2555 review).
+pub(super) const UNFINISHED_REPLACEMENT: &str =
+    "an update did not finish replacing its container: ";
+
+/// The message of `service` when it is recorded `stopped` with an unfinished
+/// update ([`UNFINISHED_REPLACEMENT`]).
+pub(super) fn unfinished_replacement(service: &external_services::Model) -> Option<&str> {
+    service.error_message.as_deref().filter(|message| {
+        service.status == "stopped" && message.starts_with(UNFINISHED_REPLACEMENT)
+    })
 }
 
 impl UnappliedDrift {
@@ -36,6 +58,7 @@ impl UnappliedDrift {
         Self {
             reason,
             image: false,
+            running_image: None,
         }
     }
 }
@@ -69,10 +92,11 @@ impl ExternalServiceManager {
 
     /// Why the container of `service` does not run its stored `parameters`
     /// (environment overrides, every published host port and its image, or
-    /// a `failed` state an earlier apply left), or `None` when it
-    /// does, when it does not exist (the next start creates it from them),
-    /// or when it is not this server's to read: a worker's service, a
-    /// cluster member or an imported container. An inspection that failed
+    /// a `failed` or unfinished state an earlier apply left), or `None` when
+    /// it does, when it does not exist (the next start creates it from
+    /// them), or when it is not this server's to read: a cluster member or
+    /// an imported container, and a worker's container, whose recorded state
+    /// alone is read. An inspection that failed
     /// proves nothing, so it is drift: the update then goes on and its own
     /// checks decide.
     pub(super) async fn unapplied_drift(
@@ -84,7 +108,7 @@ impl ExternalServiceManager {
             .get("container_name")
             .and_then(serde_json::Value::as_str)
             .is_some_and(|name| !name.trim().is_empty());
-        if service.node_id.is_some() || service.topology != "standalone" || imported {
+        if service.topology != "standalone" || imported {
             return Ok(None);
         }
         // An apply that failed after its replacement started (Garage
@@ -100,6 +124,18 @@ impl ExternalServiceManager {
                     .as_deref()
                     .unwrap_or("no reason was recorded")
             ))));
+        }
+        // The same, for a service the operator had stopped: it stays
+        // `stopped`, and its message says the update did not finish.
+        if let Some(message) = unfinished_replacement(service) {
+            return Ok(Some(UnappliedDrift::new(format!(
+                "it is recorded stopped ({message})"
+            ))));
+        }
+        // Both are this server's records, read for a worker's service too.
+        // Its container is not: what it runs is out of reach here.
+        if service.node_id.is_some() {
+            return Ok(None);
         }
         let Ok(service_type) = ServiceType::from_str(&service.service_type) else {
             return Ok(None);
@@ -130,7 +166,7 @@ impl ExternalServiceManager {
         };
 
         let mut reasons = Vec::new();
-        let mut image = false;
+        let mut running_image = None;
         let stored = serde_json::Value::Object(
             parameters
                 .iter()
@@ -182,15 +218,16 @@ impl ExternalServiceManager {
             let expected = metadata.effective_image(stored_image);
             let actual = config.and_then(|c| c.image.as_deref()).unwrap_or_default();
             if actual != expected {
-                image = true;
                 reasons.push(format!(
                     "its container runs image '{actual}', not the stored '{expected}'"
                 ));
+                running_image = Some(actual.to_string());
             }
         }
         Ok((!reasons.is_empty()).then(|| UnappliedDrift {
             reason: reasons.join("; "),
-            image,
+            image: running_image.is_some(),
+            running_image,
         }))
     }
 }
@@ -439,6 +476,8 @@ mod tests {
             flagged.image,
             "an image mismatch is told apart: {flagged:?}"
         );
+        // What an upgrade applying the stored image goes from (#2555 review).
+        assert_eq!(flagged.running_image.as_deref(), Some("postgres:17-alpine"));
         let failed = {
             let mut service = named("imaged");
             service.status = "failed".to_string();
@@ -496,5 +535,47 @@ mod tests {
             .expect("a failed service is drift");
         assert!(drift.contains("recorded failed"), "{drift}");
         assert!(drift.contains("replacement container runs"), "{drift}");
+    }
+
+    /// Review of #2555: a worker's service was never drift, even recorded
+    /// `failed` or with an unfinished update, so the same edit sent again
+    /// was answered 200 without applying it. Its records are this server's
+    /// to read; only its container is not, and is never inspected.
+    #[tokio::test]
+    async fn a_worker_service_left_failed_or_unfinished_is_drift() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let manager = drift_manager(&fake);
+        let stored = parameters(serde_json::json!({ "port": "5432" }));
+        let mut worker = named("inplace");
+        worker.node_id = Some(3);
+        let mut failed = worker.clone();
+        failed.status = "failed".to_string();
+        let mut unfinished = worker.clone();
+        unfinished.status = "stopped".to_string();
+        unfinished.error_message = Some(format!(
+            "{UNFINISHED_REPLACEMENT}its replacement container is not running"
+        ));
+        for service in [&failed, &unfinished] {
+            assert!(
+                manager
+                    .unapplied_drift(service, &stored)
+                    .await
+                    .expect("read")
+                    .is_some(),
+                "{}",
+                service.status
+            );
+        }
+        assert_eq!(
+            manager
+                .unapplied_drift(&worker, &stored)
+                .await
+                .expect("read")
+                .map(|drift| drift.reason),
+            None
+        );
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
     }
 }

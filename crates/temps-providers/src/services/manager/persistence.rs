@@ -188,6 +188,18 @@ impl ExternalServiceManager {
         };
         // Imported services are never recreated, so there is nothing to check.
         let Some((engine, replacement)) = instance.recreate_plan(&config) else {
+            // An engine outside the guard (Garage) is held to the storage it
+            // states instead (#2555 review).
+            if let Some(storage) = instance.unguarded_storage(&config) {
+                return self
+                    .ensure_unguarded_recreate_keeps_data(
+                        service,
+                        instance.as_ref(),
+                        &storage,
+                        operation,
+                    )
+                    .await;
+            }
             return Ok(());
         };
         let docker = self.require_docker()?;

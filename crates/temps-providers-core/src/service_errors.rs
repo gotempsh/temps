@@ -705,6 +705,7 @@ impl ExternalServiceError {
                     EngineError::HostPortNotApplied { .. }
                         | EngineError::PortChangeRolledBack { .. }
                         | EngineError::EnvOverridesNotApplied { .. }
+                        | EngineError::EnvOverridesRolledBack { .. }
                 )
         )
     }
@@ -745,6 +746,12 @@ impl ExternalServiceError {
                 "environment overrides not applied: {}",
                 outcome(reason)
             )),
+            // What failed is not kept, as for a rolled-back port.
+            EngineError::EnvOverridesRolledBack { .. } => Some(
+                "edited environment overrides rolled back after the update failed; the previous \
+                 overrides are stored again"
+                    .to_string(),
+            ),
             // What failed is not kept: it can be any engine error, quoting a
             // container's output.
             EngineError::PortChangeRolledBack {

@@ -2266,4 +2266,36 @@ mod service_env_preview_tests {
         assert!(deployed.pending.is_empty());
         assert_eq!(deployed.variables["REDIS_DATABASE"], "4");
     }
+
+    /// Review of #2555: the audit record of an update rolled back with its
+    /// image names the image the service is stored with again, and never
+    /// what failed, which can quote the replacement's output.
+    #[test]
+    fn a_rolled_back_image_is_audited_without_the_failure() {
+        let failure = ServiceUpdateFailure::after_commit(ExternalServiceError::Engine {
+            service_id: Some(17),
+            source: Box::new(crate::externalsvc::EngineError::PortChangeRolledBack {
+                service: "orders".to_string(),
+                container: "postgres-orders".to_string(),
+                restored: std::collections::BTreeMap::from([(
+                    "port".to_string(),
+                    "5432".to_string(),
+                )]),
+                restored_image: Some("postgres:18-alpine".into()),
+                reason: "the replacement printed 'synthetic-token-4832'".to_string(),
+            }),
+        });
+
+        let outcome = failure
+            .committed_outcome()
+            .expect("a saved update has an outcome");
+
+        assert!(
+            outcome.contains("docker_image postgres:18-alpine"),
+            "{outcome}"
+        );
+        assert!(outcome.contains("port 5432"), "{outcome}");
+        assert!(!outcome.contains("synthetic-token"), "{outcome}");
+        assert!(!outcome.contains("printed"), "{outcome}");
+    }
 }

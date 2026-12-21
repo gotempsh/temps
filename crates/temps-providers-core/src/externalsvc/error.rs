@@ -210,6 +210,25 @@ pub enum EngineError {
         reason: String,
     },
 
+    /// An update that edited the environment overrides of a service on a
+    /// worker failed after its container was stopped, with its original
+    /// container back in place: the overrides were not applied, and the
+    /// service is stored with its previous overrides again, the ones that
+    /// container runs. A worker's container cannot be read from this server,
+    /// so overrides left stored would look applied to a retry sending them
+    /// again, which then answered 200 (#2555 review). `reason` is what
+    /// failed. A client keeps the edit unsaved and sends it again to retry.
+    #[error(
+        "The edited environment overrides of service '{service}' were rolled back: it is \
+         stored with its previous overrides again, the ones its container '{container}' runs. \
+         What failed: {reason}. Save the overrides again to retry"
+    )]
+    EnvOverridesRolledBack {
+        service: String,
+        container: String,
+        reason: String,
+    },
+
     /// The image of a stopped service was upgraded (its replacement runs the
     /// new image, which is saved), but the replacement the engine started
     /// could not be stopped again, or not shown to be. The service is
@@ -407,6 +426,9 @@ impl From<&EngineError> for Problem {
             ),
             EngineError::PortChangeRolledBack { .. } => {
                 (StatusCode::CONFLICT, PORT_CHANGE_ROLLED_BACK_TITLE)
+            }
+            EngineError::EnvOverridesRolledBack { .. } => {
+                (StatusCode::CONFLICT, "Environment Overrides Rolled Back")
             }
             EngineError::AppliedButNotRecorded { .. } => (
                 StatusCode::INTERNAL_SERVER_ERROR,

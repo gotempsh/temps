@@ -3223,6 +3223,28 @@ pub trait ExternalService: Send + Sync {
     /// Remove the service and its data completely
     async fn remove(&self) -> Result<()>;
 
+    /// Whether `init` runs the service in the container a `container_name`
+    /// parameter names, without creating one, and addresses it by that name
+    /// (its connection host included). A worker adopts a container an
+    /// earlier release created under the service's bare name this way; an
+    /// engine that only knows its own container name would create a second,
+    /// empty one beside it, so adoption is refused for it (#2555 review).
+    fn addresses_recorded_container(&self) -> bool {
+        false
+    }
+
+    /// Storage an engine without a [`Self::recreate_plan`] gives a container
+    /// created now from `service_config`: where its data lives and the
+    /// volumes mounted there. An edit that recreates its container checks
+    /// the existing one keeps its data there before anything is saved or
+    /// stopped (#2555 review). `None`: the engine creates no data volume.
+    fn unguarded_storage(
+        &self,
+        _service_config: &ServiceConfig,
+    ) -> Option<recreate_guard::ReplacementStorage> {
+        None
+    }
+
     /// The engine and storage a container created now from `service_config`
     /// would use, so a caller that has to replace this service's container
     /// can do it through [`recreate_guard`]. `None` means the engine cannot
