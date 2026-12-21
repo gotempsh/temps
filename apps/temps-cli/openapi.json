@@ -2957,6 +2957,11 @@
       "AgentProxyStatus": {
         "description": "The agent proxy listener: its settings and whether it runs.",
         "properties": {
+          "bind_address": {
+            "description": "The local IP address the listener binds; `0.0.0.0` is every IPv4\ninterface.",
+            "example": "0.0.0.0",
+            "type": "string"
+          },
           "effective_host": {
             "description": "The host agents are told to connect to, when one is known.",
             "type": [
@@ -2999,6 +3004,7 @@
         "required": [
           "enabled",
           "port",
+          "bind_address",
           "public_host",
           "listening"
         ],
@@ -7289,6 +7295,7 @@
           "vault_agent_proxy": {
             "$ref": "#/components/schemas/VaultAgentProxySettings",
             "default": {
+              "bind_address": "0.0.0.0",
               "enabled": false,
               "port": 7443,
               "public_host": ""
@@ -20146,6 +20153,13 @@
           },
           "role_type": {
             "type": "string"
+          },
+          "warning": {
+            "description": "Set only when rotating an agent key whose ended sessions the agent\nproxy has not confirmed are cut. The rotation stands (this response\ncarries its new secret); this says when those sessions stop.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -65406,6 +65420,14 @@
       "PatchAgentProxySettings": {
         "additionalProperties": false,
         "properties": {
+          "bind_address": {
+            "description": "An IP address of this server to listen on: `0.0.0.0` (every IPv4\ninterface), `::` (every interface) or one interface's address.",
+            "example": "0.0.0.0",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "enabled": {
             "type": [
               "boolean",
@@ -103683,6 +103705,12 @@
       "VaultAgentProxySettings": {
         "description": "The listener that lets an outside agent's `temps vault run` reach the\ncredential proxy (ADR-132). Off until an administrator turns it on, since\nit is a public port.\n\nA row-stored setting, not an environment variable: it changes at runtime\nthrough `PATCH /vault-agent/proxy-settings`, which audits it and restarts\nthe listener; the generic settings update preserves the stored value.",
         "properties": {
+          "bind_address": {
+            "default": "0.0.0.0",
+            "description": "The local IP address the listener binds: `0.0.0.0` (the default,\nevery IPv4 interface), `::` (every interface), or one address of this\nserver, such as a private or VPN interface's. A stored value that is\nnot an IP address does not parse, so the section falls back to its\ndefault (off) rather than opening a port somewhere unintended.",
+            "example": "0.0.0.0",
+            "type": "string"
+          },
           "enabled": {
             "default": false,
             "description": "Whether the listener accepts connections.",
@@ -103691,7 +103719,7 @@
           },
           "port": {
             "default": 7443,
-            "description": "TCP port the listener binds on every interface.",
+            "description": "TCP port the listener binds.",
             "example": 7443,
             "format": "int32",
             "minimum": 0,
@@ -110735,6 +110763,9 @@
           },
           "500": {
             "description": "Storage failure"
+          },
+          "503": {
+            "description": "Revoked, but the agent proxy has not confirmed its sessions are cut: they stop within 30 seconds at the latest, and revoking again confirms"
           }
         },
         "security": [
@@ -125919,6 +125950,9 @@
           },
           "500": {
             "description": "Internal server error"
+          },
+          "503": {
+            "description": "The change is saved, but the agent proxy did not confirm in time that the sessions it ended for this agent key are cut; they stop within 30 seconds at the latest"
           }
         },
         "security": [
@@ -126029,6 +126063,9 @@
           },
           "500": {
             "description": "Internal server error"
+          },
+          "503": {
+            "description": "The change is saved, but the agent proxy did not confirm in time that the sessions it ended for this agent key are cut; they stop within 30 seconds at the latest"
           }
         },
         "security": [
@@ -126127,6 +126164,9 @@
           },
           "500": {
             "description": "Internal server error"
+          },
+          "503": {
+            "description": "The change is saved, but the agent proxy did not confirm in time that the sessions it ended for this agent key are cut; they stop within 30 seconds at the latest"
           }
         },
         "security": [
@@ -126163,7 +126203,7 @@
                 }
               }
             },
-            "description": "API key rotated successfully; the response contains the new plaintext secret, shown only once"
+            "description": "API key rotated successfully; the response contains the new plaintext secret, shown only once. For an agent key whose ended sessions the agent proxy did not confirm are cut in time, `warning` says so"
           },
           "401": {
             "description": "Unauthorized"
@@ -225838,7 +225878,7 @@
             "description": "Saved and applied to the listener"
           },
           "400": {
-            "description": "Invalid port or host"
+            "description": "Invalid port, host or bind address"
           },
           "401": {
             "description": "Unauthorized"
@@ -225903,7 +225943,7 @@
             "description": "Storage failure"
           },
           "503": {
-            "description": "The agent proxy is off, not listening or full, or did not serve the new session, which was then ended: start again"
+            "description": "The agent proxy is off, not listening or full, or did not serve the new session. An unserved session is ended, or, if ending it failed after retries, left to expire unused; the detail says which. Start again"
           }
         },
         "security": [
@@ -226009,7 +226049,7 @@
             "description": "Storage failure"
           },
           "503": {
-            "description": "The agent proxy is off, not listening or full, or did not serve the new session, which was then ended: start again"
+            "description": "The agent proxy is off, not listening or full, or did not serve the new session. An unserved session is ended, or, if ending it failed after retries, left to expire unused; the detail says which. Start again"
           }
         },
         "security": [

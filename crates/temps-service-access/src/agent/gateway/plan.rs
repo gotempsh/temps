@@ -154,6 +154,7 @@ pub(super) fn incarnation_of(session_id: &str) -> Option<Uuid> {
 pub(super) struct PlannedSession {
     pub session_id: String,
     pub token_hash: String,
+    pub api_key_id: i32,
     pub binding: AuthorizedBinding,
 }
 
@@ -205,6 +206,7 @@ fn prepare_session(
         return Ok(None);
     };
     let token_hash = first.token_hash.clone();
+    let api_key_id = first.api_key_id;
     let labels = SessionLabels {
         consumer_id: first.consumer_id.clone(),
         session_id: session_id.to_owned(),
@@ -252,6 +254,7 @@ fn prepare_session(
     Ok(Some(PlannedSession {
         session_id: session_id.to_owned(),
         token_hash,
+        api_key_id,
         binding: AuthorizedBinding { plan, credentials },
     }))
 }
