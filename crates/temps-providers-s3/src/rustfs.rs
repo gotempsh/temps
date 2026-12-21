@@ -2283,6 +2283,10 @@ impl ExternalService for RustfsService {
     /// the new image. The volume (and therefore all data) is preserved. The
     /// metrics ingest key carried in the new config is re-applied so OTLP push
     /// keeps working after the upgrade.
+    fn supports_upgrade(&self) -> bool {
+        true
+    }
+
     async fn upgrade(&self, _old_config: ServiceConfig, new_config: ServiceConfig) -> Result<()> {
         // The service's own limits: a provider built for this call has
         // none loaded, and the new container must keep them.

@@ -75,6 +75,7 @@ fn update_preflight(
     service: &external_services::Model,
     image_changed: bool,
     other_change: bool,
+    engine_upgrades: bool,
 ) -> UpdatePreflight {
     if service.topology != "standalone" && (image_changed || other_change) {
         return UpdatePreflight::Refuse(format!(
@@ -83,6 +84,19 @@ fn update_preflight(
              cluster through its own actions (members, upgrade)",
             service.name, service.topology
         ));
+    }
+    // An engine without an upgrade (MariaDB, Garage) applies a new image by
+    // recreating its container from `init`, data kept: routing the edit to
+    // an upgrade it refuses answered 400 after the image was pulled (#2555
+    // review). That recreate runs on this server's Docker, so a worker's
+    // image edit is still refused.
+    if image_changed && !engine_upgrades {
+        return match service.node_id {
+            Some(node_id) => {
+                UpdatePreflight::Refuse(worker_image_change_refusal(&service.name, node_id))
+            }
+            None => UpdatePreflight::Apply,
+        };
     }
     match (image_changed, other_change) {
         (true, true) => UpdatePreflight::Refuse(format!(
@@ -1160,6 +1174,24 @@ impl ExternalServiceManager {
         self.get_service_info(service_id).await
     }
 
+    /// Whether the engine of `service`, as `parameters` select it, applies
+    /// a new image through its upgrade ([`ExternalService::supports_upgrade`]).
+    fn engine_upgrades(
+        &self,
+        service: &external_services::Model,
+        parameters: &HashMap<String, serde_json::Value>,
+    ) -> Result<bool, ExternalServiceError> {
+        let service_type = ServiceType::from_str(&service.service_type).map_err(|_| {
+            ExternalServiceError::InvalidServiceType {
+                id: service.id,
+                service_type: service.service_type.clone(),
+            }
+        })?;
+        Ok(self
+            .service_metadata(service.id, &service.name, service_type, parameters)?
+            .supports_upgrade())
+    }
+
     /// Record an image upgrade the engine finished: only once the container
     /// runs the image (as the engine spells it) and, for a service that was
     /// running, is running. A service that was stopped stays stopped (a
@@ -1180,14 +1212,19 @@ impl ExternalServiceManager {
         // the engine spells the image it creates containers from), and, for
         // a service that was running, is running.
         let container_name = service_instance.get_docker_container_name();
-        self.ensure_container_runs_image(
-            service.id,
-            &service.name,
-            &container_name,
-            &service_instance.effective_image(new_docker_image),
-            !was_stopped,
-        )
-        .await?;
+        // Kept, not returned yet: a stopped service is stopped again below
+        // whether or not the image could be verified, so a failed inspection
+        // never leaves a replacement serving behind a `stopped` record
+        // (#2555 review).
+        let verified = self
+            .ensure_container_runs_image(
+                service.id,
+                &service.name,
+                &container_name,
+                &service_instance.effective_image(new_docker_image),
+                !was_stopped,
+            )
+            .await;
         // A stopped service stays stopped: a replacement the engine started
         // is stopped again, and its status is not touched. Unless it really
         // stopped: one that is still running (or cannot be shown not to be)
@@ -1217,6 +1254,25 @@ impl ExternalServiceManager {
         } else {
             false
         };
+        if let Err(error) = verified {
+            // Nothing is saved: the image is not confirmed. A replacement of
+            // a stopped service that may still be running is recorded as
+            // failed, so it is not reported stopped while it serves.
+            if not_stopped {
+                self.record_state(
+                    service_id,
+                    "failed",
+                    &format!(
+                        "its upgrade to image '{new_docker_image}' could not be verified \
+                         ({error}), and its container '{container_name}' could not be shown \
+                         stopped, so it may be serving; it is recorded failed until it is \
+                         stopped or started"
+                    ),
+                )
+                .await;
+            }
+            return Err(error);
+        }
 
         // Update the service configuration in the database with the new Docker image
         let encrypted_config = self.encrypt_parameters(new_parameters)?;
@@ -1518,10 +1574,20 @@ impl ExternalServiceManager {
         // Nothing differs from what is stored: the service is returned as it
         // is, for every kind and topology, without stopping, recreating or
         // saving anything (#2555 review).
-        if !image_changed && !other_change {
+        //
+        // Unless its container does not run what is stored: an earlier edit
+        // that was saved but not applied is applied by sending it again,
+        // never answered as done (#2555 review).
+        if !image_changed
+            && !other_change
+            && !self
+                .stored_configuration_unapplied(&service, &stored_params)
+                .await?
+        {
             return Ok(self.get_service_info(service_id).await?);
         }
-        match update_preflight(&service, image_changed, other_change) {
+        let engine_upgrades = !image_changed || self.engine_upgrades(&service, &existing_params)?;
+        match update_preflight(&service, image_changed, other_change, engine_upgrades) {
             UpdatePreflight::Refuse(reason) => {
                 return Err(ExternalServiceError::UpdateRefused {
                     id: service_id,

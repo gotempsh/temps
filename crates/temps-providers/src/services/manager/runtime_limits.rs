@@ -1095,7 +1095,11 @@ impl ExternalServiceManager {
         // `apply_saved_shm_before_start` applies it.
         let mut shm_not_applied = None;
         if shm_changed && !shm_change_recreates_now(&service) {
-            shm_not_applied = Some(shm_saved_for_next_start(&service));
+            let imported = config_json
+                .get("container_name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| !name.trim().is_empty());
+            shm_not_applied = Some(shm_saved_for_next_start(&service, imported));
         } else if shm_changed {
             if let Err(e) = self
                 .recreate_service_container_for_shm(&service, held)
@@ -1137,10 +1141,27 @@ fn shm_change_recreates_now(service: &external_services::Model) -> bool {
 }
 
 /// The `shm_not_applied` of an edit that saved a new shared-memory size of a
-/// service that is not running.
-fn shm_saved_for_next_start(service: &external_services::Model) -> String {
+/// service that is not running. Only a standalone service Temps created on
+/// this node has its container recreated at its next start
+/// ([`ExternalServiceManager::apply_saved_shm_before_start`]); a start of a
+/// worker's, a cluster's or an imported service reuses its container, which
+/// keeps the size it was created with, so those are told how to apply it
+/// (#2555 review).
+fn shm_saved_for_next_start(service: &external_services::Model, imported: bool) -> String {
+    let how = if service.node_id.is_some() {
+        "starting it reuses its container on its worker node, which keeps the old size: recreate the service on that node to apply it"
+    } else if service.topology == "cluster" {
+        "starting it reuses its members' containers, which keep the old size: recreate its members to apply it"
+    } else if imported {
+        "its container was imported and is managed outside Temps, and starting it reuses that container, which keeps the old size: recreate the container with the new size to apply it"
+    } else {
+        return format!(
+            "service '{}' is {}: its new shared memory size was saved and applies when it next starts; its container was not recreated or started",
+            service.name, service.status
+        );
+    };
     format!(
-        "service '{}' is {}: its new shared memory size was saved and applies when it next starts; its container was not recreated or started",
+        "service '{}' is {}: its new shared memory size was saved, but {how}; its container was not recreated or started",
         service.name, service.status
     )
 }
@@ -1947,6 +1968,38 @@ mod tests {
             .expect("the size is not applied now");
         assert!(reason.contains("applies when it next starts"), "{reason}");
         assert_no_container_changed(&fake);
+    }
+
+    /// Review of #2555: a stopped worker service was told its new /dev/shm
+    /// size applies when it next starts, but a start reuses its container.
+    /// Only a standalone, Temps-created service on this node is; a worker's,
+    /// a cluster's and an imported one are told to recreate it.
+    #[test]
+    fn only_a_service_recreated_at_its_next_start_is_told_so() {
+        let stopped = redis_with_shm("stopped");
+        assert!(shm_saved_for_next_start(&stopped, false).contains("applies when it next starts"));
+        let mut worker = stopped.clone();
+        worker.node_id = Some(3);
+        let mut cluster = stopped.clone();
+        cluster.topology = "cluster".to_string();
+        for (reason, expected) in [
+            (
+                shm_saved_for_next_start(&worker, false),
+                "recreate the service on that node",
+            ),
+            (
+                shm_saved_for_next_start(&cluster, false),
+                "recreate its members",
+            ),
+            (
+                shm_saved_for_next_start(&stopped, true),
+                "recreate the container",
+            ),
+        ] {
+            assert!(!reason.contains("applies when it next starts"), "{reason}");
+            assert!(reason.contains(expected), "{reason}");
+            assert!(reason.contains("was saved"), "{reason}");
+        }
     }
 
     #[test]

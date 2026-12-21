@@ -83,12 +83,38 @@ impl ExternalServiceManager {
     /// `snapshot` is the service's container as an update read it before
     /// saving ([`Self::snapshot_before_apply`]); `None` reads it here. When
     /// it cannot be read, nothing is stopped (#2555 review).
+    ///
+    /// A failure before the container is stopped applied nothing, so the
+    /// whole configuration `previous` holds is stored again: an edit that
+    /// never reached the container is never left stored as if it had
+    /// (#2555 review).
     pub(super) async fn initialize_service_reverting(
+        &self,
+        service_id: i32,
+        held: &TlsLockHeld<'_>,
+        previous: Option<&HashMap<String, serde_json::Value>>,
+        snapshot: Option<super::apply_rollback::OriginalSnapshot>,
+    ) -> Result<(), ExternalServiceError> {
+        let mut reached_stop = false;
+        let result = self
+            .initialize_service_until_stop(service_id, held, previous, snapshot, &mut reached_stop)
+            .await;
+        if let (Err(_), Some(previous), false) = (&result, previous, reached_stop) {
+            self.put_previous_configuration_back(service_id, previous)
+                .await;
+        }
+        result
+    }
+
+    /// [`Self::initialize_service_reverting`], setting `reached_stop` once
+    /// it stops the service's container: on this host or on its worker.
+    async fn initialize_service_until_stop(
         &self,
         service_id: i32,
         _held: &TlsLockHeld<'_>,
         previous: Option<&HashMap<String, serde_json::Value>>,
         snapshot: Option<super::apply_rollback::OriginalSnapshot>,
+        reached_stop: &mut bool,
     ) -> Result<(), ExternalServiceError> {
         info!("Initializing service: {}", service_id);
         self.ensure_no_active_upgrade(service_id).await?;
@@ -113,6 +139,7 @@ impl ExternalServiceManager {
                     &service_type_enum,
                     previous,
                     snapshot,
+                    reached_stop,
                 )
                 .await;
         }
@@ -174,9 +201,14 @@ impl ExternalServiceManager {
         };
         snapshot.ensure_known(service_id, &service.name)?;
         let original = snapshot.into_original();
+        let container_name = original
+            .as_ref()
+            .map(|original| original.name.clone())
+            .unwrap_or_else(|| service_instance.get_docker_container_name());
 
         // Stop existing container if running (important for upgrades)
         info!("Stopping existing container for service {}", service_id);
+        *reached_stop = true;
         if let Err(e) = service_instance.stop().await {
             // Log but don't fail - container might not exist yet
             info!("Could not stop container (may not exist): {}", e);
@@ -194,6 +226,7 @@ impl ExternalServiceManager {
                     original,
                     previous,
                     Some(service_instance.as_ref()),
+                    &container_name,
                     failure,
                 )
                 .await);
@@ -249,6 +282,7 @@ impl ExternalServiceManager {
         service_type: &ServiceType,
         previous: Option<&HashMap<String, serde_json::Value>>,
         snapshot: Option<super::apply_rollback::OriginalSnapshot>,
+        reached_stop: &mut bool,
     ) -> Result<(), ExternalServiceError> {
         info!(
             "Initializing service {} on remote node {}",
@@ -292,6 +326,7 @@ impl ExternalServiceManager {
         let original = snapshot.into_original();
 
         // Try to stop existing container first (ignore errors — may not exist)
+        *reached_stop = true;
         if let Err(e) = client.stop_service(&container_name).await {
             info!(
                 "Could not stop remote container {} (may not exist): {}",
@@ -318,6 +353,7 @@ impl ExternalServiceManager {
                     original,
                     previous,
                     None,
+                    &container_name,
                     failure,
                 )
                 .await);
@@ -1343,6 +1379,78 @@ mod tests {
             true,
             &EngineError::failed("orders", "image pull failed")
         ));
+    }
+
+    /// Review of #2555: an update whose apply failed before the container
+    /// was stopped (a read before the stop, such as the TLS record) left the
+    /// edited configuration stored: deployments then used a port nothing
+    /// published, and an identical retry matched what was stored and
+    /// answered 200. Nothing was applied, so the previous configuration is
+    /// stored again; a plain start (no previous configuration) writes
+    /// nothing.
+    #[tokio::test]
+    async fn an_update_that_fails_before_the_stop_stores_the_previous_configuration_again() {
+        for previous in [Some(serde_json::json!({ "port": "5432" })), None] {
+            let fake = temps_docker_capture::FakeDocker::start()
+                .await
+                .expect("start the fake Docker API");
+            let edited = crate::services::test_support::encrypted_service_model(
+                7,
+                serde_json::json!({ "port": "5599" }),
+            );
+            let db = std::sync::Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_errors([sea_orm::DbErr::Custom(
+                        "connection reset before the stop".to_string(),
+                    )])
+                    .append_query_results(std::iter::repeat_n(vec![edited.clone()], 6))
+                    .append_exec_results(std::iter::repeat_n(
+                        sea_orm::MockExecResult {
+                            last_insert_id: 0,
+                            rows_affected: 1,
+                        },
+                        2,
+                    ))
+                    .into_connection(),
+            );
+            let manager = ExternalServiceManager::new(
+                db.clone(),
+                std::sync::Arc::new(temps_core::EncryptionService::new_from_password(
+                    "service-parameter-reveal-test",
+                )),
+                std::sync::Arc::new(fake.docker()),
+                std::sync::Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+            );
+            let previous: Option<HashMap<String, serde_json::Value>> =
+                previous.map(|value| serde_json::from_value(value).expect("parameters"));
+            {
+                let lock = manager.service_tls_locks.for_service(7).await;
+                let held = lock.lock().await;
+                let error = manager
+                    .initialize_service_reverting(7, &held, previous.as_ref(), None)
+                    .await
+                    .expect_err("the read before the stop failed");
+                assert!(error.to_string().contains("connection reset"), "{error}");
+            }
+            assert!(
+                fake.calls().is_empty(),
+                "nothing was stopped: {:?}",
+                fake.calls()
+            );
+            drop(manager);
+            let log = format!(
+                "{:?}",
+                std::sync::Arc::try_unwrap(db)
+                    .unwrap_or_else(|_| panic!("the connection is still shared"))
+                    .into_transaction_log()
+            );
+            assert_eq!(
+                log.contains("UPDATE"),
+                previous.is_some(),
+                "the previous configuration is stored again only after an update \
+                 ({previous:?}): {log}"
+            );
+        }
     }
 
     /// A service whose engine applies drift on `start` (MongoDB) and only

@@ -3270,6 +3270,10 @@ impl ExternalService for S3Service {
         Ok(version)
     }
 
+    fn supports_upgrade(&self) -> bool {
+        true
+    }
+
     async fn upgrade(&self, old_config: ServiceConfig, new_config: ServiceConfig) -> Result<()> {
         info!("Starting S3/MinIO upgrade");
 

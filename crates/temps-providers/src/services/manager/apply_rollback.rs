@@ -17,13 +17,15 @@
 //! ([`ExternalServiceManager::verify_endpoint`]); when it does not, its real
 //! state is recorded. A service that was stopped stays stopped.
 //!
-//! Two cases come before that rule. The original is read before anything
-//! is stopped ([`OriginalSnapshot`]): when it cannot be read, nothing is
-//! stopped, since a rollback could not tell what to put back. And once the
-//! engine's `init` has replaced the container, the change is live: a later
-//! failure (storing what `init` inferred) keeps the new ports stored, as
-//! the replacement publishes them, instead of rolling back to a container
-//! that no longer exists ([`ApplyFailure::Committed`]).
+//! The original is read before anything is stopped ([`OriginalSnapshot`]):
+//! when it cannot be read, nothing is stopped, since a rollback could not
+//! tell what to put back. After a failure, what happened is decided by what
+//! exists, never by which call failed ([`LiveAfterFailure`]): the rule above
+//! applies only while the original container is still the one under the
+//! service's name. When a replacement holds it, the change is live: the
+//! ports it publishes are stored and nothing is rolled back to a container
+//! that no longer exists. When nothing does, or it cannot be read, nothing
+//! is started or put back, and the real state is recorded (#2555 review).
 
 use crate::externalsvc::{EngineError, ExternalService, ServiceConfig, ServiceType};
 use crate::parameter_strategies;
@@ -106,6 +108,38 @@ pub(super) enum ApplyFailure {
         error: Box<ExternalServiceError>,
         live_ports: Option<BTreeMap<String, String>>,
     },
+}
+
+/// What holds the service's container name once an apply failed, read from
+/// Docker (or the node's agent), compared with the original's id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum LiveAfterFailure {
+    /// The original container, as it was before the stop.
+    Original,
+    /// Another container: the engine replaced the original.
+    Replacement { running: bool },
+    /// No container.
+    Nothing,
+    /// It could not be read.
+    Unknown(String),
+}
+
+impl LiveAfterFailure {
+    /// `container` as inspected (`Ok(None)` when absent), compared with
+    /// `original`'s id.
+    fn from_container(
+        original: Option<&OriginalContainer>,
+        container: Result<Option<(String, bool)>, String>,
+    ) -> Self {
+        match container {
+            Err(reason) => Self::Unknown(reason),
+            Ok(None) => Self::Nothing,
+            Ok(Some((id, running))) => match original {
+                Some(original) if original.id == id => Self::Original,
+                _ => Self::Replacement { running },
+            },
+        }
+    }
 }
 
 /// Whether the host ports were stored again ([`ExternalServiceManager::put_previous_ports_back`]).
@@ -267,15 +301,71 @@ impl ExternalServiceManager {
         original: Option<OriginalContainer>,
         previous: Option<&HashMap<String, serde_json::Value>>,
         instance: Option<&dyn ExternalService>,
+        container_name: &str,
         failure: ApplyFailure,
     ) -> ExternalServiceError {
         let service_id = service.id;
-        let failure = match failure {
-            ApplyFailure::Committed { error, live_ports } => {
-                return self
-                    .keep_committed_replacement(service, original, instance, live_ports, *error)
-                    .await;
+        // What happened is decided by what holds the container's name now,
+        // not by which call failed: an `init` that only loaded the
+        // configuration replaced nothing, and a `start` that failed after a
+        // completed replacement left the replacement serving (#2555
+        // review). The guard saying the original is not back in place comes
+        // first, below: nothing may be started then.
+        if !Self::original_not_back_in_place(&failure) {
+            let live = self
+                .live_after_failure(service, original.as_ref(), container_name)
+                .await;
+            match live {
+                LiveAfterFailure::Replacement { running } => {
+                    let (error, live_ports) =
+                        Self::failure_error(service_id, &service.name, failure);
+                    let lifecycle = self
+                        .settle_replacement(service, instance, container_name, was_stopped, running)
+                        .await;
+                    return self
+                        .keep_committed_replacement(
+                            service,
+                            container_name,
+                            instance,
+                            live_ports,
+                            error,
+                            lifecycle,
+                        )
+                        .await;
+                }
+                LiveAfterFailure::Nothing | LiveAfterFailure::Unknown(_) => {
+                    let (error, _) = Self::failure_error(service_id, &service.name, failure);
+                    let (status, what) = match &live {
+                        LiveAfterFailure::Unknown(reason) => (
+                            "failed",
+                            format!(
+                                "its container '{container_name}' could not be read after the \
+                                 update failed ({reason}), so nothing was started or put back"
+                            ),
+                        ),
+                        _ => (
+                            "stopped",
+                            format!(
+                                "its container '{container_name}' no longer exists after the \
+                                 update failed; the update stays stored and is applied when \
+                                 the service is next started"
+                            ),
+                        ),
+                    };
+                    let after_stop = was_stopped && status == "stopped";
+                    if !after_stop {
+                        self.record_state(service_id, status, &what).await;
+                    }
+                    return error;
+                }
+                LiveAfterFailure::Original => {}
             }
+        }
+        // The original is still the container: nothing was replaced, so a
+        // failure to store what `init` returned is rolled back like any
+        // other.
+        let failure = match failure {
+            ApplyFailure::Committed { error, .. } => ApplyFailure::Manager(*error),
             failure => failure,
         };
         let failure = match (failure, instance) {
@@ -307,7 +397,9 @@ impl ExternalServiceManager {
                     service_id,
                     true,
                     &format!(
-                        "the replacement was not confirmed removed, so its original container                          '{}' was not started again: two servers must never share its data,                          and its containers need an operator",
+                        "the replacement was not confirmed removed, so its original container \
+                         '{}' was not started again: two servers must never share its data, \
+                         and its containers need an operator",
                         original.name
                     ),
                 )
@@ -391,16 +483,14 @@ impl ExternalServiceManager {
     async fn keep_committed_replacement(
         &self,
         service: &external_services::Model,
-        original: Option<OriginalContainer>,
+        container: &str,
         instance: Option<&dyn ExternalService>,
         live_ports: Option<BTreeMap<String, String>>,
         error: ExternalServiceError,
+        lifecycle: Option<String>,
     ) -> ExternalServiceError {
         let service_id = service.id;
-        let container = instance
-            .map(|instance| instance.get_docker_container_name())
-            .or_else(|| original.map(|original| original.name))
-            .unwrap_or_else(|| service.name.clone());
+        let container = container.to_string();
         let live = match live_ports {
             Some(live) => Some(live),
             None => match instance {
@@ -431,17 +521,152 @@ impl ExternalServiceManager {
             service_id,
             container = %container,
             error = %error,
-            "Service {} was replaced, but what it runs with could not be saved",
+            "Service {} was replaced, but the update did not complete",
             service_id
         );
+        let mut reason = error.to_string();
+        if let Some(lifecycle) = lifecycle {
+            reason.push_str("; ");
+            reason.push_str(&lifecycle);
+        }
         ExternalServiceError::Engine {
             service_id: Some(service_id),
             source: Box::new(EngineError::AppliedButNotRecorded {
                 service: service.name.clone(),
                 container,
                 stored,
-                reason: error.to_string(),
+                reason,
             }),
+        }
+    }
+
+    /// The error a failed apply reports, and the host ports a worker's
+    /// create reported for its replacement.
+    fn failure_error(
+        service_id: i32,
+        service_name: &str,
+        failure: ApplyFailure,
+    ) -> (ExternalServiceError, Option<BTreeMap<String, String>>) {
+        match failure {
+            ApplyFailure::Engine { error, prefix } => (
+                Self::initialization_failure(service_id, service_name, *error, prefix),
+                None,
+            ),
+            ApplyFailure::Manager(error) => (error, None),
+            ApplyFailure::Committed { error, live_ports } => (*error, live_ports),
+        }
+    }
+
+    /// What holds `container_name` now, on this host or on the service's
+    /// worker, compared with `original`.
+    pub(super) async fn live_after_failure(
+        &self,
+        service: &external_services::Model,
+        original: Option<&OriginalContainer>,
+        container_name: &str,
+    ) -> LiveAfterFailure {
+        let node_id = original
+            .and_then(|original| original.node_id)
+            .or(service.node_id);
+        let container = match node_id {
+            Some(node_id) => match self.get_remote_client(node_id).await {
+                Ok(client) => client
+                    .service_status(container_name)
+                    .await
+                    .map(|status| status.container_id.map(|id| (id, status.running)))
+                    .map_err(|status_error| {
+                        format!("the agent of node {node_id} did not report it: {status_error}")
+                    }),
+                Err(client_error) => Err(format!(
+                    "the agent of node {node_id} cannot be reached: {client_error}"
+                )),
+            },
+            None => match self.require_docker() {
+                Err(docker_error) => Err(docker_error.to_string()),
+                Ok(docker) => match docker
+                    .inspect_container(
+                        container_name,
+                        None::<bollard::query_parameters::InspectContainerOptions>,
+                    )
+                    .await
+                {
+                    Ok(info) => match info.id.clone() {
+                        Some(id) => Ok(Some((
+                            id,
+                            info.state
+                                .as_ref()
+                                .and_then(|state| state.running)
+                                .unwrap_or(false),
+                        ))),
+                        None => Err("Docker reported it without an id".to_string()),
+                    },
+                    Err(bollard::errors::Error::DockerResponseServerError {
+                        status_code: 404,
+                        ..
+                    }) => Ok(None),
+                    Err(inspect_error) => Err(inspect_error.to_string()),
+                },
+            },
+        };
+        LiveAfterFailure::from_container(original, container)
+    }
+
+    /// Bring a replacement that holds the service's name into the state the
+    /// service was in: a service that was stopped has a running replacement
+    /// stopped, and a service that was running whose replacement does not
+    /// run is recorded `stopped`. Returns what to add to the error.
+    async fn settle_replacement(
+        &self,
+        service: &external_services::Model,
+        instance: Option<&dyn ExternalService>,
+        container: &str,
+        was_stopped: bool,
+        running: bool,
+    ) -> Option<String> {
+        match (was_stopped, running) {
+            (true, true) => {
+                let stopped = match (service.node_id, instance) {
+                    (Some(node_id), _) => match self.get_remote_client(node_id).await {
+                        Ok(client) => client
+                            .stop_service(container)
+                            .await
+                            .map_err(|stop_error| stop_error.to_string()),
+                        Err(client_error) => Err(client_error.to_string()),
+                    },
+                    (None, Some(instance)) => instance
+                        .stop()
+                        .await
+                        .map_err(|stop_error| stop_error.to_string()),
+                    (None, None) => Err("there is no engine to stop it with".to_string()),
+                };
+                match stopped {
+                    Ok(()) => None,
+                    Err(reason) => Some(
+                        self.record_state(
+                            service.id,
+                            "failed",
+                            &format!(
+                                "it was stopped before the update, and its replacement \
+                                 container '{container}' runs and could not be stopped \
+                                 ({reason}); it is recorded failed"
+                            ),
+                        )
+                        .await,
+                    ),
+                }
+            }
+            (false, false) => Some(
+                self.record_state(
+                    service.id,
+                    "stopped",
+                    &format!(
+                        "its replacement container '{container}' is not running; it is \
+                         recorded stopped"
+                    ),
+                )
+                .await,
+            ),
+            _ => None,
         }
     }
 
@@ -502,6 +727,46 @@ impl ExternalServiceManager {
             "Stored the host ports the replaced container of service {} publishes", service_id
         );
         Ok(())
+    }
+
+    /// Store `previous`, the whole configuration as read before an update,
+    /// again over what the update saved, when it failed before anything was
+    /// stopped: nothing of it was applied (#2555 review). A failure is
+    /// logged; the update's own error is what the caller reports.
+    pub(super) async fn put_previous_configuration_back(
+        &self,
+        service_id: i32,
+        previous: &HashMap<String, serde_json::Value>,
+    ) {
+        let stored = async {
+            let current = self.get_service_parameters(service_id).await?;
+            if &current == previous {
+                return Ok(false);
+            }
+            let service = self.get_service(service_id).await?;
+            let mut active: external_services::ActiveModel = service.into();
+            active.config = sea_orm::Set(Some(self.encrypt_parameters(previous)?));
+            active.updated_at = sea_orm::Set(Utc::now());
+            self.persist_service_config(service_id, active).await?;
+            Ok::<bool, ExternalServiceError>(true)
+        }
+        .await;
+        match stored {
+            Ok(true) => info!(
+                service_id,
+                "Stored the previous configuration of service {} again: its update failed \
+                 before its container was stopped",
+                service_id
+            ),
+            Ok(false) => {}
+            Err(store_error) => error!(
+                service_id,
+                error = %store_error,
+                "Could not store the previous configuration of service {} again after its \
+                 update failed before its container was stopped",
+                service_id
+            ),
+        }
     }
 
     /// Store the host ports of `previous` again over what is stored now, and
@@ -744,12 +1009,25 @@ impl ExternalServiceManager {
             "it was running before the update, and is not confirmed running again ({reason}); \
              it is recorded {status}"
         );
+        self.record_state(service_id, status, &message).await
+    }
+
+    /// Record `status` for the service with `message` as its error, after a
+    /// failed update. Returns `message`.
+    pub(super) async fn record_state(
+        &self,
+        service_id: i32,
+        status: &str,
+        message: &str,
+    ) -> String {
+        let message = message.to_string();
         warn!(
             service_id,
             status,
-            reason,
-            "Service {} is not confirmed running again after its update failed",
-            service_id
+            message = %message,
+            "Recording service {} {} after its update failed",
+            service_id,
+            status
         );
         let written = external_services::Entity::update_many()
             .col_expr(
@@ -1002,7 +1280,7 @@ mod tests {
         node: &temps_entities::nodes::Model,
         starts: bool,
     ) -> Arc<sea_orm::DatabaseConnection> {
-        worker_db(node, true, starts)
+        worker_db(node, true, starts, true)
     }
 
     /// `ports`: the edited ports are put back first. `starts`: the original
@@ -1012,6 +1290,7 @@ mod tests {
         node: &temps_entities::nodes::Model,
         ports: bool,
         starts: bool,
+        live_read: bool,
     ) -> Arc<sea_orm::DatabaseConnection> {
         let on_worker = |port| {
             let mut service = encrypted_service_model(7, parameters(port));
@@ -1024,6 +1303,10 @@ mod tests {
             rows_affected: 1,
         };
         let mut db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres);
+        if live_read {
+            // The agent's client, to read what holds the container's name.
+            db = db.append_query_results([vec![node.clone()]]);
+        }
         if ports {
             db = db
                 .append_query_results([
@@ -1073,7 +1356,7 @@ mod tests {
         let fake = temps_docker_capture::FakeDocker::start()
             .await
             .expect("start the fake Docker API");
-        let db = worker_db(&node, false, true);
+        let db = worker_db(&node, false, true, false);
         let manager = manager(db.clone(), &fake);
         let mut service = encrypted_service_model(7, parameters(EDITED));
         service.node_id = Some(3);
@@ -1149,6 +1432,7 @@ mod tests {
                 worker_original(),
                 Some(&previous()),
                 None,
+                "postgres-postgres-test",
                 worker_create_failure(),
             )
             .await;
@@ -1192,7 +1476,7 @@ mod tests {
         let fake = temps_docker_capture::FakeDocker::start()
             .await
             .expect("start the fake Docker API");
-        let db = worker_db(&node, true, false);
+        let db = worker_db(&node, true, false, true);
         let manager = manager(db.clone(), &fake);
         let mut service = encrypted_service_model(7, parameters(EDITED));
         service.node_id = Some(3);
@@ -1205,6 +1489,7 @@ mod tests {
                 worker_original(),
                 Some(&previous()),
                 None,
+                "postgres-postgres-test",
                 worker_create_failure(),
             )
             .await;
@@ -1263,6 +1548,7 @@ mod tests {
                 original(),
                 Some(&previous()),
                 Some(&instance),
+                "postgres-postgres-test",
                 docker_failure(),
             )
             .await;
@@ -1289,6 +1575,191 @@ mod tests {
             !log.contains("\"stopped\"") && !log.contains("\"failed\""),
             "a service running again keeps its status: {log}"
         );
+    }
+
+    /// Review of #2555: a failure to store what `init` returned was always
+    /// classified as committed, as if the container had been replaced. An
+    /// engine whose `init` only loads its configuration (MongoDB) replaced
+    /// nothing: the error reported a replacement that never ran, and the
+    /// stopped original stayed stopped while recorded running. What holds
+    /// the container's name decides: the original is still there, so it is
+    /// rolled back like any other failure.
+    #[tokio::test]
+    async fn a_failure_after_init_with_the_original_still_in_place_is_rolled_back() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        original_container(&fake, true);
+        fake.respond(
+            temps_docker_capture::Method::POST,
+            "/containers/original-id/start",
+            204,
+            serde_json::json!({}),
+        );
+        let db = rollback_db();
+        let manager = manager(db.clone(), &fake);
+        let service = encrypted_service_model(7, parameters(EDITED));
+        let instance = crate::externalsvc::postgres::PostgresService::new(
+            service.name.clone(),
+            Arc::new(fake.docker()),
+        );
+
+        let error = manager
+            .roll_back_failed_apply(
+                &service,
+                ServiceType::Postgres,
+                false,
+                original(),
+                Some(&previous()),
+                Some(&instance),
+                "postgres-postgres-test",
+                ApplyFailure::Committed {
+                    error: Box::new(ExternalServiceError::DatabaseError {
+                        reason: "connection reset while storing inferred parameters".to_string(),
+                    }),
+                    live_ports: None,
+                },
+            )
+            .await;
+
+        let (restored, reason) = restored_ports(&error);
+        assert_eq!(
+            restored,
+            BTreeMap::from([("port".to_string(), PREVIOUS.to_string())])
+        );
+        assert!(reason.contains("connection reset"), "{reason}");
+        assert!(
+            started_original(&fake),
+            "the original is started again: {:?}",
+            fake.calls()
+        );
+    }
+
+    /// Review of #2555: a `start` that failed after the engine completed a
+    /// replacement was classified as before the replacement: the previous
+    /// port was stored again and a container id that no longer exists was
+    /// started, while the replacement served on the edited port. A
+    /// replacement holds the name, so the change is live: its port stays
+    /// stored, the original is never started, and the error says the update
+    /// was applied.
+    #[tokio::test]
+    async fn a_start_failure_after_a_completed_replacement_keeps_the_replacement() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/postgres-postgres-test/json",
+            200,
+            serde_json::json!({
+                "Id": "replacement-id",
+                "Name": "/postgres-postgres-test",
+                "Config": { "Labels": { "temps.service_name": "postgres-test" } },
+                "State": { "Running": true },
+                "NetworkSettings": { "Ports": { "5432/tcp": [
+                    { "HostIp": "127.0.0.1", "HostPort": EDITED.to_string() }
+                ] } },
+            }),
+        );
+        let db = rollback_db();
+        let manager = manager(db.clone(), &fake);
+        let service = encrypted_service_model(7, parameters(EDITED));
+        let instance = crate::externalsvc::postgres::PostgresService::new(
+            service.name.clone(),
+            Arc::new(fake.docker()),
+        );
+
+        let error = manager
+            .roll_back_failed_apply(
+                &service,
+                ServiceType::Postgres,
+                false,
+                original(),
+                Some(&previous()),
+                Some(&instance),
+                "postgres-postgres-test",
+                ApplyFailure::Engine {
+                    error: Box::new(EngineError::failed(
+                        "postgres-test",
+                        "the readiness probe timed out",
+                    )),
+                    prefix: "Failed to start service: ",
+                },
+            )
+            .await;
+
+        let ExternalServiceError::Engine { source, .. } = &error else {
+            panic!("expected an engine error, got {error:?}");
+        };
+        let EngineError::AppliedButNotRecorded { stored, reason, .. } = source.as_ref() else {
+            panic!("expected AppliedButNotRecorded, got {source:?}");
+        };
+        assert_eq!(
+            stored,
+            &BTreeMap::from([("port".to_string(), EDITED.to_string())]),
+            "the port the replacement publishes stays stored"
+        );
+        assert!(reason.contains("readiness probe"), "{reason}");
+        assert!(
+            !started_original(&fake),
+            "the original is gone and never started: {:?}",
+            fake.calls()
+        );
+        drop(manager);
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .unwrap_or_else(|_| panic!("the connection is still shared"))
+                .into_transaction_log()
+        );
+        assert!(
+            !log.contains("UPDATE"),
+            "the previous port is not put back: {log}"
+        );
+    }
+
+    /// When nothing holds the container's name after the failure, there is
+    /// nothing to start or to roll back to: the edit stays stored (the next
+    /// start creates the container from it), the service that was running
+    /// is recorded stopped, and the original is never started (#2555
+    /// review).
+    #[tokio::test]
+    async fn a_failure_that_left_no_container_records_the_service_stopped() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let db = rollback_db();
+        let manager = manager(db.clone(), &fake);
+        let service = encrypted_service_model(7, parameters(EDITED));
+        let instance = crate::externalsvc::postgres::PostgresService::new(
+            service.name.clone(),
+            Arc::new(fake.docker()),
+        );
+
+        let error = manager
+            .roll_back_failed_apply(
+                &service,
+                ServiceType::Postgres,
+                false,
+                original(),
+                Some(&previous()),
+                Some(&instance),
+                "postgres-postgres-test",
+                docker_failure(),
+            )
+            .await;
+
+        assert!(error.to_string().contains("daemon is busy"), "{error}");
+        assert!(!started_original(&fake), "{:?}", fake.calls());
+        drop(manager);
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .unwrap_or_else(|_| panic!("the connection is still shared"))
+                .into_transaction_log()
+        );
+        assert!(log.contains("\"stopped\""), "recorded stopped: {log}");
+        assert!(log.contains("no longer exists"), "{log}");
     }
 
     /// When the original cannot be started again, the service is recorded
@@ -1322,6 +1793,7 @@ mod tests {
                 original(),
                 Some(&previous()),
                 Some(&instance),
+                "postgres-postgres-test",
                 docker_failure(),
             )
             .await;
@@ -1392,6 +1864,7 @@ mod tests {
                 original(),
                 Some(&previous()),
                 Some(&instance),
+                "postgres-postgres-test",
                 replacement_not_removed(),
             )
             .await;
@@ -1465,6 +1938,7 @@ mod tests {
                 original(),
                 Some(&previous()),
                 Some(&instance),
+                "postgres-postgres-test",
                 docker_failure(),
             )
             .await;
@@ -1540,6 +2014,7 @@ mod tests {
                 original,
                 Some(&previous),
                 Some(&instance),
+                &container,
                 ApplyFailure::Committed {
                     error: Box::new(ExternalServiceError::DatabaseError {
                         reason: "connection reset while storing inferred parameters".to_string(),

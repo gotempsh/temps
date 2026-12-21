@@ -3688,6 +3688,73 @@ async fn an_edit_of_a_cluster_is_refused_before_anything_is_saved() {
     }
 }
 
+/// Review of #2555: an image-only `PUT` of a MariaDB or Garage service was
+/// routed to an upgrade neither engine implements, so it answered 400 after
+/// the image was pulled. Those engines apply a new image by recreating the
+/// container from `init`, as before; only the engines with an upgrade route
+/// an image edit to it, and a worker's image edit is still refused.
+#[tokio::test]
+#[allow(
+    deprecated,
+    reason = "existing MinIO services still route image edits to its upgrade"
+)]
+async fn an_image_edit_of_an_engine_without_an_upgrade_is_applied() {
+    let db =
+        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection());
+    let manager = control_plane_manager_with_db(db);
+    let params = |value: serde_json::Value| -> HashMap<String, serde_json::Value> {
+        serde_json::from_value(value).expect("parameters are an object")
+    };
+    let without_upgrade = [
+        (ServiceType::Mariadb, params(serde_json::json!({}))),
+        (
+            ServiceType::S3,
+            params(serde_json::json!({ "backend": "garage" })),
+        ),
+        (
+            ServiceType::Blob,
+            params(serde_json::json!({ "backend": "garage" })),
+        ),
+    ];
+    for (service_type, parameters) in &without_upgrade {
+        let metadata = manager
+            .service_metadata(7, "store", *service_type, parameters)
+            .expect("an engine");
+        assert!(
+            !metadata.supports_upgrade(),
+            "{service_type} {parameters:?}"
+        );
+    }
+    for (service_type, parameters) in [
+        (ServiceType::Postgres, params(serde_json::json!({}))),
+        (ServiceType::Redis, params(serde_json::json!({}))),
+        (ServiceType::Mongodb, params(serde_json::json!({}))),
+        (ServiceType::Rustfs, params(serde_json::json!({}))),
+        (ServiceType::Minio, params(serde_json::json!({}))),
+    ] {
+        let metadata = manager
+            .service_metadata(7, "store", service_type, &parameters)
+            .expect("an engine");
+        assert!(metadata.supports_upgrade(), "{service_type}");
+    }
+
+    let service = encrypted_service_model(7, serde_json::json!({ "port": "3306" }));
+    assert_eq!(
+        update_preflight(&service, true, false, false),
+        UpdatePreflight::Apply
+    );
+    assert_eq!(
+        update_preflight(&service, true, true, false),
+        UpdatePreflight::Apply
+    );
+    let mut worker = service.clone();
+    worker.node_id = Some(3);
+    assert!(matches!(
+        update_preflight(&worker, true, false, false),
+        UpdatePreflight::Refuse(reason) if reason.contains("worker node 3")
+    ));
+}
+
 /// Review of #2555: an image edit through `PUT` went through the generic
 /// stop/init/start, which recreated a worker's container on this server and
 /// restarted a MongoDB on its old image while answering 200. A new image on
@@ -3697,15 +3764,15 @@ async fn an_edit_of_a_cluster_is_refused_before_anything_is_saved() {
 async fn an_image_edit_goes_through_the_upgrade_or_is_refused() {
     let service = encrypted_service_model(7, serde_json::json!({ "port": "5432" }));
     assert_eq!(
-        update_preflight(&service, true, false),
+        update_preflight(&service, true, false, true),
         UpdatePreflight::Upgrade
     );
     assert!(matches!(
-        update_preflight(&service, true, true),
+        update_preflight(&service, true, true, true),
         UpdatePreflight::Refuse(reason) if reason.contains("upgrade action")
     ));
     assert_eq!(
-        update_preflight(&service, false, true),
+        update_preflight(&service, false, true, true),
         UpdatePreflight::Apply
     );
 
@@ -4032,6 +4099,76 @@ async fn an_upgraded_container_that_keeps_running_is_not_reported_stopped() {
     );
 }
 
+/// Review of #2555: when the image of a stopped service's replacement could
+/// not be verified (its inspection failed), the upgrade returned before the
+/// compensating stop and before recording what runs, so a replacement the
+/// engine started kept serving behind a `stopped` record. It is stopped
+/// again on that path too, and, since it cannot be shown stopped, recorded
+/// failed; nothing is saved as upgraded.
+#[tokio::test]
+async fn an_unverifiable_upgrade_of_a_stopped_service_is_still_stopped_and_recorded() {
+    let fake = temps_docker_capture::FakeDocker::start()
+        .await
+        .expect("start the fake Docker API");
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/containers/postgres-postgres-test/json",
+        500,
+        serde_json::json!({ "message": "daemon is busy" }),
+    );
+    let mut service = encrypted_service_model(7, serde_json::json!({ "port": "5432" }));
+    service.status = "stopped".to_string();
+    let db = Arc::new(config_save_db(&service).into_connection());
+    let manager = fake_docker_manager(db.clone(), &fake);
+    let instance = crate::externalsvc::postgres::PostgresService::new(
+        service.name.clone(),
+        Arc::new(fake.docker()),
+    );
+    let parameters: HashMap<String, JsonValue> = serde_json::from_value(serde_json::json!({
+        "port": "5432",
+        "docker_image": "gotempsh/postgres-walg:18-bookworm",
+    }))
+    .unwrap();
+
+    manager
+        .finish_image_upgrade(
+            &service,
+            &instance,
+            "gotempsh/postgres-walg:18-bookworm",
+            &parameters,
+            true,
+        )
+        .await
+        .expect_err("an image that cannot be verified is not recorded as upgraded");
+
+    let calls: Vec<String> = fake.calls().iter().map(|call| call.to_string()).collect();
+    let inspections = calls
+        .iter()
+        .filter(|call| call.starts_with("GET /containers/postgres-postgres-test/json"))
+        .count();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.starts_with("GET /containers/json")),
+        "the replacement of a stopped service is stopped again: {calls:?}"
+    );
+    assert!(
+        inspections >= 2,
+        "after the failed verification, whether the replacement still runs is checked: {calls:?}"
+    );
+    drop(manager);
+    let log = log_of(db);
+    assert!(
+        log.contains("\"failed\"") && log.contains("may be serving"),
+        "a replacement that may be running is recorded failed, not left stopped: {log}"
+    );
+    assert_eq!(
+        log.matches("UPDATE").count(),
+        1,
+        "only the failed status is written, nothing is saved as upgraded: {log}"
+    );
+}
+
 fn log_of(db: Arc<sea_orm::DatabaseConnection>) -> String {
     format!(
         "{:?}",
@@ -4116,6 +4253,92 @@ async fn a_put_that_changes_nothing_returns_the_service_untouched() {
         fake.calls().iter().all(|call| call.method == "GET"),
         "nothing is stopped or created: {:?}",
         fake.calls()
+    );
+}
+
+/// Review of #2555: an edit that was saved but not applied (its container
+/// kept the previous host port) stays stored, and sending it again equals
+/// what is stored, so the update answered 200 without applying anything. A
+/// container that does not run what is stored is applied again, and the
+/// request is never answered as an untouched success.
+#[tokio::test]
+async fn a_resent_edit_whose_container_does_not_run_it_is_applied_again() {
+    let fake = temps_docker_capture::FakeDocker::start()
+        .await
+        .expect("start the fake Docker API");
+    // The container kept the previous host port.
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/containers/postgres-postgres-test/json",
+        200,
+        serde_json::json!({
+            "Id": "original",
+            "Name": "/postgres-postgres-test",
+            "Config": {
+                "Env": ["PGDATA=/var/lib/postgresql/18/docker"],
+                "Labels": { "temps.service_name": "postgres-test" },
+            },
+            "HostConfig": { "PortBindings": {
+                "5432/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "5432" }]
+            } },
+            "State": { "Running": true },
+            "Mounts": [{
+                "Type": "volume",
+                "Name": "postgres-postgres-test_data",
+                "Destination": "/var/lib/postgresql",
+            }],
+        }),
+    );
+    let service = encrypted_service_model(7, serde_json::json!({ "port": "5599" }));
+    // What the untouched answer reads, then what the apply reads and saves.
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::postgres_major_upgrades::Model>::new()])
+            .append_query_results([
+                vec![service.clone()],
+                Vec::new(),
+                vec![service.clone()],
+                vec![service.clone()],
+            ])
+            .append_query_results([Vec::<temps_entities::service_members::Model>::new()])
+            .append_query_results(std::iter::repeat_n(vec![service.clone()], 12))
+            .append_exec_results(std::iter::repeat_n(
+                sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                },
+                4,
+            ))
+            .into_connection(),
+    );
+    let manager = fake_docker_manager(db.clone(), &fake);
+    let result = manager
+        .update_service(
+            7,
+            UpdateExternalServiceRequest {
+                name: None,
+                parameters: HashMap::from([("port".to_string(), serde_json::json!("5599"))]),
+                docker_image: None,
+            },
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "a stored edit its container does not run is applied, not answered as done: {:?}",
+        result.map(|info| info.id)
+    );
+    assert!(
+        fake.calls().iter().any(|call| call
+            .to_string()
+            .starts_with("GET /containers/postgres-postgres-test/json")),
+        "what the container runs was read: {:?}",
+        fake.calls()
+    );
+    drop(manager);
+    let log = log_of(db);
+    assert!(
+        log.contains("UPDATE"),
+        "the stored configuration went through the apply, which saves it: {log}"
     );
 }
 

@@ -216,15 +216,17 @@ pub enum EngineError {
     )]
     UpgradedButNotStopped { service: String, container: String },
 
-    /// An update replaced a service's container (the new one was created
-    /// and confirmed, the old one removed), then failed to store what the
-    /// replacement runs with, such as the parameters its `init` inferred.
-    /// The change is live and is not rolled back: `stored` are the host
-    /// ports the replacement publishes, as stored after the failure (empty
-    /// when they could not be stored either). `reason` is what failed
-    /// (#2555 review).
+    /// An update replaced a service's container (another container than
+    /// the original now holds its name), then failed: storing what the
+    /// replacement runs with, starting it, or anything else after the
+    /// replacement. The change is live and is not rolled back: `stored` are
+    /// the host ports the replacement publishes, as stored after the failure
+    /// (empty when they could not be stored either). `reason` is what failed,
+    /// and what the service is recorded as (#2555 review).
     #[error(
-        "The update of service '{service}' was applied: its container '{container}' was          replaced and runs the new configuration, but saving what it runs with failed:          {reason}. {}",
+        "The update of service '{service}' was applied: its container '{container}' was \
+         replaced by one created from the new configuration, but the update did not complete: \
+         {reason}. {}",
         applied_ports_text(stored)
     )]
     AppliedButNotRecorded {
@@ -402,7 +404,7 @@ impl From<&EngineError> for Problem {
             }
             EngineError::AppliedButNotRecorded { .. } => (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Update Applied, Parameters Not Saved",
+                "Update Applied, Not Completed",
             ),
             EngineError::EndpointNotVerified { .. } => {
                 (StatusCode::CONFLICT, "Service Endpoint Not Verified")

@@ -402,8 +402,9 @@ pub enum EndpointContainer<'a> {
 /// (MongoDB: `temps.name`). The recreate guard reads the same two.
 pub const OWNER_LABELS: [&str; 2] = ["temps.service_name", "temps.name"];
 
-/// Whether `info`'s container carries Temps's ownership label for `owner`.
-fn labelled_for(info: &bollard::models::ContainerInspectResponse, owner: &str) -> bool {
+/// Whether `info`'s container carries Temps's ownership label for `owner`
+/// ([`OWNER_LABELS`]).
+pub fn labelled_for(info: &bollard::models::ContainerInspectResponse, owner: &str) -> bool {
     info.config
         .as_ref()
         .and_then(|config| config.labels.as_ref())
@@ -3520,6 +3521,14 @@ pub trait ExternalService: Send + Sync {
     /// # Returns
     /// * `Ok(())` if upgrade successful
     /// * `Err(...)` if upgrade failed or not supported
+    /// Whether [`Self::upgrade`] is implemented. An engine that answers
+    /// `false` applies a new image by recreating its container from `init`
+    /// instead, so an image edit is never routed to an upgrade it refuses
+    /// (#2555 review).
+    fn supports_upgrade(&self) -> bool {
+        false
+    }
+
     async fn upgrade(&self, _old_config: ServiceConfig, _new_config: ServiceConfig) -> Result<()> {
         Err(EngineError::unsupported(
             self.get_name(),

@@ -776,6 +776,47 @@ fn is_container_not_found(error: &bollard::errors::Error) -> bool {
     )
 }
 
+/// What a container name refers to on this node, for a managed service whose
+/// ownership label names `owner`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeContainer {
+    Absent,
+    /// Carries Temps's ownership label for the service.
+    Owned,
+    /// Exists but is not labelled as the service's: someone else's.
+    NotOwned,
+}
+
+impl RuntimeContainer {
+    fn exists(self) -> bool {
+        !matches!(self, Self::Absent)
+    }
+}
+
+async fn runtime_container(
+    docker: &bollard::Docker,
+    container: &str,
+    owner: &str,
+) -> std::result::Result<RuntimeContainer, RuntimeProvisioningError> {
+    match docker
+        .inspect_container(
+            container,
+            None::<bollard::query_parameters::InspectContainerOptions>,
+        )
+        .await
+    {
+        Ok(info) if temps_providers_core::externalsvc::labelled_for(&info, owner) => {
+            Ok(RuntimeContainer::Owned)
+        }
+        Ok(_) => Ok(RuntimeContainer::NotOwned),
+        Err(error) if is_container_not_found(&error) => Ok(RuntimeContainer::Absent),
+        Err(source) => Err(RuntimeProvisioningError::ContainerInspection {
+            container: container.to_string(),
+            source,
+        }),
+    }
+}
+
 async fn runtime_container_exists(
     docker: &bollard::Docker,
     container: &str,
@@ -794,6 +835,20 @@ async fn runtime_container_exists(
             source,
         }),
     }
+}
+
+/// Refused: `container` has a name Temps would use for service `service`
+/// but not its ownership label, so it is never adopted or trusted with the
+/// service's credentials.
+fn not_owned(service: &str, container: &str) -> RuntimeProvisioningError {
+    RuntimeProvisioningError::Provider(EngineError::EndpointNotVerified {
+        service: service.to_string(),
+        container: container.to_string(),
+        reason: format!(
+            "container '{container}' does not carry Temps's ownership label for service \
+             '{service}', so it is not this service's container"
+        ),
+    })
 }
 
 /// Provision one project's logical resource on the worker that owns the
@@ -828,18 +883,36 @@ pub async fn provision_runtime_environment(
     resolve_runtime_target(&mut config, reach.connect_address())?;
     let instance = runtime_instance(&name, service_type, &config.parameters, docker.clone())?;
 
-    // An imported service is the container it was imported from, and no
-    // other: nothing is adopted or renamed for it, and its recorded name is
-    // kept (#2555 review).
+    // Whether the service is imported is decided once, from the stored
+    // configuration the control plane sent, before this node adds anything
+    // to it. An imported service is the container it was imported from,
+    // and no other: nothing is adopted or renamed for it. A managed service
+    // is only a container carrying its ownership label: one that merely has
+    // the name is neither adopted nor trusted with the credentials, and the
+    // derived name is recorded only once the endpoint is verified as the
+    // service's own (#2555 review).
     let imported = recorded_container_name(&config).is_some();
-    let legacy_name = instance.get_name();
+    let owner = instance.get_name();
+    let legacy_name = owner.clone();
     let canonical_name = instance.get_docker_container_name();
-    let canonical_exists = !imported && runtime_container_exists(&docker, &canonical_name).await?;
-    let legacy_exists = if imported || legacy_name == canonical_name {
-        false
+    let canonical = if imported {
+        RuntimeContainer::Absent
     } else {
-        runtime_container_exists(&docker, &legacy_name).await?
+        runtime_container(&docker, &canonical_name, &owner).await?
     };
+    let legacy = if imported || legacy_name == canonical_name {
+        RuntimeContainer::Absent
+    } else {
+        runtime_container(&docker, &legacy_name, &owner).await?
+    };
+    if canonical == RuntimeContainer::NotOwned {
+        return Err(not_owned(&config.name, &canonical_name));
+    }
+    let canonical_exists = canonical.exists();
+    let legacy_exists = legacy.exists();
+    if !canonical_exists && legacy == RuntimeContainer::NotOwned {
+        return Err(not_owned(&config.name, &legacy_name));
+    }
     if !canonical_exists && legacy_exists {
         tracing::info!(
             legacy_container = %legacy_name,
@@ -861,15 +934,14 @@ pub async fn provision_runtime_environment(
             })?;
     }
 
-    if canonical_exists || legacy_exists {
-        set_runtime_container_name(&mut config, &canonical_name)?;
-    }
-
     validate_owned_container_port(&mut config, instance.as_ref(), &docker, reach)
         .await
         .map_err(|error| {
             RuntimeProvisioningError::Provider(error.into_engine_error(&config.name))
         })?;
+    if !imported && (canonical_exists || legacy_exists) {
+        set_runtime_container_name(&mut config, &canonical_name)?;
+    }
 
     if let Some(login) = postgres_login {
         if service_type != ServiceType::Postgres {
@@ -926,8 +998,13 @@ pub async fn preview_runtime_environment(
 ) -> std::result::Result<HashMap<String, String>, RuntimeProvisioningError> {
     resolve_runtime_target(&mut config, reach.connect_address())?;
     let instance = runtime_instance(&name, service_type, &config.parameters, docker.clone())?;
-    let container = recorded_container_name(&config)
-        .map(str::to_string)
+    // Imported or managed is decided from the stored configuration before
+    // anything is added to it, so a derived name never turns a managed
+    // service into an "imported" one exempt from the ownership label
+    // (#2555 review).
+    let imported = recorded_container_name(&config).map(str::to_string);
+    let container = imported
+        .clone()
         .unwrap_or_else(|| instance.get_docker_container_name());
     if !runtime_container_exists(&docker, &container).await? {
         return Err(RuntimeProvisioningError::NoContainer {
@@ -935,12 +1012,14 @@ pub async fn preview_runtime_environment(
             container,
         });
     }
-    set_runtime_container_name(&mut config, &container)?;
     validate_owned_container_port(&mut config, instance.as_ref(), &docker, reach)
         .await
         .map_err(|error| {
             RuntimeProvisioningError::Provider(error.into_engine_error(&config.name))
         })?;
+    if imported.is_none() {
+        set_runtime_container_name(&mut config, &container)?;
+    }
     // Configuration only: no `init`, so nothing touches the container.
     instance
         .preview_runtime_env_vars(config, project_slug, environment_slug)
@@ -1622,6 +1701,117 @@ mod verified_endpoint_tests {
         assert!(
             refused.to_string().contains("imported from does not exist"),
             "{refused}"
+        );
+        assert_never_contacted(&listener).await;
+    }
+
+    /// A running container named `name` that publishes `port` exactly as the
+    /// service's would, but carries no Temps ownership label.
+    fn unlabelled_container(fake: &temps_docker_capture::FakeDocker, name: &str, port: u16) {
+        let binding = serde_json::json!([{ "HostIp": "127.0.0.1", "HostPort": port.to_string() }]);
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            &format!("/containers/{name}/json"),
+            200,
+            serde_json::json!({
+                "Id": name,
+                "Name": format!("/{name}"),
+                "Config": { "Labels": {} },
+                "State": { "Running": true, "Status": "running" },
+                "HostConfig": { "PortBindings": { "5432/tcp": binding.clone() } },
+                "NetworkSettings": { "Ports": { "5432/tcp": binding } },
+            }),
+        );
+    }
+
+    /// Review of #2555: a worker filled `container_name` with the derived
+    /// name before verifying, so a managed service was checked as an
+    /// imported one and a running container with the expected name and
+    /// binding but no ownership label was trusted with the admin password.
+    /// Managed or imported is decided from the stored configuration, so the
+    /// container is refused on provisioning and on preview, and nothing
+    /// connects to its port.
+    #[tokio::test]
+    async fn an_unlabelled_container_with_the_managed_name_is_refused_on_a_worker() {
+        let (listener, port) = stranger().await;
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        unlabelled_container(&fake, "postgres-orders", port);
+
+        let provisioned = provision_runtime_environment(
+            "orders".to_string(),
+            ServiceType::Postgres,
+            postgres_config(port),
+            "shop",
+            "production",
+            Arc::new(fake.docker()),
+            PublishedReach::default(),
+            None,
+        )
+        .await;
+        let previewed = preview_runtime_environment(
+            "orders".to_string(),
+            ServiceType::Postgres,
+            postgres_config(port),
+            "shop",
+            "production",
+            Arc::new(fake.docker()),
+            PublishedReach::default(),
+        )
+        .await;
+        for result in [provisioned, previewed] {
+            let Err(RuntimeProvisioningError::Provider(EngineError::EndpointNotVerified {
+                reason,
+                container,
+                ..
+            })) = &result
+            else {
+                panic!("expected EndpointNotVerified, got {result:?}");
+            };
+            assert_eq!(container, "postgres-orders");
+            assert!(reason.contains("label"), "{reason}");
+        }
+        assert_never_contacted(&listener).await;
+    }
+
+    /// A legacy container (the raw service name) is renamed to the canonical
+    /// one only when it carries the service's ownership label: an operator's
+    /// container that happens to have the name is never adopted.
+    #[tokio::test]
+    async fn an_unlabelled_legacy_container_is_never_adopted() {
+        let (listener, port) = stranger().await;
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        unlabelled_container(&fake, "orders", port);
+
+        let result = provision_runtime_environment(
+            "orders".to_string(),
+            ServiceType::Postgres,
+            postgres_config(port),
+            "shop",
+            "production",
+            Arc::new(fake.docker()),
+            PublishedReach::default(),
+            None,
+        )
+        .await;
+        let Err(RuntimeProvisioningError::Provider(EngineError::EndpointNotVerified {
+            container,
+            ..
+        })) = &result
+        else {
+            panic!("expected EndpointNotVerified, got {result:?}");
+        };
+        assert_eq!(container, "orders");
+        assert!(
+            !fake
+                .calls()
+                .iter()
+                .any(|call| call.to_string().contains("/rename")),
+            "nothing is adopted: {:?}",
+            fake.calls()
         );
         assert_never_contacted(&listener).await;
     }

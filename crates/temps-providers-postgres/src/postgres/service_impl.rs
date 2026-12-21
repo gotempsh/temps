@@ -1049,6 +1049,10 @@ impl ExternalService for PostgresService {
         }
     }
 
+    fn supports_upgrade(&self) -> bool {
+        true
+    }
+
     async fn upgrade(&self, old_config: ServiceConfig, new_config: ServiceConfig) -> Result<()> {
         // The swap below only ever creates the derived `postgres-{name}`
         // container: on an imported service that is a second, empty database

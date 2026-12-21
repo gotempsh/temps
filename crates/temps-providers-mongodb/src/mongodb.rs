@@ -3798,6 +3798,10 @@ impl ExternalService for MongodbService {
         Ok(version)
     }
 
+    fn supports_upgrade(&self) -> bool {
+        true
+    }
+
     async fn upgrade(&self, old_config: ServiceConfig, new_config: ServiceConfig) -> Result<()> {
         info!("Starting MongoDB upgrade");
 

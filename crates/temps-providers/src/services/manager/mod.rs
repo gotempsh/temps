@@ -50,6 +50,7 @@ mod server_tls;
 mod service_addresses;
 mod stale_member_links;
 mod stats_poll;
+mod unapplied_drift;
 mod unwritable_primary;
 #[cfg(all(test, feature = "docker-tests"))]
 pub(crate) use health::{monitor_report_from_rows, MONITOR_NODES_QUERY};
