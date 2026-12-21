@@ -827,7 +827,7 @@ async fn one_settings_request_raises_fidelity_sets_the_allowlist_and_goes_cloud_
         .await;
     let service = harness.write_modes();
 
-    let settings = service
+    service
         .update_settings(
             project,
             temps_otel::services::telemetry_write_mode::ProjectTelemetrySettingsUpdate {
@@ -839,8 +839,11 @@ async fn one_settings_request_raises_fidelity_sets_the_allowlist_and_goes_cloud_
             linked(),
         )
         .await
-        .expect("a linked instance takes the whole request")
-        .settings;
+        .expect("a linked instance takes the whole request");
+    let settings = service
+        .settings(project)
+        .await
+        .expect("the settings read back");
 
     assert_eq!(settings.fidelity, CloudTelemetryFidelity::Queryable);
     assert_eq!(settings.attribute_allowlist, vec!["http.route".to_string()]);
@@ -948,7 +951,7 @@ async fn one_request_moves_analytics_back_to_local_and_lowers_fidelity() {
         )
         .await
         .expect("leaving Cloud and lowering fidelity together is a valid request")
-        .settings;
+        .after;
 
     assert_eq!(settings.fidelity, CloudTelemetryFidelity::Metered);
     assert_eq!(
@@ -1034,8 +1037,10 @@ async fn queue_metric_row(harness: &Harness, project: i32) {
         .execute(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "INSERT INTO cloud_telemetry_outbox \
-                 (project_id, entity_type, payload, payload_bytes, enqueued_at, attempts, state) \
-             VALUES ($1, 'metric', '{\"name\":\"page_views\"}', 21, now(), 0, 'pending')",
+                 (project_id, entity_type, target_table, payload_row, payload_bytes, enqueued_at, \
+                  attempts, state) \
+             VALUES ($1, 'metric', 'otel_metrics', convert_to('{\"name\":\"page_views\"}', 'UTF8'), \
+                     21, now(), 0, 'pending')",
             vec![project.into()],
         ))
         .await
@@ -1073,6 +1078,7 @@ async fn lowering_fidelity_with_export_off_or_unlinked_discards_the_queued_analy
                 temps_otel::services::telemetry_write_mode::ProjectTelemetrySettingsUpdate {
                     fidelity: Some(CloudTelemetryFidelity::Metered),
                     analytics_write_mode: Some(CloudAnalyticsWriteMode::Local),
+                    discard_queued_metrics: true,
                     ..Default::default()
                 },
                 link,
@@ -1082,7 +1088,7 @@ async fn lowering_fidelity_with_export_off_or_unlinked_discards_the_queued_analy
 
         assert_eq!(updated.discarded_queued_metrics, 1, "{name}");
         assert_eq!(
-            updated.settings.fidelity,
+            updated.after.fidelity,
             CloudTelemetryFidelity::Metered,
             "{name}"
         );
@@ -1099,7 +1105,238 @@ async fn lowering_fidelity_with_export_off_or_unlinked_discards_the_queued_analy
             Some(true),
             "{name}: the queued row is dead-lettered with the reason"
         );
+        assert_eq!(
+            harness
+                .scalar::<i64>(
+                    "SELECT COUNT(*) AS v FROM cloud_telemetry_outbox \
+                     WHERE project_id = $1 AND entity_type = 'metric' \
+                       AND payload_row IS NULL AND payload IS NULL \
+                       AND payload_bytes = 21 AND last_error IS NOT NULL",
+                    vec![project.into()],
+                )
+                .await,
+            Some(1),
+            "{name}: the discarded row keeps its record but not its content"
+        );
     }
+}
+
+/// With export off, the queued analytics rows cannot drain, and discarding
+/// them means they are never delivered. Without the operator's confirmation
+/// the downgrade is refused with the count, and nothing changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lowering_fidelity_with_export_off_needs_the_discard_confirmed() {
+    let Some(harness) = Harness::start().await else {
+        return;
+    };
+    let project = analytics_cloud_primary_project(&harness, "analytics-down-unconfirmed").await;
+    queue_metric_row(&harness, project).await;
+
+    let error = harness
+        .write_modes()
+        .update_settings(
+            project,
+            temps_otel::services::telemetry_write_mode::ProjectTelemetrySettingsUpdate {
+                fidelity: Some(CloudTelemetryFidelity::Metered),
+                analytics_write_mode: Some(CloudAnalyticsWriteMode::Local),
+                ..Default::default()
+            },
+            CloudLinkSnapshot {
+                linked: true,
+                telemetry_enabled: false,
+                credential_rejected: false,
+            },
+        )
+        .await
+        .expect_err("discarding undeliverable rows needs the operator's confirmation");
+
+    assert!(
+        matches!(
+            error,
+            TelemetryWriteModeError::FidelityDowngradeNeedsQueuedMetricsDiscard {
+                queued_metrics: 1,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(harness.fidelity_of(project).await, "queryable");
+    assert_eq!(
+        harness
+            .scalar::<String>(
+                "SELECT state AS v FROM cloud_telemetry_outbox \
+                 WHERE project_id = $1 AND entity_type = 'metric'",
+                vec![project.into()],
+            )
+            .await
+            .as_deref(),
+        Some("pending"),
+        "the queued row is untouched"
+    );
+}
+
+/// Records every audit entry written, as `(operation type, entry)`.
+#[derive(Clone, Default)]
+struct RecordingAudit(Arc<Mutex<Vec<(String, String)>>>);
+
+impl RecordingAudit {
+    fn entries(&self) -> Vec<(String, String)> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+#[async_trait]
+impl temps_core::AuditLogger for RecordingAudit {
+    async fn create_audit_log(
+        &self,
+        operation: &dyn temps_core::AuditOperation,
+    ) -> temps_core::AuditResult<()> {
+        let entry = operation.serialize().unwrap_or_default();
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((operation.operation_type(), entry));
+        Ok(())
+    }
+}
+
+fn audit_context() -> temps_core::AuditContext {
+    temps_core::AuditContext {
+        user_id: 1,
+        ip_address: Some("203.0.113.7".to_string()),
+        user_agent: "write-mode-test".to_string(),
+    }
+}
+
+/// Soft-deletes the projects it is asked to spill: any read of the project
+/// after the settings change committed then fails.
+struct DeletesTheProjectAfterCommit(Arc<DatabaseConnection>);
+
+#[async_trait]
+impl TelemetrySpiller for DeletesTheProjectAfterCommit {
+    async fn spill_projects(&self, project_ids: &[i32]) -> usize {
+        self.0
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE projects SET deleted_at = now() WHERE id = ANY($1)",
+                vec![project_ids.to_vec().into()],
+            ))
+            .await
+            .expect("the project is soft-deleted");
+        0
+    }
+}
+
+/// A read after the commit that fails must not hide the change: it was
+/// made, so it is reported and audited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_committed_change_is_audited_even_when_it_cannot_be_read_back() {
+    let Some(harness) = Harness::start().await else {
+        return;
+    };
+    let project = harness
+        .project(
+            "settings-unreadable-after-commit",
+            CloudTelemetryFidelity::Queryable,
+            CloudTelemetryWriteMode::Cloud,
+        )
+        .await;
+    let service = Arc::new(
+        TelemetryWriteModeService::new(harness.db.clone())
+            .with_spiller(Arc::new(DeletesTheProjectAfterCommit(harness.db.clone()))),
+    );
+    let audit = RecordingAudit::default();
+
+    let updated = temps_otel::handlers::cloud_telemetry_handler::update_settings_and_audit(
+        Arc::clone(&service),
+        Arc::new(audit.clone()),
+        audit_context(),
+        project,
+        temps_otel::services::telemetry_write_mode::ProjectTelemetrySettingsUpdate {
+            write_mode: Some(CloudTelemetryWriteMode::Local),
+            ..Default::default()
+        },
+        linked(),
+    )
+    .await
+    .expect("the committed change is reported");
+
+    assert_eq!(updated.after.write_mode, CloudTelemetryWriteMode::Local);
+    assert_eq!(harness.write_mode_of(project).await, "local");
+    assert!(
+        service.settings(project).await.is_err(),
+        "the project can no longer be read back"
+    );
+    let entries = audit.entries();
+    assert!(
+        entries
+            .iter()
+            .any(|(_, entry)| entry.contains("\"write_mode\":\"local\"")),
+        "the change is audited: {entries:?}"
+    );
+}
+
+/// The client leaving mid-request (or a proxy timing out) drops the
+/// handler's future. The change goes on, and its audit entries are written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settings_change_whose_client_left_still_commits_and_audits() {
+    let Some(harness) = Harness::start().await else {
+        return;
+    };
+    let project = harness
+        .project(
+            "settings-client-left",
+            CloudTelemetryFidelity::Queryable,
+            CloudTelemetryWriteMode::Local,
+        )
+        .await;
+    let gate = temps_otel::storage::MetricConsentGate::default();
+    let service = Arc::new(
+        TelemetryWriteModeService::new(harness.db.clone()).with_metric_consent_gate(gate.clone()),
+    );
+    let audit = RecordingAudit::default();
+
+    // A metric offer in flight for the project holds the downgrade up long
+    // enough for the client to give up.
+    let in_flight = gate.offering(&[project]).await;
+    let request = temps_otel::handlers::cloud_telemetry_handler::update_settings_and_audit(
+        Arc::clone(&service),
+        Arc::new(audit.clone()),
+        audit_context(),
+        project,
+        temps_otel::services::telemetry_write_mode::ProjectTelemetrySettingsUpdate {
+            fidelity: Some(CloudTelemetryFidelity::Metered),
+            ..Default::default()
+        },
+        linked(),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), request)
+            .await
+            .is_err(),
+        "the client gives up while the change waits"
+    );
+    drop(in_flight);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while audit.entries().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the change was never audited"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(harness.fidelity_of(project).await, "metered");
+    let entries = audit.entries();
+    assert!(
+        entries
+            .iter()
+            .any(|(_, entry)| entry.contains("\"fidelity\":\"metered\"")),
+        "{entries:?}"
+    );
 }
 
 /// A downgrade waits for a metric offer already in flight under the consent
@@ -1122,7 +1359,7 @@ async fn a_downgrade_waits_for_an_in_flight_metric_offer_and_a_later_offer_reads
         TelemetryWriteModeService::new(harness.db.clone()).with_metric_consent_gate(gate.clone()),
     );
 
-    let in_flight = gate.offering().await;
+    let in_flight = gate.offering(&[project]).await;
     let downgrade = tokio::spawn({
         let service = service.clone();
         async move {

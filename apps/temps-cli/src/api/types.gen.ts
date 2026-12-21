@@ -29803,7 +29803,9 @@ export type PageBackendResponse = {
     p95_ms?: number | null;
     path: string;
     /**
-     * Why none were, when `configured` is false.
+     * Why none were, when `configured` is false; when `configured` is true,
+     * why the requests found are partial (a path key Temps Cloud could not
+     * be asked about). Null for a complete result.
      */
     reason?: string | null;
     /**
@@ -32544,6 +32546,12 @@ export type ProjectCloudTelemetryResponse = {
      * complete.
      */
     delivery_gaps_truncated: boolean;
+    /**
+     * Only in the response to a settings change: how many queued analytics
+     * metric rows it discarded (dead-lettered, never delivered) because the
+     * request confirmed `discard_queued_metrics`.
+     */
+    discarded_queued_metrics?: number | null;
     effective_reason?: TelemetryWriteIntervalReason | null;
     effective_reason_message?: string | null;
     /**
@@ -47110,6 +47118,13 @@ export type UpdateProjectAnalyticsSettingsRequest = {
 export type UpdateProjectCloudTelemetryRequest = {
     analytics_write_mode?: CloudAnalyticsWriteMode | null;
     attribute_allowlist?: Array<string> | null;
+    /**
+     * Confirms that lowering fidelity may discard the analytics metric rows
+     * still queued for Cloud when they cannot be delivered first (export
+     * off or the instance unlinked). Discarded rows are never delivered.
+     * Without it, such a downgrade is refused with 409 and the count.
+     */
+    discard_queued_metrics?: boolean;
     fidelity?: CloudTelemetryFidelity | null;
     write_mode?: CloudTelemetryWriteMode | null;
 };
@@ -81755,13 +81770,17 @@ export type UpdateProjectCloudTelemetryErrors = {
      */
     404: ProblemDetails;
     /**
-     * A prerequisite is missing
+     * A prerequisite is missing, or lowering fidelity would discard queued analytics without `discard_queued_metrics`
      */
     409: ProblemDetails;
     /**
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * The consent change waited too long for a metric delivery in flight; nothing changed, retry
+     */
+    503: ProblemDetails;
 };
 
 export type UpdateProjectCloudTelemetryError = UpdateProjectCloudTelemetryErrors[keyof UpdateProjectCloudTelemetryErrors];

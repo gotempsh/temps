@@ -27,7 +27,7 @@ pub mod trace_summary_retention;
 
 pub use cloud_metrics::{
     project_cloud_metric_row, run_metric_outbox_worker, CloudMetricRow, CloudTelemetryMetricSource,
-    MetricConsentGate,
+    ConsentWithdrawal, MetricConsentGate, MetricOffer,
 };
 pub use cloud_routed::{CloudMetricSource, CloudRoutedOtelStorage, CloudSpanSource};
 pub use cloud_spans::CloudTelemetrySpanSource;

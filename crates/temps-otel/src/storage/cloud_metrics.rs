@@ -564,11 +564,23 @@ pub enum MetricDrainError {
 
     #[error(
         "Temps Cloud did not answer an insert into {target_table} ({row_count} row(s)) within \
-         {after_secs} s; the rows stay queued and are retried"
+         {after_secs} s; {dead_lettered} of them used their last attempt and are kept as dead \
+         letters, never sent, and the rest stay queued for another attempt"
     )]
     InsertTimedOut {
         target_table: String,
         row_count: usize,
+        after_secs: u64,
+        dead_lettered: u64,
+    },
+
+    #[error(
+        "A Cloud telemetry settings change for project(s) {project_ids:?} did not commit within \
+         {after_secs} s; nothing was sent, and the metric batch stays queued with its attempt \
+         given back"
+    )]
+    ConsentGateBusy {
+        project_ids: Vec<i32>,
         after_secs: u64,
     },
 
@@ -587,6 +599,182 @@ pub struct MetricDrainOutcome {
     pub delivered_ids: Vec<i64>,
     pub dead_lettered_ids: Vec<i64>,
 }
+
+/// How many independent locks a [`MetricConsentGate`] spreads projects over.
+/// Fixed, so the gate's memory does not grow with the number of projects;
+/// two projects sharing a shard only wait for each other, never deadlock.
+const METRIC_CONSENT_GATE_SHARDS: usize = 64;
+
+/// How long the drain waits for a consent withdrawal on one of its batch's
+/// projects to commit before giving the batch back for a later attempt.
+const METRIC_OFFER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a settings write that withdraws a project's consent waits for a
+/// metric offer in flight for that project. An offer holds its projects for
+/// at most its consent read and its inserts, each bounded.
+pub const CONSENT_WITHDRAWAL_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Orders the metric drain's offers against settings writes that withdraw
+/// consent (a fidelity downgrade, analytics leaving Cloud), per project.
+///
+/// The drain holds the shards of its batch's projects shared from its
+/// consent read through its inserts; such a write holds its project's shard
+/// exclusively from counting the project's queued rows to its commit. The
+/// write therefore waits for an offer already made under the consent it
+/// replaces, and an offer that starts later reads the consent it committed.
+/// A write for one project does not hold up offers for projects in other
+/// shards. One per instance, in memory: the drain and the settings writes run
+/// in the same process. No database lock or transaction is held across the
+/// network send.
+#[derive(Debug, Clone)]
+pub struct MetricConsentGate(Arc<[Arc<tokio::sync::RwLock<()>>]>);
+
+impl Default for MetricConsentGate {
+    fn default() -> Self {
+        Self(
+            (0..METRIC_CONSENT_GATE_SHARDS)
+                .map(|_| Arc::new(tokio::sync::RwLock::new(())))
+                .collect(),
+        )
+    }
+}
+
+/// The shares a metric offer holds, one per distinct shard of its projects.
+#[derive(Debug)]
+pub struct MetricOffer {
+    _shards: Vec<tokio::sync::OwnedRwLockReadGuard<()>>,
+}
+
+/// The exclusive hold a consent withdrawal keeps on its project's shard.
+#[derive(Debug)]
+pub struct ConsentWithdrawal {
+    _shard: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
+impl MetricConsentGate {
+    fn shard_of(&self, project_id: i32) -> &Arc<tokio::sync::RwLock<()>> {
+        let index = project_id.unsigned_abs() as usize % self.0.len();
+        &self.0[index]
+    }
+
+    /// Held by the drain while it reads its batch's projects' consent and
+    /// offers rows under it. Shards are taken in index order, so two offers
+    /// never wait on each other in a cycle; a withdrawal holds only one.
+    pub async fn offering(&self, project_ids: &[i32]) -> MetricOffer {
+        let mut indexes: Vec<usize> = project_ids
+            .iter()
+            .map(|project_id| project_id.unsigned_abs() as usize % self.0.len())
+            .collect();
+        indexes.sort_unstable();
+        indexes.dedup();
+        let mut shards = Vec::with_capacity(indexes.len());
+        for index in indexes {
+            shards.push(Arc::clone(&self.0[index]).read_owned().await);
+        }
+        MetricOffer { _shards: shards }
+    }
+
+    /// Held by a settings write for `project_id` from its queue count to its
+    /// commit.
+    pub async fn withdrawing(&self, project_id: i32) -> ConsentWithdrawal {
+        ConsentWithdrawal {
+            _shard: Arc::clone(self.shard_of(project_id)).write_owned().await,
+        }
+    }
+
+    /// Whether a withdrawal for `project_id` could start now.
+    #[cfg(test)]
+    fn withdrawal_could_start(&self, project_id: i32) -> bool {
+        self.shard_of(project_id).try_write().is_ok()
+    }
+}
+
+/// Where a metric batch's rows go: Temps Cloud's ClickHouse in production.
+#[async_trait::async_trait]
+trait MetricInsertSink: Send + Sync {
+    /// Get ready to insert into `target_table`. May talk to Cloud (the
+    /// ClickHouse client fetches the table's schema to validate the rows
+    /// against it) but sends no row.
+    async fn prepare(
+        &self,
+        target_table: &str,
+    ) -> Result<Box<dyn PreparedMetricInsert>, clickhouse::error::Error>;
+}
+
+/// An insert [`MetricInsertSink::prepare`] got ready; nothing is sent until
+/// [`PreparedMetricInsert::send`], and dropping it sends nothing.
+#[async_trait::async_trait]
+trait PreparedMetricInsert: Send {
+    async fn send(
+        self: Box<Self>,
+        rows: &[(i64, CloudMetricRow)],
+    ) -> Result<(), clickhouse::error::Error>;
+}
+
+struct ClickHouseMetricSink(clickhouse::Client);
+
+#[async_trait::async_trait]
+impl MetricInsertSink for ClickHouseMetricSink {
+    async fn prepare(
+        &self,
+        target_table: &str,
+    ) -> Result<Box<dyn PreparedMetricInsert>, clickhouse::error::Error> {
+        // With validation on (the default) this fetches the table's schema;
+        // the insert request itself only starts with the first row written.
+        let insert = self.0.insert::<CloudMetricRow>(target_table).await?;
+        Ok(Box::new(ClickHousePreparedInsert(insert)))
+    }
+}
+
+struct ClickHousePreparedInsert(clickhouse::insert::Insert<CloudMetricRow>);
+
+#[async_trait::async_trait]
+impl PreparedMetricInsert for ClickHousePreparedInsert {
+    async fn send(
+        self: Box<Self>,
+        rows: &[(i64, CloudMetricRow)],
+    ) -> Result<(), clickhouse::error::Error> {
+        let mut insert = self.0;
+        for (_, row) in rows {
+            insert.write(row).await?;
+        }
+        insert.end().await
+    }
+}
+
+/// Builds the sink a batch is sent through, from the link as it is now.
+type MetricSinkFactory = dyn Fn(
+        &temps_cloud_client::CloudLink,
+    ) -> Result<Box<dyn MetricInsertSink>, temps_cloud_client::CloudError>
+    + Sync;
+
+fn clickhouse_metric_sink(
+    link: &temps_cloud_client::CloudLink,
+) -> Result<Box<dyn MetricInsertSink>, temps_cloud_client::CloudError> {
+    let client = link.clickhouse_insert_client()?;
+    Ok(Box::new(ClickHouseMetricSink(client)))
+}
+
+/// What happened to one table's rows.
+enum TableInsert {
+    Sent,
+    /// Export was switched off, or the link moved on, while the insert was
+    /// being prepared: nothing was sent.
+    Refused,
+    Failed(clickhouse::error::Error),
+    TimedOut,
+}
+
+/// How long one table's insert into Cloud may take. The drain holds the
+/// [`MetricConsentGate`] across it, so an insert that stalls must not hold
+/// back a consent withdrawal indefinitely.
+const INSERT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long the drain waits for the batch's projects' current consent. The
+/// metric worker is the only drain of metric rows, so a stalled read must not
+/// hold every project's metrics back; it matches the bound the span outbox
+/// and the mirror put on the same read.
+const CONSENT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Claim up to `batch_size` pending metric rows, group them by
 /// `target_table`, and insert each group into Cloud via
@@ -612,48 +800,31 @@ pub struct MetricDrainOutcome {
 /// lowered, or it was deleted) is dead-lettered, never sent. A downgrade is
 /// refused while rows are queued, but an ingest that resolved the project's
 /// policy before the downgrade can still enqueue after its check.
-/// Orders the metric drain's offers against settings writes that withdraw
-/// consent (a fidelity downgrade, analytics leaving Cloud).
-///
-/// The drain holds it shared from its consent read through its inserts; such
-/// a write holds it exclusively from counting the project's queued rows to
-/// its commit. The write therefore waits for an offer already made under the
-/// consent it replaces, and an offer that starts later reads the consent it
-/// committed. One per instance, in memory: the drain and the settings writes
-/// run in the same process. No database lock or transaction is held across
-/// the network send.
-#[derive(Debug, Clone, Default)]
-pub struct MetricConsentGate(Arc<tokio::sync::RwLock<()>>);
-
-impl MetricConsentGate {
-    /// Held by the drain while it reads consent and offers rows under it.
-    pub async fn offering(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
-        self.0.read().await
-    }
-
-    /// Held by a settings write from its queue count to its commit.
-    pub async fn withdrawing(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
-        self.0.write().await
-    }
-}
-
-/// How long one table's insert into Cloud may take. The drain holds the
-/// [`MetricConsentGate`] across it, so an insert that stalls must not hold
-/// back a consent withdrawal indefinitely.
-const INSERT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// How long the drain waits for the batch's projects' current consent. The
-/// metric worker is the only drain of metric rows, so a stalled read must not
-/// hold every project's metrics back; it matches the bound the span outbox
-/// and the mirror put on the same read.
-const CONSENT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
 pub async fn drain_metric_outbox_batch(
     link: &temps_cloud_client::CloudLink,
     outbox: &temps_cloud_client::TelemetryOutbox,
     consent: &dyn temps_cloud_client::ConsentReprojector,
     gate: &MetricConsentGate,
     batch_size: u32,
+) -> Result<MetricDrainOutcome, MetricDrainError> {
+    drain_metric_outbox_batch_through(
+        link,
+        outbox,
+        consent,
+        gate,
+        batch_size,
+        &clickhouse_metric_sink,
+    )
+    .await
+}
+
+async fn drain_metric_outbox_batch_through(
+    link: &temps_cloud_client::CloudLink,
+    outbox: &temps_cloud_client::TelemetryOutbox,
+    consent: &dyn temps_cloud_client::ConsentReprojector,
+    gate: &MetricConsentGate,
+    batch_size: u32,
+    sink: &MetricSinkFactory,
 ) -> Result<MetricDrainOutcome, MetricDrainError> {
     let claimed = outbox
         .claim(batch_size)
@@ -720,7 +891,7 @@ pub async fn drain_metric_outbox_batch(
     // their own.
     let generation = link.mirror_generation();
     let prepared = (|| {
-        let client = link.clickhouse_insert_client()?;
+        let client = sink(link)?;
         let mut expected_refs: std::collections::HashMap<i32, String> =
             std::collections::HashMap::new();
         for project_id in project_of.values() {
@@ -799,7 +970,6 @@ pub async fn drain_metric_outbox_batch(
     // Held from the consent read until the batch is settled: a settings write
     // that withdraws consent waits for this offer, and a later one cannot
     // commit between the read and the inserts.
-    let _offering = gate.offering().await;
     let mut batch_projects: Vec<i32> = by_table
         .values()
         .flatten()
@@ -807,6 +977,19 @@ pub async fn drain_metric_outbox_batch(
         .collect();
     batch_projects.sort_unstable();
     batch_projects.dedup();
+    // Only this batch's projects: a withdrawal committing for another
+    // project does not hold the batch up.
+    let _offering =
+        match tokio::time::timeout(METRIC_OFFER_WAIT, gate.offering(&batch_projects)).await {
+            Ok(offer) => offer,
+            Err(_elapsed) => {
+                give_back_claim(outbox, &claimed_ids).await;
+                return Err(MetricDrainError::ConsentGateBusy {
+                    project_ids: batch_projects,
+                    after_secs: METRIC_OFFER_WAIT.as_secs(),
+                });
+            }
+        };
     if !batch_projects.is_empty() {
         let read = tokio::time::timeout(
             CONSENT_READ_TIMEOUT,
@@ -880,26 +1063,54 @@ pub async fn drain_metric_outbox_batch(
             break;
         }
         let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
-        let inserted =
-            match tokio::time::timeout(INSERT_TIMEOUT, insert_batch(&client, target_table, rows))
-                .await
-            {
-                Ok(inserted) => inserted,
-                Err(_elapsed) => {
-                    let error = MetricDrainError::InsertTimedOut {
-                        target_table: target_table.clone(),
-                        row_count: rows.len(),
-                        after_secs: INSERT_TIMEOUT.as_secs(),
-                    };
-                    let _ = outbox
-                        .record_attempt_failure(&ids, &error.to_string())
-                        .await;
-                    return Err(error);
-                }
+        let outcome = tokio::time::timeout(INSERT_TIMEOUT, async {
+            let prepared = match client.prepare(target_table).await {
+                Ok(prepared) => prepared,
+                Err(source) => return TableInsert::Failed(source),
             };
-        match inserted {
-            Ok(()) => delivered_ids.extend(ids),
-            Err(source) => {
+            // Preparing is a round trip to Cloud (the schema fetch). Export
+            // switched off while it was in flight stops the batch here,
+            // before the first row starts the insert request.
+            if !export_open() {
+                return TableInsert::Refused;
+            }
+            match prepared.send(rows).await {
+                Ok(()) => TableInsert::Sent,
+                Err(source) => TableInsert::Failed(source),
+            }
+        })
+        .await
+        .unwrap_or(TableInsert::TimedOut);
+        match outcome {
+            TableInsert::Sent => delivered_ids.extend(ids),
+            TableInsert::Refused => {
+                held_back = tables[index..]
+                    .iter()
+                    .flat_map(|(_, rows)| rows.iter().map(|(id, _)| *id))
+                    .collect();
+                break;
+            }
+            TableInsert::TimedOut => {
+                let reason = format!(
+                    "Temps Cloud did not answer an insert into {target_table} ({} row(s)) \
+                     within {} s",
+                    rows.len(),
+                    INSERT_TIMEOUT.as_secs()
+                );
+                // A failure to record it leaves the rows pending with the
+                // attempt spent, so none of them became a dead letter.
+                let dead_lettered = outbox
+                    .record_attempt_failure(&ids, &reason)
+                    .await
+                    .unwrap_or(0);
+                return Err(MetricDrainError::InsertTimedOut {
+                    target_table: target_table.clone(),
+                    row_count: rows.len(),
+                    after_secs: INSERT_TIMEOUT.as_secs(),
+                    dead_lettered,
+                });
+            }
+            TableInsert::Failed(source) => {
                 // Left `pending` (not dead-lettered): a rejected insert may be
                 // transient (Cloud restart, network blip), so this batch stays
                 // eligible for `claim()` again once `attempts` allows it,
@@ -1004,6 +1215,9 @@ pub async fn run_metric_outbox_worker(
                 if outcome.delivered_ids.is_empty() && outcome.dead_lettered_ids.is_empty() =>
             {
                 backoff = BASE_BACKOFF;
+                // Idle, as the span worker does its upkeep: cheap statements
+                // against a small table, only when there is nothing to send.
+                sweep_metric_outbox(&outbox).await;
                 tokio::select! {
                     _ = tokio::time::sleep(IDLE_POLL_INTERVAL) => {}
                     _ = cancel_rx.changed() => {}
@@ -1031,21 +1245,85 @@ pub async fn run_metric_outbox_worker(
     }
 }
 
-async fn insert_batch(
-    client: &clickhouse::Client,
-    target_table: &str,
-    rows: &[(i64, CloudMetricRow)],
-) -> Result<(), clickhouse::error::Error> {
-    let mut insert = client.insert::<CloudMetricRow>(target_table).await?;
-    for (_, row) in rows {
-        insert.write(row).await?;
+/// Upkeep of the metric rows in the outbox, the counterpart of the span
+/// worker's idle sweep: delete settled rows past their retention, drop the
+/// content of dead letters past theirs (keeping the failure record), remove
+/// rows whose project is gone, and re-read the queue size. Failures are
+/// logged; the next idle cycle tries again.
+async fn sweep_metric_outbox(outbox: &temps_cloud_client::TelemetryOutbox) {
+    if let Err(error) = outbox.sweep_settled().await {
+        tracing::warn!(%error, "Temps Cloud metric outbox sweep failed");
     }
-    insert.end().await
+    match outbox.redact_expired_dead_letters().await {
+        Ok(0) => {}
+        Ok(rows) => tracing::info!(
+            rows,
+            "Removed the content of dead-lettered Temps Cloud metric rows past their \
+             retention; the failure record itself is kept"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            "Could not redact expired Temps Cloud metric dead letters"
+        ),
+    }
+    match outbox.purge_orphaned().await {
+        Ok(0) => {}
+        Ok(rows) => tracing::info!(
+            rows,
+            "Removed queued Temps Cloud metric rows whose project no longer exists"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            "Could not purge orphaned Temps Cloud metric outbox rows"
+        ),
+    }
+    if let Err(error) = outbox.resync().await {
+        tracing::warn!(%error, "Temps Cloud metric outbox resync failed");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The idle sweep reaches the metric rows: settled rows are deleted,
+    /// expired dead letters lose their content, orphans are purged.
+    #[tokio::test]
+    async fn the_idle_sweep_redacts_expired_metric_dead_letters() {
+        let done = || sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 0,
+        };
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_exec_results(vec![done(), done(), done()])
+                .into_connection(),
+        );
+        let outbox = temps_cloud_client::TelemetryOutbox::new(
+            db.clone(),
+            temps_entities::cloud_telemetry_outbox::CloudTelemetryOutboxEntityType::Metric,
+            1_000_000,
+        );
+
+        sweep_metric_outbox(&outbox).await;
+
+        drop(outbox);
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .expect("the only handle")
+                .into_transaction_log()
+        );
+        assert!(
+            log.contains("SET payload_row = NULL, payload_bytes = 0"),
+            "expired dead letters are redacted: {log}"
+        );
+        assert!(
+            log.contains("DELETE FROM cloud_telemetry_outbox"),
+            "settled and orphaned rows are removed: {log}"
+        );
+        assert!(log.contains("metric"), "{log}");
+    }
 
     /// `refuse_unsupported` needs no live link — construct an unenrolled one
     /// so the pure validation logic is testable without a Cloud tenant.
@@ -1313,7 +1591,9 @@ mod tests {
         ) -> Result<temps_cloud_client::AttributeConsent, temps_cloud_client::ConsentLookupError>
         {
             self.withdrawal_could_commit.store(
-                self.gate.0.try_write().is_ok(),
+                project_ids
+                    .iter()
+                    .any(|project_id| self.gate.withdrawal_could_start(*project_id)),
                 std::sync::atomic::Ordering::SeqCst,
             );
             QueryableConsent.current_consent(project_ids).await
@@ -1358,9 +1638,239 @@ mod tests {
             "a withdrawal could have committed during the consent read"
         );
         assert!(
-            gate.0.try_write().is_ok(),
+            gate.withdrawal_could_start(9),
             "the drain lets go of the gate once the batch is settled"
         );
+    }
+
+    /// A sink that records the rows that reached it. It can switch export
+    /// off while the insert is being prepared (the schema fetch), or never
+    /// answer the send.
+    #[derive(Clone, Default)]
+    struct RecordingSink {
+        switch_export_off_while_preparing: Option<Arc<temps_cloud_client::CloudLink>>,
+        stall_send: bool,
+        sent_rows: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct RecordingInsert {
+        stall_send: bool,
+        sent_rows: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl MetricInsertSink for RecordingSink {
+        async fn prepare(
+            &self,
+            _target_table: &str,
+        ) -> Result<Box<dyn PreparedMetricInsert>, clickhouse::error::Error> {
+            if let Some(link) = self.switch_export_off_while_preparing.as_ref() {
+                link.set_feature_switches(temps_cloud_client::CloudFeatureSwitches::default())
+                    .expect("switch telemetry export off");
+            }
+            Ok(Box::new(RecordingInsert {
+                stall_send: self.stall_send,
+                sent_rows: Arc::clone(&self.sent_rows),
+            }))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PreparedMetricInsert for RecordingInsert {
+        async fn send(
+            self: Box<Self>,
+            rows: &[(i64, CloudMetricRow)],
+        ) -> Result<(), clickhouse::error::Error> {
+            if self.stall_send {
+                std::future::pending::<()>().await;
+            }
+            self.sent_rows
+                .fetch_add(rows.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    async fn drain_through(
+        link: &temps_cloud_client::CloudLink,
+        outbox: &temps_cloud_client::TelemetryOutbox,
+        gate: &MetricConsentGate,
+        sink: &RecordingSink,
+    ) -> Result<MetricDrainOutcome, MetricDrainError> {
+        let sink = sink.clone();
+        let factory = move |_: &temps_cloud_client::CloudLink| -> Result<
+            Box<dyn MetricInsertSink>,
+            temps_cloud_client::CloudError,
+        > { Ok(Box::new(sink.clone())) };
+        drain_metric_outbox_batch_through(link, outbox, &QueryableConsent, gate, 10, &factory).await
+    }
+
+    /// A claim of one row that is then delivered: the claim, then the settle.
+    fn claim_then_deliver(
+        link: &temps_cloud_client::CloudLink,
+        id: i64,
+    ) -> Arc<sea_orm::DatabaseConnection> {
+        Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![current_row_claim(link, id)]])
+                .append_query_results(vec![vec![settled_row()]])
+                .into_connection(),
+        )
+    }
+
+    /// The ClickHouse client fetches the table's schema before the first row
+    /// is written. Export switched off during that round trip must stop the
+    /// batch before any row is sent, with the attempt given back.
+    #[tokio::test]
+    async fn export_switched_off_while_the_insert_is_prepared_sends_no_row() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = Arc::new(linked_metric_link(&directory));
+        let db = claim_then_give_back(&link, 11);
+        let outbox = temps_cloud_client::TelemetryOutbox::new(
+            db.clone(),
+            temps_entities::cloud_telemetry_outbox::CloudTelemetryOutboxEntityType::Metric,
+            1_000_000,
+        );
+        let sink = RecordingSink {
+            switch_export_off_while_preparing: Some(Arc::clone(&link)),
+            ..Default::default()
+        };
+
+        let error = drain_through(&link, &outbox, &MetricConsentGate::default(), &sink)
+            .await
+            .expect_err("a batch whose export was switched off is not sent");
+
+        assert!(
+            matches!(
+                error,
+                MetricDrainError::ExportStopped {
+                    delivered: 0,
+                    held_back: 1
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            sink.sent_rows.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no row reached Cloud"
+        );
+        drop(outbox);
+        assert_claimed_then_given_back(db);
+    }
+
+    #[tokio::test]
+    async fn a_prepared_insert_is_sent_while_export_stays_on() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = linked_metric_link(&directory);
+        let outbox = temps_cloud_client::TelemetryOutbox::new(
+            claim_then_deliver(&link, 12),
+            temps_entities::cloud_telemetry_outbox::CloudTelemetryOutboxEntityType::Metric,
+            1_000_000,
+        );
+        let sink = RecordingSink::default();
+
+        let outcome = drain_through(&link, &outbox, &MetricConsentGate::default(), &sink)
+            .await
+            .expect("the batch is delivered");
+
+        assert_eq!(outcome.delivered_ids, vec![12]);
+        assert_eq!(sink.sent_rows.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A timed-out insert on the rows' last attempt turns them into dead
+    /// letters; the error says so instead of promising a retry.
+    #[tokio::test(start_paused = true)]
+    async fn an_insert_that_times_out_on_its_last_attempt_reports_its_dead_letters() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = linked_metric_link(&directory);
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![current_row_claim(&link, 13)]])
+                .append_exec_results(vec![sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .append_query_results(vec![vec![settled_row()]])
+                .into_connection(),
+        );
+        let outbox = temps_cloud_client::TelemetryOutbox::new(
+            db,
+            temps_entities::cloud_telemetry_outbox::CloudTelemetryOutboxEntityType::Metric,
+            1_000_000,
+        );
+        let sink = RecordingSink {
+            stall_send: true,
+            ..Default::default()
+        };
+
+        let error = drain_through(&link, &outbox, &MetricConsentGate::default(), &sink)
+            .await
+            .expect_err("an unanswered insert times out");
+
+        assert!(
+            matches!(
+                error,
+                MetricDrainError::InsertTimedOut {
+                    row_count: 1,
+                    dead_lettered: 1,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("1 of them used their last attempt"),
+            "{message}"
+        );
+        assert!(!message.contains("are retried"), "{message}");
+    }
+
+    /// A consent withdrawal in progress for one project does not hold up
+    /// delivery of another project's metrics.
+    #[tokio::test]
+    async fn a_withdrawal_for_another_project_does_not_hold_up_a_batch() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = linked_metric_link(&directory);
+        let outbox = temps_cloud_client::TelemetryOutbox::new(
+            claim_then_deliver(&link, 14),
+            temps_entities::cloud_telemetry_outbox::CloudTelemetryOutboxEntityType::Metric,
+            1_000_000,
+        );
+        let gate = MetricConsentGate::default();
+        // The batch's row belongs to project 9; project 10 is in another shard.
+        let _withdrawal = gate.withdrawing(10).await;
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            drain_through(&link, &outbox, &gate, &RecordingSink::default()),
+        )
+        .await
+        .expect("the batch is not held up by another project's withdrawal")
+        .expect("the batch is delivered");
+
+        assert_eq!(outcome.delivered_ids, vec![14]);
+    }
+
+    #[tokio::test]
+    async fn an_offer_waits_only_for_a_withdrawal_on_one_of_its_projects() {
+        let gate = MetricConsentGate::default();
+        let withdrawal = gate.withdrawing(1).await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), gate.offering(&[2, 3]))
+            .await
+            .expect("other projects are not held up");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), gate.offering(&[2, 1]))
+                .await
+                .is_err(),
+            "an offer that includes the withdrawing project waits for it"
+        );
+
+        drop(withdrawal);
+        tokio::time::timeout(std::time::Duration::from_secs(1), gate.offering(&[2, 1]))
+            .await
+            .expect("the offer goes ahead once the withdrawal committed");
     }
 
     /// The insert client was built, and the generation checked, before the

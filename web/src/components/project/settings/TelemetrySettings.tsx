@@ -45,6 +45,7 @@ import {
   CardTitle,
 } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import {
   CLOUD_AI_METADATA_KEYS,
   cloudAiMetadataMissing,
@@ -68,6 +69,10 @@ import { useEffect, useState } from 'react'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
 import { PageHeader } from '@temps-sdk/ds'
+import {
+  discardQueuedMetricsDescription,
+  queuedMetricsToConfirm,
+} from './telemetry-discard'
 
 /** Poll while spans are failing or queued, so the alert tracks reality. */
 const DELIVERY_POLL_ACTIVE_MS = 15_000
@@ -76,6 +81,16 @@ const DELIVERY_POLL_IDLE_MS = 60_000
 
 interface TelemetrySettingsProps {
   project: ProjectResponse
+}
+
+interface SaveVariables {
+  nextWriteMode: CloudTelemetryWriteMode
+  nextFidelity: CloudTelemetryFidelity
+  metadataChange: boolean | null
+  writeModeChanged: boolean
+  fidelityChanged: boolean
+  /** The operator confirmed discarding queued analytics that cannot drain. */
+  discardQueuedMetrics?: boolean
 }
 
 const WRITE_MODE_COPY: Record<
@@ -278,6 +293,13 @@ export function TelemetrySettings({ project }: TelemetrySettingsProps) {
     )
   }, [savedWriteMode, savedFidelity, savedAllowlist])
 
+  // A downgrade the server refused until the operator confirms discarding
+  // the queued analytics it would strand, with the request to resend.
+  const [pendingDiscard, setPendingDiscard] = useState<{
+    variables: SaveVariables
+    count: number
+  } | null>(null)
+
   const save = useMutation({
     mutationFn: async ({
       nextWriteMode,
@@ -285,13 +307,8 @@ export function TelemetrySettings({ project }: TelemetrySettingsProps) {
       metadataChange,
       writeModeChanged,
       fidelityChanged,
-    }: {
-      nextWriteMode: CloudTelemetryWriteMode
-      nextFidelity: CloudTelemetryFidelity
-      metadataChange: boolean | null
-      writeModeChanged: boolean
-      fidelityChanged: boolean
-    }) => {
+      discardQueuedMetrics,
+    }: SaveVariables) => {
       // The allowlist is a replacement field. Read it from the server at save
       // time so another operator's additions and removals survive this edit.
       const latest =
@@ -308,6 +325,7 @@ export function TelemetrySettings({ project }: TelemetrySettingsProps) {
         body: {
           ...(writeModeChanged ? { write_mode: nextWriteMode } : {}),
           ...(fidelityChanged ? { fidelity: nextFidelity } : {}),
+          ...(discardQueuedMetrics ? { discard_queued_metrics: true } : {}),
           ...(latest && metadataChange !== null
             ? {
                 attribute_allowlist: withCloudAiMetadata(
@@ -334,8 +352,21 @@ export function TelemetrySettings({ project }: TelemetrySettingsProps) {
           ? 'This service’s spans now go to Temps Cloud. They are no longer stored on this instance.'
           : 'This service’s spans are stored on this instance.'
       )
+      const discarded = updated.discarded_queued_metrics ?? 0
+      if (discarded > 0) {
+        toast.info(
+          `Discarded ${discarded} queued analytics ${discarded === 1 ? 'point' : 'points'}; they will not be delivered.`
+        )
+      }
     },
-    onError: (mutationError) => {
+    onError: (mutationError, variables) => {
+      // Not a failure: the server needs the operator to confirm that the
+      // queued analytics are discarded before it lowers the fidelity.
+      const toConfirm = queuedMetricsToConfirm(mutationError)
+      if (toConfirm !== null && !variables.discardQueuedMetrics) {
+        setPendingDiscard({ variables, count: toConfirm })
+        return
+      }
       // The refusal names the one missing prerequisite. Surfacing a generic
       // failure here would leave the operator guessing between four unrelated
       // fixes.
@@ -407,6 +438,25 @@ export function TelemetrySettings({ project }: TelemetrySettingsProps) {
 
   return (
     <div className="w-full space-y-6">
+      <ConfirmDialog
+        open={pendingDiscard !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingDiscard(null)
+        }}
+        title="Discard queued analytics?"
+        description={discardQueuedMetricsDescription(
+          pendingDiscard?.count ?? 0
+        )}
+        confirmLabel="Discard and save"
+        onConfirm={() => {
+          if (!pendingDiscard) return
+          save.mutate({
+            ...pendingDiscard.variables,
+            discardQueuedMetrics: true,
+          })
+          setPendingDiscard(null)
+        }}
+      />
       <PageHeader
         title="Telemetry storage"
         description={`Where ${project.name}’s spans are stored, and how much of each span may leave this instance.`}
