@@ -62858,6 +62858,15 @@ export type DisconnectCloudData = {
     url: '/cloud';
 };
 
+export type DisconnectCloudErrors = {
+    /**
+     * Not linked, or a service's continuous archive still writes to the managed backup destination: repoint it (`archive_pinned_service_ids`), then retry
+     */
+    409: ProblemDetails;
+};
+
+export type DisconnectCloudError = DisconnectCloudErrors[keyof DisconnectCloudErrors];
+
 export type DisconnectCloudResponses = {
     200: CloudStatus;
 };
@@ -81778,7 +81787,7 @@ export type UpdateProjectCloudTelemetryErrors = {
      */
     500: ProblemDetails;
     /**
-     * The consent change waited too long for a metric delivery in flight; nothing changed, retry
+     * The consent change waited too long for a metric delivery in flight or for another write to the project; nothing changed, retry
      */
     503: ProblemDetails;
 };

@@ -129978,6 +129978,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Not linked, or a service's continuous archive still writes to the managed backup destination: repoint it (`archive_pinned_service_ids`), then retry"
           }
         },
         "security": [
@@ -159585,7 +159595,7 @@
                 }
               }
             },
-            "description": "The consent change waited too long for a metric delivery in flight; nothing changed, retry"
+            "description": "The consent change waited too long for a metric delivery in flight or for another write to the project; nothing changed, retry"
           }
         },
         "security": [
