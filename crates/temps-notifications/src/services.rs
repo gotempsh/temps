@@ -26,7 +26,7 @@ use temps_cloud::CloudService;
 use temps_cloud_protocol::{ManagedNotificationRequest, ManagedNotificationSeverity};
 use temps_core::notifications::{
     EmailMessage, NotificationData, NotificationError as CoreNotificationError,
-    NotificationService as CoreNotificationService,
+    NotificationService as CoreNotificationService, TrackedDelivery,
 };
 use temps_core::url_validation::{resolve_and_validate_domain, validate_external_url};
 use temps_entities::types::RoleType;
@@ -2643,7 +2643,7 @@ impl NotificationService {
         let batch_key = Self::get_batch_key(&notification);
         Ok(
             match self.deliver_with_batch_key(notification, batch_key).await? {
-                Delivery::Batched => NotificationOutcome::Throttled,
+                Delivery::Batched { .. } => NotificationOutcome::Throttled,
                 Delivery::Sent { accepted, .. } if accepted.is_empty() => {
                     NotificationOutcome::Undelivered
                 }
@@ -2751,17 +2751,19 @@ impl NotificationService {
         notification: Notification,
         batch_key_str: String,
     ) -> Result<Delivery> {
-        self.deliver_routed(notification, batch_key_str, Target::Own)
+        self.deliver_routed(notification, batch_key_str, Target::Own, false)
             .await
     }
 
     /// [`Self::deliver_with_batch_key`], delivered once to each destination
-    /// of `target`.
+    /// of `target`. `counted`: a throttled attempt already counted this
+    /// occurrence, so this one does not count it again.
     async fn deliver_routed(
         &self,
         notification: Notification,
         batch_key_str: String,
         target: Target<'_>,
+        counted: bool,
     ) -> Result<Delivery> {
         let now = Utc::now();
 
@@ -2781,6 +2783,10 @@ impl NotificationService {
             // skip the gate entirely. Critical alarms intentionally still respect the
             // backoff — bypassing them is what produced 100 emails/day.
             if !notification.bypass_throttling && now < existing.next_allowed_at {
+                let until = existing.next_allowed_at;
+                if counted {
+                    return Ok(Delivery::Batched { until });
+                }
                 // Update occurrence count and return
                 let mut existing_update: notifications::ActiveModel = existing.clone().into();
                 existing_update.occurrence_count = Set(existing.occurrence_count + 1);
@@ -2795,11 +2801,18 @@ impl NotificationService {
                     existing.occurrence_count + 1,
                     existing.next_allowed_at,
                 );
-                return Ok(Delivery::Batched);
+                return Ok(Delivery::Batched { until });
             }
         }
 
-        // If we reach here, we should send the notification.
+        // If we reach here, we should send the notification. Resolve who gets
+        // it before recording it: when that fails nothing was sent, and a
+        // record would hold back the retry.
+        let providers = self
+            .destinations(&notification, target)
+            .await
+            .map_err(|source| NotificationError::ProviderResolution { source })?;
+
         // Pass the previous record's occurrence_count so the gap doubles per
         // ongoing-incident attempt instead of staying at the base delay forever.
         let previous_attempts = existing.as_ref().map(|e| e.occurrence_count).unwrap_or(0);
@@ -2842,7 +2855,7 @@ impl NotificationService {
 
         // Get the occurrence count for the message modification
         let occurrence_count_val = if let Some(existing) = existing {
-            existing.occurrence_count + 1
+            existing.occurrence_count + i32::from(!counted)
         } else {
             1
         };
@@ -2864,11 +2877,7 @@ impl NotificationService {
             }
         }
 
-        // Resolve routes and deliver once to each matching provider.
-        let providers = self
-            .destinations(&notification, target)
-            .await
-            .map_err(|source| NotificationError::ProviderResolution { source })?;
+        // Deliver once to each matching provider.
         let mut accepted = Vec::new();
         for (destination, provider) in &providers {
             match provider.send(&notification).await {
@@ -3934,7 +3943,7 @@ impl CoreNotificationService for NotificationService {
                 Target::Severities(routed_at.as_slice()),
             )
         };
-        self.deliver_routed(notification, batch_key, target)
+        self.deliver_routed(notification, batch_key, target, false)
             .await
             .map(|_| ())
             .map_err(|e| CoreNotificationError::SendError(e.to_string()))
@@ -3943,17 +3952,31 @@ impl CoreNotificationService for NotificationService {
     async fn send_notification_tracked(
         &self,
         notification_data: NotificationData,
-    ) -> Result<Vec<String>, CoreNotificationError> {
+        counted: bool,
+    ) -> Result<TrackedDelivery, CoreNotificationError> {
         let notification = notification_from_core(notification_data);
         let batch_key = Self::get_batch_key(&notification);
-        match self
-            .deliver_with_batch_key(notification, batch_key)
+        let (row, accepted) = match self
+            .deliver_routed(notification, batch_key, Target::Own, counted)
             .await
             .map_err(|e| CoreNotificationError::SendError(e.to_string()))?
         {
-            Delivery::Batched => Ok(Vec::new()),
-            Delivery::Sent { accepted, .. } => Ok(accepted),
+            Delivery::Batched { until } => return Ok(TrackedDelivery::Throttled { until }),
+            Delivery::Sent { row, accepted } => (row, accepted),
+        };
+        if !accepted.is_empty() {
+            return Ok(TrackedDelivery::Accepted(accepted));
         }
+        // Nobody got it and the caller sends it again: its own record must
+        // not hold that back, nor add one row per attempt. The previous
+        // record, if any, governs the backoff again.
+        if let Err(error) = notifications::Entity::delete_by_id(row.id)
+            .exec(self.db.as_ref())
+            .await
+        {
+            warn!(notification_row = row.id, %error, "Failed to drop the record of an undelivered notification; its retry waits for the backoff");
+        }
+        Ok(TrackedDelivery::Undelivered)
     }
 
     async fn send_notification_to(
@@ -3967,6 +3990,7 @@ impl CoreNotificationService for NotificationService {
             notification,
             batch_key.to_string(),
             Target::Only(destinations),
+            false,
         )
         .await
         .map(|_| ())
@@ -4042,8 +4066,9 @@ pub enum NotificationOutcome {
 }
 
 enum Delivery {
-    /// Throttled: counted on the previous row, not sent.
-    Batched,
+    /// Throttled: counted on the previous row, not sent. That row allows
+    /// the next one at `until`.
+    Batched { until: DateTime<Utc> },
     /// Recorded as `row`; the `accepted` destinations took it.
     Sent {
         row: Box<notifications::Model>,
@@ -4684,11 +4709,11 @@ mod tests {
             MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
                 // The previous open reached nobody: not an open episode.
                 .append_query_results([vec![episode_row(undelivered)]])
-                // send: the throttle lookup, then the inserted row.
+                // send: the throttle lookup, no route enabled (so no
+                // destination), then the inserted row.
                 .append_query_results([vec![episode_row(undelivered)]])
-                .append_query_results([vec![episode_row("{}")]])
-                // No route is enabled: no destination.
                 .append_query_results([Vec::<temps_entities::notification_routes::Model>::new()])
+                .append_query_results([vec![episode_row("{}")]])
                 // The row is marked undelivered again.
                 .append_query_results([vec![episode_row(undelivered)]])
                 .into_connection(),
@@ -4704,7 +4729,7 @@ mod tests {
             .expect("service released the mock database")
             .into_transaction_log();
         assert_eq!(log.len(), 5, "{log:?}");
-        assert!(log[2].statements()[0].sql.starts_with("INSERT"));
+        assert!(log[3].statements()[0].sql.starts_with("INSERT"));
         let update = &log[4].statements()[0];
         assert!(update.sql.starts_with("UPDATE"));
         assert!(
@@ -4735,8 +4760,8 @@ mod tests {
         let db = Arc::new(
             MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
                 .append_query_results([Vec::<notifications::Model>::new()])
-                .append_query_results([[episode_row("{}")]])
                 .append_query_results([Vec::<notification_providers::Model>::new()])
+                .append_query_results([[episode_row("{}")]])
                 .into_connection(),
         );
         let cloud = Arc::new(MockManagedNotificationSender::new(true, true));
@@ -4798,36 +4823,139 @@ mod tests {
         );
     }
 
-    /// A tracked send names the destinations that accepted it, and none
-    /// when every one refused it.
+    /// One tracked send against `db`, with Temps Cloud as the only destination.
+    async fn tracked(
+        db: MockDatabase,
+        cloud: Arc<MockManagedNotificationSender>,
+        counted: bool,
+    ) -> (
+        Result<TrackedDelivery, CoreNotificationError>,
+        Vec<(String, String)>,
+    ) {
+        let db = Arc::new(
+            db.append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection(),
+        );
+        let service = service_with_managed_sender(
+            db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "tracked-send-test",
+            )),
+            cloud,
+        );
+        let sent = CoreNotificationService::send_notification_tracked(
+            &service,
+            core_data("page"),
+            counted,
+        )
+        .await;
+        drop(service);
+        let statements = Arc::try_unwrap(db)
+            .expect("the service released its handle")
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| {
+                transaction
+                    .statements()
+                    .iter()
+                    .map(|statement| (statement.sql.clone(), format!("{:?}", statement.values)))
+            })
+            .collect();
+        (sent, statements)
+    }
+
+    /// A tracked send names the destinations that accepted it. One nobody
+    /// accepted drops its own record, and no other, so that it holds back
+    /// nothing: the caller sends it again.
     #[tokio::test]
     async fn a_tracked_send_names_the_destinations_that_accepted_it() {
-        async fn track(cloud: MockManagedNotificationSender) -> Vec<String> {
-            let db = Arc::new(
-                MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-                    .append_query_results([Vec::<notifications::Model>::new()])
-                    .append_query_results([[episode_row("{}")]])
-                    .append_query_results([Vec::<notification_routes::Model>::new()])
-                    .into_connection(),
-            );
-            let service = service_with_managed_sender(
-                db,
-                Arc::new(temps_core::EncryptionService::new_from_password(
-                    "tracked-send-test",
-                )),
-                Arc::new(cloud),
-            );
-            CoreNotificationService::send_notification_tracked(&service, core_data("page"))
-                .await
-                .expect("send")
-        }
+        let db = || {
+            MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([Vec::<notifications::Model>::new()])
+                .append_query_results([Vec::<notification_routes::Model>::new()])
+                .append_query_results([[episode_row("{}")]])
+        };
+        let deleted = |statements: &[(String, String)]| {
+            statements
+                .iter()
+                .find(|(sql, _)| sql.starts_with("DELETE"))
+                .cloned()
+        };
+        let working = Arc::new(MockManagedNotificationSender::new(true, true));
+        let (sent, statements) = tracked(db(), working, false).await;
         assert_eq!(
-            track(MockManagedNotificationSender::new(true, true)).await,
-            vec!["cloud".to_string()]
+            sent.unwrap(),
+            TrackedDelivery::Accepted(vec!["cloud".to_string()])
         );
-        assert!(track(MockManagedNotificationSender::failing())
-            .await
-            .is_empty());
+        assert_eq!(deleted(&statements), None);
+
+        let failing = Arc::new(MockManagedNotificationSender::failing());
+        let (sent, statements) = tracked(db(), failing, false).await;
+        assert_eq!(sent.unwrap(), TrackedDelivery::Undelivered);
+        let (sql, values) = deleted(&statements).expect("its record is dropped");
+        assert!(sql.contains(r#""notifications"."id" = $1"#), "{sql}");
+        assert!(values.contains("Int(Some(7))"), "{values}");
+    }
+
+    /// When who to send to cannot be read, nothing was sent, so nothing is
+    /// recorded that would throttle the retry.
+    #[tokio::test]
+    async fn a_failed_route_lookup_records_no_notification() {
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([Vec::<notifications::Model>::new()])
+            .append_query_errors([sea_orm::DbErr::Custom("pool timed out".into())]);
+        let cloud = Arc::new(MockManagedNotificationSender::new(true, true));
+        let (sent, statements) = tracked(db, cloud.clone(), false).await;
+        assert!(sent.is_err(), "{sent:?}");
+        assert!(cloud.requests.lock().unwrap().is_empty());
+        assert!(
+            !statements.iter().any(|(sql, _)| sql.starts_with("INSERT")),
+            "{statements:?}"
+        );
+    }
+
+    /// A throttled page says when the backoff ends and is counted once: its
+    /// retries neither count it again while they are held back, nor add it
+    /// to the count the delivered page reports.
+    #[tokio::test]
+    async fn a_throttled_page_is_counted_once_however_often_it_is_retried() {
+        let until = Utc::now() + Duration::minutes(10);
+        let previous = |next_allowed_at, occurrence_count| notifications::Model {
+            next_allowed_at,
+            occurrence_count,
+            ..episode_row("{}")
+        };
+        let cloud = Arc::new(MockManagedNotificationSender::new(true, true));
+        for (counted, writes) in [(false, 1), (true, 0)] {
+            let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([[previous(until, 1)]])
+                .append_query_results([[previous(until, 2)]]);
+            let (sent, statements) = tracked(db, cloud.clone(), counted).await;
+            assert_eq!(sent.unwrap(), TrackedDelivery::Throttled { until });
+            let updates = statements
+                .iter()
+                .filter(|(sql, _)| sql.starts_with("UPDATE"))
+                .count();
+            assert_eq!(updates, writes, "counted={counted}: {statements:?}");
+        }
+        assert!(cloud.requests.lock().unwrap().is_empty());
+
+        // The page sent before, and this one, throttled then and sent now.
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([[previous(Utc::now() - Duration::minutes(1), 2)]])
+            .append_query_results([Vec::<notification_routes::Model>::new()])
+            .append_query_results([[episode_row("{}")]]);
+        let (sent, _) = tracked(db, cloud.clone(), true).await;
+        assert!(matches!(sent.unwrap(), TrackedDelivery::Accepted(_)));
+        let requests = cloud.requests.lock().unwrap();
+        assert!(
+            requests[0].message.contains("occurred 2 times"),
+            "{}",
+            requests[0].message
+        );
     }
 
     /// Of two destinations a critical page reached, only the one that
@@ -4856,12 +4984,16 @@ mod tests {
             )
             .await
             .unwrap();
-        let accepted = CoreNotificationService::send_notification_tracked(
+        let sent = CoreNotificationService::send_notification_tracked(
             &service,
             core_data("Cron monitor synthetic (#1) is failing"),
+            false,
         )
         .await
         .unwrap();
+        let TrackedDelivery::Accepted(accepted) = sent else {
+            panic!("Cloud accepted it: {sent:?}");
+        };
         assert_eq!(accepted, vec!["cloud".to_string()]);
 
         let reached = service
@@ -4968,7 +5100,6 @@ mod tests {
             let db = Arc::new(
                 MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
                     .append_query_results([vec![previous]])
-                    .append_query_results([vec![episode_row("{}")]])
                     .append_query_results([Vec::<notification_routes::Model>::new()])
                     .append_query_results([vec![episode_row("{}")]])
                     .into_connection(),

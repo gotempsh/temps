@@ -38,6 +38,19 @@ pub struct EmailMessage {
     pub reply_to: Option<String>,
 }
 
+/// What became of a [`NotificationService::send_notification_tracked`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrackedDelivery {
+    /// These destinations accepted it (never empty). Each is a key
+    /// [`NotificationService::send_notification_to`] takes.
+    Accepted(Vec<String>),
+    /// Held back by the backoff of an earlier notification, which allows
+    /// the next one at `until`.
+    Throttled { until: DateTime<Utc> },
+    /// No destination accepted it: none is configured, or every one refused.
+    Undelivered,
+}
+
 #[async_trait]
 pub trait NotificationService: Send + Sync {
     async fn send_email(&self, message: EmailMessage) -> Result<(), NotificationError>;
@@ -90,11 +103,15 @@ pub trait NotificationService: Send + Sync {
         Ok(())
     }
 
-    /// [`send_notification`](Self::send_notification), naming the
-    /// destinations that accepted it: empty when it was throttled or none
-    /// accepted it. Each is a key [`send_notification_to`](Self::send_notification_to)
-    /// takes, so a follow-up (a recovery) can reach exactly the destinations
-    /// that received this notification and no other.
+    /// [`send_notification`](Self::send_notification) for a caller that
+    /// sends again until somebody accepted it, and that later follows up (a
+    /// recovery) with exactly the destinations that did: see
+    /// [`TrackedDelivery`].
+    ///
+    /// A send nobody accepted leaves nothing behind that would throttle the
+    /// next attempt. `counted` says an earlier attempt for the same
+    /// occurrence was throttled, and so is already in the backoff's count:
+    /// it is not counted twice.
     ///
     /// Default impl, for a service that cannot tell destinations apart:
     /// a delivered notification names every destination of its severity
@@ -102,12 +119,13 @@ pub trait NotificationService: Send + Sync {
     async fn send_notification_tracked(
         &self,
         notification: NotificationData,
-    ) -> Result<Vec<String>, NotificationError> {
+        _counted: bool,
+    ) -> Result<TrackedDelivery, NotificationError> {
         let severity = notification.routing_severity().to_string();
         Ok(if self.send_notification_confirmed(notification).await? {
-            vec![severity_destination(&severity)]
+            TrackedDelivery::Accepted(vec![severity_destination(&severity)])
         } else {
-            Vec::new()
+            TrackedDelivery::Undelivered
         })
     }
 

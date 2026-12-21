@@ -367,11 +367,14 @@ impl CronMonitorService {
         id: i32,
         alarms: &crate::AlarmService,
     ) -> Result<(), CronMonitorError> {
-        async {
+        // Its recovery is sent once the locks are released, and also when the
+        // deletion fails after closing the alarm.
+        let mut closed = None;
+        let deleted = async {
             let tx = self.management_lock(project).await?;
             let monitor = Self::locked_monitor(&tx, project, id).await?;
             if let Some(alarm) = monitor.alarm_id {
-                alarms.resolve_alarm(alarm, Some(project)).await?;
+                closed = alarms.close_alarm(alarm, Some(project)).await?;
             }
             tx.execute(sql(
                 "DELETE FROM cron_monitors WHERE id=$1",
@@ -381,8 +384,11 @@ impl CronMonitorService {
             tx.commit().await?;
             Ok(())
         }
-        .await
-        .map_err(|error: CronMonitorError| {
+        .await;
+        if let Some(alarm) = &closed {
+            alarms.notify_alarm_closed(alarm).await;
+        }
+        deleted.map_err(|error: CronMonitorError| {
             error.with_context("delete_monitor", Some(project), Some(id))
         })
     }
