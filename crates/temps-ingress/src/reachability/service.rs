@@ -52,7 +52,7 @@ use temps_entities::{
 };
 use temps_projects::{CustomDomainService, OwnedDomainDelete};
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::access::{self as access_api, AccessPolicyAnswer, ACCESS_TUNNEL_ONLY};
 use super::access_service::AccessProviderService;
@@ -290,6 +290,10 @@ pub struct ReachabilityService {
     /// What addresses answered lately, for reads of an environment's
     /// reachability (see [`super::probe_cache`]).
     probes: Arc<Probes>,
+    /// Tests stop an undo just before its last save here (signalling the
+    /// first, waiting for the second) to run something in between.
+    #[cfg(test)]
+    before_undo_save: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
 }
 
 /// The environment and project a request is about.
@@ -329,6 +333,8 @@ impl ReachabilityService {
             timing: Timing::default(),
             providers: ProviderRegistry::builtin(),
             probes: Arc::new(Probes::default()),
+            #[cfg(test)]
+            before_undo_save: None,
         }
     }
 
@@ -419,14 +425,29 @@ impl ReachabilityService {
             }
         };
         let mut active: reachability_runs::ActiveModel = row.clone().into();
+        // Every write is made only over the version this sweep read (or
+        // wrote): an undo or decision saved meanwhile is never overwritten,
+        // and the run is left to the next pass.
+        let mut seen = (row.state.clone(), row.updated_at);
         if was != RunState::Recovering {
             active.state = Set(RunState::Recovering.as_str().to_string());
             active.error = Set(Some(RECOVERING.to_string()));
             active.updated_at = Set(Utc::now());
             active.finished_at = Set(None);
-            if let Err(error) = active.clone().update(db).await {
-                warn!(run_id = id, %error, "could not mark a reachability run recovering");
-                return;
+            match save_if_unchanged(db, id, &seen.0, seen.1, active.clone()).await {
+                Ok(saved) => seen = (saved.state, saved.updated_at),
+                Err(ReachabilityError::Conflict(_)) => {
+                    debug!(
+                        run_id = id,
+                        "a reachability run changed after the reconciler read it; left for the \
+                         next pass"
+                    );
+                    return;
+                }
+                Err(error) => {
+                    warn!(run_id = id, %error, "could not mark a reachability run recovering");
+                    return;
+                }
             }
         }
         // An undo parked here (waiting on an agent to take a Serve entry
@@ -526,8 +547,16 @@ impl ReachabilityService {
                 "recovered an interrupted reachability run"
             );
         }
-        if let Err(error) = active.update(db).await {
-            warn!(run_id = id, %error, "could not save a recovered reachability run");
+        match save_if_unchanged(db, id, &seen.0, seen.1, active).await {
+            Ok(_) => {}
+            Err(ReachabilityError::Conflict(_)) => debug!(
+                run_id = id,
+                "a reachability run changed while the reconciler recovered it; its result was \
+                 not saved over that, and the next pass looks again"
+            ),
+            Err(error) => {
+                warn!(run_id = id, %error, "could not save a recovered reachability run")
+            }
         }
     }
 
@@ -2988,8 +3017,9 @@ impl ReachabilityService {
                 "Nothing is left to undo: everything this run created is already gone.".into(),
             ));
         }
-        // Held until the undo ends: done, failed, or cancelled with its
-        // request after removing some of what the run created.
+        // Held until the undo's last write is saved: done, failed, or
+        // cancelled with its request after removing some of what the run
+        // created. The reconciler leaves a claimed environment alone.
         let claim = EnvironmentClaim::for_run(
             self.deps.db.as_ref(),
             &self.active,
@@ -2998,6 +3028,20 @@ impl ReachabilityService {
             "Another run on this environment is going. Wait for it to finish.",
         )
         .await?;
+        // Read again under the claim: a resume or decision may have ended
+        // between the read this undo planned from and the claim. Nothing is
+        // removed unless the run is still exactly that version.
+        let current = reachability_runs::Entity::find_by_id(row.id)
+            .one(self.deps.db.as_ref())
+            .await?
+            .ok_or_else(|| ReachabilityError::NotFound(format!("Run {} not found", row.id)))?;
+        if current.state != row.state || current.updated_at != row.updated_at {
+            return Err(ReachabilityError::Conflict(format!(
+                "Run {} changed after this undo read it (it is {} now): nothing was removed. \
+                 Reload the run to see where it stands, then undo again if it still applies.",
+                row.id, current.state
+            )));
+        }
         let ops = self.ops(row.project_id, row.environment_id);
         let mut journal = record.journal.clone();
         let sink = UndoSink {
@@ -3006,7 +3050,6 @@ impl ReachabilityService {
             seen: Mutex::new((row.state.clone(), row.updated_at)),
         };
         let outcome = undo(&mut journal, &ops, row.id, &sink).await;
-        drop(claim);
         let settled = settle_undo(state, &outcome);
         let mut all = record.undo.clone();
         merge_undo_results(&mut all, outcome.results.iter().cloned());
@@ -3021,9 +3064,16 @@ impl ReachabilityService {
         let now = Utc::now();
         active.updated_at = Set(now);
         active.finished_at = Set((!settled.state.is_active()).then_some(now));
+        #[cfg(test)]
+        if let Some(pause) = &self.before_undo_save {
+            pause.0.notify_one();
+            pause.1.notified().await;
+        }
         // Written only over what this undo read and wrote itself: a
         // decision made meanwhile is never overwritten.
-        let saved = sink.write(active).await?;
+        let saved = sink.write(active).await;
+        drop(claim);
+        let saved = saved?;
         Ok(UndoAttempt {
             run: run_view(&saved),
             results: outcome.results,
@@ -4318,6 +4368,8 @@ impl RunOps for LiveOps {
             timing: Timing::default(),
             providers: self.providers.clone(),
             probes: Arc::new(Probes::default()),
+            #[cfg(test)]
+            before_undo_save: None,
         };
         let directs = match service.settings().await {
             Ok(settings) => service.directs(&settings).await,
@@ -5857,6 +5909,281 @@ mod tests {
             "{:?}",
             settled.error
         );
+    }
+
+    /// A Serve entry on worker 9999 for `hostname`, applied by its agent.
+    async fn seed_serve_entry(
+        db: &sea_orm::DatabaseConnection,
+        address_id: &str,
+        hostname: &str,
+    ) -> tailnet_serve_entries::Model {
+        use sea_orm::{ActiveModelTrait, Set};
+        let now = Utc::now();
+        tailnet_serve_entries::ActiveModel {
+            node_id: Set(9_999),
+            node_name: Set("homelab".into()),
+            address_id: Set(address_id.into()),
+            hostname: Set(hostname.into()),
+            private_via: Set("tailscale_serve".into()),
+            state: Set(tailnet_serve_entries::STATE_ACTIVE.into()),
+            report: Set(Some(tailnet_serve_entries::REPORT_APPLIED.into())),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("serve entry")
+    }
+
+    /// Run `run_id`'s reference to Serve entry `entry_id`.
+    async fn seed_serve_ref(db: &sea_orm::DatabaseConnection, entry_id: i32, run_id: i32) {
+        use sea_orm::{ActiveModelTrait, Set};
+        temps_entities::tailnet_serve_refs::ActiveModel {
+            entry_id: Set(entry_id),
+            run_id: Set(run_id),
+            kind: Set("created".into()),
+            created_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("serve reference");
+    }
+
+    /// The Serve entry `entry_id` a run made for `hostname`, done.
+    fn serve_made(entry_id: i32, address_id: &str, hostname: &str) -> JournalEntry {
+        done_entry(
+            Intent::TailscaleServe {
+                node_id: 9_999,
+                node_name: "homelab".into(),
+                address_id: address_id.into(),
+                hostname: hostname.into(),
+                service: None,
+            },
+            RunResource::TailscaleServe {
+                node_id: 9_999,
+                node_name: "homelab".into(),
+                address_id: address_id.into(),
+                hostname: hostname.into(),
+                entry_id,
+                created: true,
+            },
+        )
+    }
+
+    /// ADR 065 D4: an undo whose release of a shared Serve entry committed,
+    /// but whose journal save then failed, is retried: the retry still sees
+    /// the other setup that uses the entry, and keeps the address and who
+    /// it is for.
+    #[tokio::test]
+    async fn a_retried_undo_keeps_an_address_another_setup_still_serves() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let Some((test_db, service)) =
+            reachability_service("a_retried_undo_keeps_an_address_another_setup_still_serves")
+                .await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let (project_id, environment_id) = seed_environment(db, "undo-retried").await;
+        let domain = seed_custom_domain(db, project_id, environment_id, "myapp.example.com").await;
+        let mut private: project_custom_domains::ActiveModel = domain.into();
+        private.audience = Set(temps_entities::audience::PRIVATE.into());
+        private.private_via = Set(Some("tailscale_serve".into()));
+        let domain = private.update(db).await.expect("private");
+        let address_id = format!("custom:{}", domain.id);
+        let entry = seed_serve_entry(db, &address_id, "myapp.example.com").await;
+        let (_, mut audience) = audience_in_conflict();
+        audience.state = JournalState::Done;
+        audience.conflict = None;
+        let first = seed_run_in(
+            db,
+            project_id,
+            environment_id,
+            RunState::Succeeded,
+            &[
+                attached(domain.id, "myapp.example.com"),
+                audience,
+                serve_made(entry.id, &address_id, "myapp.example.com"),
+            ],
+            None,
+        )
+        .await;
+        let other = seed_run_in(
+            db,
+            project_id,
+            environment_id,
+            RunState::Succeeded,
+            &[],
+            None,
+        )
+        .await;
+        seed_serve_ref(db, entry.id, first.id).await;
+        seed_serve_ref(db, entry.id, other.id).await;
+
+        // The first undo released its reference; saving its journal failed.
+        assert!(matches!(
+            super::super::serve_entries::release(db, first.id, 9_999, &address_id)
+                .await
+                .expect("release"),
+            super::super::run::ServeRelease::Kept(_)
+        ));
+        let retried = service
+            .undo(project_id, environment_id, first.id)
+            .await
+            .expect("retry");
+
+        let kept = project_custom_domains::Entity::find_by_id(domain.id)
+            .one(db)
+            .await
+            .expect("read")
+            .expect("the shared address was deleted");
+        assert_eq!(kept.audience, temps_entities::audience::PRIVATE);
+        assert_eq!(kept.private_via.as_deref(), Some("tailscale_serve"));
+        for result in &retried.results {
+            assert!(result.ok && result.kept.is_some(), "{result:?}");
+        }
+        assert!(
+            retried
+                .results
+                .iter()
+                .any(|r| matches!(r.resource, RunResource::CustomDomain { .. })),
+            "{:?}",
+            retried.results
+        );
+    }
+
+    /// An undo planned from a read taken before a resume finished removes
+    /// nothing: under its claim it reads the run again, finds it changed,
+    /// and is refused before touching anything.
+    #[tokio::test]
+    async fn an_undo_planned_before_a_resume_finished_removes_nothing() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let Some((test_db, service)) =
+            reachability_service("an_undo_planned_before_a_resume_finished_removes_nothing").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let (project_id, environment_id) = seed_environment(db, "undo-stale").await;
+        let made = seed_custom_domain(db, project_id, environment_id, "myapp.example.com").await;
+        let row = seed_run_in(
+            db,
+            project_id,
+            environment_id,
+            RunState::Waiting,
+            &[attached(made.id, "myapp.example.com")],
+            None,
+        )
+        .await;
+        let stale = service
+            .find_run(project_id, environment_id, row.id)
+            .await
+            .expect("run");
+        // A resume finishes between that read and the undo's claim.
+        let mut resumed: reachability_runs::ActiveModel = row.into();
+        resumed.state = Set(RunState::Succeeded.as_str().to_string());
+        resumed.error = Set(None);
+        resumed.updated_at = Set(Utc::now());
+        let resumed = resumed.update(db).await.expect("resumed");
+
+        let refused = service.undo_from(environment_id, stale).await;
+        assert!(
+            matches!(refused, Err(ReachabilityError::Conflict(_))),
+            "{refused:?}"
+        );
+        assert!(
+            custom_domain_exists(db, made.id).await,
+            "the address was removed"
+        );
+        let now = service
+            .find_run(project_id, environment_id, resumed.id)
+            .await
+            .expect("run");
+        assert_eq!(now, resumed);
+    }
+
+    /// The reconciler never cuts in on an undo before its last save: the
+    /// undo holds its environment until then, so after it waited on an agent
+    /// (saving the run `recovering`) it still saves, and its results are
+    /// there to audit.
+    #[tokio::test]
+    async fn the_sweep_never_cuts_in_on_an_undo_before_its_last_save() {
+        let Some((test_db, mut service)) =
+            reachability_service("the_sweep_never_cuts_in_on_an_undo_before_its_last_save").await
+        else {
+            return;
+        };
+        let pause = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        service.before_undo_save = Some(pause.clone());
+        let db = test_db.db.as_ref();
+        let (project_id, environment_id) = seed_environment(db, "undo-sweep").await;
+        let entry = seed_serve_entry(db, "custom:50", "homelab.example.ts.net").await;
+        let row = seed_run_in(
+            db,
+            project_id,
+            environment_id,
+            RunState::Succeeded,
+            &[serve_made(entry.id, "custom:50", "homelab.example.ts.net")],
+            None,
+        )
+        .await;
+        seed_serve_ref(db, entry.id, row.id).await;
+
+        let (undone, ()) = tokio::join!(service.undo(project_id, environment_id, row.id), async {
+            pause.0.notified().await;
+            service.reconcile().await;
+            pause.1.notify_one();
+        });
+        let attempt = undone.expect("the undo saved");
+        let saved = service
+            .find_run(project_id, environment_id, row.id)
+            .await
+            .expect("run");
+        assert_eq!(
+            saved.state,
+            RunState::Recovering.as_str(),
+            "{:?}",
+            saved.error
+        );
+        assert!(saved.undo.is_some());
+        assert_eq!(attempt.run.state, RunState::Recovering);
+    }
+
+    /// The reconciler saves a recovery only over the version it read: an
+    /// undo or decision saved meanwhile stays as it was saved.
+    #[tokio::test]
+    async fn the_sweep_never_saves_over_a_run_changed_after_it_read_it() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let Some((test_db, service)) =
+            reachability_service("the_sweep_never_saves_over_a_run_changed_after_it_read_it").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let (project_id, environment_id) = seed_environment(db, "sweep-stale").await;
+        let read = seed_run_in(
+            db,
+            project_id,
+            environment_id,
+            RunState::Undoing,
+            &[serve_being_removed(71)],
+            Some(Vec::new()),
+        )
+        .await;
+        let mut changed: reachability_runs::ActiveModel = read.clone().into();
+        changed.state = Set(RunState::UndoPaused.as_str().to_string());
+        changed.error = Set(Some("Undo stopped: saved by an undo".into()));
+        changed.updated_at = Set(Utc::now());
+        let changed = changed.update(db).await.expect("changed");
+
+        service.recover(read).await;
+        let now = service
+            .find_run(project_id, environment_id, changed.id)
+            .await
+            .expect("run");
+        assert_eq!(now, changed);
     }
 
     /// Of two answers to the same conflict made from the same read, only the

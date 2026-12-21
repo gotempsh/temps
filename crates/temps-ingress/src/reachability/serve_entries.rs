@@ -413,10 +413,9 @@ pub async fn release(
         .exec(&txn)
         .await
         .map_err(wrap("dropping this run's reference to"))?;
-    if dropped.rows_affected == 0 {
-        txn.commit().await.map_err(wrap("releasing"))?;
-        return Ok(ServeRelease::Gone);
-    }
+    // What stays is decided from the references left, whether or not this
+    // call dropped one: a retry after an earlier release committed (its
+    // journal save then failed) still sees the other setups that use it.
     let others = tailnet_serve_refs::Entity::find()
         .filter(tailnet_serve_refs::Column::EntryId.eq(row.id))
         .order_by_asc(tailnet_serve_refs::Column::CreatedAt)
@@ -429,6 +428,14 @@ pub async fn release(
             row.node_name,
             oldest.created_at.format("%-d %B")
         ))
+    } else if dropped.rows_affected == 0 {
+        // Nothing of this run's was left to drop: an earlier release
+        // retired the entry, and the agent may still be taking it off.
+        if row.state == tailnet_serve_entries::STATE_REMOVING {
+            ServeRelease::Removing
+        } else {
+            ServeRelease::Gone
+        }
     } else {
         match last_reference(row.report.as_deref()) {
             LastReference::Delete => {
@@ -689,10 +696,12 @@ mod tests {
             release(&db, first, 2, "custom:12").await.expect("release"),
             ServeRelease::Kept(_)
         ));
-        assert_eq!(
+        // Retried (its journal save failed after the release committed):
+        // still kept for the second, never reported gone.
+        assert!(matches!(
             release(&db, first, 2, "custom:12").await.expect("again"),
-            ServeRelease::Gone
-        );
+            ServeRelease::Kept(_)
+        ));
 
         // The agent applied it: the last undo has the agent remove it.
         tailnet_serve_entries::Entity::update_many()
@@ -719,6 +728,11 @@ mod tests {
             .expect("row");
         assert_eq!(removing.state, "removing");
         assert_eq!(removing.applied_etag.as_deref(), Some("\"v3\""));
+        // Retried: still being removed, never gone before the agent says so.
+        assert_eq!(
+            release(&db, second, 2, "custom:12").await.expect("again"),
+            ServeRelease::Removing
+        );
         // Never revived while it is being removed.
         assert_eq!(
             claim(&db, first, &wish).await.expect("claim"),
