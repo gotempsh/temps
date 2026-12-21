@@ -22,7 +22,8 @@ use temps_core::EncryptionService;
 use crate::console_oidc_bootstrap::{ConsentTrace, ConsoleAccessConsent, ConsoleOidcApplyFailure};
 use temps_core::{
     BackupScheduleAuthority, ManagedBackupArchiveConflict, ManagedBackupSchedule,
-    ManagedBackupScheduleProvisioner, DEFAULT_MANAGED_BACKUP_RETENTION_DAYS,
+    ManagedBackupScheduleProvisioner, ReleasedManagedBackupSchedules,
+    DEFAULT_MANAGED_BACKUP_RETENTION_DAYS,
 };
 use thiserror::Error;
 use tokio::sync::{watch, Mutex as AsyncMutex, Notify};
@@ -75,7 +76,7 @@ pub enum CloudServiceError {
 }
 
 /// What a disconnect attempt had already done when it stopped.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DisconnectProgress {
     /// Projects switched back to local span storage since the disconnect was
     /// first attempted, including by attempts that stopped at a later step.
@@ -83,6 +84,10 @@ pub struct DisconnectProgress {
     /// Of those, the ones this attempt switched back (the rest were already
     /// reported and audited by an earlier attempt).
     pub reverted_by_this_attempt: usize,
+    /// The backup schedules targeting the managed destination this attempt
+    /// stopped: the ones enrollment created were deleted, the operator's own
+    /// disabled. Neither is undone when a later step fails.
+    pub released_backup_schedules: ReleasedManagedBackupSchedules,
     /// This attempt revoked the managed console-access provider.
     pub console_oidc_revoked: bool,
     /// This attempt forgot the Cloud credential: the instance is no longer
@@ -93,7 +98,16 @@ pub struct DisconnectProgress {
 impl DisconnectProgress {
     /// Whether anything was changed that the caller must report and audit.
     pub fn changed_anything(&self) -> bool {
-        self.projects_reverted > 0 || self.console_oidc_revoked || self.link_disconnected
+        self.projects_reverted > 0
+            || self.released_any_backup_schedule()
+            || self.console_oidc_revoked
+            || self.link_disconnected
+    }
+
+    /// Whether this attempt deleted or disabled any backup schedule.
+    pub fn released_any_backup_schedule(&self) -> bool {
+        !self.released_backup_schedules.deleted.is_empty()
+            || !self.released_backup_schedules.disabled.is_empty()
     }
 
     /// The sentence the error and the Problem detail carry.
@@ -104,6 +118,21 @@ impl DisconnectProgress {
                 "{} project(s) were switched back to storing telemetry on this instance (that \
                  change was kept)",
                 self.projects_reverted
+            ));
+        }
+        let released = &self.released_backup_schedules;
+        if !released.deleted.is_empty() {
+            done.push(format!(
+                "the backup schedule(s) enrollment created for the managed destination were \
+                 deleted (ids {:?})",
+                released.deleted
+            ));
+        }
+        if !released.disabled.is_empty() {
+            done.push(format!(
+                "the backup schedule(s) targeting the managed destination were disabled (ids \
+                 {:?}); re-enable them once they point at another destination",
+                released.disabled
             ));
         }
         if self.console_oidc_revoked {
@@ -128,6 +157,8 @@ pub struct Disconnected {
     pub status: CloudStatus,
     pub backup_credential_revoked: bool,
     pub console_oidc_revoked: bool,
+    /// The backup schedules this attempt deleted or disabled.
+    pub released_backup_schedules: ReleasedManagedBackupSchedules,
     /// Projects switched back to local span storage since the disconnect was
     /// first attempted, including by attempts that stopped at a later step.
     pub projects_reverted: usize,
@@ -557,12 +588,14 @@ impl CloudService {
     /// Stop the schedules that write to the managed destination before its
     /// credential is revoked. Nothing to do without a destination or a
     /// scheduler.
-    async fn release_managed_backup_schedules(&self) -> Result<(), CloudServiceError> {
+    async fn release_managed_backup_schedules(
+        &self,
+    ) -> Result<ReleasedManagedBackupSchedules, CloudServiceError> {
         let Some(source_id) = self.managed_backup_source_id().await? else {
-            return Ok(());
+            return Ok(ReleasedManagedBackupSchedules::default());
         };
         let Some(provisioner) = self.schedule_provisioner.get() else {
-            return Ok(());
+            return Ok(ReleasedManagedBackupSchedules::default());
         };
         let released = provisioner.release_schedules_for_source(source_id).await?;
         if !released.deleted.is_empty() || !released.disabled.is_empty() {
@@ -573,7 +606,7 @@ impl CloudService {
                 "released the backup schedules targeting the Temps Cloud destination"
             );
         }
-        Ok(())
+        Ok(released)
     }
 
     async fn managed_backup_source_id(&self) -> Result<Option<i32>, CloudServiceError> {
@@ -1814,9 +1847,13 @@ impl CloudService {
         // against a dead destination fails every night, and the source
         // cleanup below refuses to remove a destination a schedule still
         // points at. A failure here leaves the link intact and is reported.
-        self.release_managed_backup_schedules()
+        progress.released_backup_schedules = self
+            .release_managed_backup_schedules()
             .await
-            .map_err(stopped(progress, "releasing the managed backup schedules"))?;
+            .map_err(stopped(
+                progress.clone(),
+                "releasing the managed backup schedules",
+            ))?;
         // ADR-045 §4: revoke the managed console-access OIDC provider (and
         // its sessions) before the credential itself, the same ordering
         // `remove_managed_backup_source` already follows below.
@@ -1829,9 +1866,11 @@ impl CloudService {
         // row recording a revocation and nothing to retry. Leaving the link
         // intact instead means the operator sees the error and can retry the
         // disconnect once the database is reachable again.
-        progress.console_oidc_revoked = self.revoke_console_oidc_provider().await.map_err(
-            stopped(progress, "revoking the managed console-access provider"),
-        )?;
+        progress.console_oidc_revoked =
+            self.revoke_console_oidc_provider().await.map_err(stopped(
+                progress.clone(),
+                "revoking the managed console-access provider",
+            ))?;
         self.console_access_tx.send_if_modified(|current| {
             if *current {
                 *current = false;
@@ -1843,7 +1882,7 @@ impl CloudService {
         match prepared.revoke().await {
             Ok(()) | Err(CloudError::CredentialRejected) => {}
             Err(error) => {
-                return Err(stopped(progress, "revoking the Cloud credential")(
+                return Err(stopped(progress.clone(), "revoking the Cloud credential")(
                     CloudServiceError::Client(error),
                 ))
             }
@@ -1851,23 +1890,24 @@ impl CloudService {
         self.link
             .disconnect()
             .map_err(CloudServiceError::State)
-            .map_err(stopped(progress, "forgetting the Cloud credential"))?;
+            .map_err(stopped(progress.clone(), "forgetting the Cloud credential"))?;
         // Disconnected from here on: a failure below is cleanup, and is
         // reported with everything above so it is still audited.
         progress.link_disconnected = true;
-        let removed = self
-            .remove_managed_backup_source()
-            .await
-            .map_err(stopped(progress, "removing the managed backup destination"))?;
+        let removed = self.remove_managed_backup_source().await.map_err(stopped(
+            progress.clone(),
+            "removing the managed backup destination",
+        ))?;
         self.set_managed_backup_setup(default_managed_backup_setup(false));
         let status = self.status().await.map_err(stopped(
-            progress,
+            progress.clone(),
             "reading the Cloud status after disconnecting",
         ))?;
         Ok(Disconnected {
             status,
             backup_credential_revoked: removed,
             console_oidc_revoked: progress.console_oidc_revoked,
+            released_backup_schedules: progress.released_backup_schedules,
             projects_reverted: progress.projects_reverted,
             reverted_by_this_attempt: progress.reverted_by_this_attempt,
         })
