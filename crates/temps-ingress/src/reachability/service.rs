@@ -5977,16 +5977,26 @@ mod tests {
 
     /// The Serve entry `entry_id` a run made for `hostname`, done.
     fn serve_made(entry_id: i32, address_id: &str, hostname: &str) -> JournalEntry {
+        serve_made_on(9_999, entry_id, address_id, hostname)
+    }
+
+    /// The same, on worker `node_id`.
+    fn serve_made_on(
+        node_id: i32,
+        entry_id: i32,
+        address_id: &str,
+        hostname: &str,
+    ) -> JournalEntry {
         done_entry(
             Intent::TailscaleServe {
-                node_id: 9_999,
+                node_id,
                 node_name: "homelab".into(),
                 address_id: address_id.into(),
                 hostname: hostname.into(),
                 service: None,
             },
             RunResource::TailscaleServe {
-                node_id: 9_999,
+                node_id,
                 node_name: "homelab".into(),
                 address_id: address_id.into(),
                 hostname: hostname.into(),
@@ -6424,7 +6434,7 @@ mod tests {
         node_id: i32,
         address_id: &str,
         hostname: &str,
-    ) {
+    ) -> tailnet_serve_entries::Model {
         use sea_orm::{ActiveModelTrait, Set};
         let earlier = seed_run_in(
             db,
@@ -6449,6 +6459,7 @@ mod tests {
         .insert(db)
         .await
         .expect("its reference");
+        entry
     }
 
     /// A run started now, after the earlier setup, with `journal`.
@@ -6578,25 +6589,8 @@ mod tests {
         };
         let db = test_db.db.as_ref();
         let (project_id, environment_id) = seed_environment(db, "undo-move").await;
-        let worker = |name: &str, ip: &str| nodes::ActiveModel {
-            name: Set(name.to_string()),
-            token_hash: Set("unused".to_string()),
-            address: Set(format!("https://{ip}:3100")),
-            private_address: Set(ip.to_string()),
-            role: Set("worker".to_string()),
-            status: Set("online".to_string()),
-            labels: Set(serde_json::json!({})),
-            capacity: Set(serde_json::json!({})),
-            ..Default::default()
-        };
-        let first = worker("worker-1", "10.100.0.11")
-            .insert(db)
-            .await
-            .expect("worker 1");
-        let second = worker("worker-2", "10.100.0.12")
-            .insert(db)
-            .await
-            .expect("worker 2");
+        let first = seed_worker(db, "worker-1", "10.100.0.11").await;
+        let second = seed_worker(db, "worker-2", "10.100.0.12").await;
         let domain = seed_custom_domain(db, project_id, environment_id, "myapp.example.com").await;
         let address_id = format!("custom:{}", domain.id);
         seed_earlier_setup(
@@ -6664,6 +6658,170 @@ mod tests {
             .expect("read")
             .expect("address");
         assert_eq!(now.private_node_id, Some(first.id));
+    }
+
+    /// A worker node named `name` at `ip`.
+    async fn seed_worker(db: &sea_orm::DatabaseConnection, name: &str, ip: &str) -> nodes::Model {
+        use sea_orm::{ActiveModelTrait, Set};
+        nodes::ActiveModel {
+            name: Set(name.to_string()),
+            token_hash: Set("unused".to_string()),
+            address: Set(format!("https://{ip}:3100")),
+            private_address: Set(ip.to_string()),
+            role: Set("worker".to_string()),
+            status: Set("online".to_string()),
+            labels: Set(serde_json::json!({})),
+            capacity: Set(serde_json::json!({})),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("worker")
+    }
+
+    /// ADR 065 D4: a Serve address moved from worker A to B, then back to A.
+    /// Undoing the move to B first takes B's entry away; undoing the move
+    /// back then keeps the address on A, which still serves it, instead of
+    /// binding it to B, where it would answer nowhere.
+    #[tokio::test]
+    async fn undoing_a_move_back_never_binds_to_a_worker_gone_since() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let Some((test_db, service)) =
+            reachability_service("undoing_a_move_back_never_binds_to_a_worker_gone_since").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let (project_id, environment_id) = seed_environment(db, "undo-move-back").await;
+        let a = seed_worker(db, "worker-a", "10.100.0.21").await;
+        let b = seed_worker(db, "worker-b", "10.100.0.22").await;
+        let host = "myapp.example.com";
+        let domain = seed_custom_domain(db, project_id, environment_id, host).await;
+        let address_id = format!("custom:{}", domain.id);
+        let on = |node: i32| AddressAudience {
+            audience: Audience::Private,
+            private_via: Some("tailscale_serve".into()),
+            private_node_id: Some(node),
+            ..AddressAudience::default()
+        };
+        let moved = |before: i32, after: i32| {
+            done_entry(
+                Intent::AddressAudience {
+                    hostname: host.into(),
+                    before: on(before),
+                    after: on(after),
+                },
+                RunResource::AddressAudience {
+                    hostname: host.into(),
+                    before: on(before),
+                    after: on(after),
+                },
+            )
+        };
+        let started = |row: reachability_runs::Model, hours: i64| async move {
+            let mut at: reachability_runs::ActiveModel = row.into();
+            at.created_at = Set(Utc::now() - chrono::Duration::hours(hours));
+            at.update(db).await.expect("started")
+        };
+        let reference = |entry_id: i32, run_id: i32, minutes: i64| async move {
+            temps_entities::tailnet_serve_refs::ActiveModel {
+                entry_id: Set(entry_id),
+                run_id: Set(run_id),
+                kind: Set("created".into()),
+                created_at: Set(Utc::now() - chrono::Duration::minutes(minutes)),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .expect("reference");
+        };
+        // The first setup, on A.
+        let a_entry =
+            seed_earlier_setup(db, project_id, environment_id, a.id, &address_id, host).await;
+        // The move to B, with B's own entry (its agent wrote nothing, so
+        // releasing it removes it at once).
+        let mut b_entry: tailnet_serve_entries::ActiveModel =
+            seed_serve_entry(db, &address_id, host).await.into();
+        b_entry.node_id = Set(b.id);
+        b_entry.report = Set(Some(tailnet_serve_entries::REPORT_CONFLICT.into()));
+        let b_entry = b_entry.update(db).await.expect("B's entry");
+        let to_b = seed_run_in(
+            db,
+            project_id,
+            environment_id,
+            RunState::Succeeded,
+            &[
+                moved(a.id, b.id),
+                serve_made_on(b.id, b_entry.id, &address_id, host),
+            ],
+            None,
+        )
+        .await;
+        let to_b = started(to_b, 12).await;
+        reference(b_entry.id, to_b.id, 11 * 60).await;
+        // The move back to A, joining A's entry.
+        let back = seed_run_in(
+            db,
+            project_id,
+            environment_id,
+            RunState::Succeeded,
+            &[
+                moved(b.id, a.id),
+                serve_made_on(a.id, a_entry.id, &address_id, host),
+            ],
+            None,
+        )
+        .await;
+        let back = started(back, 1).await;
+        reference(a_entry.id, back.id, 30).await;
+        let mut now_on_a: project_custom_domains::ActiveModel = domain.clone().into();
+        now_on_a.audience = Set(temps_entities::audience::PRIVATE.into());
+        now_on_a.private_via = Set(Some("tailscale_serve".into()));
+        now_on_a.private_node_id = Set(Some(a.id));
+        now_on_a.update(db).await.expect("on A");
+
+        let first = service
+            .undo(project_id, environment_id, to_b.id)
+            .await
+            .expect("undo the move to B");
+        assert!(
+            tailnet_serve_entries::Entity::find_by_id(b_entry.id)
+                .one(db)
+                .await
+                .expect("read")
+                .is_none(),
+            "{:?} {:?}",
+            first.run.error,
+            first.results
+        );
+        let attempt = service
+            .undo(project_id, environment_id, back.id)
+            .await
+            .expect("undo the move back");
+
+        let now = project_custom_domains::Entity::find_by_id(domain.id)
+            .one(db)
+            .await
+            .expect("read")
+            .expect("address");
+        assert_eq!(now.private_node_id, Some(a.id), "{:?}", attempt.results);
+        let audience = attempt
+            .results
+            .iter()
+            .find(|r| matches!(r.resource, RunResource::AddressAudience { .. }))
+            .expect("the audience's result");
+        assert_eq!(
+            audience.kept.as_deref(),
+            Some(super::super::run::EARLIER_WORKER_GONE),
+            "{audience:?}"
+        );
+        // A still serves it, so it still routes there.
+        let a_now = tailnet_serve_entries::Entity::find_by_id(a_entry.id)
+            .one(db)
+            .await
+            .expect("read")
+            .expect("A's entry");
+        assert_eq!(a_now.state, tailnet_serve_entries::STATE_ACTIVE);
     }
 
     /// Of two answers to the same conflict made from the same read, only the

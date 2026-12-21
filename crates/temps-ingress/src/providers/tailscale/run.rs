@@ -78,6 +78,8 @@ pub trait TailscaleOps: Send + Sync {
     async fn service_hosts(&self, name: &str) -> Result<Vec<ServiceHost>, String>;
     /// Every Serve entry naming `name`, on any node.
     async fn service_entries(&self, name: &str) -> Result<Vec<ServiceEntryHost>, String>;
+    /// Whether worker `node_id` has an active Serve entry for `hostname`.
+    async fn node_serves(&self, node_id: i32, hostname: &str) -> Result<bool, String>;
     /// The workers with an active Serve entry for `hostname`, on any node,
     /// that a later setup than run `run_id` references.
     async fn nodes_serving(&self, run_id: i32, hostname: &str) -> Result<Vec<String>, String>;
@@ -1125,6 +1127,12 @@ impl ProviderRun for TailscaleRun<'_> {
     /// Never reached: [`Self::undo`] settles every Tailscale resource.
     async fn remove(&self, _resource: &RunResource) -> Result<(), String> {
         Ok(())
+    }
+
+    /// ADR 065 D4: an address bound to a worker answers there only through
+    /// that worker's Serve entry.
+    async fn serves_on(&self, node_id: i32, hostname: &str) -> Result<Option<bool>, String> {
+        self.ops.node_serves(node_id, hostname).await.map(Some)
     }
 
     /// ADR 065 D4: an address a Serve entry still serves for a later setup,

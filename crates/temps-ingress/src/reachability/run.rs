@@ -480,6 +480,11 @@ pub trait ProviderRun: Send + Sync {
     fn waiting_for(&self, _intent: &Intent) -> Option<String> {
         None
     }
+    /// Whether worker `node_id` still serves `hostname` through this
+    /// provider; `None` when the provider has no say in how it is reached.
+    async fn serves_on(&self, _node_id: i32, _hostname: &str) -> Result<Option<bool>, String> {
+        Ok(None)
+    }
     /// Whether something of this provider's serves `hostname` for a later
     /// setup, one that depends on what run `run_id` changed, and why: undo
     /// then keeps the address and the choices on it, however this run's
@@ -2774,6 +2779,63 @@ pub enum DomainDetach {
     Renamed,
 }
 
+/// Where undo binds an address when it puts back who it is for.
+enum Binding {
+    /// As it was before the run: that worker still serves it, or it was
+    /// bound to no worker.
+    AsBefore,
+    /// To the worker it is bound to now, the earlier one no longer serving
+    /// it: why.
+    Current(String),
+    /// Nowhere it would answer: no worker serves it. Why.
+    Nowhere(String),
+}
+
+/// Why undo binds an address to the worker it is on now, not the earlier one.
+pub const EARLIER_WORKER_GONE: &str =
+    "the earlier worker no longer serves this address, so it stays on the worker that does";
+
+/// ADR 065 D4: putting back a worker binding (a Serve or Service address
+/// moved between workers) only while that worker still serves the address;
+/// otherwise the address stays on the worker that does, or, when none does,
+/// nothing is changed.
+async fn restored_binding(
+    ops: &dyn RunOps,
+    hostname: &str,
+    before: &AddressAudience,
+    after: &AddressAudience,
+) -> Result<Binding, String> {
+    let through_worker = matches!(
+        before.private_via.as_deref(),
+        Some("tailscale_serve" | "tailscale_service")
+    );
+    let Some(earlier) = before.private_node_id.filter(|_| through_worker) else {
+        return Ok(Binding::AsBefore);
+    };
+    if after.private_node_id == Some(earlier) {
+        return Ok(Binding::AsBefore);
+    }
+    let serves = |node: i32| async move {
+        for provider in ops.providers() {
+            if let Some(serves) = provider.serves_on(node, hostname).await? {
+                return Ok::<bool, String>(serves);
+            }
+        }
+        // No provider has a say in how it is reached.
+        Ok(true)
+    };
+    if serves(earlier).await? {
+        return Ok(Binding::AsBefore);
+    }
+    match after.private_node_id {
+        Some(now) if serves(now).await? => Ok(Binding::Current(EARLIER_WORKER_GONE.to_string())),
+        _ => Ok(Binding::Nowhere(format!(
+            "no worker serves {hostname} now: the one it was bound to before this run has no \
+             Serve entry for it any more, and binding it there would leave it answering nowhere."
+        ))),
+    }
+}
+
 /// Why undo keeps an address that moved away since the run attached it.
 pub const ADDRESS_MOVED: &str = "it was moved to another project or environment since this run \
                                  attached it, so it is no longer this run's to remove";
@@ -3503,8 +3565,39 @@ pub async fn undo(
                     .map(|_| ())
                     .map_err(|e| e.message),
                 RunResource::AddressAudience {
-                    hostname, before, ..
-                } => ops.set_address_audience(hostname, before).await,
+                    hostname,
+                    before,
+                    after,
+                } => match restored_binding(ops, hostname, before, after).await {
+                    Ok(Binding::AsBefore) => ops.set_address_audience(hostname, before).await,
+                    // Who it admits goes back; the worker it is bound to
+                    // stays the one that still serves it.
+                    Ok(Binding::Current(why)) => {
+                        let target = AddressAudience {
+                            private_node_id: after.private_node_id,
+                            private_listener: after.private_listener.clone(),
+                            private_via: after.private_via.clone(),
+                            private_service: after.private_service.clone(),
+                            ..before.clone()
+                        };
+                        let written = ops.set_address_audience(hostname, &target).await;
+                        if written.is_ok() {
+                            kept = Some(why);
+                        }
+                        written
+                    }
+                    Ok(Binding::Nowhere(why)) | Err(why) => {
+                        return stop_at(
+                            results,
+                            resource,
+                            Stop::Failed(format!(
+                                "Temps left who {hostname} is for and the worker it is bound to \
+                                 as they are, and everything this run did before it: {why} \
+                                 Undo again once a worker serves it."
+                            )),
+                        )
+                    }
+                },
                 RunResource::HttpPolicy {
                     hostname, before, ..
                 } => ops.set_http_policy(hostname, *before).await,
@@ -3594,6 +3687,19 @@ pub async fn undo(
             (Some(why), RunResource::Certificate { domain, .. }) => UndoResult::kept(
                 resource.clone(),
                 format!("Kept the certificate record for {domain}"),
+                why,
+            ),
+            (
+                Some(why),
+                RunResource::AddressAudience {
+                    hostname, before, ..
+                },
+            ) => UndoResult::kept(
+                resource.clone(),
+                format!(
+                    "Kept {hostname} on the worker that serves it, and made it {} again",
+                    before.describe()
+                ),
                 why,
             ),
             (Some(why), _) => UndoResult::kept(
@@ -4257,6 +4363,10 @@ mod tests {
                 return Err("database is down".into());
             }
             Ok(self.service_entries.lock().expect("lock").clone())
+        }
+        async fn node_serves(&self, node_id: i32, hostname: &str) -> Result<bool, String> {
+            self.log(format!("node_serves {node_id} {hostname}"));
+            Ok(true)
         }
         async fn nodes_serving(&self, _run_id: i32, hostname: &str) -> Result<Vec<String>, String> {
             self.log(format!("nodes_serving {hostname}"));

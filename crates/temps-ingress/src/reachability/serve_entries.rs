@@ -342,6 +342,29 @@ pub async fn nodes_serving<C: ConnectionTrait>(
         .collect())
 }
 
+/// Whether worker `node_id` has an active entry serving `hostname` (in any
+/// letter case), whoever references it: an address bound to that worker
+/// still answers there.
+pub async fn serves_on<C: ConnectionTrait>(
+    conn: &C,
+    node_id: i32,
+    hostname: &str,
+) -> Result<bool, DbErr> {
+    let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
+    Ok(tailnet_serve_entries::Entity::find()
+        .filter(tailnet_serve_entries::Column::NodeId.eq(node_id))
+        .filter(
+            Expr::expr(Func::lower(Expr::col(
+                tailnet_serve_entries::Column::Hostname,
+            )))
+            .eq(hostname),
+        )
+        .filter(tailnet_serve_entries::Column::State.eq(tailnet_serve_entries::STATE_ACTIVE))
+        .count(conn)
+        .await?
+        > 0)
+}
+
 /// Every entry naming the Service `service`, on any node, with what
 /// identifies its worker in the tailnet (ADR 065 D4): the only hosts the
 /// Service may have. Read on `conn`, so a caller holding the Service's lock
