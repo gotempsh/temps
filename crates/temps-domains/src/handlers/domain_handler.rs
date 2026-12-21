@@ -1405,9 +1405,12 @@ async fn finalize_order(
         );
         domain_model
     } else {
+        // By the requested id: its name may resolve to another row (a
+        // legacy spelling next to the canonical one), whose order this
+        // request never read.
         app_state
             .domain_service
-            .complete_challenge(&domain_name, user_email)
+            .complete_challenge_for_id(domain_id, user_email)
             .await
             .map_err(|e| {
                 error!("Failed to finalize order for domain {}: {}", domain_name, e);
@@ -1729,7 +1732,7 @@ async fn cancel_domain_order(
 
     let domain = app_state
         .domain_service
-        .cancel_order(&domain_name)
+        .cancel_order_for_id(domain_id)
         .await
         .map_err(|e| {
             error!("Failed to cancel order for domain {}: {}", domain_name, e);
@@ -2495,7 +2498,7 @@ async fn create_or_recreate_order(
     // Request challenge from Let's Encrypt
     let challenge_data = app_state
         .domain_service
-        .request_challenge(&domain_name, user_email)
+        .request_challenge_for_id(domain_id, user_email)
         .await
         .map_err(|e| {
             error!("Failed to create order for domain {}: {}", domain_name, e);

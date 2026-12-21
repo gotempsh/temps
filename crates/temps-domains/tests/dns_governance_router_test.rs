@@ -1199,10 +1199,11 @@ async fn create_domain_http_normalizes_mixed_trailing_whitespace_and_dots() {
     assert_eq!(json["domain"], "example.com");
 }
 
-/// `DELETE /domains/{domain}` named with other capitals and a trailing dot
-/// deletes the row stored under the canonical name, and the audit entry
-/// records that row (its id and stored name) next to the spelling the request
-/// used, not only the spelling. An unrelated row is untouched.
+/// `DELETE /domains/{domain}` deletes only the row stored with exactly that
+/// spelling: other capitals and a trailing dot are `404` and delete nothing
+/// (a retried delete never reaches another row). The audit entry records the
+/// row deleted (its id and stored name) next to the spelling the request
+/// used. An unrelated row is untouched.
 #[tokio::test]
 async fn delete_domain_http_audits_the_row_it_deleted() {
     use sea_orm::EntityTrait;
@@ -1247,18 +1248,36 @@ async fn delete_domain_http_audits_the_row_it_deleted() {
         address_records: unused_address_records(),
     });
     let router = temps_domains::configure_routes().with_state(state);
+    let delete = |uri: &'static str| {
+        let mut request = Request::builder()
+            .method(Method::DELETE)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(auth(vec![temps_auth::Permission::DomainsDelete]));
+        request.extensions_mut().insert(metadata());
+        let router = router.clone();
+        async move { router.oneshot(request).await.unwrap().status() }
+    };
 
-    let mut request = Request::builder()
-        .method(Method::DELETE)
-        .uri("/domains/App.Example.COM.")
-        .body(Body::empty())
-        .unwrap();
-    request
-        .extensions_mut()
-        .insert(auth(vec![temps_auth::Permission::DomainsDelete]));
-    request.extensions_mut().insert(metadata());
-    let response = router.oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        delete("/domains/App.Example.COM.").await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        temps_entities::domains::Entity::find()
+            .all(db.as_ref())
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        delete("/domains/app.example.com").await,
+        StatusCode::NO_CONTENT
+    );
 
     let rows = temps_entities::domains::Entity::find()
         .all(db.as_ref())
@@ -1275,5 +1294,206 @@ async fn delete_domain_http_audits_the_row_it_deleted() {
     let payload: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
     assert_eq!(payload["domain_id"], stored.id, "{payload}");
     assert_eq!(payload["domain"], "app.example.com", "{payload}");
-    assert_eq!(payload["requested"], "App.Example.COM.", "{payload}");
+    assert_eq!(payload["requested"], "app.example.com", "{payload}");
+}
+
+/// Records which names the CA was asked about; issues at once on completion.
+#[derive(Default)]
+struct NamedProvider(Mutex<Vec<String>>);
+
+#[async_trait]
+impl CertificateProvider for NamedProvider {
+    async fn provision(
+        &self,
+        domain: &str,
+        challenge: ChallengeType,
+        _email: &str,
+    ) -> Result<ProvisioningResult, ProviderError> {
+        self.0.lock().unwrap().push(format!("provision {domain}"));
+        Ok(ProvisioningResult::Challenge(ChallengeData {
+            challenge_type: challenge,
+            domain: domain.to_string(),
+            token: "challenge-token".to_string(),
+            key_authorization: "challenge-token.thumbprint".to_string(),
+            validation_url: Some(VALIDATION_URL.to_string()),
+            dns_txt_records: vec![],
+            order_url: Some(format!("https://acme.test/order/{domain}")),
+        }))
+    }
+
+    async fn complete_challenge(
+        &self,
+        domain: &str,
+        _challenge_data: &ChallengeData,
+        _email: &str,
+    ) -> Result<Certificate, ProviderError> {
+        self.0.lock().unwrap().push(format!("complete {domain}"));
+        Ok(Certificate {
+            id: 0,
+            domain: domain.to_string(),
+            certificate_pem: format!("certificate for {domain}"),
+            private_key_pem: format!("key for {domain}"),
+            expiration_time: chrono::Utc::now() + chrono::Duration::days(90),
+            last_renewed: None,
+            is_wildcard: false,
+            verification_method: "http-01".to_string(),
+            status: temps_domains::tls::CertificateStatus::Active,
+        })
+    }
+
+    fn supported_challenges(&self) -> Vec<ChallengeType> {
+        vec![ChallengeType::Http01]
+    }
+
+    async fn validate_prerequisites(
+        &self,
+        _domain: &str,
+        _email: &str,
+    ) -> Result<ValidationResult, ProviderError> {
+        Ok(ValidationResult {
+            is_valid: true,
+            errors: vec![],
+            warnings: vec![],
+        })
+    }
+
+    async fn cancel_order(&self, domain: &str) -> Result<(), ProviderError> {
+        self.0.lock().unwrap().push(format!("cancel {domain}"));
+        Ok(())
+    }
+}
+
+/// An order created, finalized and cancelled for domain id N acts on row N
+/// alone, even when its name resolves to another row (a legacy spelling
+/// next to the canonical one): the canonical row's order, certificate and
+/// status are never touched.
+#[tokio::test]
+async fn order_actions_by_id_act_on_that_row_and_never_on_its_namesake() {
+    use sea_orm::EntityTrait;
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Docker unavailable; skipping order-by-id router test: {error}");
+            return;
+        }
+        Err(error) => panic!("failed to create test database: {error}"),
+    };
+    let db = test_db.db.clone();
+    let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
+    let repository = Arc::new(DefaultCertificateRepository::new(
+        db.clone(),
+        encryption.clone(),
+    ));
+    let provider = Arc::new(NamedProvider::default());
+    let domain_service = Arc::new(DomainService::new(
+        db.clone(),
+        provider.clone(),
+        repository.clone(),
+        encryption,
+    ));
+    // The canonical row first (create_domain refuses a case-only
+    // duplicate); the legacy row is one an earlier version stored.
+    let canonical = domain_service
+        .create_domain("app.example.com", "http-01")
+        .await
+        .expect("canonical row");
+    let legacy = temps_entities::domains::ActiveModel {
+        domain: Set("App.Example.COM".to_string()),
+        status: Set("pending".to_string()),
+        is_wildcard: Set(false),
+        verification_method: Set("http-01".to_string()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("legacy row");
+    let state = Arc::new(DomainAppState {
+        tls_service: Arc::new(TlsService::new(repository.clone(), provider.clone()).unwrap()),
+        repository: repository.clone(),
+        domain_service,
+        dns_provider_service: None,
+        audit_service: Arc::new(RecordingAudit::default()),
+        telemetry: Arc::new(NoopTelemetryReporter),
+        sensitive_action_authorizer: Arc::new(AllowAllSensitiveActions),
+        address_records: unused_address_records(),
+    });
+    let router = temps_domains::configure_routes().with_state(state);
+    let call = |method: Method, uri: String| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        request.extensions_mut().insert(auth(vec![
+            Permission::DomainsRead,
+            Permission::DomainsWrite,
+        ]));
+        request.extensions_mut().insert(metadata());
+        let router = router.clone();
+        async move {
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&body).to_string())
+        }
+    };
+    let canonical_untouched = || async {
+        let row = temps_entities::domains::Entity::find_by_id(canonical.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row, canonical, "the canonical row was changed");
+        assert!(repository
+            .find_acme_order_by_domain(canonical.id)
+            .await
+            .unwrap()
+            .is_none());
+    };
+
+    let (status, body) = call(Method::POST, format!("/domains/{}/order", legacy.id)).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(repository
+        .find_acme_order_by_domain(legacy.id)
+        .await
+        .unwrap()
+        .is_some());
+    canonical_untouched().await;
+
+    let (status, body) = call(
+        Method::POST,
+        format!("/domains/{}/order/finalize", legacy.id),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    let issued = temps_entities::domains::Entity::find_by_id(legacy.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        issued.certificate.as_deref(),
+        Some("certificate for App.Example.COM")
+    );
+    canonical_untouched().await;
+
+    let (status, body) = call(Method::POST, format!("/domains/{}/order", legacy.id)).await;
+    assert!(status.is_success(), "{status}: {body}");
+    let (status, body) = call(Method::DELETE, format!("/domains/{}/order", legacy.id)).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(repository
+        .find_acme_order_by_domain(legacy.id)
+        .await
+        .unwrap()
+        .is_none());
+    canonical_untouched().await;
+    assert_eq!(
+        *provider.0.lock().unwrap(),
+        [
+            "provision App.Example.COM",
+            "complete App.Example.COM",
+            "provision App.Example.COM",
+            "cancel App.Example.COM",
+        ]
+    );
 }

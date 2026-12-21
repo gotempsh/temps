@@ -744,17 +744,19 @@ impl DomainService {
         .await
     }
 
-    /// [`Self::request_challenge`] without `ssl_certificate_failed` telemetry,
-    /// for the renewal scheduler, which reports every renewal outcome itself
-    /// (including failures before an ACME order exists).
+    /// [`Self::request_challenge_for_id`] without `ssl_certificate_failed`
+    /// telemetry, for the renewal scheduler, which reports every renewal
+    /// outcome itself (including failures before an ACME order exists). By
+    /// id: the scheduler pages rows by id, and the row it read is the one it
+    /// renews, never another its name resolves to.
     pub(crate) async fn request_challenge_unreported(
         &self,
-        domain_name: &str,
+        domain_id: i32,
         user_email: &str,
         challenge: ChallengeType,
     ) -> Result<ChallengeData, DomainServiceError> {
         self.request_challenge_with(
-            DomainLookup::Name(domain_name),
+            DomainLookup::Id(domain_id),
             user_email,
             false,
             Some(challenge),
@@ -1193,15 +1195,15 @@ impl DomainService {
             .await
     }
 
-    /// [`Self::complete_challenge`] without `ssl_certificate_failed`
+    /// [`Self::complete_challenge_for_id`] without `ssl_certificate_failed`
     /// telemetry, for the renewal scheduler (see
     /// [`Self::request_challenge_unreported`]).
     pub(crate) async fn complete_challenge_unreported(
         &self,
-        domain_name: &str,
+        domain_id: i32,
         user_email: &str,
     ) -> Result<domains::Model, DomainServiceError> {
-        self.complete_challenge_with(DomainLookup::Name(domain_name), user_email, false, None)
+        self.complete_challenge_with(DomainLookup::Id(domain_id), user_email, false, None)
             .await
     }
 
@@ -1677,18 +1679,19 @@ impl DomainService {
 
     /// Delete one domain and its certificates.
     ///
-    /// The row is resolved to at most one, then deleted by its primary key:
+    /// Only the row stored with exactly `domain_name` is deleted, by its
+    /// primary key: a delete never folds case or trims a spelling to reach
+    /// another row. A legacy row kept with its capitals (`App.Example.com`)
+    /// is deleted by that spelling; the `app.example.com` row next to it
+    /// only by its own. So a delete retried after its response was lost is
+    /// `NotFound`, never a delete of the other row and its certificate.
     ///
-    /// 1. the row stored with exactly `domain_name`, so a legacy row kept
-    ///    with its capitals (`App.Example.com`) is deleted by that spelling
-    ///    even when an `app.example.com` row exists too;
-    /// 2. only if there is none, the row stored under the canonical form of
-    ///    `domain_name` ([`normalize_domain_name`]), so `App.Example.com`
-    ///    deletes the `app.example.com` row `create_domain` stored.
-    ///
-    /// Case is never folded beyond that: a name never reaches a legacy row
-    /// stored with other capitals than its own, so a retried delete under the
-    /// canonical spelling is `NotFound` and leaves such a row alone.
+    /// The row is read `FOR UPDATE` and deleted in one transaction with the
+    /// ACME certificate copies stored under the name it has while locked: a
+    /// write that renames it at the same moment (an import moving it to its
+    /// canonical name, its copies with it) either lands first, and the
+    /// spelling no longer finds it, or waits until the row and its copies
+    /// are gone. No private key is left behind under the other name.
     ///
     /// Returns the row that was deleted, so the caller can record which one
     /// (its id and stored name) rather than the spelling it was asked for.
@@ -1696,27 +1699,17 @@ impl DomainService {
         &self,
         domain_name: &str,
     ) -> Result<domains::Model, DomainServiceError> {
+        use sea_orm::QuerySelect;
         info!("Deleting domain: {}", domain_name);
 
-        let canonical = normalize_domain_name(domain_name);
-        let mut domain = None;
-        for name in [domain_name, canonical.as_str()] {
-            if name.is_empty() {
-                continue;
-            }
-            domain = domains::Entity::find()
-                .filter(domains::Column::Domain.eq(name))
-                .one(self.db.as_ref())
-                .await?;
-            if domain.is_some() || canonical == domain_name {
-                break;
-            }
-        }
-        let domain = domain.ok_or_else(|| DomainServiceError::NotFound(domain_name.to_string()))?;
-        let result = domains::Entity::delete_by_id(domain.id)
-            .exec(self.db.as_ref())
-            .await?;
-
+        let txn = self.db.begin().await?;
+        let domain = domains::Entity::find()
+            .filter(domains::Column::Domain.eq(domain_name))
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or_else(|| DomainServiceError::NotFound(domain_name.to_string()))?;
+        let result = domains::Entity::delete_by_id(domain.id).exec(&txn).await?;
         if result.rows_affected == 0 {
             return Err(DomainServiceError::NotFound(domain_name.to_string()));
         }
@@ -1724,8 +1717,9 @@ impl DomainService {
         // Clean up related data - acme_orders will be deleted via ON DELETE CASCADE
         tls_acme_certificates::Entity::delete_many()
             .filter(tls_acme_certificates::Column::Domain.eq(domain.domain.as_str()))
-            .exec(self.db.as_ref())
+            .exec(&txn)
             .await?;
+        txn.commit().await?;
 
         info!(
             domain_id = domain.id,
@@ -1814,12 +1808,29 @@ impl DomainService {
         &self,
         domain_name: &str,
     ) -> Result<domains::Model, DomainServiceError> {
-        info!("Canceling order and resetting domain: {}", domain_name);
+        self.cancel_order_with(DomainLookup::Name(domain_name))
+            .await
+    }
+
+    /// [`Self::cancel_order`] for the row with id `domain_id`, never another
+    /// row its name resolves to (see [`Self::request_challenge_for_id`]).
+    pub async fn cancel_order_for_id(
+        &self,
+        domain_id: i32,
+    ) -> Result<domains::Model, DomainServiceError> {
+        self.cancel_order_with(DomainLookup::Id(domain_id)).await
+    }
+
+    async fn cancel_order_with(
+        &self,
+        target: DomainLookup<'_>,
+    ) -> Result<domains::Model, DomainServiceError> {
+        info!("Canceling order and resetting domain: {}", target);
 
         // Find the domain
-        let domain = find_domain_row_by_name(self.db.as_ref(), domain_name)
-            .await?
-            .ok_or_else(|| DomainServiceError::NotFound(domain_name.to_string()))?;
+        let domain = self.find_domain(target).await?;
+        let domain_name_owned = domain.domain.clone();
+        let domain_name = domain_name_owned.as_str();
 
         // Clean up ACME order if exists
         if let Some(order) = self.repository.find_acme_order_by_domain(domain.id).await? {
@@ -6009,9 +6020,14 @@ mod tests {
             .unwrap()
             .is_none());
 
-        // A spelling no row is stored under deletes the canonical row; the
-        // legacy row sharing its name ignoring case survives.
-        service.delete_domain("App.Example.TEST").await.unwrap();
+        // A spelling no row is stored under deletes nothing; each row goes
+        // only by its own spelling, and the legacy row sharing the name
+        // ignoring case survives.
+        assert!(matches!(
+            service.delete_domain("App.Example.TEST").await,
+            Err(DomainServiceError::NotFound(_))
+        ));
+        service.delete_domain("app.example.test").await.unwrap();
         assert!(domains::Entity::find_by_id(created.id)
             .one(db)
             .await
@@ -6063,10 +6079,11 @@ mod tests {
         )
     }
 
-    /// A name typed with capitals deletes the row stored lowercase, with
-    /// its certificate.
+    /// A name typed with other capitals, or a trailing dot, deletes nothing:
+    /// a delete reaches only the row stored with exactly its spelling. The
+    /// row stored lowercase goes, with its certificate, by its own name.
     #[tokio::test]
-    async fn test_delete_domain_by_capitals_deletes_the_canonical_row() {
+    async fn test_delete_domain_by_other_capitals_deletes_nothing() {
         let Some((test_db, service)) = normalization_test_service("delete by capitals").await
         else {
             return;
@@ -6085,7 +6102,13 @@ mod tests {
             .await
             .unwrap();
 
-        service.delete_domain("App.Example.TEST.").await.unwrap();
+        let all = remaining(db).await;
+        assert!(matches!(
+            service.delete_domain("App.Example.TEST.").await,
+            Err(DomainServiceError::NotFound(_))
+        ));
+        assert_eq!(remaining(db).await, all);
+        service.delete_domain("app.example.test").await.unwrap();
 
         assert_eq!(remaining(db).await, (vec![other.id], vec![]));
     }
@@ -6114,6 +6137,17 @@ mod tests {
         // Legacy spelling first: only the legacy row goes.
         let ((c, c_cert), (_, _)) = pair("shop.example.test", "Shop.Example.TEST").await;
         service.delete_domain("Shop.Example.TEST").await.unwrap();
+        assert_eq!(remaining(db).await, (vec![c], vec![c_cert]));
+        // The same request retried (its response was lost) is NotFound: it
+        // never falls back to the canonical row and its certificate.
+        let err = service
+            .delete_domain("Shop.Example.TEST")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, DomainServiceError::NotFound(n) if n == "Shop.Example.TEST"),
+            "{err:?}"
+        );
         assert_eq!(remaining(db).await, (vec![c], vec![c_cert]));
         // Then the canonical spelling, and its retries find nothing.
         service.delete_domain("shop.example.test").await.unwrap();
@@ -6150,6 +6184,64 @@ mod tests {
         );
         service.delete_domain("Cart.Example.TEST").await.unwrap();
         assert_eq!(remaining(db).await, (vec![], vec![]));
+    }
+
+    /// A delete racing a write that renames the row (an import moving a
+    /// legacy row to its canonical name, its ACME copy with it) never leaves
+    /// that copy, with its private key, behind: either the rename lands
+    /// first and the old spelling finds nothing, or the row and its copy go
+    /// together.
+    #[tokio::test]
+    async fn test_delete_domain_racing_a_rename_leaves_no_certificate_copy() {
+        use sea_orm::{ConnectionTrait, TransactionTrait};
+        let Some((test_db, service)) = normalization_test_service("delete racing rename").await
+        else {
+            return;
+        };
+        let db = test_db.db.clone();
+        let row = delete_test_row("Race.Example.TEST")
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+        delete_test_cert("Race.Example.TEST")
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+
+        // The rename holds the row while it moves the row and its copy.
+        let rename = db.begin().await.unwrap();
+        rename
+            .execute_unprepared(&format!(
+                "UPDATE domains SET domain = 'race.example.test' WHERE id = {}",
+                row.id
+            ))
+            .await
+            .unwrap();
+        rename
+            .execute_unprepared(
+                "UPDATE tls_acme_certificates SET domain = 'race.example.test' \
+                 WHERE domain = 'Race.Example.TEST'",
+            )
+            .await
+            .unwrap();
+        let service = Arc::new(service);
+        let deleting = {
+            let service = service.clone();
+            tokio::spawn(async move { service.delete_domain("Race.Example.TEST").await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        rename.commit().await.unwrap();
+        let deleted = deleting.await.unwrap();
+
+        let (rows, copies) = remaining(db.as_ref()).await;
+        match deleted {
+            Ok(_) => assert_eq!((rows, copies), (vec![], vec![]), "a copy was left behind"),
+            Err(DomainServiceError::NotFound(_)) => {
+                assert_eq!(rows, vec![row.id]);
+                assert_eq!(copies.len(), 1);
+            }
+            Err(other) => panic!("{other:?}"),
+        }
     }
 
     /// `cert-status` for a name with several legacy spellings and no
