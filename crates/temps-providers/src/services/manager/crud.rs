@@ -1174,13 +1174,34 @@ impl ExternalServiceManager {
         self.get_service_info(service_id).await
     }
 
-    /// Whether the engine of `service`, as `parameters` select it, applies
-    /// a new image through its upgrade ([`ExternalService::supports_upgrade`]).
-    fn engine_upgrades(
+    /// For an image edit of `service` (stored with `stored`, edited to
+    /// `parameters`): whether its engine applies a new image through its
+    /// upgrade ([`ExternalService::supports_upgrade`]). Refused, before
+    /// anything is written, for an imported service: its container is the
+    /// operator's, which Temps never recreates, so a new image would be
+    /// saved and reported while the old one keeps running (#2555 review).
+    fn image_edit_upgrades(
         &self,
         service: &external_services::Model,
+        stored: &HashMap<String, serde_json::Value>,
         parameters: &HashMap<String, serde_json::Value>,
     ) -> Result<bool, ExternalServiceError> {
+        if let Some(container) = service
+            .container_name
+            .as_deref()
+            .or_else(|| imported_container_name(stored))
+        {
+            return Err(ExternalServiceError::ParameterValidationFailed {
+                service_id: service.id,
+                reason: format!(
+                    "'docker_image' of service '{}' cannot be changed: it was imported from \
+                     container '{container}', which is the operator's and which Temps never \
+                     recreates, so it would keep running its current image. Change the image of \
+                     that container itself; nothing was changed",
+                    service.name
+                ),
+            });
+        }
         let service_type = ServiceType::from_str(&service.service_type).map_err(|_| {
             ExternalServiceError::InvalidServiceType {
                 id: service.id,
@@ -1586,7 +1607,8 @@ impl ExternalServiceManager {
         {
             return Ok(self.get_service_info(service_id).await?);
         }
-        let engine_upgrades = !image_changed || self.engine_upgrades(&service, &existing_params)?;
+        let engine_upgrades = !image_changed
+            || self.image_edit_upgrades(&service, &stored_params, &existing_params)?;
         match update_preflight(&service, image_changed, other_change, engine_upgrades) {
             UpdatePreflight::Refuse(reason) => {
                 return Err(ExternalServiceError::UpdateRefused {
@@ -1734,10 +1756,9 @@ impl ExternalServiceManager {
             .await
         {
             Ok(info) => Ok(info),
-            Err(error) => Err(ServiceUpdateFailure::after_commit(
-                self.set_unapplied_ports_back(service_id, &stored_params, error)
-                    .await,
-            )),
+            Err(failure) => Err(self
+                .settle_failed_update(&service, &stored_params, failure)
+                .await),
         }
     }
 
@@ -1793,6 +1814,15 @@ impl ExternalServiceManager {
                 &format!("changing its '{port}'"),
             )
             .await?;
+        }
+        // A new image applied by recreating the container (an engine
+        // without an upgrade): checked against the engine's image policy and
+        // pulled before anything is saved or stopped, so an image that
+        // cannot be used never leaves the service down or stored with an
+        // image it does not run (#2555 review).
+        if existing_params.get("docker_image") != stored_params.get("docker_image") {
+            self.ensure_new_image_available(service, existing_params)
+                .await?;
         }
         // Enabling a MongoDB replica set also means a new container (the
         // flag is on its command line): refuse before saving when the data
@@ -1991,23 +2021,36 @@ impl ExternalServiceManager {
         stored_params: &HashMap<String, serde_json::Value>,
         snapshot: super::apply_rollback::OriginalSnapshot,
         held: &TlsLockHeld<'_>,
-    ) -> Result<ExternalServiceInfo, ExternalServiceError> {
+    ) -> Result<ExternalServiceInfo, super::apply_rollback::SavedUpdateFailure> {
+        use super::apply_rollback::SavedUpdateFailure;
+        // Anything that fails before a container is stopped applied
+        // nothing: the caller puts the previous record back (#2555 review).
+        let before_stop = SavedUpdateFailure::BeforeStop;
         // The apply stops and recreates one standalone container. A cluster
         // has members instead, and must never reach it: the preflight
         // refuses its edits, and this holds whatever calls it (#2555
         // review).
-        let service = self.get_service(service_id).await?;
+        let service = self.get_service(service_id).await.map_err(before_stop)?;
         if service.topology != "standalone" {
-            return Err(ExternalServiceError::UpdateRefused {
+            return Err(before_stop(ExternalServiceError::UpdateRefused {
                 id: service_id,
                 reason: format!(
                     "service '{}' is a {} service: applying an edit recreates a single standalone \
                      container, which would start an empty server beside its members",
                     service.name, service.topology
                 ),
-            });
+            }));
         }
         let renamed = pre_rename_instance.is_some();
+
+        // Before the container is created under the new name, which is
+        // where the engines look its healthcheck overrides up; and before
+        // anything is stopped, so a failure here applied nothing.
+        if renamed {
+            self.republish_healthcheck_overrides(service_id)
+                .await
+                .map_err(before_stop)?;
+        }
 
         if let Some(old_instance) = pre_rename_instance {
             if let Err(e) = old_instance.stop().await {
@@ -2018,19 +2061,23 @@ impl ExternalServiceManager {
             }
         }
 
-        // Before the container is created under the new name, which is
-        // where the engines look its healthcheck overrides up.
-        if renamed {
-            self.republish_healthcheck_overrides(service_id).await?;
-        }
-
         // Reinitialize the service (this will stop, remove, and recreate the container with new image)
         // A failure after the container is stopped puts the previous host
         // ports and the service's state back (#2555 review).
-        self.initialize_service_reverting(service_id, held, Some(stored_params), Some(snapshot))
-            .await?;
+        let mut reached_stop = renamed;
+        self.initialize_service_reverting(
+            service_id,
+            held,
+            Some(stored_params),
+            Some(snapshot),
+            &mut reached_stop,
+        )
+        .await
+        .map_err(|error| SavedUpdateFailure::after(reached_stop, error))?;
 
-        self.get_service_info(service_id).await
+        self.get_service_info(service_id)
+            .await
+            .map_err(SavedUpdateFailure::AfterStop)
     }
 
     /// Delete a service that no project links to: its record first, then its

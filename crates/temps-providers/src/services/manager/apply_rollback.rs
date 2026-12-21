@@ -34,7 +34,7 @@ use chrono::Utc;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use std::collections::{BTreeMap, HashMap};
 use temps_entities::external_services;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// The service's container as it was before it was stopped to apply the
 /// stored configuration.
@@ -138,6 +138,26 @@ impl LiveAfterFailure {
                 Some(original) if original.id == id => Self::Original,
                 _ => Self::Replacement { running },
             },
+        }
+    }
+}
+
+/// How an apply of a saved update failed: before any of the service's
+/// containers was stopped (nothing was applied) or after.
+#[derive(Debug)]
+pub(super) enum SavedUpdateFailure {
+    BeforeStop(ExternalServiceError),
+    AfterStop(ExternalServiceError),
+}
+
+impl SavedUpdateFailure {
+    /// `error`, after the apply did (`reached_stop`) or did not stop a
+    /// container.
+    pub(super) fn after(reached_stop: bool, error: ExternalServiceError) -> Self {
+        if reached_stop {
+            Self::AfterStop(error)
+        } else {
+            Self::BeforeStop(error)
         }
     }
 }
@@ -305,6 +325,19 @@ impl ExternalServiceManager {
         failure: ApplyFailure,
     ) -> ExternalServiceError {
         let service_id = service.id;
+        // Inside a guarded recreate of this container (#1415) the original
+        // is set aside, not gone: the guard puts it back after this returns,
+        // and its caller records the state that leaves. Nothing is put back
+        // or recorded here, or the row would say `stopped` while the guard
+        // runs the original again (#2555 review).
+        if crate::externalsvc::recreate_guard::recreating(container_name) {
+            debug!(
+                service_id,
+                container = %container_name,
+                "Initialization inside a guarded recreate failed; the guard restores the original"
+            );
+            return Self::failure_error(service_id, &service.name, failure).0;
+        }
         // What happened is decided by what holds the container's name now,
         // not by which call failed: an `init` that only loaded the
         // configuration replaced nothing, and a `start` that failed after a
@@ -317,10 +350,21 @@ impl ExternalServiceManager {
                 .await;
             match live {
                 LiveAfterFailure::Replacement { running } => {
+                    // Storing what a completed `init` inferred failed: the
+                    // replacement initialized. Any other failure came from
+                    // `init` or `start` themselves.
+                    let initialized = matches!(failure, ApplyFailure::Committed { .. });
                     let (error, live_ports) =
                         Self::failure_error(service_id, &service.name, failure);
                     let lifecycle = self
-                        .settle_replacement(service, instance, container_name, was_stopped, running)
+                        .settle_replacement(
+                            service,
+                            instance,
+                            container_name,
+                            was_stopped,
+                            running,
+                            initialized,
+                        )
                         .await;
                     return self
                         .keep_committed_replacement(
@@ -387,6 +431,19 @@ impl ExternalServiceManager {
             Some(previous) => self.put_previous_ports_back(service_id, previous).await,
             None => PortsPutBack::NotEdited,
         };
+        // The original runs its own image: an edited image is set back too,
+        // so a retry is an edit again, never "already selected" (#2555
+        // review).
+        // `service` is the row as the update saved it: only an update that
+        // edited the image has one to put back.
+        let image_edited = |previous: &HashMap<String, serde_json::Value>| {
+            self.parameters_of(service).map_or(true, |saved| {
+                saved.get("docker_image") != previous.get("docker_image")
+            })
+        };
+        if let Some(previous) = previous.filter(|previous| image_edited(previous)) {
+            self.put_previous_image_back(service_id, previous).await;
+        }
         let lifecycle = match original.as_ref().filter(|o| o.running && !was_stopped) {
             // The guard did not confirm the original is back as it was: a
             // replacement it could not remove may still run on the same
@@ -614,7 +671,12 @@ impl ExternalServiceManager {
     /// Bring a replacement that holds the service's name into the state the
     /// service was in: a service that was stopped has a running replacement
     /// stopped, and a service that was running whose replacement does not
-    /// run is recorded `stopped`. Returns what to add to the error.
+    /// run is recorded `stopped`. A service that was running whose
+    /// replacement runs but failed to initialize (`initialized` false:
+    /// Garage without a quorum, a readiness probe that timed out) is
+    /// recorded `failed`: nothing
+    /// confirmed it serves, and the `running` it had described the original
+    /// (#2555 review). Returns what to add to the error.
     async fn settle_replacement(
         &self,
         service: &external_services::Model,
@@ -622,6 +684,7 @@ impl ExternalServiceManager {
         container: &str,
         was_stopped: bool,
         running: bool,
+        initialized: bool,
     ) -> Option<String> {
         match (was_stopped, running) {
             (true, true) => {
@@ -666,7 +729,20 @@ impl ExternalServiceManager {
                 )
                 .await,
             ),
-            _ => None,
+            (false, true) if initialized => None,
+            (false, true) => Some(
+                self.record_state(
+                    service.id,
+                    "failed",
+                    &format!(
+                        "its replacement container '{container}' runs, but the update failed \
+                         before it was confirmed serving; it is recorded failed until it is \
+                         started or updated again"
+                    ),
+                )
+                .await,
+            ),
+            (true, false) => None,
         }
     }
 
@@ -729,23 +805,111 @@ impl ExternalServiceManager {
         Ok(())
     }
 
-    /// Store `previous`, the whole configuration as read before an update,
-    /// again over what the update saved, when it failed before anything was
-    /// stopped: nothing of it was applied (#2555 review). A failure is
-    /// logged; the update's own error is what the caller reports.
-    pub(super) async fn put_previous_configuration_back(
+    /// What an update that saved its configuration and then failed
+    /// (`failure`) leaves stored, and how it is reported. Before a container
+    /// was stopped nothing was applied: the record `original` (as read
+    /// before the update) is stored again, configuration `previous` and name
+    /// included, and the update is reported as not saved. Should that store
+    /// fail, or once a container was stopped, the update stays saved and is
+    /// reported as committed, with an unapplied host port set back
+    /// ([`Self::set_unapplied_ports_back`]) (#2555 review).
+    pub(super) async fn settle_failed_update(
+        &self,
+        original: &external_services::Model,
+        previous: &HashMap<String, serde_json::Value>,
+        failure: SavedUpdateFailure,
+    ) -> ServiceUpdateFailure {
+        let service_id = original.id;
+        match failure {
+            SavedUpdateFailure::BeforeStop(error) => {
+                match self.put_previous_record_back(original, previous).await {
+                    Ok(()) => {
+                        info!(
+                            service_id,
+                            error = %error,
+                            "Stored the previous configuration of service {} again: its update \
+                             failed before its container was stopped",
+                            service_id
+                        );
+                        error.into()
+                    }
+                    Err(store_error) => {
+                        error!(
+                            service_id,
+                            error = %store_error,
+                            "Could not store the previous configuration of service {} again \
+                             after its update failed before its container was stopped",
+                            service_id
+                        );
+                        ServiceUpdateFailure::after_commit(error)
+                    }
+                }
+            }
+            SavedUpdateFailure::AfterStop(error) => ServiceUpdateFailure::after_commit(
+                self.set_unapplied_ports_back(service_id, previous, error)
+                    .await,
+            ),
+        }
+    }
+
+    /// Store the record `original` was before an update again over what
+    /// the update saved: its configuration `previous`, and its name and slug
+    /// when the update renamed it. The healthcheck overrides are published
+    /// again under the name put back. Nothing is written when nothing
+    /// differs.
+    async fn put_previous_record_back(
+        &self,
+        original: &external_services::Model,
+        previous: &HashMap<String, serde_json::Value>,
+    ) -> Result<(), ExternalServiceError> {
+        let service_id = original.id;
+        let current = self.get_service(service_id).await?;
+        let renamed = current.name != original.name;
+        if !renamed && &self.get_service_parameters(service_id).await? == previous {
+            return Ok(());
+        }
+        let mut active: external_services::ActiveModel = current.into();
+        active.config = sea_orm::Set(Some(self.encrypt_parameters(previous)?));
+        if renamed {
+            active.name = sea_orm::Set(original.name.clone());
+            active.slug = sea_orm::Set(original.slug.clone());
+        }
+        active.updated_at = sea_orm::Set(Utc::now());
+        self.persist_service_config(service_id, active).await?;
+        if renamed {
+            if let Err(publish_error) = self.republish_healthcheck_overrides(service_id).await {
+                warn!(
+                    service_id,
+                    error = %publish_error,
+                    "Could not publish the healthcheck overrides of service {} under its \
+                     previous name again",
+                    service_id
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Store the image `previous` names again over what is stored now, when
+    /// they differ: the original container, which runs it, is the one put
+    /// back. Logged; a failure leaves the edited image stored.
+    async fn put_previous_image_back(
         &self,
         service_id: i32,
         previous: &HashMap<String, serde_json::Value>,
     ) {
         let stored = async {
-            let current = self.get_service_parameters(service_id).await?;
-            if &current == previous {
+            let mut current = self.get_service_parameters(service_id).await?;
+            if current.get("docker_image") == previous.get("docker_image") {
                 return Ok(false);
             }
+            match previous.get("docker_image") {
+                Some(image) => current.insert("docker_image".to_string(), image.clone()),
+                None => current.remove("docker_image"),
+            };
             let service = self.get_service(service_id).await?;
             let mut active: external_services::ActiveModel = service.into();
-            active.config = sea_orm::Set(Some(self.encrypt_parameters(previous)?));
+            active.config = sea_orm::Set(Some(self.encrypt_parameters(&current)?));
             active.updated_at = sea_orm::Set(Utc::now());
             self.persist_service_config(service_id, active).await?;
             Ok::<bool, ExternalServiceError>(true)
@@ -754,16 +918,15 @@ impl ExternalServiceManager {
         match stored {
             Ok(true) => info!(
                 service_id,
-                "Stored the previous configuration of service {} again: its update failed \
-                 before its container was stopped",
+                "Stored the previous image of service {} again: its original container, which \
+                 runs it, was put back",
                 service_id
             ),
             Ok(false) => {}
             Err(store_error) => error!(
                 service_id,
                 error = %store_error,
-                "Could not store the previous configuration of service {} again after its \
-                 update failed before its container was stopped",
+                "Could not store the previous image of service {} again after its update failed",
                 service_id
             ),
         }
@@ -1706,16 +1869,23 @@ mod tests {
             fake.calls()
         );
         drop(manager);
-        let log = format!(
-            "{:?}",
-            Arc::try_unwrap(db)
-                .unwrap_or_else(|_| panic!("the connection is still shared"))
-                .into_transaction_log()
-        );
+        let log = Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("the connection is still shared"))
+            .into_transaction_log();
+        let writes: Vec<String> = log
+            .iter()
+            .map(|statement| format!("{statement:?}"))
+            .filter(|statement| statement.contains("sql: \"UPDATE"))
+            .collect();
+        // Review of #2555: the replacement runs but never initialized, so
+        // the `running` the original had is not kept; only the state is
+        // written, never the previous port.
+        assert_eq!(writes.len(), 1, "{writes:?}");
         assert!(
-            !log.contains("UPDATE"),
-            "the previous port is not put back: {log}"
+            writes[0].contains("\"failed\""),
+            "recorded failed: {writes:?}"
         );
+        assert!(!writes[0].contains("\"config\""), "{writes:?}");
     }
 
     /// When nothing holds the container's name after the failure, there is
@@ -1945,6 +2115,96 @@ mod tests {
 
         restored_ports(&error);
         assert!(!started_original(&fake), "calls: {:?}", fake.calls());
+    }
+
+    /// Review of #2555: a Garage image edit to a tag that does not exist
+    /// stopped the container, failed, and recovery put back only the
+    /// ports: the new tag stayed stored while the original ran the old
+    /// image, so an identical retry was answered 200. The original runs its
+    /// own image, so the previous one is stored again with it; an update
+    /// that did not edit the image writes nothing for it.
+    #[tokio::test]
+    async fn a_failed_image_edit_stores_the_previous_image_again() {
+        let with_image = |image: &str| {
+            let mut value = parameters(PREVIOUS);
+            value["docker_image"] = serde_json::json!(image);
+            value
+        };
+        let rollback = |saved: &str| {
+            let saved = encrypted_service_model(7, with_image(saved));
+            Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results(std::iter::repeat_n(vec![saved], 8))
+                    .append_exec_results(std::iter::repeat_n(
+                        sea_orm::MockExecResult {
+                            last_insert_id: 0,
+                            rows_affected: 1,
+                        },
+                        4,
+                    ))
+                    .into_connection(),
+            )
+        };
+        let previous: HashMap<String, serde_json::Value> =
+            serde_json::from_value(with_image("postgres:18-alpine")).expect("parameters");
+        let encryption =
+            temps_core::EncryptionService::new_from_password("service-parameter-reveal-test");
+
+        for (saved, image_written) in [("postgres:99-missing", true), ("postgres:18-alpine", false)]
+        {
+            let fake = temps_docker_capture::FakeDocker::start()
+                .await
+                .expect("start the fake Docker API");
+            original_container(&fake, false);
+            let db = rollback(saved);
+            let manager = manager(db.clone(), &fake);
+            let mut service = encrypted_service_model(7, with_image(saved));
+            service.status = "stopped".to_string();
+
+            manager
+                .roll_back_failed_apply(
+                    &service,
+                    ServiceType::Postgres,
+                    true,
+                    original(),
+                    Some(&previous),
+                    None,
+                    "postgres-postgres-test",
+                    docker_failure(),
+                )
+                .await;
+
+            drop(manager);
+            let log = Arc::try_unwrap(db)
+                .unwrap_or_else(|_| panic!("the connection is still shared"))
+                .into_transaction_log();
+            let stored_images: Vec<String> = log
+                .iter()
+                .flat_map(|transaction| transaction.statements().to_vec())
+                .filter(|statement| statement.sql.starts_with("UPDATE"))
+                .flat_map(|statement| statement.values.map(|values| values.0).unwrap_or_default())
+                .filter_map(|value| match value {
+                    sea_orm::Value::String(Some(text)) => encryption.decrypt_string(&text).ok(),
+                    _ => None,
+                })
+                .filter_map(|config| {
+                    serde_json::from_str::<serde_json::Value>(&config)
+                        .ok()?
+                        .get("docker_image")?
+                        .as_str()
+                        .map(str::to_string)
+                })
+                .collect();
+            if image_written {
+                assert_eq!(
+                    stored_images,
+                    vec!["postgres:18-alpine".to_string()],
+                    "{saved}"
+                );
+            } else {
+                assert!(stored_images.is_empty(), "{saved}: {stored_images:?}");
+            }
+        }
     }
 
     /// Review of #2555: once the engine's `init` replaced the container (the

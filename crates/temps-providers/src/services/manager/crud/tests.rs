@@ -4374,11 +4374,13 @@ async fn the_apply_refuses_a_cluster_whoever_calls_it() {
         .await
         .expect_err("a cluster never reaches the standalone apply");
     match error {
-        ExternalServiceError::UpdateRefused { id, reason } => {
+        super::super::apply_rollback::SavedUpdateFailure::BeforeStop(
+            ExternalServiceError::UpdateRefused { id, reason },
+        ) => {
             assert_eq!(id, 7);
             assert!(reason.contains("cluster"), "{reason}");
         }
-        other => panic!("expected UpdateRefused, got {other:?}"),
+        other => panic!("expected UpdateRefused before any stop, got {other:?}"),
     }
     assert!(fake.calls().is_empty(), "{:?}", fake.calls());
 }
@@ -4564,5 +4566,259 @@ async fn an_update_whose_original_cannot_be_read_saves_and_stops_nothing() {
             .all(|call| !call.path.ends_with("/stop")),
         "nothing is stopped: {:?}",
         fake.calls()
+    );
+}
+
+/// Review of #2555: a port edit was saved, then the apply failed before it
+/// stopped anything (reading the service again, or preparing its managed
+/// TLS), outside the rollback that only runs after the stop. The edited
+/// port stayed stored while the container kept the previous one, so
+/// deployments failed the endpoint check and an identical retry answered
+/// 200. Through the update itself: a failure before the stop stores the
+/// previous configuration again, stops nothing, and is reported as not
+/// saved, which a committed replacement never is.
+#[tokio::test]
+async fn a_port_edit_whose_apply_fails_before_the_stop_is_put_back() {
+    let fake = temps_docker_capture::FakeDocker::start()
+        .await
+        .expect("start the fake Docker API");
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/containers/postgres-postgres-test/json",
+        200,
+        serde_json::json!({
+            "Id": "original",
+            "Name": "/postgres-postgres-test",
+            "Config": {
+                "Env": ["PGDATA=/var/lib/postgresql/18/docker"],
+                "Labels": { "temps.service_name": "postgres-test" },
+            },
+            "HostConfig": { "PortBindings": {
+                "5432/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "5432" }]
+            } },
+            "State": { "Running": true },
+            "Mounts": [{
+                "Type": "volume",
+                "Name": "postgres-postgres-test_data",
+                "Destination": "/var/lib/postgresql",
+            }],
+        }),
+    );
+    let service = encrypted_service_model(7, serde_json::json!({ "port": "5432" }));
+    let edited = encrypted_service_model(7, serde_json::json!({ "port": "5599" }));
+    let ok = sea_orm::MockExecResult {
+        last_insert_id: 0,
+        rows_affected: 1,
+    };
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            // Read, checked and saved.
+            .append_query_results([Vec::<temps_entities::postgres_major_upgrades::Model>::new()])
+            .append_query_results([
+                vec![service.clone()],
+                Vec::new(),
+                vec![service.clone()],
+                vec![service.clone()],
+                vec![edited.clone()],
+            ])
+            // The apply reads the service again, before stopping anything.
+            .append_query_errors([sea_orm::DbErr::Custom(
+                "connection reset before the stop".to_string(),
+            )])
+            // Put back.
+            .append_query_results([
+                vec![edited.clone()],
+                vec![edited.clone()],
+                vec![edited.clone()],
+                vec![service.clone()],
+            ])
+            .append_exec_results(std::iter::repeat_n(ok, 6))
+            .into_connection(),
+    );
+    let manager = fake_docker_manager(db.clone(), &fake);
+    let failure = manager
+        .update_service_if(
+            7,
+            UpdateExternalServiceRequest {
+                name: None,
+                parameters: HashMap::from([("port".to_string(), serde_json::json!("5599"))]),
+                docker_image: None,
+            },
+            || async { Ok::<(), ()>(()) },
+        )
+        .await
+        .expect("still allowed")
+        .expect_err("the apply failed");
+
+    assert!(
+        failure.error.to_string().contains("connection reset"),
+        "{}",
+        failure.error
+    );
+    assert!(
+        !failure.committed,
+        "the previous configuration is stored again: nothing of the edit is saved"
+    );
+    assert!(
+        fake.calls().iter().all(|call| call.method == "GET"),
+        "nothing was stopped or created: {:?}",
+        fake.calls()
+    );
+    drop(manager);
+    let log = log_of(db);
+    assert_eq!(
+        log.matches("sql: \"UPDATE").count(),
+        2,
+        "the edit is saved, then the previous configuration stored again: {log}"
+    );
+}
+
+/// An image-only edit of a local MariaDB service (an engine without an
+/// upgrade, which applies a new image by recreating its container) to
+/// `image`, with `service` stored. Returns the error, the Docker calls
+/// made and the statements run.
+async fn mariadb_image_edit(
+    service: external_services::Model,
+    image: &str,
+) -> (ExternalServiceError, Vec<String>, String) {
+    let fake = temps_docker_capture::FakeDocker::start()
+        .await
+        .expect("start the fake Docker API");
+    // No image is on the host, and none can be pulled.
+    fake.respond(
+        temps_docker_capture::Method::POST,
+        "/images/create",
+        404,
+        serde_json::json!({ "message": "manifest unknown" }),
+    );
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/images/",
+        404,
+        serde_json::json!({ "message": "No such image" }),
+    );
+    // The service, no other service by its name, then the service as each
+    // later step reads it.
+    let mut rows = vec![vec![service.clone()], Vec::new()];
+    rows.extend(std::iter::repeat_n(vec![service.clone()], 6));
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::postgres_major_upgrades::Model>::new()])
+            .append_query_results(rows)
+            .append_exec_results(std::iter::repeat_n(
+                sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                },
+                4,
+            ))
+            .into_connection(),
+    );
+    let manager = fake_docker_manager(db.clone(), &fake);
+    let failure = manager
+        .update_service_if(
+            7,
+            UpdateExternalServiceRequest {
+                name: None,
+                parameters: HashMap::new(),
+                docker_image: Some(image.to_string()),
+            },
+            || async { Ok::<(), ()>(()) },
+        )
+        .await
+        .expect("still allowed")
+        .expect_err("the edit is refused");
+    let calls = fake.calls().iter().map(|call| call.to_string()).collect();
+    drop(manager);
+    (failure.error, calls, log_of(db))
+}
+
+/// A MariaDB WAL-G image pinned by digest, as its image policy asks.
+fn mariadb_digest(fill: char) -> String {
+    format!(
+        "ghcr.io/gotempsh/mariadb-walg@sha256:{}",
+        fill.to_string().repeat(64)
+    )
+}
+
+fn mariadb_service() -> external_services::Model {
+    let mut service = encrypted_service_model(
+        7,
+        serde_json::json!({
+            "port": "3306",
+            "database": "app",
+            "username": "app",
+            "password": "service-admin-password",
+            "docker_image": mariadb_digest('a'),
+        }),
+    );
+    service.name = "orders".to_string();
+    service.service_type = "mariadb".to_string();
+    service.version = Some("11.4".to_string());
+    service
+}
+
+/// Review of #2555: an image edit of an engine without an upgrade (Garage,
+/// MariaDB) to a tag that does not exist was saved, the container stopped,
+/// and only then the pull failed; recovery put the ports back and kept the
+/// new tag stored. The image is pulled before anything is saved or
+/// stopped, and a failed pull is a validation error.
+#[tokio::test]
+async fn an_image_edit_to_a_tag_that_cannot_be_pulled_saves_and_stops_nothing() {
+    let missing = mariadb_digest('b');
+    let (error, calls, log) = mariadb_image_edit(mariadb_service(), &missing).await;
+
+    match &error {
+        ExternalServiceError::ParameterValidationFailed { service_id, reason } => {
+            assert_eq!(*service_id, 7);
+            assert!(reason.contains(&missing), "{reason}");
+        }
+        other => panic!("expected a validation error, got {other:?}"),
+    }
+    assert!(
+        calls.iter().any(|call| call.contains("/images/create")),
+        "the image was pulled first: {calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.contains("/containers") && !call.starts_with("GET")),
+        "no container was stopped, removed or created: {calls:?}"
+    );
+    assert_eq!(
+        log.matches("sql: \"UPDATE").count(),
+        0,
+        "nothing saved: {log}"
+    );
+}
+
+/// Review of #2555: an image edit of an imported MariaDB service saved the
+/// new image and answered 200, but an imported container is never
+/// recreated, so the old image kept running. It is refused before
+/// anything is written, saying why.
+#[tokio::test]
+async fn an_image_edit_of_an_imported_service_is_refused() {
+    let mut service = mariadb_service();
+    service.container_name = Some("operator-mariadb".to_string());
+
+    let (error, calls, log) = mariadb_image_edit(service, &mariadb_digest('c')).await;
+
+    match &error {
+        ExternalServiceError::ParameterValidationFailed { service_id, reason } => {
+            assert_eq!(*service_id, 7);
+            assert!(reason.contains("imported"), "{reason}");
+            assert!(reason.contains("operator-mariadb"), "{reason}");
+            assert!(reason.contains("nothing was changed"), "{reason}");
+        }
+        other => panic!("expected a validation error, got {other:?}"),
+    }
+    assert!(
+        calls.iter().all(|call| call.starts_with("GET")),
+        "nothing pulled, stopped or created: {calls:?}"
+    );
+    assert_eq!(
+        log.matches("sql: \"UPDATE").count(),
+        0,
+        "nothing saved: {log}"
     );
 }

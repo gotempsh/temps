@@ -805,7 +805,7 @@ async fn runtime_container(
         )
         .await
     {
-        Ok(info) if temps_providers_core::externalsvc::labelled_for(&info, owner) => {
+        Ok(info) if temps_providers_core::externalsvc::owned_by(&info, owner, container) => {
             Ok(RuntimeContainer::Owned)
         }
         Ok(_) => Ok(RuntimeContainer::NotOwned),
@@ -883,24 +883,17 @@ pub async fn provision_runtime_environment(
     resolve_runtime_target(&mut config, reach.connect_address())?;
     let instance = runtime_instance(&name, service_type, &config.parameters, docker.clone())?;
 
-    // Whether the service is imported is decided once, from the stored
-    // configuration the control plane sent, before this node adds anything
-    // to it. An imported service is the container it was imported from,
-    // and no other: nothing is adopted or renamed for it. A managed service
-    // is only a container carrying its ownership label: one that merely has
-    // the name is neither adopted nor trusted with the credentials, and the
-    // derived name is recorded only once the endpoint is verified as the
-    // service's own (#2555 review).
-    let imported = recorded_container_name(&config).is_some();
+    // A worker runs no imported service (an import creates the service on
+    // the control plane's host), so this is always a service Temps created:
+    // only a container carrying its ownership labels is adopted, renamed or
+    // trusted with the credentials. A stored `container_name` is the name
+    // the agent reported when it created the container, never an import
+    // marker (#2555 review).
     let owner = instance.get_name();
     let legacy_name = owner.clone();
     let canonical_name = instance.get_docker_container_name();
-    let canonical = if imported {
-        RuntimeContainer::Absent
-    } else {
-        runtime_container(&docker, &canonical_name, &owner).await?
-    };
-    let legacy = if imported || legacy_name == canonical_name {
+    let canonical = runtime_container(&docker, &canonical_name, &owner).await?;
+    let legacy = if legacy_name == canonical_name {
         RuntimeContainer::Absent
     } else {
         runtime_container(&docker, &legacy_name, &owner).await?
@@ -933,15 +926,17 @@ pub async fn provision_runtime_environment(
                 source,
             })?;
     }
+    // From here the service's container is the canonical one (renamed in
+    // place, or created by `init` below).
+    if canonical_exists || legacy_exists {
+        set_runtime_container_name(&mut config, &canonical_name)?;
+    }
 
     validate_owned_container_port(&mut config, instance.as_ref(), &docker, reach)
         .await
         .map_err(|error| {
             RuntimeProvisioningError::Provider(error.into_engine_error(&config.name))
         })?;
-    if !imported && (canonical_exists || legacy_exists) {
-        set_runtime_container_name(&mut config, &canonical_name)?;
-    }
 
     if let Some(login) = postgres_login {
         if service_type != ServiceType::Postgres {
@@ -998,28 +993,30 @@ pub async fn preview_runtime_environment(
 ) -> std::result::Result<HashMap<String, String>, RuntimeProvisioningError> {
     resolve_runtime_target(&mut config, reach.connect_address())?;
     let instance = runtime_instance(&name, service_type, &config.parameters, docker.clone())?;
-    // Imported or managed is decided from the stored configuration before
-    // anything is added to it, so a derived name never turns a managed
-    // service into an "imported" one exempt from the ownership label
-    // (#2555 review).
-    let imported = recorded_container_name(&config).map(str::to_string);
-    let container = imported
-        .clone()
-        .unwrap_or_else(|| instance.get_docker_container_name());
-    if !runtime_container_exists(&docker, &container).await? {
+    // A worker runs no imported service, so this is a service Temps
+    // created: its container is the one the agent reported at creation (the
+    // stored `container_name`), else the canonical or legacy name, and only
+    // when it carries the service's ownership labels; the endpoint check
+    // below refuses any other (#2555 review).
+    let mut container = None;
+    for candidate in managed_candidates(&config, instance.as_ref()) {
+        if runtime_container_exists(&docker, &candidate).await? {
+            container = Some(candidate);
+            break;
+        }
+    }
+    let Some(container) = container else {
         return Err(RuntimeProvisioningError::NoContainer {
             service: name,
-            container,
+            container: instance.get_docker_container_name(),
         });
-    }
+    };
     validate_owned_container_port(&mut config, instance.as_ref(), &docker, reach)
         .await
         .map_err(|error| {
             RuntimeProvisioningError::Provider(error.into_engine_error(&config.name))
         })?;
-    if imported.is_none() {
-        set_runtime_container_name(&mut config, &container)?;
-    }
+    set_runtime_container_name(&mut config, &container)?;
     // Configuration only: no `init`, so nothing touches the container.
     instance
         .preview_runtime_env_vars(config, project_slug, environment_slug)
@@ -1052,6 +1049,7 @@ pub async fn verify_service_endpoint_on_node(
         instance.as_ref(),
         &docker,
         EndpointPath::Published(dial),
+        &ServiceOrigin::Managed,
     )
     .await
     .map_err(|error| RuntimeProvisioningError::Provider(error.into_engine_error(&config.name)))
@@ -1143,6 +1141,7 @@ pub async fn revoke_runtime_environment(
             instance.as_ref(),
             &docker,
             EndpointPath::ContainerNetwork,
+            &ServiceOrigin::Managed,
         )
         .await
         .map(|_| ())
@@ -1282,26 +1281,79 @@ fn validate_runtime_target(
     })
 }
 
+/// [`verified_service_endpoint_via`] for a service on this worker, which is
+/// always one Temps created ([`ServiceOrigin::Managed`]): a worker runs no
+/// imported service.
 async fn validate_owned_container_port(
     config: &mut ServiceConfig,
     instance: &dyn ExternalService,
     docker: &bollard::Docker,
     reach: PublishedReach,
 ) -> std::result::Result<(), OwnedContainerTargetError> {
-    verified_service_endpoint_via(config, instance, docker, reach)
+    verified_service_endpoint_via(config, instance, docker, reach, &ServiceOrigin::Managed)
         .await
         .map(|_| ())
 }
 
-/// The container an imported service was imported from, as recorded in its
-/// `container_name`; `None` for a service Temps created.
-fn recorded_container_name(config: &ServiceConfig) -> Option<&str> {
-    config
+/// Who created a service's container, as the service's record says: never
+/// inferred from its configuration's `container_name`, which a worker's
+/// create also stores for a service Temps created (#2555 review).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceOrigin {
+    /// Temps created it: only a container carrying the service's ownership
+    /// labels is its container.
+    Managed,
+    /// Imported from the operator's container, named here: that container
+    /// and no other, which carries no Temps label.
+    Imported(String),
+}
+
+impl ServiceOrigin {
+    /// The origin of a service on this host whose record stores
+    /// `recorded_container_name` (set only by an import) and whose
+    /// configuration holds `parameters`. A service imported before the
+    /// record had that column has it empty: on this host only an import
+    /// writes `container_name` into the configuration, so that is read in
+    /// its place. Not for a worker's service, which is always
+    /// [`Self::Managed`].
+    pub fn of_local_service(
+        recorded_container_name: Option<&str>,
+        parameters: &serde_json::Value,
+    ) -> Self {
+        recorded_container_name
+            .or_else(|| {
+                parameters
+                    .get("container_name")
+                    .and_then(serde_json::Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map_or(Self::Managed, |name| Self::Imported(name.to_string()))
+    }
+}
+
+/// The names a container Temps created for the service `config` describes
+/// may have, in order of preference: the one stored at creation (a worker's
+/// agent reports it), the engine's canonical name, then the bare service
+/// name an earlier release used.
+fn managed_candidates(config: &ServiceConfig, instance: &dyn ExternalService) -> Vec<String> {
+    let stored = config
         .parameters
         .get("container_name")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    let mut names = Vec::new();
+    for candidate in stored
+        .into_iter()
+        .chain([instance.get_docker_container_name(), instance.get_name()])
+    {
+        if !names.contains(&candidate) {
+            names.push(candidate);
+        }
+    }
+    names
 }
 
 /// The host port `config` stores under `parameter`, as a number or numeric
@@ -1339,8 +1391,9 @@ pub(crate) async fn verified_service_endpoint(
     config: &mut ServiceConfig,
     instance: &dyn ExternalService,
     docker: &bollard::Docker,
+    origin: &ServiceOrigin,
 ) -> std::result::Result<VerifiedEndpoint, OwnedContainerTargetError> {
-    verified_service_endpoint_via(config, instance, docker, PublishedReach::default()).await
+    verified_service_endpoint_via(config, instance, docker, PublishedReach::default(), origin).await
 }
 
 /// [`verified_service_endpoint`] on a node whose operations reach the ports
@@ -1353,6 +1406,7 @@ pub(crate) async fn verified_service_endpoint_via(
     instance: &dyn ExternalService,
     docker: &bollard::Docker,
     reach: PublishedReach,
+    origin: &ServiceOrigin,
 ) -> std::result::Result<VerifiedEndpoint, OwnedContainerTargetError> {
     let host = config
         .parameters
@@ -1369,6 +1423,7 @@ pub(crate) async fn verified_service_endpoint_via(
         instance,
         docker,
         EndpointPath::Published(reach.reached_at(dial)),
+        origin,
     )
     .await?;
     temps_providers_core::externalsvc::pin_dialled_host(&mut config.parameters, dial);
@@ -1384,6 +1439,7 @@ pub(crate) async fn verified_service_endpoint_at(
     instance: &dyn ExternalService,
     docker: &bollard::Docker,
     path: EndpointPath,
+    origin: &ServiceOrigin,
 ) -> std::result::Result<VerifiedEndpoint, OwnedContainerTargetError> {
     // Over the internal Docker network no host port is involved, so none
     // is required or checked.
@@ -1396,17 +1452,15 @@ pub(crate) async fn verified_service_endpoint_at(
         }
     }
 
-    let imported = recorded_container_name(config);
-    let mut managed = Vec::new();
+    // Imported or managed is the record's word, carried here by the
+    // caller; the configuration's `container_name` only names a managed
+    // container's preferred candidate (#2555 review).
+    let managed;
     let owner = instance.get_name();
-    let container = match imported {
-        Some(name) => EndpointContainer::Imported(name),
-        None => {
-            for candidate in [instance.get_docker_container_name(), instance.get_name()] {
-                if !managed.contains(&candidate) {
-                    managed.push(candidate);
-                }
-            }
+    let container = match origin {
+        ServiceOrigin::Imported(name) => EndpointContainer::Imported(name),
+        ServiceOrigin::Managed => {
+            managed = managed_candidates(config, instance);
             EndpointContainer::Managed {
                 names: &managed,
                 owner: &owner,
@@ -1653,7 +1707,8 @@ mod verified_endpoint_tests {
     /// Review of #2555: an imported service's recorded container was
     /// missing, and the check fell back to a container with the name Temps
     /// would have derived, which published the stored port. The imported
-    /// container is the only one its credentials go to.
+    /// container, as the service's record names it, is the only one its
+    /// credentials go to. (A worker runs no imported service.)
     #[tokio::test]
     async fn an_imported_service_is_only_its_recorded_container() {
         let (listener, port) = stranger().await;
@@ -1661,41 +1716,13 @@ mod verified_endpoint_tests {
             .await
             .expect("start the fake Docker API");
         container(&fake, "postgres-orders", true, port, Some(port));
-        let mut config = postgres_config(port);
-        config.parameters["container_name"] = serde_json::json!("imported-orders-db");
-
-        let result = provision_runtime_environment(
-            "orders".to_string(),
-            ServiceType::Postgres,
-            config,
-            "shop",
-            "production",
-            Arc::new(fake.docker()),
-            PublishedReach::default(),
-            None,
-        )
-        .await;
-        let Err(RuntimeProvisioningError::Provider(EngineError::EndpointNotVerified {
-            reason,
-            ..
-        })) = &result
-        else {
-            panic!("expected EndpointNotVerified, got {result:?}");
-        };
-        assert!(reason.contains("imported from does not exist"), "{reason}");
-        assert!(
-            !fake
-                .calls()
-                .iter()
-                .any(|call| call.to_string().contains("/rename")),
-            "nothing is adopted for an imported service: {:?}",
-            fake.calls()
-        );
 
         let instance = PostgresService::new("orders".to_string(), Arc::new(fake.docker()));
         let mut config = postgres_config(port);
         config.parameters["container_name"] = serde_json::json!("imported-orders-db");
-        let refused = verified_service_endpoint(&mut config, &instance, &fake.docker())
+        let origin =
+            ServiceOrigin::of_local_service(Some("imported-orders-db"), &config.parameters);
+        let refused = verified_service_endpoint(&mut config, &instance, &fake.docker(), &origin)
             .await
             .expect_err("the derived container is not the imported one");
         assert!(
@@ -1814,6 +1841,179 @@ mod verified_endpoint_tests {
             fake.calls()
         );
         assert_never_contacted(&listener).await;
+    }
+
+    /// A running Redis container named `name` publishing `port` as the
+    /// service's would, labelled with `labels`.
+    fn redis_container(
+        fake: &temps_docker_capture::FakeDocker,
+        name: &str,
+        port: u16,
+        labels: serde_json::Value,
+    ) {
+        let binding = serde_json::json!([{ "HostIp": "127.0.0.1", "HostPort": port.to_string() }]);
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            &format!("/containers/{name}/json"),
+            200,
+            serde_json::json!({
+                "Id": "found-container-id",
+                "Name": format!("/{name}"),
+                "Config": { "Labels": labels },
+                "State": { "Running": true, "Status": "running" },
+                "HostConfig": { "PortBindings": { "6379/tcp": binding.clone() } },
+                "NetworkSettings": { "Ports": { "6379/tcp": binding } },
+            }),
+        );
+    }
+
+    /// A managed Redis service on a worker, stored as the control plane
+    /// stores it after the agent created its container: with the
+    /// `container_name` and `container_id` the agent reported.
+    fn managed_worker_redis(port: u16) -> ServiceConfig {
+        ServiceConfig {
+            name: "cache".to_string(),
+            service_type: ServiceType::Redis,
+            version: None,
+            parameters: serde_json::json!({
+                "host": "localhost",
+                "port": port.to_string(),
+                "password": "redis-admin-password",
+                "container_name": "redis-cache",
+                "container_id": "created-container-id",
+            }),
+        }
+    }
+
+    /// Review of #2555: a worker decided "imported" from `container_name`,
+    /// which the control plane also stores for every service a worker
+    /// created. A managed Redis on a worker was therefore checked as an
+    /// imported one, and an unlabelled container with its name and binding
+    /// was sent the admin password. A worker runs no imported service: the
+    /// container must carry the service's ownership labels, on preview, on
+    /// provisioning and on the endpoint check, and nothing connects to it.
+    #[tokio::test]
+    async fn a_managed_worker_service_with_a_stored_container_name_still_needs_its_labels() {
+        let (listener, port) = stranger().await;
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        redis_container(&fake, "redis-cache", port, serde_json::json!({}));
+
+        let provisioned = provision_runtime_environment(
+            "cache".to_string(),
+            ServiceType::Redis,
+            managed_worker_redis(port),
+            "shop",
+            "production",
+            Arc::new(fake.docker()),
+            PublishedReach::default(),
+            None,
+        )
+        .await;
+        let previewed = preview_runtime_environment(
+            "cache".to_string(),
+            ServiceType::Redis,
+            managed_worker_redis(port),
+            "shop",
+            "production",
+            Arc::new(fake.docker()),
+            PublishedReach::default(),
+        )
+        .await;
+        let verified = verify_service_endpoint_on_node(
+            managed_worker_redis(port),
+            IpAddr::from([127, 0, 0, 1]),
+            Arc::new(fake.docker()),
+        )
+        .await
+        .map(|_| ());
+        for result in [provisioned.map(|_| ()), previewed.map(|_| ()), verified] {
+            let Err(RuntimeProvisioningError::Provider(EngineError::EndpointNotVerified {
+                reason,
+                container,
+                ..
+            })) = &result
+            else {
+                panic!("expected EndpointNotVerified, got {result:?}");
+            };
+            assert_eq!(container, "redis-cache");
+            assert!(reason.contains("label"), "{reason}");
+        }
+        assert_never_contacted(&listener).await;
+    }
+
+    /// The labels a worker's agent creates a service's container with make it
+    /// the service's own: a service created through the agent is verified,
+    /// while the same labels naming another container are not.
+    #[tokio::test]
+    async fn a_container_the_agent_created_for_the_service_is_its_own() {
+        let (_listener, port) = stranger().await;
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let agent_labels = |container: &str| {
+            serde_json::json!({
+                "sh.temps.managed": "true",
+                "sh.temps.service": "true",
+                "sh.temps.service.type": "redis",
+                "sh.temps.service.name": container,
+            })
+        };
+        redis_container(&fake, "redis-cache", port, agent_labels("redis-cache"));
+        let verified = verify_service_endpoint_on_node(
+            managed_worker_redis(port),
+            IpAddr::from([127, 0, 0, 1]),
+            Arc::new(fake.docker()),
+        )
+        .await
+        .expect("the agent's own container is the service's");
+        assert_eq!(verified.container, "redis-cache");
+
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        redis_container(&fake, "redis-cache", port, agent_labels("redis-other"));
+        let refused = verify_service_endpoint_on_node(
+            managed_worker_redis(port),
+            IpAddr::from([127, 0, 0, 1]),
+            Arc::new(fake.docker()),
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(RuntimeProvisioningError::Provider(
+                    EngineError::EndpointNotVerified { .. }
+                ))
+            ),
+            "{refused:?}"
+        );
+    }
+
+    /// The origin of a service on this host is its record's: a recorded
+    /// import, or (for one imported before the record had the column) the
+    /// `container_name` only an import writes on this host.
+    #[test]
+    fn a_local_service_is_imported_only_as_its_record_says() {
+        let none = serde_json::json!({});
+        let legacy = serde_json::json!({ "container_name": "operator-db" });
+        assert_eq!(
+            ServiceOrigin::of_local_service(None, &none),
+            ServiceOrigin::Managed
+        );
+        assert_eq!(
+            ServiceOrigin::of_local_service(Some("operator-db"), &none),
+            ServiceOrigin::Imported("operator-db".to_string())
+        );
+        assert_eq!(
+            ServiceOrigin::of_local_service(None, &legacy),
+            ServiceOrigin::Imported("operator-db".to_string())
+        );
+        assert_eq!(
+            ServiceOrigin::of_local_service(Some("  "), &none),
+            ServiceOrigin::Managed
+        );
     }
 
     fn garage_config(s3_port: u16, admin_port: u16) -> ServiceConfig {
@@ -2012,10 +2212,15 @@ mod verified_endpoint_tests {
 
         let relayed = PublishedReach::relayed(mesh);
         assert_eq!(relayed.connect_address(), None, "the client dials loopback");
-        let verified =
-            verified_service_endpoint_via(&mut config, instance.as_ref(), &docker, relayed)
-                .await
-                .expect("the relay delivers loopback connections to the mesh binding");
+        let verified = verified_service_endpoint_via(
+            &mut config,
+            instance.as_ref(),
+            &docker,
+            relayed,
+            &ServiceOrigin::Managed,
+        )
+        .await
+        .expect("the relay delivers loopback connections to the mesh binding");
         assert_eq!(verified.container_id, "garage-container-id");
         assert_eq!(config.parameters["host"], "127.0.0.1");
 
@@ -2026,6 +2231,7 @@ mod verified_endpoint_tests {
             instance.as_ref(),
             &docker,
             PublishedReach::direct(None),
+            &ServiceOrigin::Managed,
         )
         .await
         .expect_err("nothing is bound on loopback");
@@ -2056,9 +2262,15 @@ mod verified_endpoint_tests {
         let reach = PublishedReach::direct(Some(bind));
         resolve_runtime_target(&mut config, reach.connect_address())
             .expect("the stored loopback host resolves to the bind address");
-        verified_service_endpoint_via(&mut config, instance.as_ref(), &docker, reach)
-            .await
-            .expect("published on the worker's bind address");
+        verified_service_endpoint_via(
+            &mut config,
+            instance.as_ref(),
+            &docker,
+            reach,
+            &ServiceOrigin::Managed,
+        )
+        .await
+        .expect("published on the worker's bind address");
         assert_eq!(config.parameters["host"], "10.100.0.8");
 
         let mut config = garage_config(39000, 39030);
@@ -2067,6 +2279,7 @@ mod verified_endpoint_tests {
             instance.as_ref(),
             &docker,
             PublishedReach::direct(None),
+            &ServiceOrigin::Managed,
         )
         .await
         .expect_err("nothing is bound on loopback");

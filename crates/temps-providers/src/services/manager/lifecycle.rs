@@ -40,6 +40,13 @@ pub(crate) fn remote_generated_secrets(
 /// ([`ExternalServiceManager::service_tls_locks`]).
 pub(super) type TlsLockHeld<'a> = tokio::sync::MutexGuard<'a, ()>;
 
+/// How [`ExternalServiceManager::keep_stopped_after_apply`] reaches the
+/// container it stops again.
+enum StopAfterApply<'a> {
+    Local(&'a dyn ExternalService),
+    Worker(&'a crate::remote_service_client::RemoteServiceClient),
+}
+
 impl ExternalServiceManager {
     /// [`remote_generated_secrets`]: what a worker create adds to a
     /// service's parameters and stores, because the node's engine cannot.
@@ -70,7 +77,8 @@ impl ExternalServiceManager {
         service_id: i32,
         held: &TlsLockHeld<'_>,
     ) -> Result<(), ExternalServiceError> {
-        self.initialize_service_reverting(service_id, held, None, None)
+        let mut reached_stop = false;
+        self.initialize_service_reverting(service_id, held, None, None, &mut reached_stop)
             .await
     }
 
@@ -84,31 +92,10 @@ impl ExternalServiceManager {
     /// saving ([`Self::snapshot_before_apply`]); `None` reads it here. When
     /// it cannot be read, nothing is stopped (#2555 review).
     ///
-    /// A failure before the container is stopped applied nothing, so the
-    /// whole configuration `previous` holds is stored again: an edit that
-    /// never reached the container is never left stored as if it had
-    /// (#2555 review).
+    /// `reached_stop` is set once the service's container is stopped, on
+    /// this host or on its worker: a failure before that applied nothing,
+    /// which the update puts back ([`Self::put_previous_record_back`]).
     pub(super) async fn initialize_service_reverting(
-        &self,
-        service_id: i32,
-        held: &TlsLockHeld<'_>,
-        previous: Option<&HashMap<String, serde_json::Value>>,
-        snapshot: Option<super::apply_rollback::OriginalSnapshot>,
-    ) -> Result<(), ExternalServiceError> {
-        let mut reached_stop = false;
-        let result = self
-            .initialize_service_until_stop(service_id, held, previous, snapshot, &mut reached_stop)
-            .await;
-        if let (Err(_), Some(previous), false) = (&result, previous, reached_stop) {
-            self.put_previous_configuration_back(service_id, previous)
-                .await;
-        }
-        result
-    }
-
-    /// [`Self::initialize_service_reverting`], setting `reached_stop` once
-    /// it stops the service's container: on this host or on its worker.
-    async fn initialize_service_until_stop(
         &self,
         service_id: i32,
         _held: &TlsLockHeld<'_>,
@@ -230,6 +217,21 @@ impl ExternalServiceManager {
                     failure,
                 )
                 .await);
+        }
+
+        // An update (`previous` is what it replaced) of a service that was
+        // stopped leaves it stopped: the edit is applied to its container,
+        // which `init` or `start` may have started, and it is stopped again;
+        // nobody asked for it to run (#2555 review). A start that falls back
+        // to initializing passes no `previous`: it is asked to run.
+        if was_stopped && previous.is_some() {
+            return self
+                .keep_stopped_after_apply(
+                    &service,
+                    StopAfterApply::Local(service_instance.as_ref()),
+                    &container_name,
+                )
+                .await;
         }
 
         // `running`, or `starting` until the engine's readiness gate
@@ -359,6 +361,14 @@ impl ExternalServiceManager {
                 .await);
         }
 
+        // An update of a service that was stopped leaves it stopped, as on
+        // this host; a start's fallback (no `previous`) is asked to run.
+        if was_stopped && previous.is_some() {
+            return self
+                .keep_stopped_after_apply(service, StopAfterApply::Worker(&client), &container_name)
+                .await;
+        }
+
         // Publish `<service>.temps.local` -> the overlay IP the agent
         // reported. Best-effort for the same reason as the local path.
         if let Err(e) = self.register_standalone_service_dns(service_id).await {
@@ -372,6 +382,64 @@ impl ExternalServiceManager {
         }
 
         Ok(())
+    }
+
+    /// After an edit was applied to `service`, which was stopped: stop its
+    /// container `container` again and record it `stopped`. A container
+    /// that cannot be shown stopped (its stop failed, or its state cannot be
+    /// read) may be serving, so the service is recorded `failed` and the
+    /// update answers an error saying so, never success (#2555 review).
+    async fn keep_stopped_after_apply(
+        &self,
+        service: &external_services::Model,
+        stop: StopAfterApply<'_>,
+        container: &str,
+    ) -> Result<(), ExternalServiceError> {
+        let service_id = service.id;
+        let (stopped, still_running) = match stop {
+            StopAfterApply::Local(instance) => {
+                let stopped = instance.stop().await.map_err(|e| e.to_string());
+                (stopped, self.container_may_be_running(container).await)
+            }
+            StopAfterApply::Worker(client) => {
+                let stopped = client
+                    .stop_service(container)
+                    .await
+                    .map_err(|e| e.to_string());
+                let running = client
+                    .service_status(container)
+                    .await
+                    .map_or(true, |status| status.running);
+                (stopped, running)
+            }
+        };
+        if !still_running {
+            let mut update: external_services::ActiveModel = service.clone().into();
+            update.status = Set("stopped".to_string());
+            update.error_message = Set(None);
+            update.updated_at = Set(Utc::now());
+            update.update(self.db.as_ref()).await?;
+            return Ok(());
+        }
+        let reason = match stopped {
+            Err(stop_error) => format!("stopping it failed: {stop_error}"),
+            Ok(()) => "it could not be shown stopped afterwards".to_string(),
+        };
+        let message = self
+            .record_state(
+                service_id,
+                "failed",
+                &format!(
+                    "the update was applied to it while it was stopped, and its container \
+                     '{container}' may be running ({reason}); it is recorded failed until it \
+                     is stopped or started"
+                ),
+            )
+            .await;
+        Err(ExternalServiceError::Engine {
+            service_id: Some(service_id),
+            source: Box::new(EngineError::failed(&service.name, message)),
+        })
     }
 
     /// The service's parameters as the text a worker's create request
@@ -1381,78 +1449,6 @@ mod tests {
         ));
     }
 
-    /// Review of #2555: an update whose apply failed before the container
-    /// was stopped (a read before the stop, such as the TLS record) left the
-    /// edited configuration stored: deployments then used a port nothing
-    /// published, and an identical retry matched what was stored and
-    /// answered 200. Nothing was applied, so the previous configuration is
-    /// stored again; a plain start (no previous configuration) writes
-    /// nothing.
-    #[tokio::test]
-    async fn an_update_that_fails_before_the_stop_stores_the_previous_configuration_again() {
-        for previous in [Some(serde_json::json!({ "port": "5432" })), None] {
-            let fake = temps_docker_capture::FakeDocker::start()
-                .await
-                .expect("start the fake Docker API");
-            let edited = crate::services::test_support::encrypted_service_model(
-                7,
-                serde_json::json!({ "port": "5599" }),
-            );
-            let db = std::sync::Arc::new(
-                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-                    .append_query_errors([sea_orm::DbErr::Custom(
-                        "connection reset before the stop".to_string(),
-                    )])
-                    .append_query_results(std::iter::repeat_n(vec![edited.clone()], 6))
-                    .append_exec_results(std::iter::repeat_n(
-                        sea_orm::MockExecResult {
-                            last_insert_id: 0,
-                            rows_affected: 1,
-                        },
-                        2,
-                    ))
-                    .into_connection(),
-            );
-            let manager = ExternalServiceManager::new(
-                db.clone(),
-                std::sync::Arc::new(temps_core::EncryptionService::new_from_password(
-                    "service-parameter-reveal-test",
-                )),
-                std::sync::Arc::new(fake.docker()),
-                std::sync::Arc::new(temps_dns::DnsRegistry::new(db.clone())),
-            );
-            let previous: Option<HashMap<String, serde_json::Value>> =
-                previous.map(|value| serde_json::from_value(value).expect("parameters"));
-            {
-                let lock = manager.service_tls_locks.for_service(7).await;
-                let held = lock.lock().await;
-                let error = manager
-                    .initialize_service_reverting(7, &held, previous.as_ref(), None)
-                    .await
-                    .expect_err("the read before the stop failed");
-                assert!(error.to_string().contains("connection reset"), "{error}");
-            }
-            assert!(
-                fake.calls().is_empty(),
-                "nothing was stopped: {:?}",
-                fake.calls()
-            );
-            drop(manager);
-            let log = format!(
-                "{:?}",
-                std::sync::Arc::try_unwrap(db)
-                    .unwrap_or_else(|_| panic!("the connection is still shared"))
-                    .into_transaction_log()
-            );
-            assert_eq!(
-                log.contains("UPDATE"),
-                previous.is_some(),
-                "the previous configuration is stored again only after an update \
-                 ({previous:?}): {log}"
-            );
-        }
-    }
-
     /// A service whose engine applies drift on `start` (MongoDB) and only
     /// counts how often it is stopped; with `stop_fails`, every stop fails.
     struct CountsStops {
@@ -1544,6 +1540,79 @@ mod tests {
         }
         fn get_docker_internal_port(&self) -> String {
             "27017".to_string()
+        }
+    }
+
+    /// Review of #2555: an edit applied to a stopped service (an image-only
+    /// edit of a stopped MariaDB or Garage service, which have no upgrade,
+    /// or any other edit) left its container running and recorded it
+    /// `starting`/`running`: nobody asked it to run. It is stopped again and
+    /// stays `stopped`; one that cannot be shown stopped is recorded `failed`
+    /// and the update answers an error, never success.
+    #[tokio::test]
+    async fn a_stopped_service_stays_stopped_after_an_applied_update() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/mongodb-orders/json",
+            200,
+            serde_json::json!({ "Id": "replacement", "State": { "Running": false } }),
+        );
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/mongodb-busy/json",
+            200,
+            serde_json::json!({ "Id": "replacement", "State": { "Running": true } }),
+        );
+        let mut service = crate::services::test_support::encrypted_service_model(
+            7,
+            serde_json::json!({ "port": "27017" }),
+        );
+        service.status = "stopped".to_string();
+        for (container, stop_fails) in [("mongodb-orders", false), ("mongodb-busy", true)] {
+            let db = Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results([vec![service.clone()]])
+                    .append_exec_results([sea_orm::MockExecResult {
+                        last_insert_id: 0,
+                        rows_affected: 1,
+                    }])
+                    .into_connection(),
+            );
+            let manager = ExternalServiceManager::new(
+                db.clone(),
+                Arc::new(temps_core::EncryptionService::new_from_password("x")),
+                Arc::new(fake.docker()),
+                Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+            );
+            let engine = CountsStops::new(stop_fails);
+
+            let result = manager
+                .keep_stopped_after_apply(&service, StopAfterApply::Local(&engine), container)
+                .await;
+
+            assert_eq!(engine.stops(), 1, "its container is stopped again");
+            drop(manager);
+            let log = format!(
+                "{:?}",
+                Arc::try_unwrap(db)
+                    .unwrap_or_else(|_| panic!("the connection is still shared"))
+                    .into_transaction_log()
+            );
+            assert!(
+                !log.contains("\"running\"") && !log.contains("\"starting\""),
+                "never recorded as running: {log}"
+            );
+            if stop_fails {
+                let error = result.expect_err("a container that may be serving is no success");
+                assert!(error.to_string().contains("recorded failed"), "{error}");
+                assert!(log.contains("\"failed\""), "{log}");
+            } else {
+                result.expect("the edit is applied and the service stays stopped");
+                assert!(log.contains("\"stopped\""), "{log}");
+            }
         }
     }
 

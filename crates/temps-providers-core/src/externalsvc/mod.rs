@@ -415,6 +415,31 @@ pub fn labelled_for(info: &bollard::models::ContainerInspectResponse, owner: &st
         })
 }
 
+/// Whether `info`'s container, found as `container_name`, was created by
+/// Temps as service `owner`: it carries Temps's ownership label for `owner`
+/// ([`labelled_for`]), or the labels a worker's agent gives every service
+/// container it creates (`sh.temps.managed` and `sh.temps.service` set to
+/// `true`, a service type, and `sh.temps.service.name` naming that
+/// container), which is how a worker's standalone services are created. A
+/// container that merely has the name carries neither (#2555 review).
+pub fn owned_by(
+    info: &bollard::models::ContainerInspectResponse,
+    owner: &str,
+    container_name: &str,
+) -> bool {
+    if labelled_for(info, owner) {
+        return true;
+    }
+    let Some(labels) = info.config.as_ref().and_then(|c| c.labels.as_ref()) else {
+        return false;
+    };
+    let label = |key: &str| labels.get(key).map(String::as_str);
+    label("sh.temps.managed") == Some("true")
+        && label("sh.temps.service") == Some("true")
+        && label("sh.temps.service.type").is_some_and(|kind| !kind.is_empty())
+        && label("sh.temps.service.name") == Some(container_name)
+}
+
 /// The address a connection to a service stored with `host` is made to on
 /// this node: an IP literal (bracketed or not) is itself, and `localhost`
 /// (or no host) is the IPv4 loopback, where Temps publishes every managed
@@ -612,12 +637,13 @@ pub async fn verified_endpoint(
         return Err(refused(first, reason));
     };
     if let EndpointContainer::Managed { owner, .. } = container {
-        if !labelled_for(&info, owner) {
+        if !owned_by(&info, owner, container_name) {
             return Err(refused(
                 container_name,
                 format!(
                     "the container named '{container_name}' is not labelled as service \
-                     '{owner}''s (no {} label naming it), so it is not the one Temps created",
+                     '{owner}''s (no {} label naming it, nor the labels a worker's agent \
+                     creates it with), so it is not the one Temps created",
                     OWNER_LABELS.join(" or ")
                 ),
             ));
@@ -3367,6 +3393,15 @@ pub trait ExternalService: Send + Sync {
         vec![(self.get_docker_internal_port(), "port")]
     }
 
+    /// Every port inside the container the engine publishes on the host,
+    /// each with the parameter that stores its host port: the credentialed
+    /// ones ([`Self::credentialed_ports`]) and any other (RustFS's console).
+    /// What the container must be bound to for its stored configuration to
+    /// be applied (#2555 review).
+    fn published_ports(&self) -> Vec<(String, &'static str)> {
+        self.credentialed_ports()
+    }
+
     /// Backup the service data to an S3 location
     /// s3_client: Pre-built S3 client with decrypted credentials (for services that upload via AWS SDK)
     /// s3_credentials: Decrypted S3 credentials (for services that use WAL-G / external tools)
@@ -3511,6 +3546,14 @@ pub trait ExternalService: Send + Sync {
         ))
     }
 
+    /// Whether [`Self::upgrade`] is implemented. An engine that answers
+    /// `false` applies a new image by recreating its container from `init`
+    /// instead, so an image edit is never routed to an upgrade it refuses
+    /// (#2555 review).
+    fn supports_upgrade(&self) -> bool {
+        false
+    }
+
     /// Upgrade the service to a new version/image with data migration
     /// This method handles version-specific upgrade logic (e.g., pg_upgrade for PostgreSQL)
     ///
@@ -3521,14 +3564,6 @@ pub trait ExternalService: Send + Sync {
     /// # Returns
     /// * `Ok(())` if upgrade successful
     /// * `Err(...)` if upgrade failed or not supported
-    /// Whether [`Self::upgrade`] is implemented. An engine that answers
-    /// `false` applies a new image by recreating its container from `init`
-    /// instead, so an image edit is never routed to an upgrade it refuses
-    /// (#2555 review).
-    fn supports_upgrade(&self) -> bool {
-        false
-    }
-
     async fn upgrade(&self, _old_config: ServiceConfig, _new_config: ServiceConfig) -> Result<()> {
         Err(EngineError::unsupported(
             self.get_name(),

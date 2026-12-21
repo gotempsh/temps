@@ -46,7 +46,8 @@ impl ExternalServiceManager {
     }
 
     /// Why the container of `service` does not run its stored `parameters`
-    /// (environment overrides and published host ports), or `None` when it
+    /// (environment overrides, every published host port and its image, or
+    /// a `failed` state an earlier apply left), or `None` when it
     /// does, when it does not exist (the next start creates it from them),
     /// or when it is not this server's to read: a worker's service, a
     /// cluster member or an imported container. An inspection that failed
@@ -63,6 +64,20 @@ impl ExternalServiceManager {
             .is_some_and(|name| !name.trim().is_empty());
         if service.node_id.is_some() || service.topology != "standalone" || imported {
             return Ok(None);
+        }
+        // An apply that failed after its replacement started (Garage
+        // without a quorum) records the service `failed` with the edit
+        // stored: whatever its container publishes, nothing confirmed it
+        // serves the stored configuration, so the same edit applies again
+        // (#2555 review).
+        if service.status == "failed" {
+            return Ok(Some(format!(
+                "it is recorded failed ({})",
+                service
+                    .error_message
+                    .as_deref()
+                    .unwrap_or("no reason was recorded")
+            )));
         }
         let Ok(service_type) = ServiceType::from_str(&service.service_type) else {
             return Ok(None);
@@ -108,7 +123,7 @@ impl ExternalServiceManager {
             reasons.push(reason);
         }
         let ports: Vec<(String, String)> = metadata
-            .credentialed_ports()
+            .published_ports()
             .into_iter()
             .filter_map(|(container_port, parameter)| {
                 let host_port = match parameters.get(parameter)? {
@@ -132,6 +147,22 @@ impl ExternalServiceManager {
             crate::externalsvc::port_util::host_port_drift(info.host_config.as_ref(), &desired)
         {
             reasons.push(reason);
+        }
+        // The image it was created from, as the engine spells the stored
+        // one: a new image saved and never applied (its pull failed, say)
+        // is drift too (#2555 review).
+        if let Some(stored_image) = parameters
+            .get("docker_image")
+            .and_then(serde_json::Value::as_str)
+            .filter(|image| !image.trim().is_empty())
+        {
+            let expected = metadata.effective_image(stored_image);
+            let actual = config.and_then(|c| c.image.as_deref()).unwrap_or_default();
+            if actual != expected {
+                reasons.push(format!(
+                    "its container runs image '{actual}', not the stored '{expected}'"
+                ));
+            }
         }
         Ok((!reasons.is_empty()).then(|| reasons.join("; ")))
     }
@@ -263,5 +294,148 @@ mod tests {
             );
         }
         assert_eq!(fake.calls().len(), inspected, "{:?}", fake.calls());
+    }
+
+    fn drift_manager(fake: &temps_docker_capture::FakeDocker) -> ExternalServiceManager {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        ExternalServiceManager::new(
+            db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password("x")),
+            Arc::new(fake.docker()),
+            Arc::new(temps_dns::DnsRegistry::new(db)),
+        )
+    }
+
+    /// Review of #2555: the drift check compared only RustFS's API port, so
+    /// a stored console port the container never bound (a fallback was
+    /// used) was answered 200 on an identical retry. Every editable host
+    /// binding is compared.
+    #[tokio::test]
+    async fn a_console_port_the_container_does_not_publish_is_drift() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let manager = drift_manager(&fake);
+        let mut service = named("objects");
+        service.service_type = "s3".to_string();
+        let stored = parameters(serde_json::json!({ "port": "9100", "console_port": "9101" }));
+        let container = manager
+            .service_metadata(service.id, &service.name, ServiceType::S3, &stored)
+            .expect("metadata")
+            .container_name();
+        let rustfs = |console: &str| {
+            serde_json::json!({
+                "Id": "rustfs-container",
+                "Config": { "Env": [], "Labels": {} },
+                "HostConfig": { "PortBindings": {
+                    "9000/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "9100" }],
+                    "9001/tcp": [{ "HostIp": "127.0.0.1", "HostPort": console }],
+                } },
+                "State": { "Running": true },
+            })
+        };
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            &format!("/containers/{container}/json"),
+            200,
+            rustfs("9200"),
+        );
+        let drift = manager
+            .unapplied_drift(&service, &stored)
+            .await
+            .expect("read")
+            .expect("a console bound to another host port is drift");
+        assert!(drift.contains("9101"), "{drift}");
+
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            &format!("/containers/{container}/json"),
+            200,
+            rustfs("9101"),
+        );
+        assert_eq!(
+            manager
+                .unapplied_drift(&service, &stored)
+                .await
+                .expect("read"),
+            None,
+            "both bindings as stored: nothing to apply"
+        );
+    }
+
+    /// Review of #2555: a new image saved whose replacement failed (a tag
+    /// that does not exist) was answered 200 on an identical retry: the
+    /// check never compared the image. A container created from another
+    /// image is drift.
+    #[tokio::test]
+    async fn a_container_from_another_image_is_drift() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let manager = drift_manager(&fake);
+        let mut body = container(&[], "5432");
+        body["Config"]["Image"] = serde_json::json!("postgres:17-alpine");
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/postgres-imaged/json",
+            200,
+            body,
+        );
+        let stored =
+            |image: &str| parameters(serde_json::json!({ "port": "5432", "docker_image": image }));
+        let drift = manager
+            .unapplied_drift(&named("imaged"), &stored("postgres:18-alpine"))
+            .await
+            .expect("read")
+            .expect("another image is drift");
+        assert!(
+            drift.contains("postgres:17-alpine") && drift.contains("postgres:18-alpine"),
+            "{drift}"
+        );
+        assert_eq!(
+            manager
+                .unapplied_drift(&named("imaged"), &stored("postgres:17-alpine"))
+                .await
+                .expect("read"),
+            None
+        );
+    }
+
+    /// Review of #2555: an apply whose replacement runs but never
+    /// initialized (Garage without a quorum) is recorded `failed` with the
+    /// edit stored. The same edit sent again applies it, whatever the
+    /// container publishes.
+    #[tokio::test]
+    async fn a_service_an_apply_left_failed_is_drift() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let manager = drift_manager(&fake);
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/postgres-inplace/json",
+            200,
+            container(&[], "5432"),
+        );
+        let stored = parameters(serde_json::json!({ "port": "5432" }));
+        assert_eq!(
+            manager
+                .unapplied_drift(&named("inplace"), &stored)
+                .await
+                .expect("read"),
+            None
+        );
+        let mut failed = named("inplace");
+        failed.status = "failed".to_string();
+        failed.error_message = Some("its replacement container runs".to_string());
+        let drift = manager
+            .unapplied_drift(&failed, &stored)
+            .await
+            .expect("read")
+            .expect("a failed service is drift");
+        assert!(drift.contains("recorded failed"), "{drift}");
+        assert!(drift.contains("replacement container runs"), "{drift}");
     }
 }

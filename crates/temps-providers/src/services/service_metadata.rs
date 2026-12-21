@@ -67,10 +67,16 @@ impl ServiceMetadata {
         self.engine.supports_upgrade()
     }
 
-    /// The container ports the engine publishes, each with the parameter
-    /// that stores its host port ([`ExternalService::credentialed_ports`]).
-    pub(crate) fn credentialed_ports(&self) -> Vec<(String, &'static str)> {
-        self.engine.credentialed_ports()
+    /// Every container port the engine publishes, each with the parameter
+    /// that stores its host port ([`ExternalService::published_ports`]).
+    pub(crate) fn published_ports(&self) -> Vec<(String, &'static str)> {
+        self.engine.published_ports()
+    }
+
+    /// The image reference the engine creates its container from for
+    /// `image` ([`ExternalService::effective_image`]).
+    pub(crate) fn effective_image(&self, image: &str) -> String {
+        self.engine.effective_image(image)
     }
 
     /// The runtime variables a deployment is given at its first

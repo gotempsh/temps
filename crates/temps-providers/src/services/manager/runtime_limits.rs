@@ -850,8 +850,15 @@ impl ExternalServiceManager {
             },
             || self.initialize_service_holding(service.id, held),
         )
-        .await
-        .map_err(|e| recreate_failure(service, e))?;
+        .await;
+        let report = match report {
+            Ok(report) => report,
+            Err(error) => {
+                self.record_state_after_recreate(service, &container_name, &error)
+                    .await;
+                return Err(recreate_failure(service, error));
+            }
+        };
         info!(
             service_id = service.id,
             container = %container_name,
@@ -860,6 +867,131 @@ impl ExternalServiceManager {
             "Recreated container; data verified"
         );
         Ok(())
+    }
+
+    /// Record the state a failed guarded recreate left `service` in. The
+    /// create step ran inside the guard and recorded nothing
+    /// ([`crate::externalsvc::recreate_guard::recreating`]); the guard has
+    /// put the original back since, so its state is read now:
+    ///
+    /// - a refusal changed nothing, so nothing is recorded;
+    /// - with the original verified back in place, the service is
+    ///   `running` or `stopped` as that container is;
+    /// - otherwise the original may still be set aside, or a replacement
+    ///   may hold its name, and the service is recorded `failed` (#2555
+    ///   review).
+    async fn record_state_after_recreate(
+        &self,
+        service: &external_services::Model,
+        container_name: &str,
+        error: &crate::externalsvc::recreate_guard::RecreateGuardError,
+    ) {
+        if error.is_refusal() {
+            return;
+        }
+        if !error.original_in_place() {
+            self.record_state(
+                service.id,
+                "failed",
+                &format!(
+                    "recreating its container '{container_name}' failed and the original was \
+                     not confirmed back in place: {error}"
+                ),
+            )
+            .await;
+            return;
+        }
+        let running = match self.require_docker() {
+            Ok(docker) => docker
+                .inspect_container(
+                    container_name,
+                    None::<bollard::query_parameters::InspectContainerOptions>,
+                )
+                .await
+                .map(|info| info.state.and_then(|state| state.running).unwrap_or(false))
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        match running {
+            Ok(true) => {
+                let written = external_services::Entity::update_many()
+                    .col_expr(
+                        external_services::Column::Status,
+                        sea_orm::sea_query::Expr::value("running"),
+                    )
+                    .col_expr(
+                        external_services::Column::ErrorMessage,
+                        sea_orm::sea_query::Expr::value(None::<String>),
+                    )
+                    .col_expr(
+                        external_services::Column::UpdatedAt,
+                        sea_orm::sea_query::Expr::value(Utc::now()),
+                    )
+                    .filter(external_services::Column::Id.eq(service.id))
+                    .exec(self.db.as_ref())
+                    .await;
+                if let Err(db_error) = written {
+                    tracing::error!(
+                        service_id = service.id,
+                        error = %db_error,
+                        "Could not record service {} running after its original container was \
+                         restored",
+                        service.id
+                    );
+                }
+            }
+            Ok(false) => {
+                self.record_state(
+                    service.id,
+                    "stopped",
+                    &format!(
+                        "recreating its container '{container_name}' failed; the original was put \
+                         back and is not running"
+                    ),
+                )
+                .await;
+            }
+            Err(reason) => {
+                self.record_state(
+                    service.id,
+                    "failed",
+                    &format!(
+                        "recreating its container '{container_name}' failed, and the restored \
+                         original could not be read ({reason})"
+                    ),
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Whether Temps can recreate `service`'s container from `parameters`:
+    /// its engine has a recreate plan for them. A start applies a saved
+    /// create-time setting only then
+    /// ([`Self::apply_saved_shm_before_start`] refuses otherwise).
+    fn engine_recreates_container(
+        &self,
+        service: &external_services::Model,
+        parameters: &serde_json::Value,
+    ) -> bool {
+        let Ok(service_type) = ServiceType::from_str(&service.service_type) else {
+            return false;
+        };
+        let Ok(instance) = self.create_service_instance_for_parameter_value(
+            service.name.clone(),
+            service_type,
+            parameters,
+        ) else {
+            return false;
+        };
+        instance
+            .recreate_plan(&ServiceConfig {
+                name: service.name.clone(),
+                service_type,
+                version: service.version.clone(),
+                parameters: parameters.clone(),
+            })
+            .is_some()
     }
 
     /// This service's log ingestion override (both `None` = inherit).
@@ -1099,7 +1231,8 @@ impl ExternalServiceManager {
                 .get("container_name")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|name| !name.trim().is_empty());
-            shm_not_applied = Some(shm_saved_for_next_start(&service, imported));
+            let recreatable = self.engine_recreates_container(&service, &config_json);
+            shm_not_applied = Some(shm_saved_for_next_start(&service, imported, recreatable));
         } else if shm_changed {
             if let Err(e) = self
                 .recreate_service_container_for_shm(&service, held)
@@ -1147,13 +1280,27 @@ fn shm_change_recreates_now(service: &external_services::Model) -> bool {
 /// worker's, a cluster's or an imported service reuses its container, which
 /// keeps the size it was created with, so those are told how to apply it
 /// (#2555 review).
-fn shm_saved_for_next_start(service: &external_services::Model, imported: bool) -> String {
+///
+/// The same holds for an engine Temps cannot recreate (no
+/// [`crate::externalsvc::ExternalService::recreate_plan`], as for Garage):
+/// its next start refuses the recreate and reuses the container
+/// (`recreatable` false).
+fn shm_saved_for_next_start(
+    service: &external_services::Model,
+    imported: bool,
+    recreatable: bool,
+) -> String {
     let how = if service.node_id.is_some() {
         "starting it reuses its container on its worker node, which keeps the old size: recreate the service on that node to apply it"
     } else if service.topology == "cluster" {
         "starting it reuses its members' containers, which keep the old size: recreate its members to apply it"
     } else if imported {
         "its container was imported and is managed outside Temps, and starting it reuses that container, which keeps the old size: recreate the container with the new size to apply it"
+    } else if !recreatable {
+        return format!(
+            "service '{}' is {}: its new shared memory size was saved, but its {} container cannot be recreated safely by Temps (an engine without a known storage layout), and starting it reuses that container, which keeps the old size: recreate the container by hand with the same mounts to apply it; its container was not recreated or started",
+            service.name, service.status, service.service_type
+        );
     } else {
         return format!(
             "service '{}' is {}: its new shared memory size was saved and applies when it next starts; its container was not recreated or started",
@@ -1938,6 +2085,47 @@ mod tests {
         assert_no_container_changed(&fake);
     }
 
+    /// Review of #2555: a stopped Garage service was told its new /dev/shm
+    /// size applies when it next starts, but Garage has no recreate plan,
+    /// so its start refuses the recreate and reuses the container. It is
+    /// told the size was saved and how to apply it.
+    #[tokio::test]
+    async fn a_shm_change_of_a_stopped_garage_service_promises_no_next_start() {
+        let mut service = encrypted_service_model(
+            7,
+            serde_json::json!({
+                "backend": "garage",
+                "port": "3900",
+                "resources": { "shm_size_mb": 64 },
+            }),
+        );
+        service.name = "objects".to_string();
+        service.service_type = "s3".to_string();
+        service.status = "stopped".to_string();
+        let (manager, fake) = shm_manager(limits_edit_db(&service)).await;
+        answer_stopped_container(&fake);
+
+        let response = manager
+            .update_service_resource_limits(7, shm_256())
+            .await
+            .expect("the limits are saved");
+
+        let reason = response
+            .shm_not_applied
+            .expect("the size is not applied now");
+        assert!(!reason.contains("applies when it next starts"), "{reason}");
+        assert!(reason.contains("cannot be recreated safely"), "{reason}");
+        assert!(reason.contains("was saved"), "{reason}");
+        assert_no_container_changed(&fake);
+
+        // A Redis service stopped the same way is recreated at its start.
+        let redis = redis_with_shm("stopped");
+        let parameters = serde_json::json!({ "resources": { "shm_size_mb": 256 } });
+        assert!(manager.engine_recreates_container(&redis, &parameters));
+        let garage_parameters = serde_json::json!({ "backend": "garage", "port": "3900" });
+        assert!(!manager.engine_recreates_container(&service, &garage_parameters));
+    }
+
     /// An edit queued behind a stop reads the service as the stop left it
     /// once it gets the service's lock, so it starts nothing either.
     #[tokio::test]
@@ -1977,22 +2165,24 @@ mod tests {
     #[test]
     fn only_a_service_recreated_at_its_next_start_is_told_so() {
         let stopped = redis_with_shm("stopped");
-        assert!(shm_saved_for_next_start(&stopped, false).contains("applies when it next starts"));
+        assert!(
+            shm_saved_for_next_start(&stopped, false, true).contains("applies when it next starts")
+        );
         let mut worker = stopped.clone();
         worker.node_id = Some(3);
         let mut cluster = stopped.clone();
         cluster.topology = "cluster".to_string();
         for (reason, expected) in [
             (
-                shm_saved_for_next_start(&worker, false),
+                shm_saved_for_next_start(&worker, false, true),
                 "recreate the service on that node",
             ),
             (
-                shm_saved_for_next_start(&cluster, false),
+                shm_saved_for_next_start(&cluster, false, true),
                 "recreate its members",
             ),
             (
-                shm_saved_for_next_start(&stopped, true),
+                shm_saved_for_next_start(&stopped, true, true),
                 "recreate the container",
             ),
         ] {
@@ -2111,6 +2301,195 @@ mod tests {
             );
         }
         assert_no_container_changed(&fake);
+    }
+
+    /// A manager over `db` and a fake Docker API, and the connection, so a
+    /// test can read the statements it ran once the manager is dropped.
+    async fn logged_manager(
+        db: sea_orm::MockDatabase,
+    ) -> (
+        ExternalServiceManager,
+        temps_docker_capture::FakeDocker,
+        Arc<sea_orm::DatabaseConnection>,
+    ) {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        let db = Arc::new(db.into_connection());
+        let manager = ExternalServiceManager::new(
+            db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "service-parameter-reveal-test",
+            )),
+            Arc::new(fake.docker()),
+            Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+        );
+        (manager, fake, db)
+    }
+
+    /// The statements `db` ran that write a row, once nothing else holds it.
+    fn row_writes(db: Arc<sea_orm::DatabaseConnection>) -> Vec<String> {
+        Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("the connection is still shared"))
+            .into_transaction_log()
+            .iter()
+            .map(|statement| format!("{statement:?}"))
+            .filter(|statement| statement.contains("sql: \"UPDATE"))
+            .collect()
+    }
+
+    fn one_write() -> sea_orm::MockDatabase {
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).append_exec_results([
+            sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            },
+        ])
+    }
+
+    fn rejected_create() -> super::super::apply_rollback::ApplyFailure {
+        super::super::apply_rollback::ApplyFailure::Manager(ExternalServiceError::InternalError {
+            reason: "Docker rejected the create".to_string(),
+        })
+    }
+
+    /// Review of #2555: a /dev/shm recreate of a running Redis whose create
+    /// Docker rejected recorded the service `stopped` from inside the guard
+    /// (its original was set aside, so nothing held the name), and the
+    /// guard then put the original back running. Inside the guard the
+    /// failed initialization records nothing; outside it, the same failure
+    /// is recorded as before.
+    #[tokio::test]
+    async fn a_failed_initialization_inside_a_recreate_leaves_the_state_to_the_guard() {
+        use crate::externalsvc::recreate_guard::{
+            recreate_preserving_data, recreating, ManagedEngine, RecreateRequest,
+            ReplacementStorage,
+        };
+        let service = redis_with_shm("running");
+
+        let (manager, fake, db) = logged_manager(one_write()).await;
+        let docker = fake.docker();
+        let guarded = recreate_preserving_data(
+            RecreateRequest {
+                docker: &docker,
+                engine: ManagedEngine::Redis,
+                service_name: &service.name,
+                container_name: "redis-cache",
+                replacement: ReplacementStorage {
+                    data_dir: "/data".to_string(),
+                    mounts: Vec::new(),
+                },
+                operation: "a test",
+            },
+            || async {
+                assert!(recreating("redis-cache"));
+                assert!(!recreating("redis-other"));
+                Err::<(), _>(
+                    manager
+                        .roll_back_failed_apply(
+                            &service,
+                            ServiceType::Redis,
+                            false,
+                            None,
+                            None,
+                            None,
+                            "redis-cache",
+                            rejected_create(),
+                        )
+                        .await,
+                )
+            },
+        )
+        .await;
+        assert!(guarded.is_err(), "the create failed");
+        assert!(!recreating("redis-cache"));
+        drop(manager);
+        let written = row_writes(db);
+        assert!(written.is_empty(), "{written:?}");
+
+        // Outside a recreate the failure is recorded: nothing holds the name.
+        let (manager, _fake, db) = logged_manager(one_write()).await;
+        manager
+            .roll_back_failed_apply(
+                &service,
+                ServiceType::Redis,
+                false,
+                None,
+                None,
+                None,
+                "redis-cache",
+                rejected_create(),
+            )
+            .await;
+        drop(manager);
+        let written = row_writes(db);
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert!(written[0].contains("stopped"), "{written:?}");
+    }
+
+    /// The guard's caller records what a failed recreate left: the
+    /// original running again is `running` (no error kept on the row), a
+    /// stopped one `stopped`, an original not confirmed back `failed`, and
+    /// a refusal changed nothing.
+    #[tokio::test]
+    async fn a_failed_recreate_records_what_the_guard_left() {
+        use crate::externalsvc::recreate_guard::{
+            ManagedEngine, RecreateGuardError, ReplacementCause,
+        };
+        let service = redis_with_shm("running");
+        let failed = |original_in_place: bool| RecreateGuardError::ReplacementFailed {
+            engine: ManagedEngine::Redis,
+            service: service.name.clone(),
+            container: "redis-cache".to_string(),
+            operation: "a test".to_string(),
+            cause: ReplacementCause::classify("port is already allocated"),
+            rollback: "The original was restored".to_string(),
+            original_in_place,
+        };
+        for (running, in_place, expected) in [
+            (true, true, "running"),
+            (false, true, "stopped"),
+            (true, false, "failed"),
+        ] {
+            let (manager, fake, db) = logged_manager(one_write()).await;
+            fake.respond(
+                temps_docker_capture::Method::GET,
+                "/containers/redis-cache/json",
+                200,
+                serde_json::json!({
+                    "Id": "original",
+                    "Name": "/redis-cache",
+                    "State": { "Running": running },
+                }),
+            );
+            manager
+                .record_state_after_recreate(&service, "redis-cache", &failed(in_place))
+                .await;
+            drop(manager);
+            let written = row_writes(db);
+            assert_eq!(written.len(), 1, "{expected}: {written:?}");
+            assert!(written[0].contains(expected), "{expected}: {written:?}");
+            if expected == "running" {
+                assert!(
+                    !written[0].contains("recreating its container"),
+                    "a running original keeps no error: {written:?}"
+                );
+            }
+        }
+
+        let (manager, _fake, db) = logged_manager(one_write()).await;
+        let refusal = RecreateGuardError::DataInContainerLayer {
+            engine: ManagedEngine::Redis,
+            service: service.name.clone(),
+            container: "redis-cache".to_string(),
+            operation: "a test".to_string(),
+            data_dir: "/data".to_string(),
+        };
+        manager
+            .record_state_after_recreate(&service, "redis-cache", &refusal)
+            .await;
+        drop(manager);
+        assert!(row_writes(db).is_empty());
     }
 
     // ── End container stats helpers ──────────────────────────────────────────

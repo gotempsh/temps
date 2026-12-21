@@ -101,6 +101,18 @@ impl ExternalServiceManager {
             }),
         };
         if let ServiceExecutionRoute::Remote(node_id) = service_execution_route(service.node_id) {
+            // A worker runs only services Temps created there, and its agent
+            // holds every one of them to its ownership labels. A record that
+            // says it was imported is not one a worker can vouch for.
+            if let Some(imported) = service.container_name.as_deref() {
+                return Err(refused(
+                    imported.to_string(),
+                    format!(
+                        "it is recorded as imported from container '{imported}', and a worker \
+                         runs only services Temps created there"
+                    ),
+                ));
+            }
             let client = self.get_remote_client(node_id).await.map_err(|error| {
                 refused(
                     service.name.clone(),
@@ -117,13 +129,23 @@ impl ExternalServiceManager {
             service_type,
             parameters,
         )?;
-        let verified =
-            crate::externalsvc::verified_service_endpoint(&mut config, instance.as_ref(), &docker)
-                .await
-                .map_err(|error| ExternalServiceError::Engine {
-                    service_id: Some(service.id),
-                    source: Box::new(error.into_engine_error(&service.name)),
-                })?;
+        // Imported or managed is the record's word, never the
+        // configuration's (#2555 review).
+        let origin = crate::externalsvc::ServiceOrigin::of_local_service(
+            service.container_name.as_deref(),
+            parameters,
+        );
+        let verified = crate::externalsvc::verified_service_endpoint(
+            &mut config,
+            instance.as_ref(),
+            &docker,
+            &origin,
+        )
+        .await
+        .map_err(|error| ExternalServiceError::Engine {
+            service_id: Some(service.id),
+            source: Box::new(error.into_engine_error(&service.name)),
+        })?;
         *parameters = config.parameters;
         Ok(EndpointCheck::Verified {
             node_id: None,

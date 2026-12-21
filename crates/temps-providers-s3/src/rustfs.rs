@@ -2828,6 +2828,20 @@ impl ExternalService for RustfsService {
         DEFAULT_RUSTFS_API_PORT.to_string()
     }
 
+    /// The console is published too, on `console_port`: a stored console
+    /// port the container is not bound to is an edit not applied.
+    fn published_ports(&self) -> Vec<(String, &'static str)> {
+        vec![
+            (DEFAULT_RUSTFS_API_PORT.to_string(), "port"),
+            (
+                RUSTFS_CONSOLE_CONTAINER_PORT
+                    .trim_end_matches("/tcp")
+                    .to_string(),
+                "console_port",
+            ),
+        ]
+    }
+
     fn get_default_docker_image(&self) -> (String, String) {
         (
             "rustfs/rustfs".to_string(),

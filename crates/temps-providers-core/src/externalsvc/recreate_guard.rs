@@ -1096,6 +1096,18 @@ where
         .await
 }
 
+/// Whether this task runs inside a [`recreate_preserving_data`] of
+/// `container_name`: its `create` step, while the original is set aside.
+/// Whatever that step leaves is not the service's final state; the guard
+/// still verifies it, and puts the original back when it fails, so a
+/// create step must leave recording the service's state to the guard's
+/// caller.
+pub fn recreating(container_name: &str) -> bool {
+    HELD_RECREATES
+        .try_with(|held| held.borrow().contains(container_name))
+        .unwrap_or(false)
+}
+
 /// Finishes a recreate that its caller abandoned. Armed once the original
 /// has been set aside: if the future driving the recreate is dropped before
 /// it verified the replacement or rolled back (a cancelled backup, a client
