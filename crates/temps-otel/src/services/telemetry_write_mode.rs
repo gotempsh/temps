@@ -242,6 +242,13 @@ pub enum TelemetryWriteModeError {
     )]
     ConsentWithdrawalTimedOut { project_id: i32, after_secs: u64 },
 
+    #[error(
+        "Project {project_id}'s Cloud telemetry consent change waited {after_secs} s for another \
+         write holding a lock on the project's rows, and gave up; nothing was changed. Retry \
+         the change."
+    )]
+    SettingsWriteLockTimedOut { project_id: i32, after_secs: u64 },
+
     #[error("Failed to read the telemetry write mode for project {project_id}: {source}")]
     Read {
         project_id: i32,
@@ -1100,47 +1107,20 @@ impl TelemetryWriteModeService {
             .filter(|mode| *mode != row.cloud_analytics_write_mode);
         let mut discarded_queued_metrics = 0;
         if fidelity_change || span_mode_change.is_some() || analytics_mode_change.is_some() {
-            let txn = self
-                .db
-                .begin()
-                .await
-                .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
-            // Every statement must leave a row the CHECK constraints accept
-            // (a `cloud` mode needs `queryable` fidelity): a raised fidelity is
-            // written before a mode goes to Cloud, a lowered one after the
-            // modes have left it.
-            let fidelity_first = fidelity_after.is_queryable();
-            let mut allowlist = update.attribute_allowlist;
-            if fidelity_change && fidelity_first {
-                write_fidelity(&txn, project_id, fidelity_after, allowlist.take()).await?;
-            }
-            if let Some(mode) = span_mode_change {
-                write_mode_and_interval(
-                    &txn,
+            discarded_queued_metrics = self
+                .write_settings(
                     project_id,
-                    mode,
-                    TelemetryWriteIntervalReason::Operator,
+                    SettingsWrite {
+                        fidelity: fidelity_change.then_some(fidelity_after),
+                        span_mode: span_mode_change,
+                        analytics_mode: analytics_mode_change,
+                        attribute_allowlist: update.attribute_allowlist,
+                        discard_queued_metrics: queued_metrics_to_discard > 0,
+                        bound_lock_waits: metric_offers.is_some(),
+                    },
                 )
-                .await?;
-            }
-            if let Some(mode) = analytics_mode_change {
-                write_analytics_mode_and_interval(
-                    &txn,
-                    project_id,
-                    mode,
-                    TelemetryWriteIntervalReason::Operator,
-                )
-                .await?;
-            }
-            if fidelity_change && !fidelity_first {
-                write_fidelity(&txn, project_id, fidelity_after, allowlist).await?;
-            }
-            if queued_metrics_to_discard > 0 {
-                discarded_queued_metrics = discard_queued_metrics(&txn, project_id).await?;
-            }
-            txn.commit()
                 .await
-                .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
+                .map_err(|error| error.lock_wait_named(project_id))?;
             self.invalidate(project_id);
         }
         drop(barrier);
@@ -1475,6 +1455,65 @@ impl TelemetryWriteModeService {
 
     /// [`Self::set_fidelity`] for a caller already holding the project's settings
     /// lock.
+    /// Write one settings change in a single transaction and return how many
+    /// queued analytics rows it discarded.
+    ///
+    /// Every statement must leave a row the CHECK constraints accept (a
+    /// `cloud` mode needs `queryable` fidelity): a raised fidelity is written
+    /// before a mode goes to Cloud, a lowered one after the modes have left
+    /// it. A write that holds the metric consent gate bounds its lock waits,
+    /// see [`CONSENT_WITHDRAWAL_LOCK_TIMEOUT`].
+    async fn write_settings(
+        &self,
+        project_id: i32,
+        change: SettingsWrite,
+    ) -> Result<u64, TelemetryWriteModeError> {
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
+        if change.bound_lock_waits {
+            bound_lock_waits(&txn, project_id).await?;
+        }
+        let mut allowlist = change.attribute_allowlist;
+        let raised = change.fidelity.filter(|fidelity| fidelity.is_queryable());
+        let lowered = change.fidelity.filter(|fidelity| !fidelity.is_queryable());
+        if let Some(fidelity) = raised {
+            write_fidelity(&txn, project_id, fidelity, allowlist.take()).await?;
+        }
+        if let Some(mode) = change.span_mode {
+            write_mode_and_interval(
+                &txn,
+                project_id,
+                mode,
+                TelemetryWriteIntervalReason::Operator,
+            )
+            .await?;
+        }
+        if let Some(mode) = change.analytics_mode {
+            write_analytics_mode_and_interval(
+                &txn,
+                project_id,
+                mode,
+                TelemetryWriteIntervalReason::Operator,
+            )
+            .await?;
+        }
+        if let Some(fidelity) = lowered {
+            write_fidelity(&txn, project_id, fidelity, allowlist).await?;
+        }
+        let discarded = if change.discard_queued_metrics {
+            discard_queued_metrics(&txn, project_id).await?
+        } else {
+            0
+        };
+        txn.commit()
+            .await
+            .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
+        Ok(discarded)
+    }
+
     async fn set_fidelity_locked(
         &self,
         project_id: i32,
@@ -1506,10 +1545,26 @@ impl TelemetryWriteModeService {
         if let Some(allowlist) = attribute_allowlist {
             active.cloud_telemetry_attribute_allowlist = Set(allowlist);
         }
-        active
-            .update(self.db.as_ref())
+        let written = async {
+            let txn = self
+                .db
+                .begin()
+                .await
+                .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
+            if metric_offers.is_some() {
+                bound_lock_waits(&txn, project_id).await?;
+            }
+            active
+                .update(&txn)
+                .await
+                .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
+            txn.commit()
+                .await
+                .map_err(|source| TelemetryWriteModeError::Write { project_id, source })
+        };
+        written
             .await
-            .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
+            .map_err(|error| error.lock_wait_named(project_id))?;
         drop(metric_offers);
 
         self.invalidate(project_id);
@@ -2188,6 +2243,64 @@ impl TelemetryWriteModeService {
     fn invalidate(&self, project_id: i32) {
         if let Some(cache) = &self.policy_cache {
             cache.invalidate(project_id);
+        }
+    }
+}
+
+/// One settings change for [`TelemetryWriteModeService::write_settings`]:
+/// only the fields that change.
+struct SettingsWrite {
+    fidelity: Option<CloudTelemetryFidelity>,
+    span_mode: Option<CloudTelemetryWriteMode>,
+    analytics_mode: Option<CloudAnalyticsWriteMode>,
+    attribute_allowlist: Option<Vec<String>>,
+    discard_queued_metrics: bool,
+    bound_lock_waits: bool,
+}
+
+/// How long a settings write that withdraws consent waits for a row lock.
+/// It holds the project's metric consent shard until it commits, and the
+/// metric drain waits on that shard, so a write stuck behind another
+/// transaction's lock must give up rather than stall deliveries with it.
+const CONSENT_WITHDRAWAL_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Bound every lock wait of the caller's transaction by
+/// [`CONSENT_WITHDRAWAL_LOCK_TIMEOUT`].
+async fn bound_lock_waits(
+    txn: &sea_orm::DatabaseTransaction,
+    project_id: i32,
+) -> Result<(), TelemetryWriteModeError> {
+    txn.execute(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "SET LOCAL lock_timeout = '{}ms'",
+            CONSENT_WITHDRAWAL_LOCK_TIMEOUT.as_millis()
+        ),
+    ))
+    .await
+    .map(|_| ())
+    .map_err(|source| TelemetryWriteModeError::Write { project_id, source })
+}
+
+/// Whether `source` is PostgreSQL giving up a lock wait (SQLSTATE 55P03,
+/// "canceling statement due to lock timeout").
+fn is_lock_timeout(source: &DbErr) -> bool {
+    let message = source.to_string();
+    message.contains("55P03") || message.contains("due to lock timeout")
+}
+
+impl TelemetryWriteModeError {
+    /// Name a write that gave up on a lock wait for what it is: retryable,
+    /// with nothing changed.
+    fn lock_wait_named(self, project_id: i32) -> Self {
+        match self {
+            Self::Write { source, .. } | Self::Ledger { source } if is_lock_timeout(&source) => {
+                Self::SettingsWriteLockTimedOut {
+                    project_id,
+                    after_secs: CONSENT_WITHDRAWAL_LOCK_TIMEOUT.as_secs(),
+                }
+            }
+            other => other,
         }
     }
 }

@@ -606,8 +606,10 @@ pub struct MetricDrainOutcome {
 const METRIC_CONSENT_GATE_SHARDS: usize = 64;
 
 /// How long the drain waits for a consent withdrawal on one of its batch's
-/// projects to commit before giving the batch back for a later attempt.
-const METRIC_OFFER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// projects to commit before giving those projects' rows back for a later
+/// attempt. A withdrawal's writes give up on a row lock after a few seconds
+/// (`CONSENT_WITHDRAWAL_LOCK_TIMEOUT`), so it rarely holds a shard this long.
+const METRIC_OFFER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long a settings write that withdraws a project's consent waits for a
 /// metric offer in flight for that project. An offer holds its projects for
@@ -653,25 +655,47 @@ pub struct ConsentWithdrawal {
 
 impl MetricConsentGate {
     fn shard_of(&self, project_id: i32) -> &Arc<tokio::sync::RwLock<()>> {
-        let index = project_id.unsigned_abs() as usize % self.0.len();
-        &self.0[index]
+        &self.0[self.index_of(project_id)]
+    }
+
+    fn index_of(&self, project_id: i32) -> usize {
+        project_id.unsigned_abs() as usize % self.0.len()
     }
 
     /// Held by the drain while it reads its batch's projects' consent and
     /// offers rows under it. Shards are taken in index order, so two offers
     /// never wait on each other in a cycle; a withdrawal holds only one.
-    pub async fn offering(&self, project_ids: &[i32]) -> MetricOffer {
-        let mut indexes: Vec<usize> = project_ids
-            .iter()
-            .map(|project_id| project_id.unsigned_abs() as usize % self.0.len())
-            .collect();
+    ///
+    /// Waits at most `wait` in all. A shard still held by a withdrawal then
+    /// is skipped, and the projects in it are returned as blocked: the drain
+    /// gives their rows back and offers the rest. Two projects can share a
+    /// shard, so a project may be blocked by another project's withdrawal,
+    /// but only for this attempt.
+    pub async fn offering_within(
+        &self,
+        project_ids: &[i32],
+        wait: std::time::Duration,
+    ) -> (MetricOffer, Vec<i32>) {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut indexes: Vec<usize> = project_ids.iter().map(|id| self.index_of(*id)).collect();
         indexes.sort_unstable();
         indexes.dedup();
         let mut shards = Vec::with_capacity(indexes.len());
+        let mut blocked_indexes = Vec::new();
         for index in indexes {
-            shards.push(Arc::clone(&self.0[index]).read_owned().await);
+            // A free shard is taken even once the deadline has passed: the
+            // lock is polled before the deadline is checked.
+            match tokio::time::timeout_at(deadline, Arc::clone(&self.0[index]).read_owned()).await {
+                Ok(shard) => shards.push(shard),
+                Err(_elapsed) => blocked_indexes.push(index),
+            }
         }
-        MetricOffer { _shards: shards }
+        let blocked = project_ids
+            .iter()
+            .copied()
+            .filter(|id| blocked_indexes.contains(&self.index_of(*id)))
+            .collect();
+        (MetricOffer { _shards: shards }, blocked)
     }
 
     /// Held by a settings write for `project_id` from its queue count to its
@@ -978,18 +1002,15 @@ async fn drain_metric_outbox_batch_through(
     batch_projects.sort_unstable();
     batch_projects.dedup();
     // Only this batch's projects: a withdrawal committing for another
-    // project does not hold the batch up.
-    let _offering =
-        match tokio::time::timeout(METRIC_OFFER_WAIT, gate.offering(&batch_projects)).await {
-            Ok(offer) => offer,
-            Err(_elapsed) => {
-                give_back_claim(outbox, &claimed_ids).await;
-                return Err(MetricDrainError::ConsentGateBusy {
-                    project_ids: batch_projects,
-                    after_secs: METRIC_OFFER_WAIT.as_secs(),
-                });
-            }
-        };
+    // project does not hold the batch up. Rows of a project whose shard is
+    // still held after the wait are given back; the rest are offered.
+    let (_offering, blocked_projects) = gate
+        .offering_within(&batch_projects, METRIC_OFFER_WAIT)
+        .await;
+    if !blocked_projects.is_empty() {
+        hold_back_blocked_projects(outbox, &mut by_table, &project_of, &blocked_projects).await?;
+        batch_projects.retain(|project_id| !blocked_projects.contains(project_id));
+    }
     if !batch_projects.is_empty() {
         let read = tokio::time::timeout(
             CONSENT_READ_TIMEOUT,
@@ -1187,6 +1208,47 @@ async fn failed_insert(
     }
 }
 
+/// Take the rows of `blocked` projects out of the batch and give their
+/// attempts back: a consent withdrawal sharing their gate shard did not
+/// commit in time. The rest of the batch is still offered; a batch with
+/// nothing left is reported as [`MetricDrainError::ConsentGateBusy`].
+async fn hold_back_blocked_projects(
+    outbox: &temps_cloud_client::TelemetryOutbox,
+    by_table: &mut std::collections::BTreeMap<String, Vec<(i64, CloudMetricRow)>>,
+    project_of: &std::collections::HashMap<i64, i32>,
+    blocked: &[i32],
+) -> Result<(), MetricDrainError> {
+    let mut blocked_ids = Vec::new();
+    for rows in by_table.values_mut() {
+        rows.retain(|(id, _)| {
+            let is_blocked = project_of
+                .get(id)
+                .is_some_and(|project_id| blocked.contains(project_id));
+            if is_blocked {
+                blocked_ids.push(*id);
+            }
+            !is_blocked
+        });
+    }
+    by_table.retain(|_, rows| !rows.is_empty());
+    give_back_claim(outbox, &blocked_ids).await;
+    if by_table.is_empty() {
+        return Err(MetricDrainError::ConsentGateBusy {
+            project_ids: blocked.to_vec(),
+            after_secs: METRIC_OFFER_WAIT.as_secs(),
+        });
+    }
+    tracing::warn!(
+        project_ids = ?blocked,
+        outbox_ids = ?blocked_ids,
+        after_secs = METRIC_OFFER_WAIT.as_secs(),
+        "A Cloud telemetry settings change sharing these projects' consent shard did not \
+         commit in time; their metric rows are given back for a later attempt and the rest \
+         of the batch is offered"
+    );
+    Ok(())
+}
+
 /// Return a claim's attempt for rows this drain never offered to Cloud.
 ///
 /// Only rows still pending are touched, so passing the whole claim after some
@@ -1211,6 +1273,12 @@ async fn give_back_claim(outbox: &temps_cloud_client::TelemetryOutbox, ids: &[i6
 /// drain loops feel like one system to an operator watching logs.
 pub use temps_cloud_client::outbox_worker::{BASE_BACKOFF, IDLE_POLL_INTERVAL, MAX_BACKOFF};
 
+/// How often the metric worker does its upkeep ([`sweep_metric_outbox`]),
+/// whatever the drains in between returned. A queue that never empties, or a
+/// drain that fails every cycle (export switched off with rows still queued),
+/// must not stop dead letters being redacted on schedule.
+pub const METRIC_OUTBOX_UPKEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Runs [`drain_metric_outbox_batch`] until `cancel_rx` is signalled.
 ///
 /// Same shape as `temps_cloud_client::outbox_worker::run` (drain until idle,
@@ -1226,9 +1294,16 @@ pub async fn run_metric_outbox_worker(
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut backoff = BASE_BACKOFF;
+    // Upkeep runs on elapsed time, first on the first cycle, not after an
+    // idle drain: see `METRIC_OUTBOX_UPKEEP_INTERVAL`.
+    let mut upkeep_due = tokio::time::Instant::now();
     loop {
         if *cancel_rx.borrow() {
             return;
+        }
+        if tokio::time::Instant::now() >= upkeep_due {
+            sweep_metric_outbox(&outbox).await;
+            upkeep_due = tokio::time::Instant::now() + METRIC_OUTBOX_UPKEEP_INTERVAL;
         }
 
         match drain_metric_outbox_batch(
@@ -1244,9 +1319,6 @@ pub async fn run_metric_outbox_worker(
                 if outcome.delivered_ids.is_empty() && outcome.dead_lettered_ids.is_empty() =>
             {
                 backoff = BASE_BACKOFF;
-                // Idle, as the span worker does its upkeep: cheap statements
-                // against a small table, only when there is nothing to send.
-                sweep_metric_outbox(&outbox).await;
                 tokio::select! {
                     _ = tokio::time::sleep(IDLE_POLL_INTERVAL) => {}
                     _ = cancel_rx.changed() => {}
@@ -1278,7 +1350,7 @@ pub async fn run_metric_outbox_worker(
 /// worker's idle sweep: delete settled rows past their retention, drop the
 /// content of dead letters past theirs (keeping the failure record), remove
 /// rows whose project is gone, and re-read the queue size. Failures are
-/// logged; the next idle cycle tries again.
+/// logged; the next upkeep tries again.
 async fn sweep_metric_outbox(outbox: &temps_cloud_client::TelemetryOutbox) {
     if let Err(error) = outbox.sweep_settled().await {
         tracing::warn!(%error, "Temps Cloud metric outbox sweep failed");
@@ -1352,6 +1424,52 @@ mod tests {
             "settled and orphaned rows are removed: {log}"
         );
         assert!(log.contains("metric"), "{log}");
+    }
+
+    /// The upkeep runs on schedule even when every drain fails, as it does
+    /// while export is off with rows still queued: dead letters past their
+    /// retention are still redacted.
+    #[tokio::test(start_paused = true)]
+    async fn upkeep_runs_on_schedule_while_every_drain_fails() {
+        // No canned results: every claim fails, so every cycle backs off.
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let outbox = Arc::new(temps_cloud_client::TelemetryOutbox::new(
+            db.clone(),
+            temps_entities::cloud_telemetry_outbox::CloudTelemetryOutboxEntityType::Metric,
+            1_000_000,
+        ));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let link = Arc::new(CloudLink::load(dir.path().to_path_buf(), "0.1.0-test"));
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(run_metric_outbox_worker(
+            link,
+            outbox.clone(),
+            Arc::new(QueryableConsent),
+            MetricConsentGate::default(),
+            cancel_rx,
+        ));
+
+        // Three upkeep intervals of failing drains.
+        tokio::time::sleep(METRIC_OUTBOX_UPKEEP_INTERVAL * 3).await;
+        cancel_tx.send(true).expect("the worker is listening");
+        worker.await.expect("the worker stops when cancelled");
+
+        drop(outbox);
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .expect("the only handle")
+                .into_transaction_log()
+        );
+        let sweeps = log
+            .matches("SET payload_row = NULL, payload_bytes = 0")
+            .count();
+        assert!(
+            sweeps >= 2,
+            "the upkeep ran {sweeps} time(s) in three intervals of failing drains: {log}"
+        );
     }
 
     /// `refuse_unsupported` needs no live link — construct an unenrolled one
@@ -1886,20 +2004,75 @@ mod tests {
         let gate = MetricConsentGate::default();
         let withdrawal = gate.withdrawing(1).await;
 
-        tokio::time::timeout(std::time::Duration::from_secs(1), gate.offering(&[2, 3]))
-            .await
-            .expect("other projects are not held up");
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(50), gate.offering(&[2, 1]))
-                .await
-                .is_err(),
-            "an offer that includes the withdrawing project waits for it"
+        let wait = std::time::Duration::from_millis(50);
+        let (_offer, blocked) = gate.offering_within(&[2, 3], wait).await;
+        assert!(blocked.is_empty(), "other projects are not held up");
+        let (offer, blocked) = gate.offering_within(&[2, 1], wait).await;
+        assert_eq!(
+            blocked,
+            vec![1],
+            "only the withdrawing project is blocked once the wait is over"
         );
+        assert!(
+            gate.shard_of(2).try_write().is_err(),
+            "the other project's shard is held for the offer"
+        );
+        drop(offer);
 
         drop(withdrawal);
-        tokio::time::timeout(std::time::Duration::from_secs(1), gate.offering(&[2, 1]))
+        let (_offer, blocked) = gate.offering_within(&[2, 1], wait).await;
+        assert!(
+            blocked.is_empty(),
+            "the offer goes ahead once the withdrawal committed"
+        );
+    }
+
+    /// Projects 1 and 65 share a gate shard. A withdrawal for 65 that does not
+    /// commit in time holds back only project 1's rows: another project's rows
+    /// in the same batch are still delivered.
+    #[tokio::test(start_paused = true)]
+    async fn a_shard_collision_holds_back_only_the_blocked_projects_rows() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = linked_metric_link(&directory);
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![
+                    row_claim_for(&link, 21, 1),
+                    row_claim_for(&link, 22, 2),
+                ]])
+                .append_exec_results(vec![sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .append_query_results(vec![vec![settled_row()]])
+                .into_connection(),
+        );
+        let outbox = temps_cloud_client::TelemetryOutbox::new(
+            db.clone(),
+            temps_entities::cloud_telemetry_outbox::CloudTelemetryOutboxEntityType::Metric,
+            1_000_000,
+        );
+        let gate = MetricConsentGate::default();
+        let _withdrawal = gate.withdrawing(65).await;
+        let sink = RecordingSink::default();
+
+        let outcome = drain_through(&link, &outbox, &gate, &sink)
             .await
-            .expect("the offer goes ahead once the withdrawal committed");
+            .expect("the unblocked project's rows are delivered");
+
+        assert_eq!(outcome.delivered_ids, vec![22]);
+        assert_eq!(sink.sent_rows.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(outbox);
+        let log = Arc::try_unwrap(db)
+            .expect("the only handle")
+            .into_transaction_log();
+        let given_back = format!("{:?}", log[1]);
+        assert!(
+            given_back.contains("attempts = GREATEST(attempts - 1, 0)")
+                && given_back.contains("BigInt(Some(21))")
+                && !given_back.contains("BigInt(Some(22))"),
+            "only project 1's row is given back: {given_back}"
+        );
     }
 
     /// The insert client was built, and the generation checked, before the
@@ -1980,20 +2153,58 @@ mod tests {
         assert_claimed_then_given_back(db);
     }
 
+    /// A batch whose every project is blocked by a withdrawal is given back
+    /// whole, and the drain says which projects waited.
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_blocked_for_all_its_projects_is_given_back() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = linked_metric_link(&directory);
+        let db = claim_then_give_back(&link, 23);
+        let outbox = temps_cloud_client::TelemetryOutbox::new(
+            db.clone(),
+            temps_entities::cloud_telemetry_outbox::CloudTelemetryOutboxEntityType::Metric,
+            1_000_000,
+        );
+        let gate = MetricConsentGate::default();
+        let _withdrawal = gate.withdrawing(9).await;
+        let sink = RecordingSink::default();
+
+        let error = drain_through(&link, &outbox, &gate, &sink)
+            .await
+            .expect_err("nothing can be offered while the withdrawal holds the shard");
+
+        assert!(
+            matches!(&error, MetricDrainError::ConsentGateBusy { project_ids, .. } if project_ids == &vec![9]),
+            "{error:?}"
+        );
+        assert_eq!(sink.sent_rows.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(outbox);
+        assert_claimed_then_given_back(db);
+    }
+
     /// A current-credential row for project 9, claimed as outbox row `id`.
     fn current_row_claim(
         link: &temps_cloud_client::CloudLink,
         id: i64,
     ) -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
+        row_claim_for(link, id, 9)
+    }
+
+    /// A current-credential row for `project_id`, claimed as outbox row `id`.
+    fn row_claim_for(
+        link: &temps_cloud_client::CloudLink,
+        id: i64,
+        project_id: i32,
+    ) -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
         let row = CloudMetricRow {
             project_ref: link
-                .pseudonymize_telemetry_id("project", "9")
+                .pseudonymize_telemetry_id("project", &project_id.to_string())
                 .expect("a linked link pseudonymizes"),
             ..sample_metric_row()
         };
         metric_outbox_claim_row(
             id,
-            9,
+            project_id,
             "otel_metrics",
             serde_json::to_vec(&row).expect("serialize test row"),
         )

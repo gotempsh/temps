@@ -194,6 +194,13 @@ impl From<TelemetryWriteModeError> for Problem {
                     .value("retryable", true)
                     .build()
             }
+            TelemetryWriteModeError::SettingsWriteLockTimedOut { .. } => {
+                ErrorBuilder::new(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                    .title("Telemetry Settings Busy")
+                    .detail(error.to_string())
+                    .value("retryable", true)
+                    .build()
+            }
 
             TelemetryWriteModeError::Read { .. }
             | TelemetryWriteModeError::Write { .. }
@@ -512,7 +519,7 @@ pub async fn get_project_cloud_telemetry(
         (status = 404, description = "Project not found", body = ProblemDetails),
         (status = 409, description = "A prerequisite is missing, or lowering fidelity would discard queued analytics without `discard_queued_metrics`", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
-        (status = 503, description = "The consent change waited too long for a metric delivery in flight; nothing changed, retry", body = ProblemDetails),
+        (status = 503, description = "The consent change waited too long for a metric delivery in flight or for another write to the project; nothing changed, retry", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1469,6 +1476,24 @@ mod tests {
             response.status(),
             axum::http::StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[tokio::test]
+    async fn a_consent_change_that_gave_up_on_a_lock_is_retryable() {
+        let response = Problem::from(TelemetryWriteModeError::SettingsWriteLockTimedOut {
+            project_id: 7,
+            after_secs: 5,
+        })
+        .into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("problem body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("problem body is JSON");
+        assert_eq!(body["retryable"], true, "{body}");
     }
 
     /// A downgrade that discarded queued analytics rows (export off or the

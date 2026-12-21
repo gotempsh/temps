@@ -1175,6 +1175,76 @@ async fn lowering_fidelity_with_export_off_needs_the_discard_confirmed() {
     );
 }
 
+/// A consent withdrawal holds the project's metric consent shard until it
+/// commits, and the metric drain waits on that shard. Stuck behind another
+/// transaction's lock on the project, the write gives up within its lock
+/// timeout instead, changes nothing, and frees the shard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_consent_withdrawal_behind_a_row_lock_gives_up_and_frees_the_gate() {
+    use sea_orm::TransactionTrait;
+
+    let Some(harness) = Harness::start().await else {
+        return;
+    };
+    let project = harness
+        .project(
+            "downgrade-behind-a-row-lock",
+            CloudTelemetryFidelity::Queryable,
+            CloudTelemetryWriteMode::Local,
+        )
+        .await;
+    let gate = temps_otel::storage::MetricConsentGate::default();
+    let service =
+        TelemetryWriteModeService::new(harness.db.clone()).with_metric_consent_gate(gate.clone());
+    let blocker = harness
+        .db
+        .begin()
+        .await
+        .expect("begin the blocking transaction");
+    blocker
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM projects WHERE id = $1 FOR UPDATE",
+            vec![project.into()],
+        ))
+        .await
+        .expect("lock the project row");
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(30),
+        service.update_settings(
+            project,
+            temps_otel::services::telemetry_write_mode::ProjectTelemetrySettingsUpdate {
+                fidelity: Some(CloudTelemetryFidelity::Metered),
+                ..Default::default()
+            },
+            CloudLinkSnapshot {
+                linked: true,
+                telemetry_enabled: true,
+                credential_rejected: false,
+            },
+        ),
+    )
+    .await
+    .expect("the write gives up on the lock instead of waiting for it")
+    .expect_err("the write cannot take the locked row");
+
+    assert!(
+        matches!(
+            error,
+            TelemetryWriteModeError::SettingsWriteLockTimedOut { project_id, .. }
+                if project_id == project
+        ),
+        "{error:?}"
+    );
+    let (_offer, blocked) = gate
+        .offering_within(&[project], Duration::from_millis(100))
+        .await;
+    assert!(blocked.is_empty(), "the consent shard is free again");
+    blocker.rollback().await.expect("release the row lock");
+    assert_eq!(harness.fidelity_of(project).await, "queryable");
+}
+
 /// Records every audit entry written, as `(operation type, entry)`.
 #[derive(Clone, Default)]
 struct RecordingAudit(Arc<Mutex<Vec<(String, String)>>>);
@@ -1301,7 +1371,9 @@ async fn a_settings_change_whose_client_left_still_commits_and_audits() {
 
     // A metric offer in flight for the project holds the downgrade up long
     // enough for the client to give up.
-    let in_flight = gate.offering(&[project]).await;
+    let (in_flight, _) = gate
+        .offering_within(&[project], Duration::from_secs(1))
+        .await;
     let request = temps_otel::handlers::cloud_telemetry_handler::update_settings_and_audit(
         Arc::clone(&service),
         Arc::new(audit.clone()),
@@ -1359,7 +1431,9 @@ async fn a_downgrade_waits_for_an_in_flight_metric_offer_and_a_later_offer_reads
         TelemetryWriteModeService::new(harness.db.clone()).with_metric_consent_gate(gate.clone()),
     );
 
-    let in_flight = gate.offering(&[project]).await;
+    let (in_flight, _) = gate
+        .offering_within(&[project], Duration::from_secs(1))
+        .await;
     let downgrade = tokio::spawn({
         let service = service.clone();
         async move {
