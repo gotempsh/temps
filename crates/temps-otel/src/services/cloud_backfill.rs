@@ -138,6 +138,12 @@ pub enum CloudBackfillError {
     },
 
     #[error(
+        "Could not re-read whether Temps Cloud telemetry export is switched on before the \
+         next backfill batch of project {project_id}, so nothing more was sent: {reason}"
+    )]
+    ExportSwitchLookup { project_id: i32, reason: String },
+
+    #[error(
         "Could not project span {span_id} of project {project_id} for Temps \
          Cloud. The link credential is unavailable; re-enroll this instance."
     )]
@@ -196,6 +202,24 @@ pub trait BackfillPolicySource: Send + Sync {
         &self,
         project_id: i32,
     ) -> Result<CloudTelemetryPolicy, CloudPolicyError>;
+
+    /// Whether the operator's telemetry-export switch is on now, read with
+    /// the policy before every batch.
+    ///
+    /// `Ok(None)`, the default, leaves the answer to the link: in `temps
+    /// serve` its switch follows the operator's. A process with a link of its
+    /// own (the CLI backfill) answers from the stored setting, since its link
+    /// does not see the operator switching export off mid-run.
+    async fn telemetry_export_switch(&self) -> Result<Option<bool>, ExportSwitchUnreadable> {
+        Ok(None)
+    }
+}
+
+/// The stored telemetry-export switch could not be read.
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}")]
+pub struct ExportSwitchUnreadable {
+    pub reason: String,
 }
 
 /// The stored row, read uncached: one query per batch, on a control-plane job.
@@ -805,10 +829,23 @@ pub async fn backfill_cloud_telemetry_window(
 
 /// Refuse early, and specifically, rather than partway through a paid send.
 /// The project's policy as stored now.
+///
+/// Also re-reads the operator's export switch where the source can see it,
+/// and refuses once it is off or cannot be read.
 async fn current_policy(
     policies: &dyn BackfillPolicySource,
     project_id: i32,
 ) -> Result<CloudTelemetryPolicy, CloudBackfillError> {
+    match policies.telemetry_export_switch().await {
+        Ok(Some(false)) => return Err(CloudBackfillError::TelemetryExportDisabled { project_id }),
+        Ok(Some(true) | None) => {}
+        Err(error) => {
+            return Err(CloudBackfillError::ExportSwitchLookup {
+                project_id,
+                reason: error.reason,
+            })
+        }
+    }
     policies
         .current_policy(project_id)
         .await
@@ -1414,6 +1451,68 @@ mod tests {
                 .pop_front()
                 .expect("one policy per batch"))
         }
+    }
+
+    /// A policy source that sees the operator's export switch, answering
+    /// each read with the next value.
+    struct SwitchedExport(std::sync::Mutex<std::collections::VecDeque<Result<bool, ()>>>);
+
+    #[async_trait::async_trait]
+    impl BackfillPolicySource for SwitchedExport {
+        async fn current_policy(
+            &self,
+            _project_id: i32,
+        ) -> Result<CloudTelemetryPolicy, CloudPolicyError> {
+            Ok(CloudTelemetryPolicy::queryable(Vec::<String>::new()))
+        }
+
+        async fn telemetry_export_switch(&self) -> Result<Option<bool>, ExportSwitchUnreadable> {
+            self.0
+                .lock()
+                .expect("switch sequence lock")
+                .pop_front()
+                .expect("one switch read per batch")
+                .map(Some)
+                .map_err(|()| ExportSwitchUnreadable {
+                    reason: "connection reset".to_string(),
+                })
+        }
+    }
+
+    #[tokio::test]
+    async fn export_switched_off_or_unreadable_stops_the_next_batch_though_the_link_still_allows_it(
+    ) {
+        // The CLI's link applies the switch once at startup and never sees it
+        // change. A source that reads the stored switch is asked before every
+        // batch, and its answer stops the run even while the link says on.
+        let (_directory, link) = linked_cloud();
+        let batch = vec![sourced("00f067aa0ba902b7", Some(1), 1_700_000_000_000)];
+        let policies = SwitchedExport(std::sync::Mutex::new([Ok(true), Ok(false), Err(())].into()));
+
+        project_batch(&link, &policies, 7, &batch)
+            .await
+            .expect("export is on for the first batch");
+        let off = project_batch(&link, &policies, 7, &batch)
+            .await
+            .expect_err("export was switched off");
+        assert!(
+            matches!(
+                off,
+                CloudBackfillError::TelemetryExportDisabled { project_id: 7 }
+            ),
+            "{off}"
+        );
+        let unreadable = project_batch(&link, &policies, 7, &batch)
+            .await
+            .expect_err("the switch could not be read");
+        assert!(
+            matches!(
+                unreadable,
+                CloudBackfillError::ExportSwitchLookup { project_id: 7, .. }
+            ),
+            "{unreadable}"
+        );
+        assert!(link.telemetry_enabled(), "the link itself never changed");
     }
 
     #[tokio::test]

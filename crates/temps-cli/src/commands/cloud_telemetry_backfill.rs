@@ -45,8 +45,8 @@ use temps_core::{AuditLogger, DBDateTime};
 use temps_geo::{GeoIpService, IpAddressService, MockGeoIpService};
 use temps_otel::services::cloud_backfill::{
     backfill_cloud_telemetry_window, estimate_backfill, AppliedBackfillPolicies,
-    BackfillDestination, CloudBackfillCursor, CloudBackfillReport, CloudBackfillSource,
-    CloudBackfillWindowFailure, DEFAULT_BATCH_SIZE,
+    BackfillDestination, BackfillPolicySource, CloudBackfillCursor, CloudBackfillReport,
+    CloudBackfillSource, CloudBackfillWindowFailure, ExportSwitchUnreadable, DEFAULT_BATCH_SIZE,
 };
 use temps_otel::services::cloud_backfill_audit::{
     record_backfill_audit, CloudTelemetryBackfillAudit,
@@ -346,8 +346,13 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
             &link,
             BackfillDestination::CurrentLink,
             // Re-read before every batch, so a consent change made while the
-            // backfill runs applies from the next batch.
-            &policies,
+            // backfill runs applies from the next batch, and so does the
+            // operator switching export off: this process's link does not
+            // see the switch change.
+            &StoredExportSwitch {
+                policies: &policies,
+                db: db.as_ref(),
+            },
             args.project,
             chunk_from,
             chunk_to,
@@ -581,6 +586,36 @@ async fn load_cloud_link(
     };
     apply_stored_telemetry_switch(&link, db.as_ref()).await?;
     Ok(link)
+}
+
+/// The project's stored policy, plus the operator's stored export switch.
+///
+/// The link this command loads applies the switch once, at startup; the
+/// server's link follows it after that, this one does not. Read again before
+/// every batch, an operator switching export off in the Console stops the
+/// run at its next batch, and a switch that cannot be read stops it too.
+struct StoredExportSwitch<'a> {
+    policies: &'a CloudPolicyCache,
+    db: &'a sea_orm::DatabaseConnection,
+}
+
+#[async_trait::async_trait]
+impl BackfillPolicySource for StoredExportSwitch<'_> {
+    async fn current_policy(
+        &self,
+        project_id: i32,
+    ) -> Result<CloudTelemetryPolicy, temps_otel::services::cloud_fidelity::CloudPolicyError> {
+        self.policies.resolve_project(project_id).await
+    }
+
+    async fn telemetry_export_switch(&self) -> Result<Option<bool>, ExportSwitchUnreadable> {
+        temps_config::stored_cloud_telemetry_enabled(self.db)
+            .await
+            .map(Some)
+            .map_err(|error| ExportSwitchUnreadable {
+                reason: error.to_string(),
+            })
+    }
 }
 
 /// Apply the operator's stored telemetry-export switch to a freshly loaded
@@ -1118,6 +1153,35 @@ mod tests {
 
             assert_eq!(link.telemetry_enabled(), enabled);
         }
+    }
+
+    #[tokio::test]
+    async fn each_batch_reads_the_stored_export_switch_again() {
+        let row = |enabled: bool| temps_entities::settings::Model {
+            id: 1,
+            data: serde_json::json!({"cloud": {"telemetry_enabled": enabled}}),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![row(true)], vec![row(false)]])
+            .append_query_errors(vec![sea_orm::DbErr::Custom("connection reset".to_string())])
+            .into_connection();
+        let policies = CloudPolicyCache::new(Arc::new(sea_orm::DatabaseConnection::Disconnected));
+        let source = StoredExportSwitch {
+            policies: &policies,
+            db: &db,
+        };
+
+        assert_eq!(
+            source.telemetry_export_switch().await.ok(),
+            Some(Some(true))
+        );
+        assert_eq!(
+            source.telemetry_export_switch().await.ok(),
+            Some(Some(false))
+        );
+        assert!(source.telemetry_export_switch().await.is_err());
     }
 
     /// Source selection never issues a query, so a disconnected handle is
