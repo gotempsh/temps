@@ -3896,6 +3896,104 @@ async fn reuse_failure_of_a_terminal_deployment_publishes_nothing(
     Ok(())
 }
 
+/// Cancels the deployment created after `previous_id` once its deploy step
+/// probes the candidate, as recorded in `probes`.
+async fn cancel_in_deploy_step(
+    service: &DeploymentService,
+    project_id: i32,
+    previous_id: i32,
+    probes: &std::sync::Mutex<Vec<String>>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while probes.lock().unwrap().is_empty() {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("the deploy step never probed its candidate".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let deploying = deployments::Entity::find()
+        .filter(deployments::Column::Id.gt(previous_id))
+        .one(service.db.as_ref())
+        .await?
+        .ok_or("no deployment was created")?;
+    service.cancel_deployment(project_id, deploying.id).await?;
+    Ok(deploying.id)
+}
+
+/// Cancelling a rollback or promotion while its deploy step runs leaves it
+/// cancelled and publishes no DeploymentFailed: the user stopped it, so
+/// there is nothing to alert about.
+#[tokio::test]
+async fn cancelling_a_reuse_in_its_deploy_step_is_not_a_failure(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (project, _environment, source) = setup_test_data(&db).await?;
+    let target_environment = environments::ActiveModel {
+        project_id: Set(project.id),
+        name: Set("Promotion Target".to_string()),
+        slug: Set("promotion-target".to_string()),
+        host: Set("promotion-target.example.com".to_string()),
+        upstreams: Set(UpstreamList::default()),
+        subdomain: Set("promotion-target.example.com".to_string()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+
+    let mut previous_id = source.id;
+    for operation in ["rollback", "promotion"] {
+        // Never ready, so the deploy step runs until it is cancelled.
+        let (app_port, probes) = spawn_recording_app_server("500 Internal Server Error");
+        let mut service = create_deployment_service_for_test(db.clone());
+        service.deployer = Arc::new(mock_deployer_serving_on_port(app_port));
+        configure_test_service_for_http_readiness(&service).await?;
+        let mut events = service.queue_service.subscribe();
+
+        let reuse = async {
+            if operation == "rollback" {
+                service
+                    .rollback_to_deployment(project.id, source.id)
+                    .await
+                    .map(|_| ())
+            } else {
+                service
+                    .promote_deployment(project.id, source.id, target_environment.id)
+                    .await
+                    .map(|_| ())
+            }
+        };
+        let (outcome, cancelled) = tokio::join!(
+            reuse,
+            cancel_in_deploy_step(&service, project.id, previous_id, &probes)
+        );
+        let cancelled_id = cancelled?;
+        assert!(outcome.is_err(), "a cancelled {operation} does not succeed");
+
+        let persisted = deployments::Entity::find_by_id(cancelled_id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("cancelled deployment disappeared")?;
+        assert_eq!(persisted.state, "cancelled", "{operation}");
+        assert_eq!(
+            persisted.cancelled_reason.as_deref(),
+            Some("Cancelled by user"),
+            "{operation}"
+        );
+        let failed = failures_published(&mut events).await;
+        assert!(failed.is_empty(), "{operation}: {failed:?}");
+        previous_id = cancelled_id;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_failed_reuse_closes_only_its_own_unfinished_jobs(
 ) -> Result<(), Box<dyn std::error::Error>> {

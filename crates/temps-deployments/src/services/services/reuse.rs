@@ -559,6 +559,45 @@ impl DeploymentService {
         }
     }
 
+    /// Mark an unfinished promotion or rollback failed with `reason` and
+    /// publish its `DeploymentFailed`. Returns whether it did: a deployment
+    /// that already ended keeps its state and publishes nothing. One the
+    /// user cancelled is not a failure, whether the deploy step stopped for
+    /// the cancellation or failed before it noticed.
+    pub(super) async fn record_reuse_failure(
+        &self,
+        deployment_id: i32,
+        reason: &str,
+    ) -> Result<bool, DbErr> {
+        let now = chrono::Utc::now();
+        let update = deployments::Entity::update_many()
+            .col_expr(
+                deployments::Column::State,
+                sea_orm::sea_query::Expr::value("failed"),
+            )
+            .col_expr(
+                deployments::Column::FinishedAt,
+                sea_orm::sea_query::Expr::value(Some(now)),
+            )
+            .col_expr(
+                deployments::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(now),
+            )
+            .col_expr(
+                deployments::Column::CancelledReason,
+                sea_orm::sea_query::Expr::value(Some(reason.to_string())),
+            )
+            .filter(deployments::Column::Id.eq(deployment_id))
+            .filter(deployments::Column::State.is_in(["pending", "running", "creating"]))
+            .exec(self.db.as_ref())
+            .await?;
+        if update.rows_affected == 0 {
+            return Ok(false);
+        }
+        self.publish_reuse_failure(deployment_id, reason).await;
+        Ok(true)
+    }
+
     /// End a rollback or promotion that cannot go on: the deployment becomes
     /// `failed` unless it already ended another way, and the job rows it
     /// leaves unfinished are closed, because nothing else runs or closes them.
@@ -569,23 +608,7 @@ impl DeploymentService {
         error: impl std::fmt::Display,
     ) -> DeploymentError {
         let reason = format!("{operation} for deployment {deployment_id}: {error}");
-        let update = deployments::Entity::update_many()
-            .col_expr(
-                deployments::Column::State,
-                sea_orm::sea_query::Expr::value("failed"),
-            )
-            .col_expr(
-                deployments::Column::FinishedAt,
-                sea_orm::sea_query::Expr::value(Some(chrono::Utc::now())),
-            )
-            .col_expr(
-                deployments::Column::CancelledReason,
-                sea_orm::sea_query::Expr::value(Some(reason.clone())),
-            )
-            .filter(deployments::Column::Id.eq(deployment_id))
-            .filter(deployments::Column::State.is_in(["pending", "running", "creating"]))
-            .exec(self.db.as_ref())
-            .await;
+        let recorded = self.record_reuse_failure(deployment_id, &reason).await;
 
         if let Err(error) = crate::services::job_tracker::close_unfinished_jobs_of_ended_deployment(
             self.db.as_ref(),
@@ -601,12 +624,9 @@ impl DeploymentService {
             );
         }
 
-        match update {
-            Ok(result) if result.rows_affected == 1 => {
-                self.publish_reuse_failure(deployment_id, &reason).await;
-                DeploymentError::Other(reason)
-            }
-            Ok(_) => match deployments::Entity::find_by_id(deployment_id)
+        match recorded {
+            Ok(true) => DeploymentError::Other(reason),
+            Ok(false) => match deployments::Entity::find_by_id(deployment_id)
                 .one(self.db.as_ref())
                 .await
             {

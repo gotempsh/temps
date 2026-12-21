@@ -536,16 +536,19 @@ impl DeploymentService {
                     active_complete.error_message = Set(Some("Deploy job failed".to_string()));
                     let _ = active_complete.update(self.db.as_ref()).await;
 
-                    let mut active_dep: deployments::ActiveModel =
-                        promoted_deployment.clone().into();
-                    active_dep.state = Set("failed".to_string());
-                    active_dep.finished_at = Set(Some(chrono::Utc::now()));
-                    active_dep.cancelled_reason = Set(Some(failure_message.clone()));
-                    // Published here, once: the caller's fail_reuse_deployment
-                    // then finds the deployment failed and publishes nothing.
-                    // When this write fails, that call marks it and publishes.
-                    if active_dep.update(self.db.as_ref()).await.is_ok() {
-                        self.publish_reuse_failure(promoted_id, &failure_message).await;
+                    // Only while it is unfinished: a deployment cancelled during
+                    // the deploy step stays cancelled and publishes no failure.
+                    // The caller's fail_reuse_deployment then finds the state
+                    // recorded, or records it when this write failed.
+                    if let Err(error) = self
+                        .record_reuse_failure(promoted_id, &failure_message)
+                        .await
+                    {
+                        warn!(
+                            deployment_id = promoted_id,
+                            error = %error,
+                            "Could not record the failed promotion deploy step yet"
+                        );
                     }
 
                     return Err(DeploymentError::Other(format!(
