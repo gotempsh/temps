@@ -229,29 +229,37 @@ const CLOUD_PROJECTS_REVERTED_TO_LOCAL: &str = "cloud.telemetry.projects_reverte
 
 fn problem(error: CloudServiceError) -> Problem {
     if let CloudServiceError::DisconnectIncomplete {
-        projects_reverted,
+        progress,
         failed_step,
         source,
-        ..
     } = &error
     {
         let status = problem_status(source);
         let cause = if status.is_server_error() {
-            tracing::error!(%error, http_status = status.as_u16(), "Cloud disconnect stopped after reverting projects to local storage");
+            tracing::error!(%error, http_status = status.as_u16(), "Cloud disconnect stopped after it had changed something");
             "Check the server logs for details.".to_string()
         } else {
             source.to_string()
+        };
+        // Once the credential is forgotten the disconnect happened; a retry
+        // would only answer "not linked".
+        let action = if progress.link_disconnected {
+            "none"
+        } else {
+            "retry_disconnect"
         };
         return ErrorBuilder::new(status)
             .type_("https://temps.sh/probs/cloud-disconnect-incomplete")
             .title("Disconnect Incomplete")
             .detail(format!(
-                "Disconnect stopped while {failed_step}, after {projects_reverted} project(s) were switched back to storing telemetry on this instance. That change was kept and the Cloud link is still active; retry the disconnect. {cause}"
+                "Disconnect stopped while {failed_step}, after {}. {cause}",
+                progress.describe()
             ))
             .value("error_code", "CLOUD_DISCONNECT_INCOMPLETE")
-            .value("projects_reverted", projects_reverted)
+            .value("projects_reverted", progress.projects_reverted)
+            .value("link_disconnected", progress.link_disconnected)
             .value("failed_step", failed_step)
-            .value("action", "retry_disconnect")
+            .value("action", action)
             .build();
     }
     // Linking to another organization while linked is the operator's to fix,
@@ -801,23 +809,16 @@ async fn disconnect_cloud(
     {
         Ok(disconnected) => disconnected,
         Err(error) => {
-            // Stopped after switching projects back to local storage: that
-            // change persisted, so it is audited although the disconnect
-            // failed.
+            // Stopped after changing something: what it changed persisted,
+            // so it is audited although the request failed.
             if let CloudServiceError::DisconnectIncomplete {
-                reverted_by_this_attempt,
+                progress,
                 failed_step,
                 ..
             } = &error
             {
-                audit_projects_reverted(
-                    &state,
-                    &auth,
-                    &metadata,
-                    *reverted_by_this_attempt,
-                    Some(*failed_step),
-                )
-                .await;
+                audit_disconnect_progress(&state, &auth, &metadata, progress, Some(*failed_step))
+                    .await;
             }
             return Err(problem(error));
         }
@@ -827,6 +828,7 @@ async fn disconnect_cloud(
         &auth,
         &metadata,
         disconnected.reverted_by_this_attempt,
+        true,
         None,
     )
     .await;
@@ -870,6 +872,41 @@ async fn disconnect_cloud(
     Ok(Json(result))
 }
 
+/// Audit what a disconnect that stopped partway had already changed: the
+/// projects it switched back to local storage, the console provider it
+/// revoked, and the disconnect itself when only cleanup after it failed.
+async fn audit_disconnect_progress(
+    state: &CloudState,
+    auth: &temps_auth::AuthContext,
+    metadata: &RequestMetadata,
+    progress: &crate::DisconnectProgress,
+    failed_step: Option<&'static str>,
+) {
+    audit_projects_reverted(
+        state,
+        auth,
+        metadata,
+        progress.reverted_by_this_attempt,
+        progress.link_disconnected,
+        failed_step,
+    )
+    .await;
+    if progress.link_disconnected {
+        audit(state, auth, metadata, "CLOUD_LINK_DISCONNECTED", None, None).await;
+    }
+    if progress.console_oidc_revoked {
+        audit(
+            state,
+            auth,
+            metadata,
+            "cloud.console_oidc_provider.revoked",
+            None,
+            None,
+        )
+        .await;
+    }
+}
+
 /// Audit the projects a disconnect attempt switched back to local storage;
 /// nothing when it switched none (a retry whose earlier attempt already
 /// switched and audited them).
@@ -878,6 +915,7 @@ async fn audit_projects_reverted(
     auth: &temps_auth::AuthContext,
     metadata: &RequestMetadata,
     projects_reverted: usize,
+    disconnect_completed: bool,
     failed_step: Option<&'static str>,
 ) {
     if projects_reverted == 0 {
@@ -886,7 +924,7 @@ async fn audit_projects_reverted(
     let event = CloudProjectsRevertedAudit {
         context: CloudEnrollmentActor::Operator(audit_context(auth, metadata)).into(),
         projects_reverted,
-        disconnect_completed: failed_step.is_none(),
+        disconnect_completed,
         failed_step,
     };
     if let Err(error) = state.audit.create_audit_log(&event).await {
@@ -2423,6 +2461,79 @@ mod tests {
             assert!(
                 status != StatusCode::FORBIDDEN && status != StatusCode::UNAUTHORIZED,
                 "a telemetry-only switch was refused: {status} {body}"
+            );
+        }
+
+        /// A disconnect whose credential was forgotten and whose cleanup
+        /// failed happened: the disconnect, the console-provider revocation
+        /// and the projects moved to local storage are each audited, though
+        /// the request failed.
+        #[tokio::test]
+        async fn a_disconnect_that_failed_only_in_cleanup_audits_everything_it_did() {
+            use axum::response::IntoResponse;
+            let (_temp, service) = cloud_service();
+            let audit = RecordingAudit::new(false);
+            let state = CloudState {
+                service,
+                audit: audit.clone(),
+                activation: None,
+            };
+            let metadata = RequestMetadata {
+                ip_address: "203.0.113.10".to_string(),
+                user_agent: "cloud-disconnect-test".to_string(),
+                headers: HeaderMap::new(),
+                visitor_id_cookie: None,
+                session_id_cookie: None,
+                base_url: "http://localhost".to_string(),
+                scheme: "http".to_string(),
+                host: "localhost".to_string(),
+                is_secure: false,
+            };
+            let progress = crate::DisconnectProgress {
+                projects_reverted: 2,
+                reverted_by_this_attempt: 2,
+                console_oidc_revoked: true,
+                link_disconnected: true,
+            };
+
+            audit_disconnect_progress(
+                &state,
+                &principal(Role::Admin),
+                &metadata,
+                &progress,
+                Some("removing the managed backup destination"),
+            )
+            .await;
+
+            assert_eq!(
+                audit.recorded(),
+                vec![
+                    CLOUD_PROJECTS_REVERTED_TO_LOCAL.to_string(),
+                    "CLOUD_LINK_DISCONNECTED".to_string(),
+                    "cloud.console_oidc_provider.revoked".to_string(),
+                ]
+            );
+
+            // And the problem says the link is gone, with nothing to retry.
+            let problem = problem(CloudServiceError::DisconnectIncomplete {
+                progress,
+                failed_step: "removing the managed backup destination",
+                source: Box::new(CloudServiceError::Database(sea_orm::DbErr::Custom(
+                    "connection reset".to_string(),
+                ))),
+            });
+            let response = problem.into_response();
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("body");
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON body");
+            assert_eq!(body["link_disconnected"], true, "{body}");
+            assert_eq!(body["action"], "none", "{body}");
+            assert!(
+                body["detail"]
+                    .as_str()
+                    .is_some_and(|detail| !detail.contains("still active")),
+                "{body}"
             );
         }
 

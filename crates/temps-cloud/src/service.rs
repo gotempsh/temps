@@ -57,23 +57,69 @@ pub enum CloudServiceError {
     ConsoleOidcProvisioning(#[from] temps_auth::oidc_errors::OidcError),
     #[error("Managed console-access OIDC provisioning is not configured on this instance")]
     ConsoleOidcUnavailable,
-    /// A disconnect that switched Cloud-primary projects back to local span
-    /// storage, then stopped at a later step. The projects stay local (the
-    /// safe direction: their telemetry is stored here) and the link stays
-    /// active, so the operator can retry.
+    /// A disconnect that stopped at a step after it had already changed
+    /// something: switched Cloud-primary projects back to local span storage
+    /// (kept: the safe direction), revoked the managed console provider, or
+    /// forgotten the credential. `progress` says which, so each change is
+    /// reported and audited although the request failed.
     #[error(
-        "Disconnect stopped while {failed_step}, after {projects_reverted} project(s) were switched back to storing telemetry on this instance; that change was kept and the Cloud link is still active. Retry the disconnect. Cause: {source}"
+        "Disconnect stopped while {failed_step}, after {}. Cause: {source}",
+        progress.describe()
     )]
     DisconnectIncomplete {
-        /// Projects switched back since the disconnect was first attempted.
-        projects_reverted: usize,
-        /// Of those, the ones this attempt switched back (the rest were
-        /// already reported by an earlier attempt).
-        reverted_by_this_attempt: usize,
+        progress: DisconnectProgress,
         failed_step: &'static str,
         #[source]
         source: Box<CloudServiceError>,
     },
+}
+
+/// What a disconnect attempt had already done when it stopped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DisconnectProgress {
+    /// Projects switched back to local span storage since the disconnect was
+    /// first attempted, including by attempts that stopped at a later step.
+    pub projects_reverted: usize,
+    /// Of those, the ones this attempt switched back (the rest were already
+    /// reported and audited by an earlier attempt).
+    pub reverted_by_this_attempt: usize,
+    /// This attempt revoked the managed console-access provider.
+    pub console_oidc_revoked: bool,
+    /// This attempt forgot the Cloud credential: the instance is no longer
+    /// linked, and only cleanup after it failed.
+    pub link_disconnected: bool,
+}
+
+impl DisconnectProgress {
+    /// Whether anything was changed that the caller must report and audit.
+    pub fn changed_anything(&self) -> bool {
+        self.projects_reverted > 0 || self.console_oidc_revoked || self.link_disconnected
+    }
+
+    /// The sentence the error and the Problem detail carry.
+    pub fn describe(&self) -> String {
+        let mut done = Vec::new();
+        if self.projects_reverted > 0 {
+            done.push(format!(
+                "{} project(s) were switched back to storing telemetry on this instance (that \
+                 change was kept)",
+                self.projects_reverted
+            ));
+        }
+        if self.console_oidc_revoked {
+            done.push("the managed console-access provider was revoked".to_string());
+        }
+        if self.link_disconnected {
+            done.push(
+                "the instance was disconnected from Temps Cloud; only cleanup after it failed, \
+                 so there is nothing to retry"
+                    .to_string(),
+            );
+        } else {
+            done.push("the Cloud link is still active; retry the disconnect".to_string());
+        }
+        done.join("; ")
+    }
 }
 
 /// What a completed [`CloudService::disconnect`] did.
@@ -89,20 +135,19 @@ pub struct Disconnected {
     pub reverted_by_this_attempt: usize,
 }
 
-/// Wrap a failure after the disconnect's telemetry fallback, so it says how
-/// many projects already moved to local storage and which step failed.
+/// Wrap a failure after the disconnect changed something, so it says what was
+/// changed and which step failed. A failure before any change is returned
+/// as it is.
 fn disconnect_incomplete(
-    projects_reverted: usize,
-    reverted_by_this_attempt: usize,
+    progress: DisconnectProgress,
     failed_step: &'static str,
 ) -> impl FnOnce(CloudServiceError) -> CloudServiceError {
     move |source| {
-        if projects_reverted == 0 {
+        if !progress.changed_anything() {
             return source;
         }
         CloudServiceError::DisconnectIncomplete {
-            projects_reverted,
-            reverted_by_this_attempt,
+            progress,
             failed_step,
             source: Box::new(source),
         }
@@ -1757,10 +1802,13 @@ impl CloudService {
         // on local storage, which is kept: it is the safe direction. Each says
         // how many moved and which step failed, so the operator learns of the
         // change from the error rather than from project settings later.
-        let projects_reverted = prepared.projects_reverted_since_first_attempt();
-        let reverted_by_this_attempt = prepared.projects_reverted();
-        let stopped = |failed_step| {
-            disconnect_incomplete(projects_reverted, reverted_by_this_attempt, failed_step)
+        let mut progress = DisconnectProgress {
+            projects_reverted: prepared.projects_reverted_since_first_attempt(),
+            reverted_by_this_attempt: prepared.projects_reverted(),
+            ..Default::default()
+        };
+        let stopped = |progress: DisconnectProgress, failed_step| {
+            disconnect_incomplete(progress, failed_step)
         };
         // Before the credential is revoked: a schedule that keeps firing
         // against a dead destination fails every night, and the source
@@ -1768,7 +1816,7 @@ impl CloudService {
         // points at. A failure here leaves the link intact and is reported.
         self.release_managed_backup_schedules()
             .await
-            .map_err(stopped("releasing the managed backup schedules"))?;
+            .map_err(stopped(progress, "releasing the managed backup schedules"))?;
         // ADR-045 §4: revoke the managed console-access OIDC provider (and
         // its sessions) before the credential itself, the same ordering
         // `remove_managed_backup_source` already follows below.
@@ -1781,10 +1829,9 @@ impl CloudService {
         // row recording a revocation and nothing to retry. Leaving the link
         // intact instead means the operator sees the error and can retry the
         // disconnect once the database is reachable again.
-        let console_oidc_revoked = self
-            .revoke_console_oidc_provider()
-            .await
-            .map_err(stopped("revoking the managed console-access provider"))?;
+        progress.console_oidc_revoked = self.revoke_console_oidc_provider().await.map_err(
+            stopped(progress, "revoking the managed console-access provider"),
+        )?;
         self.console_access_tx.send_if_modified(|current| {
             if *current {
                 *current = false;
@@ -1796,7 +1843,7 @@ impl CloudService {
         match prepared.revoke().await {
             Ok(()) | Err(CloudError::CredentialRejected) => {}
             Err(error) => {
-                return Err(stopped("revoking the Cloud credential")(
+                return Err(stopped(progress, "revoking the Cloud credential")(
                     CloudServiceError::Client(error),
                 ))
             }
@@ -1804,16 +1851,25 @@ impl CloudService {
         self.link
             .disconnect()
             .map_err(CloudServiceError::State)
-            .map_err(stopped("forgetting the Cloud credential"))?;
-        let removed = self.remove_managed_backup_source().await?;
+            .map_err(stopped(progress, "forgetting the Cloud credential"))?;
+        // Disconnected from here on: a failure below is cleanup, and is
+        // reported with everything above so it is still audited.
+        progress.link_disconnected = true;
+        let removed = self
+            .remove_managed_backup_source()
+            .await
+            .map_err(stopped(progress, "removing the managed backup destination"))?;
         self.set_managed_backup_setup(default_managed_backup_setup(false));
-        let status = self.status().await?;
+        let status = self.status().await.map_err(stopped(
+            progress,
+            "reading the Cloud status after disconnecting",
+        ))?;
         Ok(Disconnected {
             status,
             backup_credential_revoked: removed,
-            console_oidc_revoked,
-            projects_reverted,
-            reverted_by_this_attempt,
+            console_oidc_revoked: progress.console_oidc_revoked,
+            projects_reverted: progress.projects_reverted,
+            reverted_by_this_attempt: progress.reverted_by_this_attempt,
         })
     }
 
@@ -2538,6 +2594,14 @@ mod tests {
     fn linked_cloud_service(
         db: Arc<sea_orm::DatabaseConnection>,
     ) -> (tempfile::TempDir, CloudService) {
+        linked_cloud_service_at(db, "http://127.0.0.1:9/")
+    }
+
+    /// [`linked_cloud_service`] with its credential issued by `base_url`.
+    fn linked_cloud_service_at(
+        db: Arc<sea_orm::DatabaseConnection>,
+        base_url: &str,
+    ) -> (tempfile::TempDir, CloudService) {
         let temp = tempfile::tempdir().expect("cloud-link state dir");
         let state_dir = temp.path().join("cloud-link");
         std::fs::create_dir_all(&state_dir).expect("state dir");
@@ -2545,7 +2609,7 @@ mod tests {
             state_dir.join("state.json"),
             serde_json::json!({
                 "instance_id": uuid::Uuid::new_v4(),
-                "base_url": "http://127.0.0.1:9/",
+                "base_url": base_url,
                 "allow_loopback_development": true,
                 "token": "test-link-token",
                 "tenant_id": serde_json::Value::Null,
@@ -4026,13 +4090,16 @@ mod tests {
                 .expect_err("a failed console-provider revocation fails the disconnect");
             match &error {
                 CloudServiceError::DisconnectIncomplete {
-                    projects_reverted,
-                    reverted_by_this_attempt: by_attempt,
+                    progress,
                     failed_step,
                     source,
                 } => {
-                    assert_eq!(*projects_reverted, 3, "attempt {attempt}: {error}");
-                    assert_eq!(*by_attempt, reverted_by_this_attempt, "attempt {attempt}");
+                    assert_eq!(progress.projects_reverted, 3, "attempt {attempt}: {error}");
+                    assert_eq!(
+                        progress.reverted_by_this_attempt, reverted_by_this_attempt,
+                        "attempt {attempt}"
+                    );
+                    assert!(!progress.link_disconnected && !progress.console_oidc_revoked);
                     assert_eq!(*failed_step, "revoking the managed console-access provider");
                     assert!(
                         matches!(**source, CloudServiceError::ConsoleOidcProvisioning(_)),
@@ -4047,6 +4114,83 @@ mod tests {
             );
             assert!(service.link.is_linked(), "the link stays active to retry");
         }
+    }
+
+    /// A Cloud stub that accepts every credential revocation.
+    async fn revoking_backend() -> Option<String> {
+        let app = axum::Router::new().route(
+            "/v1/revoke",
+            axum::routing::post(|| async { axum::http::StatusCode::NO_CONTENT }),
+        );
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                eprintln!("skipping disconnect cleanup test: sandbox denied TCP bind");
+                return None;
+            }
+            Err(error) => panic!("test backend must bind: {error}"),
+        };
+        let address = listener.local_addr().expect("test backend has an address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Some(format!("http://{address}/"))
+    }
+
+    /// Once the credential is forgotten the disconnect happened. A cleanup
+    /// failure after it (removing the managed backup destination) used to be
+    /// returned bare, so neither the disconnect nor the projects already
+    /// moved to local storage were reported or audited. It now carries both.
+    #[tokio::test]
+    async fn a_cleanup_failure_after_the_credential_is_forgotten_still_reports_what_was_done() {
+        let Some(backend) = revoking_backend().await else {
+            return;
+        };
+        // Release finds no managed destination; the removal after the
+        // disconnect fails at its first query.
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![Vec::<temps_entities::s3_sources::Model>::new()])
+                .append_query_errors(vec![sea_orm::DbErr::Custom(
+                    "connection reset while removing the managed destination".to_string(),
+                )])
+                .into_connection(),
+        );
+        let (_temp, service) = linked_cloud_service_at(db, &backend);
+        service
+            .link
+            .set_telemetry_fallback(Arc::new(RevertingTelemetryFallback {
+                remaining: std::sync::atomic::AtomicUsize::new(2),
+            }));
+
+        let error = service
+            .disconnect(BackupScheduleAuthority::InstanceAdmin)
+            .await
+            .expect_err("the cleanup failure is reported");
+
+        match &error {
+            CloudServiceError::DisconnectIncomplete {
+                progress,
+                failed_step,
+                source,
+            } => {
+                assert!(progress.link_disconnected, "{error}");
+                assert_eq!(progress.projects_reverted, 2);
+                assert_eq!(progress.reverted_by_this_attempt, 2);
+                assert_eq!(*failed_step, "removing the managed backup destination");
+                assert!(
+                    matches!(**source, CloudServiceError::Database(_)),
+                    "{source}"
+                );
+            }
+            other => panic!("expected DisconnectIncomplete, got {other}"),
+        }
+        let message = error.to_string();
+        assert!(
+            message.contains("disconnected from Temps Cloud") && !message.contains("still active"),
+            "the message does not claim the link is still active: {message}"
+        );
+        assert!(!service.link.is_linked());
     }
 
     /// SECURITY: disconnecting must not report success while the managed

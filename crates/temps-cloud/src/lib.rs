@@ -43,6 +43,6 @@ pub use scoped_credentials::{CloudScopedCredentialMinter, MAX_SCOPED_CREDENTIAL_
 pub use service::parse_backend;
 pub use service::{
     BootstrapBackendUrlOutcome, CloudAiCapability, CloudCapability, CloudService,
-    CloudServiceError, CloudStatus, Disconnected, ManagedBackupOutcome, ManagedBackupSetup,
-    ManagedBackupSetupAction, ManagedBackupSetupStatus,
+    CloudServiceError, CloudStatus, DisconnectProgress, Disconnected, ManagedBackupOutcome,
+    ManagedBackupSetup, ManagedBackupSetupAction, ManagedBackupSetupStatus,
 };
