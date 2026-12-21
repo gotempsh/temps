@@ -197,6 +197,46 @@ impl Drop for OrderSlot<'_> {
     }
 }
 
+/// One `domains` row stored under a name, for an error that lists every row
+/// a name matches.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct NamedDomainRow {
+    pub id: i32,
+    /// The name as stored (a duplicate keeps its spelling).
+    pub domain: String,
+    pub status: String,
+    /// Whether this is the live row; every other one is a duplicate.
+    pub live: bool,
+}
+
+fn superseded_message(domain_id: i32, domain: &str, live: Option<&(i32, String)>) -> String {
+    match live {
+        Some((live_id, live_domain)) => format!(
+            "{domain} (id {domain_id}) is a duplicate of {live_domain} (id {live_id}); act on \
+             the live row or delete this duplicate"
+        ),
+        None => format!(
+            "{domain} (id {domain_id}) is a duplicate set aside for a row of the same name that \
+             no longer exists; delete this duplicate and add the domain again"
+        ),
+    }
+}
+
+fn describe_named_rows(rows: &[NamedDomainRow]) -> String {
+    rows.iter()
+        .map(|row| {
+            format!(
+                "id {} {} {}, {}",
+                row.id,
+                row.domain,
+                row.status,
+                if row.live { "live" } else { "duplicate" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 #[derive(Error, Debug)]
 pub enum DomainServiceError {
     #[error("Database error: {0}")]
@@ -210,12 +250,26 @@ pub enum DomainServiceError {
     #[error("Domain {domain} is not ASCII; enter an international name as punycode (xn--...)")]
     NotAscii { domain: String },
     /// The row is a duplicate set aside for the live row of the same name
-    /// (`superseded_at`): it is never issued for, renewed or served.
+    /// (`superseded_at`): it is never issued for, renewed, cancelled or
+    /// served. `live` is that live row (id, name), when one still exists.
+    #[error("{}", superseded_message(*domain_id, domain, live.as_ref()))]
+    Superseded {
+        domain_id: i32,
+        domain: String,
+        live: Option<(i32, String)>,
+    },
+    /// A delete by name, when duplicates share the name: the name alone does
+    /// not say which row is meant, so nothing is deleted.
     #[error(
-        "Domain {domain_id} ({domain}) is a duplicate of another domain of the same name and \
-         is no longer used; act on that domain instead, or delete this one"
+        "{name} matches {} domain rows ({}); nothing was deleted. Delete the one you mean by \
+         id (DELETE /domains/by-id/{{id}}, or `temps domains remove --id <id>`)",
+        rows.len(),
+        describe_named_rows(rows)
     )]
-    Superseded { domain_id: i32, domain: String },
+    NameHasDuplicates {
+        name: String,
+        rows: Vec<NamedDomainRow>,
+    },
     #[error("Challenge error: {0}")]
     Challenge(String),
 
@@ -1188,6 +1242,17 @@ impl DomainService {
             .await
     }
 
+    /// The row `domain_id`, for a route that changes its certificate state
+    /// (a new order, finalizing, cancelling, publishing a challenge): a
+    /// duplicate set aside for the live row of its name is refused with
+    /// [`DomainServiceError::Superseded`], naming that live row.
+    pub async fn live_domain_by_id(
+        &self,
+        domain_id: i32,
+    ) -> Result<domains::Model, DomainServiceError> {
+        self.find_domain(DomainLookup::Id(domain_id)).await
+    }
+
     async fn find_domain(
         &self,
         target: DomainLookup<'_>,
@@ -1206,9 +1271,13 @@ impl DomainService {
                 // Every caller issues a certificate: never for a duplicate,
                 // which nothing serves.
                 if row.superseded_at.is_some() {
+                    let live = domains::find_live(self.db.as_ref(), &row.domain)
+                        .await?
+                        .map(|live| (live.id, live.domain));
                     return Err(DomainServiceError::Superseded {
                         domain_id: row.id,
                         domain: row.domain,
+                        live,
                     });
                 }
                 Ok(row)
@@ -1703,8 +1772,34 @@ impl DomainService {
     /// CASCADE`), so no private key copy outlives it, whatever writes the row
     /// at the same moment. A duplicate set aside for it is deleted by id
     /// ([`Self::delete_domain_by_id`]).
+    ///
+    /// When a duplicate shares the name, the name does not say which row is
+    /// meant: nothing is deleted and [`DomainServiceError::NameHasDuplicates`]
+    /// lists every row, to delete by id. Duplicates are only ever set aside
+    /// by the migration that introduced them, so none appears between this
+    /// check and the delete.
     pub async fn delete_domain(&self, domain_name: &str) -> Result<(), DomainServiceError> {
         info!("Deleting domain: {}", domain_name);
+
+        let rows = domains::Entity::find()
+            .filter(domains::any_named(domain_name))
+            .order_by_asc(domains::Column::Id)
+            .all(self.db.as_ref())
+            .await?;
+        if rows.iter().any(|row| row.superseded_at.is_some()) {
+            return Err(DomainServiceError::NameHasDuplicates {
+                name: domain_name.to_string(),
+                rows: rows
+                    .into_iter()
+                    .map(|row| NamedDomainRow {
+                        id: row.id,
+                        live: row.superseded_at.is_none(),
+                        domain: row.domain,
+                        status: row.status,
+                    })
+                    .collect(),
+            });
+        }
 
         let result = domains::Entity::delete_many()
             .filter(domains::live_named([domain_name]))
@@ -1743,88 +1838,36 @@ impl DomainService {
         Ok(row)
     }
 
-    /// Delete the `domains` row a caller created itself, and nothing else:
-    /// the row with id `domain_id`, together with its certificate copies,
-    /// which go with it (`tls_acme_certificates.domain_id`). A primary key is never reused, so a row
-    /// someone created later under any spelling of `name` is never reached;
-    /// a caller that never kept the id cannot prove which row it made and
-    /// must not call this.
-    ///
-    /// The row is left alone, and [`CreatedDomainRemoval::Replaced`] says
-    /// why, when it is no longer the one the caller made: its name changed,
-    /// or it now holds an imported certificate (`verification_method =
-    /// manual`), which replaced the one the caller ordered. The row is read
-    /// `FOR UPDATE` and deleted only while it still matches what was read,
-    /// so an import committing at the same moment either lands first and
-    /// is seen, or waits and finds the row gone; it is never deleted after
-    /// it landed. A row already gone is [`CreatedDomainRemoval::AlreadyGone`].
-    pub async fn delete_created_domain(
-        &self,
-        domain_id: i32,
-        name: &str,
-    ) -> Result<CreatedDomainRemoval, DomainServiceError> {
-        use sea_orm::QuerySelect;
-        let txn = self.db.begin().await?;
-        let Some(row) = domains::Entity::find_by_id(domain_id)
-            .lock_exclusive()
-            .one(&txn)
-            .await?
-        else {
-            return Ok(CreatedDomainRemoval::AlreadyGone);
-        };
-        if normalize_domain_name(&row.domain) != normalize_domain_name(name) {
-            return Ok(CreatedDomainRemoval::Replaced {
-                domain_id: row.id,
-                reason: format!("it is now named {} instead of {name}", row.domain),
-            });
-        }
-        if row.verification_method == "manual" {
-            return Ok(CreatedDomainRemoval::Replaced {
-                domain_id: row.id,
-                reason: format!(
-                    "it now holds a certificate imported for {} after it was created",
-                    row.domain
-                ),
-            });
-        }
-        // The guard travels with the delete too: whatever wrote the row
-        // since it was read leaves it in place.
-        let deleted = domains::Entity::delete_many()
-            .filter(domains::Column::Id.eq(row.id))
-            .filter(domains::Column::Domain.eq(row.domain.as_str()))
-            .filter(domains::Column::VerificationMethod.ne("manual"))
-            .filter(domains::Column::UpdatedAt.eq(row.updated_at))
-            .exec(&txn)
-            .await?;
-        if deleted.rows_affected == 0 {
-            return Ok(CreatedDomainRemoval::Replaced {
-                domain_id: row.id,
-                reason: format!("{} changed while undo was removing it", row.domain),
-            });
-        }
-        txn.commit().await?;
-        info!(
-            domain_id = row.id,
-            domain = %row.domain,
-            "Deleted the domain row its creator asked to remove"
-        );
-        Ok(CreatedDomainRemoval::Deleted { domain_id: row.id })
-    }
-
     /// Cancel an existing ACME order for a domain and allow creating a new one
     /// This clears all challenge data and resets the domain status
     pub async fn cancel_order(
         &self,
         domain_name: &str,
     ) -> Result<domains::Model, DomainServiceError> {
-        info!("Canceling order and resetting domain: {}", domain_name);
+        self.cancel_order_with(DomainLookup::Name(domain_name))
+            .await
+    }
 
-        // Find the domain
-        let domain = domains::Entity::find()
-            .filter(domains::live_named([domain_name]))
-            .one(self.db.as_ref())
-            .await?
-            .ok_or_else(|| DomainServiceError::NotFound(domain_name.to_string()))?;
+    /// [`Self::cancel_order`] for the row with id `domain_id`, never another
+    /// row of the same name. A duplicate is refused
+    /// ([`DomainServiceError::Superseded`]): its leftover order goes when the
+    /// duplicate is deleted.
+    pub async fn cancel_order_for_id(
+        &self,
+        domain_id: i32,
+    ) -> Result<domains::Model, DomainServiceError> {
+        self.cancel_order_with(DomainLookup::Id(domain_id)).await
+    }
+
+    async fn cancel_order_with(
+        &self,
+        target: DomainLookup<'_>,
+    ) -> Result<domains::Model, DomainServiceError> {
+        info!("Canceling order and resetting domain: {}", target);
+
+        let domain = self.find_domain(target).await?;
+        let domain_name_owned = domain.domain.clone();
+        let domain_name = domain_name_owned.as_str();
 
         // Clean up ACME order if exists
         if let Some(order) = self.repository.find_acme_order_by_domain(domain.id).await? {
@@ -2816,17 +2859,6 @@ pub struct ChallengeData {
 pub struct OnDemandAttemptWithDomain {
     pub attempt: on_demand_cert_attempts::Model,
     pub domain: Option<domains::Model>,
-}
-
-/// What [`DomainService::delete_created_domain`] did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CreatedDomainRemoval {
-    /// The row and its certificates were deleted.
-    Deleted { domain_id: i32 },
-    /// No such row is left: nothing to delete.
-    AlreadyGone,
-    /// The row is no longer the one its creator made, so it was kept.
-    Replaced { domain_id: i32, reason: String },
 }
 
 /// Current on-demand cert status for a single hostname: the authoritative

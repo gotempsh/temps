@@ -109,6 +109,18 @@ where
         ))
 }
 
+/// Every row stored under `name`, live or a duplicate set aside for it,
+/// whatever its spelling: a duplicate keeps the spelling it had, trailing
+/// dots and surrounding whitespace included, so it is matched the way the
+/// migration that set it aside grouped the rows.
+pub fn any_named(name: &str) -> sea_orm::sea_query::SimpleExpr {
+    use sea_orm::sea_query::Expr;
+    Expr::cust_with_values(
+        r#"lower(regexp_replace(btrim("domains"."domain"), '[.[:space:]]+$', '')) = $1"#,
+        [normalize_name(name)],
+    )
+}
+
 /// The upsert target for a live row by name: the unique index on live
 /// names (`uq_domains_live_name`), so an insert of a name that already has a
 /// live row updates that row, never a superseded one.

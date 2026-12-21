@@ -210,7 +210,11 @@ fn permission_router() -> axum::Router {
 
 /// The domain routes over `db`, recording audits in `audit`.
 fn router_over(db: MockDatabase, audit: Arc<RecordingAudit>) -> axum::Router {
-    let db = Arc::new(db.into_connection());
+    router_on(Arc::new(db.into_connection()), audit)
+}
+
+/// The domain routes over a real database connection.
+fn router_on(db: Arc<sea_orm::DatabaseConnection>, audit: Arc<RecordingAudit>) -> axum::Router {
     let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
     let repository = Arc::new(DefaultCertificateRepository::new(
         db.clone(),
@@ -316,6 +320,217 @@ async fn delete_by_id_of_a_missing_row_is_a_problem_naming_the_id() {
         "{problem}"
     );
     assert!(audit.operations.lock().unwrap().is_empty());
+}
+
+// ── A duplicate's id never reaches the live row of its name ────────────
+
+/// A live `app.example.test` with an order and a pending challenge, and a
+/// failed duplicate `App.example.test` (set aside for it) with a leftover
+/// order of its own, as the canonical-row migration leaves them.
+struct LiveAndDuplicate {
+    live: temps_entities::domains::Model,
+    live_order: temps_entities::acme_orders::Model,
+    duplicate: temps_entities::domains::Model,
+    duplicate_order: temps_entities::acme_orders::Model,
+}
+
+async fn seed_live_and_duplicate(db: &sea_orm::DatabaseConnection) -> LiveAndDuplicate {
+    use temps_entities::{acme_orders, domains};
+    let now = chrono::Utc::now();
+    let live = domains::ActiveModel {
+        domain: Set("app.example.test".to_string()),
+        status: Set("pending_http".to_string()),
+        is_wildcard: Set(false),
+        verification_method: Set("http-01".to_string()),
+        http_challenge_token: Set(Some("live-token".to_string())),
+        http_challenge_key_authorization: Set(Some("live-token.key".to_string())),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap();
+    let duplicate = domains::ActiveModel {
+        domain: Set("App.example.test".to_string()),
+        status: Set("failed".to_string()),
+        is_wildcard: Set(false),
+        verification_method: Set("http-01".to_string()),
+        superseded_at: Set(Some(now)),
+        superseded_by_id: Set(Some(live.id)),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap();
+    let order = |domain_id: i32, url: &str| acme_orders::ActiveModel {
+        order_url: Set(url.to_string()),
+        domain_id: Set(domain_id),
+        email: Set("domains@example.com".to_string()),
+        status: Set("pending".to_string()),
+        identifiers: Set(serde_json::json!([])),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    let live_order = order(live.id, "https://ca.example.test/order/live")
+        .insert(db)
+        .await
+        .unwrap();
+    let duplicate_order = order(duplicate.id, "https://ca.example.test/order/duplicate")
+        .insert(db)
+        .await
+        .unwrap();
+    LiveAndDuplicate {
+        live,
+        live_order,
+        duplicate,
+        duplicate_order,
+    }
+}
+
+async fn send(
+    router: axum::Router,
+    method: Method,
+    uri: &str,
+    permissions: Vec<Permission>,
+) -> (StatusCode, serde_json::Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+    request.extensions_mut().insert(auth(permissions));
+    request.extensions_mut().insert(metadata());
+    let response = router.oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// Every row and order as stored, to show a refused request changed nothing.
+async fn snapshot(
+    db: &sea_orm::DatabaseConnection,
+) -> (
+    Vec<temps_entities::domains::Model>,
+    Vec<temps_entities::acme_orders::Model>,
+) {
+    use sea_orm::{EntityTrait, QueryOrder};
+    (
+        temps_entities::domains::Entity::find()
+            .order_by_asc(temps_entities::domains::Column::Id)
+            .all(db)
+            .await
+            .unwrap(),
+        temps_entities::acme_orders::Entity::find()
+            .order_by_asc(temps_entities::acme_orders::Column::Id)
+            .all(db)
+            .await
+            .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn certificate_routes_on_a_duplicate_id_are_refused_and_change_nothing() {
+    let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
+        println!("Database not available, skipping duplicate id route test");
+        return;
+    };
+    let db = test_db.db.clone();
+    let seeded = seed_live_and_duplicate(db.as_ref()).await;
+    let before = snapshot(db.as_ref()).await;
+    let audit = Arc::new(RecordingAudit::default());
+    let id = seeded.duplicate.id;
+
+    for (method, uri) in [
+        (Method::DELETE, format!("/domains/{id}/order")),
+        (Method::POST, format!("/domains/{id}/order")),
+        (Method::POST, format!("/domains/{id}/order/finalize")),
+    ] {
+        let (status, problem) = send(
+            router_on(db.clone(), audit.clone()),
+            method.clone(),
+            &uri,
+            vec![Permission::DomainsWrite],
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{method} {uri}: {problem}");
+        assert_eq!(problem["title"], "Duplicate Domain", "{problem}");
+        let detail = problem["detail"].as_str().unwrap();
+        assert!(
+            detail.contains(&format!("App.example.test (id {id})"))
+                && detail.contains(&format!("app.example.test (id {})", seeded.live.id)),
+            "{method} {uri}: the problem names both rows: {detail}"
+        );
+    }
+
+    assert_eq!(snapshot(db.as_ref()).await, before);
+    assert_eq!(before.1, vec![seeded.live_order, seeded.duplicate_order]);
+    assert!(audit.operations.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn delete_by_name_with_a_duplicate_is_refused_listing_every_row() {
+    let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
+        println!("Database not available, skipping delete-by-name duplicate test");
+        return;
+    };
+    let db = test_db.db.clone();
+    let seeded = seed_live_and_duplicate(db.as_ref()).await;
+    let before = snapshot(db.as_ref()).await;
+    let audit = Arc::new(RecordingAudit::default());
+
+    let (status, problem) = send(
+        router_on(db.clone(), audit.clone()),
+        Method::DELETE,
+        "/domains/app.example.test",
+        vec![Permission::DomainsDelete],
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert_eq!(problem["title"], "Domain Name Has Duplicates", "{problem}");
+    assert_eq!(
+        problem["rows"],
+        serde_json::json!([
+            {"id": seeded.live.id, "domain": "app.example.test", "status": "pending_http", "live": true},
+            {"id": seeded.duplicate.id, "domain": "App.example.test", "status": "failed", "live": false},
+        ]),
+        "{problem}"
+    );
+    assert!(
+        problem["detail"].as_str().unwrap().contains("--id"),
+        "{problem}"
+    );
+    assert_eq!(snapshot(db.as_ref()).await, before, "nothing was deleted");
+    assert!(audit.operations.lock().unwrap().is_empty());
+
+    // By id, the duplicate goes alone, with its leftover order.
+    let (status, _) = send(
+        router_on(db.clone(), audit.clone()),
+        Method::DELETE,
+        &format!("/domains/by-id/{}", seeded.duplicate.id),
+        vec![Permission::DomainsDelete],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        snapshot(db.as_ref()).await,
+        (vec![seeded.live.clone()], vec![seeded.live_order.clone()])
+    );
+
+    // With no duplicate left, the name deletes the live row as before.
+    let (status, _) = send(
+        router_on(db.clone(), audit.clone()),
+        Method::DELETE,
+        "/domains/App.Example.test",
+        vec![Permission::DomainsDelete],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(snapshot(db.as_ref()).await, (vec![], vec![]));
 }
 
 async fn setup_dns_status(router: axum::Router, permissions: Vec<Permission>) -> StatusCode {

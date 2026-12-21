@@ -16,7 +16,6 @@ import type {
   RunView,
   SetupField,
   TailnetPrincipal,
-  UndoResult,
 } from '@/api/client'
 
 export type ReachabilityHeadline =
@@ -252,46 +251,6 @@ export function canUndoRun(run: RunView): boolean {
   if (run.state === 'undo_paused') return false
   if (run.journal?.some((e) => e.state === 'pending')) return false
   return run.created.length > 0
-}
-
-/**
- * What undo did to each resource, by outcome: removed (or put back), kept
- * on purpose with the reason in `kept` (a certificate record Temps cannot
- * show is still the run's), and failed, to retry by undoing again. Only the
- * latest result for a resource counts: a removal that failed and then
- * succeeded on a later undo shows as removed. An undone run has nothing
- * left to retry, so a failure an earlier attempt reported (a run saved
- * before the server dropped those) shows nowhere.
- */
-export function undoResultsByOutcome(run: RunView): {
-  removed: UndoResult[]
-  kept: UndoResult[]
-  failed: UndoResult[]
-} {
-  const latest = new Map<string, UndoResult>()
-  for (const result of run.undo) {
-    const key = JSON.stringify(result.resource)
-    latest.delete(key)
-    latest.set(key, result)
-  }
-  const current = [...latest.values()]
-  return {
-    removed: current.filter((u) => u.ok && !u.kept),
-    kept: current.filter((u) => u.ok && !!u.kept),
-    failed: run.state === 'undone' ? [] : current.filter((u) => !u.ok),
-  }
-}
-
-/**
- * The toast for a finished undo. "Everything it created is removed" only
- * when that is true: an undo that kept something on purpose (a record another
- * setup still uses, a binding put back on the worker that serves it) says so,
- * and points at the results listing what and why.
- */
-export function undoneMessage(run: RunView): string {
-  return undoResultsByOutcome(run).kept.length > 0
-    ? 'Undone. Some items were kept on purpose: see below'
-    : 'Undone: everything it created is removed'
 }
 
 /**

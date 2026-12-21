@@ -24876,7 +24876,7 @@ export type JournalEntry = {
     unwritten?: boolean;
 };
 
-export type JournalState = 'pending' | 'done' | 'absent' | 'conflict' | 'kept';
+export type JournalState = 'pending' | 'done' | 'absent' | 'conflict';
 
 /**
  * A single event in the visitor journey timeline
@@ -38259,7 +38259,6 @@ export type RunResource = {
     type: 'address_audience';
 } | {
     domain: string;
-    domain_id?: number | null;
     type: 'certificate';
 } | {
     aud: string;
@@ -46518,22 +46517,11 @@ export type UnavailableSource = {
 };
 
 /**
- * What undoing one resource did. Built only through [`UndoResult::done`],
- * [`UndoResult::kept`], [`UndoResult::failed`] and [`UndoResult::of`]: a
- * resource left in place on purpose always carries its reason in `kept`,
- * so the run, the console and the audit never count it as removed.
+ * What undoing one resource did.
  */
 export type UndoResult = {
     error?: string | null;
-    /**
-     * Set when undo left the resource in place on purpose, with why and
-     * what the user can do about it; it was not removed.
-     */
-    kept?: string | null;
     label: string;
-    /**
-     * The resource is settled: removed, put back, or kept on purpose.
-     */
     ok: boolean;
     resource: RunResource;
 };
@@ -66378,10 +66366,16 @@ export type CancelDomainOrderErrors = {
      */
     404: unknown;
     /**
+     * The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CancelDomainOrderError = CancelDomainOrderErrors[keyof CancelDomainOrderErrors];
 
 export type CancelDomainOrderResponses = {
     /**
@@ -66450,10 +66444,16 @@ export type CreateOrRecreateOrderErrors = {
      */
     404: unknown;
     /**
+     * The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateOrRecreateOrderError = CreateOrRecreateOrderErrors[keyof CreateOrRecreateOrderErrors];
 
 export type CreateOrRecreateOrderResponses = {
     /**
@@ -66494,7 +66494,7 @@ export type FinalizeOrderErrors = {
      */
     404: unknown;
     /**
-     * The ACME challenge was invalidated and cannot be retried (start a new order with POST /domains/{domain_id}/order), or the certificate was issued but DNS cleanup requires operator action
+     * The ACME challenge was invalidated and cannot be retried (start a new order with POST /domains/{domain_id}/order), or the certificate was issued but DNS cleanup requires operator action, or the domain is a duplicate of the live domain of its name
      */
     409: unknown;
     /**
@@ -66550,7 +66550,7 @@ export type SetupDnsChallengeErrors = {
      */
     404: unknown;
     /**
-     * Ambiguous managed DNS zone
+     * Ambiguous managed DNS zone, or the domain is a duplicate of the live domain of its name
      */
     409: unknown;
     /**
@@ -66590,10 +66590,16 @@ export type DeleteDomainErrors = {
      */
     404: unknown;
     /**
+     * Duplicates share this name; nothing was deleted. The problem lists every row (`rows`: id, domain, status, live); delete the one you mean by id
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type DeleteDomainError = DeleteDomainErrors[keyof DeleteDomainErrors];
 
 export type DeleteDomainResponses = {
     /**

@@ -476,6 +476,15 @@ impl From<DomainServiceError> for Problem {
                     .detail(error.to_string())
                     .build()
             }
+            DomainServiceError::NameHasDuplicates { ref rows, .. } => {
+                let detail = error.to_string();
+                ErrorBuilder::new(StatusCode::CONFLICT)
+                    .type_("https://temps.sh/probs/domain-name-has-duplicates")
+                    .title("Domain Name Has Duplicates")
+                    .detail(detail)
+                    .value("rows", rows)
+                    .build()
+            }
             error @ DomainServiceError::Superseded { .. } => {
                 ErrorBuilder::new(StatusCode::CONFLICT)
                     .title("Duplicate Domain")
@@ -1289,7 +1298,7 @@ fn domain_status_response(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Domain or DNS provider permission denied"),
         (status = 404, description = "Domain or order not found"),
-        (status = 409, description = "The ACME challenge was invalidated and cannot be retried (start a new order with POST /domains/{domain_id}/order), or the certificate was issued but DNS cleanup requires operator action"),
+        (status = 409, description = "The ACME challenge was invalidated and cannot be retried (start a new order with POST /domains/{domain_id}/order), or the certificate was issued but DNS cleanup requires operator action, or the domain is a duplicate of the live domain of its name"),
         (status = 502, description = "Certificate issued but DNS provider cleanup failed"),
         (status = 503, description = "Certificate issued but DNS provider service is unavailable"),
         (status = 500, description = "Internal server error")
@@ -1326,20 +1335,15 @@ async fn finalize_order(
             .build());
     }
 
-    // Get domain name from ID
+    // Exactly this row: a duplicate of the live row of its name is refused
+    // (409) before anything changes.
     let domain_model = app_state
         .domain_service
-        .get_domain_by_id(domain_id)
+        .live_domain_by_id(domain_id)
         .await
         .map_err(|e| {
             error!("Failed to get domain by ID {}: {}", domain_id, e);
             e
-        })?
-        .ok_or_else(|| {
-            ErrorBuilder::new(StatusCode::NOT_FOUND)
-                .title("Domain not found")
-                .detail(format!("Domain with ID {} not found", domain_id))
-                .build()
         })?;
 
     let domain_name = domain_model.domain.clone();
@@ -1393,7 +1397,7 @@ async fn finalize_order(
     } else {
         app_state
             .domain_service
-            .complete_challenge(&domain_name, user_email)
+            .complete_challenge_for_id(domain_id, user_email)
             .await
             .map_err(|e| {
                 error!("Failed to finalize order for domain {}: {}", domain_name, e);
@@ -1673,6 +1677,7 @@ fn ensure_dns_cleanup_permission(
         (status = 200, description = "Order cancelled successfully", body = DomainResponse),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "Domain not found"),
+        (status = 409, description = "The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate", body = temps_core::problemdetails::ProblemDetails),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1691,20 +1696,15 @@ async fn cancel_domain_order(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, DomainsWrite);
 
-    // Get domain name from ID
+    // Exactly this row: a duplicate of the live row of its name is refused
+    // (409) before anything changes.
     let domain_model = app_state
         .domain_service
-        .get_domain_by_id(domain_id)
+        .live_domain_by_id(domain_id)
         .await
         .map_err(|e| {
             error!("Failed to get domain by ID {}: {}", domain_id, e);
             e
-        })?
-        .ok_or_else(|| {
-            ErrorBuilder::new(StatusCode::NOT_FOUND)
-                .title("Domain not found")
-                .detail(format!("Domain with ID {} not found", domain_id))
-                .build()
         })?;
 
     let domain_name = domain_model.domain.clone();
@@ -1715,7 +1715,7 @@ async fn cancel_domain_order(
 
     let domain = app_state
         .domain_service
-        .cancel_order(&domain_name)
+        .cancel_order_for_id(domain_id)
         .await
         .map_err(|e| {
             error!("Failed to cancel order for domain {}: {}", domain_name, e);
@@ -1749,6 +1749,7 @@ async fn cancel_domain_order(
         (status = 204, description = "Domain deleted successfully"),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "Domain not found"),
+        (status = 409, description = "Duplicates share this name; nothing was deleted. The problem lists every row (`rows`: id, domain, status, live); delete the one you mean by id", body = temps_core::problemdetails::ProblemDetails),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -2488,6 +2489,7 @@ async fn get_challenge_token(
         (status = 200, description = "Order created successfully", body = DomainChallengeResponse),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "Domain not found"),
+        (status = 409, description = "The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate", body = temps_core::problemdetails::ProblemDetails),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -2522,20 +2524,15 @@ async fn create_or_recreate_order(
             .build());
     }
 
-    // Get domain name from ID
+    // Exactly this row: a duplicate of the live row of its name is refused
+    // (409) before anything changes.
     let domain_model = app_state
         .domain_service
-        .get_domain_by_id(domain_id)
+        .live_domain_by_id(domain_id)
         .await
         .map_err(|e| {
             error!("Failed to get domain by ID {}: {}", domain_id, e);
             e
-        })?
-        .ok_or_else(|| {
-            ErrorBuilder::new(StatusCode::NOT_FOUND)
-                .title("Domain not found")
-                .detail(format!("Domain with ID {} not found", domain_id))
-                .build()
         })?;
 
     let domain_name = domain_model.domain.clone();
@@ -2547,7 +2544,7 @@ async fn create_or_recreate_order(
     // Request challenge from Let's Encrypt
     let challenge_data = app_state
         .domain_service
-        .request_challenge(&domain_name, user_email)
+        .request_challenge_for_id(domain_id, user_email)
         .await
         .map_err(|e| {
             error!("Failed to create order for domain {}: {}", domain_name, e);
@@ -2790,7 +2787,7 @@ async fn get_http_challenge_debug(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Domain or DNS provider not found"),
-        (status = 409, description = "Ambiguous managed DNS zone"),
+        (status = 409, description = "Ambiguous managed DNS zone, or the domain is a duplicate of the live domain of its name"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -2819,20 +2816,14 @@ async fn setup_dns_challenge(
             .build()
     })?;
 
-    // Get the domain
+    // Exactly this row; a duplicate's leftover order is never published.
     let domain = app_state
         .domain_service
-        .get_domain_by_id(domain_id)
+        .live_domain_by_id(domain_id)
         .await
         .map_err(|e| {
             error!("Failed to get domain by ID {}: {}", domain_id, e);
             e
-        })?
-        .ok_or_else(|| {
-            ErrorBuilder::new(StatusCode::NOT_FOUND)
-                .title("Domain not found")
-                .detail(format!("Domain with ID {} not found", domain_id))
-                .build()
         })?;
 
     // Get the ACME order with challenge data

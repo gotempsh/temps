@@ -52844,8 +52844,7 @@
           "pending",
           "done",
           "absent",
-          "conflict",
-          "kept"
+          "conflict"
         ],
         "type": "string"
       },
@@ -79612,17 +79611,9 @@
             "type": "object"
           },
           {
-            "description": "The `domains` row the run created for `domain`. Undo deletes the row\nwith id `domain_id` and nothing else, so a row created later under\nany spelling of the name is never removed. `None` only in journals\nwritten before the id was kept; undo then keeps the row, since a name\nalone cannot prove which row the run made.",
             "properties": {
               "domain": {
                 "type": "string"
-              },
-              "domain_id": {
-                "format": "int32",
-                "type": [
-                  "integer",
-                  "null"
-                ]
               },
               "type": {
                 "enum": [
@@ -97319,16 +97310,9 @@
         "type": "object"
       },
       "UndoResult": {
-        "description": "What undoing one resource did. Built only through [`UndoResult::done`],\n[`UndoResult::kept`], [`UndoResult::failed`] and [`UndoResult::of`]: a\nresource left in place on purpose always carries its reason in `kept`,\nso the run, the console and the audit never count it as removed.",
+        "description": "What undoing one resource did.",
         "properties": {
           "error": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "kept": {
-            "description": "Set when undo left the resource in place on purpose, with why and\nwhat the user can do about it; it was not removed.",
             "type": [
               "string",
               "null"
@@ -97338,7 +97322,6 @@
             "type": "string"
           },
           "ok": {
-            "description": "The resource is settled: removed, put back, or kept on purpose.",
             "type": "boolean"
           },
           "resource": {
@@ -134357,6 +134340,16 @@
           "404": {
             "description": "Domain not found"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -134449,6 +134442,16 @@
           "404": {
             "description": "Domain not found"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -134504,7 +134507,7 @@
             "description": "Domain or order not found"
           },
           "409": {
-            "description": "The ACME challenge was invalidated and cannot be retried (start a new order with POST /domains/{domain_id}/order), or the certificate was issued but DNS cleanup requires operator action"
+            "description": "The ACME challenge was invalidated and cannot be retried (start a new order with POST /domains/{domain_id}/order), or the certificate was issued but DNS cleanup requires operator action, or the domain is a duplicate of the live domain of its name"
           },
           "500": {
             "description": "Internal server error"
@@ -134577,7 +134580,7 @@
             "description": "Domain or DNS provider not found"
           },
           "409": {
-            "description": "Ambiguous managed DNS zone"
+            "description": "Ambiguous managed DNS zone, or the domain is a duplicate of the live domain of its name"
           },
           "500": {
             "description": "Internal server error"
@@ -134617,6 +134620,16 @@
           },
           "404": {
             "description": "Domain not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Duplicates share this name; nothing was deleted. The problem lists every row (`rows`: id, domain, status, live); delete the one you mean by id"
           },
           "500": {
             "description": "Internal server error"

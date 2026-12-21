@@ -96,7 +96,8 @@ Remove a domain
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-d, --domain <domain>` | Domain name | - | Yes |
+| `-d, --domain <domain>` | Domain name | - | No |
+| `--id <id>` | Domain ID: removes that domain only, including a duplicate of another domain with the same name | - | No |
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation prompts (alias for --force) | - | No |
 

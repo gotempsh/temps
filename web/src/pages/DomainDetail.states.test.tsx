@@ -364,6 +364,33 @@ test('a duplicate domain says which name it duplicates and offers no order', () 
   client.clear()
 })
 
+test('a duplicate with a leftover open order offers no Verify or Cancel', () => {
+  const pendingDomain = {
+    ...domain,
+    status: 'pending_dns',
+    verification_method: 'dns-01',
+  }
+  const duplicateFields = {
+    domain: 'App.example.test',
+    duplicate_of: 'app.example.test',
+    duplicate_of_id: 7,
+    superseded_at: '2026-01-02T00:00:00Z',
+  }
+  for (const [row, offered] of [
+    [pendingDomain, true],
+    [{ ...pendingDomain, ...duplicateFields }, false],
+  ] as const) {
+    const client = createClient()
+    client.setQueryData(domainKey, row)
+    client.setQueryData(orderKey, orderWithStatus('pending'))
+    const html = render(client)
+    expect(html.includes('Verify &amp; finalize')).toBe(offered)
+    expect(html.includes('Cancel order')).toBe(offered)
+    expect(html.includes('stale-value')).toBe(offered)
+    client.clear()
+  }
+})
+
 test('failed domain without any order starts a new order', () => {
   const client = createClient()
   client.setQueryData(domainKey, failedDomain)

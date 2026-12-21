@@ -783,15 +783,8 @@ pub enum RunResource {
         before: AddressAudience,
         after: AddressAudience,
     },
-    /// The `domains` row the run created for `domain`. Undo deletes the row
-    /// with id `domain_id` and nothing else, so a row created later under
-    /// any spelling of the name is never removed. `None` only in journals
-    /// written before the id was kept; undo then keeps the row, since a name
-    /// alone cannot prove which row the run made.
     Certificate {
         domain: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        domain_id: Option<i32>,
     },
     /// A Cloudflare Access application the run created (ADR 065 D9). Undo
     /// deletes it only while its domain is still `hostname`, and asks
@@ -1050,7 +1043,7 @@ impl RunResource {
                 after.describe(),
                 before.describe()
             ),
-            RunResource::Certificate { domain, .. } => format!("Certificate for {domain}"),
+            RunResource::Certificate { domain } => format!("Certificate for {domain}"),
             RunResource::AccessApp { name, hostname, .. } => {
                 format!("Cloudflare Access app {name} for {hostname}")
             }
@@ -1401,11 +1394,6 @@ pub enum JournalState {
     /// A record the run changes holds a value neither it nor its `before`
     /// had: someone else wrote it. Nothing touches it until a user decides.
     Conflict,
-    /// Undo left it in place on purpose and is done with it: Temps cannot
-    /// show it is still the one the run created (a certificate record
-    /// journaled before its id was kept, or one an import replaced since).
-    /// Its [`UndoResult::kept`] says why; nothing retries it.
-    Kept,
 }
 
 /// A user's answer to a conflict (ADR 064 D4), journaled with the entry.
@@ -1504,102 +1492,13 @@ impl JournalEntry {
     }
 }
 
-/// What undoing one resource did. Built only through [`UndoResult::done`],
-/// [`UndoResult::kept`], [`UndoResult::failed`] and [`UndoResult::of`]: a
-/// resource left in place on purpose always carries its reason in `kept`,
-/// so the run, the console and the audit never count it as removed.
+/// What undoing one resource did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct UndoResult {
     pub resource: RunResource,
     pub label: String,
-    /// The resource is settled: removed, put back, or kept on purpose.
     pub ok: bool,
     pub error: Option<String>,
-    /// Set when undo left the resource in place on purpose, with why and
-    /// what the user can do about it; it was not removed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kept: Option<String>,
-    /// Keeps struct literals out of other modules: every result goes
-    /// through a constructor.
-    #[serde(skip)]
-    sealed: Sealed,
-}
-
-/// Only this module can name it, so only it can build an [`UndoResult`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Sealed;
-
-/// Whether a label tells the user undo left the resource in place, the
-/// wording [`UndoResult::kept`] is for.
-pub fn label_says_kept(label: &str) -> bool {
-    ["Kept ", "Left ", "Leaving ", "Preserved "]
-        .iter()
-        .any(|word| label.starts_with(word))
-}
-
-impl UndoResult {
-    /// Removed, or put back as it was.
-    pub fn done(resource: RunResource, label: impl Into<String>) -> Self {
-        let label = label.into();
-        debug_assert!(
-            !label_says_kept(&label),
-            "`{label}` says it was left in place: use UndoResult::kept with the reason"
-        );
-        Self {
-            resource,
-            label,
-            ok: true,
-            error: None,
-            kept: None,
-            sealed: Sealed,
-        }
-    }
-
-    /// Left in place on purpose: settled, never removed, and `why` says why
-    /// and what the user can do about it.
-    pub fn kept(resource: RunResource, label: impl Into<String>, why: impl Into<String>) -> Self {
-        Self {
-            resource,
-            label: label.into(),
-            ok: true,
-            error: None,
-            kept: Some(why.into()),
-            sealed: Sealed,
-        }
-    }
-
-    /// Not undone: still there, and undo again retries it.
-    pub fn failed(
-        resource: RunResource,
-        label: impl Into<String>,
-        error: impl Into<String>,
-    ) -> Self {
-        let label = label.into();
-        debug_assert!(
-            !label_says_kept(&label),
-            "`{label}` says it was left in place on purpose, but it failed"
-        );
-        Self {
-            resource,
-            label,
-            ok: false,
-            error: Some(error.into()),
-            kept: None,
-            sealed: Sealed,
-        }
-    }
-
-    /// [`Self::done`] or [`Self::failed`], as `outcome` went.
-    pub fn of(
-        resource: RunResource,
-        label: impl Into<String>,
-        outcome: Result<(), String>,
-    ) -> Self {
-        match outcome {
-            Ok(()) => Self::done(resource, label),
-            Err(error) => Self::failed(resource, label, error),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]

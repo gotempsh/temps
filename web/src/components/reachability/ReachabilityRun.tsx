@@ -46,8 +46,6 @@ import {
   resumeNeedsTailscaleCredential,
   resumeNeedsToken,
   TAILSCALE_RESUME_FIELDS,
-  undoneMessage,
-  undoResultsByOutcome,
 } from '@/lib/reachability'
 import { RUN_STATE_LABELS, runPollInterval } from '@/lib/reachability-page'
 import { cn } from '@/lib/utils'
@@ -105,7 +103,8 @@ export function ReachabilityRun({
     ...undoReachabilityRunMutation(),
     onSuccess: (undone) => {
       show(undone)
-      if (undone.state === 'undone') toast.success(undoneMessage(undone))
+      if (undone.state === 'undone')
+        toast.success('Undone: everything it created is removed')
     },
     onError: (error, variables) => {
       handleSensitiveActionError(error, () => undo.mutate(variables))
@@ -245,11 +244,8 @@ function RunProgress({
         <Skeleton className="h-5 w-3/5" />
       </div>
     )
-  const {
-    removed: undone,
-    kept: undoKept,
-    failed: undoFailed,
-  } = undoResultsByOutcome(run)
+  const undone = run.undo.filter((u) => u.ok)
+  const undoFailed = run.undo.filter((u) => !u.ok)
   const resumable = canResumeRun(run)
   const needsToken = resumable && resumeNeedsToken(run)
   const needsTailscale = resumable && resumeNeedsTailscaleCredential(run)
@@ -367,18 +363,6 @@ function RunProgress({
           <ul className="list-disc pl-5 text-muted-foreground">
             {undone.map((u) => (
               <li key={`${u.label}-${u.resource.type}`}>{u.label}</li>
-            ))}
-          </ul>
-        </div>
-      )}
-      {undoKept.length > 0 && (
-        <div className="text-sm">
-          <p className="font-medium">Kept on purpose</p>
-          <ul className="list-disc pl-5 text-muted-foreground">
-            {undoKept.map((u) => (
-              <li key={`${u.label}-${u.resource.type}`}>
-                {u.label}: {u.kept}
-              </li>
             ))}
           </ul>
         </div>

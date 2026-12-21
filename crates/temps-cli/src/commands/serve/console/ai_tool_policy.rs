@@ -138,6 +138,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "delete_delivery_profile",
             "delete_dns_provider",
             "delete_domain",
+            "delete_domain_by_id",
             "delete_email_domain",
             "delete_email_provider",
             // Receiving email: setup creates a bucket, topic and receipt rule

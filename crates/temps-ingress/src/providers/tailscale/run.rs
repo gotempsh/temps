@@ -50,15 +50,12 @@ pub trait TailscaleOps: Send + Sync {
         address_id: &str,
     ) -> Result<Option<ServeEntryStatus>, String>;
     /// Drops this run's reference under the entry's lock; the last one
-    /// decides what happens to the entry by the agent's last report. A
-    /// reference made after `changed_at`, when the run put the entry to use,
-    /// is a later setup's.
+    /// decides what happens to the entry by the agent's last report.
     async fn release_serve_entry(
         &self,
         run_id: i32,
         node_id: i32,
         address_id: &str,
-        changed_at: temps_core::DBDateTime,
     ) -> Result<ServeRelease, String>;
     /// Deletes a `removing` entry the user decided to leave on the worker
     /// as it is, so nothing more is asked of the agent.
@@ -81,20 +78,6 @@ pub trait TailscaleOps: Send + Sync {
     async fn service_hosts(&self, name: &str) -> Result<Vec<ServiceHost>, String>;
     /// Every Serve entry naming `name`, on any node.
     async fn service_entries(&self, name: &str) -> Result<Vec<ServiceEntryHost>, String>;
-    /// Whether worker `node_id` has an active Serve entry for `hostname`.
-    async fn node_serves(&self, node_id: i32, hostname: &str) -> Result<bool, String>;
-    /// The workers with an active Serve entry for `hostname`, on any node,
-    /// that a later setup references: one made after `changed_at`, when run
-    /// `run_id` changed the address. Only entries for the run's own
-    /// addresses count: `address_ids`, and the address as attached to the
-    /// run's own environment now.
-    async fn nodes_serving(
-        &self,
-        run_id: i32,
-        hostname: &str,
-        changed_at: temps_core::DBDateTime,
-        address_ids: &[String],
-    ) -> Result<Vec<String>, String>;
     /// The Service run `creator_run_id` of this install journaled as
     /// `created`, with when: `None` when no journal records creating it.
     async fn service_creation(
@@ -649,27 +632,29 @@ impl<'a> TailscaleRun<'a> {
         else {
             return ProviderUndo::Engine;
         };
-        let report = |result: UndoResult| ProviderUndo::Settled(Some(Box::new(result)));
+        let report = |label: String| {
+            ProviderUndo::Settled(Some(Box::new(UndoResult {
+                label,
+                resource: resource.clone(),
+                ok: true,
+                error: None,
+            })))
+        };
         if entry.deleting && entry.undo_decision == Some(Decision::Keep) {
-            return report(match self.ops.forget_serve_entry(*entry_id).await {
-                Ok(()) => {
-                    entry.state = JournalState::Absent;
-                    entry.at = now;
-                    UndoResult::kept(
-                        resource.clone(),
-                        format!(
-                            "Left {node_name}'s Serve config as it is and forgot Temps' entry \
-                             for {hostname}"
-                        ),
-                        "you chose to keep it as it is",
-                    )
-                }
-                Err(error) => UndoResult::failed(
-                    resource.clone(),
-                    format!("Forget Temps' Serve entry for {hostname} on {node_name}"),
-                    error,
+            let outcome = self.ops.forget_serve_entry(*entry_id).await;
+            if outcome.is_ok() {
+                entry.state = JournalState::Absent;
+                entry.at = now;
+            }
+            return ProviderUndo::Settled(Some(Box::new(UndoResult {
+                label: format!(
+                    "Left {node_name}'s Serve config as it is and forgot Temps' entry for \
+                     {hostname}"
                 ),
-            });
+                resource: resource.clone(),
+                ok: outcome.is_ok(),
+                error: outcome.err(),
+            })));
         }
         if entry.deleting {
             // Still waiting on the agent (resolved above when pending).
@@ -678,15 +663,9 @@ impl<'a> TailscaleRun<'a> {
                  on once its agent reports it."
             )));
         }
-        // When this run put the entry to use: the entry's applied time, or
-        // when its write began if that is earlier (a write resolved after a
-        // lookup), so a doubt counts another setup's reference as later.
-        let changed_at = entry
-            .pending_since
-            .map_or(entry.at, |since| since.min(entry.at));
         match self
             .ops
-            .release_serve_entry(run_id, *node_id, address_id, changed_at)
+            .release_serve_entry(run_id, *node_id, address_id)
             .await
         {
             Ok(ServeRelease::Gone) => {
@@ -694,40 +673,17 @@ impl<'a> TailscaleRun<'a> {
                 entry.at = now;
                 ProviderUndo::Settled(None)
             }
-            // Another setup still serves the address through the entry: the
-            // address, and who it is for, stay with it.
             Ok(ServeRelease::Kept(why)) => {
                 entry.state = JournalState::Absent;
                 entry.at = now;
-                ProviderUndo::KeptWithAddress {
-                    result: Box::new(UndoResult::kept(
-                        resource.clone(),
-                        format!("Kept {hostname} on {node_name}: {why}"),
-                        why,
-                    )),
-                    hostname: hostname.clone(),
-                }
-            }
-            // The worker keeps it for a setup from before this run: what
-            // this run changed on the address goes back.
-            Ok(ServeRelease::Earlier(why)) => {
-                entry.state = JournalState::Absent;
-                entry.at = now;
-                report(UndoResult::kept(
-                    resource.clone(),
-                    format!("Left {hostname} on {node_name} to the setup it served before"),
-                    why,
-                ))
+                report(format!("Kept {hostname} on {node_name}: {why}"))
             }
             Ok(ServeRelease::Deleted) => {
                 entry.state = JournalState::Absent;
                 entry.at = now;
-                report(UndoResult::done(
-                    resource.clone(),
-                    format!(
-                        "Removed Temps' Serve entry for {hostname} ({node_name} had written \
-                         nothing for it)"
-                    ),
+                report(format!(
+                    "Removed Temps' Serve entry for {hostname} ({node_name} had written nothing \
+                     for it)"
                 ))
             }
             Ok(ServeRelease::Removing) => {
@@ -763,21 +719,20 @@ impl<'a> TailscaleRun<'a> {
             return ProviderUndo::Engine;
         };
         let outcome = self.ops.release_tailscale_credential(*id).await;
+        let label = match &outcome {
+            Ok(Some(why)) => format!("Kept Tailscale OAuth client {name}: {why}"),
+            _ => format!("Removed Tailscale OAuth client {name}"),
+        };
         if outcome.is_ok() {
             entry.state = JournalState::Absent;
             entry.at = now;
         }
-        let removed = format!("Removed Tailscale OAuth client {name}");
-        let result = match outcome {
-            Ok(Some(why)) => UndoResult::kept(
-                resource.clone(),
-                format!("Kept Tailscale OAuth client {name}: {why}"),
-                why,
-            ),
-            Ok(None) => UndoResult::done(resource.clone(), removed),
-            Err(error) => UndoResult::failed(resource.clone(), removed, error),
-        };
-        ProviderUndo::Settled(Some(Box::new(result)))
+        ProviderUndo::Settled(Some(Box::new(UndoResult {
+            label,
+            resource: resource.clone(),
+            ok: outcome.is_ok(),
+            error: outcome.err(),
+        })))
     }
 
     /// Undo a Tailscale Service (ADR 065 D4): keep it while any Serve entry
@@ -803,11 +758,12 @@ impl<'a> TailscaleRun<'a> {
         let kept = |entry: &mut JournalEntry, why: String| {
             entry.state = JournalState::Absent;
             entry.at = now;
-            ProviderUndo::Settled(Some(Box::new(UndoResult::kept(
-                resource.clone(),
-                format!("Kept `{name}`: {why}"),
-                why,
-            ))))
+            ProviderUndo::Settled(Some(Box::new(UndoResult {
+                label: format!("Kept `{name}`: {why}"),
+                resource: resource.clone(),
+                ok: true,
+                error: None,
+            })))
         };
         let failed = |what: &str, error: String| {
             ProviderUndo::Stop(Stop::Failed(format!(
@@ -828,10 +784,12 @@ impl<'a> TailscaleRun<'a> {
                 Ok(ServiceDeletion::Deleted) => {
                     entry.state = JournalState::Absent;
                     entry.at = now;
-                    ProviderUndo::Settled(Some(Box::new(UndoResult::done(
-                        resource.clone(),
-                        format!("Deleted `{name}` from {tailnet}"),
-                    ))))
+                    ProviderUndo::Settled(Some(Box::new(UndoResult {
+                        label: format!("Deleted `{name}` from {tailnet}"),
+                        resource: resource.clone(),
+                        ok: true,
+                        error: None,
+                    })))
                 }
                 Ok(ServiceDeletion::Gone) => {
                     entry.state = JournalState::Absent;
@@ -1145,30 +1103,6 @@ impl ProviderRun for TailscaleRun<'_> {
     /// Never reached: [`Self::undo`] settles every Tailscale resource.
     async fn remove(&self, _resource: &RunResource) -> Result<(), String> {
         Ok(())
-    }
-
-    /// ADR 065 D4: an address bound to a worker answers there only through
-    /// that worker's Serve entry.
-    async fn serves_on(&self, node_id: i32, hostname: &str) -> Result<Option<bool>, String> {
-        self.ops.node_serves(node_id, hostname).await.map(Some)
-    }
-
-    /// ADR 065 D4: an address a Serve entry still serves for a later setup,
-    /// on any worker, stays: that setup answers through it.
-    async fn serves_address(
-        &self,
-        run_id: i32,
-        hostname: &str,
-        changed_at: temps_core::DBDateTime,
-        address_ids: &[String],
-    ) -> Result<Option<String>, String> {
-        let nodes = self
-            .ops
-            .nodes_serving(run_id, hostname, changed_at, address_ids)
-            .await?;
-        Ok(nodes
-            .first()
-            .map(|node| format!("{node} still serves it for another setup")))
     }
 
     /// A Serve entry being taken off its worker is gone once the agent

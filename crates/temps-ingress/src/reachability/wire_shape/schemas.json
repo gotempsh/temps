@@ -964,8 +964,7 @@
       "pending",
       "done",
       "absent",
-      "conflict",
-      "kept"
+      "conflict"
     ]
   },
   "RunResource": {
@@ -1206,16 +1205,13 @@
       },
       {
         "type": "object",
+        "required": [
+          "domain",
+          "type"
+        ],
         "properties": {
           "domain": {
             "type": "string"
-          },
-          "domain_id": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int32"
           },
           "type": {
             "type": "string",
@@ -1223,11 +1219,7 @@
               "certificate"
             ]
           }
-        },
-        "required": [
-          "domain",
-          "type"
-        ]
+        }
       },
       {
         "type": "object",
@@ -1849,12 +1841,6 @@
     "type": "object",
     "properties": {
       "error": {
-        "type": [
-          "string",
-          "null"
-        ]
-      },
-      "kept": {
         "type": [
           "string",
           "null"

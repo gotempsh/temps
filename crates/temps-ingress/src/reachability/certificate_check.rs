@@ -40,8 +40,7 @@ use std::net::IpAddr;
 
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
-    QuerySelect,
+    ColumnTrait, DatabaseConnection, DbErr, EntityTrait, FromQueryResult, QueryFilter, QuerySelect,
 };
 use temps_entities::{domains, project_custom_domains};
 
@@ -551,7 +550,7 @@ pub fn generated_hosts(external_url: Option<&str>, force_https: Option<bool>) ->
 /// A `domains` row without its key, which the judgment does not need: only
 /// whether both are stored. The certificate is read only to learn whether a
 /// wildcard lists its base name, then dropped.
-#[derive(Debug, Clone, FromQueryResult)]
+#[derive(Debug, FromQueryResult)]
 struct CertificateRow {
     domain: String,
     status: String,
@@ -582,8 +581,8 @@ pub async fn stored_certificates(
                 .and(domains::Column::PrivateKey.is_not_null()),
             "served",
         )
+        // The live row of each name: a superseded duplicate serves nothing.
         .filter(domains::live_named(names_to_read(hosts)))
-        .order_by_asc(domains::Column::Id)
         .into_model::<CertificateRow>()
         .all(db)
         .await?;

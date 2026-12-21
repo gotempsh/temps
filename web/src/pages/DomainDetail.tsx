@@ -651,23 +651,22 @@ export function DomainDetail() {
   const hasHttpChallenge =
     !!activeOrder && effectiveMethod === 'http-01' && !!challengeData
 
+  // A duplicate of a name another row serves is never issued for, renewed,
+  // verified or cancelled: it awaits nothing, so no challenge, Verify or
+  // Cancel is offered (the server refuses them too); it can only be deleted.
+  const isDuplicate = isDuplicateDomain(domain)
   const isPendingState =
-    domain.status === 'challenge_requested' ||
-    domain.status === 'pending_dns' ||
-    domain.status === 'pending_http' ||
-    domain.status === 'pending' ||
-    (isServingCert(domain.status) && !!activeOrder)
+    !isDuplicate &&
+    (domain.status === 'challenge_requested' ||
+      domain.status === 'pending_dns' ||
+      domain.status === 'pending_http' ||
+      domain.status === 'pending' ||
+      (isServingCert(domain.status) && !!activeOrder))
 
   // The user can (re)create an order when the domain is awaiting issuance and either
   // no order exists or the existing order is in a terminal state.
-  // A duplicate of a name another row serves is never issued for or renewed.
-  const isDuplicate = isDuplicateDomain(domain)
   const canCreateOrder =
-    !isDuplicate &&
-    isPendingState &&
-    !activeOrder &&
-    orderKnown &&
-    !orderReadFailed
+    isPendingState && !activeOrder && orderKnown && !orderReadFailed
 
   // Renew is meaningful for any ACME-issued certificate. DNS-01 renewals
   // require the user to re-add TXT records, so we expose it as "Start renewal"

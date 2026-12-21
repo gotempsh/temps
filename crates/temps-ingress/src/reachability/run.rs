@@ -242,13 +242,8 @@ pub struct ServeEntryStatus {
 pub enum ServeRelease {
     /// The run held no reference: nothing to do.
     Gone,
-    /// A later setup still references it, so the worker keeps serving the
-    /// address through what this run changed: why.
+    /// Other runs still reference it, so the worker keeps serving: why.
     Kept(String),
-    /// Only setups from before this run still reference it: the worker
-    /// keeps serving it for them, and what this run changed on the address
-    /// is put back as it was. Why.
-    Earlier(String),
     /// The agent wrote nothing (it reported `conflict`): the row was
     /// deleted without telling the agent anything.
     Deleted,
@@ -295,10 +290,7 @@ pub trait RunOps: Send + Sync {
         host: &str,
         initial: Option<&AddressAudience>,
     ) -> Result<i32, String>;
-    /// Detach the custom domain `id` this run attached as `hostname`, only
-    /// while it still belongs to the run's project and environment under
-    /// that hostname.
-    async fn detach_domain(&self, id: i32, hostname: &str) -> Result<DomainDetach, String>;
+    async fn detach_domain(&self, id: i32) -> Result<(), String>;
     /// See `IngressConnectorService::hostname_choice`.
     async fn hostname_choice(&self, host: &str) -> Result<Option<Option<i32>>, String>;
     /// Chooses the tunnel for `host` only while its choice is still
@@ -358,9 +350,8 @@ pub trait RunOps: Send + Sync {
         listener: Listener,
     ) -> Result<CertificateState, String>;
     /// Creates the certificate's record, validated by `challenge`
-    /// (`http-01` or `dns-01`), and returns its id, which undo deletes by;
-    /// issuing it is [`Self::finish_certificate`].
-    async fn start_certificate(&self, host: &str, challenge: &str) -> Result<i32, String>;
+    /// (`http-01` or `dns-01`); issuing it is [`Self::finish_certificate`].
+    async fn start_certificate(&self, host: &str, challenge: &str) -> Result<(), String>;
     /// Issues it over `challenge`: for `dns-01` Temps publishes the
     /// challenge record through the zone's DNS provider, waits until public
     /// resolvers see it, then has it validated and removes it again.
@@ -370,15 +361,7 @@ pub trait RunOps: Send + Sync {
         email: &str,
         challenge: &str,
     ) -> Result<(), String>;
-    /// Undo of a certificate record the run created: the row with id
-    /// `domain_id` only, and only while it is still the run's. A journal
-    /// that never kept the id, or a row that is no longer the run's, is
-    /// [`CertificateUndo::Kept`]: settled, never retried.
-    async fn delete_certificate(
-        &self,
-        host: &str,
-        domain_id: Option<i32>,
-    ) -> Result<CertificateUndo, String>;
+    async fn delete_certificate(&self, host: &str) -> Result<(), String>;
     async fn resolve(&self, host: &str) -> Vec<IpAddr>;
     async fn reachability(&self, host: &str) -> AddressReachability;
     /// Who `host` is for now, on the environment it is attached to.
@@ -480,29 +463,6 @@ pub trait ProviderRun: Send + Sync {
     fn waiting_for(&self, _intent: &Intent) -> Option<String> {
         None
     }
-    /// Whether worker `node_id` still serves `hostname` through this
-    /// provider; `None` when the provider has no say in how it is reached.
-    async fn serves_on(&self, _node_id: i32, _hostname: &str) -> Result<Option<bool>, String> {
-        Ok(None)
-    }
-    /// Whether something of this provider's serves `hostname` for a later
-    /// setup, one that depends on what run `run_id` changed, and why: undo
-    /// then keeps the address and the choices on it, however this run's
-    /// own resources were settled (now or by an earlier attempt). Something
-    /// set up before `changed_at`, when the run first changed the address,
-    /// never counts: undo puts back what it had. Only what serves the run's
-    /// own address counts (`address_ids`, or the address as attached to the
-    /// run's environment now), never another project's that took the
-    /// hostname since.
-    async fn serves_address(
-        &self,
-        _run_id: i32,
-        _hostname: &str,
-        _changed_at: temps_core::DBDateTime,
-        _address_ids: &[String],
-    ) -> Result<Option<String>, String> {
-        Ok(None)
-    }
     /// Undo `resource` wholly, when that is more than a check and a
     /// removal; [`ProviderUndo::Engine`] leaves it to [`Self::check_undo`]
     /// and [`Self::remove`].
@@ -524,12 +484,6 @@ pub enum ProviderUndo {
     /// Settled; undo carries on, with what to report (boxed: it is much
     /// larger than a stop).
     Settled(Option<Box<UndoResult>>),
-    /// Kept on purpose because something else still uses what it serves:
-    /// the address it serves, `hostname`, stays too, with its choices.
-    KeptWithAddress {
-        result: Box<UndoResult>,
-        hostname: String,
-    },
     /// Undo stops here.
     Stop(Stop),
     /// The entry changed and is saved before undo stops with `then`;
@@ -1031,22 +985,6 @@ async fn look(ops: &dyn RunOps, run_id: i32, intent: &Intent) -> Result<Found, S
             None => Found::Missing,
             Some(current) => Found::Changed(policy_text(current)),
         }),
-        // Nothing in a `domains` row says which request created it, so a
-        // row found under the name proves nothing: another operator's
-        // request can create it between this run recording its intent and
-        // its own create being refused as a duplicate. Adopting that row
-        // would have undo delete someone else's record. A run whose create
-        // failed, or was interrupted before it could record the row's id,
-        // made nothing it can show; a row it did make is kept, and a resume
-        // renews it in place like any record the address already had.
-        Intent::Certificate { .. } => Ok(Found::Missing),
-        // Same for an address: nothing on a custom domain row says which
-        // request created it, so a row under the name (another operator's,
-        // created between the run's check and its own create, which then
-        // failed as a duplicate) is never adopted. Only the id a successful
-        // create returned is the run's; an address the run may have made
-        // without recording it is left in place, never removed by undo.
-        Intent::CustomDomain { .. } => Ok(Found::Missing),
         other => Ok(match ops.find(other).await? {
             Some(resource) => Found::Made(Box::new(resource)),
             None => Found::Missing,
@@ -1104,8 +1042,7 @@ pub async fn resolve_pending(
     if entry.state != JournalState::Pending {
         return match entry.state {
             JournalState::Done => Resolution::Done,
-            // Settled by undo, which left it on purpose: nothing to do.
-            JournalState::Absent | JournalState::Kept => Resolution::Absent,
+            JournalState::Absent => Resolution::Absent,
             _ => Resolution::Conflict,
         };
     }
@@ -1434,7 +1371,7 @@ impl Runner<'_> {
         self.record
             .journal
             .iter()
-            .any(|e| e.key == key && !matches!(e.state, JournalState::Absent | JournalState::Kept))
+            .any(|e| e.key == key && e.state != JournalState::Absent)
     }
 
     /// Before a creating call: reuse what an earlier attempt made, else
@@ -1922,23 +1859,17 @@ impl Runner<'_> {
         Ok(after)
     }
 
-    /// The audience to attach `address` with: the restricted one this run
-    /// sets (signed-in, private or tailnet), when it sets one, so the row
-    /// is never public, not even if the run stops right after inserting it
-    /// (a route table serves a new row at once, pending or not). A tailnet
-    /// audience is attached with nobody on its list, so it admits nobody
-    /// until setting the audience writes who it admits.
-    fn restricted_on_attach(&self, address: &str) -> Result<Option<AddressAudience>, String> {
+    /// The audience to attach `address` with: the signed-in one this run
+    /// sets, when it sets one.
+    fn signed_in_on_attach(&self, address: &str) -> Result<Option<AddressAudience>, String> {
         let sets_audience = self
             .input
             .steps
             .iter()
             .any(|step| step.kind == StepKind::SetAudience);
         match self.input.audience.clone() {
-            Some((after, _)) if sets_audience && after.audience != Audience::Public => {
-                let mut initial = self.bound_to_access(after, address)?;
-                initial.principals.clear();
-                Ok(Some(initial))
+            Some((after, _)) if sets_audience && after.audience == Audience::SignedIn => {
+                self.bound_to_access(after, address).map(Some)
             }
             _ => Ok(None),
         }
@@ -2198,31 +2129,8 @@ impl Runner<'_> {
                     domain: address.clone(),
                     environment_id: input.environment_id,
                 };
-                // An earlier attempt of this run began attaching it and
-                // cannot show what it made (interrupted before it recorded
-                // the row's id). A row there now may be that one, or
-                // another operator's: nothing says which, so it is never
-                // adopted, and never taken as the address as it was before
-                // this run (undo would put that back, opening a private
-                // address to everyone).
-                let began_before =
-                    self.record.journal.iter().any(|e| {
-                        e.key == intent.key(input.run_id) && e.state == JournalState::Absent
-                    });
                 if !self.known(&intent) {
                     match self.ops.find_custom_domain(&address).await {
-                        Ok(Some((_, environment_id)))
-                            if environment_id == input.environment_id && began_before =>
-                        {
-                            return Outcome::Failed(format!(
-                                "{address} is attached to {} now, but this run was interrupted \
-                                 while attaching it, so Temps cannot tell whether it is the \
-                                 address this run made. It left it as it is and changed nothing \
-                                 on it. Check who {address} is for in its domain settings, then \
-                                 set it up again.",
-                                input.environment_name
-                            ));
-                        }
                         Ok(Some((_, environment_id))) if environment_id == input.environment_id => {
                             return Outcome::Skipped(format!(
                                 "Already on {}.",
@@ -2239,12 +2147,10 @@ impl Runner<'_> {
                         Err(error) => return Outcome::Failed(error),
                     }
                 }
-                // ADR 065: an address this run restricts (signed-in,
-                // private, tailnet) is attached already restricted, so no
-                // route table ever serves it open between this step and
-                // SetAudience, nor after a crash between the insert and the
-                // journal recording it.
-                let initial = match self.restricted_on_attach(&address) {
+                // ADR 065: an address this run makes signed-in is attached
+                // with its gate already set, so no route table ever serves
+                // it open between this step and SetAudience.
+                let initial = match self.signed_in_on_attach(&address) {
                     Ok(initial) => initial,
                     Err(error) => return Outcome::Failed(error),
                 };
@@ -2429,19 +2335,16 @@ impl Runner<'_> {
                         Err(hold) => return hold.into(),
                         Ok(Begin::Have(_)) => {}
                         Ok(Begin::Go) => {
-                            let domain_id =
-                                match self.ops.start_certificate(&address, challenge).await {
-                                    Ok(id) => id,
-                                    Err(error) => {
-                                        self.finish_failed(&intent, true).await;
-                                        return Outcome::Failed(error);
-                                    }
-                                };
+                            if let Err(error) =
+                                self.ops.start_certificate(&address, challenge).await
+                            {
+                                self.finish_failed(&intent, true).await;
+                                return Outcome::Failed(error);
+                            }
                             self.finish(
                                 &intent.key(input.run_id),
                                 Some(RunResource::Certificate {
                                     domain: address.clone(),
-                                    domain_id: Some(domain_id),
                                 }),
                             )
                             .await;
@@ -2803,103 +2706,6 @@ pub async fn resume(
     .await
 }
 
-/// What detaching an address the run attached found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DomainDetach {
-    Detached,
-    /// No such address any more: it was removed already.
-    Gone,
-    /// It belongs to another project or environment now, and was left as
-    /// it is: an ID shows which row the run created, not who owns it now.
-    Moved,
-    /// It holds another hostname now, and was left as it is.
-    Renamed,
-}
-
-/// Where undo binds an address when it puts back who it is for.
-enum Binding {
-    /// As it was before the run: that worker still serves it, or it was
-    /// bound to no worker.
-    AsBefore,
-    /// To the worker it is bound to now, the earlier one no longer serving
-    /// it: why.
-    Current(String),
-    /// Nowhere it would answer: no worker serves it. Why.
-    Nowhere(String),
-}
-
-/// Why undo binds an address to the worker it is on now, not the earlier one.
-pub const EARLIER_WORKER_GONE: &str =
-    "the earlier worker no longer serves this address, so it stays on the worker that does";
-
-/// ADR 065 D4: putting back a worker binding (a Serve or Service address
-/// moved between workers) only while that worker still serves the address;
-/// otherwise the address stays on the worker that does, or, when none does,
-/// nothing is changed.
-async fn restored_binding(
-    ops: &dyn RunOps,
-    hostname: &str,
-    before: &AddressAudience,
-    after: &AddressAudience,
-) -> Result<Binding, String> {
-    let through_worker = matches!(
-        before.private_via.as_deref(),
-        Some("tailscale_serve" | "tailscale_service")
-    );
-    let Some(earlier) = before.private_node_id.filter(|_| through_worker) else {
-        return Ok(Binding::AsBefore);
-    };
-    if after.private_node_id == Some(earlier) {
-        return Ok(Binding::AsBefore);
-    }
-    let serves = |node: i32| async move {
-        for provider in ops.providers() {
-            if let Some(serves) = provider.serves_on(node, hostname).await? {
-                return Ok::<bool, String>(serves);
-            }
-        }
-        // No provider has a say in how it is reached.
-        Ok(true)
-    };
-    if serves(earlier).await? {
-        return Ok(Binding::AsBefore);
-    }
-    match after.private_node_id {
-        Some(now) if serves(now).await? => Ok(Binding::Current(EARLIER_WORKER_GONE.to_string())),
-        _ => Ok(Binding::Nowhere(format!(
-            "no worker serves {hostname} now: the one it was bound to before this run has no \
-             Serve entry for it any more, and binding it there would leave it answering nowhere."
-        ))),
-    }
-}
-
-/// Why undo keeps an address that moved away since the run attached it.
-pub const ADDRESS_MOVED: &str = "it was moved to another project or environment since this run \
-                                 attached it, so it is no longer this run's to remove";
-
-/// Why undo keeps an address renamed since the run attached it.
-pub const ADDRESS_RENAMED: &str = "it was renamed since this run attached it, so it is no longer \
-                                   the address this run made";
-
-/// How undo settled an address this run attached, which the choices made
-/// on it follow.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum AddressSettled {
-    Removed,
-    Kept(String),
-    Failed(String),
-}
-
-/// What undoing a certificate record did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CertificateUndo {
-    /// Deleted, or already gone.
-    Removed,
-    /// Left in place on purpose, for the reason given: Temps cannot show it
-    /// is still the record the run created. Retrying would decide the same.
-    Kept(String),
-}
-
 /// Why undo stopped before the oldest entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stop {
@@ -2918,7 +2724,7 @@ pub struct UndoOutcome {
     pub stopped: Option<Stop>,
 }
 
-pub(crate) fn undo_conflict_message(entry: &JournalEntry) -> String {
+fn undo_conflict_message(entry: &JournalEntry) -> String {
     match &entry.intent {
         Intent::Connector { name } => format!(
             "Tunnel {name} now also publishes {}, which this run did not set up (sync published \
@@ -2983,82 +2789,22 @@ pub(crate) fn undo_conflict_message(entry: &JournalEntry) -> String {
 fn journaled_hostnames(journal: &[JournalEntry]) -> std::collections::BTreeSet<String> {
     journal
         .iter()
-        .filter_map(|e| intent_hostname(&e.intent))
-        .collect()
-}
-
-/// The address an intent is about, in canonical form.
-fn intent_hostname(intent: &Intent) -> Option<String> {
-    let hostname = match intent {
-        Intent::CustomDomain { domain, .. } | Intent::Certificate { domain } => domain,
-        Intent::HostnameChoice { hostname, .. }
-        | Intent::DnsRecord { hostname, .. }
-        | Intent::DnsChange { hostname, .. }
-        | Intent::AddressAudience { hostname, .. }
-        | Intent::AccessApp { hostname, .. }
-        | Intent::EdgeRule { hostname, .. }
-        | Intent::HttpPolicy { hostname, .. }
-        | Intent::TailscaleServe { hostname, .. } => hostname,
-        _ => return None,
-    };
-    Some(hostname.trim_end_matches('.').to_ascii_lowercase())
-}
-
-/// The ids of the addresses named `hostname` that this run's journal
-/// records: one it attached, and one it set Serve up for.
-fn journaled_address_ids(journal: &[JournalEntry], hostname: &str) -> Vec<String> {
-    let wanted = hostname.trim_end_matches('.').to_ascii_lowercase();
-    let mut ids: Vec<String> = journal
-        .iter()
-        .filter_map(|entry| match entry.resource.as_ref()? {
-            RunResource::CustomDomain { id, domain }
-                if domain.trim_end_matches('.').eq_ignore_ascii_case(&wanted) =>
-            {
-                Some(temps_core::worker_ingress::private_address_id(true, *id))
+        .filter_map(|e| match &e.intent {
+            Intent::CustomDomain { domain, .. } => Some(domain.clone()),
+            Intent::HostnameChoice { hostname, .. }
+            | Intent::DnsRecord { hostname, .. }
+            | Intent::DnsChange { hostname, .. }
+            | Intent::AddressAudience { hostname, .. } => Some(hostname.clone()),
+            Intent::Certificate { domain } => Some(domain.clone()),
+            Intent::AccessApp { hostname, .. } => Some(hostname.clone()),
+            Intent::EdgeRule { hostname, .. } | Intent::HttpPolicy { hostname, .. } => {
+                Some(hostname.clone())
             }
-            RunResource::TailscaleServe {
-                address_id,
-                hostname,
-                ..
-            } if hostname.trim_end_matches('.').eq_ignore_ascii_case(&wanted) => {
-                Some(address_id.clone())
-            }
+            Intent::TailscaleServe { hostname, .. } => Some(hostname.clone()),
             _ => None,
         })
-        .collect();
-    ids.sort();
-    ids.dedup();
-    ids
-}
-
-/// When this run first changed each address it journaled: the earliest
-/// applied time (or start of a write, for one resolved later) among its
-/// entries for that address, never when the run was created. A run that
-/// paused and resumed changed nothing while it waited, so a setup made in
-/// between came before its changes. Read before undo touches any entry.
-/// The earliest time is taken so a doubt counts another setup as later and
-/// keeps what that setup uses.
-fn first_changed(
-    journal: &[JournalEntry],
-) -> std::collections::BTreeMap<String, temps_core::DBDateTime> {
-    let mut first: std::collections::BTreeMap<String, temps_core::DBDateTime> =
-        std::collections::BTreeMap::new();
-    for entry in journal {
-        if entry.state == JournalState::Conflict && entry.unwritten {
-            continue;
-        }
-        let Some(hostname) = intent_hostname(&entry.intent) else {
-            continue;
-        };
-        let at = entry
-            .pending_since
-            .map_or(entry.at, |since| since.min(entry.at));
-        first
-            .entry(hostname)
-            .and_modify(|earliest| *earliest = (*earliest).min(at))
-            .or_insert(at);
-    }
-    first
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .collect()
 }
 
 /// Mark the entry at `index` in conflict with `current` and stop there.
@@ -3103,29 +2849,7 @@ pub async fn undo(
         results,
         stopped: Some(stop),
     };
-    // Stopping at a resource that could not be undone names it among the
-    // results, with why, as well as in the run's error.
-    let stop_at = |mut results: Vec<UndoResult>, resource: &RunResource, why: Stop| {
-        if let Stop::Failed(error) = &why {
-            results.push(UndoResult::failed(
-                resource.clone(),
-                format!("Could not undo {}", resource.describe()),
-                error.clone(),
-            ));
-        }
-        stop(results, why)
-    };
     let journaled = journaled_hostnames(journal);
-    let changed = first_changed(journal);
-    // The run's own address ids per address, read before undo touches any
-    // entry.
-    let own_address_ids: std::collections::BTreeMap<String, Vec<String>> = journaled
-        .iter()
-        .map(|hostname| (hostname.clone(), journaled_address_ids(journal, hostname)))
-        .collect();
-    // An address no entry names (never expected) counts from the run's
-    // earliest change, so a doubt keeps what another setup uses.
-    let earliest_change = changed.values().min().copied();
     let kept_tunnel = journal.iter().find_map(|e| match &e.intent {
         Intent::Connector { name } if e.undo_decision == Some(Decision::Keep) => Some(name.clone()),
         _ => None,
@@ -3141,22 +2865,10 @@ pub async fn undo(
             _ => None,
         })
         .collect();
-    // How detaching each attached address went, and the choices that go
-    // with it until then: those are reported once the address is gone, or
-    // as not undone when it could not be detached.
-    let mut detached: std::collections::BTreeMap<String, AddressSettled> =
-        std::collections::BTreeMap::new();
-    // Addresses something else still serves through what undo kept.
-    let mut kept_addresses: std::collections::BTreeMap<String, String> =
-        std::collections::BTreeMap::new();
-    // Addresses already asked about whether something else serves them.
-    let mut asked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut with_address: std::collections::BTreeMap<String, Vec<(usize, RunResource, String)>> =
-        std::collections::BTreeMap::new();
     for index in (0..journal.len()).rev() {
         let entry = &mut journal[index];
         let resource = match entry.state {
-            JournalState::Absent | JournalState::Kept => continue,
+            JournalState::Absent => continue,
             // Temps wrote nothing there.
             JournalState::Conflict if entry.unwritten => continue,
             JournalState::Conflict => {
@@ -3221,18 +2933,11 @@ pub async fn undo(
                     }
                     continue;
                 }
-                ProviderUndo::KeptWithAddress { result, hostname } => {
-                    let why = result.kept.clone().unwrap_or_default();
-                    kept_addresses.insert(hostname, why);
-                    results.push(*result);
-                    continue;
-                }
-                ProviderUndo::Stop(why) => return stop_at(results, &resource, why),
+                ProviderUndo::Stop(why) => return stop(results, why),
                 ProviderUndo::RecordThenStop { then, unrecorded } => {
                     if let Err(error) = sink.save_journal(journal).await {
-                        return stop_at(
+                        return stop(
                             results,
-                            &resource,
                             Stop::Failed(format!(
                                 "{unrecorded}, but Temps could not record that: {error} Undo \
                                  again to carry on."
@@ -3252,108 +2957,47 @@ pub async fn undo(
                 UndoCheck::Left(label) => {
                     entry.state = JournalState::Absent;
                     entry.at = now;
-                    results.push(UndoResult::kept(resource.clone(), label.clone(), label));
+                    results.push(UndoResult {
+                        label,
+                        resource: resource.clone(),
+                        ok: true,
+                        error: None,
+                    });
                     continue;
                 }
                 UndoCheck::Changed(now_is) => return stop(results, pause(entry, now_is, now)),
-                UndoCheck::Unreadable(why) => {
-                    return stop_at(results, &resource, Stop::Failed(why))
-                }
-            }
-        }
-        // An address a later setup still serves stays, with who it is for
-        // and how it answers, whatever this pass or an earlier attempt of
-        // it settled: asked once per address, under the undo's claim. One
-        // only an earlier setup serves gets back what it had before.
-        if let RunResource::CustomDomain {
-            domain: hostname, ..
-        }
-        | RunResource::AddressAudience { hostname, .. }
-        | RunResource::HttpPolicy { hostname, .. } = &resource
-        {
-            if !kept_addresses.contains_key(hostname) && asked.insert(hostname.clone()) {
-                let changed_at = changed
-                    .get(&hostname.trim_end_matches('.').to_ascii_lowercase())
-                    .copied()
-                    .or(earliest_change)
-                    .unwrap_or(now);
-                let address_ids = own_address_ids
-                    .get(&hostname.trim_end_matches('.').to_ascii_lowercase())
-                    .cloned()
-                    .unwrap_or_default();
-                for provider in ops.providers() {
-                    match provider
-                        .serves_address(run_id, hostname, changed_at, &address_ids)
-                        .await
-                    {
-                        Ok(None) => {}
-                        Ok(Some(why)) => {
-                            kept_addresses.insert(hostname.clone(), why);
-                            break;
-                        }
-                        Err(error) => {
-                            return stop_at(
-                                results,
-                                &resource,
-                                Stop::Failed(format!(
-                                    "Temps could not tell whether something else still serves \
-                                     {hostname}, so it left it and everything this run did \
-                                     before it: {error} Undo again to retry."
-                                )),
-                            )
-                        }
-                    }
-                }
+                UndoCheck::Unreadable(why) => return stop(results, Stop::Failed(why)),
             }
         }
         match &resource {
-            // The choice goes with the address this undo removes: settled
-            // and reported once the address is detached, never before.
-            RunResource::HttpPolicy { hostname, .. }
-            | RunResource::AddressAudience { hostname, .. }
-                if attached_here.contains(hostname) =>
-            {
-                let label = match &resource {
-                    RunResource::HttpPolicy { after, .. } => format!(
-                        "Removed {hostname}'s HTTP choice ({}) with the address",
+            // The choice goes with the address this undo removes.
+            RunResource::HttpPolicy {
+                hostname, after, ..
+            } if attached_here.contains(hostname) => {
+                entry.state = JournalState::Absent;
+                entry.at = now;
+                results.push(UndoResult {
+                    label: format!(
+                        "Left {hostname} at {} until it is removed",
                         after.describe()
                     ),
-                    _ => format!("Removed who {hostname} is for with the address"),
-                };
-                match detached.get(hostname) {
-                    Some(settled) => {
-                        results.push(with_detached_address(
-                            entry,
-                            resource.clone(),
-                            label,
-                            hostname,
-                            settled,
-                            now,
-                        ));
-                    }
-                    None => with_address.entry(hostname.clone()).or_default().push((
-                        index,
-                        resource.clone(),
-                        label,
-                    )),
-                }
+                    resource: resource.clone(),
+                    ok: true,
+                    error: None,
+                });
                 continue;
             }
-            // Something else still serves the address through what undo
-            // kept: who it is for and how it answers stay, whoever attached
-            // it.
-            RunResource::HttpPolicy { hostname, .. }
-            | RunResource::AddressAudience { hostname, .. }
-                if kept_addresses.contains_key(hostname) =>
-            {
-                entry.state = JournalState::Kept;
+            RunResource::AddressAudience {
+                hostname, after, ..
+            } if attached_here.contains(hostname) => {
+                entry.state = JournalState::Absent;
                 entry.at = now;
-                let why = kept_addresses.get(hostname).cloned().unwrap_or_default();
-                results.push(UndoResult::kept(
-                    resource.clone(),
-                    format!("Kept {} with {hostname}", resource.describe()),
-                    why,
-                ));
+                results.push(UndoResult {
+                    label: format!("Left {hostname} {} until it is removed", after.describe()),
+                    resource: resource.clone(),
+                    ok: true,
+                    error: None,
+                });
                 continue;
             }
             // What the kept tunnel runs on stays.
@@ -3364,15 +3008,16 @@ pub async fn undo(
             {
                 entry.state = JournalState::Absent;
                 entry.at = now;
-                let why = format!(
-                    "tunnel {} still uses it",
-                    kept_tunnel.as_deref().unwrap_or_default()
-                );
-                results.push(UndoResult::kept(
-                    resource.clone(),
-                    format!("Kept {}: {why}", resource.describe()),
-                    why,
-                ));
+                results.push(UndoResult {
+                    label: format!(
+                        "Kept {}: tunnel {} still uses it",
+                        resource.describe(),
+                        kept_tunnel.as_deref().unwrap_or_default()
+                    ),
+                    resource: resource.clone(),
+                    ok: true,
+                    error: None,
+                });
                 continue;
             }
             RunResource::DnsRecord {
@@ -3394,9 +3039,8 @@ pub async fn undo(
                 {
                     if let Err(error) = ops.reclaim_dns_record(hostname, record_type, run_id).await
                     {
-                        return stop_at(
+                        return stop(
                             results,
-                            &resource,
                             Stop::Failed(format!(
                                 "The {record_type} record for {hostname} is the one this run \
                                  wrote with its proxy switched since, but Temps could not take \
@@ -3416,9 +3060,8 @@ pub async fn undo(
                     return stop(results, pause(entry, describe_record(other.as_ref()), now))
                 }
                 Err(error) => {
-                    return stop_at(
+                    return stop(
                         results,
-                        &resource,
                         Stop::Failed(format!(
                             "Temps could not read the {record_type} record for {hostname} to \
                              check it still holds what this run wrote, so it touched nothing \
@@ -3443,9 +3086,8 @@ pub async fn undo(
                 {
                     if let Err(error) = ops.reclaim_dns_record(hostname, record_type, run_id).await
                     {
-                        return stop_at(
+                        return stop(
                             results,
-                            &resource,
                             Stop::Failed(format!(
                                 "The {record_type} record for {hostname} is the one this run \
                                  wrote with its proxy switched since, but Temps could not take \
@@ -3465,9 +3107,8 @@ pub async fn undo(
                     return stop(results, pause(entry, describe_record(other.as_ref()), now))
                 }
                 Err(error) => {
-                    return stop_at(
+                    return stop(
                         results,
-                        &resource,
                         Stop::Failed(format!(
                             "Temps could not read the {record_type} record for {hostname} to \
                              check it still holds what this run wrote, so it touched nothing \
@@ -3498,18 +3139,20 @@ pub async fn undo(
                 Ok(Some(current)) => {
                     entry.state = JournalState::Absent;
                     entry.at = now;
-                    let why = "it was chosen again after this run";
-                    results.push(UndoResult::kept(
-                        resource.clone(),
-                        format!("Left {hostname} at {}: {why}", policy_text(current)),
-                        why,
-                    ));
+                    results.push(UndoResult {
+                        label: format!(
+                            "Left {hostname} at {}: it was chosen again after this run",
+                            policy_text(current)
+                        ),
+                        resource: resource.clone(),
+                        ok: true,
+                        error: None,
+                    });
                     continue;
                 }
                 Err(error) => {
-                    return stop_at(
+                    return stop(
                         results,
-                        &resource,
                         Stop::Failed(format!(
                             "Temps could not read what {hostname} answers to check it still \
                              holds the choice this run recorded, so it touched nothing from \
@@ -3541,9 +3184,8 @@ pub async fn undo(
                 }
                 Ok(Some(current)) => return stop(results, pause(entry, current.describe(), now)),
                 Err(error) => {
-                    return stop_at(
+                    return stop(
                         results,
-                        &resource,
                         Stop::Failed(format!(
                             "Temps could not read who {hostname} is for to check it still \
                              holds what this run set, so it touched nothing from there on: \
@@ -3570,9 +3212,8 @@ pub async fn undo(
                             }
                         }
                         Err(error) => {
-                            return stop_at(
+                            return stop(
                                 results,
-                                &resource,
                                 Stop::Failed(format!(
                                     "Temps could not tell what tunnel {name} publishes now, so \
                                      it left the tunnel and everything this run did before it: \
@@ -3589,9 +3230,8 @@ pub async fn undo(
                         entry.at = now;
                     }
                     Err(error) => {
-                        return stop_at(
+                        return stop(
                             results,
-                            &resource,
                             Stop::Failed(format!(
                                 "Temps could not start removing tunnel {name}, so it left it and \
                                  everything this run did before it: {error} Undo again to retry."
@@ -3600,9 +3240,8 @@ pub async fn undo(
                     }
                 }
                 if let Err(error) = sink.save_journal(journal).await {
-                    return stop_at(
+                    return stop(
                         results,
-                        &resource,
                         Stop::Failed(format!(
                             "Tunnel {name} is marked for removal, but Temps could not record \
                              that: {error} It finishes removing the tunnel in the background; \
@@ -3614,10 +3253,6 @@ pub async fn undo(
             _ => {}
         }
         let entry = &mut journal[index];
-        // Set when undo leaves the resource in place on purpose.
-        let mut kept: Option<String> = None;
-        // Set when it was gone already.
-        let mut gone = false;
         let outcome = match (&provider, &resource) {
             (Some(provider), resource) => provider.remove(resource).await,
             (None, resource) => match resource {
@@ -3633,28 +3268,7 @@ pub async fn undo(
                 RunResource::Connector { id, .. } => {
                     ops.delete_tunnel(*id, entry.tunnel_id.as_deref()).await
                 }
-                RunResource::CustomDomain { domain, .. } if kept_addresses.contains_key(domain) => {
-                    kept = kept_addresses.get(domain).cloned();
-                    Ok(())
-                }
-                RunResource::CustomDomain { id, domain } => {
-                    match ops.detach_domain(*id, domain).await {
-                        Ok(DomainDetach::Detached) => Ok(()),
-                        Ok(DomainDetach::Gone) => {
-                            gone = true;
-                            Ok(())
-                        }
-                        Ok(DomainDetach::Moved) => {
-                            kept = Some(ADDRESS_MOVED.to_string());
-                            Ok(())
-                        }
-                        Ok(DomainDetach::Renamed) => {
-                            kept = Some(ADDRESS_RENAMED.to_string());
-                            Ok(())
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
+                RunResource::CustomDomain { id, .. } => ops.detach_domain(*id).await,
                 RunResource::HostnameChoice {
                     hostname, previous, ..
                 } => ops.restore_hostname_choice(hostname, *previous).await,
@@ -3684,52 +3298,12 @@ pub async fn undo(
                     .map(|_| ())
                     .map_err(|e| e.message),
                 RunResource::AddressAudience {
-                    hostname,
-                    before,
-                    after,
-                } => match restored_binding(ops, hostname, before, after).await {
-                    Ok(Binding::AsBefore) => ops.set_address_audience(hostname, before).await,
-                    // Who it admits goes back; the worker it is bound to
-                    // stays the one that still serves it.
-                    Ok(Binding::Current(why)) => {
-                        let target = AddressAudience {
-                            private_node_id: after.private_node_id,
-                            private_listener: after.private_listener.clone(),
-                            private_via: after.private_via.clone(),
-                            private_service: after.private_service.clone(),
-                            ..before.clone()
-                        };
-                        let written = ops.set_address_audience(hostname, &target).await;
-                        if written.is_ok() {
-                            kept = Some(why);
-                        }
-                        written
-                    }
-                    Ok(Binding::Nowhere(why)) | Err(why) => {
-                        return stop_at(
-                            results,
-                            resource,
-                            Stop::Failed(format!(
-                                "Temps left who {hostname} is for and the worker it is bound to \
-                                 as they are, and everything this run did before it: {why} \
-                                 Undo again once a worker serves it."
-                            )),
-                        )
-                    }
-                },
+                    hostname, before, ..
+                } => ops.set_address_audience(hostname, before).await,
                 RunResource::HttpPolicy {
                     hostname, before, ..
                 } => ops.set_http_policy(hostname, *before).await,
-                RunResource::Certificate { domain, domain_id } => {
-                    match ops.delete_certificate(domain, *domain_id).await {
-                        Ok(CertificateUndo::Removed) => Ok(()),
-                        Ok(CertificateUndo::Kept(why)) => {
-                            kept = Some(why);
-                            Ok(())
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
+                RunResource::Certificate { domain } => ops.delete_certificate(domain).await,
                 // Only a provider removes its own resources.
                 RunResource::TailscaleServe { .. }
                 | RunResource::TailscaleService { .. }
@@ -3752,7 +3326,7 @@ pub async fn undo(
                 hostname,
                 previous: PreviousChoice::Off,
                 ..
-            } => format!("Took {hostname} off tunnels again"),
+            } => format!("Kept {hostname} off tunnels again"),
             RunResource::HostnameChoice {
                 hostname,
                 previous: PreviousChoice::Tunnel { .. },
@@ -3769,10 +3343,7 @@ pub async fn undo(
             } => format!("Put {hostname} back to {}", policy_text(*before)),
             other => format!("Removed {}", other.describe()),
         };
-        if kept.is_some() {
-            entry.state = JournalState::Kept;
-            entry.at = now;
-        } else if outcome.is_ok() {
+        if outcome.is_ok() {
             entry.state = JournalState::Absent;
             entry.at = now;
         } else {
@@ -3787,63 +3358,12 @@ pub async fn undo(
             )),
             _ => None,
         };
-        // The choices that go with an address are settled with it.
-        let waiting = match &resource {
-            RunResource::CustomDomain { domain, .. } => {
-                let settled = match (&kept, &outcome) {
-                    (Some(why), _) => AddressSettled::Kept(why.clone()),
-                    (None, Ok(())) => AddressSettled::Removed,
-                    (None, Err(error)) => AddressSettled::Failed(error.clone()),
-                };
-                detached.insert(domain.clone(), settled.clone());
-                with_address
-                    .remove(domain)
-                    .map(|waiting| (domain.clone(), settled, waiting))
-            }
-            _ => None,
-        };
-        results.push(match (kept, &resource) {
-            (Some(why), RunResource::Certificate { domain, .. }) => UndoResult::kept(
-                resource.clone(),
-                format!("Kept the certificate record for {domain}"),
-                why,
-            ),
-            (
-                Some(why),
-                RunResource::AddressAudience {
-                    hostname, before, ..
-                },
-            ) => UndoResult::kept(
-                resource.clone(),
-                format!(
-                    "Kept {hostname} on the worker that serves it, and made it {} again",
-                    before.describe()
-                ),
-                why,
-            ),
-            (Some(why), _) => UndoResult::kept(
-                resource.clone(),
-                format!("Kept {}", resource.describe()),
-                why,
-            ),
-            (None, _) if gone => UndoResult::done(
-                resource.clone(),
-                format!("{} was removed already", resource.describe()),
-            ),
-            (None, _) => UndoResult::of(resource.clone(), label, outcome.clone()),
+        results.push(UndoResult {
+            resource,
+            label,
+            ok: outcome.is_ok(),
+            error: outcome.err(),
         });
-        if let Some((domain, settled, waiting)) = waiting {
-            for (at, resource, label) in waiting {
-                results.push(with_detached_address(
-                    &mut journal[at],
-                    resource,
-                    label,
-                    &domain,
-                    &settled,
-                    now,
-                ));
-            }
-        }
         if let Some(why) = failed_tunnel {
             // Its DNS provider, older, is what removing it needs.
             return stop(results, Stop::Failed(why));
@@ -3855,56 +3375,16 @@ pub async fn undo(
     }
 }
 
-/// A choice that goes with an address this run attached, settled as the
-/// address was: removed with it, kept with it (for the same reason), or not
-/// undone, still to retry, when the address could not be detached.
-fn with_detached_address(
-    entry: &mut JournalEntry,
-    resource: RunResource,
-    label: String,
-    hostname: &str,
-    settled: &AddressSettled,
-    now: temps_core::DBDateTime,
-) -> UndoResult {
-    match settled {
-        AddressSettled::Removed => {
-            entry.state = JournalState::Absent;
-            entry.at = now;
-            UndoResult::done(resource, label)
-        }
-        AddressSettled::Kept(why) => {
-            entry.state = JournalState::Kept;
-            entry.at = now;
-            UndoResult::kept(
-                resource.clone(),
-                format!("Kept {} with {hostname}", resource.describe()),
-                why.clone(),
-            )
-        }
-        AddressSettled::Failed(error) => UndoResult::failed(
-            resource,
-            label,
-            format!("{hostname} could not be detached, so this stays with it: {error}"),
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::providers::tailscale;
     use crate::providers::tailscale::run::{still_ours, TailscaleOps};
-    use crate::reachability::model::{label_says_kept, AddressSource, Audience};
+    use crate::reachability::model::{AddressSource, Audience};
     use crate::reachability::token_check::{
         PermissionCheck, PermissionState, TokenCheckResult, TokenPermission,
     };
     use temps_entities::tailnet_serve_entries::{REPORT_APPLIED, REPORT_CONFLICT};
-
-    /// The id the fake gives the certificate record a run creates.
-    const FAKE_CERTIFICATE_ROW: i32 = 70;
-
-    /// Why the fake's undo keeps a certificate record without an id.
-    const LEGACY_CERTIFICATE_KEPT: &str = "it was recorded before Temps kept record ids";
 
     /// [`super::decide`] with the providers every test run has.
     fn decide(
@@ -4002,8 +3482,6 @@ mod tests {
         service_hosts: Mutex<Vec<ServiceHost>>,
         /// The Serve entries naming it.
         service_entries: Mutex<Vec<ServiceEntryHost>>,
-        /// The workers whose active Serve entry serves the address.
-        serving: Mutex<Vec<String>>,
         /// What `service_creation` answers.
         creation: Option<(ServiceDefinition, temps_core::DBDateTime)>,
         /// What a confirmed delete finds; `None` deletes.
@@ -4019,12 +3497,6 @@ mod tests {
         edge_refusals: Vec<(EdgeRulePurpose, EdgeRuleError)>,
         /// The address's recorded HTTPS-only choice (ADR 070 D1).
         http_policy: Mutex<Option<HttpPolicy>>,
-        /// Why releasing the saved OAuth client keeps it; `None` removes it.
-        credential_kept: Option<String>,
-        /// Workers with no active Serve entry for the address.
-        not_serving: Vec<i32>,
-        /// What detaching an address finds; `None` detaches it.
-        detach: Option<DomainDetach>,
     }
 
     impl Fake {
@@ -4149,12 +3621,12 @@ mod tests {
             }
             Ok(50)
         }
-        async fn detach_domain(&self, id: i32, _hostname: &str) -> Result<DomainDetach, String> {
+        async fn detach_domain(&self, id: i32) -> Result<(), String> {
             self.log(format!("detach_domain {id}"));
             if self.fail.contains(&"detach_domain") {
                 return Err("database is down".into());
             }
-            Ok(self.detach.unwrap_or(DomainDetach::Detached))
+            Ok(())
         }
         async fn hostname_choice(&self, _host: &str) -> Result<Option<Option<i32>>, String> {
             self.log("hostname_choice");
@@ -4259,10 +3731,9 @@ mod tests {
             self.log(format!("certificate_state {listener:?}"));
             Ok(self.certificate)
         }
-        async fn start_certificate(&self, _host: &str, challenge: &str) -> Result<i32, String> {
+        async fn start_certificate(&self, _host: &str, challenge: &str) -> Result<(), String> {
             self.log(format!("challenge {challenge}"));
             self.result("start_certificate")
-                .map(|()| FAKE_CERTIFICATE_ROW)
         }
         async fn finish_certificate(
             &self,
@@ -4273,17 +3744,9 @@ mod tests {
             self.log(format!("issue over {challenge}"));
             self.result("finish_certificate")
         }
-        async fn delete_certificate(
-            &self,
-            host: &str,
-            domain_id: Option<i32>,
-        ) -> Result<CertificateUndo, String> {
-            self.log(format!("delete_certificate {host} {domain_id:?}"));
-            // As the live undo: without the row's id, it is kept.
-            Ok(match domain_id {
-                Some(_) => CertificateUndo::Removed,
-                None => CertificateUndo::Kept(LEGACY_CERTIFICATE_KEPT.into()),
-            })
+        async fn delete_certificate(&self, host: &str) -> Result<(), String> {
+            self.log(format!("delete_certificate {host}"));
+            Ok(())
         }
         async fn resolve(&self, _host: &str) -> Vec<IpAddr> {
             self.log("resolve");
@@ -4418,7 +3881,6 @@ mod tests {
             _run_id: i32,
             _node_id: i32,
             address_id: &str,
-            _changed_at: temps_core::DBDateTime,
         ) -> Result<ServeRelease, String> {
             self.log(format!("release_serve_entry {address_id}"));
             *self.serve_ref.lock().expect("lock") = None;
@@ -4447,7 +3909,7 @@ mod tests {
         }
         async fn release_tailscale_credential(&self, id: i32) -> Result<Option<String>, String> {
             self.log(format!("release_tailscale_credential {id}"));
-            Ok(self.credential_kept.clone())
+            Ok(None)
         }
         async fn read_service(&self, name: &str) -> Result<Option<ServiceDefinition>, String> {
             self.log(format!("read_service {name}"));
@@ -4481,27 +3943,7 @@ mod tests {
         }
         async fn service_entries(&self, name: &str) -> Result<Vec<ServiceEntryHost>, String> {
             self.log(format!("service_entries {name}"));
-            if self.fail.contains(&"service_entries") {
-                return Err("database is down".into());
-            }
             Ok(self.service_entries.lock().expect("lock").clone())
-        }
-        async fn node_serves(&self, node_id: i32, hostname: &str) -> Result<bool, String> {
-            self.log(format!("node_serves {node_id} {hostname}"));
-            if self.fail.contains(&"node_serves") {
-                return Err("node_serves broke".into());
-            }
-            Ok(!self.not_serving.contains(&node_id))
-        }
-        async fn nodes_serving(
-            &self,
-            _run_id: i32,
-            hostname: &str,
-            _changed_at: temps_core::DBDateTime,
-            _address_ids: &[String],
-        ) -> Result<Vec<String>, String> {
-            self.log(format!("nodes_serving {hostname}"));
-            Ok(self.serving.lock().expect("lock").clone())
         }
         async fn service_creation(
             &self,
@@ -4783,64 +4225,6 @@ mod tests {
             record.state,
             plain.calls()
         );
-    }
-
-    /// A private run attaches its address private in the insert itself: a
-    /// run that stops right after inserting it (before its journal records
-    /// the row) never leaves a public route behind. A tailnet run attaches
-    /// it with nobody on its list, then writes who it admits.
-    #[tokio::test]
-    async fn a_private_run_attaches_its_address_already_private() {
-        let ops = Fake {
-            reachable: true,
-            ..Default::default()
-        };
-        let input = private_input(16);
-        let record = execute(&input, &ops, &Saved::default(), timing()).await;
-        assert_eq!(record.state, RunState::Succeeded, "{:?}", record.error);
-        let calls = ops.calls();
-        let (planned, _) = input.audience.clone().expect("audience");
-        let attach = calls
-            .iter()
-            .position(|c| c.starts_with("attach_domain"))
-            .expect("attached");
-        assert_eq!(
-            calls[attach],
-            format!("attach_domain as {}", planned.describe()),
-            "{calls:?}"
-        );
-        assert!(
-            !calls.iter().any(|c| c.starts_with("set_address_audience")),
-            "{calls:?}"
-        );
-
-        let mut tailnet = private_input(17);
-        let principal =
-            temps_core::tailnet::TailnetPrincipal::parse("ana@example.com").expect("principal");
-        if let Some((after, _)) = tailnet.audience.as_mut() {
-            after.audience = Audience::TailnetUsers;
-            after.principals = vec![principal.clone()];
-        }
-        let ops = Fake {
-            reachable: true,
-            ..Default::default()
-        };
-        let record = execute(&tailnet, &ops, &Saved::default(), timing()).await;
-        assert_eq!(record.state, RunState::Succeeded, "{:?}", record.error);
-        let calls = ops.calls();
-        let attach = calls
-            .iter()
-            .find(|c| c.starts_with("attach_domain"))
-            .expect("attached");
-        let mut admitting_nobody = tailnet.audience.clone().expect("audience").0;
-        admitting_nobody.principals.clear();
-        assert_eq!(
-            *attach,
-            format!("attach_domain as {}", admitting_nobody.describe()),
-            "{calls:?}"
-        );
-        let audience = ops.audience.lock().expect("lock").clone().expect("set");
-        assert_eq!(audience.principals, vec![principal]);
     }
 
     /// ADR 065 D9: the app is created and journaled before the address is
@@ -5548,168 +4932,6 @@ mod tests {
         );
     }
 
-    /// A private run interrupted while attaching its address, before it
-    /// recorded the row: recovery found nothing it can show it made. The
-    /// resume finds a row under the name and stops there instead of taking
-    /// it as the address as it was before the run (public), which a rollback
-    /// would then put back, opening the private address to everyone.
-    #[tokio::test]
-    async fn a_resumed_private_run_never_adopts_an_address_its_interrupted_attach_may_have_made() {
-        let input = private_input(15);
-        let intent = Intent::CustomDomain {
-            domain: input.address.clone(),
-            environment_id: input.environment_id,
-        };
-        let mut interrupted = RunRecord::new(&input.steps);
-        interrupted.journal = vec![JournalEntry {
-            state: JournalState::Absent,
-            ..JournalEntry::pending(intent.key(input.run_id), intent, chrono::Utc::now())
-        }];
-        interrupted.state = RunState::Interrupted;
-        let ops = Fake {
-            reachable: true,
-            existing_domain: Some((50, input.environment_id)),
-            ..Default::default()
-        };
-        let resumed = resume(&input, interrupted, &ops, &Saved::default(), timing()).await;
-
-        assert_eq!(resumed.state, RunState::Failed, "{:?}", resumed.error);
-        assert!(
-            resumed
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains("cannot tell whether it is the address this run made")),
-            "{:?}",
-            resumed.error
-        );
-        let calls = ops.calls();
-        assert!(
-            !calls.iter().any(|c| c.starts_with("set_address_audience")
-                || c.starts_with("attach_domain")
-                || c.starts_with("write_dns_record")),
-            "{calls:?}"
-        );
-        assert!(
-            !resumed
-                .journal
-                .iter()
-                .any(|e| matches!(e.intent, Intent::AddressAudience { .. })),
-            "no audience is recorded with a made-up earlier state: {:?}",
-            resumed.journal
-        );
-    }
-
-    /// A move between workers: `homelab.example.com` was bound to worker 1
-    /// and this run bound it to worker 2, after writing a DNS record.
-    fn moved_between_workers() -> Vec<JournalEntry> {
-        let on = |node: i32| AddressAudience {
-            audience: Audience::Private,
-            private_node_id: Some(node),
-            private_via: Some("tailscale_serve".into()),
-            ..AddressAudience::default()
-        };
-        vec![
-            created_record("203.0.113.5"),
-            done(
-                Intent::AddressAudience {
-                    hostname: "myapp.example.com".into(),
-                    before: on(1),
-                    after: on(2),
-                },
-                RunResource::AddressAudience {
-                    hostname: "myapp.example.com".into(),
-                    before: on(1),
-                    after: on(2),
-                },
-            ),
-        ]
-    }
-
-    /// Undo never binds an address to a worker without asking: when no
-    /// worker serves it now, or Temps cannot tell, it stops there. Nothing
-    /// is written, the entry stays to retry, and nothing older is undone.
-    #[tokio::test]
-    async fn undo_stops_without_writing_when_no_worker_is_known_to_serve_the_address() {
-        let nowhere = Fake {
-            not_serving: vec![1, 2],
-            ..Default::default()
-        };
-        let unknown = Fake {
-            fail: vec!["node_serves"],
-            ..Default::default()
-        };
-        for (ops, why) in [
-            (nowhere, "no worker serves myapp.example.com now"),
-            (unknown, "node_serves broke"),
-        ] {
-            let journal = moved_between_workers();
-            let RunResource::AddressAudience { after, .. } =
-                journal[1].resource.clone().expect("resource")
-            else {
-                panic!("an audience");
-            };
-            *ops.audience.lock().expect("lock") = Some(after.clone());
-            // Still this run's: undo would remove it if it got there.
-            *ops.dns.lock().expect("lock") = Some(record("203.0.113.5", Some(9), "written"));
-            let mut journal = journal;
-            let outcome = undo(&mut journal, &ops, 9, &Journaled::default()).await;
-
-            let Some(Stop::Failed(error)) = &outcome.stopped else {
-                panic!("expected a failed stop, got {:?}", outcome.stopped);
-            };
-            assert!(error.contains(why), "{error}");
-            assert!(
-                outcome
-                    .results
-                    .iter()
-                    .any(|r| !r.ok && matches!(r.resource, RunResource::AddressAudience { .. })),
-                "{:?}",
-                outcome.results
-            );
-            let calls = ops.calls();
-            assert!(
-                !calls
-                    .iter()
-                    .any(|c| c.starts_with("set_address_audience")
-                        || c.starts_with("remove_dns_record")),
-                "{calls:?}"
-            );
-            assert_eq!(ops.audience.lock().expect("lock").as_ref(), Some(&after));
-            assert_eq!(journal[1].state, JournalState::Done);
-            assert_eq!(journal[0].state, JournalState::Done);
-        }
-    }
-
-    /// An undo whose read of the record failed reports it; the retry finds
-    /// the record already gone, which settles it without a result of its
-    /// own. The run is undone, and the earlier failure no longer stands.
-    #[tokio::test]
-    async fn a_retry_that_finds_a_failed_record_gone_leaves_no_failure_standing() {
-        use super::super::service::{forget_settled_failures, merge_undo_results, settle_undo};
-        let mut journal = vec![created_record("203.0.113.5")];
-        let broken = Fake {
-            fail: vec!["read_dns_record"],
-            ..Default::default()
-        };
-        let first = undo(&mut journal, &broken, 9, &Journaled::default()).await;
-        let settled = settle_undo(RunState::Failed, &first);
-        assert!(!settled.undone, "{first:?}");
-        let mut all = Vec::new();
-        merge_undo_results(&mut all, first.results.iter().cloned());
-        forget_settled_failures(&mut all, &journal, settled.undone);
-        assert!(all.iter().any(|r| !r.ok), "{all:?}");
-
-        // Removed meanwhile: the retry finds nothing there.
-        let retry = undo(&mut journal, &Fake::default(), 9, &Journaled::default()).await;
-        assert!(retry.results.is_empty(), "{retry:?}");
-        assert_eq!(journal[0].state, JournalState::Absent);
-        let settled = settle_undo(RunState::Failed, &retry);
-        assert!(settled.undone);
-        merge_undo_results(&mut all, retry.results.iter().cloned());
-        forget_settled_failures(&mut all, &journal, settled.undone);
-        assert!(all.iter().all(|r| r.ok), "{all:?}");
-    }
-
     fn created_record(content: &str) -> JournalEntry {
         done(
             Intent::DnsRecord {
@@ -5840,146 +5062,6 @@ mod tests {
         }
     }
 
-    /// A certificate entry journaled before record ids were kept is kept
-    /// by undo, a settled outcome: the rest of the run is undone, the entry
-    /// says it was kept and why, it no longer counts as created, and a
-    /// second undo has nothing left to do.
-    #[tokio::test]
-    async fn undo_keeps_a_legacy_certificate_entry_and_finishes() {
-        let ops = Fake::default();
-        let certificate = Intent::Certificate {
-            domain: "myapp.example.com".into(),
-        };
-        let attached = Intent::CustomDomain {
-            domain: "myapp.example.com".into(),
-            environment_id: 7,
-        };
-        let mut journal = vec![
-            done(
-                attached,
-                RunResource::CustomDomain {
-                    id: 50,
-                    domain: "myapp.example.com".into(),
-                },
-            ),
-            done(
-                certificate,
-                RunResource::Certificate {
-                    domain: "myapp.example.com".into(),
-                    domain_id: None,
-                },
-            ),
-        ];
-
-        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
-        assert_eq!(outcome.stopped, None);
-        assert!(
-            outcome.results.iter().all(|r| r.ok),
-            "{:?}",
-            outcome.results
-        );
-        let kept: Vec<&UndoResult> = outcome
-            .results
-            .iter()
-            .filter(|r| r.kept.is_some())
-            .collect();
-        assert_eq!(kept.len(), 1, "{:?}", outcome.results);
-        assert_eq!(
-            kept[0].label,
-            "Kept the certificate record for myapp.example.com"
-        );
-        assert_eq!(kept[0].kept.as_deref(), Some(LEGACY_CERTIFICATE_KEPT));
-        assert_eq!(journal[0].state, JournalState::Absent);
-        assert_eq!(journal[1].state, JournalState::Kept);
-        assert!(created(&journal).is_empty(), "{:?}", created(&journal));
-        assert!(ops.calls().contains(&"detach_domain 50".to_string()));
-
-        let again = undo(&mut journal, &ops, 0, &Journaled::default()).await;
-        assert_eq!(again, UndoOutcome::default());
-        let deletes = ops
-            .calls()
-            .iter()
-            .filter(|c| c.starts_with("delete_certificate"))
-            .count();
-        assert_eq!(deletes, 1, "{:?}", ops.calls());
-    }
-
-    /// A create refused because another request stored the same name in
-    /// the meantime made nothing: the run must not adopt that request's row
-    /// as its own, so its auto-undo never deletes it.
-    #[tokio::test]
-    async fn a_refused_certificate_create_never_adopts_a_competing_row() {
-        let ops = Fake {
-            reachable: true,
-            fail: vec!["start_certificate"],
-            ..Default::default()
-        };
-        let address = "myapp.example.com";
-        // What a lookup by name would find: the row another operator's
-        // request created after the run recorded its intent.
-        ops.exists(
-            &Intent::Certificate {
-                domain: address.into(),
-            },
-            RunResource::Certificate {
-                domain: address.into(),
-                domain_id: Some(91),
-            },
-        );
-        let input = RunInput {
-            option: PlanOptionKind::DirectManualDns,
-            steps: steps(&[StepKind::IssueCertificate]),
-            new_tunnel: None,
-            token: None,
-            direct: Some(("edge-1".into(), "203.0.113.5".parse().expect("ip"))),
-            direct_on_worker: Some(true),
-            acme_email: Some("ops@example.com".into()),
-            ..token_input()
-        };
-        let record = execute(&input, &ops, &Saved::default(), timing()).await;
-        assert_eq!(record.state, RunState::Failed, "{:?}", record.error);
-        assert!(
-            !record
-                .created()
-                .iter()
-                .any(|r| matches!(r, RunResource::Certificate { .. })),
-            "{:?}",
-            record.created()
-        );
-        assert!(
-            !ops.calls()
-                .iter()
-                .any(|c| c.starts_with("delete_certificate")),
-            "the failed run's undo deleted another request's row: {:?}",
-            ops.calls()
-        );
-    }
-
-    /// A run interrupted after recording its intent to create a
-    /// certificate record, but before recording the row's id, cannot show
-    /// which row it made: recovery records nothing made, whatever row a
-    /// lookup by name would find.
-    #[tokio::test]
-    async fn a_pending_certificate_resolves_to_nothing_made() {
-        let ops = Fake::default();
-        let intent = Intent::Certificate {
-            domain: "myapp.example.com".into(),
-        };
-        ops.exists(
-            &intent,
-            RunResource::Certificate {
-                domain: "myapp.example.com".into(),
-                domain_id: Some(91),
-            },
-        );
-        let now = chrono::Utc::now();
-        let mut entry = JournalEntry::pending(intent.key(7), intent, now);
-        let resolution = resolve_pending(&mut entry, &ops, 7, now).await;
-        assert_eq!(resolution, Resolution::Absent);
-        assert_eq!(entry.state, JournalState::Absent);
-        assert_eq!(entry.resource, None);
-    }
-
     /// An address whose own certificate record covers nothing (expired, or
     /// never issued) has it renewed in place: the run does not create it,
     /// journal it, or delete it on undo, whether issuing succeeds or fails.
@@ -6097,12 +5179,15 @@ mod tests {
             calls.contains(&"issue over dns-01".to_string()),
             "{calls:?}"
         );
-        // The address is attached private: the audience is set with the
-        // row, before DNS leads anyone there.
+        assert!(
+            calls.contains(&"set_address_audience private to 100.64.0.0/10".to_string()),
+            "{calls:?}"
+        );
+        // The audience is set before DNS leads anyone there.
         let audience_at = calls
             .iter()
-            .position(|c| c == "attach_domain as private to 100.64.0.0/10")
-            .expect("attached private");
+            .position(|c| c.starts_with("set_address_audience"))
+            .expect("audience set");
         let dns_at = calls
             .iter()
             .position(|c| c.starts_with("write_dns_record"))
@@ -6626,8 +5711,7 @@ mod tests {
                     content: Some("203.0.113.5".into()),
                 },
                 RunResource::Certificate {
-                    domain: "myapp.example.com".into(),
-                    domain_id: Some(FAKE_CERTIFICATE_ROW),
+                    domain: "myapp.example.com".into()
                 },
             ]
         );
@@ -8655,581 +7739,5 @@ mod tests {
         assert!(ops
             .calls()
             .contains(&"dns_record_proxied Some(true)".to_string()));
-    }
-
-    /// What a source file says once comments and the contents of string
-    /// literals are blanked (same length, so offsets carry over), and each
-    /// string literal's offset and text.
-    fn code_and_strings(source: &str) -> (String, Vec<(usize, String)>) {
-        let bytes = source.as_bytes();
-        let mut code = bytes.to_vec();
-        let mut strings = Vec::new();
-        let mut i = 0;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                    while i < bytes.len() && bytes[i] != b'\n' {
-                        code[i] = b' ';
-                        i += 1;
-                    }
-                }
-                b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                        code[i] = b' ';
-                        i += 1;
-                    }
-                    code[i..(i + 2).min(bytes.len())].fill(b' ');
-                    i += 2;
-                }
-                b'"' => {
-                    let start = i;
-                    i += 1;
-                    while i < bytes.len() && bytes[i] != b'"' {
-                        if bytes[i] == b'\\' {
-                            code[i] = b' ';
-                            i += 1;
-                        }
-                        code[i] = b' ';
-                        i += 1;
-                    }
-                    strings.push((start, source[start + 1..i].to_string()));
-                    i += 1;
-                }
-                // A char literal; otherwise a lifetime.
-                b'\'' if bytes.get(i + 1) == Some(&b'\\') => {
-                    let mut end = i + 2;
-                    while end < bytes.len() && bytes[end] != b'\'' {
-                        end += 1;
-                    }
-                    code[i..=end.min(bytes.len() - 1)].fill(b' ');
-                    i = end + 1;
-                }
-                b'\'' if bytes.get(i + 2) == Some(&b'\'') => {
-                    code[i..i + 3].fill(b' ');
-                    i += 3;
-                }
-                _ => i += 1,
-            }
-        }
-        (
-            String::from_utf8(code).expect("blanking keeps UTF-8"),
-            strings,
-        )
-    }
-
-    /// The byte spans of the argument lists of every call to `callee`.
-    fn call_spans(code: &str, callee: &str) -> Vec<(usize, usize)> {
-        let bytes = code.as_bytes();
-        code.match_indices(callee)
-            .map(|(at, _)| {
-                let open = at + callee.len() - 1;
-                let mut depth = 0usize;
-                let mut end = open;
-                for (offset, byte) in bytes[open..].iter().enumerate() {
-                    match byte {
-                        b'(' => depth += 1,
-                        b')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                end = open + offset;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                (open, end)
-            })
-            .collect()
-    }
-
-    /// Labels in `source` that say a resource was left in place but are not
-    /// built with [`UndoResult::kept`] (or the provider's `UndoCheck::Left`,
-    /// which undo turns into one): each would show the resource as removed.
-    fn kept_labels_without_a_reason(source: &str) -> Vec<String> {
-        let (code, strings) = code_and_strings(source);
-        let spans: Vec<(usize, usize)> = ["UndoResult::kept(", "UndoCheck::Left("]
-            .iter()
-            .flat_map(|callee| call_spans(&code, callee))
-            .collect();
-        strings
-            .into_iter()
-            .filter(|(_, text)| crate::reachability::model::label_says_kept(text))
-            .filter(|(at, _)| !spans.iter().any(|(open, end)| open < at && at < end))
-            .map(|(_, text)| text)
-            .collect()
-    }
-
-    /// Every undo branch that leaves a resource in place on purpose says
-    /// why in `kept`: a label alone ("Kept …", "Left …") is never enough,
-    /// since the run, the console and the audit count a result without
-    /// `kept` as removed. Scans the engine's undo and every provider's.
-    #[test]
-    fn every_undo_result_that_keeps_something_says_why() {
-        // The scan itself catches a label-only keep.
-        assert_eq!(
-            kept_labels_without_a_reason(
-                r#"results.push(UndoResult::done(resource.clone(), format!("Kept {x}: {why}")));
-                   results.push(UndoResult::kept(resource, format!("Left {x}"), why));"#
-            ),
-            vec!["Kept {x}: {why}".to_string()]
-        );
-        let engine = include_str!("run.rs");
-        let engine = &engine[engine
-            .find("pub async fn undo(")
-            .expect("the engine's undo")
-            ..engine.find("\n#[cfg(test)]").expect("its tests")];
-        for (file, source) in [
-            ("reachability/run.rs", engine),
-            (
-                "providers/tailscale/run.rs",
-                include_str!("../providers/tailscale/run.rs"),
-            ),
-            (
-                "providers/cloudflare/run.rs",
-                include_str!("../providers/cloudflare/run.rs"),
-            ),
-        ] {
-            assert!(
-                source.contains("UndoResult::kept(") || source.contains("UndoCheck::Left("),
-                "{file}: nothing to scan"
-            );
-            assert_eq!(
-                kept_labels_without_a_reason(source),
-                Vec::<String>::new(),
-                "{file}: an undo result says it kept something without saying why; build it \
-                 with UndoResult::kept"
-            );
-        }
-    }
-
-    /// A Serve entry another setup still uses and an OAuth client a
-    /// Service setup still needs are kept on purpose: settled, with why.
-    #[tokio::test]
-    async fn undo_says_why_it_kept_a_serve_entry_or_oauth_client_still_in_use() {
-        let why = "homelab still serves it for another setup (set up on 3 October)";
-        let ops = Fake {
-            reachable: true,
-            serve_status: Mutex::new(Some(applied())),
-            serve_release: Some(ServeRelease::Kept(why.into())),
-            ..Default::default()
-        };
-        let record = execute(&serve_input(), &ops, &Saved::default(), timing()).await;
-        let mut journal = record.journal.clone();
-        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
-        assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
-        let serve = outcome
-            .results
-            .iter()
-            .find(|r| matches!(r.resource, RunResource::TailscaleServe { .. }))
-            .expect("the Serve entry's result");
-        assert!(serve.ok, "{serve:?}");
-        assert_eq!(serve.kept.as_deref(), Some(why), "{serve:?}");
-
-        let needed = "the Service setup for svc:myapp still uses it";
-        let ops = Fake {
-            credential_kept: Some(needed.into()),
-            ..Default::default()
-        };
-        let client = RunResource::TailscaleCredential {
-            id: 12,
-            name: "Tailscale example.ts.net".into(),
-        };
-        let mut journal = vec![done(
-            Intent::TailscaleCredential {
-                name: "Tailscale example.ts.net".into(),
-            },
-            client.clone(),
-        )];
-        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
-        assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
-        assert_eq!(outcome.results.len(), 1, "{:?}", outcome.results);
-        assert_eq!(outcome.results[0].resource, client);
-        assert!(outcome.results[0].ok);
-        assert_eq!(outcome.results[0].kept.as_deref(), Some(needed));
-    }
-
-    fn http_policy_entry(hostname: &str) -> JournalEntry {
-        done(
-            Intent::HttpPolicy {
-                hostname: hostname.into(),
-                before: Some(HttpPolicy::AllowAll),
-                after: HttpPolicy::HttpsOnly,
-            },
-            RunResource::HttpPolicy {
-                hostname: hostname.into(),
-                before: Some(HttpPolicy::AllowAll),
-                after: HttpPolicy::HttpsOnly,
-            },
-        )
-    }
-
-    /// ADR 070 D2: a choice made again after the run stays, and the result
-    /// says why, so it is never counted as put back.
-    #[tokio::test]
-    async fn undo_says_why_it_left_a_choice_made_again_after_the_run() {
-        let ops = Fake {
-            http_policy: Mutex::new(Some(HttpPolicy::AllowHttp)),
-            ..Default::default()
-        };
-        let mut journal = vec![http_policy_entry("myapp.example.com")];
-        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
-        assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
-        assert_eq!(outcome.results.len(), 1, "{:?}", outcome.results);
-        assert!(outcome.results[0].ok);
-        assert_eq!(
-            outcome.results[0].kept.as_deref(),
-            Some("it was chosen again after this run")
-        );
-        assert_eq!(
-            *ops.http_policy.lock().expect("lock"),
-            Some(HttpPolicy::AllowHttp)
-        );
-    }
-
-    /// The HTTP choice and audience of an address the run attached go with
-    /// the address: reported as undone only once it is detached, and as not
-    /// undone, still to retry, when detaching it fails.
-    #[tokio::test]
-    async fn an_attached_address_choices_are_settled_only_with_its_detach() {
-        let journal = || {
-            vec![
-                done(
-                    Intent::CustomDomain {
-                        domain: "myapp.example.com".into(),
-                        environment_id: 7,
-                    },
-                    RunResource::CustomDomain {
-                        id: 50,
-                        domain: "myapp.example.com".into(),
-                    },
-                ),
-                http_policy_entry("myapp.example.com"),
-                done(
-                    Intent::AddressAudience {
-                        hostname: "myapp.example.com".into(),
-                        before: AddressAudience::public(),
-                        after: AddressAudience::signed_in(temps_core::gate::GateKind::Temps, None),
-                    },
-                    RunResource::AddressAudience {
-                        hostname: "myapp.example.com".into(),
-                        before: AddressAudience::public(),
-                        after: AddressAudience::signed_in(temps_core::gate::GateKind::Temps, None),
-                    },
-                ),
-            ]
-        };
-
-        let detached = Fake::default();
-        let mut entries = journal();
-        let outcome = undo(&mut entries, &detached, 0, &Journaled::default()).await;
-        assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
-        let order: Vec<&str> = outcome
-            .results
-            .iter()
-            .map(|r| match r.resource {
-                RunResource::CustomDomain { .. } => "address",
-                RunResource::HttpPolicy { .. } => "policy",
-                RunResource::AddressAudience { .. } => "audience",
-                _ => "other",
-            })
-            .collect();
-        assert_eq!(order[0], "address", "{:?}", outcome.results);
-        assert_eq!(order.len(), 3, "{:?}", outcome.results);
-        assert!(outcome
-            .results
-            .iter()
-            .all(|r| r.ok && r.kept.is_none() && !label_says_kept(&r.label)));
-        assert!(entries.iter().all(|e| e.state == JournalState::Absent));
-
-        let stuck = Fake {
-            fail: vec!["detach_domain"],
-            ..Default::default()
-        };
-        let mut entries = journal();
-        let outcome = undo(&mut entries, &stuck, 0, &Journaled::default()).await;
-        assert_eq!(outcome.results.len(), 3, "{:?}", outcome.results);
-        assert!(
-            outcome.results.iter().all(|r| !r.ok),
-            "{:?}",
-            outcome.results
-        );
-        assert!(
-            entries.iter().all(|e| e.state == JournalState::Done),
-            "{entries:?}"
-        );
-        assert!(outcome.results[1]
-            .error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("database is down"));
-    }
-
-    /// Undo that stops on a failure names the resource it stopped at among
-    /// its results, with why, so the audit's `failed` list carries it.
-    #[tokio::test]
-    async fn undo_names_the_resource_it_stopped_at_when_it_fails() {
-        let ops = Fake {
-            fail: vec!["read_dns_record"],
-            ..Default::default()
-        };
-        let mut journal = vec![created_record("203.0.113.5")];
-        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
-        let Some(Stop::Failed(why)) = &outcome.stopped else {
-            panic!("expected a failed stop, got {:?}", outcome.stopped);
-        };
-        assert_eq!(outcome.results.len(), 1, "{:?}", outcome.results);
-        let failed = &outcome.results[0];
-        assert!(matches!(failed.resource, RunResource::DnsRecord { .. }));
-        assert!(!failed.ok);
-        assert_eq!(failed.error.as_deref(), Some(why.as_str()));
-        assert_eq!(journal[0].state, JournalState::Done);
-    }
-
-    /// An address the run attached, with the HTTP choice and audience it set
-    /// on it.
-    fn attached_with_choices() -> Vec<JournalEntry> {
-        vec![
-            done(
-                Intent::CustomDomain {
-                    domain: "myapp.example.com".into(),
-                    environment_id: 7,
-                },
-                RunResource::CustomDomain {
-                    id: 50,
-                    domain: "myapp.example.com".into(),
-                },
-            ),
-            http_policy_entry("myapp.example.com"),
-            done(
-                Intent::AddressAudience {
-                    hostname: "myapp.example.com".into(),
-                    before: AddressAudience::public(),
-                    after: AddressAudience::signed_in(temps_core::gate::GateKind::Temps, None),
-                },
-                RunResource::AddressAudience {
-                    hostname: "myapp.example.com".into(),
-                    before: AddressAudience::public(),
-                    after: AddressAudience::signed_in(temps_core::gate::GateKind::Temps, None),
-                },
-            ),
-        ]
-    }
-
-    /// An address moved to another project since the run attached it is
-    /// no longer the run's: kept, with why, and so are the choices on it;
-    /// none of them is reported removed.
-    #[tokio::test]
-    async fn undo_keeps_an_address_that_moved_away_with_its_choices() {
-        let ops = Fake {
-            detach: Some(DomainDetach::Moved),
-            ..Default::default()
-        };
-        let mut journal = attached_with_choices();
-        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
-        assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
-        assert_eq!(outcome.results.len(), 3, "{:?}", outcome.results);
-        assert!(
-            outcome
-                .results
-                .iter()
-                .all(|r| r.ok && r.kept.as_deref() == Some(ADDRESS_MOVED)),
-            "{:?}",
-            outcome.results
-        );
-        assert!(journal.iter().all(|e| e.state == JournalState::Kept));
-    }
-
-    /// An address already gone is settled as removed, with its choices, and
-    /// the undo finishes.
-    #[tokio::test]
-    async fn undo_settles_an_address_already_gone_with_its_choices() {
-        let ops = Fake {
-            detach: Some(DomainDetach::Gone),
-            ..Default::default()
-        };
-        let mut journal = attached_with_choices();
-        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
-        assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
-        assert_eq!(outcome.results.len(), 3, "{:?}", outcome.results);
-        assert!(outcome.results.iter().all(|r| r.ok && r.kept.is_none()));
-        assert!(outcome.results[0].label.contains("removed already"));
-        assert!(journal.iter().all(|e| e.state == JournalState::Absent));
-    }
-
-    /// ADR 065 D4: a Serve entry another setup still uses keeps the address
-    /// it serves, and who that address is for: neither is removed.
-    #[tokio::test]
-    async fn undo_keeps_the_address_a_shared_serve_entry_still_serves() {
-        let why = "homelab still serves it for another setup (set up on 3 October)";
-        let ops = Fake {
-            reachable: true,
-            serve_status: Mutex::new(Some(applied())),
-            serve_release: Some(ServeRelease::Kept(why.into())),
-            ..Default::default()
-        };
-        let record = execute(&serve_input(), &ops, &Saved::default(), timing()).await;
-        let mut journal = record.journal.clone();
-        let before = ops.calls().len();
-        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
-        assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
-        let undone = ops.calls()[before..].to_vec();
-        assert!(
-            !undone.iter().any(|c| c.starts_with("detach_domain")),
-            "{undone:?}"
-        );
-        assert!(
-            !undone.iter().any(|c| c.starts_with("set_address_audience")),
-            "{undone:?}"
-        );
-        // The address was attached already private, so who it is for goes
-        // (or stays) with it: kept, with why.
-        let result = outcome
-            .results
-            .iter()
-            .find(|r| matches!(r.resource, RunResource::CustomDomain { .. }))
-            .unwrap_or_else(|| panic!("no address result in {:?}", outcome.results));
-        assert_eq!(result.kept.as_deref(), Some(why), "{result:?}");
-        assert!(
-            outcome
-                .results
-                .iter()
-                .all(|r| r.kept.as_deref() == Some(why)),
-            "{:?}",
-            outcome.results
-        );
-    }
-
-    /// Another operator added the same address between the run's check and
-    /// its own create, which then failed: that row is theirs. The run never
-    /// adopts it by name, so rolling the failed run back never removes it.
-    #[tokio::test]
-    async fn an_address_someone_else_created_meanwhile_is_never_adopted_nor_removed() {
-        let input = RunInput {
-            steps: steps(&[StepKind::AttachDomain]),
-            ..token_input()
-        };
-        let intent = Intent::CustomDomain {
-            domain: input.address.clone(),
-            environment_id: input.environment_id,
-        };
-        let ops = Fake {
-            fail: vec!["attach_domain"],
-            ..Default::default()
-        };
-        // What a lookup by name would find now: the other operator's row.
-        ops.found.lock().expect("lock").push((
-            intent.key(0),
-            RunResource::CustomDomain {
-                id: 77,
-                domain: input.address.clone(),
-            },
-        ));
-        let record = execute(&input, &ops, &Saved::default(), timing()).await;
-        assert_eq!(record.state, RunState::Failed, "{:?}", record.error);
-        assert!(
-            !record
-                .created()
-                .iter()
-                .any(|r| matches!(r, RunResource::CustomDomain { .. })),
-            "{:?}",
-            record.journal
-        );
-        assert!(
-            !ops.calls().iter().any(|c| c.starts_with("detach_domain")),
-            "{:?}",
-            ops.calls()
-        );
-    }
-
-    /// ADR 065 D4: a Serve entry another setup still uses keeps who its
-    /// address is for, even on an address that was there before this run:
-    /// undo never makes the other setup's private address public.
-    #[tokio::test]
-    async fn a_shared_serve_entry_keeps_who_an_existing_address_is_for() {
-        let why = "homelab still serves it for another setup (set up on 3 October)";
-        let input = serve_input();
-        let ops = Fake {
-            reachable: true,
-            existing_domain: Some((50, input.environment_id)),
-            serve_status: Mutex::new(Some(applied())),
-            serve_release: Some(ServeRelease::Kept(why.into())),
-            ..Default::default()
-        };
-        let record = execute(&input, &ops, &Saved::default(), timing()).await;
-        assert!(
-            !record
-                .created()
-                .iter()
-                .any(|r| matches!(r, RunResource::CustomDomain { .. })),
-            "the address was there before: {:?}",
-            record.created()
-        );
-        let mut journal = record.journal.clone();
-        let before = ops.calls().len();
-        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
-        assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
-        let undone = ops.calls()[before..].to_vec();
-        assert!(
-            !undone.iter().any(|c| c.starts_with("set_address_audience")),
-            "{undone:?}"
-        );
-        let audience = outcome
-            .results
-            .iter()
-            .find(|r| matches!(r.resource, RunResource::AddressAudience { .. }))
-            .expect("the audience's result");
-        assert_eq!(audience.kept.as_deref(), Some(why), "{audience:?}");
-    }
-
-    /// ADR 065 D4: an undo that kept a shared Serve entry, then stopped on
-    /// a failed Service lookup with that journal saved, is retried from it:
-    /// the address the other setup still serves stays, with who it is for.
-    #[tokio::test]
-    async fn a_retried_service_undo_keeps_the_address_a_shared_entry_serves() {
-        let record = execute(
-            &service_input(),
-            &approved_service(),
-            &Saved::default(),
-            timing(),
-        )
-        .await;
-        assert_eq!(record.state, RunState::Succeeded, "{:?}", record.error);
-        let mut journal = record.journal.clone();
-        let why = "homelab still serves it for another setup (set up on 3 October)";
-        let first = Fake {
-            serve_release: Some(ServeRelease::Kept(why.into())),
-            fail: vec!["service_entries"],
-            ..Default::default()
-        };
-        let outcome = undo(&mut journal, &first, 0, &Journaled::default()).await;
-        assert!(outcome.stopped.is_some(), "{:?}", outcome.results);
-        assert!(
-            !first.calls().iter().any(|c| c.starts_with("detach_domain")),
-            "{:?}",
-            first.calls()
-        );
-
-        // That journal was saved; the retry starts from it, the entry
-        // still shared.
-        let retry = Fake {
-            service_entries: Mutex::new(vec![homelab_entry()]),
-            serving: Mutex::new(vec!["homelab".into()]),
-            ..Default::default()
-        };
-        let outcome = undo(&mut journal, &retry, 0, &Journaled::default()).await;
-        let calls = retry.calls();
-        assert!(
-            !calls
-                .iter()
-                .any(|c| c.starts_with("detach_domain") || c.starts_with("set_address_audience")),
-            "{calls:?}"
-        );
-        let address = outcome
-            .results
-            .iter()
-            .find(|r| matches!(r.resource, RunResource::CustomDomain { .. }))
-            .expect("the address's result");
-        assert!(address.kept.is_some(), "{address:?}");
     }
 }
