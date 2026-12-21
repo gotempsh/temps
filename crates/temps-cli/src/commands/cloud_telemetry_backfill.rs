@@ -557,25 +557,59 @@ async fn load_cloud_link(
     database_url: &str,
     stateless: bool,
 ) -> anyhow::Result<Arc<temps_cloud_client::CloudLink>> {
-    if stateless {
-        return temps_cloud_client::CloudLink::load_encrypted_postgres(
+    let link = if stateless {
+        Arc::new(
+            temps_cloud_client::CloudLink::load_encrypted_postgres(
+                data_dir.to_path_buf(),
+                env!("CARGO_PKG_VERSION"),
+                encryption,
+                Arc::clone(&db),
+                database_url.to_string(),
+                false,
+            )
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("Could not load stateless Cloud link state: {error}")
+            })?,
+        )
+    } else {
+        Arc::new(temps_cloud_client::CloudLink::load_encrypted(
             data_dir.to_path_buf(),
             env!("CARGO_PKG_VERSION"),
             encryption,
-            db,
-            database_url.to_string(),
-            false,
-        )
-        .await
-        .map(Arc::new)
-        .map_err(|error| anyhow::anyhow!("Could not load stateless Cloud link state: {error}"));
-    }
+        ))
+    };
+    apply_stored_telemetry_switch(&link, db.as_ref()).await?;
+    Ok(link)
+}
 
-    Ok(Arc::new(temps_cloud_client::CloudLink::load_encrypted(
-        data_dir.to_path_buf(),
-        env!("CARGO_PKG_VERSION"),
-        encryption,
-    )))
+/// Apply the operator's stored telemetry-export switch to a freshly loaded
+/// link, as `temps serve` does at startup. A loaded link starts with export
+/// off, so without this every run was refused as if the operator had
+/// switched it off. Only switched on here: when the setting is off the link
+/// already refuses, and switching off would rewrite the link state the
+/// server shares.
+async fn apply_stored_telemetry_switch(
+    link: &temps_cloud_client::CloudLink,
+    db: &sea_orm::DatabaseConnection,
+) -> anyhow::Result<()> {
+    let enabled = temps_config::stored_cloud_telemetry_enabled(db)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Could not read whether Temps Cloud telemetry export is switched on: {error}"
+            )
+        })?;
+    if enabled {
+        link.set_feature_switches(temps_cloud_client::CloudFeatureSwitches {
+            telemetry: true,
+            ..Default::default()
+        })
+        .map_err(|error| {
+            anyhow::anyhow!("Could not apply the Temps Cloud telemetry export switch: {error}")
+        })?;
+    }
+    Ok(())
 }
 
 fn checkpoint_path(args: &CloudTelemetryBackfillArgs, data_dir: &Path) -> PathBuf {
@@ -1049,6 +1083,42 @@ async fn clear_postgres_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_loaded_link_takes_the_operators_stored_telemetry_switch() {
+        // A loaded link starts with telemetry export off. The CLI never
+        // applied the stored switch, so every run was refused as if the
+        // operator had turned export off. It still is when they have.
+        for enabled in [true, false] {
+            let db = Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results(vec![vec![temps_entities::settings::Model {
+                        id: 1,
+                        data: serde_json::json!({"cloud": {"telemetry_enabled": enabled}}),
+                        created_at: chrono::Utc::now(),
+                        updated_at: chrono::Utc::now(),
+                    }]])
+                    .into_connection(),
+            );
+            let directory = tempfile::tempdir().expect("temporary data directory");
+            let encryption = Arc::new(
+                temps_core::EncryptionService::new(&"7a".repeat(32))
+                    .expect("fixed test key must be valid"),
+            );
+
+            let link = load_cloud_link(
+                directory.path(),
+                encryption,
+                db,
+                "postgres://localhost/temps",
+                false,
+            )
+            .await
+            .expect("the link loads");
+
+            assert_eq!(link.telemetry_enabled(), enabled);
+        }
+    }
 
     /// Source selection never issues a query, so a disconnected handle is
     /// enough to exercise it.
