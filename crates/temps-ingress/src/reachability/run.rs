@@ -290,7 +290,9 @@ pub trait RunOps: Send + Sync {
         host: &str,
         initial: Option<&AddressAudience>,
     ) -> Result<i32, String>;
-    async fn detach_domain(&self, id: i32) -> Result<(), String>;
+    /// Detach the custom domain `id` this run attached, only while it still
+    /// belongs to the run's project and environment.
+    async fn detach_domain(&self, id: i32) -> Result<DomainDetach, String>;
     /// See `IngressConnectorService::hostname_choice`.
     async fn hostname_choice(&self, host: &str) -> Result<Option<Option<i32>>, String>;
     /// Chooses the tunnel for `host` only while its choice is still
@@ -493,6 +495,12 @@ pub enum ProviderUndo {
     /// Settled; undo carries on, with what to report (boxed: it is much
     /// larger than a stop).
     Settled(Option<Box<UndoResult>>),
+    /// Kept on purpose because something else still uses what it serves:
+    /// the address it serves, `hostname`, stays too, with its choices.
+    KeptWithAddress {
+        result: Box<UndoResult>,
+        hostname: String,
+    },
     /// Undo stops here.
     Stop(Stop),
     /// The entry changed and is saved before undo stops with `then`;
@@ -2728,6 +2736,30 @@ pub async fn resume(
     .await
 }
 
+/// What detaching an address the run attached found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DomainDetach {
+    Detached,
+    /// No such address any more: it was removed already.
+    Gone,
+    /// It belongs to another project or environment now, and was left as
+    /// it is: an ID shows which row the run created, not who owns it now.
+    Moved,
+}
+
+/// Why undo keeps an address that moved away since the run attached it.
+pub const ADDRESS_MOVED: &str = "it was moved to another project or environment since this run \
+                                 attached it, so it is no longer this run's to remove";
+
+/// How undo settled an address this run attached, which the choices made
+/// on it follow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AddressSettled {
+    Removed,
+    Kept(String),
+    Failed(String),
+}
+
 /// What undoing a certificate record did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CertificateUndo {
@@ -2756,7 +2788,7 @@ pub struct UndoOutcome {
     pub stopped: Option<Stop>,
 }
 
-fn undo_conflict_message(entry: &JournalEntry) -> String {
+pub(crate) fn undo_conflict_message(entry: &JournalEntry) -> String {
     match &entry.intent {
         Intent::Connector { name } => format!(
             "Tunnel {name} now also publishes {}, which this run did not set up (sync published \
@@ -2912,7 +2944,10 @@ pub async fn undo(
     // How detaching each attached address went, and the choices that go
     // with it until then: those are reported once the address is gone, or
     // as not undone when it could not be detached.
-    let mut detached: std::collections::BTreeMap<String, Result<(), String>> =
+    let mut detached: std::collections::BTreeMap<String, AddressSettled> =
+        std::collections::BTreeMap::new();
+    // Addresses something else still serves through what undo kept.
+    let mut kept_addresses: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
     let mut with_address: std::collections::BTreeMap<String, Vec<(usize, RunResource, String)>> =
         std::collections::BTreeMap::new();
@@ -2984,6 +3019,12 @@ pub async fn undo(
                     }
                     continue;
                 }
+                ProviderUndo::KeptWithAddress { result, hostname } => {
+                    let why = result.kept.clone().unwrap_or_default();
+                    kept_addresses.insert(hostname, why);
+                    results.push(*result);
+                    continue;
+                }
                 ProviderUndo::Stop(why) => return stop_at(results, &resource, why),
                 ProviderUndo::RecordThenStop { then, unrecorded } => {
                     if let Err(error) = sink.save_journal(journal).await {
@@ -3033,16 +3074,14 @@ pub async fn undo(
                     _ => format!("Removed who {hostname} is for with the address"),
                 };
                 match detached.get(hostname) {
-                    Some(outcome) => {
-                        if outcome.is_ok() {
-                            entry.state = JournalState::Absent;
-                            entry.at = now;
-                        }
+                    Some(settled) => {
                         results.push(with_detached_address(
+                            entry,
                             resource.clone(),
                             label,
                             hostname,
-                            outcome,
+                            settled,
+                            now,
                         ));
                     }
                     None => with_address.entry(hostname.clone()).or_default().push((
@@ -3313,6 +3352,8 @@ pub async fn undo(
         let entry = &mut journal[index];
         // Set when undo leaves the resource in place on purpose.
         let mut kept: Option<String> = None;
+        // Set when it was gone already.
+        let mut gone = false;
         let outcome = match (&provider, &resource) {
             (Some(provider), resource) => provider.remove(resource).await,
             (None, resource) => match resource {
@@ -3328,7 +3369,22 @@ pub async fn undo(
                 RunResource::Connector { id, .. } => {
                     ops.delete_tunnel(*id, entry.tunnel_id.as_deref()).await
                 }
-                RunResource::CustomDomain { id, .. } => ops.detach_domain(*id).await,
+                RunResource::CustomDomain { domain, .. } if kept_addresses.contains_key(domain) => {
+                    kept = kept_addresses.get(domain).cloned();
+                    Ok(())
+                }
+                RunResource::CustomDomain { id, .. } => match ops.detach_domain(*id).await {
+                    Ok(DomainDetach::Detached) => Ok(()),
+                    Ok(DomainDetach::Gone) => {
+                        gone = true;
+                        Ok(())
+                    }
+                    Ok(DomainDetach::Moved) => {
+                        kept = Some(ADDRESS_MOVED.to_string());
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                },
                 RunResource::HostnameChoice {
                     hostname, previous, ..
                 } => ops.restore_hostname_choice(hostname, *previous).await,
@@ -3433,10 +3489,15 @@ pub async fn undo(
         // The choices that go with an address are settled with it.
         let waiting = match &resource {
             RunResource::CustomDomain { domain, .. } => {
-                detached.insert(domain.clone(), outcome.clone());
+                let settled = match (&kept, &outcome) {
+                    (Some(why), _) => AddressSettled::Kept(why.clone()),
+                    (None, Ok(())) => AddressSettled::Removed,
+                    (None, Err(error)) => AddressSettled::Failed(error.clone()),
+                };
+                detached.insert(domain.clone(), settled.clone());
                 with_address
                     .remove(domain)
-                    .map(|waiting| (domain.clone(), waiting))
+                    .map(|waiting| (domain.clone(), settled, waiting))
             }
             _ => None,
         };
@@ -3446,16 +3507,27 @@ pub async fn undo(
                 format!("Kept the certificate record for {domain}"),
                 why,
             ),
-            (Some(why), _) => UndoResult::kept(resource.clone(), label, why),
+            (Some(why), _) => UndoResult::kept(
+                resource.clone(),
+                format!("Kept {}", resource.describe()),
+                why,
+            ),
+            (None, _) if gone => UndoResult::done(
+                resource.clone(),
+                format!("{} was removed already", resource.describe()),
+            ),
             (None, _) => UndoResult::of(resource.clone(), label, outcome.clone()),
         });
-        if let Some((domain, waiting)) = waiting {
+        if let Some((domain, settled, waiting)) = waiting {
             for (at, resource, label) in waiting {
-                if outcome.is_ok() {
-                    journal[at].state = JournalState::Absent;
-                    journal[at].at = now;
-                }
-                results.push(with_detached_address(resource, label, &domain, &outcome));
+                results.push(with_detached_address(
+                    &mut journal[at],
+                    resource,
+                    label,
+                    &domain,
+                    &settled,
+                    now,
+                ));
             }
         }
         if let Some(why) = failed_tunnel {
@@ -3469,17 +3541,33 @@ pub async fn undo(
     }
 }
 
-/// A choice that goes with an address this run attached: settled when the
-/// address was detached, and not undone, with why, when it could not be.
+/// A choice that goes with an address this run attached, settled as the
+/// address was: removed with it, kept with it (for the same reason), or not
+/// undone, still to retry, when the address could not be detached.
 fn with_detached_address(
+    entry: &mut JournalEntry,
     resource: RunResource,
     label: String,
     hostname: &str,
-    detached: &Result<(), String>,
+    settled: &AddressSettled,
+    now: temps_core::DBDateTime,
 ) -> UndoResult {
-    match detached {
-        Ok(()) => UndoResult::done(resource, label),
-        Err(error) => UndoResult::failed(
+    match settled {
+        AddressSettled::Removed => {
+            entry.state = JournalState::Absent;
+            entry.at = now;
+            UndoResult::done(resource, label)
+        }
+        AddressSettled::Kept(why) => {
+            entry.state = JournalState::Kept;
+            entry.at = now;
+            UndoResult::kept(
+                resource.clone(),
+                format!("Kept {} with {hostname}", resource.describe()),
+                why.clone(),
+            )
+        }
+        AddressSettled::Failed(error) => UndoResult::failed(
             resource,
             label,
             format!("{hostname} could not be detached, so this stays with it: {error}"),
@@ -3617,6 +3705,8 @@ mod tests {
         http_policy: Mutex<Option<HttpPolicy>>,
         /// Why releasing the saved OAuth client keeps it; `None` removes it.
         credential_kept: Option<String>,
+        /// What detaching an address finds; `None` detaches it.
+        detach: Option<DomainDetach>,
     }
 
     impl Fake {
@@ -3741,12 +3831,12 @@ mod tests {
             }
             Ok(50)
         }
-        async fn detach_domain(&self, id: i32) -> Result<(), String> {
+        async fn detach_domain(&self, id: i32) -> Result<DomainDetach, String> {
             self.log(format!("detach_domain {id}"));
             if self.fail.contains(&"detach_domain") {
                 return Err("database is down".into());
             }
-            Ok(())
+            Ok(self.detach.unwrap_or(DomainDetach::Detached))
         }
         async fn hostname_choice(&self, _host: &str) -> Result<Option<Option<i32>>, String> {
             self.log("hostname_choice");
@@ -8338,5 +8428,117 @@ mod tests {
         assert!(!failed.ok);
         assert_eq!(failed.error.as_deref(), Some(why.as_str()));
         assert_eq!(journal[0].state, JournalState::Done);
+    }
+
+    /// An address the run attached, with the HTTP choice and audience it set
+    /// on it.
+    fn attached_with_choices() -> Vec<JournalEntry> {
+        vec![
+            done(
+                Intent::CustomDomain {
+                    domain: "myapp.example.com".into(),
+                    environment_id: 7,
+                },
+                RunResource::CustomDomain {
+                    id: 50,
+                    domain: "myapp.example.com".into(),
+                },
+            ),
+            http_policy_entry("myapp.example.com"),
+            done(
+                Intent::AddressAudience {
+                    hostname: "myapp.example.com".into(),
+                    before: AddressAudience::public(),
+                    after: AddressAudience::signed_in(temps_core::gate::GateKind::Temps, None),
+                },
+                RunResource::AddressAudience {
+                    hostname: "myapp.example.com".into(),
+                    before: AddressAudience::public(),
+                    after: AddressAudience::signed_in(temps_core::gate::GateKind::Temps, None),
+                },
+            ),
+        ]
+    }
+
+    /// An address moved to another project since the run attached it is
+    /// no longer the run's: kept, with why, and so are the choices on it;
+    /// none of them is reported removed.
+    #[tokio::test]
+    async fn undo_keeps_an_address_that_moved_away_with_its_choices() {
+        let ops = Fake {
+            detach: Some(DomainDetach::Moved),
+            ..Default::default()
+        };
+        let mut journal = attached_with_choices();
+        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
+        assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
+        assert_eq!(outcome.results.len(), 3, "{:?}", outcome.results);
+        assert!(
+            outcome
+                .results
+                .iter()
+                .all(|r| r.ok && r.kept.as_deref() == Some(ADDRESS_MOVED)),
+            "{:?}",
+            outcome.results
+        );
+        assert!(journal.iter().all(|e| e.state == JournalState::Kept));
+    }
+
+    /// An address already gone is settled as removed, with its choices, and
+    /// the undo finishes.
+    #[tokio::test]
+    async fn undo_settles_an_address_already_gone_with_its_choices() {
+        let ops = Fake {
+            detach: Some(DomainDetach::Gone),
+            ..Default::default()
+        };
+        let mut journal = attached_with_choices();
+        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
+        assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
+        assert_eq!(outcome.results.len(), 3, "{:?}", outcome.results);
+        assert!(outcome.results.iter().all(|r| r.ok && r.kept.is_none()));
+        assert!(outcome.results[0].label.contains("removed already"));
+        assert!(journal.iter().all(|e| e.state == JournalState::Absent));
+    }
+
+    /// ADR 065 D4: a Serve entry another setup still uses keeps the address
+    /// it serves, and who that address is for: neither is removed.
+    #[tokio::test]
+    async fn undo_keeps_the_address_a_shared_serve_entry_still_serves() {
+        let why = "homelab still serves it for another setup (set up on 3 October)";
+        let ops = Fake {
+            reachable: true,
+            serve_status: Mutex::new(Some(applied())),
+            serve_release: Some(ServeRelease::Kept(why.into())),
+            ..Default::default()
+        };
+        let record = execute(&serve_input(), &ops, &Saved::default(), timing()).await;
+        let mut journal = record.journal.clone();
+        let before = ops.calls().len();
+        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
+        assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
+        let undone = ops.calls()[before..].to_vec();
+        assert!(
+            !undone.iter().any(|c| c.starts_with("detach_domain")),
+            "{undone:?}"
+        );
+        assert!(
+            !undone.iter().any(|c| c.starts_with("set_address_audience")),
+            "{undone:?}"
+        );
+        for kind in ["custom_domain", "address_audience"] {
+            let result = outcome
+                .results
+                .iter()
+                .find(|r| {
+                    matches!(
+                        (&r.resource, kind),
+                        (RunResource::CustomDomain { .. }, "custom_domain")
+                            | (RunResource::AddressAudience { .. }, "address_audience")
+                    )
+                })
+                .unwrap_or_else(|| panic!("no {kind} result in {:?}", outcome.results));
+            assert_eq!(result.kept.as_deref(), Some(why), "{result:?}");
+        }
     }
 }

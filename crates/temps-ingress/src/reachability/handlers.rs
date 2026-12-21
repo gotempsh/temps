@@ -603,21 +603,7 @@ async fn undo_reachability_run(
         .service
         .undo_pending(project_id, environment_id, run_id)
         .await?;
-    require_all(&auth, &undo_permissions(&pending), "Undoing this run")?;
-    if let Some(domain) = pending.iter().find_map(|r| match r {
-        RunResource::Certificate { domain, .. } => Some(domain.clone()),
-        _ => None,
-    }) {
-        require_sensitive_action(
-            state.sensitive_action_authorizer.as_ref(),
-            &auth,
-            SensitiveAction::DeleteDomain { domain },
-        )
-        .await?;
-    }
-    if let Some(action) = undo_audience_action(&pending) {
-        require_sensitive_action(state.sensitive_action_authorizer.as_ref(), &auth, action).await?;
-    }
+    require_undo_access(state.sensitive_action_authorizer.as_ref(), &auth, &pending).await?;
     let attempt = state
         .service
         .undo(project_id, environment_id, run_id)
@@ -632,6 +618,28 @@ async fn undo_reachability_run(
     )
     .await;
     Ok(Json(attempt.run))
+}
+
+/// What undoing `pending` needs: the permissions its removals need, a
+/// recent confirmation to delete a certificate record, and one to put an
+/// address back to another audience.
+async fn require_undo_access(
+    authorizer: &dyn SensitiveActionAuthorizer,
+    auth: &AuthContext,
+    pending: &[RunResource],
+) -> Result<(), Problem> {
+    require_all(auth, &undo_permissions(pending), "Undoing this run")?;
+    if let Some(domain) = pending.iter().find_map(|r| match r {
+        RunResource::Certificate { domain, .. } => Some(domain.clone()),
+        _ => None,
+    }) {
+        require_sensitive_action(authorizer, auth, SensitiveAction::DeleteDomain { domain })
+            .await?;
+    }
+    if let Some(action) = undo_audience_action(pending) {
+        require_sensitive_action(authorizer, auth, action).await?;
+    }
+    Ok(())
 }
 
 /// What an undo attempt did, for its audit record: from this attempt's own
@@ -736,26 +744,13 @@ async fn decide_reachability_conflict(
         "Deciding this conflict",
     )?;
     if current.state == RunState::UndoPaused {
+        // What undo carries on with once this is decided: a restore turns
+        // the entry back into something to undo, and is authorized as such.
         let pending = state
             .service
-            .undo_pending(project_id, environment_id, run_id)
+            .undo_pending_after(project_id, environment_id, run_id, &request)
             .await?;
-        require_all(&auth, &undo_permissions(&pending), "Undoing this run")?;
-        if let Some(domain) = pending.iter().find_map(|r| match r {
-            RunResource::Certificate { domain, .. } => Some(domain.clone()),
-            _ => None,
-        }) {
-            require_sensitive_action(
-                state.sensitive_action_authorizer.as_ref(),
-                &auth,
-                SensitiveAction::DeleteDomain { domain },
-            )
-            .await?;
-        }
-        if let Some(action) = undo_audience_action(&pending) {
-            require_sensitive_action(state.sensitive_action_authorizer.as_ref(), &auth, action)
-                .await?;
-        }
+        require_undo_access(state.sensitive_action_authorizer.as_ref(), &auth, &pending).await?;
     }
     // ADR 065 D4: deleting a Tailscale Service is confirmed with step-up,
     // and journaled with the definition the user was shown.
@@ -1143,6 +1138,78 @@ mod tests {
         let records = decide_audit_records(&answered, "run7/dns/myapp", Decision::Keep, None);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].0, "REACHABILITY_CONFLICT_DECIDED");
+    }
+
+    fn operator() -> temps_entities::users::Model {
+        let now = chrono::Utc::now();
+        temps_entities::users::Model {
+            id: 1,
+            name: "Operator".to_string(),
+            email: "operator@example.com".to_string(),
+            password_hash: None,
+            email_verified: true,
+            email_verification_token: None,
+            email_verification_expires: None,
+            password_reset_token: None,
+            password_reset_expires: None,
+            must_change_password: false,
+            deleted_at: None,
+            mfa_secret: None,
+            mfa_enabled: true,
+            mfa_recovery_codes: None,
+            oidc_subject: None,
+            oidc_provider_id: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// Answers every request with one decision.
+    struct Fixed(temps_core::SensitiveActionDecision);
+
+    #[async_trait::async_trait]
+    impl SensitiveActionAuthorizer for Fixed {
+        async fn authorize(
+            &self,
+            _action: &SensitiveAction,
+            _principal: &temps_core::SensitiveActionPrincipal,
+        ) -> Result<
+            temps_core::SensitiveActionDecision,
+            temps_core::SensitiveActionAuthorizationError,
+        > {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// Restoring a private address to public while undoing (a decision that
+    /// puts it back) needs the same step-up undoing it does: refused without
+    /// a recent confirmation, allowed with one.
+    #[tokio::test]
+    async fn restoring_an_audience_while_undoing_needs_a_step_up() {
+        let restore = vec![RunResource::AddressAudience {
+            hostname: "myapp.example.com".into(),
+            before: AddressAudience::public(),
+            after: AddressAudience::signed_in(GateKind::Temps, None),
+        }];
+        let auth =
+            AuthContext::new_persisted_session(operator(), temps_auth::permissions::Role::Admin, 9);
+        let refused = require_undo_access(
+            &Fixed(temps_core::SensitiveActionDecision::RequireVerification {
+                mfa_setup_required: false,
+            }),
+            &auth,
+            &restore,
+        )
+        .await
+        .expect_err("no recent confirmation");
+        assert_eq!(refused.status_code, StatusCode::PRECONDITION_REQUIRED);
+        require_undo_access(
+            &Fixed(temps_core::SensitiveActionDecision::Allow),
+            &auth,
+            &restore,
+        )
+        .await
+        .expect("confirmed");
     }
 
     fn edge_rule(purpose: EdgeRulePurpose) -> RunResource {

@@ -671,14 +671,19 @@ impl<'a> TailscaleRun<'a> {
                 entry.at = now;
                 ProviderUndo::Settled(None)
             }
+            // Another setup still serves the address through the entry: the
+            // address, and who it is for, stay with it.
             Ok(ServeRelease::Kept(why)) => {
                 entry.state = JournalState::Absent;
                 entry.at = now;
-                report(UndoResult::kept(
-                    resource.clone(),
-                    format!("Kept {hostname} on {node_name}: {why}"),
-                    why,
-                ))
+                ProviderUndo::KeptWithAddress {
+                    result: Box::new(UndoResult::kept(
+                        resource.clone(),
+                        format!("Kept {hostname} on {node_name}: {why}"),
+                        why,
+                    )),
+                    hostname: hostname.clone(),
+                }
             }
             Ok(ServeRelease::Deleted) => {
                 entry.state = JournalState::Absent;
