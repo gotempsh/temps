@@ -297,12 +297,13 @@ fn a_source_refused_for_lack_of_places_is_not_remembered() {
 }
 
 /// A free loopback port: bound once and released.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// `N` distinct loopback ports nothing listens on: all held at once while
+/// chosen, so two cannot be the same port.
+fn free_ports<const N: usize>() -> [u16; N] {
+    let held: Vec<std::net::TcpListener> = (0..N)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    std::array::from_fn(|index| held[index].local_addr().unwrap().port())
 }
 
 /// Whether nothing listens on loopback `port` any more, waiting up to two
@@ -362,7 +363,7 @@ async fn an_overlapping_bind_does_not_leave_the_displaced_listener_running() {
     let supervisor = gateway.supervisor();
     let gate = Arc::new(Semaphore::new(0));
     supervisor.gate_binds(Some(Arc::clone(&gate)));
-    let (older, newer) = (free_port(), free_port());
+    let [older, newer] = free_ports::<2>();
     let apply = |port: u16| {
         let gateway = Arc::clone(&gateway);
         tokio::spawn(async move {

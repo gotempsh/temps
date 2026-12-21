@@ -246,6 +246,18 @@ fn no_env() -> StartAgentSessionRequest {
 /// Sends a CONNECT through the agent listener with `token`, trusting only
 /// the certificate the session response pinned, and returns the reply head.
 async fn connect_through(session: &AgentSessionResponse, token: &str, host: &str) -> String {
+    open_tunnel(session, token, host).await.0
+}
+
+/// [`connect_through`], keeping the connection open for the caller.
+async fn open_tunnel(
+    session: &AgentSessionResponse,
+    token: &str,
+    host: &str,
+) -> (
+    String,
+    tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+) {
     let body: String = session
         .proxy
         .certificate_pem
@@ -280,7 +292,7 @@ async fn connect_through(session: &AgentSessionResponse, token: &str, host: &str
     )
     .await
     .unwrap();
-    tokio::time::timeout(StdDuration::from_secs(10), async {
+    let head = tokio::time::timeout(StdDuration::from_secs(10), async {
         let mut head = Vec::new();
         let mut byte = [0u8; 1];
         while !head.ends_with(b"\r\n\r\n") && head.len() < 8192 {
@@ -292,7 +304,8 @@ async fn connect_through(session: &AgentSessionResponse, token: &str, host: &str
         String::from_utf8_lossy(&head).into_owned()
     })
     .await
-    .expect("the proxy answers a CONNECT within ten seconds")
+    .expect("the proxy answers a CONNECT within ten seconds");
+    (head, tls)
 }
 
 fn refused(reply: &str) -> bool {
@@ -1805,11 +1818,7 @@ async fn a_revocation_the_proxy_could_not_cut_is_reported_and_can_be_repeated() 
         async move { gateway.reconcile().await }
     });
     tokio::time::sleep(StdDuration::from_millis(100)).await;
-    let error = f
-        .agent
-        .revoke_key(&f.vault_id, f.key_id)
-        .await
-        .unwrap_err();
+    let error = f.agent.revoke_key(&f.vault_id, f.key_id).await.unwrap_err();
     assert!(
         matches!(&error, AgentAccessError::KeyNotCut { api_key_id, .. } if *api_key_id == f.key_id),
         "{error}"
@@ -1830,6 +1839,38 @@ async fn a_revocation_the_proxy_could_not_cut_is_reported_and_can_be_repeated() 
     assert_eq!(gateway.live_sessions(), 0);
     let reply = connect_through(&session, &session.token, "api0.example.com:443").await;
     assert!(refused(&reply), "{reply}");
+}
+
+/// A revocation is confirmed only once the tunnels the key's sessions had
+/// open are closed, not as soon as their bindings refuse new ones.
+#[tokio::test]
+async fn a_revocation_waits_for_the_key_s_open_tunnels_to_close() {
+    let Some(f) = fixture("agent key revocation closes tunnels").await else {
+        return;
+    };
+    let gateway = f.agent.gateway();
+    let session = f
+        .agent
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
+        .await
+        .unwrap();
+    let binding = gateway.binding_of(&session.session_id).await.unwrap();
+    let (reply, tunnel) = open_tunnel(&session, &session.token, "api0.example.com:443").await;
+    assert!(!refused(&reply), "{reply}");
+    assert!(binding.status().open_connections > 0);
+
+    f.agent.revoke_key(&f.vault_id, f.key_id).await.unwrap();
+    assert_eq!(
+        binding.status().open_connections,
+        0,
+        "the revocation answered while the key's tunnel was still open"
+    );
+    drop(tunnel);
 }
 
 /// Deleting, deactivating or rotating an agent key from the API keys list
@@ -2024,12 +2065,24 @@ async fn a_retried_renewal_leaves_a_single_replacement() {
         .unwrap();
     let lost = f
         .agent
-        .renew_session(f.key_id, &presented, &f.bundle.id, &first.session_id, no_env())
+        .renew_session(
+            f.key_id,
+            &presented,
+            &f.bundle.id,
+            &first.session_id,
+            no_env(),
+        )
         .await
         .unwrap();
     let retried = f
         .agent
-        .renew_session(f.key_id, &presented, &f.bundle.id, &first.session_id, no_env())
+        .renew_session(
+            f.key_id,
+            &presented,
+            &f.bundle.id,
+            &first.session_id,
+            no_env(),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -2043,8 +2096,12 @@ async fn a_retried_renewal_leaves_a_single_replacement() {
         .iter()
         .all(|g| g.revoked_at.is_some()));
     // The renewed session keeps serving; the superseded one does not.
-    assert!(!refused(&connect_through(&first, &first.token, "api0.example.com:443").await));
-    assert!(refused(&connect_through(&lost, &lost.token, "api0.example.com:443").await));
+    assert!(!refused(
+        &connect_through(&first, &first.token, "api0.example.com:443").await
+    ));
+    assert!(refused(
+        &connect_through(&lost, &lost.token, "api0.example.com:443").await
+    ));
     assert!(!refused(
         &connect_through(&retried, &retried.token, "api0.example.com:443").await
     ));
@@ -2065,11 +2122,22 @@ async fn a_retried_renewal_leaves_a_single_replacement() {
         })
     };
     let (a, b) = (race(Arc::clone(&f.agent)), race(Arc::clone(&f.agent)));
-    let (a, b) = (a.await.unwrap().unwrap(), b.await.unwrap().unwrap());
-    assert_ne!(a, b);
+    // The renewal that commits first can be superseded by the other before
+    // its own check that the proxy serves it; it then reports the session
+    // unserved, as documented, and the other one is the replacement.
+    let mut served = Vec::new();
+    for outcome in [a.await.unwrap(), b.await.unwrap()] {
+        match outcome {
+            Ok(session_id) => served.push(session_id),
+            Err(error) => assert!(
+                matches!(error, AgentAccessError::SessionNotServed { .. }),
+                "{error}"
+            ),
+        }
+    }
     let live = live_replacements(f.db.as_ref(), &retried.session_id).await;
     assert_eq!(live.len(), 1, "{live:?}");
-    assert!(live[0] == a || live[0] == b);
+    assert!(served.contains(&live[0]), "{live:?} {served:?}");
     assert!(live_agent_sessions(f.db.as_ref()).await <= 2);
 }
 

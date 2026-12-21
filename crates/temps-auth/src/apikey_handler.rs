@@ -50,36 +50,54 @@ pub struct ApiKeyState {
     pub agent_key_listener: Option<Arc<dyn crate::apikey_service::AgentKeyChangeListener>>,
 }
 
-impl ApiKeyState {
-    /// Tells the agent proxy, if one runs, that this agent key changed, and
-    /// waits (within the proxy's own deadline) until it has stopped serving
-    /// the key's ended sessions. The change is committed before this runs.
-    async fn agent_key_changed(
-        &self,
-        role_type: &str,
-        api_key_id: i32,
-    ) -> Result<(), crate::apikey_service::AgentKeyCutError> {
-        if temps_authz::Role::from_str(role_type) != Some(temps_authz::Role::VaultLauncher) {
-            return Ok(());
-        }
-        let Some(listener) = &self.agent_key_listener else {
+/// A cut of an agent key's ended sessions, running in a task of its own;
+/// `None` when the key is not an agent key or no agent proxy runs.
+struct AgentKeyCut {
+    api_key_id: i32,
+    task: Option<tokio::task::JoinHandle<Result<(), crate::apikey_service::AgentKeyCutError>>>,
+}
+
+impl AgentKeyCut {
+    /// Waits (within the proxy's own deadline) until the proxy has stopped
+    /// serving the key's ended sessions.
+    async fn confirmed(self) -> Result<(), crate::apikey_service::AgentKeyCutError> {
+        let Some(task) = self.task else {
             return Ok(());
         };
-        listener.agent_key_changed(api_key_id).await
+        match task.await {
+            Ok(cut) => cut,
+            Err(source) => Err(crate::apikey_service::AgentKeyCutError {
+                api_key_id: self.api_key_id,
+                source: Box::new(source),
+            }),
+        }
     }
 
-    /// [`Self::agent_key_changed`], answering a cut the proxy did not
-    /// confirm with 503 that says the change itself is saved. `change` says
-    /// what happened to the key ("deleted").
-    async fn confirm_agent_key_cut(
-        &self,
-        role_type: &str,
-        api_key_id: i32,
-        change: &'static str,
-    ) -> Result<(), Problem> {
-        self.agent_key_changed(role_type, api_key_id)
+    /// [`Self::confirmed`], answering a cut the proxy did not confirm with
+    /// 503 that says the change itself is saved. `change` says what
+    /// happened to the key ("deleted").
+    async fn confirm(self, change: &'static str) -> Result<(), Problem> {
+        self.confirmed()
             .await
             .map_err(|error| agent_key_cut_problem(&error, change))
+    }
+}
+
+impl ApiKeyState {
+    /// Tells the agent proxy, if one runs, that this agent key changed. Call
+    /// it as soon as the change is committed: the cut runs in a task of its
+    /// own, so it still happens at once if the request is dropped while the
+    /// change is audited.
+    fn start_agent_key_cut(&self, role_type: &str, api_key_id: i32) -> AgentKeyCut {
+        let task = (temps_authz::Role::from_str(role_type)
+            == Some(temps_authz::Role::VaultLauncher))
+        .then_some(self.agent_key_listener.as_ref())
+        .flatten()
+        .map(|listener| {
+            let listener = Arc::clone(listener);
+            tokio::spawn(async move { listener.agent_key_changed(api_key_id).await })
+        });
+        AgentKeyCut { api_key_id, task }
     }
 }
 
@@ -431,11 +449,10 @@ pub async fn update_api_key(
         .update_api_key(auth.user_id(), api_key_id, request.into(), auth.is_admin())
         .await
         .map_err(|e| e.to_problem())?;
+    let cut = state.start_agent_key_cut(&api_key.role_type, api_key.id);
 
     audit_api_key_update(&state, &auth, &metadata, &api_key, changed_fields).await;
-    state
-        .confirm_agent_key_cut(&api_key.role_type, api_key.id, "updated")
-        .await?;
+    cut.confirm("updated").await?;
     Ok(Json(api_key))
 }
 
@@ -500,7 +517,8 @@ pub async fn delete_api_key(
         .delete_api_key(auth.user_id(), api_key_id)
         .await
         .map_err(|e| e.to_problem())?;
-    let (deleted_id, deleted_role) = (deleted.id, deleted.role_type.clone());
+    let deleted_id = deleted.id;
+    let cut = state.start_agent_key_cut(&deleted.role_type, deleted_id);
 
     let audit = ApiKeyDeletedAudit {
         context: AuditContext {
@@ -520,9 +538,7 @@ pub async fn delete_api_key(
     }
     // Audited first: the deletion is committed whether or not the cut is
     // confirmed in time.
-    state
-        .confirm_agent_key_cut(&deleted_role, deleted_id, "deleted")
-        .await?;
+    cut.confirm("deleted").await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -559,10 +575,9 @@ pub async fn deactivate_api_key(
         .deactivate_api_key(auth.user_id(), api_key_id)
         .await
         .map_err(|e| e.to_problem())?;
+    let cut = state.start_agent_key_cut(&api_key.role_type, api_key.id);
     audit_api_key_update(&state, &auth, &metadata, &api_key, vec!["is_active"]).await;
-    state
-        .confirm_agent_key_cut(&api_key.role_type, api_key.id, "deactivated")
-        .await?;
+    cut.confirm("deactivated").await?;
     Ok(Json(api_key))
 }
 
@@ -658,6 +673,7 @@ pub async fn rotate_api_key(
         .rotate_api_key(auth.user_id(), api_key_id)
         .await
         .map_err(|e| e.to_problem())?;
+    let cut = state.start_agent_key_cut(&rotated.role_type, rotated.id);
 
     let audit = ApiKeyRotatedAudit {
         context: AuditContext {
@@ -678,10 +694,7 @@ pub async fn rotate_api_key(
     // The rotation ended the old secret's sessions. A cut the proxy did not
     // confirm cannot fail the response, which is the only copy of the new
     // secret: it is reported in `warning` instead.
-    if let Err(error) = state
-        .agent_key_changed(&rotated.role_type, rotated.id)
-        .await
-    {
+    if let Err(error) = cut.confirmed().await {
         rotated.warning = Some(agent_key_cut_message(&error, "rotated"));
     }
 
@@ -1215,6 +1228,43 @@ mod tests {
         let warning = body["warning"].as_str().unwrap_or_default();
         assert!(warning.contains("API key 123 was rotated"), "{warning}");
         assert!(harness.finished.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    struct HangingAuditLogger;
+
+    #[async_trait]
+    impl temps_core::AuditLogger for HangingAuditLogger {
+        async fn create_audit_log(
+            &self,
+            _operation: &dyn temps_core::AuditOperation,
+        ) -> temps_core::AuditResult<()> {
+            std::future::pending().await
+        }
+    }
+
+    /// The cut starts as soon as the deletion is committed, in a task of its
+    /// own: a request dropped while the deletion is audited still cuts the
+    /// key's sessions at once, not at the proxy's next pass.
+    #[tokio::test]
+    async fn an_agent_key_deletion_dropped_while_audited_still_cuts_its_sessions() {
+        let harness = cut_harness(agent_key_row(), 1, true);
+        let state = Arc::new(ApiKeyState {
+            api_key_service: Arc::clone(&harness.state.api_key_service),
+            telemetry: Arc::clone(&harness.state.telemetry),
+            audit_service: Arc::new(HangingAuditLogger),
+            sensitive_action_authorizer: Arc::clone(&harness.state.sensitive_action_authorizer),
+            agent_key_listener: harness.state.agent_key_listener.clone(),
+        });
+        let dropped =
+            tokio::time::timeout(std::time::Duration::from_millis(50), delete_as_admin(state))
+                .await;
+        assert!(dropped.is_err(), "the audit write never finishes");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(harness.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            harness.finished.load(std::sync::atomic::Ordering::SeqCst),
+            "the cut ran to the end after the request was dropped"
+        );
     }
 
     /// Only agent keys have sessions to cut: other keys never wait on the proxy.

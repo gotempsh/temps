@@ -603,7 +603,10 @@ Where the implementation differs from the text above, and why:
   check. The API keys endpoints, and revoking from the vault's tab, cut the
   key's ended sessions on the agent proxy directly (their routes and
   bindings, not through a reconciliation) before answering, within the same
-  10-second deadline as an end. If the proxy cannot confirm the cut in time,
+  10-second deadline as an end. The cut counts as confirmed once every
+  connection and tunnel those bindings had open is closed, not when they
+  stop admitting new ones; a binding still closing is kept, so the next
+  confirmation waits on it again. If the proxy cannot confirm the cut in time,
   the change still stands and the answer says so: revoking from the vault,
   deleting, deactivating or updating a key answers 503 (`change_saved`), and
   revoking again confirms; a rotation still answers 200, since its response

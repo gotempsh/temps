@@ -53,6 +53,15 @@ pub enum GatewayError {
     Issue { boot_id: Uuid, reason: String },
     #[error("The agent proxy did not apply its policy within {seconds} seconds")]
     Timeout { seconds: u64 },
+    #[error(
+        "The agent proxy refuses agent key {api_key_id}'s ended sessions, but {open} of their \
+         bindings still had connections open after {seconds} seconds"
+    )]
+    NotCut {
+        api_key_id: i32,
+        open: usize,
+        seconds: u64,
+    },
 }
 
 struct Registered {
@@ -64,6 +73,13 @@ struct Live {
     binding: Arc<SandboxBinding>,
     token_hash: String,
     api_key_id: i32,
+}
+
+/// A revoked binding whose connections may still be closing: kept until a
+/// key cut sees it closed, so a cut that timed out can be confirmed again.
+struct Cutting {
+    api_key_id: i32,
+    binding: Arc<SandboxBinding>,
 }
 
 /// What the listener looks a token up to: the binding that serves it, and
@@ -92,6 +108,11 @@ pub struct AgentGateway {
     /// Token hash -> route, read by the listener without locking.
     routes: ArcSwap<HashMap<String, Route>>,
     state: Mutex<State>,
+    /// Bindings a key cut revoked whose connections were not yet seen
+    /// closed. Held briefly, never across an await, and pruned of closed
+    /// bindings on every key cut and reconciliation, so it holds at most the
+    /// ended sessions whose tunnels are still closing.
+    cutting: std::sync::Mutex<Vec<Cutting>>,
     wake: Arc<Notify>,
     reconciler: std::sync::Mutex<Option<JoinHandle<()>>>,
     supervisor: listener::Supervisor,
@@ -121,6 +142,7 @@ impl AgentGateway {
             listener: ListenerIdentity::generate()?,
             routes: ArcSwap::from_pointee(HashMap::new()),
             state: Mutex::new(State::default()),
+            cutting: std::sync::Mutex::new(Vec::new()),
             wake: Arc::new(Notify::new()),
             reconciler: std::sync::Mutex::new(None),
             supervisor: listener::Supervisor::default(),
@@ -287,16 +309,55 @@ impl AgentGateway {
     /// longer holds live (revoked, expired, deleted, or its key no longer
     /// active), and cuts their tunnels now, without a reconciliation: a key
     /// change must not depend on one completing. Sessions of the key still
-    /// live (an expiry moved, not past) keep their binding. Waits for a
-    /// reconciliation under way, and fails if that and the read outlast the
-    /// deadline; nothing is cut halfway then, and calling it again confirms.
+    /// live (an expiry moved, not past) keep their binding. Succeeds only
+    /// once every connection those bindings opened is closed. Waits for a
+    /// reconciliation under way, and fails if that, the read and the closing
+    /// outlast the deadline; bindings still closing are kept, so calling it
+    /// again confirms them.
     pub async fn cut_ended_sessions_of_key(&self, api_key_id: i32) -> Result<usize, GatewayError> {
         let deadline = self.apply_deadline();
-        tokio::time::timeout(deadline, self.cut_ended_of_key(api_key_id))
+        let until = tokio::time::Instant::now() + deadline;
+        let cut = tokio::time::timeout(deadline, self.cut_ended_of_key(api_key_id))
             .await
             .map_err(|_| GatewayError::Timeout {
                 seconds: deadline.as_secs(),
-            })?
+            })??;
+        let closing: Vec<Arc<SandboxBinding>> = self
+            .cutting_lock()
+            .iter()
+            .filter(|cutting| cutting.api_key_id == api_key_id)
+            .map(|cutting| Arc::clone(&cutting.binding))
+            .collect();
+        let mut open = 0;
+        for binding in &closing {
+            let left = until.saturating_duration_since(tokio::time::Instant::now());
+            if let Err(error) = binding.revoke_and_wait(left).await {
+                tracing::warn!(api_key_id, %error, "An ended agent session's connections are still closing");
+                open += 1;
+            }
+        }
+        self.prune_cutting();
+        if open > 0 {
+            return Err(GatewayError::NotCut {
+                api_key_id,
+                open,
+                seconds: deadline.as_secs(),
+            });
+        }
+        Ok(cut)
+    }
+
+    fn cutting_lock(&self) -> std::sync::MutexGuard<'_, Vec<Cutting>> {
+        // The list holds no invariant a panicking holder could break.
+        self.cutting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Forgets the revoked bindings whose connections are all closed.
+    fn prune_cutting(&self) {
+        self.cutting_lock()
+            .retain(|cutting| cutting.binding.status().open_connections > 0);
     }
 
     async fn cut_ended_of_key(&self, api_key_id: i32) -> Result<usize, GatewayError> {
@@ -354,6 +415,11 @@ impl AgentGateway {
         }
         // Under the state lock, so no reconciliation publishes in between.
         self.routes.store(Arc::new(routes));
+        self.cutting_lock()
+            .extend(cut.iter().map(|binding| Cutting {
+                api_key_id,
+                binding: Arc::clone(binding),
+            }));
         if !cut.is_empty() {
             tracing::info!(
                 api_key_id,
@@ -362,6 +428,17 @@ impl AgentGateway {
             );
         }
         Ok(cut.len())
+    }
+
+    /// The binding serving live session `session_id`, so a test can watch
+    /// its connections after the session is cut.
+    #[cfg(test)]
+    pub(crate) async fn binding_of(&self, session_id: &str) -> Option<Arc<SandboxBinding>> {
+        let state = self.state.lock().await;
+        state
+            .live
+            .get(session_id)
+            .map(|live| Arc::clone(&live.binding))
     }
 
     /// Shortens how long session starts and ends wait for the proxy.
@@ -383,6 +460,7 @@ impl AgentGateway {
     /// Reads every live agent session and makes the data plane serve exactly
     /// those, renewing their lease.
     pub async fn reconcile(&self) -> Result<(), GatewayError> {
+        self.prune_cutting();
         let mut state = self.state.lock().await;
         #[cfg(test)]
         while self.stalled.load(std::sync::atomic::Ordering::Relaxed) {
