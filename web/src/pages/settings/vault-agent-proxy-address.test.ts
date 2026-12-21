@@ -11,6 +11,7 @@ test('bind addresses: IPv4 and IPv6 literals pass, host names and ports do not',
     '::',
     '::1',
     'fd00::5',
+    '::ffff:192.0.2.1',
   ]) {
     expect(isIpAddress(ok)).toBe(true)
   }
@@ -22,10 +23,14 @@ test('bind addresses: IPv4 and IPv6 literals pass, host names and ports do not',
     '01.2.3.4',
     '[::1]',
     ':::',
+    '::ffff:192.0.2.256',
   ]) {
     expect(isIpAddress(bad)).toBe(false)
   }
   expect(bindScope('0.0.0.0')).toBe('every IPv4 network interface')
   expect(bindScope('::')).toBe('every network interface')
+  expect(bindScope('0:0:0:0:0:0:0:0')).toBe('every network interface')
+  expect(bindScope('0::0')).toBe('every network interface')
+  expect(bindScope('::1')).toBe('address ::1 only')
   expect(bindScope('10.0.0.5')).toBe('address 10.0.0.5 only')
 })

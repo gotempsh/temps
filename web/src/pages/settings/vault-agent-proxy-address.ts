@@ -11,7 +11,8 @@ export const DEFAULT_BIND_ADDRESS = '0.0.0.0'
  */
 export function isIpAddress(value: string): boolean {
   const ipv4 = value.split('.')
-  if (ipv4.length === 4) {
+  // An IPv6 address may end in a dotted IPv4 one (::ffff:192.0.2.1).
+  if (!value.includes(':') && ipv4.length === 4) {
     return ipv4.every(
       (part) => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255
     )
@@ -28,6 +29,11 @@ export function isIpAddress(value: string): boolean {
 /** Where the port opens, in words. */
 export function bindScope(address: string): string {
   if (address === '0.0.0.0') return 'every IPv4 network interface'
-  if (address === '::') return 'every network interface'
+  if (isIpAddress(address) && address.includes(':')) {
+    // Compare the canonical form, so 0::0 reads like ::.
+    if (new URL(`http://[${address}]/`).hostname === '[::]') {
+      return 'every network interface'
+    }
+  }
   return `address ${address} only`
 }
