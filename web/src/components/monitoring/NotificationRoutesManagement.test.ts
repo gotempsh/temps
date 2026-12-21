@@ -442,7 +442,15 @@ describe('alarm coverage queries', () => {
         },
       ],
     })
+  })
+
+  it('knows a WAL archiving alarm of an unlinked database carries no project', () => {
     expect(walAlarmCoverageTargets([])).toEqual({
+      projectKnown: true,
+      targets: [{ query: WAL_ALARM_COVERAGE_QUERY }],
+    })
+    // The links could not be read: its project is unknown, not absent.
+    expect(walAlarmCoverageTargets(undefined)).toEqual({
       projectKnown: false,
       targets: [{ query: WAL_ALARM_COVERAGE_QUERY }],
     })

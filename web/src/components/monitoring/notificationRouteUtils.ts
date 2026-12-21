@@ -299,7 +299,9 @@ export const routeCreateBody = <T extends RouteFilterDraft>(draft: T) => {
   return body
 }
 
-// What the rule's notifications carry, so coverage matches the routes they really reach.
+// What the rule's notifications carry, so coverage matches the routes they really reach. Without
+// a project the question is about notifications that carry none, which routes filtered by project
+// do not receive.
 export function coverageQuery({
   severity,
   projectId,
@@ -358,17 +360,18 @@ export const cronAlarmCoverageQuery = (projectId: number) =>
     source: 'cron_monitor',
   })
 
-// What a database's WAL archiving alarm carries when its project is unknown: a critical metric
-// alert. Routes filtered by project still count, so a notice built on it can only say the alarm
-// may not reach anyone.
+// What the WAL archiving alarm of a database linked to no project carries: a critical metric
+// alert without a project, so only routes without a project filter deliver it.
 export const WAL_ALARM_COVERAGE_QUERY = coverageQuery({
   severity: 'critical',
   source: 'metric_alert',
 })
 
 // The coverage questions for a database's WAL archiving alarm. The alarm carries one of the
-// projects the database is linked to and no environment, so each linked project is asked about;
-// with no link known the alarm's project is unknown and only the source and severity are asked.
+// projects the database is linked to and no environment, so each linked project is asked about.
+// Linked to none, it carries no project. Without the links (`undefined`) its project is unknown:
+// the same question still tells whether the alarm arrives whatever its project is, but a "no"
+// only means it may not arrive.
 export function walAlarmCoverageTargets(
   links: readonly { project: { id: number; slug: string } }[] | undefined
 ): {
@@ -383,7 +386,7 @@ export function walAlarmCoverageTargets(
     projects.set(link.project.id, link.project.slug)
   if (projects.size === 0)
     return {
-      projectKnown: false,
+      projectKnown: links !== undefined,
       targets: [{ query: WAL_ALARM_COVERAGE_QUERY }],
     }
   return {

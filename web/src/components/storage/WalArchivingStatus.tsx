@@ -108,6 +108,7 @@ function WalArchivingStatusForService({ serviceId, snapshot }: Props) {
         targets.length > 1 ? targets[uncovered]?.projectSlug : undefined
       }
       coverageUncertain={!projectKnown}
+      coverageUnlinked={links.data?.length === 0}
       returnTo={locationPath(location)}
       testing={test.isPending}
       result={test.data}
@@ -148,8 +149,10 @@ interface ViewProps {
   coverage?: NotificationDeliveryCoverageResponse
   // The database is linked to several projects, and this one's alarms are not covered.
   coverageProject?: string
-  // The alarm's project is unknown, so `coverage` may count routes of other projects.
+  // The alarm's project is unknown, so a route filtered to it may still deliver the alarm.
   coverageUncertain?: boolean
+  // The database is linked to no project, so routes filtered by project never deliver its alarms.
+  coverageUnlinked?: boolean
   returnTo: string
   testing: boolean
   result?: ArchiveTargetTestResponse
@@ -162,6 +165,7 @@ export function WalArchivingStatusView({
   coverage,
   coverageProject,
   coverageUncertain = false,
+  coverageUnlinked = false,
   returnTo,
   testing,
   result,
@@ -243,6 +247,9 @@ export function WalArchivingStatusView({
           {coverageProject ? ` for project ${coverageProject}` : ''}. The
           &ldquo;WAL archiving failing&rdquo; and &ldquo;WAL backlog&rdquo;
           alarms still fire on this page.{' '}
+          {coverageUnlinked
+            ? 'This database is not linked to a project, so only a route without a project filter delivers them. '
+            : null}
           <Link
             to={withReturnTo(
               coverage.setup_path ?? '/settings/notifications/new',

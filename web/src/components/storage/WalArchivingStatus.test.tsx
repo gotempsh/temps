@@ -32,6 +32,7 @@ function render(props: {
   coverage?: NotificationDeliveryCoverageResponse
   coverageProject?: string
   coverageUncertain?: boolean
+  coverageUnlinked?: boolean
   result?: ArchiveTargetTestResponse
   testError?: { message: string; setupPath?: string }
 }): string {
@@ -42,6 +43,7 @@ function render(props: {
         coverage={props.coverage}
         coverageProject={props.coverageProject}
         coverageUncertain={props.coverageUncertain}
+        coverageUnlinked={props.coverageUnlinked}
         returnTo="/storage/7"
         testing={false}
         result={props.result}
@@ -256,6 +258,24 @@ describe('WalArchivingStatusView', () => {
     html = render({ coverage: uncovered, coverageProject: 'shop' })
     expect(html).toContain('Archiving alarms may not notify anyone')
     expect(html).toContain('for project shop')
+    expect(html).not.toContain('not linked to a project')
+  })
+
+  test('for a database linked to no project it says which routes deliver its alarms', () => {
+    const html = render({
+      coverage: {
+        configured: false,
+        reason: 'No enabled notification route sends critical notifications',
+        setup_path: '/settings/notifications?tab=routes',
+        severity: 'critical',
+        provider_ids: [],
+        route_ids: [],
+        cloud_delivery: false,
+      },
+      coverageUnlinked: true,
+    })
+    expect(html).toContain('Archiving alarms won&#x27;t notify anyone yet')
+    expect(html).toContain('only a route without a project filter')
   })
 
   test('with notifications configured there is no onboarding notice', () => {
