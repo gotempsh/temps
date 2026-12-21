@@ -554,6 +554,14 @@ pub enum MetricDrainError {
         source: temps_cloud_client::ConsentLookupError,
     },
 
+    #[error(
+        "Temps Cloud telemetry export was switched off, or the Cloud link changed, while a \
+         metric batch was being sent; {held_back} row(s) were not sent and stay queued with \
+         their attempt given back, and {delivered} row(s) Cloud had already accepted are \
+         recorded as delivered"
+    )]
+    ExportStopped { delivered: usize, held_back: usize },
+
     #[error("Temps Cloud rejected an insert into {target_table} ({row_count} row(s)): {source}")]
     Insert {
         target_table: String,
@@ -594,6 +602,12 @@ pub struct MetricDrainOutcome {
 /// lowered, or it was deleted) is dead-lettered, never sent. A downgrade is
 /// refused while rows are queued, but an ingest that resolved the project's
 /// policy before the downgrade can still enqueue after its check.
+/// How long the drain waits for the batch's projects' current consent. The
+/// metric worker is the only drain of metric rows, so a stalled read must not
+/// hold every project's metrics back; it matches the bound the span outbox
+/// and the mirror put on the same read.
+const CONSENT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub async fn drain_metric_outbox_batch(
     link: &temps_cloud_client::CloudLink,
     outbox: &temps_cloud_client::TelemetryOutbox,
@@ -748,7 +762,21 @@ pub async fn drain_metric_outbox_batch(
     batch_projects.sort_unstable();
     batch_projects.dedup();
     if !batch_projects.is_empty() {
-        let current = match consent.current_consent(&batch_projects).await {
+        let read = tokio::time::timeout(
+            CONSENT_READ_TIMEOUT,
+            consent.current_consent(&batch_projects),
+        )
+        .await
+        .unwrap_or_else(|_elapsed| {
+            Err(temps_cloud_client::ConsentLookupError {
+                reason: format!(
+                    "the read did not answer within {} s",
+                    CONSENT_READ_TIMEOUT.as_secs()
+                ),
+                project_ids: batch_projects.clone(),
+            })
+        });
+        let current = match read {
             Ok(current) => current,
             Err(source) => {
                 give_back_claim(outbox, &claimed_ids).await;
@@ -788,10 +816,25 @@ pub async fn drain_metric_outbox_batch(
         }
     }
 
+    // `client` holds the credential it was built with, so it would keep
+    // sending after export is switched off or the link moves on (both bump
+    // the generation). The link is checked again before every insert,
+    // including the first, which follows the consent read above: an operator
+    // who switches export off while it waits stops the batch here.
+    let export_open = || link.telemetry_enabled() && link.mirror_generation() == generation;
+    let tables: Vec<(String, Vec<(i64, CloudMetricRow)>)> = by_table.into_iter().collect();
     let mut delivered_ids = Vec::new();
-    for (target_table, rows) in by_table {
+    let mut held_back: Vec<i64> = Vec::new();
+    for (index, (target_table, rows)) in tables.iter().enumerate() {
+        if !export_open() {
+            held_back = tables[index..]
+                .iter()
+                .flat_map(|(_, rows)| rows.iter().map(|(id, _)| *id))
+                .collect();
+            break;
+        }
         let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
-        match insert_batch(&client, &target_table, &rows).await {
+        match insert_batch(&client, target_table, rows).await {
             Ok(()) => delivered_ids.extend(ids),
             Err(source) => {
                 // Left `pending` (not dead-lettered): a rejected insert may be
@@ -802,7 +845,7 @@ pub async fn drain_metric_outbox_batch(
                 let reason = source.to_string();
                 let _ = outbox.record_attempt_failure(&ids, &reason).await;
                 return Err(MetricDrainError::Insert {
-                    target_table,
+                    target_table: target_table.clone(),
                     row_count: rows.len(),
                     source,
                 });
@@ -819,6 +862,20 @@ pub async fn drain_metric_outbox_batch(
                     detail: source.to_string(),
                 },
             })?;
+    }
+
+    if !held_back.is_empty() {
+        tracing::warn!(
+            outbox_ids = ?held_back,
+            delivered = delivered_ids.len(),
+            "Temps Cloud telemetry export was switched off or the Cloud link changed while a \
+             metric batch was being sent; the rest of the batch stays queued"
+        );
+        give_back_claim(outbox, &held_back).await;
+        return Err(MetricDrainError::ExportStopped {
+            delivered: delivered_ids.len(),
+            held_back: held_back.len(),
+        });
     }
 
     Ok(MetricDrainOutcome {
@@ -1111,6 +1168,140 @@ mod tests {
                 reason: "connection reset".to_string(),
             })
         }
+    }
+
+    /// The operator switches telemetry export off while the consent is being
+    /// read; the project still answers queryable.
+    struct SwitchesExportOffWhileReading<'a> {
+        link: &'a temps_cloud_client::CloudLink,
+    }
+
+    #[async_trait::async_trait]
+    impl temps_cloud_client::ConsentReprojector for SwitchesExportOffWhileReading<'_> {
+        async fn current_consent(
+            &self,
+            project_ids: &[i32],
+        ) -> Result<temps_cloud_client::AttributeConsent, temps_cloud_client::ConsentLookupError>
+        {
+            self.link
+                .set_feature_switches(temps_cloud_client::CloudFeatureSwitches::default())
+                .expect("switch telemetry export off");
+            QueryableConsent.current_consent(project_ids).await
+        }
+    }
+
+    /// The consent read never answers (a lock held on `projects`).
+    struct StalledConsent;
+
+    #[async_trait::async_trait]
+    impl temps_cloud_client::ConsentReprojector for StalledConsent {
+        async fn current_consent(
+            &self,
+            _project_ids: &[i32],
+        ) -> Result<temps_cloud_client::AttributeConsent, temps_cloud_client::ConsentLookupError>
+        {
+            std::future::pending().await
+        }
+    }
+
+    /// A claim of one row whose drain gives the attempt back: the claim, then
+    /// the release.
+    fn claim_then_give_back(
+        link: &temps_cloud_client::CloudLink,
+        id: i64,
+    ) -> Arc<sea_orm::DatabaseConnection> {
+        Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![current_row_claim(link, id)]])
+                .append_exec_results(vec![sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        )
+    }
+
+    fn assert_claimed_then_given_back(db: Arc<sea_orm::DatabaseConnection>) {
+        let log = Arc::try_unwrap(db)
+            .expect("the only handle")
+            .into_transaction_log();
+        assert_eq!(log.len(), 2, "claim, then give the attempt back: {log:?}");
+        assert!(
+            format!("{:?}", log[1]).contains("attempts = GREATEST(attempts - 1, 0)"),
+            "{:?}",
+            log[1]
+        );
+    }
+
+    /// The insert client was built, and the generation checked, before the
+    /// consent read. Export switched off during the read must still stop
+    /// the batch: nothing is inserted and the attempt is given back.
+    #[tokio::test]
+    async fn export_switched_off_during_the_consent_read_sends_nothing() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = linked_metric_link(&directory);
+        let db = claim_then_give_back(&link, 6);
+        let outbox = temps_cloud_client::TelemetryOutbox::new(
+            db.clone(),
+            temps_entities::cloud_telemetry_outbox::CloudTelemetryOutboxEntityType::Metric,
+            1_000_000,
+        );
+
+        let error = drain_metric_outbox_batch(
+            &link,
+            &outbox,
+            &SwitchesExportOffWhileReading { link: &link },
+            10,
+        )
+        .await
+        .expect_err("a batch whose export was switched off is not sent");
+
+        assert!(
+            matches!(
+                error,
+                MetricDrainError::ExportStopped {
+                    delivered: 0,
+                    held_back: 1
+                }
+            ),
+            "{error:?}"
+        );
+        drop(outbox);
+        assert_claimed_then_given_back(db);
+    }
+
+    /// A consent read that never answers gives up at its deadline, so the
+    /// only metric worker keeps moving (and can see cancellation).
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_consent_read_gives_up_at_its_deadline_and_gives_the_attempt_back() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = linked_metric_link(&directory);
+        let db = claim_then_give_back(&link, 7);
+        let outbox = temps_cloud_client::TelemetryOutbox::new(
+            db.clone(),
+            temps_entities::cloud_telemetry_outbox::CloudTelemetryOutboxEntityType::Metric,
+            1_000_000,
+        );
+
+        let started = tokio::time::Instant::now();
+        let error = drain_metric_outbox_batch(&link, &outbox, &StalledConsent, 10)
+            .await
+            .expect_err("a batch whose consent never answers is not sent");
+        assert_eq!(
+            started.elapsed(),
+            CONSENT_READ_TIMEOUT,
+            "the drain waits for the consent read exactly until its deadline"
+        );
+
+        match &error {
+            MetricDrainError::Consent { source } => {
+                assert_eq!(source.project_ids, vec![9]);
+                assert!(source.reason.contains("within 10 s"), "{error}");
+            }
+            other => panic!("expected a consent error, got {other:?}"),
+        }
+        drop(outbox);
+        assert_claimed_then_given_back(db);
     }
 
     /// A current-credential row for project 9, claimed as outbox row `id`.
