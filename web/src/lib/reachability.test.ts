@@ -19,6 +19,7 @@ import {
   canResumeRun,
   canUndoRun,
   undoResultsByOutcome,
+  undoneMessage,
   conflictChoices,
   conflictSubject,
   conflictsToDecide,
@@ -255,6 +256,42 @@ describe('runs', () => {
     expect(failed.map((u) => u.error)).toEqual(['the provider is down'])
     // A run undone with a record kept on purpose offers no second undo.
     expect(canUndoRun(undone)).toBe(false)
+  })
+
+  test('the undone toast says when something was kept on purpose', () => {
+    const domain = {
+      type: 'custom_domain' as const,
+      id: 4,
+      domain: 'app.example.com',
+    }
+    const removed = {
+      resource: domain,
+      label: 'Detached app.example.com',
+      ok: true,
+    }
+    expect(
+      undoneMessage(run({ state: 'undone', created: [], undo: [removed] }))
+    ).toBe('Undone: everything it created is removed')
+    const kept = run({
+      state: 'undone',
+      created: [],
+      undo: [
+        removed,
+        {
+          resource: {
+            type: 'custom_domain' as const,
+            id: 5,
+            domain: 'api.example.com',
+          },
+          label: 'Kept api.example.com',
+          ok: true,
+          kept: 'another setup still serves it',
+        },
+      ],
+    })
+    expect(undoneMessage(kept)).toBe(
+      'Undone. Some items were kept on purpose: see below'
+    )
   })
 
   test('a removal that failed and then succeeded shows only as removed', () => {

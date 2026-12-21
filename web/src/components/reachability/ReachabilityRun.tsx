@@ -46,6 +46,7 @@ import {
   resumeNeedsTailscaleCredential,
   resumeNeedsToken,
   TAILSCALE_RESUME_FIELDS,
+  undoneMessage,
   undoResultsByOutcome,
 } from '@/lib/reachability'
 import { RUN_STATE_LABELS, runPollInterval } from '@/lib/reachability-page'
@@ -104,8 +105,7 @@ export function ReachabilityRun({
     ...undoReachabilityRunMutation(),
     onSuccess: (undone) => {
       show(undone)
-      if (undone.state === 'undone')
-        toast.success('Undone: everything it created is removed')
+      if (undone.state === 'undone') toast.success(undoneMessage(undone))
     },
     onError: (error, variables) => {
       handleSensitiveActionError(error, () => undo.mutate(variables))

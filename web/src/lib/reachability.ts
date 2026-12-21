@@ -281,6 +281,18 @@ export function undoResultsByOutcome(run: RunView): {
 }
 
 /**
+ * The toast for a finished undo. "Everything it created is removed" only
+ * when that is true: an undo that kept something on purpose (a record another
+ * setup still uses, a binding put back on the worker that serves it) says so,
+ * and points at the results listing what and why.
+ */
+export function undoneMessage(run: RunView): string {
+  return undoResultsByOutcome(run).kept.length > 0
+    ? 'Undone. Some items were kept on purpose: see below'
+    : 'Undone: everything it created is removed'
+}
+
+/**
  * The journal entries waiting for the user's decision (ADR 064 D4): while
  * going forward every one in conflict; while undo is paused, the ones undo
  * stopped at (a conflict found before writing has nothing to put back).
