@@ -667,7 +667,7 @@ impl TraefikDiscoveryAdminService {
 
         // 3. domains — a row for this host owned by a different certificate.
         let domain_row = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(host))
+            .filter(domains::live_named([host]))
             .one(self.db.as_ref())
             .await
             .map_err(|e| {
@@ -1006,7 +1006,7 @@ impl TraefikDiscoveryAdminService {
         // and mark it authorized.
         let now = chrono::Utc::now();
         let domain_id = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(host.clone()))
+            .filter(domains::live_named([host.as_str()]))
             .one(self.db.as_ref())
             .await
             .map_err(|e| {
@@ -1959,6 +1959,9 @@ mod tests {
             on_demand_failure_streak: 0,
             on_demand_last_failure_at: None,
             failure_cause: None,
+            superseded_at: None,
+            superseded_by_id: None,
+            original_domain: None,
             created_at: now,
             updated_at: now,
         };
@@ -2033,6 +2036,9 @@ mod tests {
             on_demand_failure_streak: 0,
             on_demand_last_failure_at: None,
             failure_cause: None,
+            superseded_at: None,
+            superseded_by_id: None,
+            original_domain: None,
             created_at: now,
             updated_at: now,
         };

@@ -739,6 +739,9 @@ mod tests {
             on_demand_failure_streak: 0,
             on_demand_last_failure_at: None,
             failure_cause: None,
+            superseded_at: None,
+            superseded_by_id: None,
+            original_domain: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }

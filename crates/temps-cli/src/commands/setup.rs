@@ -1310,6 +1310,8 @@ async fn import_external_certificate(
 ) -> anyhow::Result<domains::Model> {
     use chrono::Utc;
 
+    let domain = crate::commands::domain::storable_domain_name(domain)?;
+    let domain = domain.as_str();
     let is_wildcard = domain.starts_with("*.");
 
     // Encrypt the private key
@@ -1318,10 +1320,7 @@ async fn import_external_certificate(
         .map_err(|e| anyhow::anyhow!("Failed to encrypt private key: {}", e))?;
 
     // Check if domain already exists
-    let existing = domains::Entity::find()
-        .filter(domains::Column::Domain.eq(domain))
-        .one(db)
-        .await?;
+    let existing = domains::find_live(db, domain).await?;
 
     if let Some(existing_domain) = existing {
         // Update existing domain
@@ -2580,13 +2579,8 @@ impl SetupCommand {
                         "{} Domain already exists, using existing record",
                         "ℹ".bright_blue()
                     ));
-                    rt.block_on(async {
-                        domains::Entity::find()
-                            .filter(domains::Column::Domain.eq(&wildcard_domain))
-                            .one(db.as_ref())
-                            .await
-                    })?
-                    .ok_or_else(|| anyhow::anyhow!("Domain not found after creation error"))?
+                    rt.block_on(domains::find_live(db.as_ref(), &wildcard_domain))?
+                        .ok_or_else(|| anyhow::anyhow!("Domain not found after creation error"))?
                 } else {
                     println!();
                     return Err(anyhow::anyhow!("Failed to create domain: {}", e));

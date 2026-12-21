@@ -205,6 +205,17 @@ pub enum DomainServiceError {
     NotFound(String),
     #[error("Invalid domain: {0}")]
     InvalidDomain(String),
+    /// A name with characters beyond ASCII: no TLS client asks for one, and
+    /// the database's and the runtime's lowercasing disagree on them.
+    #[error("Domain {domain} is not ASCII; enter an international name as punycode (xn--...)")]
+    NotAscii { domain: String },
+    /// The row is a duplicate set aside for the live row of the same name
+    /// (`superseded_at`): it is never issued for, renewed or served.
+    #[error(
+        "Domain {domain_id} ({domain}) is a duplicate of another domain of the same name and \
+         is no longer used; act on that domain instead, or delete this one"
+    )]
+    Superseded { domain_id: i32, domain: String },
     #[error("Challenge error: {0}")]
     Challenge(String),
 
@@ -597,6 +608,11 @@ impl DomainService {
             domain_name, challenge_type
         );
 
+        if !domains::is_storable_name(domain_name) {
+            return Err(DomainServiceError::NotAscii {
+                domain: domain_name.to_string(),
+            });
+        }
         // Validate domain format
         if !self.is_valid_domain(domain_name) {
             return Err(DomainServiceError::InvalidDomain(format!(
@@ -619,7 +635,7 @@ impl DomainService {
 
         // Check if domain already exists
         if let Some(_existing) = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain_name))
+            .filter(domains::live_named([domain_name]))
             .one(self.db.as_ref())
             .await?
         {
@@ -648,7 +664,19 @@ impl DomainService {
             ..Default::default()
         };
 
-        let domain = new_domain.insert(self.db.as_ref()).await?;
+        // A create racing this one for the same name loses on the unique
+        // index of live names, and gets the same answer as if it had come
+        // second.
+        let domain = new_domain.insert(self.db.as_ref()).await.map_err(|error| {
+            if matches!(
+                error.sql_err(),
+                Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+            ) {
+                DomainServiceError::InvalidDomain(format!("Domain {} already exists", domain_name))
+            } else {
+                DomainServiceError::Database(error)
+            }
+        })?;
 
         debug!(
             "Domain created successfully: {} with ID: {} using {} challenge",
@@ -1166,14 +1194,25 @@ impl DomainService {
     ) -> Result<domains::Model, DomainServiceError> {
         match target {
             DomainLookup::Name(name) => domains::Entity::find()
-                .filter(domains::Column::Domain.eq(name))
+                .filter(domains::live_named([name]))
                 .one(self.db.as_ref())
                 .await?
                 .ok_or_else(|| DomainServiceError::NotFound(name.to_string())),
-            DomainLookup::Id(id) => domains::Entity::find_by_id(id)
-                .one(self.db.as_ref())
-                .await?
-                .ok_or_else(|| DomainServiceError::NotFound(format!("domain id {id}"))),
+            DomainLookup::Id(id) => {
+                let row = domains::Entity::find_by_id(id)
+                    .one(self.db.as_ref())
+                    .await?
+                    .ok_or_else(|| DomainServiceError::NotFound(format!("domain id {id}")))?;
+                // Every caller issues a certificate: never for a duplicate,
+                // which nothing serves.
+                if row.superseded_at.is_some() {
+                    return Err(DomainServiceError::Superseded {
+                        domain_id: row.id,
+                        domain: row.domain,
+                    });
+                }
+                Ok(row)
+            }
         }
     }
 
@@ -1340,6 +1379,7 @@ impl DomainService {
                 // removed); then the update fails and the copy, with its
                 // encrypted private key, must not be left behind either.
                 let acme_cert = tls_acme_certificates::ActiveModel {
+                    domain_id: Set(Some(domain.id)),
                     domain: Set(domain_name.to_string()),
                     certificate: Set(certificate.certificate_pem.clone()),
                     private_key: Set(encrypted_private_key.clone()),
@@ -1543,7 +1583,7 @@ impl DomainService {
         domain_name: &str,
     ) -> Result<Option<domains::Model>, DomainServiceError> {
         let domain = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain_name))
+            .filter(domains::live_named([domain_name]))
             .one(self.db.as_ref())
             .await?;
         Ok(domain)
@@ -1607,7 +1647,7 @@ impl DomainService {
     ) -> Result<Option<ChallengeData>, DomainServiceError> {
         // Get domain to find its ID
         let domain = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain_name))
+            .filter(domains::live_named([domain_name]))
             .one(self.db.as_ref())
             .await?;
 
@@ -1658,13 +1698,16 @@ impl DomainService {
         Ok(None)
     }
 
-    /// Delete a domain
+    /// Delete the live domain named `domain_name` (any spelling), with its
+    /// ACME orders and certificate copies, which go with the row (`ON DELETE
+    /// CASCADE`), so no private key copy outlives it, whatever writes the row
+    /// at the same moment. A duplicate set aside for it is deleted by id
+    /// ([`Self::delete_domain_by_id`]).
     pub async fn delete_domain(&self, domain_name: &str) -> Result<(), DomainServiceError> {
         info!("Deleting domain: {}", domain_name);
 
-        // Delete from domains table
         let result = domains::Entity::delete_many()
-            .filter(domains::Column::Domain.eq(domain_name))
+            .filter(domains::live_named([domain_name]))
             .exec(self.db.as_ref())
             .await?;
 
@@ -1672,14 +1715,100 @@ impl DomainService {
             return Err(DomainServiceError::NotFound(domain_name.to_string()));
         }
 
-        // Clean up related data - acme_orders will be deleted via ON DELETE CASCADE
-        tls_acme_certificates::Entity::delete_many()
-            .filter(tls_acme_certificates::Column::Domain.eq(domain_name))
-            .exec(self.db.as_ref())
-            .await?;
-
         info!("Domain deleted successfully: {}", domain_name);
         Ok(())
+    }
+
+    /// Delete the domain row `domain_id`, live or a superseded duplicate,
+    /// with its ACME orders and certificate copies (`ON DELETE CASCADE`).
+    /// Returns the row deleted. Deleting a live row leaves its duplicates
+    /// set aside: they stay listed until deleted.
+    pub async fn delete_domain_by_id(
+        &self,
+        domain_id: i32,
+    ) -> Result<domains::Model, DomainServiceError> {
+        let row = domains::Entity::find_by_id(domain_id)
+            .one(self.db.as_ref())
+            .await?
+            .ok_or_else(|| DomainServiceError::NotFound(format!("domain id {domain_id}")))?;
+        let result = domains::Entity::delete_by_id(row.id)
+            .exec(self.db.as_ref())
+            .await?;
+        if result.rows_affected == 0 {
+            return Err(DomainServiceError::NotFound(format!(
+                "domain id {domain_id}"
+            )));
+        }
+        info!(domain_id = row.id, domain = %row.domain, "Domain deleted by id");
+        Ok(row)
+    }
+
+    /// Delete the `domains` row a caller created itself, and nothing else:
+    /// the row with id `domain_id`, together with its certificate copies,
+    /// which go with it (`tls_acme_certificates.domain_id`). A primary key is never reused, so a row
+    /// someone created later under any spelling of `name` is never reached;
+    /// a caller that never kept the id cannot prove which row it made and
+    /// must not call this.
+    ///
+    /// The row is left alone, and [`CreatedDomainRemoval::Replaced`] says
+    /// why, when it is no longer the one the caller made: its name changed,
+    /// or it now holds an imported certificate (`verification_method =
+    /// manual`), which replaced the one the caller ordered. The row is read
+    /// `FOR UPDATE` and deleted only while it still matches what was read,
+    /// so an import committing at the same moment either lands first and
+    /// is seen, or waits and finds the row gone; it is never deleted after
+    /// it landed. A row already gone is [`CreatedDomainRemoval::AlreadyGone`].
+    pub async fn delete_created_domain(
+        &self,
+        domain_id: i32,
+        name: &str,
+    ) -> Result<CreatedDomainRemoval, DomainServiceError> {
+        use sea_orm::QuerySelect;
+        let txn = self.db.begin().await?;
+        let Some(row) = domains::Entity::find_by_id(domain_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+        else {
+            return Ok(CreatedDomainRemoval::AlreadyGone);
+        };
+        if normalize_domain_name(&row.domain) != normalize_domain_name(name) {
+            return Ok(CreatedDomainRemoval::Replaced {
+                domain_id: row.id,
+                reason: format!("it is now named {} instead of {name}", row.domain),
+            });
+        }
+        if row.verification_method == "manual" {
+            return Ok(CreatedDomainRemoval::Replaced {
+                domain_id: row.id,
+                reason: format!(
+                    "it now holds a certificate imported for {} after it was created",
+                    row.domain
+                ),
+            });
+        }
+        // The guard travels with the delete too: whatever wrote the row
+        // since it was read leaves it in place.
+        let deleted = domains::Entity::delete_many()
+            .filter(domains::Column::Id.eq(row.id))
+            .filter(domains::Column::Domain.eq(row.domain.as_str()))
+            .filter(domains::Column::VerificationMethod.ne("manual"))
+            .filter(domains::Column::UpdatedAt.eq(row.updated_at))
+            .exec(&txn)
+            .await?;
+        if deleted.rows_affected == 0 {
+            return Ok(CreatedDomainRemoval::Replaced {
+                domain_id: row.id,
+                reason: format!("{} changed while undo was removing it", row.domain),
+            });
+        }
+        txn.commit().await?;
+        info!(
+            domain_id = row.id,
+            domain = %row.domain,
+            "Deleted the domain row its creator asked to remove"
+        );
+        Ok(CreatedDomainRemoval::Deleted { domain_id: row.id })
     }
 
     /// Cancel an existing ACME order for a domain and allow creating a new one
@@ -1692,7 +1821,7 @@ impl DomainService {
 
         // Find the domain
         let domain = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain_name))
+            .filter(domains::live_named([domain_name]))
             .one(self.db.as_ref())
             .await?
             .ok_or_else(|| DomainServiceError::NotFound(domain_name.to_string()))?;
@@ -2117,7 +2246,7 @@ impl DomainService {
             let served: std::collections::HashSet<String> = domains::Entity::find()
                 .select_only()
                 .column(domains::Column::Domain)
-                .filter(domains::Column::Domain.is_in(candidates))
+                .filter(domains::live_named(candidates))
                 .filter(domains::Column::Certificate.is_not_null())
                 .filter(domains::Column::PrivateKey.is_not_null())
                 .into_tuple::<String>()
@@ -2154,7 +2283,7 @@ impl DomainService {
                 .column(domains::Column::Domain)
                 .column(domains::Column::Certificate)
                 .column(domains::Column::ExpirationTime)
-                .filter(domains::Column::Domain.is_in(wildcards))
+                .filter(domains::live_named(wildcards))
                 .filter(domains::Column::Certificate.is_not_null())
                 .filter(domains::Column::PrivateKey.is_not_null())
                 .into_tuple::<(String, String, Option<DateTime<Utc>>)>()
@@ -2196,7 +2325,7 @@ impl DomainService {
         }
 
         match domains::Entity::find()
-            .filter(domains::Column::Domain.eq(hostname))
+            .filter(domains::live_named([hostname]))
             .one(self.db.as_ref())
             .await?
         {
@@ -2241,7 +2370,7 @@ impl DomainService {
             }
             None => {
                 let new_domain = domains::ActiveModel {
-                    domain: Set(hostname.to_string()),
+                    domain: Set(domains::normalize_name(hostname)),
                     status: Set("on_demand_issuing".to_string()),
                     is_wildcard: Set(false),
                     verification_method: Set("http-01".to_string()),
@@ -2341,7 +2470,7 @@ impl DomainService {
         use sea_orm::QuerySelect;
         let txn = self.db.begin().await?;
         let domain = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(hostname))
+            .filter(domains::live_named([hostname]))
             .lock_exclusive()
             .one(&txn)
             .await?
@@ -2581,17 +2710,17 @@ impl DomainService {
         };
 
         let domain_rows = domains::Entity::find()
-            .filter(domains::Column::Domain.is_in(hostnames))
+            .filter(domains::live_named(hostnames))
             .all(self.db.as_ref())
             .await?;
 
         let rows = attempts
             .into_iter()
             .map(|attempt| {
-                let domain = domain_rows
-                    .iter()
-                    .find(|d| d.domain == attempt.hostname)
-                    .cloned();
+                // Live rows are stored under the normalized name; an attempt
+                // records the hostname as the client sent it.
+                let name = domains::normalize_name(&attempt.hostname);
+                let domain = domain_rows.iter().find(|d| d.domain == name).cloned();
                 OnDemandAttemptWithDomain { attempt, domain }
             })
             .collect();
@@ -2608,7 +2737,7 @@ impl DomainService {
         hostname: &str,
     ) -> Result<OnDemandCertStatus, DomainServiceError> {
         let domain = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(hostname))
+            .filter(domains::live_named([hostname]))
             .one(self.db.as_ref())
             .await?;
         let latest_attempt = self.latest_on_demand_attempt(hostname).await?;
@@ -2644,7 +2773,7 @@ impl DomainService {
             }
 
             // Check characters (alphanumeric and hyphens, but not starting/ending with hyphen)
-            if !part.chars().all(|c| c.is_alphanumeric() || c == '-') {
+            if !part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
                 return false;
             }
 
@@ -2664,15 +2793,7 @@ impl DomainService {
 /// This is idempotent: `normalize_domain_name(normalize_domain_name(name))`
 /// always equals `normalize_domain_name(name)`.
 pub fn normalize_domain_name(name: &str) -> String {
-    let mut normalized = name.trim();
-    loop {
-        let trimmed = normalized.trim_end_matches('.').trim_end();
-        if trimmed == normalized {
-            break;
-        }
-        normalized = trimmed;
-    }
-    normalized.to_ascii_lowercase()
+    domains::normalize_name(name)
 }
 
 #[derive(Debug, Clone)]
@@ -2695,6 +2816,17 @@ pub struct ChallengeData {
 pub struct OnDemandAttemptWithDomain {
     pub attempt: on_demand_cert_attempts::Model,
     pub domain: Option<domains::Model>,
+}
+
+/// What [`DomainService::delete_created_domain`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreatedDomainRemoval {
+    /// The row and its certificates were deleted.
+    Deleted { domain_id: i32 },
+    /// No such row is left: nothing to delete.
+    AlreadyGone,
+    /// The row is no longer the one its creator made, so it was kept.
+    Replaced { domain_id: i32, reason: String },
 }
 
 /// Current on-demand cert status for a single hostname: the authoritative
@@ -5518,6 +5650,9 @@ mod tests {
             on_demand_failure_streak: 0,
             on_demand_last_failure_at: None,
             failure_cause: None,
+            superseded_at: None,
+            superseded_by_id: None,
+            original_domain: None,
             created_at: now,
             updated_at: now,
         }
@@ -7140,6 +7275,174 @@ mod tests {
         assert!(
             replacement.is_some(),
             "the replacement order is left to be finalized"
+        );
+    }
+
+    /// A superseded duplicate of `name`, as the canonical-row migration
+    /// leaves one: never served, renewed or issued for.
+    async fn superseded_row(db: &DatabaseConnection, name: &str) -> domains::Model {
+        domains::ActiveModel {
+            domain: Set(name.to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            superseded_at: Set(Some(Utc::now())),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("insert superseded row")
+    }
+
+    async fn reread(db: &DatabaseConnection, id: i32) -> Option<domains::Model> {
+        domains::Entity::find_by_id(id)
+            .one(db)
+            .await
+            .expect("read row")
+    }
+
+    #[tokio::test]
+    async fn an_on_demand_failure_never_touches_a_superseded_duplicate() {
+        let Some((service, db, _guard)) =
+            on_demand_service(OnDemandMockMode::Fail("challenge refused".to_string())).await
+        else {
+            return;
+        };
+        let duplicate = superseded_row(db.as_ref(), "dup.example.test").await;
+
+        let result = service
+            .provision_on_demand(
+                "dup.example.test",
+                "ops@example.test",
+                &TestBudget::unlimited(),
+            )
+            .await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(
+            reread(db.as_ref(), duplicate.id).await,
+            Some(duplicate.clone())
+        );
+        let live = domains::find_live(db.as_ref(), "dup.example.test")
+            .await
+            .unwrap()
+            .expect("the failure is recorded on a live row");
+        assert_ne!(live.id, duplicate.id);
+        assert!(live.on_demand_failure_streak > 0, "{live:?}");
+    }
+
+    #[tokio::test]
+    async fn the_certificates_list_shows_the_live_row_for_an_attempt_in_any_spelling() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::ImmediateCert).await
+        else {
+            return;
+        };
+        superseded_row(db.as_ref(), "List.Example.test").await;
+        let live = service
+            .create_domain("list.example.test", "http-01")
+            .await
+            .unwrap();
+        temps_entities::on_demand_cert_attempts::ActiveModel {
+            hostname: Set("List.Example.test".to_string()),
+            trigger: Set("tls_callback".to_string()),
+            outcome: Set("failed".to_string()),
+            created_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+
+        let (rows, total) = service.list_on_demand_attempts(1, 20).await.unwrap();
+
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].domain.as_ref().map(|d| d.id), Some(live.id));
+    }
+
+    #[tokio::test]
+    async fn renewing_by_name_acts_on_the_live_row_and_never_on_a_duplicate() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::ImmediateCert).await
+        else {
+            return;
+        };
+        let duplicate = superseded_row(db.as_ref(), "renew.example.test").await;
+        let live = service
+            .create_domain("renew.example.test", "http-01")
+            .await
+            .unwrap();
+
+        service
+            .request_challenge("Renew.Example.test", "ops@example.test")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            reread(db.as_ref(), duplicate.id).await,
+            Some(duplicate.clone())
+        );
+        assert_ne!(
+            reread(db.as_ref(), live.id).await,
+            Some(live),
+            "the renewal ran on the live row"
+        );
+        let error = service
+            .request_challenge_for_id(duplicate.id, "ops@example.test")
+            .await
+            .expect_err("a duplicate is never issued for");
+        assert!(
+            matches!(error, DomainServiceError::Superseded { domain_id, .. } if domain_id == duplicate.id),
+            "{error:?}"
+        );
+        assert_eq!(reread(db.as_ref(), duplicate.id).await, Some(duplicate));
+    }
+
+    #[tokio::test]
+    async fn deleting_by_id_removes_that_row_only() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::ImmediateCert).await
+        else {
+            return;
+        };
+        let duplicate = superseded_row(db.as_ref(), "del.example.test").await;
+        let live = service
+            .create_domain("del.example.test", "http-01")
+            .await
+            .unwrap();
+
+        let deleted = service.delete_domain_by_id(duplicate.id).await.unwrap();
+
+        assert_eq!(deleted.id, duplicate.id);
+        assert_eq!(reread(db.as_ref(), duplicate.id).await, None);
+        assert_eq!(reread(db.as_ref(), live.id).await, Some(live.clone()));
+        let missing = service.delete_domain_by_id(duplicate.id).await;
+        assert!(
+            matches!(missing, Err(DomainServiceError::NotFound(ref id)) if id.contains(&duplicate.id.to_string())),
+            "{missing:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_create_in_another_spelling_or_beyond_ascii_is_refused() {
+        let Some((service, _db, _guard)) = on_demand_service(OnDemandMockMode::ImmediateCert).await
+        else {
+            return;
+        };
+        service
+            .create_domain("taken.example.test", "http-01")
+            .await
+            .unwrap();
+
+        let error = service
+            .create_domain("TAKEN.Example.test.", "http-01")
+            .await
+            .expect_err("one live row per name");
+        assert!(error.to_string().contains("already exists"), "{error}");
+        let error = service
+            .create_domain("bücher.example.test", "http-01")
+            .await
+            .expect_err("non-ASCII names are refused");
+        assert!(
+            matches!(error, DomainServiceError::NotAscii { ref domain } if domain.contains("bücher")),
+            "{error:?}"
         );
     }
 }

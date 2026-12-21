@@ -202,7 +202,15 @@ fn metadata() -> RequestMetadata {
 fn permission_router() -> axum::Router {
     // Empty MockDatabase: if either guard is moved below service access, the
     // test fails on an unexpected query instead of producing a false-positive 403.
-    let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+    router_over(
+        MockDatabase::new(DatabaseBackend::Postgres),
+        Arc::new(RecordingAudit::default()),
+    )
+}
+
+/// The domain routes over `db`, recording audits in `audit`.
+fn router_over(db: MockDatabase, audit: Arc<RecordingAudit>) -> axum::Router {
+    let db = Arc::new(db.into_connection());
     let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
     let repository = Arc::new(DefaultCertificateRepository::new(
         db.clone(),
@@ -220,12 +228,94 @@ fn permission_router() -> axum::Router {
         repository,
         domain_service,
         dns_provider_service: None,
-        audit_service: Arc::new(RecordingAudit::default()),
+        audit_service: audit,
         telemetry: Arc::new(NoopTelemetryReporter),
         sensitive_action_authorizer: Arc::new(AllowAllSensitiveActions),
         address_records: unused_address_records(),
     });
     temps_domains::configure_routes().with_state(state)
+}
+
+// ── Delete by id (`DELETE /domains/by-id/{domain_id}`) ─────────────────
+
+async fn delete_by_id(
+    router: axum::Router,
+    permissions: Option<Vec<Permission>>,
+) -> axum::response::Response {
+    let mut request = Request::builder()
+        .method(Method::DELETE)
+        .uri("/domains/by-id/55")
+        .body(Body::empty())
+        .unwrap();
+    if let Some(permissions) = permissions {
+        request.extensions_mut().insert(auth(permissions));
+    }
+    request.extensions_mut().insert(metadata());
+    router.oneshot(request).await.unwrap()
+}
+
+#[tokio::test]
+async fn delete_by_id_checks_authentication_and_permission_before_any_lookup() {
+    for (permissions, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(vec![]), StatusCode::FORBIDDEN),
+        (Some(vec![Permission::DomainsRead]), StatusCode::FORBIDDEN),
+    ] {
+        let response = delete_by_id(permission_router(), permissions.clone()).await;
+        assert_eq!(response.status(), expected, "{permissions:?}");
+    }
+}
+
+#[tokio::test]
+async fn delete_by_id_removes_a_duplicate_and_audits_it() {
+    let mut duplicate = http01_domain("app.example.com");
+    duplicate.superseded_at = Some(chrono::Utc::now());
+    let audit = Arc::new(RecordingAudit::default());
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![duplicate.clone()], vec![duplicate]])
+        .append_exec_results([sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }]);
+
+    let response = delete_by_id(
+        router_over(db, audit.clone()),
+        Some(vec![Permission::DomainsDelete]),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        *audit.operations.lock().unwrap(),
+        vec!["DOMAIN_DELETED".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn delete_by_id_of_a_missing_row_is_a_problem_naming_the_id() {
+    let audit = Arc::new(RecordingAudit::default());
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([Vec::<temps_entities::domains::Model>::new()]);
+
+    let response = delete_by_id(
+        router_over(db, audit.clone()),
+        Some(vec![Permission::DomainsDelete]),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let content_type = response.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(content_type.contains("problem+json"), "{content_type}");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        problem["detail"].as_str().unwrap().contains("domain id 55"),
+        "{problem}"
+    );
+    assert!(audit.operations.lock().unwrap().is_empty());
 }
 
 async fn setup_dns_status(router: axum::Router, permissions: Vec<Permission>) -> StatusCode {
@@ -621,6 +711,9 @@ fn http01_domain(name: &str) -> temps_entities::domains::Model {
         on_demand_failure_streak: 0,
         on_demand_last_failure_at: None,
         failure_cause: None,
+        superseded_at: None,
+        superseded_by_id: None,
+        original_domain: None,
         created_at: now,
         updated_at: now,
     }

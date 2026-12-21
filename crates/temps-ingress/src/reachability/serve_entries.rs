@@ -23,7 +23,7 @@
 //! | `conflict` (the agent wrote nothing) | deleted, the agent told nothing |
 //! | `error`, or none | `removing` without an etag; deleted on `removed` or `absent` |
 
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, Func};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, Set, Statement, TransactionTrait,
@@ -274,6 +274,96 @@ pub async fn status(
     Ok(Some(status_of(&row, node.is_some(), report.as_ref())))
 }
 
+/// Whether `reference` is a later setup's, one that depends on what run
+/// `run_id` changed: another run's, made after `changed_at`, when that run
+/// changed the address (its journal entry's applied time, never when the
+/// run was created: a run that paused and resumed changed nothing in
+/// between). One made before is an earlier setup's, whose state this run's
+/// undo puts back. Callers pass the earliest time the change may have
+/// landed, so a doubt counts a reference as later and keeps what it uses.
+fn is_later(
+    reference: &tailnet_serve_refs::Model,
+    run_id: i32,
+    changed_at: temps_core::DBDateTime,
+) -> bool {
+    reference.run_id != run_id && reference.created_at > changed_at
+}
+
+/// The workers with an active entry serving `hostname` (in any letter
+/// case) for a later setup than run `run_id`, which changed the address at
+/// `changed_at` (see [`is_later`]): what
+/// still answers for the address through what that run changed. An entry
+/// being removed is on its way out, and one only earlier setups use is
+/// theirs, whose state undo puts back; neither counts.
+///
+/// Only entries for `address_ids`, the addresses that run's own, count: a
+/// hostname can be deleted and attached again elsewhere (another project),
+/// and an entry for that other address is none of this run's business,
+/// nor may its worker be named to this run's readers.
+pub async fn nodes_serving<C: ConnectionTrait>(
+    conn: &C,
+    run_id: i32,
+    hostname: &str,
+    changed_at: temps_core::DBDateTime,
+    address_ids: &[String],
+) -> Result<Vec<String>, DbErr> {
+    if address_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
+    let entries = tailnet_serve_entries::Entity::find()
+        .filter(tailnet_serve_entries::Column::AddressId.is_in(address_ids.iter().cloned()))
+        .filter(
+            Expr::expr(Func::lower(Expr::col(
+                tailnet_serve_entries::Column::Hostname,
+            )))
+            .eq(hostname),
+        )
+        .filter(tailnet_serve_entries::Column::State.eq(tailnet_serve_entries::STATE_ACTIVE))
+        .order_by_asc(tailnet_serve_entries::Column::Id)
+        .all(conn)
+        .await?;
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let references = tailnet_serve_refs::Entity::find()
+        .filter(tailnet_serve_refs::Column::EntryId.is_in(entries.iter().map(|e| e.id)))
+        .all(conn)
+        .await?;
+    Ok(entries
+        .into_iter()
+        .filter(|entry| {
+            references
+                .iter()
+                .any(|r| r.entry_id == entry.id && is_later(r, run_id, changed_at))
+        })
+        .map(|entry| entry.node_name)
+        .collect())
+}
+
+/// Whether worker `node_id` has an active entry serving `hostname` (in any
+/// letter case), whoever references it: an address bound to that worker
+/// still answers there.
+pub async fn serves_on<C: ConnectionTrait>(
+    conn: &C,
+    node_id: i32,
+    hostname: &str,
+) -> Result<bool, DbErr> {
+    let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
+    Ok(tailnet_serve_entries::Entity::find()
+        .filter(tailnet_serve_entries::Column::NodeId.eq(node_id))
+        .filter(
+            Expr::expr(Func::lower(Expr::col(
+                tailnet_serve_entries::Column::Hostname,
+            )))
+            .eq(hostname),
+        )
+        .filter(tailnet_serve_entries::Column::State.eq(tailnet_serve_entries::STATE_ACTIVE))
+        .count(conn)
+        .await?
+        > 0)
+}
+
 /// Every entry naming the Service `service`, on any node, with what
 /// identifies its worker in the tailnet (ADR 065 D4): the only hosts the
 /// Service may have. Read on `conn`, so a caller holding the Service's lock
@@ -363,12 +453,14 @@ pub fn last_reference(report: Option<&str>) -> LastReference {
 }
 
 /// Drop this run's reference under the entry's lock; the last one retires
-/// the entry by its last report.
+/// the entry by its last report. `changed_at` is when the run put the entry
+/// to use (see [`is_later`]).
 pub async fn release(
     db: &DatabaseConnection,
     run_id: i32,
     node_id: i32,
     address_id: &str,
+    changed_at: temps_core::DBDateTime,
 ) -> Result<ServeRelease, ServeEntryError> {
     let wrap = |operation: &'static str| {
         move |source: DbErr| ServeEntryError::Database {
@@ -413,22 +505,37 @@ pub async fn release(
         .exec(&txn)
         .await
         .map_err(wrap("dropping this run's reference to"))?;
-    if dropped.rows_affected == 0 {
-        txn.commit().await.map_err(wrap("releasing"))?;
-        return Ok(ServeRelease::Gone);
-    }
+    // What stays is decided from the references left, whether or not this
+    // call dropped one: a retry after an earlier release committed (its
+    // journal save then failed) still sees the other setups that use it.
     let others = tailnet_serve_refs::Entity::find()
         .filter(tailnet_serve_refs::Column::EntryId.eq(row.id))
         .order_by_asc(tailnet_serve_refs::Column::CreatedAt)
         .all(&txn)
         .await
         .map_err(wrap("reading the references of"))?;
-    let outcome = if let Some(oldest) = others.first() {
+    let outcome = if let Some(oldest) = others.iter().find(|r| is_later(r, run_id, changed_at)) {
         ServeRelease::Kept(format!(
             "{} still serves it for another setup (set up on {})",
             row.node_name,
             oldest.created_at.format("%-d %B")
         ))
+    } else if let Some(oldest) = others.first() {
+        // Only setups from before this run use it: the entry stays theirs,
+        // and what this run changed on the address goes back as it was.
+        ServeRelease::Earlier(format!(
+            "{} serves it for a setup from before this run (set up on {})",
+            row.node_name,
+            oldest.created_at.format("%-d %B")
+        ))
+    } else if dropped.rows_affected == 0 {
+        // Nothing of this run's was left to drop: an earlier release
+        // retired the entry, and the agent may still be taking it off.
+        if row.state == tailnet_serve_entries::STATE_REMOVING {
+            ServeRelease::Removing
+        } else {
+            ServeRelease::Gone
+        }
     } else {
         match last_reference(row.report.as_deref()) {
             LastReference::Delete => {
@@ -652,6 +759,8 @@ mod tests {
         };
         let db = test_db.connection_arc();
         let wish = wish("tailscale_serve", None);
+        // When the runs put the entry to use: every other reference is later.
+        let changed = chrono::Utc::now() - chrono::Duration::seconds(1);
 
         let created = claim(&db, first, &wish).await.expect("claim");
         let ServeClaim::Created { entry_id } = created else {
@@ -686,13 +795,19 @@ mod tests {
 
         // The first run's undo leaves the entry to the second.
         assert!(matches!(
-            release(&db, first, 2, "custom:12").await.expect("release"),
+            release(&db, first, 2, "custom:12", changed)
+                .await
+                .expect("release"),
             ServeRelease::Kept(_)
         ));
-        assert_eq!(
-            release(&db, first, 2, "custom:12").await.expect("again"),
-            ServeRelease::Gone
-        );
+        // Retried (its journal save failed after the release committed):
+        // still kept for the second, never reported gone.
+        assert!(matches!(
+            release(&db, first, 2, "custom:12", changed)
+                .await
+                .expect("again"),
+            ServeRelease::Kept(_)
+        ));
 
         // The agent applied it: the last undo has the agent remove it.
         tailnet_serve_entries::Entity::update_many()
@@ -709,7 +824,9 @@ mod tests {
             .await
             .expect("report");
         assert_eq!(
-            release(&db, second, 2, "custom:12").await.expect("last"),
+            release(&db, second, 2, "custom:12", changed)
+                .await
+                .expect("last"),
             ServeRelease::Removing
         );
         let removing = tailnet_serve_entries::Entity::find_by_id(entry_id)
@@ -719,6 +836,13 @@ mod tests {
             .expect("row");
         assert_eq!(removing.state, "removing");
         assert_eq!(removing.applied_etag.as_deref(), Some("\"v3\""));
+        // Retried: still being removed, never gone before the agent says so.
+        assert_eq!(
+            release(&db, second, 2, "custom:12", changed)
+                .await
+                .expect("again"),
+            ServeRelease::Removing
+        );
         // Never revived while it is being removed.
         assert_eq!(
             claim(&db, first, &wish).await.expect("claim"),
@@ -746,7 +870,9 @@ mod tests {
             .await
             .expect("report");
         assert_eq!(
-            release(&db, first, 2, "custom:12").await.expect("release"),
+            release(&db, first, 2, "custom:12", changed)
+                .await
+                .expect("release"),
             ServeRelease::Deleted
         );
 
@@ -756,7 +882,9 @@ mod tests {
             panic!("expected a new entry");
         };
         assert_eq!(
-            release(&db, first, 2, "custom:12").await.expect("release"),
+            release(&db, first, 2, "custom:12", changed)
+                .await
+                .expect("release"),
             ServeRelease::Removing
         );
         let removing = tailnet_serve_entries::Entity::find_by_id(entry_id)
@@ -765,5 +893,81 @@ mod tests {
             .expect("read")
             .expect("row");
         assert_eq!(removing.applied_etag, None);
+    }
+
+    /// A run that only joined an entry an earlier setup made leaves it to
+    /// that setup when undone, and says so: the address is not kept for the
+    /// earlier setup, whose state undo puts back.
+    #[tokio::test]
+    async fn an_entry_only_an_earlier_setup_uses_never_keeps_the_address() {
+        let Some((test_db, first, second)) = database().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let wish = wish("tailscale_serve", None);
+        let ServeClaim::Created { entry_id } = claim(&db, first, &wish).await.expect("claim")
+        else {
+            panic!("expected a new entry");
+        };
+        // `second` put the entry to use after `first` made it.
+        let joined = chrono::Utc::now() + chrono::Duration::milliseconds(1);
+        assert_eq!(
+            claim(&db, second, &wish).await.expect("found"),
+            ServeClaim::Found { entry_id }
+        );
+        assert!(matches!(
+            release(&db, second, 2, "custom:12", joined)
+                .await
+                .expect("release"),
+            ServeRelease::Earlier(_)
+        ));
+        // Retried: the same.
+        assert!(matches!(
+            release(&db, second, 2, "custom:12", joined)
+                .await
+                .expect("again"),
+            ServeRelease::Earlier(_)
+        ));
+        assert_eq!(
+            reference(&db, first, 2, "custom:12").await.expect("ref"),
+            Some((entry_id, true))
+        );
+        let ours = ["custom:12".to_string()];
+        assert!(
+            nodes_serving(db.as_ref(), second, "master.example.ts.net", joined, &ours)
+                .await
+                .expect("serving")
+                .is_empty()
+        );
+        let before = joined - chrono::Duration::minutes(1);
+        assert_eq!(
+            nodes_serving(
+                db.as_ref(),
+                first - 1_000,
+                "MASTER.example.ts.net",
+                before,
+                &ours
+            )
+            .await
+            .expect("serving"),
+            vec!["master".to_string()]
+        );
+        // The same hostname as another address (attached again elsewhere)
+        // is not this run's: its entry never counts, nor is its worker named.
+        for theirs in [vec!["custom:99".to_string()], Vec::new()] {
+            assert!(
+                nodes_serving(
+                    db.as_ref(),
+                    first - 1_000,
+                    "master.example.ts.net",
+                    before,
+                    &theirs
+                )
+                .await
+                .expect("serving")
+                .is_empty(),
+                "{theirs:?}"
+            );
+        }
     }
 }

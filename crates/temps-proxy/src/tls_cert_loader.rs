@@ -613,7 +613,7 @@ impl CertificateLoader {
         domain: &str,
     ) -> Result<Option<(CachedKeyType, Vec<Vec<u8>>, Vec<u8>)>> {
         let domain_entity = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain))
+            .filter(domains::live_named([domain]))
             .one(self.db.as_ref())
             .await?;
 
@@ -772,6 +772,9 @@ mod tests {
             on_demand_failure_streak: 0,
             on_demand_last_failure_at: None,
             failure_cause: None,
+            superseded_at: None,
+            superseded_by_id: None,
+            original_domain: None,
             created_at: now,
             updated_at: now,
         }

@@ -234,6 +234,14 @@ impl CertificateRepository for DefaultCertificateRepository {
         // Create a modified certificate with encrypted key
         let mut cert_with_encrypted_key = cert.clone();
         cert_with_encrypted_key.private_key_pem = encrypted_private_key.clone();
+        // Stored under its canonical name, the one live row of that name.
+        cert_with_encrypted_key.domain = domains::normalize_name(&cert.domain);
+        if !domains::is_storable_name(&cert_with_encrypted_key.domain) {
+            return Err(RepositoryError::InvalidData(format!(
+                "Domain {} is not ASCII; enter an international name as punycode (xn--...)",
+                cert.domain
+            )));
+        }
 
         let mut active_model: domains::ActiveModel = (&cert_with_encrypted_key).into();
 
@@ -269,7 +277,7 @@ impl CertificateRepository for DefaultCertificateRepository {
 
         let result = domains::Entity::insert(active_model.clone())
             .on_conflict(
-                OnConflict::column(domains::Column::Domain)
+                domains::live_name_conflict()
                     .update_columns(update_columns)
                     .to_owned(),
             )
@@ -286,7 +294,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         use temps_entities::domains;
 
         let result = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain))
+            .filter(domains::live_named([domain]))
             .one(self.db.as_ref())
             .await?;
 
@@ -367,7 +375,8 @@ impl CertificateRepository for DefaultCertificateRepository {
     ) -> Result<Vec<Certificate>, RepositoryError> {
         use temps_entities::domains;
 
-        let mut query = domains::Entity::find();
+        // Live rows: a superseded duplicate is never served or renewed.
+        let mut query = domains::Entity::find().filter(domains::live());
 
         // Apply status filter
         if let Some(status) = &filter.status {
@@ -431,7 +440,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         };
 
         let result = domains::Entity::update_many()
-            .filter(domains::Column::Domain.eq(domain))
+            .filter(domains::live_named([domain]))
             .set(domains::ActiveModel {
                 status: Set(status_str.to_string()),
                 last_error: Set(last_error.map(String::from)),
@@ -456,7 +465,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         use temps_entities::domains;
 
         let result = domains::Entity::delete_many()
-            .filter(domains::Column::Domain.eq(domain))
+            .filter(domains::live_named([domain]))
             .exec(self.db.as_ref())
             .await?;
 
@@ -487,6 +496,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         // have no certificate (truly never-provisioned) still get filtered out by the
         // `expiration_time IS NOT NULL` clause.
         let results = domains::Entity::find()
+            .filter(domains::live())
             .filter(
                 Condition::all()
                     .add(domains::Column::ExpirationTime.is_not_null())
@@ -509,7 +519,9 @@ impl CertificateRepository for DefaultCertificateRepository {
         after_id: i32,
     ) -> Result<Vec<Certificate>, RepositoryError> {
         use temps_entities::domains;
+        // Live rows only: a superseded duplicate is never renewed.
         let results = domains::Entity::find()
+            .filter(domains::live())
             .filter(domains::Column::Id.gt(after_id))
             .filter(
                 domains::Column::ExpirationTime.lte(Utc::now() + Duration::days(i64::from(days))),
@@ -528,7 +540,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         use temps_entities::domains;
 
         let result = domains::Entity::update_many()
-            .filter(domains::Column::Domain.eq(&data.domain))
+            .filter(domains::live_named([&data.domain]))
             .set(domains::ActiveModel {
                 status: Set("pending_dns".to_string()),
                 dns_challenge_token: Set(Some(data.txt_record_name.clone())),
@@ -543,7 +555,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         // If domain doesn't exist, create it
         if result.rows_affected == 0 {
             let new_domain = domains::ActiveModel {
-                domain: Set(data.domain.clone()),
+                domain: Set(domains::normalize_name(&data.domain)),
                 status: Set("pending_dns".to_string()),
                 dns_challenge_token: Set(Some(data.txt_record_name)),
                 dns_challenge_value: Set(Some(data.txt_record_value)),
@@ -569,7 +581,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         use temps_entities::domains;
 
         let result = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain))
+            .filter(domains::live_named([domain]))
             .filter(domains::Column::Status.eq("pending_dns"))
             .one(self.db.as_ref())
             .await?;
@@ -592,7 +604,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         use temps_entities::domains;
 
         domains::Entity::update_many()
-            .filter(domains::Column::Domain.eq(domain))
+            .filter(domains::live_named([domain]))
             .set(domains::ActiveModel {
                 dns_challenge_token: Set(None),
                 dns_challenge_value: Set(None),
@@ -609,7 +621,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         use temps_entities::domains;
 
         let result = domains::Entity::update_many()
-            .filter(domains::Column::Domain.eq(&data.domain))
+            .filter(domains::live_named([&data.domain]))
             .set(domains::ActiveModel {
                 status: Set("pending_http".to_string()),
                 http_challenge_token: Set(Some(data.token.clone())),
@@ -625,7 +637,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         // If domain doesn't exist, create it
         if result.rows_affected == 0 {
             let new_domain = domains::ActiveModel {
-                domain: Set(data.domain.clone()),
+                domain: Set(domains::normalize_name(&data.domain)),
                 status: Set("pending_http".to_string()),
                 http_challenge_token: Set(Some(data.token)),
                 http_challenge_key_authorization: Set(Some(data.key_authorization)),
@@ -652,7 +664,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         use temps_entities::domains;
 
         let result = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain))
+            .filter(domains::live_named([domain]))
             .filter(domains::Column::Status.eq("pending_http"))
             .one(self.db.as_ref())
             .await?;
@@ -676,7 +688,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         use temps_entities::domains;
 
         domains::Entity::update_many()
-            .filter(domains::Column::Domain.eq(domain))
+            .filter(domains::live_named([domain]))
             .set(domains::ActiveModel {
                 http_challenge_token: Set(None),
                 http_challenge_key_authorization: Set(None),
@@ -1001,31 +1013,28 @@ impl CertificateRepository for DefaultCertificateRepository {
         key_pem: &str,
         expires_at: UtcDateTime,
     ) -> Result<(), RepositoryError> {
-        use temps_entities::tls_acme_certificates;
+        use temps_entities::{domains, tls_acme_certificates};
 
-        let new_cert = tls_acme_certificates::ActiveModel {
-            domain: Set(domain.to_string()),
+        // A copy belongs to the live row of its name, by id: a name alone no
+        // longer identifies one row once a superseded duplicate shares it.
+        let row = domains::find_live(self.db.as_ref(), domain)
+            .await?
+            .ok_or_else(|| {
+                RepositoryError::NotFound(format!(
+                    "No domain row named {domain} to keep a certificate copy for"
+                ))
+            })?;
+        tls_acme_certificates::ActiveModel {
+            domain_id: Set(Some(row.id)),
+            domain: Set(row.domain),
             certificate: Set(cert_pem.to_string()),
             private_key: Set(key_pem.to_string()),
             expires_at: Set(expires_at),
             issued_at: Set(Utc::now()),
             ..Default::default()
-        };
-
-        tls_acme_certificates::Entity::insert(new_cert)
-            .on_conflict(
-                OnConflict::column(tls_acme_certificates::Column::Domain)
-                    .update_columns([
-                        tls_acme_certificates::Column::Certificate,
-                        tls_acme_certificates::Column::PrivateKey,
-                        tls_acme_certificates::Column::ExpiresAt,
-                        tls_acme_certificates::Column::IssuedAt,
-                    ])
-                    .to_owned(),
-            )
-            .exec(self.db.as_ref())
-            .await?;
-
+        }
+        .insert(self.db.as_ref())
+        .await?;
         Ok(())
     }
 
@@ -1033,10 +1042,14 @@ impl CertificateRepository for DefaultCertificateRepository {
         &self,
         domain: &str,
     ) -> Result<Option<(String, String)>, RepositoryError> {
-        use temps_entities::tls_acme_certificates;
+        use temps_entities::{domains, tls_acme_certificates};
 
+        let Some(row) = domains::find_live(self.db.as_ref(), domain).await? else {
+            return Ok(None);
+        };
         let result = tls_acme_certificates::Entity::find()
-            .filter(tls_acme_certificates::Column::Domain.eq(domain))
+            .filter(tls_acme_certificates::Column::DomainId.eq(row.id))
+            .order_by_desc(tls_acme_certificates::Column::IssuedAt)
             .one(self.db.as_ref())
             .await?;
 
@@ -1044,10 +1057,13 @@ impl CertificateRepository for DefaultCertificateRepository {
     }
 
     async fn delete_tls_acme_certificate(&self, domain: &str) -> Result<(), RepositoryError> {
-        use temps_entities::tls_acme_certificates;
+        use temps_entities::{domains, tls_acme_certificates};
 
+        let Some(row) = domains::find_live(self.db.as_ref(), domain).await? else {
+            return Ok(());
+        };
         tls_acme_certificates::Entity::delete_many()
-            .filter(tls_acme_certificates::Column::Domain.eq(domain))
+            .filter(tls_acme_certificates::Column::DomainId.eq(row.id))
             .exec(self.db.as_ref())
             .await?;
 
@@ -1764,5 +1780,213 @@ pub mod test_utils {
             assert_eq!(orders[1].order_url, "https://acme.example.com/order/1");
             assert_eq!(orders[1].status, "pending");
         }
+    }
+}
+
+/// One live row per name: what the repository reads and writes once a name
+/// may also have superseded duplicates.
+#[cfg(test)]
+mod live_row_tests {
+    use super::*;
+    use temps_entities::domains;
+
+    const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    async fn setup() -> Option<(
+        temps_test_utils::TestDatabase,
+        Arc<EncryptionService>,
+        DefaultCertificateRepository,
+    )> {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker not available, skipping test: {error}");
+                return None;
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        };
+        let encryption = Arc::new(EncryptionService::new(KEY).unwrap());
+        let repo = DefaultCertificateRepository::new(test_db.db.clone(), encryption.clone());
+        Some((test_db, encryption, repo))
+    }
+
+    /// A row holding a certificate that expires in `days`, superseded when
+    /// `superseded`.
+    async fn row(
+        db: &DatabaseConnection,
+        encryption: &EncryptionService,
+        name: &str,
+        days: i64,
+        superseded: bool,
+    ) -> domains::Model {
+        domains::ActiveModel {
+            domain: Set(name.to_string()),
+            status: Set("active".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            certificate: Set(Some(format!("pem-{name}-{superseded}"))),
+            private_key: Set(Some(encryption.encrypt_string("key").unwrap())),
+            expiration_time: Set(Some(Utc::now() + Duration::days(days))),
+            superseded_at: Set(superseded.then(Utc::now)),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+    }
+
+    fn certificate(name: &str) -> Certificate {
+        Certificate {
+            id: 0,
+            domain: name.to_string(),
+            certificate_pem: "imported-pem".to_string(),
+            private_key_pem: "imported-key".to_string(),
+            expiration_time: Utc::now() + Duration::days(90),
+            last_renewed: Some(Utc::now()),
+            is_wildcard: false,
+            verification_method: "manual".to_string(),
+            status: CertificateStatus::Active,
+        }
+    }
+
+    /// The renewal scheduler renews the certificate the proxy and the
+    /// ingress workers serve, the live row; a superseded duplicate that
+    /// expires as soon is never renewed.
+    #[tokio::test]
+    async fn renewal_pages_only_the_live_row_of_a_name() {
+        let Some((test_db, encryption, repo)) = setup().await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let duplicate = row(db, &encryption, "served.example.com", 5, true).await;
+        let live = row(db, &encryption, "served.example.com", 5, false).await;
+
+        let page = repo.expiring_certificate_page(30, 0).await.unwrap();
+        let ids: Vec<i32> = page.iter().map(|cert| cert.id).collect();
+        assert_eq!(
+            ids,
+            vec![live.id],
+            "duplicate {} is not renewed",
+            duplicate.id
+        );
+        let all = repo.find_expiring_certificates(30).await.unwrap();
+        assert_eq!(all.iter().map(|c| c.id).collect::<Vec<_>>(), vec![live.id]);
+    }
+
+    /// An import stores its certificate on the live row of the name, in any
+    /// spelling, and never on a superseded duplicate.
+    #[tokio::test]
+    async fn an_import_updates_the_live_row_and_leaves_duplicates_alone() {
+        let Some((test_db, encryption, repo)) = setup().await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let duplicate = row(db, &encryption, "import.example.com", 40, true).await;
+        let live = row(db, &encryption, "import.example.com", 40, false).await;
+
+        let saved = repo
+            .save_certificate(certificate("Import.Example.COM."))
+            .await
+            .unwrap();
+
+        assert_eq!(saved.id, live.id);
+        let stored = domains::Entity::find_by_id(live.id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.certificate.as_deref(), Some("imported-pem"));
+        let untouched = domains::Entity::find_by_id(duplicate.id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(untouched, duplicate);
+    }
+
+    /// An import that races the deletion of the name's live row stores a new
+    /// live row: it neither fails nor writes onto the superseded duplicate.
+    #[tokio::test]
+    async fn an_import_after_its_row_was_deleted_creates_one_live_row() {
+        let Some((test_db, encryption, repo)) = setup().await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let duplicate = row(db, &encryption, "race.example.com", 40, true).await;
+        let live = row(db, &encryption, "race.example.com", 40, false).await;
+        domains::Entity::delete_by_id(live.id)
+            .exec(db)
+            .await
+            .unwrap();
+
+        let saved = repo
+            .save_certificate(certificate("race.example.com"))
+            .await
+            .unwrap();
+        let again = repo
+            .save_certificate(certificate("RACE.example.com"))
+            .await
+            .unwrap();
+
+        assert_ne!(saved.id, duplicate.id);
+        assert_eq!(again.id, saved.id, "a second import updates the same row");
+        let live_rows = domains::Entity::find()
+            .filter(domains::live_named(["race.example.com"]))
+            .count(db)
+            .await
+            .unwrap();
+        assert_eq!(live_rows, 1);
+        let untouched = domains::Entity::find_by_id(duplicate.id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(untouched, duplicate);
+    }
+
+    /// Names beyond ASCII are refused: PostgreSQL's `lower()` and the
+    /// runtime's lowercasing disagree on them.
+    #[tokio::test]
+    async fn an_import_of_a_non_ascii_name_is_refused() {
+        let Some((test_db, _encryption, repo)) = setup().await else {
+            return;
+        };
+        let error = repo
+            .save_certificate(certificate("BÜCHER.example.com"))
+            .await
+            .expect_err("non-ASCII names are refused");
+        assert!(error.to_string().contains("BÜCHER.example.com"), "{error}");
+        let rows = domains::Entity::find()
+            .count(test_db.db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    /// A lookup in any ASCII spelling finds the live row PostgreSQL's
+    /// `lower()` indexes: the two lowercasings agree on ASCII.
+    #[tokio::test]
+    async fn lookups_in_any_ascii_spelling_find_the_live_row() {
+        let Some((test_db, encryption, repo)) = setup().await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let live = row(db, &encryption, "case.example.com", 40, false).await;
+        for spelling in [
+            "CASE.EXAMPLE.COM",
+            " Case.Example.Com. ",
+            "case.example.com",
+        ] {
+            let found = domains::find_live(db, spelling).await.unwrap();
+            assert_eq!(found.map(|r| r.id), Some(live.id), "{spelling:?}");
+            let cert = repo.find_certificate(spelling).await.unwrap();
+            assert_eq!(cert.map(|c| c.id), Some(live.id), "{spelling:?}");
+        }
+        assert!(domains::find_live(db, "cäse.example.com")
+            .await
+            .unwrap()
+            .is_none());
     }
 }

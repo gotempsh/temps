@@ -1166,7 +1166,7 @@ impl StatusPageDomainService {
             certificate_names.push(format!("*.{parent}"));
         }
         if domains::Entity::find()
-            .filter(domains::Column::Domain.is_in(certificate_names))
+            .filter(domains::live_named(certificate_names))
             .one(conn)
             .await?
             .is_some()
@@ -1388,6 +1388,7 @@ pub(crate) async fn load_verified_hosts<C: ConnectionTrait>(
               AND d.certificate IS NOT NULL
               AND d.private_key IS NOT NULL
               AND (d.expiration_time IS NULL OR d.expiration_time > now())
+              AND d.superseded_at IS NULL
               AND lower(d.domain) = spd.hostname
             "#
         );
@@ -1562,7 +1563,9 @@ pub(crate) mod test_support {
                 .update(self.db.as_ref())
                 .await
                 .map_err(|e| e.to_string())?;
+            // Linked to its row, as `DomainService` stores every copy.
             temps_entities::tls_acme_certificates::ActiveModel {
+                domain_id: Set(Some(domain_id)),
                 domain: Set(hostname.to_string()),
                 certificate: Set(certificate),
                 private_key: Set("encrypted-test-key".to_string()),

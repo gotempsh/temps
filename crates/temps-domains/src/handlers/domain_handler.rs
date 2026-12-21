@@ -470,6 +470,18 @@ impl From<DomainServiceError> for Problem {
                 .title("Challenge Error")
                 .detail(msg)
                 .build(),
+            error @ DomainServiceError::NotAscii { .. } => {
+                ErrorBuilder::new(StatusCode::BAD_REQUEST)
+                    .title("Domain Name Is Not ASCII")
+                    .detail(error.to_string())
+                    .build()
+            }
+            error @ DomainServiceError::Superseded { .. } => {
+                ErrorBuilder::new(StatusCode::CONFLICT)
+                    .title("Duplicate Domain")
+                    .detail(error.to_string())
+                    .build()
+            }
             error @ DomainServiceError::ChallengeInvalidated { .. } => {
                 ErrorBuilder::new(StatusCode::CONFLICT)
                     .title("ACME Challenge No Longer Valid")
@@ -566,6 +578,7 @@ impl From<DomainServiceError> for Problem {
         provision_domain,
         check_domain_status,
         delete_domain,
+        delete_domain_by_id,
         finalize_order,
         list_domains,
         renew_domain,
@@ -1045,9 +1058,9 @@ async fn provision_domain(
                 );
                 Ok((
                     StatusCode::OK,
-                    Json(ProvisionResponse::Complete(DomainResponse::from(
+                    Json(ProvisionResponse::Complete(Box::new(DomainResponse::from(
                         certificate,
-                    ))),
+                    )))),
                 ))
             }
             Err(e) => {
@@ -1129,7 +1142,9 @@ async fn provision_domain(
             );
             Ok((
                 StatusCode::OK,
-                Json(ProvisionResponse::Complete(DomainResponse::from(issued))),
+                Json(ProvisionResponse::Complete(Box::new(DomainResponse::from(
+                    issued,
+                )))),
             ))
         }
         // The challenge is started and the CA has yet to validate it: the
@@ -1790,6 +1805,72 @@ async fn delete_domain(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Delete a domain by id: the way to remove a duplicate set aside for
+/// another domain of the same name, which no name reaches.
+#[utoipa::path(
+    delete,
+    path = "/domains/by-id/{domain_id}",
+    responses(
+        (status = 204, description = "Domain deleted successfully"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 404, description = "Domain not found"),
+        (status = 500, description = "Internal server error")
+    ),
+    params(
+        ("domain_id" = i32, Path, description = "Domain id")
+    ),
+    tag = "Domains",
+    security(
+        ("bearer_auth" = [])
+    )
+)]
+async fn delete_domain_by_id(
+    RequireAuth(auth): RequireAuth,
+    State(app_state): State<Arc<DomainAppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
+    Path(domain_id): Path<i32>,
+) -> Result<impl IntoResponse, Problem> {
+    permission_guard!(auth, DomainsDelete);
+    let row = app_state
+        .domain_service
+        .get_domain_by_id(domain_id)
+        .await?
+        .ok_or_else(|| DomainServiceError::NotFound(format!("domain id {domain_id}")))?;
+    require_sensitive_action(
+        app_state.sensitive_action_authorizer.as_ref(),
+        &auth,
+        SensitiveAction::DeleteDomain {
+            domain: row.domain.clone(),
+        },
+    )
+    .await?;
+
+    let deleted = app_state
+        .domain_service
+        .delete_domain_by_id(domain_id)
+        .await
+        .map_err(|e| {
+            error!("Failed to delete domain {}: {}", domain_id, e);
+            e
+        })?;
+
+    let audit = DomainAudit {
+        context: AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.clone()),
+            user_agent: metadata.user_agent.clone(),
+        },
+        domain: deleted.domain.clone(),
+        action: "DOMAIN_DELETED".to_string(),
+    };
+    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+        error!("Failed to create audit log: {}", e);
+    }
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Query parameters for listing domains
 #[derive(Debug, Clone, serde::Deserialize, utoipa::IntoParams)]
 pub struct ListDomainsParams {
@@ -2040,7 +2121,9 @@ async fn renew_domain(
             );
             return Ok((
                 StatusCode::OK,
-                Json(ProvisionResponse::Complete(DomainResponse::from(renewed))),
+                Json(ProvisionResponse::Complete(Box::new(DomainResponse::from(
+                    renewed,
+                )))),
             )
                 .into_response());
         }
@@ -2070,7 +2153,9 @@ async fn renew_domain(
             );
             Ok((
                 StatusCode::OK,
-                Json(ProvisionResponse::Complete(DomainResponse::from(renewed))),
+                Json(ProvisionResponse::Complete(Box::new(DomainResponse::from(
+                    renewed,
+                )))),
             )
                 .into_response())
         }
@@ -4076,6 +4161,7 @@ pub fn configure_routes() -> Router<Arc<DomainAppState>> {
             get(get_on_demand_cert_status),
         )
         .route("/domains/by-host/{hostname}", get(get_domain_by_host))
+        .route("/domains/by-id/{domain_id}", delete(delete_domain_by_id))
         // Domain-based routes (using domain name)
         .route("/domains/{domain}", delete(delete_domain))
         .route("/domains/{domain}/provision", post(provision_domain))
@@ -4132,6 +4218,9 @@ mod tests {
             on_demand_failure_streak: 0,
             on_demand_last_failure_at: None,
             failure_cause: None,
+            superseded_at: None,
+            superseded_by_id: None,
+            original_domain: None,
             created_at: now,
             updated_at: now,
         };

@@ -57,6 +57,77 @@ pub fn base_name_wildcard(host: &str) -> Option<String> {
     }
 }
 
+/// The canonical form of a DNS name, the one a live `domains` row is stored
+/// under: surrounding whitespace trimmed, trailing dots (and whitespace
+/// between them) stripped until stable, ASCII-lowercased. A wildcard prefix
+/// (`*.`) is kept. Idempotent.
+pub fn normalize_name(name: &str) -> String {
+    let mut normalized = name.trim();
+    loop {
+        let trimmed = normalized.trim_end_matches('.').trim_end();
+        if trimmed == normalized {
+            break;
+        }
+        normalized = trimmed;
+    }
+    normalized.to_ascii_lowercase()
+}
+
+/// Whether `name` can be stored: ASCII only. PostgreSQL's `lower()` and
+/// ASCII lowercasing disagree beyond ASCII, and no TLS client asks for such
+/// a name; an international name is stored as punycode (`xn--...`).
+pub fn is_storable_name(name: &str) -> bool {
+    name.is_ascii()
+}
+
+/// The rows that are live: every row but a superseded duplicate. A live row
+/// is the only one stored under its lowercase name (the database enforces
+/// it); a superseded row is never served, exported, renewed or issued for.
+pub fn live() -> sea_orm::sea_query::SimpleExpr {
+    Column::SupersededAt.is_null()
+}
+
+/// The live rows stored under any of `names` (any spelling; each is
+/// normalized), in the form the unique index on live names serves. Every
+/// lookup of a certificate row by name goes through here.
+pub fn live_named<I, S>(names: I) -> sea_orm::Condition
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    use sea_orm::sea_query::{Expr, Func};
+    let names: Vec<String> = names
+        .into_iter()
+        .map(|name| normalize_name(name.as_ref()))
+        .filter(|name| !name.is_empty() && is_storable_name(name))
+        .collect();
+    sea_orm::Condition::all()
+        .add(Expr::expr(Func::lower(Expr::col((Entity, Column::Domain)))).is_in(names))
+        .add(live())
+        .add(Expr::cust(
+            r#"octet_length("domains"."domain") = length("domains"."domain")"#,
+        ))
+}
+
+/// The upsert target for a live row by name: the unique index on live
+/// names (`uq_domains_live_name`), so an insert of a name that already has a
+/// live row updates that row, never a superseded one.
+pub fn live_name_conflict() -> sea_orm::sea_query::OnConflict {
+    use sea_orm::sea_query::{Expr, Func, OnConflict};
+    let mut conflict = OnConflict::new();
+    conflict
+        .expr(Func::lower(Expr::col(Column::Domain)))
+        .target_and_where(Expr::cust(
+            "superseded_at IS NULL AND octet_length(domain) = length(domain)",
+        ));
+    conflict
+}
+
+/// The live row stored under `name`, if any.
+pub async fn find_live<C: ConnectionTrait>(db: &C, name: &str) -> Result<Option<Model>, DbErr> {
+    Entity::find().filter(live_named([name])).one(db).await
+}
+
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq, Serialize, Deserialize)]
 #[sea_orm(table_name = "domains")]
 pub struct Model {
@@ -97,6 +168,17 @@ pub struct Model {
     /// issued or imported, or a new order starts. `None` for rows that have not failed
     /// since the column was added.
     pub failure_cause: Option<String>,
+    /// When this row was found to duplicate another row's name (differing
+    /// only in case) and set aside: it is never served, exported, renewed or
+    /// issued for, and only listed so it can be deleted. `None` for a live
+    /// row. Permanent: nothing clears it.
+    pub superseded_at: Option<DBDateTime>,
+    /// The row kept instead, for the "Duplicate of" label. `None` on a live
+    /// row, and on a superseded one whose live row was deleted since.
+    pub superseded_by_id: Option<i32>,
+    /// The spelling this row had before it was stored lowercase. `None` for
+    /// a row that never had another.
+    pub original_domain: Option<String>,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,
 }
@@ -166,6 +248,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_name_is_normalized_to_the_form_live_rows_are_stored_under() {
+        assert_eq!(normalize_name("App.Example.COM"), "app.example.com");
+        assert_eq!(normalize_name("  app.example.com. . "), "app.example.com");
+        assert_eq!(normalize_name("*.Example.com."), "*.example.com");
+        assert_eq!(normalize_name(""), "");
+        // Only ASCII is lowercased; such names are refused before storing.
+        assert_eq!(normalize_name("BÜCHER.de"), "bÜcher.de");
+        assert!(!is_storable_name("bÜcher.de"));
+        assert!(is_storable_name("xn--bcher-kva.de"));
+    }
+
+    #[test]
+    fn a_live_lookup_drops_names_no_live_row_can_have() {
+        use sea_orm::{DbBackend, EntityTrait, QueryFilter, QueryTrait};
+        let sql = Entity::find()
+            .filter(live_named(["App.Example.com.", "bücher.de", " "]))
+            .build(DbBackend::Postgres)
+            .to_string();
+        assert!(sql.contains("'app.example.com'"), "{sql}");
+        assert!(!sql.contains("bücher"), "{sql}");
+        assert!(sql.contains(r#""superseded_at" IS NULL"#), "{sql}");
+    }
+
+    #[test]
     fn a_wildcard_covers_exactly_one_label() {
         assert_eq!(
             wildcard_covering("app.example.com").as_deref(),
@@ -223,6 +329,9 @@ mod tests {
             on_demand_failure_streak: 0,
             on_demand_last_failure_at: None,
             failure_cause: None,
+            superseded_at: None,
+            superseded_by_id: None,
+            original_domain: None,
             created_at: now,
             updated_at: now,
         };
@@ -276,6 +385,9 @@ mod tests {
             on_demand_failure_streak: 4,
             on_demand_last_failure_at: Some(now),
             failure_cause: Some("unreachable".to_string()),
+            superseded_at: None,
+            superseded_by_id: None,
+            original_domain: None,
             created_at: now,
             updated_at: now,
         };

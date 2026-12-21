@@ -48,7 +48,9 @@ pub(super) async fn feature_inventory(db: &DatabaseConnection) -> FeatureInvento
         custom_domains: count(db, project_custom_domains::Entity::find()).await,
         tls_certificates: count(
             db,
-            domains::Entity::find().filter(domains::Column::Certificate.is_not_null()),
+            domains::Entity::find()
+                .filter(domains::live())
+                .filter(domains::Column::Certificate.is_not_null()),
         )
         .await,
         backup_schedules: count(db, backup_schedules::Entity::find()).await,

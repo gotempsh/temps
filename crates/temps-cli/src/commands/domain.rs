@@ -11,7 +11,7 @@ use anyhow::Context;
 use chrono::{DateTime, Utc};
 use clap::{ArgGroup, Args, Subcommand, ValueEnum};
 use colored::Colorize;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, Set};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -1862,7 +1862,25 @@ async fn execute_order_list(cmd: OrderListCommand) -> anyhow::Result<()> {
 // Import certificate (direct database access)
 // ========================================
 
-async fn execute_import(cmd: ImportCertificateCommand) -> anyhow::Result<()> {
+/// The name a certificate is stored under: normalized the way the server
+/// stores every domain (trimmed, trailing dots dropped, lowercased). A name
+/// that is empty or not ASCII is refused; an international name is stored as
+/// punycode (`xn--...`).
+pub(crate) fn storable_domain_name(name: &str) -> anyhow::Result<String> {
+    let normalized = domains::normalize_name(name);
+    if normalized.is_empty() {
+        return Err(anyhow::anyhow!("Domain name '{name}' is empty"));
+    }
+    if !domains::is_storable_name(&normalized) {
+        return Err(anyhow::anyhow!(
+            "Domain name '{name}' is not ASCII; enter an international name as punycode (xn--...)"
+        ));
+    }
+    Ok(normalized)
+}
+
+async fn execute_import(mut cmd: ImportCertificateCommand) -> anyhow::Result<()> {
+    cmd.domain = storable_domain_name(&cmd.domain)?;
     println!();
     println!(
         "{}",
@@ -1941,10 +1959,7 @@ async fn execute_import(cmd: ImportCertificateCommand) -> anyhow::Result<()> {
     let db = establish_connection(database.url()).await?;
 
     // Check if domain already exists
-    let existing = domains::Entity::find()
-        .filter(domains::Column::Domain.eq(&cmd.domain))
-        .one(db.as_ref())
-        .await?;
+    let existing = domains::find_live(db.as_ref(), &cmd.domain).await?;
 
     let is_wildcard = cmd.domain.starts_with("*.");
 
@@ -2172,6 +2187,22 @@ fn validate_private_key(key_pem: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_imported_name_is_stored_normalized_and_ascii_only() {
+        assert_eq!(
+            storable_domain_name(" Shop.Example.COM. ").unwrap(),
+            "shop.example.com"
+        );
+        assert_eq!(
+            storable_domain_name("*.Example.com").unwrap(),
+            "*.example.com"
+        );
+        let error = storable_domain_name("Bücher.example.com").unwrap_err();
+        assert!(error.to_string().contains("Bücher.example.com"), "{error}");
+        assert!(error.to_string().contains("punycode"), "{error}");
+        assert!(storable_domain_name(" . ").is_err());
+    }
 
     /// A pending answer without TXT records is an HTTP-01 challenge: the hint
     /// is the order to finalize, never DNS records to add; with records, the

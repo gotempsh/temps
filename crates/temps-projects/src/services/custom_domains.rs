@@ -1450,6 +1450,72 @@ impl CustomDomainService {
     }
 
     /// Delete custom domain
+    /// Delete custom domain `id` only while it is still the row that was
+    /// created: in `project_id` and `environment_id`, under `hostname` (in
+    /// any letter case), checked under the row's lock. An ID proves which row
+    /// was created, not that it is still that address: a domain can be
+    /// reassigned to another project, or renamed, keeping its ID. A row that
+    /// moved or was renamed is left untouched and reported as such; one that
+    /// no longer exists as [`OwnedDomainDelete::Gone`].
+    pub async fn delete_owned_custom_domain(
+        &self,
+        id: i32,
+        project_id: i32,
+        environment_id: i32,
+        hostname: &str,
+    ) -> Result<OwnedDomainDelete, CustomDomainError> {
+        let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
+        let database_backend = self.db.get_database_backend();
+        let outcome = self
+            .db
+            .transaction::<_, OwnedDomainDelete, CustomDomainError>(|transaction| {
+                Box::pin(async move {
+                    let Some(row) =
+                        Self::load_custom_domain_for_update(transaction, database_backend, id)
+                            .await?
+                    else {
+                        return Ok(OwnedDomainDelete::Gone);
+                    };
+                    if row.project_id != project_id || row.environment_id != environment_id {
+                        return Ok(OwnedDomainDelete::Moved {
+                            project_id: row.project_id,
+                            environment_id: row.environment_id,
+                        });
+                    }
+                    if row.domain.trim_end_matches('.').to_ascii_lowercase() != hostname {
+                        return Ok(OwnedDomainDelete::Renamed { domain: row.domain });
+                    }
+                    if let Some(binding) = Self::find_delivery_binding(transaction, id).await? {
+                        return Err(CustomDomainError::DeliveryBindingExists {
+                            domain_id: id,
+                            binding_id: binding.id,
+                        });
+                    }
+                    let result = project_custom_domains::Entity::delete_many()
+                        .filter(project_custom_domains::Column::Id.eq(id))
+                        .filter(project_custom_domains::Column::ProjectId.eq(project_id))
+                        .filter(project_custom_domains::Column::EnvironmentId.eq(environment_id))
+                        .exec(transaction)
+                        .await?;
+                    Ok(if result.rows_affected == 0 {
+                        OwnedDomainDelete::Gone
+                    } else {
+                        OwnedDomainDelete::Deleted
+                    })
+                })
+            })
+            .await
+            .map_err(Self::flatten_transaction_error)?;
+        info!(
+            domain_id = id,
+            project_id,
+            environment_id,
+            ?outcome,
+            "deleted a custom domain only if still owned"
+        );
+        Ok(outcome)
+    }
+
     pub async fn delete_custom_domain(&self, id: i32) -> Result<(), CustomDomainError> {
         info!("Deleting custom domain ID: {}", id);
 
@@ -1492,6 +1558,23 @@ impl CustomDomainService {
         debug!("Custom domain deleted successfully: ID {}", id);
         Ok(())
     }
+}
+
+/// What [`CustomDomainService::delete_owned_custom_domain`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnedDomainDelete {
+    Deleted,
+    /// No row has the ID any more: it was removed already.
+    Gone,
+    /// The row now belongs elsewhere and was left untouched.
+    Moved {
+        project_id: i32,
+        environment_id: i32,
+    },
+    /// The row now holds another hostname and was left untouched.
+    Renamed {
+        domain: String,
+    },
 }
 
 /// Refuses a code that would only show up as wrong once a visitor is served it.
