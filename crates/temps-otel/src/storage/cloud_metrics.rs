@@ -863,7 +863,10 @@ async fn drain_metric_outbox_batch_through(
         std::collections::BTreeMap::new();
     let mut project_of: std::collections::HashMap<i64, i32> = std::collections::HashMap::new();
     let mut dead_lettered_ids = Vec::new();
-    let claimed_ids: Vec<i64> = claimed.iter().map(|row| row.id).collect();
+    // The rows whose attempt a refusal gives back. Rows given back on their
+    // own (a blocked project's) leave it, so a later refusal does not give
+    // their attempt back a second time.
+    let mut claimed_ids: Vec<i64> = claimed.iter().map(|row| row.id).collect();
 
     for row in claimed {
         match serde_json::from_slice::<CloudMetricRow>(&row.row_bytes) {
@@ -1008,7 +1011,10 @@ async fn drain_metric_outbox_batch_through(
         .offering_within(&batch_projects, METRIC_OFFER_WAIT)
         .await;
     if !blocked_projects.is_empty() {
-        hold_back_blocked_projects(outbox, &mut by_table, &project_of, &blocked_projects).await?;
+        let given_back =
+            hold_back_blocked_projects(outbox, &mut by_table, &project_of, &blocked_projects)
+                .await?;
+        claimed_ids.retain(|id| !given_back.contains(id));
         batch_projects.retain(|project_id| !blocked_projects.contains(project_id));
     }
     if !batch_projects.is_empty() {
@@ -1212,12 +1218,13 @@ async fn failed_insert(
 /// attempts back: a consent withdrawal sharing their gate shard did not
 /// commit in time. The rest of the batch is still offered; a batch with
 /// nothing left is reported as [`MetricDrainError::ConsentGateBusy`].
+/// Returns the ids whose attempt was given back.
 async fn hold_back_blocked_projects(
     outbox: &temps_cloud_client::TelemetryOutbox,
     by_table: &mut std::collections::BTreeMap<String, Vec<(i64, CloudMetricRow)>>,
     project_of: &std::collections::HashMap<i64, i32>,
     blocked: &[i32],
-) -> Result<(), MetricDrainError> {
+) -> Result<Vec<i64>, MetricDrainError> {
     let mut blocked_ids = Vec::new();
     for rows in by_table.values_mut() {
         rows.retain(|(id, _)| {
@@ -1246,7 +1253,7 @@ async fn hold_back_blocked_projects(
          commit in time; their metric rows are given back for a later attempt and the rest \
          of the batch is offered"
     );
-    Ok(())
+    Ok(blocked_ids)
 }
 
 /// Return a claim's attempt for rows this drain never offered to Cloud.
@@ -2151,6 +2158,72 @@ mod tests {
         }
         drop(outbox);
         assert_claimed_then_given_back(db);
+    }
+
+    /// A blocked project's rows get their attempt back once. When the
+    /// consent read for the rest of the batch then fails, only the rest get
+    /// theirs back: giving the blocked rows a second one would let them retry
+    /// past the attempt limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_consent_read_does_not_give_a_blocked_rows_attempt_back_twice() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = linked_metric_link(&directory);
+        let released = || sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        };
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![
+                    row_claim_for(&link, 31, 1),
+                    row_claim_for(&link, 32, 2),
+                ]])
+                .append_exec_results(vec![released(), released()])
+                .into_connection(),
+        );
+        let outbox = temps_cloud_client::TelemetryOutbox::new(
+            db.clone(),
+            temps_entities::cloud_telemetry_outbox::CloudTelemetryOutboxEntityType::Metric,
+            1_000_000,
+        );
+        let gate = MetricConsentGate::default();
+        let _withdrawal = gate.withdrawing(65).await;
+        let sink = RecordingSink::default();
+        let factory = move |_: &temps_cloud_client::CloudLink| -> Result<
+            Box<dyn MetricInsertSink>,
+            temps_cloud_client::CloudError,
+        > { Ok(Box::new(sink.clone())) };
+
+        let error = drain_metric_outbox_batch_through(
+            &link,
+            &outbox,
+            &UnreadableConsent,
+            &gate,
+            10,
+            &factory,
+        )
+        .await
+        .expect_err("an unreadable consent sends nothing");
+
+        assert!(
+            matches!(error, MetricDrainError::Consent { .. }),
+            "{error:?}"
+        );
+        drop(outbox);
+        let log = Arc::try_unwrap(db)
+            .expect("the only handle")
+            .into_transaction_log();
+        assert_eq!(log.len(), 3, "claim, then two releases: {log:?}");
+        let blocked = format!("{:?}", log[1]);
+        let rest = format!("{:?}", log[2]);
+        assert!(
+            blocked.contains("BigInt(Some(31))") && !blocked.contains("BigInt(Some(32))"),
+            "the blocked project's row is given back first: {blocked}"
+        );
+        assert!(
+            rest.contains("BigInt(Some(32))") && !rest.contains("BigInt(Some(31))"),
+            "the blocked row's attempt is not given back again: {rest}"
+        );
     }
 
     /// A batch whose every project is blocked by a withdrawal is given back
