@@ -133,6 +133,18 @@ impl From<TelemetryWriteModeError> for Problem {
                     .value("setup_path", setup_path)
                     .build()
             }
+            TelemetryWriteModeError::FidelityDowngradeBlockedByAnalyticsWriteMode {
+                ref project_slug,
+                ..
+            } => {
+                let setup_path = project_telemetry_settings_path(project_slug);
+                ErrorBuilder::new(axum::http::StatusCode::CONFLICT)
+                    .title("Cannot Lower Fidelity While Analytics Are Cloud-Primary")
+                    .detail(error.to_string())
+                    .value("blocked_by", "analytics_write_mode")
+                    .value("setup_path", setup_path)
+                    .build()
+            }
 
             // Same shape and status as the write-mode block above, because it is
             // the same refusal for the same reason at a different moment: spans
@@ -1125,6 +1137,11 @@ mod tests {
                 fidelity: CloudTelemetryFidelity::Metered,
             },
             TelemetryWriteModeError::FidelityDowngradeBlockedByWriteMode {
+                project_id: 7,
+                project_slug: "storefront".to_string(),
+                requested: CloudTelemetryFidelity::Metered,
+            },
+            TelemetryWriteModeError::FidelityDowngradeBlockedByAnalyticsWriteMode {
                 project_id: 7,
                 project_slug: "storefront".to_string(),
                 requested: CloudTelemetryFidelity::Metered,

@@ -1666,6 +1666,17 @@ impl CloudService {
             // `revoke` would give, before any schedule is touched.
             return Err(CloudServiceError::Client(CloudError::NotEnrolled));
         }
+        // First, before anything below that cannot be undone: switching
+        // Cloud-primary projects back to local span storage is the step that
+        // can still refuse the disconnect, and its error says nothing was
+        // revoked. Run later, it failed after backup schedules were released
+        // and the console provider revoked, with the link left active and
+        // neither change audited.
+        let prepared = self
+            .link
+            .prepare_disconnect()
+            .await
+            .map_err(CloudServiceError::Client)?;
         // Before the credential is revoked: a schedule that keeps firing
         // against a dead destination fails every night, and the source
         // cleanup below refuses to remove a destination a schedule still
@@ -1692,7 +1703,7 @@ impl CloudService {
                 false
             }
         });
-        match self.link.revoke().await {
+        match prepared.revoke().await {
             Ok(()) | Err(CloudError::CredentialRejected) => {}
             Err(error) => return Err(CloudServiceError::Client(error)),
         }
@@ -3727,6 +3738,56 @@ mod tests {
                 "round {round}: in-memory switch must match the saved one"
             );
         }
+    }
+
+    /// Switching Cloud-primary projects back to local storage always fails.
+    struct FailingTelemetryFallback;
+
+    #[async_trait::async_trait]
+    impl temps_cloud_client::CloudTelemetryFallback for FailingTelemetryFallback {
+        async fn revert_to_local(
+            &self,
+            _reason: temps_cloud_client::CloudFallbackReason,
+        ) -> Result<usize, temps_cloud_client::CloudFallbackFailed> {
+            Err(temps_cloud_client::CloudFallbackFailed {
+                detail: "the database refused the transaction".to_string(),
+            })
+        }
+    }
+
+    /// The telemetry fallback is the disconnect step that can still refuse
+    /// it, and its error says nothing was revoked. It used to run after the
+    /// backup schedules were released and the console provider revoked, so
+    /// a failure left those done, unaudited, behind a link still active. It
+    /// now runs first: the database is never touched (the mock has nothing
+    /// queued, so a schedule release would fail with a database error
+    /// instead), and the link stays as it was.
+    #[tokio::test]
+    async fn a_disconnect_whose_telemetry_fallback_fails_releases_and_revokes_nothing() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let (_temp, service) = linked_cloud_service(db);
+        service
+            .link
+            .set_telemetry_fallback(Arc::new(FailingTelemetryFallback));
+        let console_access = service.console_access_enabled();
+
+        let error = service
+            .disconnect(BackupScheduleAuthority::InstanceAdmin)
+            .await
+            .expect_err("a failed fallback fails the disconnect");
+
+        assert!(
+            matches!(
+                error,
+                CloudServiceError::Client(CloudError::TelemetryFallbackFailed { .. })
+            ),
+            "the fallback failure is reported before any other step ran, got {error}"
+        );
+        assert!(service.link.is_linked());
+        assert!(!service.link.is_disconnecting());
+        assert_eq!(service.console_access_enabled(), console_access);
     }
 
     /// SECURITY: disconnecting must not report success while the managed

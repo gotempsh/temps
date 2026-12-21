@@ -181,6 +181,18 @@ pub enum TelemetryWriteModeError {
     },
 
     #[error(
+        "Project {project_id} cannot lower its Cloud telemetry fidelity to `{requested}` while \
+         its analytics write mode is `cloud`: its analytics are not stored on this instance, \
+         and `metered` data cannot be read back, so the project's analytics would exist \
+         nowhere. Set the analytics write mode back to `local` first, or in the same request."
+    )]
+    FidelityDowngradeBlockedByAnalyticsWriteMode {
+        project_id: i32,
+        project_slug: String,
+        requested: CloudTelemetryFidelity,
+    },
+
+    #[error(
         "Project {project_id} cannot lower its Cloud telemetry fidelity to `{requested}` yet: \
          {queued_spans} span(s) already captured at `queryable` fidelity are still queued for \
          delivery to Temps Cloud, and lowering the fidelity now would not stop them being sent. \
@@ -243,6 +255,7 @@ impl CloudLinkSnapshot {
 /// reverting projects in between. Re-reading the link while holding the
 /// barrier that [`TelemetryWriteModeService::revert_all_to_local`] takes
 /// exclusively closes that window.
+#[async_trait::async_trait]
 pub trait LiveCloudLink: Send + Sync {
     /// The gate inputs now. `linked` is false while a disconnect is under way.
     fn snapshot(&self) -> CloudLinkSnapshot;
@@ -252,8 +265,12 @@ pub trait LiveCloudLink: Send + Sync {
     /// Whether an earlier telemetry-export switch-off has not yet switched
     /// every Cloud-primary project of that moment back to local storage.
     fn telemetry_fallback_pending(&self) -> bool;
+    /// Keep the credential from being replaced (by a renewal) until the
+    /// returned value is dropped.
+    async fn hold_credential(&self) -> Box<dyn Send + Sync>;
 }
 
+#[async_trait::async_trait]
 impl LiveCloudLink for temps_cloud_client::CloudLink {
     fn snapshot(&self) -> CloudLinkSnapshot {
         CloudLinkSnapshot {
@@ -272,6 +289,10 @@ impl LiveCloudLink for temps_cloud_client::CloudLink {
 
     fn telemetry_fallback_pending(&self) -> bool {
         temps_cloud_client::CloudLink::telemetry_fallback_pending(self)
+    }
+
+    async fn hold_credential(&self) -> Box<dyn Send + Sync> {
+        Box::new(temps_cloud_client::CloudLink::hold_credential(self).await)
     }
 }
 
@@ -874,23 +895,36 @@ impl TelemetryWriteModeService {
         // is refused.
         let fidelity_change = update.fidelity.is_some() || update.attribute_allowlist.is_some();
         if fidelity_change {
-            self.check_fidelity_change(&row, fidelity_after).await?;
+            // Analytics is judged by the mode this request leaves: moving it
+            // back to `local` in the same request is what makes the downgrade
+            // valid, and the writes below are ordered so it lands first.
+            let analytics_after = update
+                .analytics_write_mode
+                .unwrap_or(row.cloud_analytics_write_mode);
+            self.check_fidelity_change(&row, fidelity_after, analytics_after)
+                .await?;
         }
 
         // Held from the live-link check to the commit; see
-        // `set_write_mode_locked`.
-        let barrier = match update.write_mode {
-            Some(write_mode) if write_mode.is_cloud_primary() => {
-                let guard = self.cloud_primary_barrier.read().await;
-                self.check_live_link(
-                    project_id,
-                    &row.slug,
-                    fidelity_after,
-                    CredentialPin::Current,
-                )?;
-                Some(guard)
-            }
-            _ => None,
+        // `set_write_mode_locked`. Either mode going to Cloud needs it: a
+        // disconnect's revert switches analytics back too.
+        let to_cloud = update
+            .write_mode
+            .is_some_and(|mode| mode.is_cloud_primary())
+            || update
+                .analytics_write_mode
+                .is_some_and(|mode| mode.is_cloud_primary());
+        let barrier = if to_cloud {
+            let guard = self.cloud_primary_barrier.read().await;
+            self.check_live_link(
+                project_id,
+                &row.slug,
+                fidelity_after,
+                CredentialPin::Current,
+            )?;
+            Some(guard)
+        } else {
+            None
         };
 
         let span_mode_change = update
@@ -905,19 +939,14 @@ impl TelemetryWriteModeService {
                 .begin()
                 .await
                 .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
-            if fidelity_change {
-                let mut active: projects::ActiveModel = projects::ActiveModel {
-                    id: Set(project_id),
-                    ..Default::default()
-                };
-                active.cloud_telemetry_fidelity = Set(fidelity_after);
-                if let Some(allowlist) = update.attribute_allowlist {
-                    active.cloud_telemetry_attribute_allowlist = Set(allowlist);
-                }
-                active
-                    .update(&txn)
-                    .await
-                    .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
+            // Every statement must leave a row the CHECK constraints accept
+            // (a `cloud` mode needs `queryable` fidelity): a raised fidelity is
+            // written before a mode goes to Cloud, a lowered one after the
+            // modes have left it.
+            let fidelity_first = fidelity_after.is_queryable();
+            let mut allowlist = update.attribute_allowlist;
+            if fidelity_change && fidelity_first {
+                write_fidelity(&txn, project_id, fidelity_after, allowlist.take()).await?;
             }
             if let Some(mode) = span_mode_change {
                 write_mode_and_interval(
@@ -936,6 +965,9 @@ impl TelemetryWriteModeService {
                     TelemetryWriteIntervalReason::Operator,
                 )
                 .await?;
+            }
+            if fidelity_change && !fidelity_first {
+                write_fidelity(&txn, project_id, fidelity_after, allowlist).await?;
             }
             txn.commit()
                 .await
@@ -1049,11 +1081,17 @@ impl TelemetryWriteModeService {
 
         // Held across the re-check and the write of a switch to Cloud-primary;
         // a disconnect's revert waits for it, and any switch after the revert
-        // started sees the link as unlinked.
+        // started sees the link as unlinked. Work approved for one credential
+        // also holds the credential itself, so a renewal for the same
+        // organization cannot land between the check and the commit either.
         let _barrier = if requested.is_cloud_primary() {
             let guard = self.cloud_primary_barrier.read().await;
+            let credential = match (pin, self.live_link.as_ref()) {
+                (CredentialPin::IssuedAt(_), Some(live)) => Some(live.hold_credential().await),
+                _ => None,
+            };
             self.check_live_link(project_id, &row.slug, row.cloud_telemetry_fidelity, pin)?;
-            Some(guard)
+            Some((guard, credential))
         } else {
             None
         };
@@ -1121,6 +1159,22 @@ impl TelemetryWriteModeService {
             requested.is_cloud_primary(),
             link,
         )?;
+
+        // The same barrier and live-link check as a span switch: a
+        // disconnect's revert switches analytics back too, and an owed
+        // switch-off fallback would undo this.
+        let _barrier = if requested.is_cloud_primary() {
+            let guard = self.cloud_primary_barrier.read().await;
+            self.check_live_link(
+                project_id,
+                &row.slug,
+                row.cloud_telemetry_fidelity,
+                CredentialPin::Current,
+            )?;
+            Some(guard)
+        } else {
+            None
+        };
 
         if row.cloud_analytics_write_mode != requested {
             self.persist_analytics_mode_and_interval(
@@ -1222,7 +1276,8 @@ impl TelemetryWriteModeService {
         attribute_allowlist: Option<Vec<String>>,
     ) -> Result<ProjectTelemetryWriteSettings, TelemetryWriteModeError> {
         let row = self.project_row(project_id).await?;
-        self.check_fidelity_change(&row, requested).await?;
+        self.check_fidelity_change(&row, requested, row.cloud_analytics_write_mode)
+            .await?;
 
         let mut active: projects::ActiveModel = projects::ActiveModel {
             id: Set(project_id),
@@ -1244,10 +1299,16 @@ impl TelemetryWriteModeService {
     /// Refuse a fidelity change the project cannot take, before it is
     /// written: a downgrade while Cloud-primary, or a downgrade with spans
     /// still queued for Cloud that could not be written back locally first.
+    ///
+    /// `analytics_after` is the analytics write mode the request leaves the
+    /// project at. The span write mode is the stored one on purpose: spans
+    /// still queued for Cloud are drained before a downgrade, which needs the
+    /// project to have left Cloud-primary first.
     async fn check_fidelity_change(
         &self,
         row: &ProjectModeRow,
         requested: CloudTelemetryFidelity,
+        analytics_after: CloudAnalyticsWriteMode,
     ) -> Result<(), TelemetryWriteModeError> {
         let project_id = row.id;
         let downgrading = !requested.is_queryable() && row.cloud_telemetry_fidelity.is_queryable();
@@ -1255,6 +1316,16 @@ impl TelemetryWriteModeService {
         if !requested.is_queryable() && row.cloud_telemetry_write_mode.is_cloud_primary() {
             return Err(
                 TelemetryWriteModeError::FidelityDowngradeBlockedByWriteMode {
+                    project_id,
+                    project_slug: row.slug.clone(),
+                    requested,
+                },
+            );
+        }
+
+        if !requested.is_queryable() && analytics_after.is_cloud_primary() {
+            return Err(
+                TelemetryWriteModeError::FidelityDowngradeBlockedByAnalyticsWriteMode {
                     project_id,
                     project_slug: row.slug.clone(),
                     requested,
@@ -1864,6 +1935,29 @@ impl TelemetryWriteModeService {
 /// intervals makes that unreadable.
 /// A project's span write mode and its ledger interval, on the caller's
 /// transaction.
+/// Write a project's fidelity, and its attribute allowlist when given, inside
+/// the caller's transaction.
+async fn write_fidelity<C: ConnectionTrait>(
+    txn: &C,
+    project_id: i32,
+    fidelity: CloudTelemetryFidelity,
+    allowlist: Option<Vec<String>>,
+) -> Result<(), TelemetryWriteModeError> {
+    let mut active: projects::ActiveModel = projects::ActiveModel {
+        id: Set(project_id),
+        ..Default::default()
+    };
+    active.cloud_telemetry_fidelity = Set(fidelity);
+    if let Some(allowlist) = allowlist {
+        active.cloud_telemetry_attribute_allowlist = Set(allowlist);
+    }
+    active
+        .update(txn)
+        .await
+        .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
+    Ok(())
+}
+
 async fn write_mode_and_interval<C: ConnectionTrait>(
     txn: &C,
     project_id: i32,
@@ -2285,6 +2379,8 @@ mod tests {
         linked: std::sync::atomic::AtomicBool,
         issued_at: std::sync::Mutex<Option<DBDateTime>>,
         fallback_pending: std::sync::atomic::AtomicBool,
+        /// What a renewal takes for writing while it replaces the credential.
+        credential_change: Arc<tokio::sync::RwLock<()>>,
     }
 
     impl FakeLiveLink {
@@ -2293,10 +2389,12 @@ mod tests {
                 linked: std::sync::atomic::AtomicBool::new(true),
                 issued_at: std::sync::Mutex::new(Some(issued_at)),
                 fallback_pending: std::sync::atomic::AtomicBool::new(false),
+                credential_change: Arc::new(tokio::sync::RwLock::new(())),
             })
         }
     }
 
+    #[async_trait::async_trait]
     impl LiveCloudLink for FakeLiveLink {
         fn snapshot(&self) -> CloudLinkSnapshot {
             CloudLinkSnapshot {
@@ -2313,6 +2411,10 @@ mod tests {
         fn telemetry_fallback_pending(&self) -> bool {
             self.fallback_pending
                 .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        async fn hold_credential(&self) -> Box<dyn Send + Sync> {
+            Box::new(Arc::clone(&self.credential_change).read_owned().await)
         }
     }
 
@@ -2379,6 +2481,58 @@ mod tests {
             )
             .await
             .expect_err("the credential changed");
+        assert!(
+            matches!(
+                error,
+                TelemetryWriteModeError::CredentialChanged { project_id: 7, .. }
+            ),
+            "{error}"
+        );
+        drop(service);
+        assert_only_the_project_read(db);
+    }
+
+    #[tokio::test]
+    async fn a_job_switch_waits_for_a_renewal_in_progress_and_is_refused_by_its_credential() {
+        // A renewal for the same organization replaces the credential while
+        // holding the credential lock. A job switch that checked the old
+        // credential just before used to commit Cloud-primary under the new
+        // link; it now holds the credential from its check to its commit, so
+        // it waits for the renewal and then sees the credential it replaced.
+        use sea_orm::MockDatabase;
+        let approved = chrono::Utc::now() - chrono::Duration::hours(1);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![local_queryable_row()]])
+                .into_connection(),
+        );
+        let live = FakeLiveLink::linked_since(approved);
+        let renewal = Arc::clone(&live.credential_change).write_owned().await;
+        let service =
+            Arc::new(TelemetryWriteModeService::new(db.clone()).with_live_link(live.clone()));
+
+        let switch = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move {
+                service
+                    .set_write_mode_for_credential(
+                        7,
+                        CloudTelemetryWriteMode::Cloud,
+                        LINKED,
+                        Some(approved),
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!switch.is_finished(), "the switch waits for the renewal");
+
+        *live.issued_at.lock().unwrap() = Some(approved + chrono::Duration::minutes(5));
+        drop(renewal);
+        let error = switch
+            .await
+            .expect("the switch task joins")
+            .expect_err("the credential was renewed");
         assert!(
             matches!(
                 error,
@@ -2458,6 +2612,66 @@ mod tests {
         );
         drop(service);
         assert_only_the_project_read(db);
+    }
+
+    #[tokio::test]
+    async fn an_analytics_only_switch_to_cloud_checks_the_live_link_under_the_barrier() {
+        // Only a span switch took the barrier and read the live link, so an
+        // analytics-only switch to Cloud landed while a disconnect reverted
+        // projects, or while a switch-off still owed its fallback. Both entry
+        // points now refuse it, with only the project read run.
+        use sea_orm::MockDatabase;
+        for owed_fallback in [false, true] {
+            for settings_request in [false, true] {
+                let db = Arc::new(
+                    MockDatabase::new(DatabaseBackend::Postgres)
+                        .append_query_results([vec![local_queryable_row()]])
+                        .into_connection(),
+                );
+                let live =
+                    FakeLiveLink::linked_since(chrono::Utc::now() - chrono::Duration::hours(1));
+                if owed_fallback {
+                    live.fallback_pending
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                } else {
+                    live.linked
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                let service = TelemetryWriteModeService::new(db.clone()).with_live_link(live);
+
+                let error = if settings_request {
+                    service
+                        .update_settings(
+                            7,
+                            ProjectTelemetrySettingsUpdate {
+                                analytics_write_mode: Some(CloudAnalyticsWriteMode::Cloud),
+                                ..Default::default()
+                            },
+                            LINKED,
+                        )
+                        .await
+                        .expect_err("the live link refuses it")
+                } else {
+                    service
+                        .set_analytics_write_mode(7, CloudAnalyticsWriteMode::Cloud, LINKED)
+                        .await
+                        .expect_err("the live link refuses it")
+                };
+                if owed_fallback {
+                    assert!(
+                        matches!(error, TelemetryWriteModeError::LocalFallbackPending { .. }),
+                        "{error}"
+                    );
+                } else {
+                    assert!(
+                        matches!(error, TelemetryWriteModeError::NotLinked { .. }),
+                        "{error}"
+                    );
+                }
+                drop(service);
+                assert_only_the_project_read(db);
+            }
+        }
     }
 
     #[tokio::test]

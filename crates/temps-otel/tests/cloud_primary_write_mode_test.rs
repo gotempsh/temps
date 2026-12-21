@@ -66,6 +66,7 @@ use sea_orm::{
 use temps_cloud_client::{
     BackendUrl, CloudFeatureSwitches, CloudLink, DrainObserver, DrainOutcome, SpanOutbox,
 };
+use temps_entities::cloud_analytics_write_mode::CloudAnalyticsWriteMode;
 use temps_entities::cloud_telemetry_fidelity::CloudTelemetryFidelity;
 use temps_entities::cloud_telemetry_write_mode::CloudTelemetryWriteMode;
 use temps_otel::services::cloud_fidelity::CloudPolicyCache;
@@ -899,6 +900,107 @@ async fn a_disconnect_reverts_cloud_primary_analytics_as_well_as_spans() {
         Some("local")
     );
     assert_eq!(harness.write_mode_of(project).await, "local");
+}
+
+/// A queryable project whose analytics are Cloud-primary and spans local.
+async fn analytics_cloud_primary_project(harness: &Harness, name: &str) -> i32 {
+    let project = harness
+        .project(
+            name,
+            CloudTelemetryFidelity::Queryable,
+            CloudTelemetryWriteMode::Local,
+        )
+        .await;
+    harness
+        .db
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE projects SET cloud_analytics_write_mode = 'cloud' WHERE id = $1",
+            vec![project.into()],
+        ))
+        .await
+        .expect("analytics mode must update");
+    project
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_request_moves_analytics_back_to_local_and_lowers_fidelity() {
+    // The fidelity used to be written first, which the CHECK that a `cloud`
+    // analytics mode needs `queryable` fidelity refused mid-transaction: a 500
+    // with nothing changed. The modes now leave Cloud before the fidelity
+    // drops.
+    let Some(harness) = Harness::start().await else {
+        return;
+    };
+    let project = analytics_cloud_primary_project(&harness, "analytics-down-together").await;
+
+    let settings = harness
+        .write_modes()
+        .update_settings(
+            project,
+            temps_otel::services::telemetry_write_mode::ProjectTelemetrySettingsUpdate {
+                fidelity: Some(CloudTelemetryFidelity::Metered),
+                analytics_write_mode: Some(CloudAnalyticsWriteMode::Local),
+                ..Default::default()
+            },
+            linked(),
+        )
+        .await
+        .expect("leaving Cloud and lowering fidelity together is a valid request");
+
+    assert_eq!(settings.fidelity, CloudTelemetryFidelity::Metered);
+    assert_eq!(
+        settings.analytics_write_mode,
+        CloudAnalyticsWriteMode::Local
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lowering_fidelity_while_analytics_are_cloud_primary_is_an_actionable_refusal() {
+    // Before, the write reached the CHECK constraint and failed as a database
+    // error; now it is refused before anything is written, naming the
+    // analytics write mode as what to change.
+    let Some(harness) = Harness::start().await else {
+        return;
+    };
+    let project = analytics_cloud_primary_project(&harness, "analytics-down-alone").await;
+    let service = harness.write_modes();
+
+    for error in [
+        service
+            .set_fidelity(project, CloudTelemetryFidelity::Metered, None)
+            .await
+            .expect_err("a fidelity-only downgrade is refused"),
+        service
+            .update_settings(
+                project,
+                temps_otel::services::telemetry_write_mode::ProjectTelemetrySettingsUpdate {
+                    fidelity: Some(CloudTelemetryFidelity::Metered),
+                    ..Default::default()
+                },
+                linked(),
+            )
+            .await
+            .expect_err("a settings request lowering fidelity alone is refused"),
+    ] {
+        assert!(
+            matches!(
+                error,
+                TelemetryWriteModeError::FidelityDowngradeBlockedByAnalyticsWriteMode { .. }
+            ),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        harness
+            .scalar::<String>(
+                "SELECT cloud_telemetry_fidelity AS v FROM projects WHERE id = $1",
+                vec![project.into()],
+            )
+            .await
+            .as_deref(),
+        Some("queryable")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

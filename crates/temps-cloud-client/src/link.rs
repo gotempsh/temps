@@ -175,6 +175,51 @@ impl Drop for DisconnectingGuard<'_> {
     }
 }
 
+/// A disconnect whose Cloud-primary projects are back on local storage and
+/// whose credential is not revoked yet; see [`CloudLink::prepare_disconnect`].
+pub struct PreparedDisconnect<'a> {
+    link: &'a CloudLink,
+    disconnecting: DisconnectingGuard<'a>,
+    reverted: usize,
+}
+
+impl PreparedDisconnect<'_> {
+    /// How many projects were switched back to local span storage.
+    pub fn projects_reverted(&self) -> usize {
+        self.reverted
+    }
+
+    /// Revoke the credential at its issuing backend. Local state is left for
+    /// the caller to forget once this succeeds (see [`CloudLink::revoke`]).
+    pub async fn revoke(mut self) -> Result<(), CloudError> {
+        let outcome = self.link.revoke_credential().await;
+        // A revoked credential, or one Cloud already rejects (the caller
+        // treats it as revoked and forgets it), is about to be forgotten,
+        // which clears the flag. Anything else leaves the credential live and
+        // the disconnect not happening, so the guard clears it now.
+        self.disconnecting.keep = matches!(outcome, Ok(()) | Err(CloudError::CredentialRejected));
+        let reverted = self.reverted;
+        if let Err(error) = &outcome {
+            if reverted > 0 {
+                // The projects stay local: running the fallback before the
+                // revoke is what guarantees there is never a window in which
+                // the credential is gone and projects still believe they are
+                // Cloud-primary. What is not acceptable is doing it quietly.
+                tracing::error!(
+                    projects = reverted,
+                    %error,
+                    "Temps Cloud could not be told to revoke this instance's credential, but \
+                     {reverted} project(s) had already been switched back to storing spans on \
+                     this instance. Nothing is lost — their spans are on this machine — but that \
+                     change was kept. If you did not mean to disconnect, set those projects back \
+                     to Cloud-primary in their project settings once the link is healthy again."
+                );
+            }
+        }
+        outcome
+    }
+}
+
 /// What a Cloud-primary outbox shipment did (ADR-041 §3).
 ///
 /// Deliberately a separate type from [`FlushOutcome`] even though the variants
@@ -566,6 +611,18 @@ pub struct CloudLink {
     /// projects that were Cloud-primary when it was switched off, never one an
     /// operator chose afterwards.
     telemetry_fallback_completed: AtomicU64,
+    /// Taken for writing by an enrollment while it replaces the credential,
+    /// and for reading through [`CloudLink::hold_credential`] by work that
+    /// checks the credential and then commits on its strength (a bulk
+    /// activation job's switch to Cloud-primary), so a renewal cannot land
+    /// between the check and the commit.
+    credential_change: Arc<tokio::sync::RwLock<()>>,
+}
+
+/// Keeps the link's credential from being replaced while it is held; see
+/// [`CloudLink::hold_credential`].
+pub struct CredentialHold {
+    _guard: tokio::sync::OwnedRwLockReadGuard<()>,
 }
 
 impl CloudLink {
@@ -788,6 +845,7 @@ impl CloudLink {
             telemetry_reverted_projects: AtomicUsize::new(0),
             telemetry_fallback_requested: AtomicU64::new(0),
             telemetry_fallback_completed: AtomicU64::new(0),
+            credential_change: Arc::new(tokio::sync::RwLock::new(())),
         }
     }
 
@@ -911,6 +969,20 @@ impl CloudLink {
                      next outbox cycle"
                 );
             }
+        }
+    }
+
+    /// Hold off any credential change (an enrollment, including a renewal for
+    /// the same organization) until the returned hold is dropped.
+    ///
+    /// For work that checks [`Self::credential_issued_at`] and then commits
+    /// something on its strength: read the credential after taking the hold
+    /// and keep the hold until the commit, and a renewal either finished
+    /// before the read or waits for the commit. An enrollment waiting for a
+    /// hold waits after its Cloud round trip, only to replace the credential.
+    pub async fn hold_credential(&self) -> CredentialHold {
+        CredentialHold {
+            _guard: Arc::clone(&self.credential_change).read_owned().await,
         }
     }
 
@@ -1611,6 +1683,10 @@ impl CloudLink {
             )
             .await?;
 
+        // Before the state lock, and held until the credential is replaced:
+        // work holding the credential (see `hold_credential`) finishes its
+        // commit first, or reads the new credential.
+        let _credential_change = self.credential_change.write().await;
         let mut guard = self.state.write().unwrap_or_else(|p| p.into_inner());
         let current = guard
             .as_ref()
@@ -1710,31 +1786,33 @@ impl CloudLink {
     /// This deliberately leaves local state untouched. The caller may only
     /// remove the local credential after this succeeds, or after the backend
     /// confirms that the credential is already invalid.
+    ///
+    /// [`Self::prepare_disconnect`] followed by [`PreparedDisconnect::revoke`];
+    /// a caller with other irreversible steps to take runs them in between,
+    /// after the step that can still refuse the disconnect.
     pub async fn revoke(&self) -> Result<(), CloudError> {
-        // ADR-041 §7c: before the credential goes away, hand every Cloud-primary
-        // project back to local span storage and spill whatever is still queued
-        // into the local store. This runs *first*, and unconditionally, because
-        // it is the only point in the disconnect path that is both async and
-        // still has a usable link — after this method the token is gone and the
-        // outbox has nowhere to ship.
-        //
-        // Running it even when the revoke below then fails is deliberate: the
-        // instance is left storing spans locally, which is always safe, and the
-        // recovery path reopens `cloud` intervals automatically once Cloud is
-        // accepting again (§7b). The opposite ordering would leave a window in
-        // which the credential is gone and projects still believe they are
-        // Cloud-primary.
-        //
-        // What is *not* acceptable is doing it quietly. When the revoke then
-        // fails, the request the operator made returns an error while several of
-        // their projects' write mode has already been permanently rewritten, so
-        // the count is both recorded (for callers that can surface it) and
-        // logged at ERROR here, naming what changed and how to put it back.
-        // From here until the credential is forgotten, nothing may become
-        // Cloud-primary: the fallback below collects the projects it reverts
-        // once, and a project switched after that read would be left pointing
-        // at a link that is about to disappear.
-        let mut disconnecting = DisconnectingGuard::set(&self.disconnecting);
+        self.prepare_disconnect().await?.revoke().await
+    }
+
+    /// The first half of a disconnect: stop new Cloud-primary switches and
+    /// hand every Cloud-primary project back to local span storage.
+    ///
+    /// ADR-041 §7c: this runs before the credential goes away, because it is
+    /// the only point in the disconnect path that is both async and still has
+    /// a usable link; after the revoke the token is gone and the outbox has
+    /// nowhere to ship. It is also the step that can still refuse the
+    /// disconnect, so a caller runs it before anything it cannot undo:
+    /// on error nothing was revoked, the instance stays linked, and switches
+    /// to Cloud-primary resume.
+    ///
+    /// Until the returned value is revoked or dropped, nothing may become
+    /// Cloud-primary: the fallback collects the projects it reverts once, and
+    /// a project switched after that read would be left pointing at a link
+    /// that is about to disappear. Dropping it without revoking (a later step
+    /// failed) lets switches resume; the projects already switched back stay
+    /// local, which is always safe.
+    pub async fn prepare_disconnect(&self) -> Result<PreparedDisconnect<'_>, CloudError> {
+        let disconnecting = DisconnectingGuard::set(&self.disconnecting);
         let reverted = match self.telemetry_fallback() {
             Some(fallback) => {
                 let reverted = fallback
@@ -1759,27 +1837,11 @@ impl CloudLink {
             }
             None => 0,
         };
-
-        let outcome = self.revoke_credential().await;
-        // A revoked credential, or one Cloud already rejects (the caller
-        // treats it as revoked and forgets it), is about to be forgotten,
-        // which clears the flag. Anything else leaves the credential live and
-        // the disconnect not happening, so the guard clears it now.
-        disconnecting.keep = matches!(outcome, Ok(()) | Err(CloudError::CredentialRejected));
-        if let Err(error) = &outcome {
-            if reverted > 0 {
-                tracing::error!(
-                    projects = reverted,
-                    %error,
-                    "Temps Cloud could not be told to revoke this instance's credential, but \
-                     {reverted} project(s) had already been switched back to storing spans on \
-                     this instance. Nothing is lost — their spans are on this machine — but that \
-                     change was kept. If you did not mean to disconnect, set those projects back \
-                     to Cloud-primary in their project settings once the link is healthy again."
-                );
-            }
-        }
-        outcome
+        Ok(PreparedDisconnect {
+            link: self,
+            disconnecting,
+            reverted,
+        })
     }
 
     /// The Cloud-side half of [`Self::revoke`], split out so the telemetry
@@ -4811,6 +4873,33 @@ mod consent_reprojection_tests {
             stub.accepted().is_empty(),
             "a batch projected for the previous link must not be sent"
         );
+    }
+
+    #[tokio::test]
+    async fn a_renewal_waits_for_a_held_credential_before_replacing_it() {
+        // Work that checked the credential and commits on its strength holds
+        // it; a renewal for the same organization waits for that commit
+        // instead of replacing the credential under it.
+        let Some((link, _directory)) = linked_test_link(Stub::default()).await else {
+            return;
+        };
+        let before = link.credential_issued_at();
+        let hold = link.hold_credential().await;
+
+        let renewal = tokio::spawn({
+            let link = Arc::clone(&link);
+            async move { link.enroll("renewal-code").await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!renewal.is_finished(), "the renewal waits for the hold");
+        assert_eq!(link.credential_issued_at(), before);
+
+        drop(hold);
+        renewal
+            .await
+            .expect("the renewal task joins")
+            .expect("renew the credential for the same organization");
+        assert_ne!(link.credential_issued_at(), before);
     }
 
     #[tokio::test]
