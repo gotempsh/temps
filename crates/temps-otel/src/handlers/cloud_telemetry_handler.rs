@@ -498,7 +498,7 @@ pub async fn update_project_cloud_telemetry(
 
     // Every gate is checked before anything is written, so a refusal leaves
     // the project as it was and is not audited.
-    let after = state
+    let updated = state
         .telemetry_write_modes
         .update_settings(
             project_id,
@@ -511,6 +511,7 @@ pub async fn update_project_cloud_telemetry(
             link_snapshot(&state),
         )
         .await?;
+    let after = updated.settings.clone();
 
     let audit = crate::handlers::audit::CloudTelemetryWriteModeChangedAudit {
         context: AuditContext {
@@ -526,6 +527,20 @@ pub async fn update_project_cloud_telemetry(
     };
     if let Err(e) = state.audit_service.create_audit_log(&audit).await {
         error!("Failed to create audit log: {}", e);
+    }
+
+    if let Some(discarded_audit) = discarded_metrics_audit(
+        AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.clone()),
+            user_agent: metadata.user_agent.clone(),
+        },
+        project_id,
+        &updated,
+    ) {
+        if let Err(e) = state.audit_service.create_audit_log(&discarded_audit).await {
+            error!("Failed to create audit log: {}", e);
+        }
     }
 
     if before.analytics_write_mode != after.analytics_write_mode {
@@ -546,6 +561,23 @@ pub async fn update_project_cloud_telemetry(
 
     let response = build_project_response(&state, project_id).await?;
     Ok(Json(response))
+}
+
+/// The audit entry for analytics metric rows a settings request discarded,
+/// when it discarded any.
+fn discarded_metrics_audit(
+    context: AuditContext,
+    project_id: i32,
+    updated: &crate::services::telemetry_write_mode::ProjectTelemetrySettingsUpdated,
+) -> Option<crate::handlers::audit::CloudQueuedMetricsDiscardedAudit> {
+    (updated.discarded_queued_metrics > 0).then(|| {
+        crate::handlers::audit::CloudQueuedMetricsDiscardedAudit {
+            context,
+            project_id,
+            fidelity: updated.settings.fidelity.to_string(),
+            discarded_metric_rows: updated.discarded_queued_metrics,
+        }
+    })
 }
 
 /// Instance-wide Cloud telemetry write status.
@@ -1294,6 +1326,48 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&body).expect("problem body is JSON");
         assert_eq!(body["blocked_by"], "queued_metrics", "{body}");
         assert_eq!(body["queued_metrics"], 12, "{body}");
+    }
+
+    /// A downgrade that discarded queued analytics rows (export off or the
+    /// instance unlinked) is audited with the count; one that discarded none
+    /// adds no entry.
+    #[test]
+    fn a_downgrade_that_discarded_queued_analytics_is_audited_with_the_count() {
+        let context = || AuditContext {
+            user_id: 3,
+            ip_address: Some("203.0.113.10".to_string()),
+            user_agent: "cloud-telemetry-test".to_string(),
+        };
+        let updated =
+            |discarded| crate::services::telemetry_write_mode::ProjectTelemetrySettingsUpdated {
+                settings: crate::services::telemetry_write_mode::ProjectTelemetryWriteSettings {
+                    project_id: 7,
+                    project_slug: "web".to_string(),
+                    fidelity: CloudTelemetryFidelity::Metered,
+                    write_mode:
+                        temps_entities::cloud_telemetry_write_mode::CloudTelemetryWriteMode::Local,
+                    attribute_allowlist: Vec::new(),
+                    effective_mode:
+                        temps_entities::cloud_telemetry_write_mode::CloudTelemetryWriteMode::Local,
+                    effective_reason: None,
+                    analytics_write_mode:
+                        temps_entities::cloud_analytics_write_mode::CloudAnalyticsWriteMode::Local,
+                },
+                discarded_queued_metrics: discarded,
+            };
+
+        let audit =
+            discarded_metrics_audit(context(), 7, &updated(4)).expect("a discard is audited");
+        assert_eq!(
+            temps_core::AuditOperation::operation_type(&audit),
+            "OTEL_CLOUD_QUEUED_METRICS_DISCARDED"
+        );
+        let entry = temps_core::AuditOperation::serialize(&audit).expect("serializes");
+        assert!(
+            entry.contains("\"discarded_metric_rows\":4") && entry.contains("\"project_id\":7"),
+            "{entry}"
+        );
+        assert!(discarded_metrics_audit(context(), 7, &updated(0)).is_none());
     }
 
     fn retrying(rows: i64) -> temps_cloud_client::DeliveryFailureSummary {

@@ -339,6 +339,40 @@ impl AuditOperation for CloudAnalyticsWriteModeChangedAudit {
     }
 }
 
+/// Audit event for a fidelity downgrade that discarded the project's
+/// analytics metric rows still queued for Temps Cloud: with export off or the
+/// instance unlinked they could not drain first, and they must not leave
+/// after it. They were dead-lettered, never sent.
+#[derive(Debug, Clone, Serialize)]
+pub struct CloudQueuedMetricsDiscardedAudit {
+    pub context: AuditContext,
+    pub project_id: i32,
+    pub fidelity: String,
+    pub discarded_metric_rows: u64,
+}
+
+impl AuditOperation for CloudQueuedMetricsDiscardedAudit {
+    fn operation_type(&self) -> String {
+        "OTEL_CLOUD_QUEUED_METRICS_DISCARDED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
 // ── Bulk Cloud telemetry activation audit events (ADR-042 §9) ───────
 
 /// Audit event for queueing a bulk Cloud-telemetry activation job.

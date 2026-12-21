@@ -839,7 +839,8 @@ async fn one_settings_request_raises_fidelity_sets_the_allowlist_and_goes_cloud_
             linked(),
         )
         .await
-        .expect("a linked instance takes the whole request");
+        .expect("a linked instance takes the whole request")
+        .settings;
 
     assert_eq!(settings.fidelity, CloudTelemetryFidelity::Queryable);
     assert_eq!(settings.attribute_allowlist, vec!["http.route".to_string()]);
@@ -946,7 +947,8 @@ async fn one_request_moves_analytics_back_to_local_and_lowers_fidelity() {
             linked(),
         )
         .await
-        .expect("leaving Cloud and lowering fidelity together is a valid request");
+        .expect("leaving Cloud and lowering fidelity together is a valid request")
+        .settings;
 
     assert_eq!(settings.fidelity, CloudTelemetryFidelity::Metered);
     assert_eq!(
@@ -1023,6 +1025,173 @@ async fn lowering_fidelity_while_analytics_rows_are_still_queued_for_cloud_is_re
         Some("cloud"),
         "nothing changes: the analytics write mode stays where it was"
     );
+}
+
+/// Queue one analytics metric row for `project`, as an ingest does.
+async fn queue_metric_row(harness: &Harness, project: i32) {
+    harness
+        .db
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO cloud_telemetry_outbox \
+                 (project_id, entity_type, payload, payload_bytes, enqueued_at, attempts, state) \
+             VALUES ($1, 'metric', '{\"name\":\"page_views\"}', 21, now(), 0, 'pending')",
+            vec![project.into()],
+        ))
+        .await
+        .expect("a queued metric row must insert");
+}
+
+/// With export off, or the instance unlinked, queued analytics rows never
+/// drain, so waiting for them refused the downgrade for good. They cannot be
+/// written back locally and must not ship after it: the downgrade discards
+/// them (dead-lettered with the reason) in its own transaction, says how many,
+/// and goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lowering_fidelity_with_export_off_or_unlinked_discards_the_queued_analytics() {
+    let Some(harness) = Harness::start().await else {
+        return;
+    };
+    for (name, link) in [
+        (
+            "analytics-down-export-off",
+            CloudLinkSnapshot {
+                linked: true,
+                telemetry_enabled: false,
+                credential_rejected: false,
+            },
+        ),
+        ("analytics-down-unlinked", CloudLinkSnapshot::default()),
+    ] {
+        let project = analytics_cloud_primary_project(&harness, name).await;
+        queue_metric_row(&harness, project).await;
+
+        let updated = harness
+            .write_modes()
+            .update_settings(
+                project,
+                temps_otel::services::telemetry_write_mode::ProjectTelemetrySettingsUpdate {
+                    fidelity: Some(CloudTelemetryFidelity::Metered),
+                    analytics_write_mode: Some(CloudAnalyticsWriteMode::Local),
+                    ..Default::default()
+                },
+                link,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{name}: the downgrade goes through: {error}"));
+
+        assert_eq!(updated.discarded_queued_metrics, 1, "{name}");
+        assert_eq!(
+            updated.settings.fidelity,
+            CloudTelemetryFidelity::Metered,
+            "{name}"
+        );
+        assert_eq!(
+            harness
+                .scalar::<String>(
+                    "SELECT state || ': ' || last_error AS v FROM cloud_telemetry_outbox \
+                     WHERE project_id = $1 AND entity_type = 'metric'",
+                    vec![project.into()],
+                )
+                .await
+                .as_deref()
+                .map(|row| row.starts_with("dead_letter: ") && row.contains("never sent")),
+            Some(true),
+            "{name}: the queued row is dead-lettered with the reason"
+        );
+    }
+}
+
+/// A downgrade waits for a metric offer already in flight under the consent
+/// it replaces; an offer that starts after it commits reads `metered` and
+/// dead-letters a row an ingest queued from the policy it read before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_downgrade_waits_for_an_in_flight_metric_offer_and_a_later_offer_reads_metered() {
+    let Some(harness) = Harness::start().await else {
+        return;
+    };
+    let project = harness
+        .project(
+            "metric-offer-ordering",
+            CloudTelemetryFidelity::Queryable,
+            CloudTelemetryWriteMode::Local,
+        )
+        .await;
+    let gate = temps_otel::storage::MetricConsentGate::default();
+    let service = Arc::new(
+        TelemetryWriteModeService::new(harness.db.clone()).with_metric_consent_gate(gate.clone()),
+    );
+
+    let in_flight = gate.offering().await;
+    let downgrade = tokio::spawn({
+        let service = service.clone();
+        async move {
+            service
+                .update_settings(
+                    project,
+                    temps_otel::services::telemetry_write_mode::ProjectTelemetrySettingsUpdate {
+                        fidelity: Some(CloudTelemetryFidelity::Metered),
+                        ..Default::default()
+                    },
+                    linked(),
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !downgrade.is_finished(),
+        "the downgrade waits for the offer in flight"
+    );
+    assert_eq!(harness.fidelity_of(project).await, "queryable");
+
+    drop(in_flight);
+    tokio::time::timeout(Duration::from_secs(10), downgrade)
+        .await
+        .expect("the downgrade finishes once the offer is settled")
+        .expect("the downgrade task completes")
+        .expect("the downgrade goes through");
+    assert_eq!(harness.fidelity_of(project).await, "metered");
+
+    // An ingest that read the policy before the downgrade queues a row.
+    let outbox = temps_cloud_client::TelemetryOutbox::new(
+        harness.db.clone(),
+        temps_entities::cloud_telemetry_outbox::CloudTelemetryOutboxEntityType::Metric,
+        OUTBOX_CAP,
+    );
+    let row = temps_otel::storage::CloudMetricRow {
+        project_ref: harness
+            .link
+            .pseudonymize_telemetry_id("project", &project.to_string())
+            .expect("a linked link pseudonymizes"),
+        name: "page_views".to_string(),
+        ts_millis: chrono::Utc::now().timestamp_millis(),
+        value: 1.0,
+        label_keys: Vec::new(),
+        label_values: Vec::new(),
+    };
+    outbox
+        .enqueue(
+            project,
+            "otel_metrics",
+            &[serde_json::to_vec(&row).expect("the row serializes")],
+        )
+        .await
+        .expect("the row queues");
+
+    let consent = CloudPolicyCache::with_ttl(harness.db.clone(), Duration::ZERO);
+    let outcome = temps_otel::storage::cloud_metrics::drain_metric_outbox_batch(
+        &harness.link,
+        &outbox,
+        &consent,
+        &gate,
+        10,
+    )
+    .await
+    .expect("a withdrawn row is settled, not an error");
+
+    assert_eq!(outcome.dead_lettered_ids.len(), 1, "{outcome:?}");
+    assert!(outcome.delivered_ids.is_empty(), "{outcome:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

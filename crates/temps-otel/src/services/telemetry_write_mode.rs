@@ -54,6 +54,7 @@ use temps_entities::project_telemetry_write_intervals::{
 use temps_entities::{projects, telemetry_gap_windows};
 
 use crate::services::cloud_fidelity::CloudPolicyCache;
+use crate::storage::MetricConsentGate;
 
 /// Console path that owns the Cloud link and its telemetry switch.
 pub const CLOUD_SETUP_PATH: &str = "/settings/cloud";
@@ -210,9 +211,9 @@ pub enum TelemetryWriteModeError {
     #[error(
         "Project {project_id} cannot lower its Cloud telemetry fidelity to `{requested}` yet: \
          {queued_metrics} analytics metric row(s) captured while its analytics were stored in \
-         Temps Cloud are still queued for delivery, and lowering the fidelity now would not stop \
-         them being sent. Wait for the queue to drain — the Cloud telemetry status page shows \
-         its depth — then lower the fidelity."
+         Temps Cloud are still queued for delivery, and Cloud telemetry export is on, so they \
+         would still be sent. Wait for the queue to drain — the Cloud telemetry status page \
+         shows its depth — then lower the fidelity."
     )]
     FidelityDowngradeBlockedByQueuedMetrics {
         project_id: i32,
@@ -452,7 +453,29 @@ pub struct TelemetryWriteModeService {
     /// commit after the revert and leave the project Cloud-primary on an
     /// unlinked instance.
     cloud_primary_barrier: tokio::sync::RwLock<()>,
+    /// Shared with the metric outbox drain: a settings write that withdraws
+    /// consent holds it exclusively from its queue count to its commit, so
+    /// no metric offer is in flight under the consent it replaces.
+    metric_consent_gate: MetricConsentGate,
+    /// The metric outbox, whose byte count is re-read after a downgrade
+    /// discards queued rows. `None` on an instance without a Cloud link.
+    metric_outbox: Option<Arc<temps_cloud_client::TelemetryOutbox>>,
 }
+
+/// What [`TelemetryWriteModeService::update_settings`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectTelemetrySettingsUpdated {
+    pub settings: ProjectTelemetryWriteSettings,
+    /// Analytics metric rows still queued for Cloud that the request's
+    /// fidelity downgrade discarded (dead-lettered, never sent): with export
+    /// off or the instance unlinked they could not drain first.
+    pub discarded_queued_metrics: u64,
+}
+
+/// Why a downgrade dead-letters a project's queued analytics metric rows.
+const QUEUED_METRICS_DISCARDED: &str = "captured while the project allowed queryable Cloud \
+     telemetry; its fidelity was lowered while Cloud telemetry export was off or the instance \
+     unlinked, so it is never sent";
 
 /// One settings request for [`TelemetryWriteModeService::update_settings`];
 /// `None` leaves that setting as it is.
@@ -706,6 +729,46 @@ impl TelemetryWriteModeService {
             settings_locks: Mutex::new(HashMap::new()),
             live_link: None,
             cloud_primary_barrier: tokio::sync::RwLock::new(()),
+            metric_consent_gate: MetricConsentGate::default(),
+            metric_outbox: None,
+        }
+    }
+
+    /// Order consent withdrawals against the metric drain sharing `gate`.
+    pub fn with_metric_consent_gate(mut self, gate: MetricConsentGate) -> Self {
+        self.metric_consent_gate = gate;
+        self
+    }
+
+    /// The metric outbox a downgrade's discarded rows are counted out of.
+    pub fn with_metric_outbox(mut self, outbox: Arc<temps_cloud_client::TelemetryOutbox>) -> Self {
+        self.metric_outbox = Some(outbox);
+        self
+    }
+
+    /// Whether queued metric rows can still reach Cloud: the instance is
+    /// linked and exports telemetry. The live link when there is one,
+    /// otherwise the caller's snapshot; with neither, assume they can.
+    fn queued_metrics_can_ship(&self, link: Option<CloudLinkSnapshot>) -> bool {
+        let snapshot = match self.live_link.as_ref() {
+            Some(live) => Some(live.snapshot()),
+            None => link,
+        };
+        snapshot.is_none_or(|link| link.linked && link.telemetry_enabled)
+    }
+
+    /// Re-read the metric outbox's byte count after rows left it outside
+    /// its own settle path.
+    async fn resync_metric_outbox(&self, project_id: i32) {
+        if let Some(outbox) = self.metric_outbox.as_ref() {
+            if let Err(error) = outbox.resync().await {
+                tracing::warn!(
+                    project_id,
+                    %error,
+                    "Could not re-read the Temps Cloud metric outbox size after discarding a \
+                     project's queued rows; it corrects itself at the next resync"
+                );
+            }
         }
     }
 
@@ -877,7 +940,7 @@ impl TelemetryWriteModeService {
         project_id: i32,
         update: ProjectTelemetrySettingsUpdate,
         link: CloudLinkSnapshot,
-    ) -> Result<ProjectTelemetryWriteSettings, TelemetryWriteModeError> {
+    ) -> Result<ProjectTelemetrySettingsUpdated, TelemetryWriteModeError> {
         // Held from the gates to the last write: another request for this
         // project cannot change what the gates checked in between.
         let _settings = self.lock_settings(project_id).await;
@@ -906,7 +969,24 @@ impl TelemetryWriteModeService {
         // Raising fidelity is what makes a Cloud-primary write mode reachable
         // in the same request; lowering it while the mode is already `cloud`
         // is refused.
+        // A request that withdraws consent (lowers fidelity, or moves
+        // analytics off Cloud) waits for any metric offer in flight under the
+        // consent it replaces, and holds later ones off until it commits:
+        // they then read the new consent.
+        let withdraws_consent = (row.cloud_telemetry_fidelity.is_queryable()
+            && !fidelity_after.is_queryable())
+            || (row.cloud_analytics_write_mode.is_cloud_primary()
+                && update
+                    .analytics_write_mode
+                    .is_some_and(|mode| !mode.is_cloud_primary()));
+        let _metric_offers = if withdraws_consent {
+            Some(self.metric_consent_gate.withdrawing().await)
+        } else {
+            None
+        };
+
         let fidelity_change = update.fidelity.is_some() || update.attribute_allowlist.is_some();
+        let mut queued_metrics_to_discard = 0;
         if fidelity_change {
             // Analytics is judged by the mode this request leaves: moving it
             // back to `local` in the same request is what makes the downgrade
@@ -914,7 +994,8 @@ impl TelemetryWriteModeService {
             let analytics_after = update
                 .analytics_write_mode
                 .unwrap_or(row.cloud_analytics_write_mode);
-            self.check_fidelity_change(&row, fidelity_after, analytics_after)
+            queued_metrics_to_discard = self
+                .check_fidelity_change(&row, fidelity_after, analytics_after, Some(link))
                 .await?;
         }
 
@@ -946,6 +1027,7 @@ impl TelemetryWriteModeService {
         let analytics_mode_change = update
             .analytics_write_mode
             .filter(|mode| *mode != row.cloud_analytics_write_mode);
+        let mut discarded_queued_metrics = 0;
         if fidelity_change || span_mode_change.is_some() || analytics_mode_change.is_some() {
             let txn = self
                 .db
@@ -982,19 +1064,28 @@ impl TelemetryWriteModeService {
             if fidelity_change && !fidelity_first {
                 write_fidelity(&txn, project_id, fidelity_after, allowlist).await?;
             }
+            if queued_metrics_to_discard > 0 {
+                discarded_queued_metrics = discard_queued_metrics(&txn, project_id).await?;
+            }
             txn.commit()
                 .await
                 .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
             self.invalidate(project_id);
         }
         drop(barrier);
+        if discarded_queued_metrics > 0 {
+            self.resync_metric_outbox(project_id).await;
+        }
 
         // As in `set_write_mode_locked`: leaving Cloud-primary reaches what is
         // already queued, after the flip so the drain terminates.
         if span_mode_change.is_some_and(|mode| !mode.is_cloud_primary()) {
             self.spill_project(project_id).await;
         }
-        self.settings(project_id).await
+        Ok(ProjectTelemetrySettingsUpdated {
+            settings: self.settings(project_id).await?,
+            discarded_queued_metrics,
+        })
     }
 
     /// Set a project's write mode, enforcing the §1 gate.
@@ -1309,7 +1400,16 @@ impl TelemetryWriteModeService {
         attribute_allowlist: Option<Vec<String>>,
     ) -> Result<ProjectTelemetryWriteSettings, TelemetryWriteModeError> {
         let row = self.project_row(project_id).await?;
-        self.check_fidelity_change(&row, requested, row.cloud_analytics_write_mode)
+        // See `update_settings`: a downgrade holds metric offers off from its
+        // queue count to its commit.
+        let _metric_offers =
+            if row.cloud_telemetry_fidelity.is_queryable() && !requested.is_queryable() {
+                Some(self.metric_consent_gate.withdrawing().await)
+            } else {
+                None
+            };
+        let queued_metrics_to_discard = self
+            .check_fidelity_change(&row, requested, row.cloud_analytics_write_mode, None)
             .await?;
 
         let mut active: projects::ActiveModel = projects::ActiveModel {
@@ -1320,12 +1420,28 @@ impl TelemetryWriteModeService {
         if let Some(allowlist) = attribute_allowlist {
             active.cloud_telemetry_attribute_allowlist = Set(allowlist);
         }
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
         active
-            .update(self.db.as_ref())
+            .update(&txn)
+            .await
+            .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
+        let discarded = if queued_metrics_to_discard > 0 {
+            discard_queued_metrics(&txn, project_id).await?
+        } else {
+            0
+        };
+        txn.commit()
             .await
             .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
 
         self.invalidate(project_id);
+        if discarded > 0 {
+            self.resync_metric_outbox(project_id).await;
+        }
         self.settings(project_id).await
     }
 
@@ -1337,12 +1453,18 @@ impl TelemetryWriteModeService {
     /// project at. The span write mode is the stored one on purpose: spans
     /// still queued for Cloud are drained before a downgrade, which needs the
     /// project to have left Cloud-primary first.
+    ///
+    /// Returns how many analytics metric rows the downgrade must discard in
+    /// its transaction: queued rows that cannot drain first because export is
+    /// off or the instance unlinked. While they can still ship, they refuse
+    /// the downgrade instead.
     async fn check_fidelity_change(
         &self,
         row: &ProjectModeRow,
         requested: CloudTelemetryFidelity,
         analytics_after: CloudAnalyticsWriteMode,
-    ) -> Result<(), TelemetryWriteModeError> {
+        link: Option<CloudLinkSnapshot>,
+    ) -> Result<i64, TelemetryWriteModeError> {
         let project_id = row.id;
         let downgrading = !requested.is_queryable() && row.cloud_telemetry_fidelity.is_queryable();
 
@@ -1385,19 +1507,25 @@ impl TelemetryWriteModeService {
             }
             // Analytics have no local write-back for their queue: a downgrade
             // in the same request that moves them back to local storage would
-            // still let the rows captured under the higher tier ship.
+            // still let the rows captured under the higher tier ship. While
+            // they can ship, the downgrade waits for them. With export off or
+            // the instance unlinked they never drain, and waiting would
+            // refuse the downgrade for good: the downgrade discards them.
             let queued_metrics = self.queued_metric_count(project_id).await?;
             if queued_metrics > 0 {
-                return Err(
-                    TelemetryWriteModeError::FidelityDowngradeBlockedByQueuedMetrics {
-                        project_id,
-                        requested,
-                        queued_metrics,
-                    },
-                );
+                if self.queued_metrics_can_ship(link) {
+                    return Err(
+                        TelemetryWriteModeError::FidelityDowngradeBlockedByQueuedMetrics {
+                            project_id,
+                            requested,
+                            queued_metrics,
+                        },
+                    );
+                }
+                return Ok(queued_metrics);
             }
         }
-        Ok(())
+        Ok(0)
     }
 
     // ── Disconnect and fallback (ADR-041 §7c) ────────────────────────────
@@ -1970,6 +2098,26 @@ impl TelemetryWriteModeService {
             cache.invalidate(project_id);
         }
     }
+}
+
+/// Dead-letter every analytics metric row `project_id` still has queued for
+/// Cloud, inside the downgrade's transaction, with the reason. Returns how
+/// many it settled.
+async fn discard_queued_metrics(
+    txn: &sea_orm::DatabaseTransaction,
+    project_id: i32,
+) -> Result<u64, TelemetryWriteModeError> {
+    let result = txn
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE cloud_telemetry_outbox \
+             SET state = 'dead_letter', settled_at = NOW(), last_error = $2 \
+             WHERE entity_type = 'metric' AND project_id = $1 AND state = 'pending'",
+            vec![project_id.into(), QUEUED_METRICS_DISCARDED.into()],
+        ))
+        .await
+        .map_err(|source| TelemetryWriteModeError::Write { project_id, source })?;
+    Ok(result.rows_affected())
 }
 
 /// Close each project's open span-group interval and open a new one, inside

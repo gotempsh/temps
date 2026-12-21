@@ -562,6 +562,16 @@ pub enum MetricDrainError {
     )]
     ExportStopped { delivered: usize, held_back: usize },
 
+    #[error(
+        "Temps Cloud did not answer an insert into {target_table} ({row_count} row(s)) within \
+         {after_secs} s; the rows stay queued and are retried"
+    )]
+    InsertTimedOut {
+        target_table: String,
+        row_count: usize,
+        after_secs: u64,
+    },
+
     #[error("Temps Cloud rejected an insert into {target_table} ({row_count} row(s)): {source}")]
     Insert {
         target_table: String,
@@ -602,6 +612,36 @@ pub struct MetricDrainOutcome {
 /// lowered, or it was deleted) is dead-lettered, never sent. A downgrade is
 /// refused while rows are queued, but an ingest that resolved the project's
 /// policy before the downgrade can still enqueue after its check.
+/// Orders the metric drain's offers against settings writes that withdraw
+/// consent (a fidelity downgrade, analytics leaving Cloud).
+///
+/// The drain holds it shared from its consent read through its inserts; such
+/// a write holds it exclusively from counting the project's queued rows to
+/// its commit. The write therefore waits for an offer already made under the
+/// consent it replaces, and an offer that starts later reads the consent it
+/// committed. One per instance, in memory: the drain and the settings writes
+/// run in the same process. No database lock or transaction is held across
+/// the network send.
+#[derive(Debug, Clone, Default)]
+pub struct MetricConsentGate(Arc<tokio::sync::RwLock<()>>);
+
+impl MetricConsentGate {
+    /// Held by the drain while it reads consent and offers rows under it.
+    pub async fn offering(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.0.read().await
+    }
+
+    /// Held by a settings write from its queue count to its commit.
+    pub async fn withdrawing(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.0.write().await
+    }
+}
+
+/// How long one table's insert into Cloud may take. The drain holds the
+/// [`MetricConsentGate`] across it, so an insert that stalls must not hold
+/// back a consent withdrawal indefinitely.
+const INSERT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// How long the drain waits for the batch's projects' current consent. The
 /// metric worker is the only drain of metric rows, so a stalled read must not
 /// hold every project's metrics back; it matches the bound the span outbox
@@ -612,6 +652,7 @@ pub async fn drain_metric_outbox_batch(
     link: &temps_cloud_client::CloudLink,
     outbox: &temps_cloud_client::TelemetryOutbox,
     consent: &dyn temps_cloud_client::ConsentReprojector,
+    gate: &MetricConsentGate,
     batch_size: u32,
 ) -> Result<MetricDrainOutcome, MetricDrainError> {
     let claimed = outbox
@@ -754,6 +795,11 @@ pub async fn drain_metric_outbox_batch(
     // Unlike spans, a metric row has no metered shape to fall back to and no
     // local write-back (it holds only Cloud's projection): one that may no
     // longer leave is dead-lettered with the reason.
+    //
+    // Held from the consent read until the batch is settled: a settings write
+    // that withdraws consent waits for this offer, and a later one cannot
+    // commit between the read and the inserts.
+    let _offering = gate.offering().await;
     let mut batch_projects: Vec<i32> = by_table
         .values()
         .flatten()
@@ -834,7 +880,24 @@ pub async fn drain_metric_outbox_batch(
             break;
         }
         let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
-        match insert_batch(&client, target_table, rows).await {
+        let inserted =
+            match tokio::time::timeout(INSERT_TIMEOUT, insert_batch(&client, target_table, rows))
+                .await
+            {
+                Ok(inserted) => inserted,
+                Err(_elapsed) => {
+                    let error = MetricDrainError::InsertTimedOut {
+                        target_table: target_table.clone(),
+                        row_count: rows.len(),
+                        after_secs: INSERT_TIMEOUT.as_secs(),
+                    };
+                    let _ = outbox
+                        .record_attempt_failure(&ids, &error.to_string())
+                        .await;
+                    return Err(error);
+                }
+            };
+        match inserted {
             Ok(()) => delivered_ids.extend(ids),
             Err(source) => {
                 // Left `pending` (not dead-lettered): a rejected insert may be
@@ -919,6 +982,7 @@ pub async fn run_metric_outbox_worker(
     link: Arc<temps_cloud_client::CloudLink>,
     outbox: Arc<temps_cloud_client::TelemetryOutbox>,
     consent: Arc<dyn temps_cloud_client::ConsentReprojector>,
+    gate: MetricConsentGate,
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut backoff = BASE_BACKOFF;
@@ -931,6 +995,7 @@ pub async fn run_metric_outbox_worker(
             &link,
             &outbox,
             consent.as_ref(),
+            &gate,
             temps_cloud_client::OUTBOX_BATCH_SIZE,
         )
         .await
@@ -1233,6 +1298,71 @@ mod tests {
         );
     }
 
+    /// Records whether a consent withdrawal could have committed while the
+    /// drain was reading consent; answers queryable.
+    struct ObservesTheGate<'a> {
+        gate: &'a MetricConsentGate,
+        withdrawal_could_commit: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl temps_cloud_client::ConsentReprojector for ObservesTheGate<'_> {
+        async fn current_consent(
+            &self,
+            project_ids: &[i32],
+        ) -> Result<temps_cloud_client::AttributeConsent, temps_cloud_client::ConsentLookupError>
+        {
+            self.withdrawal_could_commit.store(
+                self.gate.0.try_write().is_ok(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            QueryableConsent.current_consent(project_ids).await
+        }
+    }
+
+    /// A downgrade's commit must not land between the drain's consent read
+    /// and its inserts: the drain holds the gate across both, and lets go
+    /// once the batch is settled.
+    #[tokio::test]
+    async fn the_drain_holds_off_consent_withdrawals_from_its_consent_read_to_its_inserts() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = linked_metric_link(&directory);
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![current_row_claim(&link, 8)]])
+                .append_exec_results(vec![sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let outbox = temps_cloud_client::TelemetryOutbox::new(
+            db,
+            temps_entities::cloud_telemetry_outbox::CloudTelemetryOutboxEntityType::Metric,
+            1_000_000,
+        );
+        let gate = MetricConsentGate::default();
+        let consent = ObservesTheGate {
+            gate: &gate,
+            withdrawal_could_commit: std::sync::atomic::AtomicBool::new(true),
+        };
+
+        // The insert client points at an unreachable backend: the insert
+        // fails, which is enough to see the gate held and then released.
+        let _ = drain_metric_outbox_batch(&link, &outbox, &consent, &gate, 10).await;
+
+        assert!(
+            !consent
+                .withdrawal_could_commit
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "a withdrawal could have committed during the consent read"
+        );
+        assert!(
+            gate.0.try_write().is_ok(),
+            "the drain lets go of the gate once the batch is settled"
+        );
+    }
+
     /// The insert client was built, and the generation checked, before the
     /// consent read. Export switched off during the read must still stop
     /// the batch: nothing is inserted and the attempt is given back.
@@ -1251,6 +1381,7 @@ mod tests {
             &link,
             &outbox,
             &SwitchesExportOffWhileReading { link: &link },
+            &MetricConsentGate::default(),
             10,
         )
         .await
@@ -1284,9 +1415,15 @@ mod tests {
         );
 
         let started = tokio::time::Instant::now();
-        let error = drain_metric_outbox_batch(&link, &outbox, &StalledConsent, 10)
-            .await
-            .expect_err("a batch whose consent never answers is not sent");
+        let error = drain_metric_outbox_batch(
+            &link,
+            &outbox,
+            &StalledConsent,
+            &MetricConsentGate::default(),
+            10,
+        )
+        .await
+        .expect_err("a batch whose consent never answers is not sent");
         assert_eq!(
             started.elapsed(),
             CONSENT_READ_TIMEOUT,
@@ -1345,9 +1482,15 @@ mod tests {
 
         // With queryable consent this row reaches the (unreachable) insert
         // client; here it must not.
-        let outcome = drain_metric_outbox_batch(&link, &outbox, &MeteredOnlyConsent, 10)
-            .await
-            .expect("a withdrawn row is settled, not an error");
+        let outcome = drain_metric_outbox_batch(
+            &link,
+            &outbox,
+            &MeteredOnlyConsent,
+            &MetricConsentGate::default(),
+            10,
+        )
+        .await
+        .expect("a withdrawn row is settled, not an error");
 
         assert_eq!(outcome.dead_lettered_ids, vec![4]);
         assert!(outcome.delivered_ids.is_empty());
@@ -1372,9 +1515,15 @@ mod tests {
             1_000_000,
         );
 
-        let error = drain_metric_outbox_batch(&link, &outbox, &UnreadableConsent, 10)
-            .await
-            .expect_err("a batch whose consent cannot be read is not sent");
+        let error = drain_metric_outbox_batch(
+            &link,
+            &outbox,
+            &UnreadableConsent,
+            &MetricConsentGate::default(),
+            10,
+        )
+        .await
+        .expect_err("a batch whose consent cannot be read is not sent");
 
         assert!(
             matches!(error, MetricDrainError::Consent { .. }),
@@ -1430,9 +1579,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let link = temps_cloud_client::CloudLink::load(dir.path().to_path_buf(), "0.1.0-test");
 
-        let outcome = drain_metric_outbox_batch(&link, &outbox, &QueryableConsent, 10)
-            .await
-            .expect("an all-undecodable batch is not itself an error");
+        let outcome = drain_metric_outbox_batch(
+            &link,
+            &outbox,
+            &QueryableConsent,
+            &MetricConsentGate::default(),
+            10,
+        )
+        .await
+        .expect("an all-undecodable batch is not itself an error");
 
         assert_eq!(outcome.dead_lettered_ids, vec![1]);
         assert!(outcome.delivered_ids.is_empty());
@@ -1473,9 +1628,15 @@ mod tests {
 
         // Before, this row went to the insert client (here an unreachable
         // backend, so an `Insert` error).
-        let outcome = drain_metric_outbox_batch(&link, &outbox, &QueryableConsent, 10)
-            .await
-            .expect("a batch of stale rows sends nothing and is not an error");
+        let outcome = drain_metric_outbox_batch(
+            &link,
+            &outbox,
+            &QueryableConsent,
+            &MetricConsentGate::default(),
+            10,
+        )
+        .await
+        .expect("a batch of stale rows sends nothing and is not an error");
 
         assert_eq!(outcome.dead_lettered_ids, vec![3]);
         assert!(outcome.delivered_ids.is_empty());
@@ -1518,9 +1679,15 @@ mod tests {
             1_000_000,
         );
 
-        let error = drain_metric_outbox_batch(&link, &outbox, &QueryableConsent, 10)
-            .await
-            .expect_err("a dead-letter that failed is not progress");
+        let error = drain_metric_outbox_batch(
+            &link,
+            &outbox,
+            &QueryableConsent,
+            &MetricConsentGate::default(),
+            10,
+        )
+        .await
+        .expect_err("a dead-letter that failed is not progress");
 
         assert!(
             matches!(error, MetricDrainError::DeadLetter { row_count: 1, .. }),
@@ -1568,9 +1735,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let link = temps_cloud_client::CloudLink::load(dir.path().to_path_buf(), "0.1.0-test");
 
-        let error = drain_metric_outbox_batch(&link, &outbox, &QueryableConsent, 10)
-            .await
-            .expect_err("an unenrolled instance cannot build an insert client");
+        let error = drain_metric_outbox_batch(
+            &link,
+            &outbox,
+            &QueryableConsent,
+            &MetricConsentGate::default(),
+            10,
+        )
+        .await
+        .expect_err("an unenrolled instance cannot build an insert client");
 
         assert!(
             matches!(error, MetricDrainError::Client { .. }),

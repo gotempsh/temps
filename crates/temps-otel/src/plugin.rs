@@ -1469,9 +1469,16 @@ impl TempsPlugin for OtelPlugin {
             // constructed, even with no Cloud link — the write-mode control
             // renders in every project's settings and must onboard rather than
             // disappear, which needs an endpoint that answers.
+            // Shared by the metric outbox worker and the settings writes that
+            // withdraw consent; see `MetricConsentGate`.
+            let metric_consent_gate = crate::storage::MetricConsentGate::default();
             let telemetry_write_modes = Arc::new({
                 let mut service = crate::services::TelemetryWriteModeService::new(db.clone())
-                    .with_policy_cache(cloud_policy_cache.clone());
+                    .with_policy_cache(cloud_policy_cache.clone())
+                    .with_metric_consent_gate(metric_consent_gate.clone());
+                if let Some(outbox) = metric_outbox.clone() {
+                    service = service.with_metric_outbox(outbox);
+                }
                 if let Some(spiller) = outbox_spiller.clone() {
                     service = service.with_spiller(
                         spiller as Arc<dyn crate::services::telemetry_write_mode::TelemetrySpiller>,
@@ -1911,12 +1918,14 @@ impl TempsPlugin for OtelPlugin {
                 // consent before they ship, like queued spans.
                 let worker_consent: Arc<dyn temps_cloud_client::ConsentReprojector> =
                     cloud_policy_cache.clone();
+                let worker_gate = metric_consent_gate.clone();
                 tokio::spawn(async move {
                     let _cancel = cancel;
                     crate::storage::run_metric_outbox_worker(
                         worker_link,
                         worker_outbox,
                         worker_consent,
+                        worker_gate,
                         cancel_rx,
                     )
                     .await;
