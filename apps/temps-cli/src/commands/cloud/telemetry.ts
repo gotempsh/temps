@@ -107,6 +107,11 @@ export interface ProjectCloudTelemetry {
   delivery_gaps?: CloudDeliveryGap[]
   /** Older gaps exist beyond the ones listed. */
   delivery_gaps_truncated?: boolean
+  /**
+   * Set only on the response to a change that discarded queued analytics
+   * points (`discard_queued_metrics`): how many were discarded.
+   */
+  discarded_queued_metrics?: number
   gap_windows: TelemetryGapWindow[]
   intervals: TelemetryWriteInterval[]
 }
@@ -143,9 +148,65 @@ export interface UpdateProjectCloudTelemetryBody {
   attribute_allowlist?: string[]
   write_mode?: CloudTelemetryWriteMode
   analytics_write_mode?: CloudTelemetryWriteMode
+  /**
+   * Confirms that lowering the fidelity may discard this project's queued
+   * analytics points that can no longer be delivered. Without it the server
+   * refuses such a downgrade with `blocked_by: "queued_metrics_discard"`.
+   */
+  discard_queued_metrics?: boolean
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
+
+/**
+ * How many queued analytics points a refused fidelity downgrade would
+ * discard, when the server refused it only for want of the operator's
+ * confirmation (`blocked_by: "queued_metrics_discard"`). `null` for any other
+ * error, which is reported as it is.
+ */
+export function queuedMetricsToConfirm(error: unknown): number | null {
+  if (!error || typeof error !== 'object') return null
+  const problem = error as { blocked_by?: unknown; queued_metrics?: unknown }
+  return problem.blocked_by === 'queued_metrics_discard' &&
+    typeof problem.queued_metrics === 'number'
+    ? problem.queued_metrics
+    : null
+}
+
+function describeQueuedMetrics(count: number): string {
+  return count === 1 ? '1 analytics point' : `${count} analytics points`
+}
+
+/**
+ * What to do when the server asks to confirm discarding `count` queued
+ * analytics points. Discarding loses data for good, so only an explicit
+ * `--discard-queued-metrics` or an answer at an interactive prompt confirms
+ * it: `--yes`/`--force` skip the write-mode prompt, not this one, and a
+ * script (no terminal, or `--json`) is told which flag to pass.
+ */
+export function discardDecision(
+  count: number,
+  slug: string,
+  context: { interactive: boolean; json?: boolean },
+): { kind: 'ask'; message: string } | { kind: 'refuse'; message: string } {
+  const points = describeQueuedMetrics(count)
+  if (context.interactive && !context.json) {
+    return {
+      kind: 'ask',
+      message:
+        `${points} queued for Temps Cloud from ${slug} cannot be delivered while ` +
+        'telemetry export is off or this instance is unlinked. Lowering the ' +
+        'fidelity discards them: they will never be delivered. Discard them and save?',
+    }
+  }
+  return {
+    kind: 'refuse',
+    message:
+      `Lowering ${slug}’s fidelity would discard ${points} queued for Temps Cloud ` +
+      'that cannot be delivered. No change was made. Pass --discard-queued-metrics ' +
+      'to discard them and save.',
+  }
+}
 
 /**
  * Surface the server's own sentence.
@@ -398,6 +459,7 @@ async function writeModeSet(
     force?: boolean
     yes?: boolean
     json?: boolean
+    discardQueuedMetrics?: boolean
   },
 ): Promise<void> {
   if (options.analytics !== undefined && options.analytics !== 'local' && options.analytics !== 'cloud') {
@@ -447,24 +509,39 @@ async function writeModeSet(
     body.fidelity = options.fidelity as CloudTelemetryFidelity
   }
 
-  const updated = await withSpinner('Updating telemetry write mode...', async () => {
-    const { data, error } = await client.patch<
-      ProjectCloudTelemetry,
-      ProblemDetails
-    >({
-      url: 'otel/cloud-telemetry/projects/{project_id}',
-      path: { project_id: project.id },
-      body,
+  if (options.discardQueuedMetrics) body.discard_queued_metrics = true
+
+  const send = () =>
+    withSpinner('Updating telemetry write mode...', () =>
+      client.patch<ProjectCloudTelemetry, ProblemDetails>({
+        url: 'otel/cloud-telemetry/projects/{project_id}',
+        path: { project_id: project.id },
+        body,
+      }),
+    )
+  let result = await send()
+  const toDiscard = result.data ? null : queuedMetricsToConfirm(result.error)
+  if (toDiscard !== null) {
+    const decision = discardDecision(toDiscard, project.slug, {
+      interactive: Boolean(process.stdin.isTTY),
+      json: options.json,
     })
-    if (error || !data) {
-      throwWithDetail(
-        error,
-        `Could not change the telemetry write mode for ${project.slug}.`,
-      )
+    if (decision.kind === 'refuse') throw new Error(decision.message)
+    const confirmed = await promptConfirm({ message: decision.message, default: false })
+    if (!confirmed) {
+      info('No change made.')
+      return
     }
-    return data
-  })
-  if (!updated) return
+    body.discard_queued_metrics = true
+    result = await send()
+  }
+  const { data: updated, error } = result
+  if (error || !updated) {
+    throwWithDetail(
+      error,
+      `Could not change the telemetry write mode for ${project.slug}.`,
+    )
+  }
 
   if (options.json) {
     json(updated)
@@ -484,6 +561,11 @@ async function writeModeSet(
     success(`${project.slug}’s spans are stored on this instance.`)
   }
   keyValue('Fidelity', updated.fidelity)
+  if (updated.discarded_queued_metrics) {
+    warning(
+      `Discarded ${describeQueuedMetrics(updated.discarded_queued_metrics)} that could not be delivered to Temps Cloud.`,
+    )
+  }
   if (updated.queued_spans > 0) {
     keyValue('Spans still queued for Cloud', updated.queued_spans)
   }
@@ -617,6 +699,11 @@ export function registerCloudTelemetryCommands(cloud: Command): void {
     )
     .option('-f, --force', 'Skip confirmation')
     .option('-y, --yes', 'Skip confirmation prompts (alias for --force)')
+    .option(
+      '--discard-queued-metrics',
+      'When lowering the fidelity, discard queued analytics that can no longer ' +
+        'be delivered to Temps Cloud. --yes does not imply this.',
+    )
     .option('--json', 'Output in JSON format')
     .action(writeModeSet)
 

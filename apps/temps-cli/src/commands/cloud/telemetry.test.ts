@@ -2,7 +2,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { test, expect, describe } from 'bun:test'
-import { describeDelivery, formatAge, formatBytes } from './telemetry.js'
+import type { Command } from 'commander'
+import {
+  describeDelivery,
+  discardDecision,
+  formatAge,
+  formatBytes,
+  queuedMetricsToConfirm,
+  registerCloudTelemetryCommands,
+} from './telemetry.js'
+import { runWithApi } from '../../lib/mock-api.js'
 
 // ---------------------------------------------------------------------------
 // formatBytes
@@ -170,5 +179,98 @@ describe('describeDelivery', () => {
       delivery_gaps_truncated: true,
     })
     expect(history.at(-1)).toContain('3,766 older undelivered span(s)')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Confirming the discard of queued analytics on a fidelity downgrade
+// ---------------------------------------------------------------------------
+
+const discardRefusal = {
+  title: 'Queued analytics would be discarded',
+  status: 409,
+  detail: 'Lowering the fidelity discards 3 queued analytics points.',
+  blocked_by: 'queued_metrics_discard',
+  queued_metrics: 3,
+  confirm_with: 'discard_queued_metrics',
+}
+
+const savedSettings = {
+  project_id: 7,
+  fidelity: 'metered',
+  attribute_allowlist: [],
+  write_mode: 'local',
+  effective_write_mode: 'local',
+  cloud_write_mode_available: true,
+  queued_spans: 0,
+  dead_lettered_spans: 0,
+  delivery_failing: false,
+  retrying_spans: 0,
+  gap_windows: [],
+  discarded_queued_metrics: 3,
+}
+
+/** The server: refuses the downgrade unless the discard is confirmed. */
+const downgradeRoutes = {
+  'GET /projects/by-slug/web': { id: 7, slug: 'web', name: 'web' },
+  'PATCH /otel/cloud-telemetry/projects/7': (_url: URL, body: unknown) =>
+    (body as { discard_queued_metrics?: boolean }).discard_queued_metrics === true
+      ? savedSettings
+      : Response.json(discardRefusal, { status: 409 }),
+}
+
+const register = (program: Command) => registerCloudTelemetryCommands(program.command('cloud'))
+const downgrade = ['cloud', 'telemetry', 'write-mode', 'set', 'local', '--analytics', 'local', '--fidelity', 'metered', '-p', 'web']
+
+describe('queuedMetricsToConfirm', () => {
+  test('reads the count only from a refusal that asks for the discard', () => {
+    expect(queuedMetricsToConfirm(discardRefusal)).toBe(3)
+    expect(queuedMetricsToConfirm({ ...discardRefusal, blocked_by: 'queued_metrics' })).toBeNull()
+    expect(queuedMetricsToConfirm({ blocked_by: 'queued_metrics_discard' })).toBeNull()
+    expect(queuedMetricsToConfirm(undefined)).toBeNull()
+  })
+})
+
+describe('discardDecision', () => {
+  test('an interactive terminal is asked, naming the count', () => {
+    const decision = discardDecision(3, 'web', { interactive: true })
+    expect(decision.kind).toBe('ask')
+    expect(decision.message).toContain('3 analytics points')
+    expect(decision.message).toContain('never be delivered')
+  })
+
+  test('a script or --json is told which flag to pass instead', () => {
+    for (const context of [{ interactive: false }, { interactive: true, json: true }]) {
+      const decision = discardDecision(1, 'web', context)
+      expect(decision.kind).toBe('refuse')
+      expect(decision.message).toContain('1 analytics point ')
+      expect(decision.message).toContain('--discard-queued-metrics')
+    }
+  })
+})
+
+describe('write-mode set lowering the fidelity with analytics queued', () => {
+  test('--yes alone does not discard: a script is refused and told the flag', async () => {
+    const run = await runWithApi(register, [...downgrade, '--yes'], downgradeRoutes, { stdin: '' })
+    expect(run.error?.message).toContain('--discard-queued-metrics')
+    const patches = run.bodies.filter((b) => b.request.startsWith('PATCH'))
+    expect(patches).toHaveLength(1)
+    expect(patches[0]?.body).not.toHaveProperty('discard_queued_metrics')
+  })
+
+  test('--json in a terminal is not prompted and is refused the same way', async () => {
+    const run = await runWithApi(register, [...downgrade, '--json'], downgradeRoutes, { stdin: 'tty' })
+    expect(run.error?.message).toContain('--discard-queued-metrics')
+    expect(run.bodies.filter((b) => b.request.startsWith('PATCH'))).toHaveLength(1)
+  })
+
+  test('--discard-queued-metrics sends the confirmation and reports the discard', async () => {
+    const run = await runWithApi(register, [...downgrade, '--discard-queued-metrics'], downgradeRoutes, { stdin: '' })
+    expect(run.error).toBeUndefined()
+    expect(run.bodies).toContainEqual({
+      request: 'PATCH /otel/cloud-telemetry/projects/7',
+      body: { write_mode: 'local', analytics_write_mode: 'local', fidelity: 'metered', discard_queued_metrics: true },
+    })
+    expect(`${run.stdout}\n${run.stderr}`).toContain('Discarded 3 analytics points')
   })
 })
