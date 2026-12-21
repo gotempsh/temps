@@ -4,6 +4,8 @@
 import { expect, test } from 'bun:test'
 import {
   apiKeyExpiryTone,
+  apiKeyCanActivate,
+  apiKeyCanDeactivate,
   apiKeyRoleLabel,
   apiKeyStatusDisplay,
   msUntilApiKeyExpiry,
@@ -62,7 +64,32 @@ test('expired outranks expiring soon, and only flagged keys are highlighted', ()
 test('role and permission labels read as words', () => {
   expect(apiKeyRoleLabel('admin')).toBe('Admin')
   expect(apiKeyRoleLabel('platform_admin')).toBe('Platform admin')
+  expect(apiKeyRoleLabel('vault_launcher')).toBe('Agent vault access')
   expect(apiKeyRoleLabel('custom')).toBe('Custom')
   expect(permissionCountLabel(1)).toBe('1 permission')
   expect(permissionCountLabel(161)).toBe('161 permissions')
+})
+
+test('a revoked agent key is not offered for reactivation', () => {
+  expect(apiKeyCanActivate({ is_active: false, role_type: 'custom' })).toBe(
+    true
+  )
+  expect(
+    apiKeyCanActivate({ is_active: false, role_type: 'vault_launcher' })
+  ).toBe(false)
+  expect(apiKeyCanActivate({ is_active: true, role_type: 'custom' })).toBe(
+    false
+  )
+})
+
+test('an agent key is never offered a reversible deactivation', () => {
+  expect(apiKeyCanDeactivate({ is_active: true, role_type: 'custom' })).toBe(
+    true
+  )
+  expect(
+    apiKeyCanDeactivate({ is_active: true, role_type: 'vault_launcher' })
+  ).toBe(false)
+  expect(apiKeyCanDeactivate({ is_active: false, role_type: 'custom' })).toBe(
+    false
+  )
 })

@@ -87,6 +87,8 @@ export const accessServiceSchema = z
       .min(1),
     maxTtl: z.number().int().min(60).max(86400),
     enabled: z.boolean(),
+    /** Keep the allowed prefixes in the access log instead of `*`. */
+    logPath: z.boolean(),
     credential: z.string().max(16384),
     /** Account name for services that sign in with a username and password. */
     loginUsername: z.string().max(256),
@@ -186,6 +188,7 @@ export function serviceDefaults(
     methods: service?.policy.methods ?? ['GET', 'HEAD'],
     maxTtl: service?.max_ttl_seconds ?? 900,
     enabled: service?.enabled ?? true,
+    logPath: service?.policy.log_path ?? false,
     credential: '',
     loginUsername: '',
     delivery: service
@@ -208,6 +211,7 @@ export function serviceBody(
       methods: values.methods,
       github_repository: values.githubRepository,
       delivery: values.githubRepository ? undefined : values.delivery,
+      log_path: values.logPath,
     },
     max_ttl_seconds: values.maxTtl,
     enabled: values.enabled,

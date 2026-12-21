@@ -512,6 +512,12 @@ const settingsNavItems: NavigationItem[] = [
     icon: Key,
     keywords: ['new', 'create', 'add', 'token', 'api', 'key'],
   },
+  {
+    title: 'Issue agent key',
+    url: '/settings/keys/new?type=agent',
+    icon: KeyRound,
+    keywords: ['agent', 'vault', 'laptop', 'claude', 'tkv', 'vault run'],
+  },
   // Infrastructure
   {
     title: 'Domains',

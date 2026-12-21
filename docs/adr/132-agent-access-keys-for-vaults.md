@@ -64,7 +64,7 @@ An agent key is a Temps API key, like a project-scoped one:
   check, not the boundary.
 - **Everything else is the existing API key:**
   - hash-only storage, shown once with `Cache-Control: no-store`;
-  - `expires_at`, `last_used_at`, revoke and rotate;
+  - `expires_at`, `last_used_at`, revoke and rotate (see "Phase 2 as built");
   - `user_id` and `created_by_user_id`;
   - the normal audit log for issuing and revoking;
   - the API keys page.
@@ -148,8 +148,11 @@ machine:
 4. for each connection, opens a TLS connection to the Temps proxy listener,
    replaces any `Proxy-Authorization` with the session token, and relays
    bytes;
-5. renews the session at three quarters of its lifetime, and ends it when the
-   command exits or the CLI is interrupted.
+5. renews the session at three quarters of its lifetime, and ends the
+   sessions still live (the current one and the one it replaced, at most
+   two) when the command exits or the CLI is interrupted. A replacement it
+   cannot adopt (its CA file could not be written) is ended at once, or on
+   exit if that end fails.
 
 The agent process is started with placeholders, never the key, the session
 token or a credential, in its environment or arguments. The local proxy and
@@ -425,7 +428,15 @@ The access log reads the live key first and this row when the key is gone.
 
 **Rollback:** each migration's `down` refuses to run while rows use the new
 values (an API key with `bundle_id`, a consumer of kind `api_key`), as the
-`api_keys` scope and `access_sessions` migrations already do.
+`api_keys` scope and `access_sessions` migrations already do. Before any
+step it takes ACCESS EXCLUSIVE locks on every relation it checks, alters or
+drops, including the views it recreates and the tables its foreign keys point
+at. It takes them all at once or not at all, retrying for up to 30 seconds,
+so it cannot deadlock with a write or a read under way. The upgrade does
+the same before its first step, because it runs while the previous binary
+still serves. Each migration is
+stamped after every migration on `main` when it merges: Sea-ORM rolls back
+in registry order, so a one-step rollback must find it last.
 
 ## Consequences
 
@@ -471,6 +482,148 @@ values (an API key with `bundle_id`, a consumer of kind `api_key`), as the
    control plane's log (through the node agent's existing authenticated
    channel, bounded and dropping under saturation like the shipper), so the
    log and the alarms cover sandboxes on workers too.
+
+### Phase 2 as built
+
+Where the implementation differs from the text above, and why:
+
+- **The listener's settings** (`enabled`, `port`, default 7443, and an
+  optional `public_host`) are the `vault_agent_proxy` section of the
+  instance settings row, not a column of their own: instance settings are one
+  row whose sections are columns in all but storage. They change only through
+  `PATCH /api/vault-agent/proxy` (admin, audit-logged), and a generic settings
+  save keeps them. A save and its apply run in a task of their own, so a
+  request dropped after the save still applies it, and a save not yet in
+  force (its read of the stored settings failed) is applied from storage
+  within 10 seconds. The listener is off until an admin turns it on, because it
+  opens a public port. Starting a session while it is off answers 503 with
+  `setup_path`.
+- **The listener's certificate** is made when the process starts and kept in
+  memory. Each session response carries it with the server name
+  `vault-agent-proxy.temps.invalid`, and the CLI pins it, so no public
+  certificate or DNS name is needed. After a Temps restart the CLI learns the
+  new certificate at its next renewal.
+- **The interception CA** belongs to the agent proxy's own worker boot, which
+  is registered when the first agent session starts. It changes when Temps
+  restarts: the CLI rewrites its CA file, but a process that already loaded
+  the old file must restart. Keeping the agent proxy's CA across restarts is
+  a follow-up.
+- **Only HTTPS is relayed.** The local proxy and the listener accept only
+  `CONNECT`, so every byte after the first head is the agent's own TLS and no
+  later request on a connection is read without its token. The CLI sets
+  `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` in both cases (plus
+  `NODE_USE_ENV_PROXY=1` for Node's `fetch`) and `NO_PROXY`/`no_proxy` to
+  loopback only, dropping whatever proxy variables the caller had in any
+  spelling, so an inherited `no_proxy=*` cannot route the command around the
+  vault. A plain HTTP request sent through the local proxy is refused, since
+  only `CONNECT` is accepted; no vault credential is ever added to one.
+- **Placeholders** are one fixed, non-secret value. A service with a known
+  provider adds that provider's variable (`ANTHROPIC_API_KEY`, ...), and
+  `temps vault run --env NAME` adds others. Names the CLI sets itself are
+  refused.
+- **Renewal** starts a replacing session at the bundle's current version and
+  leaves the old one serving its open connections until it expires, so a
+  streamed response is never cut, or until the replacement is renewed in
+  turn: renewing a session ends the one it replaced, so a chain of
+  renewals, however fast, holds at most two live sessions. A key holds at
+  most 4 sessions that have not been renewed; one that another live session
+  renewed does not count, so agents sharing a full key can all renew, and a
+  key has at most 8 live sessions. The instance cap, 128, counts every live
+  session, renewed or not: each takes one data plane binding
+  (`MAX_WORKER_BINDINGS`), so a session the proxy could not serve is never
+  issued. `temps vault run` stops
+  renewing only when the key is refused (401, 403), the session is gone (404)
+  or ended (409); any other refusal is retried until the session expires.
+- **Rotating an agent key** keeps its bundle and expiry and mints a new
+  `tkv_` secret. Its live sessions ran on the old secret's authority, so the
+  hash change ends them and their grants in the same transaction, like a
+  revocation; the agent starts a new session with the new secret. A request
+  that authenticated with the old secret before the rotation committed is
+  refused (401) when it tries to start or renew a session afterwards:
+  authentication records which secret it accepted, and the session
+  transaction compares it with the key's row under the row's lock. Only an
+  administrator rotates an agent key or moves its expiry (403 otherwise):
+  agent keys are an administrator's to issue, and the permission ceiling
+  that bounds other rotations has nothing to compare for a role with no
+  permissions.
+- **The route allowlist** matches the method and the route, not a path
+  prefix: `POST /vault-agent/sessions`,
+  `POST /vault-agent/sessions/{id}/renew` and
+  `DELETE /vault-agent/sessions/{id}`. Renewing and ending a session also
+  require the session to belong to the calling key's consumer, so two keys
+  of one bundle cannot touch each other's sessions.
+- **Issuing a key needs the same MFA step-up** as creating any other API key
+  (`SensitiveAction::CreateApiKey`), since the key outlives the browser
+  session that made it.
+- **Turning the proxy off** closes the port and stops serving every session
+  at once, cutting open tunnels; the sessions themselves stay live and are
+  served again when it is turned back on.
+- **A port already taken** (the previous process during a self-update
+  handoff, for example) is reported on the settings page and bound again on
+  each reconciliation, every 10 seconds, until it is free.
+- **Unauthenticated connections** have their own budget: 64 in the TLS
+  handshake or head at once, 8 per source address, each for at most 10
+  seconds. Authorized tunnels hold separate places (256), so silent clients
+  cannot crowd them out; past the per-source or global budget a new
+  connection is closed at once and counted. `temps vault run` keeps at most 8
+  of its own connections in the handshake at once and queues the rest, so
+  a burst of parallel requests only waits, up to the 32 tunnels a session's
+  binding holds at once. A connection gives its place back at Temps' first
+  reply, or one second after sending its head when the reply waits on DNS
+  (a host with no rule), and a request still queued after 15 seconds gets a
+  502, so a stalled listener never builds a growing queue. One closed anyway (several agents
+  behind one address) is tried again up to four times, with jittered
+  backoff from 100 ms, before the agent gets a 502: nothing has been sent
+  before the handshake, so trying again is safe.
+- **The command shown with a new key** does not contain the key, so copying
+  it never puts the secret in shell history; the key is shown next to it
+  once, to store as `TEMPS_API_KEY`.
+- **Revocation** is enforced at three levels. Deactivating or deleting the key
+  revokes its link, sessions and grants in the same transaction (triggers),
+  whether through its vault's tab or the general API keys list. Moving the
+  expiry earlier cuts the key's live sessions and grants to the new expiry,
+  and an expiry already past ends them (an update cannot clear the expiry or
+  set it more than 90 days after creation). Deleting a key also deletes its
+  sessions and grants outright: until the access data model's copy
+  (ADR-131) completes, their foreign keys to the consumer are not there to
+  cascade, and a session cut from its link would fail the agent session
+  check. The API keys endpoints wake the agent proxy after any change to an
+  agent key, so it drops ended sessions at once.
+  The agent proxy applies every start, end and revoke made through the API
+  before answering, and re-reads all live sessions every 10 seconds, so a
+  change made elsewhere (the key expiring, the issuer losing the admin role)
+  is enforced there. Snapshot leases last 30 seconds, which bounds the rest.
+  A start or renewal answers 201 only once the proxy routes the new token;
+  otherwise the session is ended and the answer is 503, so the CLI never
+  starts a command, or moves to a replacement, on a session nothing serves.
+  An end cuts the session's route and binding directly rather than through a
+  reconciliation, and answers 503 if it could not within 10 seconds: the end
+  is committed either way, and ending it again confirms the cut.
+- **Path logging** (`log_path`) is a field of the service's policy, so it
+  applies to every prefix of that service, and changing it is a policy
+  change: a new service version, recorded in the service's audit event with
+  the new value. Policy prefixes have no wildcards, so "what a wildcard
+  matched" is every segment after the longest matching prefix, and that is
+  what stays `*`. The data plane's refusal reasons are free text, not codes,
+  so a reason is kept with every path, URL, query, assignment and token-like
+  word in it masked. The raw path is held in memory only until the event's
+  rule is resolved, never stored or printed. Every request's rule is stored
+  as its grant.
+- **A sandbox on a worker node** has no access log rows yet (its credential
+  proxy runs there and nothing ships its events to the control plane). The
+  list response says so in a typed `coverage` field (`recorded: false` and
+  the reason) when it is filtered to such a sandbox, and the console shows
+  "Requests not recorded" instead of an empty log.
+- **GitHub repository services** are refused for agents (409): they use the
+  host's GitHub connection, which an agent outside Temps cannot use yet.
+- **Console:** besides the "Agent vault access" key type on the API key page,
+  a vault has an "Agent keys" tab that issues and revokes keys for its
+  bundles, and the listener has its own page, Settings → Vault agent proxy.
+  The general API keys pages offer an agent key neither deactivation nor
+  reactivation, since either would revoke it for good or fail; they point to
+  the vault's tab, where revoking asks for confirmation. A vault's link list
+  leaves out agent keys' links, which can only end with their key. The issue
+  form warns about a bundle holding a GitHub repository service.
 
 ## Open questions
 

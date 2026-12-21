@@ -133,3 +133,6 @@ pub use migration::m20261221_000002_access_data_model_references::{
     add_post_copy_foreign_keys, unrecorded_references, PostCopyForeignKeys, UnrecordedReferences,
     UnrecordedScan, ACCESS_REFERENCE_CONSTRAINTS, POST_COPY_FOREIGN_KEYS, UNRECORDED_LISTED,
 };
+/// Checks the agent keys migration adds `NOT VALID`; `temps_schema`'s
+/// post-migration maintenance validates them.
+pub use migration::m20261221_000003_vault_agent_keys::VAULT_AGENT_CONSTRAINTS;
