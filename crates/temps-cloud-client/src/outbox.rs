@@ -104,10 +104,26 @@ struct ExhaustedBytes {
 /// Subtract the bytes of rows that just left the `pending` state from the
 /// cached queue total the cap is enforced against.
 fn release_bytes(pending_bytes: &AtomicI64, rows: &[ExhaustedBytes]) {
-    let freed: i64 = rows.iter().map(|row| i64::from(row.payload_bytes)).sum();
-    if freed > 0 {
-        pending_bytes.fetch_sub(freed, Ordering::AcqRel);
+    release_freed_bytes(
+        pending_bytes,
+        rows.iter().map(|row| i64::from(row.payload_bytes)).sum(),
+    );
+}
+
+/// Subtract `freed` bytes from the cached queue total, never below zero.
+///
+/// The cache can lag Postgres: it starts at zero until the first resync, and
+/// a resync can land between a row being enqueued and settled. Releasing rows
+/// the cache never counted must not drive it negative, or the cap would admit
+/// that many extra bytes until the next resync.
+fn release_freed_bytes(pending_bytes: &AtomicI64, freed: i64) {
+    if freed <= 0 {
+        return;
     }
+    // The closure always returns `Some`, so the update cannot fail.
+    let _ = pending_bytes.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        Some(current.saturating_sub(freed).max(0))
+    });
 }
 
 /// How long a settled (delivered or spilled) row is kept before the sweep
@@ -751,8 +767,7 @@ impl SpanOutbox {
             payloads.push((payload, bytes));
         }
 
-        let budget =
-            (self.max_bytes() as i64).saturating_sub(self.pending_bytes.load(Ordering::Acquire));
+        let budget = (self.max_bytes() as i64).saturating_sub(self.pending_bytes());
         let (accepted, refused, refused_bytes) = split_at_cap(payloads, budget);
 
         let accepted_count = accepted.len();
@@ -1107,10 +1122,10 @@ impl SpanOutbox {
             source,
         })?;
 
-        let freed: i64 = settled.iter().map(|row| i64::from(row.payload_bytes)).sum();
-        if freed > 0 {
-            self.pending_bytes.fetch_sub(freed, Ordering::AcqRel);
-        }
+        release_freed_bytes(
+            &self.pending_bytes,
+            settled.iter().map(|row| i64::from(row.payload_bytes)).sum(),
+        );
         Ok(())
     }
 
@@ -1462,6 +1477,28 @@ impl TelemetryOutbox {
         }
     }
 
+    /// Build the outbox and seed its byte total from the rows already
+    /// pending in Postgres, so rows persisted before a restart count against
+    /// the cap from the first enqueue and settling them cannot drive the
+    /// total below zero. A failed read leaves the total at zero and is
+    /// logged; the worker's periodic resync corrects it.
+    pub async fn open(
+        db: Arc<DatabaseConnection>,
+        entity_type: CloudTelemetryOutboxEntityType,
+        max_bytes: u64,
+    ) -> Self {
+        let outbox = Self::new(db, entity_type, max_bytes);
+        if let Err(error) = outbox.resync().await {
+            tracing::warn!(
+                entity_type = entity_type.as_sql_str(),
+                error = %error,
+                "Could not read the pending Cloud telemetry outbox total at startup; \
+                 the byte cap counts from zero until the next resync"
+            );
+        }
+        outbox
+    }
+
     pub fn entity_type(&self) -> CloudTelemetryOutboxEntityType {
         self.entity_type
     }
@@ -1571,8 +1608,7 @@ impl TelemetryOutbox {
             .map(|row| (row.clone(), row.len().min(i32::MAX as usize) as i32))
             .collect();
 
-        let budget =
-            (self.max_bytes() as i64).saturating_sub(self.pending_bytes.load(Ordering::Acquire));
+        let budget = (self.max_bytes() as i64).saturating_sub(self.pending_bytes());
         let (accepted, refused, refused_bytes) = split_at_cap(sized, budget);
 
         let accepted_count = accepted.len();
@@ -1855,10 +1891,10 @@ impl TelemetryOutbox {
             source,
         })?;
 
-        let freed: i64 = settled.iter().map(|row| i64::from(row.payload_bytes)).sum();
-        if freed > 0 {
-            self.pending_bytes.fetch_sub(freed, Ordering::AcqRel);
-        }
+        release_freed_bytes(
+            &self.pending_bytes,
+            settled.iter().map(|row| i64::from(row.payload_bytes)).sum(),
+        );
         Ok(())
     }
 
@@ -2414,6 +2450,71 @@ mod tests {
         assert_eq!(dead_lettered, 2);
         assert_eq!(outbox.pending_bytes(), 0);
         assert!(!outbox.is_at_capacity());
+    }
+
+    /// The two rows `stats()` reads: the pending totals, then the dead-letter count.
+    fn pending_stats(bytes: i64) -> sea_orm::MockDatabase {
+        let mut totals: std::collections::BTreeMap<&str, sea_orm::Value> =
+            std::collections::BTreeMap::new();
+        totals.insert("rows", 2i64.into());
+        totals.insert("bytes", bytes.into());
+        totals.insert("oldest_age_secs", Some(5.0f64).into());
+        let mut dead: std::collections::BTreeMap<&str, sea_orm::Value> =
+            std::collections::BTreeMap::new();
+        dead.insert("n", 0i64.into());
+        sea_orm::MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![totals]])
+            .append_query_results(vec![vec![dead]])
+    }
+
+    #[tokio::test]
+    async fn an_opened_metric_outbox_counts_rows_persisted_before_a_restart() {
+        // After a restart the queue still holds 1,000 bytes. The cap must hold
+        // from the first enqueue, and exhausting those rows must bring the
+        // total to zero, not below it.
+        let db = Arc::new(
+            pending_stats(1_000)
+                .append_exec_results(vec![one_row_affected()])
+                .append_query_results(vec![vec![payload_bytes_row(600), payload_bytes_row(400)]])
+                .into_connection(),
+        );
+        let outbox = TelemetryOutbox::open(db, CloudTelemetryOutboxEntityType::Metric, 1_000).await;
+        assert_eq!(outbox.pending_bytes(), 1_000);
+        assert!(outbox.is_at_capacity());
+        // At the cap, a new point is refused without touching the database.
+        let refused = outbox
+            .enqueue(9, "otel_metrics", &[vec![0u8; 10]])
+            .await
+            .expect("a refusal at the cap is not an error");
+        assert_eq!((refused.accepted, refused.refused), (0, 1));
+
+        outbox
+            .record_attempt_failure(&[1, 2], "insert timed out")
+            .await
+            .expect("recording the failure must succeed");
+
+        assert_eq!(outbox.pending_bytes.load(Ordering::Acquire), 0);
+        assert!(!outbox.is_at_capacity());
+    }
+
+    #[tokio::test]
+    async fn releasing_rows_the_total_never_counted_does_not_drive_it_negative() {
+        // An outbox that was never seeded releases 600 bytes of persisted rows.
+        // A negative total would let the cap admit 600 extra bytes.
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(DatabaseBackend::Postgres)
+                .append_exec_results(vec![one_row_affected()])
+                .append_query_results(vec![vec![payload_bytes_row(600)]])
+                .into_connection(),
+        );
+        let outbox = TelemetryOutbox::new(db, CloudTelemetryOutboxEntityType::Metric, 1_000);
+
+        outbox
+            .record_attempt_failure(&[1], "insert timed out")
+            .await
+            .expect("recording the failure must succeed");
+
+        assert_eq!(outbox.pending_bytes.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]

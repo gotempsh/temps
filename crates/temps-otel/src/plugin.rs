@@ -1456,11 +1456,16 @@ impl TempsPlugin for OtelPlugin {
                         Some(config) => read_outbox_cap(&config).await,
                         None => temps_config::DEFAULT_CLOUD_TELEMETRY_OUTBOX_MAX_BYTES,
                     };
-                    Some(Arc::new(temps_cloud_client::TelemetryOutbox::new(
-                        db.clone(),
-                        temps_entities::cloud_telemetry_outbox::CloudTelemetryOutboxEntityType::Metric,
-                        cap,
-                    )))
+                    // `open` seeds the byte total from rows persisted before
+                    // this start, before the worker drains or ingest enqueues.
+                    Some(Arc::new(
+                        temps_cloud_client::TelemetryOutbox::open(
+                            db.clone(),
+                            temps_entities::cloud_telemetry_outbox::CloudTelemetryOutboxEntityType::Metric,
+                            cap,
+                        )
+                        .await,
+                    ))
                 }
                 None => None,
             };
