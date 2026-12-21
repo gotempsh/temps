@@ -303,7 +303,8 @@ impl Scope {
         build_args: &HashMap<&str, Rc<str>>,
         global: Option<&Scope>,
     ) -> Result<(), ExpandError> {
-        for word in arguments.split_whitespace() {
+        let mut rest = arguments;
+        while let Some(word) = next_word(&mut rest, expander.escape) {
             let (name, default) = match word.split_once('=') {
                 Some((name, default)) => (name, Some(default)),
                 None => (word, None),
@@ -350,6 +351,35 @@ impl Scope {
         }
         Ok(())
     }
+}
+
+/// Take the next word off `rest`, split where BuildKit splits an `ARG`'s
+/// declarations: a space inside quotes or after the escape character does not
+/// end a word. Quotes and escapes stay in it, for [`Expander::expand`] to apply.
+fn next_word<'a>(rest: &mut &'a str, escape: char) -> Option<&'a str> {
+    let text = rest.trim_start();
+    let mut end = text.len();
+    let mut quote = None;
+    let mut chars = text.char_indices();
+    while let Some((at, ch)) = chars.next() {
+        match quote {
+            None if ch.is_whitespace() => {
+                end = at;
+                break;
+            }
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            Some(open) if ch == open => quote = None,
+            // Nothing is escaped inside single quotes.
+            Some('\'') => {}
+            _ if ch == escape => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    let (word, after) = text.split_at(end);
+    *rest = after;
+    (!word.is_empty()).then_some(word)
 }
 
 /// Expands words within the limits above. A limit is checked before the bytes
@@ -773,6 +803,61 @@ mod tests {
             assert!(pulled.over_limit);
             assert!(pulled.images.is_empty());
         }
+    }
+
+    /// A quoted or escaped space belongs to the default: the words after it
+    /// are not declarations of their own, and those after the quote are.
+    #[test]
+    fn a_quoted_default_with_spaces_is_one_declaration() {
+        for declaration in [
+            "ARG CHOICE=\"use private\"",
+            "ARG CHOICE='use private'",
+            "ARG CHOICE=use\\ private",
+            "ARG CHOICE=\"use \\\" private\"",
+            "# escape=`\nARG CHOICE=use` private",
+            "ARG CHOICE='ends with \\' OTHER=x",
+            "ARG FIRST=\"a b\"  CHOICE=$FIRST",
+        ] {
+            let pulled = images(
+                &format!("{declaration}\nFROM ${{CHOICE:+registry.example.com/base:1}}\n"),
+                &[],
+            );
+            assert_eq!(
+                pulled.images,
+                set(&["registry.example.com/base:1"]),
+                "{declaration}"
+            );
+            assert_eq!(pulled.unresolved, 0, "{declaration}");
+        }
+
+        // Text inside the quotes declares nothing, so it cannot name the
+        // registry the build is thought to pull from.
+        let pulled = images(
+            "ARG HOST=other.example.com NOTE=\"was HOST=registry.example.com before\"\n\
+             FROM ${HOST}/base\n",
+            &[],
+        );
+        assert_eq!(pulled.images, set(&["other.example.com/base"]));
+
+        // A quote that never ends leaves the value unknown.
+        let pulled = images(
+            "ARG CHOICE=\"use private\nFROM ${CHOICE:+registry.example.com/base}\n",
+            &[],
+        );
+        assert!(pulled.images.is_empty(), "{:?}", pulled.images);
+        assert_eq!(pulled.unresolved, 1);
+    }
+
+    /// A quoted value with spaces counts towards the limits like any other.
+    #[test]
+    fn quoted_args_with_spaces_are_bounded_too() {
+        let dockerfile = format!(
+            "ARG A=\"x y\"\n{}FROM registry.example.com/base\n",
+            "ARG A=\"$A ${A:+$A}\"\n".repeat(40)
+        );
+        let pulled = images(&dockerfile, &[]);
+        assert!(pulled.over_limit);
+        assert!(pulled.images.is_empty());
     }
 
     /// Nesting is followed to a fixed depth, so it cannot exhaust the stack.
