@@ -75,8 +75,9 @@ struct Live {
     api_key_id: i32,
 }
 
-/// A revoked binding whose connections may still be closing: kept until a
-/// key cut sees it closed, so a cut that timed out can be confirmed again.
+/// A revoked binding whose connections may still be closing: kept until it
+/// is seen closed, so a key cut waits on it whichever path revoked it, and a
+/// cut that timed out can be confirmed again.
 struct Cutting {
     api_key_id: i32,
     binding: Arc<SandboxBinding>,
@@ -108,10 +109,10 @@ pub struct AgentGateway {
     /// Token hash -> route, read by the listener without locking.
     routes: ArcSwap<HashMap<String, Route>>,
     state: Mutex<State>,
-    /// Bindings a key cut revoked whose connections were not yet seen
-    /// closed. Held briefly, never across an await, and pruned of closed
-    /// bindings on every key cut and reconciliation, so it holds at most the
-    /// ended sessions whose tunnels are still closing.
+    /// Revoked bindings whose connections were not yet seen closed. Held
+    /// briefly, never across an await, and pruned of closed bindings on
+    /// every key cut and reconciliation, so it holds at most the ended
+    /// sessions whose tunnels are still closing.
     cutting: std::sync::Mutex<Vec<Cutting>>,
     wake: Arc<Notify>,
     reconciler: std::sync::Mutex<Option<JoinHandle<()>>>,
@@ -284,20 +285,18 @@ impl AgentGateway {
             .map_err(|_| GatewayError::Timeout {
                 seconds: deadline.as_secs(),
             })?;
-        let held = state.live.remove(session_id).map(|live| live.binding);
+        let held = state.live.remove(session_id);
         let mut routes = HashMap::clone(&self.routes.load());
-        let routed = token_hash
-            .and_then(|hash| routes.remove(hash))
-            .map(|route| route.binding);
-        if let Some(binding) = &held {
-            binding.revoke();
+        let routed = token_hash.and_then(|hash| routes.remove(hash));
+        if let Some(held) = &held {
+            self.retire_binding(held.api_key_id, &held.binding);
         }
-        if let Some(binding) = routed {
+        if let Some(route) = routed {
             if !held
                 .as_ref()
-                .is_some_and(|held| Arc::ptr_eq(held, &binding))
+                .is_some_and(|held| Arc::ptr_eq(&held.binding, &route.binding))
             {
-                binding.revoke();
+                self.retire_binding(route.api_key_id, &route.binding);
             }
         }
         // Under the state lock, so no reconciliation publishes in between.
@@ -360,6 +359,24 @@ impl AgentGateway {
             .retain(|cutting| cutting.binding.status().open_connections > 0);
     }
 
+    /// Revokes a binding of agent key `api_key_id` and keeps it until its
+    /// connections are seen closed. Every path that stops serving a session
+    /// goes through here, so a cut of the key waits on the binding whichever
+    /// path (a reconciliation, an end, the cut itself) revoked it first.
+    fn retire_binding(&self, api_key_id: i32, binding: &Arc<SandboxBinding>) {
+        binding.revoke();
+        let mut cutting = self.cutting_lock();
+        if !cutting
+            .iter()
+            .any(|held| Arc::ptr_eq(&held.binding, binding))
+        {
+            cutting.push(Cutting {
+                api_key_id,
+                binding: Arc::clone(binding),
+            });
+        }
+    }
+
     async fn cut_ended_of_key(&self, api_key_id: i32) -> Result<usize, GatewayError> {
         use sea_orm::{ConnectionTrait, Statement};
         let mut state = self.state.lock().await;
@@ -411,15 +428,10 @@ impl AgentGateway {
             }
         });
         for binding in &cut {
-            binding.revoke();
+            self.retire_binding(api_key_id, binding);
         }
         // Under the state lock, so no reconciliation publishes in between.
         self.routes.store(Arc::new(routes));
-        self.cutting_lock()
-            .extend(cut.iter().map(|binding| Cutting {
-                api_key_id,
-                binding: Arc::clone(binding),
-            }));
         if !cut.is_empty() {
             tracing::info!(
                 api_key_id,
@@ -439,6 +451,16 @@ impl AgentGateway {
             .live
             .get(session_id)
             .map(|live| Arc::clone(&live.binding))
+    }
+
+    /// How many revoked bindings of agent key `api_key_id` are kept until
+    /// their connections are seen closed.
+    #[cfg(test)]
+    pub(crate) fn closing_bindings(&self, api_key_id: i32) -> usize {
+        self.cutting_lock()
+            .iter()
+            .filter(|cutting| cutting.api_key_id == api_key_id)
+            .count()
     }
 
     /// Shortens how long session starts and ends wait for the proxy.
@@ -560,7 +582,7 @@ impl AgentGateway {
         // its key, link or issuer. Cut it now rather than at lease expiry.
         for (session_id, ended) in state.live.drain() {
             tracing::info!(%session_id, "Agent session ended; closing its proxy binding");
-            ended.binding.revoke();
+            self.retire_binding(ended.api_key_id, &ended.binding);
         }
         state.live = live;
         self.publish(&state);
@@ -588,7 +610,7 @@ impl AgentGateway {
                     )
                     .await
                 {
-                    existing.binding.revoke();
+                    self.retire_binding(existing.api_key_id, &existing.binding);
                     return Err(error.to_string());
                 }
                 existing.binding
@@ -636,7 +658,7 @@ impl AgentGateway {
     fn retire_all(&self, state: &mut State) {
         for (session_id, ended) in state.live.drain() {
             tracing::info!(%session_id, "Agent session ended; closing its proxy binding");
-            ended.binding.revoke();
+            self.retire_binding(ended.api_key_id, &ended.binding);
         }
         self.publish(state);
     }

@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, SubsecRound, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction,
     EntityTrait, FromQueryResult, QueryFilter, QuerySelect, Set, Statement, TransactionTrait,
@@ -52,6 +52,23 @@ const MAX_ENV_NAMES: usize = 16;
 /// Tries at ending a session the proxy did not serve, before it is reported
 /// pending.
 const UNSERVED_END_ATTEMPTS: u32 = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: nanoseconds added to the clock, as a Linux clock reads them,
+    /// so the truncation below is exercised on any host.
+    pub(crate) static CLOCK_EXTRA_NANOS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// The current time at the precision PostgreSQL stores, microseconds, so
+/// the expiry a session start reports (in its response, or in a 503 when
+/// ending it is still pending) is the one its row holds.
+fn stored_now() -> DateTime<Utc> {
+    let now = Utc::now();
+    #[cfg(test)]
+    let now = now + Duration::nanoseconds(CLOCK_EXTRA_NANOS.with(std::cell::Cell::get));
+    now.trunc_subsecs(6)
+}
 
 /// One service of the pinned bundle revision, as it is now.
 #[derive(Debug, FromQueryResult)]
@@ -238,7 +255,7 @@ impl AgentAccessService {
             ));
         };
         let bundle_name = first.bundle_name.clone();
-        let now = Utc::now();
+        let now = stored_now();
         let mut seconds = i64::from(first.bundle_ttl);
         let mut selected = Vec::with_capacity(services.len());
         for service in services {

@@ -1873,6 +1873,46 @@ async fn a_revocation_waits_for_the_key_s_open_tunnels_to_close() {
     drop(tunnel);
 }
 
+/// A reconciliation that stops serving a key's ended session before the
+/// key cut runs keeps its binding until its tunnels close, so the cut still
+/// waits on them instead of finding nothing and confirming at once.
+#[tokio::test]
+async fn a_key_cut_waits_on_tunnels_a_reconciliation_cut_first() {
+    let Some(f) = fixture("agent key cut after a reconciliation").await else {
+        return;
+    };
+    let gateway = f.agent.gateway();
+    let session = f
+        .agent
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
+        .await
+        .unwrap();
+    let binding = gateway.binding_of(&session.session_id).await.unwrap();
+    let (reply, tunnel) = open_tunnel(&session, &session.token, "api0.example.com:443").await;
+    assert!(!refused(&reply), "{reply}");
+
+    // The session ends in storage, and a reconciliation sees it first.
+    f.db.execute_unprepared(&format!(
+        "UPDATE access_sessions SET revoked_at = now() WHERE id = '{}'",
+        session.session_id
+    ))
+    .await
+    .unwrap();
+    gateway.reconcile().await.unwrap();
+    assert_eq!(gateway.live_sessions(), 0);
+    assert_eq!(gateway.closing_bindings(f.key_id), 1);
+
+    gateway.cut_ended_sessions_of_key(f.key_id).await.unwrap();
+    assert_eq!(binding.status().open_connections, 0);
+    assert_eq!(gateway.closing_bindings(f.key_id), 0);
+    drop(tunnel);
+}
+
 /// Deleting, deactivating or rotating an agent key from the API keys list
 /// waits for the proxy to cut the key's ended sessions, without a
 /// reconciliation, and reports when it could not; a key still live (its
@@ -1999,6 +2039,8 @@ async fn an_unserved_session_that_cannot_be_ended_is_reported_pending() {
     gateway.set_apply_deadline(StdDuration::from_millis(300));
     gateway.stall_reconciliation(true);
     fail_session_ends(f.db.as_ref(), 1_000).await;
+    // A clock that reads nanoseconds, which PostgreSQL does not store.
+    super::CLOCK_EXTRA_NANOS.with(|extra| extra.set(789));
     let error = f
         .agent
         .start_session(
@@ -2024,9 +2066,36 @@ async fn an_unserved_session_that_cannot_be_ended_is_reported_pending() {
     assert!(!message.contains("so it was ended"), "{message}");
     let row = session_row(f.db.as_ref(), session_id).await.unwrap();
     assert!(row.revoked_at.is_none(), "the end did not commit");
+    // The 503 reports the expiry the row holds.
     assert_eq!(row.expires_at, *expires_at);
+    super::CLOCK_EXTRA_NANOS.with(|extra| extra.set(0));
     // It was never handed out; ending it later works.
     f.agent.end_session(f.key_id, session_id).await.unwrap();
+}
+
+/// A started session reports the expiry its row holds, even on a clock
+/// that reads nanoseconds, which PostgreSQL does not store.
+#[tokio::test]
+async fn a_started_session_reports_the_expiry_its_row_holds() {
+    let Some(f) = fixture("agent session expiry precision").await else {
+        return;
+    };
+    super::CLOCK_EXTRA_NANOS.with(|extra| extra.set(789));
+    let session = f
+        .agent
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
+        .await
+        .unwrap();
+    super::CLOCK_EXTRA_NANOS.with(|extra| extra.set(0));
+    let row = session_row(f.db.as_ref(), &session.session_id)
+        .await
+        .unwrap();
+    assert_eq!(session.expires_at, row.expires_at);
 }
 
 /// The live sessions that replace `renewed`.
