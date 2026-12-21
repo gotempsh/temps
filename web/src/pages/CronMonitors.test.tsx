@@ -271,6 +271,9 @@ test('an edit that changes only the severity sends only the severity', async () 
   const view = renderCronForm('/check-ins/4/edit')
   const severity = await view.findByLabelText('Alarm severity')
   expect(severity.textContent).toBe('Critical')
+  expect(view.container.textContent).toContain(
+    'Applies from the next failure. An alarm that is already open keeps its severity.'
+  )
   fireEvent.keyDown(severity, { key: 'ArrowDown' })
   fireEvent.click(await view.findByRole('option', { name: 'Info' }))
   await act(async () => {
