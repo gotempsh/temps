@@ -223,6 +223,13 @@ describe('runs', () => {
       id: 4,
       domain: 'app.example.com',
     }
+    const record = {
+      type: 'dns_record' as const,
+      hostname: 'app.example.com',
+      label: 'app',
+      record_type: 'A',
+      content: '203.0.113.5',
+    }
     const undone = run({
       state: 'undone',
       created: [],
@@ -235,7 +242,7 @@ describe('runs', () => {
           kept: 'recorded before ids were kept',
         },
         {
-          resource: domain,
+          resource: record,
           label: 'Removed the record',
           ok: false,
           error: 'the provider is down',
@@ -248,6 +255,37 @@ describe('runs', () => {
     expect(failed.map((u) => u.error)).toEqual(['the provider is down'])
     // A run undone with a record kept on purpose offers no second undo.
     expect(canUndoRun(undone)).toBe(false)
+  })
+
+  test('a removal that failed and then succeeded shows only as removed', () => {
+    const domain = {
+      type: 'custom_domain' as const,
+      id: 4,
+      domain: 'app.example.com',
+    }
+    const retried = run({
+      state: 'undone',
+      created: [],
+      undo: [
+        {
+          resource: domain,
+          label: 'Removed custom domain app.example.com',
+          ok: false,
+          error: 'the database is down',
+        },
+        {
+          resource: domain,
+          label: 'Removed custom domain app.example.com',
+          ok: true,
+        },
+      ],
+    })
+    const { removed, kept, failed } = undoResultsByOutcome(retried)
+    expect(removed.map((u) => u.label)).toEqual([
+      'Removed custom domain app.example.com',
+    ])
+    expect(kept).toEqual([])
+    expect(failed).toEqual([])
   })
 
   test('undo is offered while something it created is left', () => {

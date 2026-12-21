@@ -257,17 +257,26 @@ export function canUndoRun(run: RunView): boolean {
 /**
  * What undo did to each resource, by outcome: removed (or put back), kept
  * on purpose with the reason in `kept` (a certificate record Temps cannot
- * show is still the run's), and failed, to retry by undoing again.
+ * show is still the run's), and failed, to retry by undoing again. Only the
+ * latest result for a resource counts: a removal that failed and then
+ * succeeded on a later undo shows as removed.
  */
 export function undoResultsByOutcome(run: RunView): {
   removed: UndoResult[]
   kept: UndoResult[]
   failed: UndoResult[]
 } {
+  const latest = new Map<string, UndoResult>()
+  for (const result of run.undo) {
+    const key = JSON.stringify(result.resource)
+    latest.delete(key)
+    latest.set(key, result)
+  }
+  const current = [...latest.values()]
   return {
-    removed: run.undo.filter((u) => u.ok && !u.kept),
-    kept: run.undo.filter((u) => u.ok && !!u.kept),
-    failed: run.undo.filter((u) => !u.ok),
+    removed: current.filter((u) => u.ok && !u.kept),
+    kept: current.filter((u) => u.ok && !!u.kept),
+    failed: current.filter((u) => !u.ok),
   }
 }
 
