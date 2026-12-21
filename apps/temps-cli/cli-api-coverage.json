@@ -154,6 +154,13 @@
       ]
     },
     {
+      "reason": "Anthropic's own Messages API, forwarded unread for Anthropic SDKs and Claude Code (`ANTHROPIC_BASE_URL`): its body is Anthropic's request format, which no CLI flags describe. `/ai/v1/messages` answers JSON or a stream by `stream` and is not generated into the CLI client (`openapi-ts.config.ts` excludes it). The CLI calls models through `temps ai gateway chat-completions`.",
+      "entries": [
+        "POST /ai/v1/messages",
+        "POST /ai/v1/messages/count_tokens"
+      ]
+    },
+    {
       "reason": "Not generated into the CLI client (`openapi-ts.config.ts` excludes it): the route answers JSON or a stream by `Accept`, and the CLI calls its `/json` and `/stream` forms.",
       "entries": [
         "POST /ai/v1/responses"
@@ -206,6 +213,14 @@
       "reason": "`create_only` on the private-ingress consent is for the console's welcome step, which shows a plan made from the consent it read and must not replace one given meanwhile. `temps ingress private` gives the consent the operator types, replacing the current one by design.",
       "entries": [
         "PUT /settings/private-ingress body.create_only"
+      ]
+    },
+    {
+      "reason": "Agent session lifecycle, called with an agent key (tkv_) by `temps vault run`, which starts, renews and ends the session itself; the session token must never be printed.",
+      "entries": [
+        "DELETE /vault-agent/sessions/{session_id}",
+        "POST /vault-agent/sessions",
+        "POST /vault-agent/sessions/{session_id}/renew"
       ]
     }
   ]

@@ -59,6 +59,21 @@ export type AccessCapability = {
 
 export type AccessCapabilityState = 'available' | 'integration_unavailable';
 
+/**
+ * What the access log records for a filter.
+ */
+export type AccessLogCoverage = {
+    /**
+     * Why the requests are not recorded, when they are not.
+     */
+    reason?: string | null;
+    /**
+     * `false` when the filter names a sandbox whose requests are not
+     * recorded (it runs on a worker node).
+     */
+    recorded: boolean;
+};
+
 export type AccessMethod = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
 export type AccessPermission = 'apps_edit' | 'organizations_read';
@@ -1096,6 +1111,92 @@ export type AgentConfigResponse = {
     webhook_url?: string | null;
 };
 
+export type AgentKeyList = {
+    items: Array<AgentKeyResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+};
+
+/**
+ * An agent key as listed on its vault. The secret is never included.
+ */
+export type AgentKeyResponse = {
+    /**
+     * False once the key is revoked; it then cannot be used again.
+     */
+    active: boolean;
+    bundle_id: string;
+    bundle_name: string;
+    created_at: string;
+    expires_at?: string | null;
+    id: number;
+    /**
+     * The first characters of the key, to tell keys apart.
+     */
+    key_prefix: string;
+    last_used_at?: string | null;
+    /**
+     * Sessions this key holds that have not ended or expired.
+     */
+    live_sessions: number;
+    name: string;
+    vault_id: string;
+};
+
+export type AgentPlaceholder = {
+    name: string;
+    /**
+     * Not a secret: the proxy replaces it with the real credential.
+     */
+    value: string;
+};
+
+/**
+ * Where `temps vault run` relays the agent's connections.
+ */
+export type AgentProxyEndpoint = {
+    /**
+     * The listener's own certificate (PEM). Trust exactly this certificate.
+     */
+    certificate_pem: string;
+    host: string;
+    port: number;
+    /**
+     * The name the listener's certificate is issued for; connect with it as
+     * the TLS server name.
+     */
+    server_name: string;
+};
+
+/**
+ * The agent proxy listener: its settings and whether it runs.
+ */
+export type AgentProxyStatus = {
+    /**
+     * The host agents are told to connect to, when one is known.
+     */
+    effective_host?: string | null;
+    enabled: boolean;
+    /**
+     * Whether the listener is accepting connections now.
+     */
+    listening: boolean;
+    port: number;
+    /**
+     * The host name configured for agents; empty uses the external URL's.
+     */
+    public_host: string;
+    /**
+     * Why agents cannot connect yet, when they cannot.
+     */
+    reason?: string | null;
+    /**
+     * Where an administrator fixes it.
+     */
+    setup_path?: string | null;
+};
+
 export type AgentRunLogResponse = {
     created_at: string;
     id: number;
@@ -1347,6 +1448,40 @@ export type AgentSandboxSettingsMasked = {
      * Workspace sandboxes are never destroyed by this.
      */
     stopped_sandbox_retention_days?: number | null;
+};
+
+/**
+ * A started or renewed agent session. `token` is shown here once.
+ */
+export type AgentSessionResponse = {
+    bundle_id: string;
+    /**
+     * The bundle version this session is pinned to.
+     */
+    bundle_version: number;
+    /**
+     * The certificate authority the proxy signs intercepted connections
+     * with (PEM). The agent must trust it, on top of the system roots.
+     */
+    ca_certificate_pem: string;
+    expires_at: string;
+    placeholders: Array<AgentPlaceholder>;
+    proxy: AgentProxyEndpoint;
+    services: Array<AgentSessionService>;
+    session_id: string;
+    /**
+     * Sent as `Proxy-Authorization: Bearer <token>` on each connection to
+     * the proxy listener. Never give it to the agent process.
+     */
+    token: string;
+    vault_id: string;
+};
+
+export type AgentSessionService = {
+    id: string;
+    name: string;
+    origin: string;
+    provider?: AccessServiceProvider | null;
 };
 
 export type AggregateResponse = {
@@ -2569,6 +2704,139 @@ export type AnswerCount = {
 export type AnswerValue = string | number | Array<string>;
 
 /**
+ * A 401 or 403 from the Messages routes, which comes in either of two
+ * shapes. Temps refusing the credential or its permission answers with RFC
+ * 7807 Problem Details (`application/problem+json`). The model policy
+ * refusing a model the request names, or Anthropic refusing a caller's own
+ * key, answers in Anthropic's error shape (`application/json`).
+ */
+export type AnthropicAccessError = AnthropicErrorResponse | ProblemDetails;
+
+/**
+ * Request body of `POST /ai/v1/messages/count_tokens`.
+ */
+export type AnthropicCountTokensRequest = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Claude model whose tokenizer counts the request.
+     */
+    model: string;
+};
+
+export type AnthropicError = {
+    message: string;
+    /**
+     * `invalid_request_error`, `authentication_error`, `permission_error`,
+     * `not_found_error`, `request_too_large`, `rate_limit_error`,
+     * `api_error`, `timeout_error` or `overloaded_error`.
+     */
+    type: string;
+};
+
+/**
+ * An error in Anthropic's shape, which Anthropic's SDKs read. Errors from
+ * Anthropic are forwarded as they came; the gateway's own (limits, routing,
+ * validation) use the same shape.
+ */
+export type AnthropicErrorResponse = {
+    error: AnthropicError;
+    /**
+     * Always `error`
+     */
+    type: string;
+};
+
+/**
+ * A message as returned by Anthropic.
+ */
+export type AnthropicMessage = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Text, `thinking`, `redacted_thinking`, `tool_use` and server tool
+     * result blocks, exactly as Anthropic returned them.
+     */
+    content: Array<{
+        [key: string]: unknown;
+    }>;
+    id: string;
+    model: string;
+    /**
+     * Always `assistant`
+     */
+    role: string;
+    /**
+     * `end_turn`, `max_tokens`, `tool_use`, `pause_turn`, `refusal`, …
+     */
+    stop_reason?: string | null;
+    /**
+     * Always `message`
+     */
+    type: string;
+    usage: AnthropicMessageUsage;
+};
+
+/**
+ * Token usage of a message, as Anthropic reports it.
+ */
+export type AnthropicMessageUsage = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Input tokens written to the prompt cache.
+     */
+    cache_creation_input_tokens?: number | null;
+    /**
+     * Input tokens read from the prompt cache.
+     */
+    cache_read_input_tokens?: number | null;
+    /**
+     * Input tokens neither read from nor written to the prompt cache.
+     */
+    input_tokens?: number;
+    output_tokens?: number;
+};
+
+/**
+ * Request body of `POST /ai/v1/messages`, Anthropic's Messages API.
+ */
+export type AnthropicMessagesRequest = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Most tokens to generate.
+     */
+    max_tokens: number;
+    /**
+     * Claude model to run, e.g. `claude-opus-5-5`. Must be served by an
+     * Anthropic provider key.
+     */
+    model: string;
+    /**
+     * Stream the reply as Anthropic's server-sent events.
+     */
+    stream?: boolean | null;
+};
+
+/**
+ * One JSON payload of the Messages SSE stream (`message_start`,
+ * `content_block_delta`, `message_delta`, `ping`, `error`, …).
+ */
+export type AnthropicStreamEvent = {
+    [key: string]: unknown;
+} & {
+    type: string;
+};
+
+/**
+ * Reply of `POST /ai/v1/messages/count_tokens`.
+ */
+export type AnthropicTokenCount = {
+    input_tokens: number;
+};
+
+/**
  * A single caller entry in the top-callers breakdown.
  */
 export type ApiCallerEntry = {
@@ -3193,6 +3461,12 @@ export type AppSettings = {
      * answers: a 404, or the console for the hosts listed here.
      */
     unrouted_hosts?: UnroutedHostSettings;
+    /**
+     * The agent proxy listener (ADR-132). Owned by
+     * `PATCH /vault-agent/proxy-settings`; the generic settings update
+     * preserves the stored value.
+     */
+    vault_agent_proxy?: VaultAgentProxySettings;
 };
 
 /**
@@ -11707,12 +11981,20 @@ export type CronExecutionInfo = {
      * The last lines of the run's output, with secret values redacted.
      */
     output_tail?: string | null;
+    /**
+     * How long the `http` call took. `0` while `state` is `running`.
+     */
     response_time_ms: number;
     /**
-     * `running | succeeded | failed | skipped` for a `job` or `workflow`
-     * run; absent for an `http` call, whose outcome is `status_code`.
+     * Whether the run is still going, and how it ended: read this before
+     * `status_code`, which an `http` call only has once it is answered.
      */
-    state?: string | null;
+    state: CronRunState;
+    /**
+     * The `http` call's answer status. `0` while `state` is `running` and
+     * for a skipped occurrence; set by the gateway for `job` and `workflow`
+     * runs (200 succeeded, 500 failed).
+     */
     status_code: number;
     url: string;
     /**
@@ -11829,6 +12111,11 @@ export type CronMonitorView = {
     slug: string;
     status: string;
 };
+
+/**
+ * Where a cron run is: still going, or how it ended.
+ */
+export type CronRunState = 'running' | 'succeeded' | 'failed' | 'skipped';
 
 /**
  * A sibling project that shares the same `trace_id`, returned by the
@@ -12816,6 +13103,21 @@ export type DeployFromStaticRequest = {
      * Static bundle ID (required)
      */
     static_bundle_id: number;
+};
+
+/**
+ * Query parameters for deploying an uploaded source archive
+ */
+export type DeployFromUploadedSourceQuery = {
+    /**
+     * Client-generated ID for this upload attempt (a UUID): 1 to 128 ASCII
+     * letters, digits, `-`, `_` or `.`. It is stored on the deployment,
+     * unique per project and environment. A retry with the same ID gets the
+     * deployment the first attempt started instead of deploying again, and
+     * `GET …/deploy/source/{upload_request_id}` finds it after a lost
+     * response. Without it every call starts a new deployment.
+     */
+    upload_request_id?: string | null;
 };
 
 /**
@@ -24264,6 +24566,24 @@ export type IpAccessMode = 'disabled' | 'allow' | 'deny';
 export type IpAccessPolicyScope = 'project' | 'environment';
 
 /**
+ * Issue an agent key for one bundle of a vault.
+ */
+export type IssueAgentKeyRequest = {
+    /**
+     * The bundle of this vault the key may start sessions for.
+     */
+    bundle_id: string;
+    /**
+     * When the key stops working: required, at most 90 days ahead.
+     */
+    expires_at: string;
+    /**
+     * A name to recognise the key by, such as the machine or agent using it.
+     */
+    name: string;
+};
+
+/**
  * The issues of a group.
  */
 export type IssueLinkList = {
@@ -24302,6 +24622,22 @@ export type IssueLinkView = {
     state_checked_at?: string | null;
     title: string;
     url: string;
+};
+
+/**
+ * A newly issued agent key. `api_key` is shown here once and never again.
+ */
+export type IssuedAgentKeyResponse = {
+    /**
+     * The key itself. Store it where the agent runs; Temps keeps only a hash.
+     */
+    api_key: string;
+    /**
+     * The command that runs an agent with this key, once the key is in
+     * `TEMPS_API_KEY`. It does not contain the key.
+     */
+    command: string;
+    key: AgentKeyResponse;
 };
 
 /**
@@ -29657,7 +29993,9 @@ export type PageBackendResponse = {
     p95_ms?: number | null;
     path: string;
     /**
-     * Why none were, when `configured` is false.
+     * Why none were, when `configured` is false; when `configured` is true,
+     * why the requests found are partial (a path key Temps Cloud could not
+     * be asked about). Null for a complete result.
      */
     reason?: string | null;
     /**
@@ -30312,6 +30650,12 @@ export type PasswordProtectionConfig = {
      * The bcrypt-hashed password (never stored or returned in plaintext)
      */
     passwordHash: string;
+};
+
+export type PatchAgentProxySettings = {
+    enabled?: boolean | null;
+    port?: number | null;
+    public_host?: string | null;
 };
 
 export type PatchSettingsRequest = {
@@ -34827,6 +35171,16 @@ export type RateLimitConfig = {
      */
     blacklistIps?: Array<string>;
     /**
+     * Whether these rate limits apply. `true` replaces the instance limits;
+     * a limit left unset comes from the project for an environment, and then
+     * from the instance. `false` lifts the instance limits too; the instance
+     * blacklist still applies while instance rate limiting is on. When absent,
+     * the older shared `security.enabled` decides if it is set: `true` applies
+     * these limits and `false` leaves only the instance's. Otherwise an
+     * environment inherits from its project and a project from the instance.
+     */
+    enabled?: boolean | null;
+    /**
      * Override rate limit per hour
      */
     maxRequestsPerHour?: number | null;
@@ -37524,6 +37878,13 @@ export type SafetyCheck = {
 export type SandboxAccessPolicy = {
     delivery?: CredentialDelivery | null;
     github_repository?: GithubRepositoryAccess | null;
+    /**
+     * Record the request paths this rule allows in the access log. Off by
+     * default: every path segment is stored as `*`. On, only this rule's
+     * own literal prefix segments are kept; whatever a request adds past
+     * them is still `*`. Turn it on only for prefixes that name no secret.
+     */
+    log_path?: boolean;
     methods: Array<AccessMethod>;
     /**
      * HTTPS origin only; no path, userinfo, query, fragment or non-443 port.
@@ -38926,8 +39287,14 @@ export type SecurityConfig = {
     attackMode?: string | null;
     challengeConfig?: ChallengeConfig | null;
     /**
-     * Enable/disable security features at this level
-     * If None, inherits from parent level
+     * Older switch shared by security headers and rate limiting, kept for
+     * configurations saved before each had its own. It is only read for a
+     * feature whose own `enabled` is not set. Its `false` then adds no
+     * security headers at all: not a preset's, not headers set here, and not
+     * the instance's that a missing `headers` would otherwise inherit. For
+     * rate limiting it withholds the limits stored here but not the
+     * instance's. Its `true` switches on a `rateLimiting` object stored here.
+     * Prefer `headers.enabled` and `rateLimiting.enabled`.
      */
     enabled?: boolean | null;
     geoRestrictions?: GeoRestrictionsConfig | null;
@@ -38941,23 +39308,44 @@ export type SecurityConfig = {
  */
 export type SecurityHeadersConfig = {
     /**
-     * Custom CSP (only used if preset is "custom")
+     * Content-Security-Policy. Setting it, or any other header here,
+     * replaces the preset's headers rather than overriding this one.
      */
     contentSecurityPolicy?: string | null;
     /**
-     * Use a preset: "strict", "moderate", "permissive", "disabled", "custom"
+     * Whether a project's security headers are added. `true` with no preset
+     * and no header of its own uses the instance's headers; `false` adds
+     * none, even when the instance does, and so does the preset "disabled".
+     * When absent, the older shared `security.enabled: false` adds none, an
+     * empty `headers` object adds none whatever that switch says, a `headers`
+     * object with a preset or a header of its own adds those (none for a
+     * "custom" or unknown preset with no header set), and no `headers` at
+     * all inherits from the instance. An environment's headers
+     * are stored but not applied: the proxy uses the project's.
+     */
+    enabled?: boolean | null;
+    /**
+     * Use a preset: "strict", "moderate", "permissive", "disabled", "custom".
+     * Its headers are sent only while none of the four headers below is
+     * set: setting any of them replaces the whole preset, so only the
+     * headers set here are sent. "disabled" sends none, even then.
+     * "custom", or a name not listed here, has no headers of its own: with
+     * none of the four set it sends none, not the instance's.
      */
     preset?: string | null;
     /**
-     * Referrer-Policy override
+     * Referrer-Policy. Setting it, or any other header here, replaces the
+     * preset's headers rather than overriding this one.
      */
     referrerPolicy?: string | null;
     /**
-     * HSTS override
+     * Strict-Transport-Security (HSTS). Setting it, or any other header
+     * here, replaces the preset's headers rather than overriding this one.
      */
     strictTransportSecurity?: string | null;
     /**
-     * X-Frame-Options override
+     * X-Frame-Options. Setting it, or any other header here, replaces the
+     * preset's headers rather than overriding this one.
      */
     xFrameOptions?: string | null;
 };
@@ -42191,6 +42579,19 @@ export type StaleSlot = {
     active: boolean;
     retained_bytes: number;
     slot_name: string;
+};
+
+/**
+ * Start a session for the calling agent key's bundle.
+ */
+export type StartAgentSessionRequest = {
+    /**
+     * Environment variable names the agent reads its credentials from, such
+     * as `ANTHROPIC_API_KEY`. Each gets a placeholder value: the proxy
+     * replaces whatever the agent sends with the real credential. Names for
+     * the bundle's known providers are added without asking.
+     */
+    env?: Array<string>;
 };
 
 export type StartAnalysisRequest = {
@@ -45862,7 +46263,7 @@ export type UpdateCapabilityResponse = {
     /**
      * How the new binary is put into service: `socket_handoff` (the public
      * ports never close), `restart` (they close for the restart) or
-     * `install` (nothing changes until the operator restarts). ADR-130.
+     * `install` (nothing changes until the operator restarts). ADR-132.
      */
     update_path: SelfUpdatePath;
     /**
@@ -48293,6 +48694,105 @@ export type VariantWeight = {
     weight: number;
 };
 
+export type VaultAccessEventList = {
+    /**
+     * Whether the log records what this filter asks about, so an empty
+     * list can be told apart from requests that are not recorded.
+     */
+    coverage: AccessLogCoverage;
+    items: Array<VaultAccessEventResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+};
+
+/**
+ * One request a sandbox made through the credential proxy. Never carries
+ * headers, bodies, query strings or credentials.
+ */
+export type VaultAccessEventResponse = {
+    /**
+     * e.g. `proxy.inject`, `proxy.response`, `proxy.deny`, or
+     * `access_log.dropped` where events could not be recorded.
+     */
+    action: string;
+    /**
+     * For an agent key's events: who issued the key.
+     */
+    api_key_issuer_name?: string | null;
+    /**
+     * For an agent key's events: the key's name, kept after it is deleted.
+     */
+    api_key_name?: string | null;
+    at: string;
+    consumer_id?: string | null;
+    /**
+     * Why a request was refused or failed, its request and credential IDs,
+     * and rate-limit figures.
+     */
+    detail: {
+        [key: string]: string;
+    };
+    duration_ms?: number | null;
+    event_id: string;
+    grant_id?: string | null;
+    /**
+     * `host:port` of the upstream.
+     */
+    host?: string | null;
+    method?: string | null;
+    /**
+     * `success`, `denied` or `failure`.
+     */
+    outcome: string;
+    /**
+     * The request path, without its query string.
+     */
+    path?: string | null;
+    project_id?: number | null;
+    /**
+     * The sandbox's public ID, when it still exists.
+     */
+    sandbox_id?: string | null;
+    sandbox_name?: string | null;
+    service_id?: string | null;
+    service_name?: string | null;
+    /**
+     * The Temps access session the request was granted by.
+     */
+    session_id?: string | null;
+    /**
+     * The upstream's HTTP status, on `proxy.response`.
+     */
+    status?: number | null;
+    vault_id?: string | null;
+    vault_name?: string | null;
+};
+
+/**
+ * The listener that lets an outside agent's `temps vault run` reach the
+ * credential proxy (ADR-132). Off until an administrator turns it on, since
+ * it is a public port.
+ *
+ * A row-stored setting, not an environment variable: it changes at runtime
+ * through `PATCH /vault-agent/proxy-settings`, which audits it and restarts
+ * the listener; the generic settings update preserves the stored value.
+ */
+export type VaultAgentProxySettings = {
+    /**
+     * Whether the listener accepts connections.
+     */
+    enabled?: boolean;
+    /**
+     * TCP port the listener binds on every interface.
+     */
+    port?: number;
+    /**
+     * Host name agents connect to. Empty means the host of the external URL.
+     */
+    public_host?: string;
+};
+
 export type VaultLinkList = {
     items: Array<VaultLinkResponse>;
     page: number;
@@ -50430,6 +50930,12 @@ export type AppSettingsWritable = {
      * answers: a 404, or the console for the hosts listed here.
      */
     unrouted_hosts?: UnroutedHostSettings;
+    /**
+     * The agent proxy listener (ADR-132). Owned by
+     * `PATCH /vault-agent/proxy-settings`; the generic settings update
+     * preserves the stored value.
+     */
+    vault_agent_proxy?: VaultAgentProxySettings;
 };
 
 export type CiExecutorSettingsWritable = {
@@ -51936,6 +52442,139 @@ export type UpdateAccessVaultGeneralResponses = {
 };
 
 export type UpdateAccessVaultGeneralResponse = UpdateAccessVaultGeneralResponses[keyof UpdateAccessVaultGeneralResponses];
+
+export type ListAgentKeysData = {
+    body?: never;
+    path: {
+        vault_id: string;
+    };
+    query?: {
+        /**
+         * Page number, from 1.
+         */
+        page?: number;
+        /**
+         * Keys per page: 20 by default, at most 100.
+         */
+        page_size?: number;
+    };
+    url: '/access-vaults/{vault_id}/agent-keys';
+};
+
+export type ListAgentKeysErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an administrator
+     */
+    403: unknown;
+    /**
+     * Vault not found
+     */
+    404: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type ListAgentKeysResponses = {
+    /**
+     * The vault's agent keys, newest first
+     */
+    200: AgentKeyList;
+};
+
+export type ListAgentKeysResponse = ListAgentKeysResponses[keyof ListAgentKeysResponses];
+
+export type IssueAgentKeyData = {
+    body: IssueAgentKeyRequest;
+    path: {
+        vault_id: string;
+    };
+    query?: never;
+    url: '/access-vaults/{vault_id}/agent-keys';
+};
+
+export type IssueAgentKeyErrors = {
+    /**
+     * Invalid name or expiry (required, at most 90 days)
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an administrator
+     */
+    403: unknown;
+    /**
+     * Vault or bundle not found
+     */
+    404: unknown;
+    /**
+     * A key with this name exists
+     */
+    409: unknown;
+    /**
+     * Recent MFA verification is required first
+     */
+    428: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type IssueAgentKeyResponses = {
+    /**
+     * Issued; the key is shown once
+     */
+    201: IssuedAgentKeyResponse;
+};
+
+export type IssueAgentKeyResponse = IssueAgentKeyResponses[keyof IssueAgentKeyResponses];
+
+export type RevokeAgentKeyData = {
+    body?: never;
+    path: {
+        vault_id: string;
+        key_id: number;
+    };
+    query?: never;
+    url: '/access-vaults/{vault_id}/agent-keys/{key_id}';
+};
+
+export type RevokeAgentKeyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an administrator
+     */
+    403: unknown;
+    /**
+     * No such key on this vault
+     */
+    404: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type RevokeAgentKeyResponses = {
+    /**
+     * Revoked, with its link and sessions
+     */
+    200: AgentKeyResponse;
+};
+
+export type RevokeAgentKeyResponse = RevokeAgentKeyResponses[keyof RevokeAgentKeyResponses];
 
 export type ListAccessBundlesGeneralData = {
     body?: never;
@@ -57460,6 +58099,10 @@ export type ChatCompletionsErrors = {
      * Internal error
      */
     500: OpenAiErrorResponse;
+    /**
+     * On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After
+     */
+    503: OpenAiErrorResponse;
 };
 
 export type ChatCompletionsError = ChatCompletionsErrors[keyof ChatCompletionsErrors];
@@ -57493,6 +58136,10 @@ export type EmbeddingsErrors = {
      * Model not found
      */
     404: OpenAiErrorResponse;
+    /**
+     * On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After
+     */
+    503: OpenAiErrorResponse;
 };
 
 export type EmbeddingsError = EmbeddingsErrors[keyof EmbeddingsErrors];
@@ -57656,6 +58303,73 @@ export type FileContentResponses = {
 };
 
 export type FileContentResponse = FileContentResponses[keyof FileContentResponses];
+
+export type CountTokensData = {
+    body: AnthropicCountTokensRequest;
+    headers?: {
+        /**
+         * Anthropic API version, forwarded. Defaults to 2023-06-01.
+         */
+        'anthropic-version'?: string | null;
+        /**
+         * Comma-separated Anthropic betas, forwarded.
+         */
+        'anthropic-beta'?: string | null;
+        /**
+         * A Temps API key or deployment token, as Anthropic's SDKs send their key. `Authorization: Bearer` works too.
+         */
+        'x-api-key'?: string | null;
+    };
+    path?: never;
+    query?: never;
+    url: '/ai/v1/messages/count_tokens';
+};
+
+export type CountTokensErrors = {
+    /**
+     * Invalid request, or the model is not served by Anthropic
+     */
+    400: AnthropicErrorResponse;
+    /**
+     * No valid Temps credential, answered as RFC 7807 Problem Details before the request is read; or Anthropic refused a caller's own key, forwarded in Anthropic's error shape
+     */
+    401: AnthropicAccessError;
+    /**
+     * Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the model policy does not allow a model the request names, or Anthropic refused a caller's own key, in Anthropic's error shape
+     */
+    403: AnthropicAccessError;
+    /**
+     * Model or provider not configured
+     */
+    404: AnthropicErrorResponse;
+    /**
+     * Request body larger than 32 MiB
+     */
+    413: unknown;
+    /**
+     * Project rate limit reached (a spent budget does not refuse a count)
+     */
+    429: AnthropicErrorResponse;
+    /**
+     * Internal error
+     */
+    500: AnthropicErrorResponse;
+    /**
+     * Anthropic refused the shared key's credentials, or could not be reached
+     */
+    502: AnthropicErrorResponse;
+};
+
+export type CountTokensError = CountTokensErrors[keyof CountTokensErrors];
+
+export type CountTokensResponses = {
+    /**
+     * Input tokens the request would use
+     */
+    200: AnthropicTokenCount;
+};
+
+export type CountTokensResponse = CountTokensResponses[keyof CountTokensResponses];
 
 export type ListModelsData = {
     body?: never;
@@ -82369,6 +83083,10 @@ export type QueryLogsData = {
          */
         project_id: number;
         /**
+         * Only this environment's logs: by the log's deployment, or for a log with no deployment (an External project) by its deployment.environment resource attribute matching the environment's name or slug, ignoring case; also the outbound connections the platform records for the environment
+         */
+        environment_id?: number;
+        /**
          * Filter by severity (TRACE, DEBUG, INFO, WARN, ERROR, FATAL)
          */
         severity?: string;
@@ -83563,6 +84281,10 @@ export type IngestLogsByPathErrors = {
      */
     401: ProblemDetails;
     /**
+     * The path's environment or deployment is outside the token's scope, or not where the path says
+     */
+    403: ProblemDetails;
+    /**
      * Storage quota exceeded
      */
     413: ProblemDetails;
@@ -83618,6 +84340,10 @@ export type IngestMetricsByPathErrors = {
      */
     401: ProblemDetails;
     /**
+     * The path's environment or deployment is outside the token's scope, or not where the path says
+     */
+    403: ProblemDetails;
+    /**
      * Storage quota exceeded
      */
     413: ProblemDetails;
@@ -83672,6 +84398,10 @@ export type IngestTracesByPathErrors = {
      * Missing or invalid API key
      */
     401: ProblemDetails;
+    /**
+     * The path's environment or deployment is outside the token's scope, or not where the path says
+     */
+    403: ProblemDetails;
     /**
      * Storage quota exceeded
      */
@@ -97029,7 +97759,7 @@ export type DeployFromImageUploadErrors = {
      */
     404: unknown;
     /**
-     * Deployment method unavailable in stateless mode
+     * Deployment method unavailable in stateless mode, or the upload_request_id belongs to a source upload
      */
     409: unknown;
     /**
@@ -97105,13 +97835,23 @@ export type DeployFromUploadedSourceData = {
         project_id: number;
         environment_id: number;
     };
-    query?: never;
+    query?: {
+        /**
+         * Client-generated ID for this upload attempt (a UUID): 1 to 128 ASCII
+         * letters, digits, `-`, `_` or `.`. It is stored on the deployment,
+         * unique per project and environment. A retry with the same ID gets the
+         * deployment the first attempt started instead of deploying again, and
+         * `GET …/deploy/source/{upload_request_id}` finds it after a lost
+         * response. Without it every call starts a new deployment.
+         */
+        upload_request_id?: string | null;
+    };
     url: '/projects/{project_id}/environments/{environment_id}/deploy/source';
 };
 
 export type DeployFromUploadedSourceErrors = {
     /**
-     * Invalid source archive
+     * Invalid source archive or upload_request_id
      */
     400: unknown;
     /**
@@ -97119,19 +97859,71 @@ export type DeployFromUploadedSourceErrors = {
      */
     404: unknown;
     /**
-     * Deployment method unavailable in stateless mode
+     * Deployment method unavailable in stateless mode, or the upload_request_id belongs to another kind of upload
      */
     409: unknown;
 };
 
 export type DeployFromUploadedSourceResponses = {
     /**
-     * Source deployment started
+     * Source deployment started, or the deployment an earlier request with the same upload_request_id started
      */
     202: RemoteDeploymentResponse;
 };
 
 export type DeployFromUploadedSourceResponse = DeployFromUploadedSourceResponses[keyof DeployFromUploadedSourceResponses];
+
+export type GetSourceDeploymentByUploadRequestIdData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+        /**
+         * The upload_request_id sent with the original source upload
+         */
+        upload_request_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/deploy/source/{upload_request_id}';
+};
+
+export type GetSourceDeploymentByUploadRequestIdErrors = {
+    /**
+     * Invalid upload_request_id
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * No source deployment for this upload request
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetSourceDeploymentByUploadRequestIdResponses = {
+    /**
+     * Deployment started by this source upload
+     */
+    200: RemoteDeploymentResponse;
+};
+
+export type GetSourceDeploymentByUploadRequestIdResponse = GetSourceDeploymentByUploadRequestIdResponses[keyof GetSourceDeploymentByUploadRequestIdResponses];
 
 export type DeployFromStaticData = {
     body: DeployFromStaticRequest;
@@ -119748,6 +120540,10 @@ export type RestoreUserErrors = {
      */
     404: unknown;
     /**
+     * The user's original email now belongs to another account, or cannot be recovered
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -120077,7 +120873,7 @@ export type CreateSandboxErrors = {
      */
     500: unknown;
     /**
-     * The project stores no clone URL and its git connection could not look up the project's repository
+     * The project's git connection could not look up the project's repository
      */
     502: ProblemDetails;
 };
@@ -122011,6 +122807,273 @@ export type CmdKillResponses = {
 };
 
 export type CmdKillResponse = CmdKillResponses[keyof CmdKillResponses];
+
+export type ListVaultAccessEventsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Only events that used this vault's credentials.
+         */
+        vault_id?: string;
+        /**
+         * Only events from this sandbox (its public ID, as in `/sandboxes/{id}`).
+         */
+        sandbox_id?: string;
+        /**
+         * Only events from this consumer (`consumer_sandbox_<id>`).
+         */
+        consumer_id?: string;
+        /**
+         * `success`, `denied` or `failure`.
+         */
+        outcome?: string;
+        /**
+         * Events at or after this time (ISO 8601).
+         */
+        since?: string;
+        /**
+         * Events before this time (ISO 8601).
+         */
+        until?: string;
+        /**
+         * Page number, from 1.
+         */
+        page?: number;
+        /**
+         * Events per page: 20 by default, at most 100.
+         */
+        page_size?: number;
+    };
+    url: '/vault-access-events';
+};
+
+export type ListVaultAccessEventsErrors = {
+    /**
+     * Invalid filter
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Requires an instance administrator
+     */
+    403: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type ListVaultAccessEventsResponses = {
+    /**
+     * Access events, newest first
+     */
+    200: VaultAccessEventList;
+};
+
+export type ListVaultAccessEventsResponse = ListVaultAccessEventsResponses[keyof ListVaultAccessEventsResponses];
+
+export type GetAgentProxyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/vault-agent/proxy';
+};
+
+export type GetAgentProxyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an administrator
+     */
+    403: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type GetAgentProxyResponses = {
+    /**
+     * Whether agents can connect, and why not
+     */
+    200: AgentProxyStatus;
+};
+
+export type GetAgentProxyResponse = GetAgentProxyResponses[keyof GetAgentProxyResponses];
+
+export type UpdateAgentProxyData = {
+    body: PatchAgentProxySettings;
+    path?: never;
+    query?: never;
+    url: '/vault-agent/proxy';
+};
+
+export type UpdateAgentProxyErrors = {
+    /**
+     * Invalid port or host
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an administrator
+     */
+    403: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type UpdateAgentProxyResponses = {
+    /**
+     * Saved and applied to the listener
+     */
+    200: AgentProxyStatus;
+};
+
+export type UpdateAgentProxyResponse = UpdateAgentProxyResponses[keyof UpdateAgentProxyResponses];
+
+export type StartAgentSessionData = {
+    body: StartAgentSessionRequest;
+    path?: never;
+    query?: never;
+    url: '/vault-agent/sessions';
+};
+
+export type StartAgentSessionErrors = {
+    /**
+     * Invalid variable names, or the key expires within a minute
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an agent key, or the key or its link is revoked
+     */
+    403: unknown;
+    /**
+     * The key's bundle is retired
+     */
+    404: unknown;
+    /**
+     * The bundle holds a service agents cannot use, or the key holds too many sessions
+     */
+    409: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+    /**
+     * The agent proxy is off, not listening or full, or did not serve the new session, which was then ended: start again
+     */
+    503: unknown;
+};
+
+export type StartAgentSessionResponses = {
+    /**
+     * Started; the session token is shown once
+     */
+    201: AgentSessionResponse;
+};
+
+export type StartAgentSessionResponse = StartAgentSessionResponses[keyof StartAgentSessionResponses];
+
+export type EndAgentSessionData = {
+    body?: never;
+    path: {
+        session_id: string;
+    };
+    query?: never;
+    url: '/vault-agent/sessions/{session_id}';
+};
+
+export type EndAgentSessionErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an agent key
+     */
+    403: unknown;
+    /**
+     * No such session of this key
+     */
+    404: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+    /**
+     * Ended, but the agent proxy has not confirmed its connections are closed: end it again
+     */
+    503: unknown;
+};
+
+export type EndAgentSessionResponses = {
+    /**
+     * Ended; its connections are closed
+     */
+    204: void;
+};
+
+export type EndAgentSessionResponse = EndAgentSessionResponses[keyof EndAgentSessionResponses];
+
+export type RenewAgentSessionData = {
+    body: StartAgentSessionRequest;
+    path: {
+        session_id: string;
+    };
+    query?: never;
+    url: '/vault-agent/sessions/{session_id}/renew';
+};
+
+export type RenewAgentSessionErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an agent key, or the key or its link is revoked
+     */
+    403: unknown;
+    /**
+     * No such session of this key
+     */
+    404: unknown;
+    /**
+     * The session has ended
+     */
+    409: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+    /**
+     * The agent proxy is off, not listening or full, or did not serve the new session, which was then ended: start again
+     */
+    503: unknown;
+};
+
+export type RenewAgentSessionResponses = {
+    /**
+     * The replacing session; the old one serves its open connections until it expires
+     */
+    201: AgentSessionResponse;
+};
+
+export type RenewAgentSessionResponse = RenewAgentSessionResponses[keyof RenewAgentSessionResponses];
 
 export type GetVisitorSessionsData = {
     body?: never;

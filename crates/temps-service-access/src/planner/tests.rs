@@ -72,6 +72,7 @@ async fn linked_sessions_plan_projectless_and_direct_access_and_retire_after_unl
                         path_prefixes: vec!["/v1".into()],
                         methods: vec![AccessMethod::Get],
                         delivery: None,
+                        log_path: false,
                     },
                     max_ttl_seconds: 300,
                     enabled: true,
@@ -380,6 +381,10 @@ async fn invalid_missing_and_failed_authority_reads_have_context() {
         .contains("non-nil"));
     let boot = Uuid::new_v4();
     let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![std::collections::BTreeMap::from([(
+            "pending".to_string(),
+            sea_orm::Value::from(true),
+        )])]])
         .append_query_results([Vec::<temps_entities::sandbox_access_authorities::Model>::new()])
         .into_connection();
     let error = PolicyPlanner::new(
@@ -393,6 +398,10 @@ async fn invalid_missing_and_failed_authority_reads_have_context() {
     .unwrap_err();
     assert!(error.to_string().contains("missing or closed"));
     let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![std::collections::BTreeMap::from([(
+            "pending".to_string(),
+            sea_orm::Value::from(true),
+        )])]])
         .append_query_errors([sea_orm::DbErr::Custom("private database detail".into())])
         .into_connection();
     let error = PolicyPlanner::new(
@@ -407,6 +416,39 @@ async fn invalid_missing_and_failed_authority_reads_have_context() {
     assert!(error.to_string().contains(&boot.to_string()));
     assert!(error.to_string().contains("read authority"));
     assert!(!error.to_string().contains("private database detail"));
+}
+
+/// The copy's progress is the snapshot's first read. Read later, a cached
+/// "complete" set by another planning run could be newer than the snapshot
+/// the grants come from, which lacks the revisions copied meanwhile, and the
+/// grants would be retired as ineligible.
+#[tokio::test]
+async fn the_copy_progress_is_read_before_the_authorization_snapshot() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![std::collections::BTreeMap::from([(
+                "pending".to_string(),
+                sea_orm::Value::from(true),
+            )])]])
+            .append_query_results([Vec::<temps_entities::sandbox_access_authorities::Model>::new()])
+            .into_connection(),
+    );
+    let planner = PolicyPlanner::new(
+        db.clone(),
+        encryption(),
+        None,
+        Arc::new(crate::github::NoGithub),
+    );
+    assert!(planner.prepare(Uuid::new_v4()).await.is_err());
+    drop(planner);
+    let log = format!("{:?}", Arc::try_unwrap(db).unwrap().into_transaction_log());
+    let progress = log
+        .find("access_foundation_backfill")
+        .expect("the copy's progress is read");
+    let authority = log
+        .find("sandbox_access_authorities")
+        .expect("the authority is read");
+    assert!(progress < authority, "{log}");
 }
 
 #[tokio::test]
@@ -470,6 +512,7 @@ async fn postgres_planner_rechecks_consent_and_preserves_other_services_on_revoc
                         path_prefixes: vec!["/user".into()],
                         methods: vec![AccessMethod::Get],
                         delivery: None,
+                        log_path: false,
                     },
                     max_ttl_seconds: 60,
                     enabled: true,
@@ -578,11 +621,70 @@ async fn postgres_planner_rechecks_consent_and_preserves_other_services_on_revoc
             "healthy bearer grant survives GitHub outage"
         );
     }
+    // A grant is enforced only while the revision it references is the policy
+    // it was approved with. Phase 1 could amend a revision in place, so a
+    // grant whose approval differs fails closed instead of being enforced
+    // with a policy nobody consented to (ADR-131).
+    let mismatched = grants[0].grant_id.clone();
+    db.execute_unprepared(&format!(
+        r#"UPDATE access_grants SET policy_snapshot='{{"origin":"https://copy.invalid","path_prefixes":["/"],"methods":["GET"]}}' WHERE id='{mismatched}'"#,
+    ))
+    .await
+    .unwrap();
+    let plan = planner.prepare(identity.boot_id).await.unwrap();
+    assert_eq!(plan.bindings.len(), 1);
+    assert_eq!(plan.bindings[0].plan.grants().len(), 1);
+    assert_ne!(plan.bindings[0].plan.grants()[0].grant_id(), mismatched);
+    assert!(!format!("{plan:?}").contains("copy.invalid"));
+    db.execute_unprepared(&format!(
+        "UPDATE access_grants g SET policy_snapshot=rev.policy FROM access_service_revisions rev \
+         WHERE rev.service_id=g.service_id AND rev.revision=g.service_version AND g.id='{mismatched}'"
+    ))
+    .await
+    .unwrap();
+    // The rules come from the referenced revision.
     let plan = planner.prepare(identity.boot_id).await.unwrap();
     assert_eq!(plan.bindings.len(), 1);
     assert_eq!(plan.bindings[0].plan.grants().len(), 2);
     assert_eq!(plan.bindings[0].credentials.len(), 2);
     assert!(!format!("{plan:?}").contains("upstream-fixture-token"));
+    let rules = format!(
+        "{:?}",
+        plan.bindings[0]
+            .plan
+            .grants()
+            .iter()
+            .map(|g| g.rule())
+            .collect::<Vec<_>>()
+    );
+    assert!(rules.contains("api.example.com"), "{rules}");
+    // Until the foundation copy is complete, a grant whose revision it has
+    // not written yet is still planned, against the live service at its
+    // version, rather than retired for a missing row; the copy then records
+    // that revision from the live service.
+    assert!(!crate::foundation_copy::FoundationCopy::default()
+        .complete(db.as_ref())
+        .await
+        .unwrap());
+    let uncopied = grants[0].grant_id.clone();
+    db.execute_unprepared(&format!(
+        "DELETE FROM access_service_revisions r USING access_grants g \
+         WHERE g.id='{uncopied}' AND r.service_id=g.service_id AND r.revision=g.service_version"
+    ))
+    .await
+    .unwrap();
+    let pending = planner.prepare(identity.boot_id).await.unwrap();
+    assert!(pending.retire.is_empty());
+    assert_eq!(pending.bindings[0].plan.grants().len(), 2);
+    assert!(
+        temps_migrations::backfill_access_foundation(db.as_ref())
+            .await
+            .unwrap()
+            .complete
+    );
+    let copied = planner.prepare(identity.boot_id).await.unwrap();
+    assert!(copied.retire.is_empty());
+    assert_eq!(copied.bindings[0].plan.grants().len(), 2);
     for grant in &grants {
         let prepared = plan.bindings[0]
             .plan

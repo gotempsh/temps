@@ -841,6 +841,7 @@ pub fn start_proxy_server(
         db.clone(),
         config.data_dir.clone(),
         handoff.hand_over_public_listeners,
+        handoff.gates.drain.clone(),
     )) as Box<dyn ProxyShutdownSignal>;
     let stateless_instance_id = rt.block_on(temps_config::stateless_instance_id(db.as_ref()))?;
     let stateless_storage = temps_file_store::s3_config::resolve_stateless_storage_for(

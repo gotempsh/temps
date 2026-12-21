@@ -83,6 +83,7 @@ Use this index or search for a top-level command heading to load only the releva
 - [`facets`](#facets) - Manage OTel span attribute facets — attribute keys promoted to a fast-filterable column (ClickHouse or TimescaleDB, whichever backend is active; see ADR-039). Facets are platform-global, not per-project, since the underlying spans table is shared across every project. Historical backfill runs asynchronously — check `temps facets list` for status.
 - [`ingress`](#ingress) - How this Temps machine receives traffic for your apps
 - [`otel-forward`](#otel-forward) - Manage OTel forwarding destinations that relay ingested traces, metrics, and logs to an external OTLP-compatible collector
+- [`vault`](#vault) - Access vaults, the services they hold and their sessions
 - [`otel`](#otel) - Inspect the OTLP ingest pipeline itself — throughput, drops and failure reasons (server-wide, not project-scoped; see "temps metrics" to query ingested application metrics)
 - [`kv`](#kv) - Read and write a project's keys in the KV store, and manage the KV service
 - [`flags`](#flags-alias-flag) - Manage feature flags (runtime config that changes without a redeploy)
@@ -144,7 +145,6 @@ Use this index or search for a top-level command heading to load only the releva
 - [`stop`](#stop) - Stop the Temps server, database and ClickHouse started by `temps start`
 - [`agents`](#agents) - Project agents, their MCP servers, skills and AI providers
 - [`shield`](#shield) - Shield: bot and abuse protection rules, entries and proposals
-- [`vault`](#vault) - Access vaults, the services they hold and their sessions
 
 ## Commands
 
@@ -2466,7 +2466,7 @@ Show the nodes each replica would run on now, the eligible nodes ranked, and the
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments placement recommend`
@@ -2479,7 +2479,7 @@ Recommend target nodes from where the environment actually ran (recommended, nev
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--window-days <days>` | How many days of history to consider (1-90, default 7) | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -2502,7 +2502,7 @@ Show the isolation and whether it takes effect
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments isolation set`
@@ -2515,7 +2515,7 @@ Set the isolation: process or micro_vm (a microVM replica only runs on a node th
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `environments volumes`
@@ -2541,7 +2541,7 @@ List the environment's volumes, newest first
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--page <page>` | Page number (default 1) | - | No |
 | `--page-size <size>` | Results per page (default 20, max 100) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -2556,7 +2556,7 @@ Create a volume (attach it to mount it)
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `-n, --name <name>` | Volume name: 2-64 characters of a-z, 0-9, "_", "." or "-" | - | Yes |
 | `--size-mb <mb>` | Size in MB, when the backend supports a size | - | No |
 | `--retain` | Keep the data when the volume is deleted | - | No |
@@ -2572,7 +2572,7 @@ Show whether the next deploy mounts the attached volumes, and what to fix if not
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments volumes attach`
@@ -2585,7 +2585,7 @@ Mount a volume (id or name) into every replica at --mount-path
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--mount-path <path>` | Absolute path inside each replica | - | Yes |
 | `--read-only` | Mount it read-only | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -2600,7 +2600,7 @@ Stop mounting a volume (id or name); its data is kept
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments volumes rm` (alias: `delete`)
@@ -2615,7 +2615,7 @@ Delete a volume (id or name), and its data unless it was created with --retain
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation (alias for --force) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -2643,7 +2643,7 @@ Show the login requirement and whether the proxy enforces it now
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments ingress set`
@@ -2656,7 +2656,7 @@ Require visitors to sign in to Temps, or stop requiring it
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--require-login` | Require sign-in only when ingress mode is enforce. Check login_enforced in JSON output or Enforced now in text output | - | No |
 | `--no-require-login` | Visitors do not need to sign in | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -2720,7 +2720,7 @@ Show or set whether the environment's deployments record their outbound connecti
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--on` | Record outbound connections | - | No |
 | `--off` | Stop recording | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -2735,7 +2735,7 @@ List the outbound connections a recording environment's deployments made, newest
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-p, --project <project>` | Project slug | - | No |
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--page <n>` | Page number (default 1) | - | No |
 | `--per-page <n>` | Records per page (default 20, max 100) | - | No |
 | `--outcome <outcome>` | Only allowed, refused or failed connections | - | No |
@@ -12516,6 +12516,776 @@ Send a test delivery to an instance default forwarding destination
 |------|-------------|---------|----------|
 | `--json` | Output in JSON format | - | No |
 
+## `vault`
+
+Access vaults, the services they hold and their sessions
+
+**Subcommands:**
+
+- `run` - Run a command (a coding agent) whose HTTPS requests reach your vault services through Temps, without it holding any key
+- `list-services` - List access services general
+- `create-service` - Create access service general
+- `delete-service` - Delete access service general
+- `get-service` - Get access service general
+- `update-service` - Update access service general
+- `sessions` - Sessions commands
+- `access-log` - List requests sandboxes made with vault credentials, newest first (instance admins; sandboxes on worker nodes are not logged yet)
+- `list` - List access vaults general
+- `create` - Create access vault general
+- `delete` - Delete access vault general
+- `get` - Get access vault general
+- `update` - Update access vault general
+- `list-bundles` - List access bundles general
+- `create-bundle` - Create access bundle general
+- `delete-bundle` - Delete access bundle general
+- `update-bundle` - Update access bundle general
+- `get-eligibility` - Get vault eligibility
+- `list-links` - List vault links
+- `create-link` - Create vault link
+- `delete-link` - Delete vault link
+- `project` - Project commands
+- `sandbox` - Sandbox access vaults
+- `capability` - General access capability
+- `service-catalog` - Service catalog
+- `agent-keys` - Agent keys commands
+- `agent-proxy` - Agent proxy commands
+
+### `vault run`
+
+Run a command (a coding agent) whose HTTPS requests reach your vault services through Temps, without it holding any key
+
+**Usage:** `vault run <command...> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--env <names...>` | Also set these variables to the placeholder value | - | No |
+| `-u, --url <url>` | Your Temps console URL (default: TEMPS_URL, TEMPS_API_URL or the active context) | - | No |
+| `--json` | Write status lines as JSON objects on stderr (the command keeps stdout) | - | No |
+
+### `vault list-services`
+
+List access services general
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Query parameter page_size | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault create-service`
+
+Create access service general
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--source-project-id <n>` | Query parameter source_project_id | - | No |
+| `--clear-credential` | Body field clear_credential | - | No |
+| `--no-clear-credential` | Set clear_credential to false | - | No |
+| `--credential-stdin` | A credential (read from stdin) | - | No |
+| `--credential-file <path>` | A credential (read from a file) | - | No |
+| `--enabled` | Allows requests to be saved; does not enable a network connection [required] | - | No |
+| `--no-enabled` | Set enabled to false | - | No |
+| `--expected-version <n>` | Required for updates; omit for creation | - | No |
+| `--max-ttl-seconds <n>` | Maximum lifetime of a request, between 60 and 86400 seconds [required] | - | No |
+| `--name <value>` | Body field name [required] | - | No |
+| `--policy <json>` | Exact destination and request scope (JSON) [required] | - | No |
+| `--vault-id <value>` | Add a newly created service to this vault in the same transaction | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault delete-service`
+
+Delete access service general
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `vault delete-service <service-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault get-service`
+
+Get access service general
+
+**Usage:** `vault get-service <service-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `vault update-service`
+
+Update access service general
+
+**Usage:** `vault update-service <service-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--clear-credential` | Body field clear_credential | - | No |
+| `--no-clear-credential` | Set clear_credential to false | - | No |
+| `--credential-stdin` | A credential (read from stdin) | - | No |
+| `--credential-file <path>` | A credential (read from a file) | - | No |
+| `--enabled` | Allows requests to be saved; does not enable a network connection [required] | - | No |
+| `--no-enabled` | Set enabled to false | - | No |
+| `--expected-version <n>` | Required for updates; omit for creation | - | No |
+| `--max-ttl-seconds <n>` | Maximum lifetime of a request, between 60 and 86400 seconds [required] | - | No |
+| `--name <value>` | Body field name [required] | - | No |
+| `--policy <json>` | Exact destination and request scope (JSON) [required] | - | No |
+| `--vault-id <value>` | Add a newly created service to this vault in the same transaction | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault sessions`
+
+Sessions commands
+
+**Subcommands:**
+
+- `list` - List access sessions general
+- `get` - Get access session general
+- `revoke` - Revoke access session general
+- `create` - Create access session general
+
+#### `vault sessions list`
+
+List access sessions general
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Query parameter page_size | - | No |
+| `--vault-id <value>` | Query parameter vault_id | - | No |
+| `--sandbox-id <value>` | Filter by the sandbox's public ID; ownership still applies | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `vault sessions get`
+
+Get access session general
+
+**Usage:** `vault sessions get <session-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+#### `vault sessions revoke`
+
+Revoke access session general
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `vault sessions revoke <session-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `vault sessions create`
+
+Create access session general
+
+**Usage:** `vault sessions create <vault-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--bundle-id <value>` | Body field bundle_id [required] | - | No |
+| `--bundle-version <n>` | Body field bundle_version [required] | - | No |
+| `--consumer <json>` | Body field consumer (JSON) [required] | - | No |
+| `--request-id <value>` | Stable for retries of this approval [required] | - | No |
+| `--services <json>` | Exact policies the operator reviewed, one per bundle service (maximum 16) (JSON) [required] | - | No |
+| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault access-log`
+
+List requests sandboxes made with vault credentials, newest first (instance admins; sandboxes on worker nodes are not logged yet)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--vault-id <value>` | Only this vault's requests | - | No |
+| `--sandbox-id <value>` | Only this sandbox's requests, by its public ID | - | No |
+| `--consumer-id <value>` | Only this consumer's requests, e.g. consumer_sandbox_42 | - | No |
+| `--outcome <value>` | success, denied or failure | - | No |
+| `--since <value>` | From this time, ISO 8601 (e.g. 2026-12-17T00:00:00Z) | - | No |
+| `--until <value>` | Before this time, ISO 8601 | - | No |
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Query parameter page_size | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault list`
+
+List access vaults general
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Query parameter page_size | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault create`
+
+Create access vault general
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--expected-version <n>` | Body field expected_version | - | No |
+| `--name <value>` | Body field name [required] | - | No |
+| `--service-ids <value>` | Existing services in this project (repeatable) [required] | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault delete`
+
+Delete access vault general
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `vault delete <vault-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault get`
+
+Get access vault general
+
+**Usage:** `vault get <vault-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--sandbox-id <value>` | Query parameter sandbox_id | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault update`
+
+Update access vault general
+
+**Usage:** `vault update <vault-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--expected-version <n>` | Body field expected_version | - | No |
+| `--name <value>` | Body field name [required] | - | No |
+| `--service-ids <value>` | Existing services in this project (repeatable) [required] | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault list-bundles`
+
+List access bundles general
+
+**Usage:** `vault list-bundles <vault-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Query parameter page_size | - | No |
+| `--sandbox-id <value>` | Query parameter sandbox_id | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault create-bundle`
+
+Create access bundle general
+
+**Usage:** `vault create-bundle <vault-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--expected-version <n>` | Body field expected_version | - | No |
+| `--name <value>` | Body field name [required] | - | No |
+| `--service-ids <value>` | A selection of this vault's services, not an authorization grant (repeatable) [required] | - | No |
+| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault delete-bundle`
+
+Delete access bundle general
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `vault delete-bundle <vault-id> <bundle-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault update-bundle`
+
+Update access bundle general
+
+**Usage:** `vault update-bundle <vault-id> <bundle-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--expected-version <n>` | Body field expected_version | - | No |
+| `--name <value>` | Body field name [required] | - | No |
+| `--service-ids <value>` | A selection of this vault's services, not an authorization grant (repeatable) [required] | - | No |
+| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault get-eligibility`
+
+Get vault eligibility
+
+**Usage:** `vault get-eligibility <vault-id> <sandbox-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `vault list-links`
+
+List vault links
+
+**Usage:** `vault list-links <vault-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Query parameter page_size | - | No |
+| `--project-ids <value>` | Query parameter project_ids | - | No |
+| `--sandbox-ids <value>` | Query parameter sandbox_ids | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault create-link`
+
+Create vault link
+
+**Usage:** `vault create-link <vault-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <n>` | Body field project_id | - | No |
+| `--sandbox-id <value>` | Body field sandbox_id | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault delete-link`
+
+Delete vault link
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `vault delete-link <vault-id> <link-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault project`
+
+Project commands
+
+**Subcommands:**
+
+- `sessions` - Sessions commands
+- `list` - List access vaults
+- `create` - Create access vault
+- `get` - Get access vault
+- `update` - Update access vault
+- `list-bundles` - List access bundles
+- `create-bundle` - Create access bundle
+- `update-bundle` - Update access bundle
+- `create-session` - Create access session
+- `project` - Project access vaults
+
+#### `vault project sessions`
+
+Sessions commands
+
+**Subcommands:**
+
+- `list` - List access sessions
+- `get` - Get access session
+- `revoke` - Revoke access session
+
+##### `vault project sessions list`
+
+List access sessions
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Query parameter page_size | - | No |
+| `--vault-id <value>` | Query parameter vault_id | - | No |
+| `--sandbox-id <value>` | Filter by the sandbox's public ID; ownership still applies | - | No |
+| `--json` | Output in JSON format | - | No |
+
+##### `vault project sessions get`
+
+Get access session
+
+**Usage:** `vault project sessions get <session-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+##### `vault project sessions revoke`
+
+Revoke access session
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `vault project sessions revoke <session-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `vault project list`
+
+List access vaults
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Query parameter page_size | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `vault project create`
+
+Create access vault
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--expected-version <n>` | Body field expected_version | - | No |
+| `--name <value>` | Body field name [required] | - | No |
+| `--service-ids <value>` | Existing services in this project (repeatable) [required] | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `vault project get`
+
+Get access vault
+
+**Usage:** `vault project get <vault-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `vault project update`
+
+Update access vault
+
+**Usage:** `vault project update <vault-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--expected-version <n>` | Body field expected_version | - | No |
+| `--name <value>` | Body field name [required] | - | No |
+| `--service-ids <value>` | Existing services in this project (repeatable) [required] | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `vault project list-bundles`
+
+List access bundles
+
+**Usage:** `vault project list-bundles <vault-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Query parameter page_size | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `vault project create-bundle`
+
+Create access bundle
+
+**Usage:** `vault project create-bundle <vault-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--expected-version <n>` | Body field expected_version | - | No |
+| `--name <value>` | Body field name [required] | - | No |
+| `--service-ids <value>` | A selection of this vault's services, not an authorization grant (repeatable) [required] | - | No |
+| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `vault project update-bundle`
+
+Update access bundle
+
+**Usage:** `vault project update-bundle <vault-id> <bundle-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--expected-version <n>` | Body field expected_version | - | No |
+| `--name <value>` | Body field name [required] | - | No |
+| `--service-ids <value>` | A selection of this vault's services, not an authorization grant (repeatable) [required] | - | No |
+| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `vault project create-session`
+
+Create access session
+
+**Usage:** `vault project create-session <vault-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--bundle-id <value>` | Body field bundle_id [required] | - | No |
+| `--bundle-version <n>` | Body field bundle_version [required] | - | No |
+| `--consumer <json>` | Body field consumer (JSON) [required] | - | No |
+| `--request-id <value>` | Stable for retries of this approval [required] | - | No |
+| `--services <json>` | Exact policies the operator reviewed, one per bundle service (maximum 16) (JSON) [required] | - | No |
+| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `vault project project`
+
+Project access vaults
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Query parameter page_size | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault sandbox`
+
+Sandbox access vaults
+
+**Usage:** `vault sandbox <sandbox-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Query parameter page_size | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault capability`
+
+General access capability
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `vault service-catalog`
+
+Service catalog
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Query parameter page_size | - | No |
+| `--search <value>` | Query parameter search | - | No |
+| `--id <value>` | Query parameter id | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault agent-keys`
+
+Agent keys commands
+
+**Subcommands:**
+
+- `list` - List the agent keys issued for a vault's bundles
+- `issue` - Issue an agent key (tkv_) for one bundle of a vault; the key is shown once
+- `revoke` - Revoke an agent key and end its sessions
+
+#### `vault agent-keys list`
+
+List the agent keys issued for a vault's bundles
+
+**Usage:** `vault agent-keys list <vault-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Query parameter page_size | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `vault agent-keys issue`
+
+Issue an agent key (tkv_) for one bundle of a vault; the key is shown once
+
+**Usage:** `vault agent-keys issue <vault-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--name <value>` | Body field name [required] | - | No |
+| `--bundle-id <value>` | Body field bundle_id [required] | - | No |
+| `--expires-at <value>` | When the key stops working (RFC 3339), at most 90 days ahead [required] | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `vault agent-keys revoke`
+
+Revoke an agent key and end its sessions
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `vault agent-keys revoke <vault-id> <key-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault agent-proxy`
+
+Agent proxy commands
+
+**Subcommands:**
+
+- `get` - Show the agent proxy listener temps vault run connects to
+- `set` - Turn the agent proxy listener on or off, or change its port or public host
+
+#### `vault agent-proxy get`
+
+Show the agent proxy listener temps vault run connects to
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+#### `vault agent-proxy set`
+
+Turn the agent proxy listener on or off, or change its port or public host
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--enabled` | Body field enabled | - | No |
+| `--no-enabled` | Set enabled to false | - | No |
+| `--port <n>` | Body field port | - | No |
+| `--public-host <value>` | Host name agents connect to (default: the external URL's host) | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
 ## `otel`
 
 Inspect the OTLP ingest pipeline itself — throughput, drops and failure reasons (server-wide, not project-scoped; see "temps metrics" to query ingested application metrics)
@@ -12897,6 +13667,7 @@ Query log records with optional filters
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--project-id <n>` | Project ID [required] | - | No |
+| `--environment-id <n>` | Filter by environment ID | - | No |
 | `--severity <value>` | Filter by severity (TRACE, DEBUG, INFO, WARN, ERROR, FATAL) | - | No |
 | `--service-name <value>` | Filter by service name | - | No |
 | `--search <value>` | Full-text search in log body (ILIKE) | - | No |
@@ -28021,649 +28792,6 @@ Reject a proposal
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--json` | Output in JSON format | - | No |
-
-## `vault`
-
-Access vaults, the services they hold and their sessions
-
-**Subcommands:**
-
-- `list-services` - List access services general
-- `create-service` - Create access service general
-- `delete-service` - Delete access service general
-- `get-service` - Get access service general
-- `update-service` - Update access service general
-- `sessions` - Sessions commands
-- `list` - List access vaults general
-- `create` - Create access vault general
-- `delete` - Delete access vault general
-- `get` - Get access vault general
-- `update` - Update access vault general
-- `list-bundles` - List access bundles general
-- `create-bundle` - Create access bundle general
-- `delete-bundle` - Delete access bundle general
-- `update-bundle` - Update access bundle general
-- `get-eligibility` - Get vault eligibility
-- `list-links` - List vault links
-- `create-link` - Create vault link
-- `delete-link` - Delete vault link
-- `project` - Project commands
-- `sandbox` - Sandbox access vaults
-- `capability` - General access capability
-- `service-catalog` - Service catalog
-
-### `vault list-services`
-
-List access services general
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--page <n>` | Query parameter page | - | No |
-| `--page-size <n>` | Query parameter page_size | - | No |
-| `--json` | Output in JSON format | - | No |
-
-### `vault create-service`
-
-Create access service general
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--source-project-id <n>` | Query parameter source_project_id | - | No |
-| `--clear-credential` | Body field clear_credential | - | No |
-| `--no-clear-credential` | Set clear_credential to false | - | No |
-| `--credential-stdin` | A credential (read from stdin) | - | No |
-| `--credential-file <path>` | A credential (read from a file) | - | No |
-| `--enabled` | Allows requests to be saved; does not enable a network connection [required] | - | No |
-| `--no-enabled` | Set enabled to false | - | No |
-| `--expected-version <n>` | Required for updates; omit for creation | - | No |
-| `--max-ttl-seconds <n>` | Maximum lifetime of a request, between 60 and 86400 seconds [required] | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--policy <json>` | Exact destination and request scope (JSON) [required] | - | No |
-| `--vault-id <value>` | Add a newly created service to this vault in the same transaction | - | No |
-| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
-| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
-| `--json` | Output in JSON format | - | No |
-
-### `vault delete-service`
-
-Delete access service general
-
-**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
-
-**Usage:** `vault delete-service <service-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `-y, --yes` | Do not ask for confirmation | - | No |
-| `--json` | Output in JSON format | - | No |
-
-### `vault get-service`
-
-Get access service general
-
-**Usage:** `vault get-service <service-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--json` | Output in JSON format | - | No |
-
-### `vault update-service`
-
-Update access service general
-
-**Usage:** `vault update-service <service-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--clear-credential` | Body field clear_credential | - | No |
-| `--no-clear-credential` | Set clear_credential to false | - | No |
-| `--credential-stdin` | A credential (read from stdin) | - | No |
-| `--credential-file <path>` | A credential (read from a file) | - | No |
-| `--enabled` | Allows requests to be saved; does not enable a network connection [required] | - | No |
-| `--no-enabled` | Set enabled to false | - | No |
-| `--expected-version <n>` | Required for updates; omit for creation | - | No |
-| `--max-ttl-seconds <n>` | Maximum lifetime of a request, between 60 and 86400 seconds [required] | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--policy <json>` | Exact destination and request scope (JSON) [required] | - | No |
-| `--vault-id <value>` | Add a newly created service to this vault in the same transaction | - | No |
-| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
-| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
-| `--json` | Output in JSON format | - | No |
-
-### `vault sessions`
-
-Sessions commands
-
-**Subcommands:**
-
-- `list` - List access sessions general
-- `get` - Get access session general
-- `revoke` - Revoke access session general
-- `create` - Create access session general
-
-#### `vault sessions list`
-
-List access sessions general
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--page <n>` | Query parameter page | - | No |
-| `--page-size <n>` | Query parameter page_size | - | No |
-| `--vault-id <value>` | Query parameter vault_id | - | No |
-| `--sandbox-id <value>` | Filter by the sandbox's public ID; ownership still applies | - | No |
-| `--json` | Output in JSON format | - | No |
-
-#### `vault sessions get`
-
-Get access session general
-
-**Usage:** `vault sessions get <session-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--json` | Output in JSON format | - | No |
-
-#### `vault sessions revoke`
-
-Revoke access session general
-
-**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
-
-**Usage:** `vault sessions revoke <session-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `-y, --yes` | Do not ask for confirmation | - | No |
-| `--json` | Output in JSON format | - | No |
-
-#### `vault sessions create`
-
-Create access session general
-
-**Usage:** `vault sessions create <vault-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--bundle-id <value>` | Body field bundle_id [required] | - | No |
-| `--bundle-version <n>` | Body field bundle_version [required] | - | No |
-| `--consumer <json>` | Body field consumer (JSON) [required] | - | No |
-| `--request-id <value>` | Stable for retries of this approval [required] | - | No |
-| `--services <json>` | Exact policies the operator reviewed, one per bundle service (maximum 16) (JSON) [required] | - | No |
-| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
-| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
-| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
-| `--json` | Output in JSON format | - | No |
-
-### `vault list`
-
-List access vaults general
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--page <n>` | Query parameter page | - | No |
-| `--page-size <n>` | Query parameter page_size | - | No |
-| `--json` | Output in JSON format | - | No |
-
-### `vault create`
-
-Create access vault general
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--expected-version <n>` | Body field expected_version | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--service-ids <value>` | Existing services in this project (repeatable) [required] | - | No |
-| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
-| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
-| `--json` | Output in JSON format | - | No |
-
-### `vault delete`
-
-Delete access vault general
-
-**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
-
-**Usage:** `vault delete <vault-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `-y, --yes` | Do not ask for confirmation | - | No |
-| `--json` | Output in JSON format | - | No |
-
-### `vault get`
-
-Get access vault general
-
-**Usage:** `vault get <vault-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--sandbox-id <value>` | Query parameter sandbox_id | - | No |
-| `--json` | Output in JSON format | - | No |
-
-### `vault update`
-
-Update access vault general
-
-**Usage:** `vault update <vault-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--expected-version <n>` | Body field expected_version | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--service-ids <value>` | Existing services in this project (repeatable) [required] | - | No |
-| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
-| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
-| `--json` | Output in JSON format | - | No |
-
-### `vault list-bundles`
-
-List access bundles general
-
-**Usage:** `vault list-bundles <vault-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--page <n>` | Query parameter page | - | No |
-| `--page-size <n>` | Query parameter page_size | - | No |
-| `--sandbox-id <value>` | Query parameter sandbox_id | - | No |
-| `--json` | Output in JSON format | - | No |
-
-### `vault create-bundle`
-
-Create access bundle general
-
-**Usage:** `vault create-bundle <vault-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--expected-version <n>` | Body field expected_version | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--service-ids <value>` | A selection of this vault's services, not an authorization grant (repeatable) [required] | - | No |
-| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
-| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
-| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
-| `--json` | Output in JSON format | - | No |
-
-### `vault delete-bundle`
-
-Delete access bundle general
-
-**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
-
-**Usage:** `vault delete-bundle <vault-id> <bundle-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `-y, --yes` | Do not ask for confirmation | - | No |
-| `--json` | Output in JSON format | - | No |
-
-### `vault update-bundle`
-
-Update access bundle general
-
-**Usage:** `vault update-bundle <vault-id> <bundle-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--expected-version <n>` | Body field expected_version | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--service-ids <value>` | A selection of this vault's services, not an authorization grant (repeatable) [required] | - | No |
-| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
-| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
-| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
-| `--json` | Output in JSON format | - | No |
-
-### `vault get-eligibility`
-
-Get vault eligibility
-
-**Usage:** `vault get-eligibility <vault-id> <sandbox-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--json` | Output in JSON format | - | No |
-
-### `vault list-links`
-
-List vault links
-
-**Usage:** `vault list-links <vault-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--page <n>` | Query parameter page | - | No |
-| `--page-size <n>` | Query parameter page_size | - | No |
-| `--project-ids <value>` | Query parameter project_ids | - | No |
-| `--sandbox-ids <value>` | Query parameter sandbox_ids | - | No |
-| `--json` | Output in JSON format | - | No |
-
-### `vault create-link`
-
-Create vault link
-
-**Usage:** `vault create-link <vault-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--project-id <n>` | Body field project_id | - | No |
-| `--sandbox-id <value>` | Body field sandbox_id | - | No |
-| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
-| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
-| `--json` | Output in JSON format | - | No |
-
-### `vault delete-link`
-
-Delete vault link
-
-**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
-
-**Usage:** `vault delete-link <vault-id> <link-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `-y, --yes` | Do not ask for confirmation | - | No |
-| `--json` | Output in JSON format | - | No |
-
-### `vault project`
-
-Project commands
-
-**Subcommands:**
-
-- `sessions` - Sessions commands
-- `list` - List access vaults
-- `create` - Create access vault
-- `get` - Get access vault
-- `update` - Update access vault
-- `list-bundles` - List access bundles
-- `create-bundle` - Create access bundle
-- `update-bundle` - Update access bundle
-- `create-session` - Create access session
-- `project` - Project access vaults
-
-#### `vault project sessions`
-
-Sessions commands
-
-**Subcommands:**
-
-- `list` - List access sessions
-- `get` - Get access session
-- `revoke` - Revoke access session
-
-##### `vault project sessions list`
-
-List access sessions
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--page <n>` | Query parameter page | - | No |
-| `--page-size <n>` | Query parameter page_size | - | No |
-| `--vault-id <value>` | Query parameter vault_id | - | No |
-| `--sandbox-id <value>` | Filter by the sandbox's public ID; ownership still applies | - | No |
-| `--json` | Output in JSON format | - | No |
-
-##### `vault project sessions get`
-
-Get access session
-
-**Usage:** `vault project sessions get <session-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--json` | Output in JSON format | - | No |
-
-##### `vault project sessions revoke`
-
-Revoke access session
-
-**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
-
-**Usage:** `vault project sessions revoke <session-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `-y, --yes` | Do not ask for confirmation | - | No |
-| `--json` | Output in JSON format | - | No |
-
-#### `vault project list`
-
-List access vaults
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--page <n>` | Query parameter page | - | No |
-| `--page-size <n>` | Query parameter page_size | - | No |
-| `--json` | Output in JSON format | - | No |
-
-#### `vault project create`
-
-Create access vault
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--expected-version <n>` | Body field expected_version | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--service-ids <value>` | Existing services in this project (repeatable) [required] | - | No |
-| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
-| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
-| `--json` | Output in JSON format | - | No |
-
-#### `vault project get`
-
-Get access vault
-
-**Usage:** `vault project get <vault-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--json` | Output in JSON format | - | No |
-
-#### `vault project update`
-
-Update access vault
-
-**Usage:** `vault project update <vault-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--expected-version <n>` | Body field expected_version | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--service-ids <value>` | Existing services in this project (repeatable) [required] | - | No |
-| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
-| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
-| `--json` | Output in JSON format | - | No |
-
-#### `vault project list-bundles`
-
-List access bundles
-
-**Usage:** `vault project list-bundles <vault-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--page <n>` | Query parameter page | - | No |
-| `--page-size <n>` | Query parameter page_size | - | No |
-| `--json` | Output in JSON format | - | No |
-
-#### `vault project create-bundle`
-
-Create access bundle
-
-**Usage:** `vault project create-bundle <vault-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--expected-version <n>` | Body field expected_version | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--service-ids <value>` | A selection of this vault's services, not an authorization grant (repeatable) [required] | - | No |
-| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
-| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
-| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
-| `--json` | Output in JSON format | - | No |
-
-#### `vault project update-bundle`
-
-Update access bundle
-
-**Usage:** `vault project update-bundle <vault-id> <bundle-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--expected-version <n>` | Body field expected_version | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--service-ids <value>` | A selection of this vault's services, not an authorization grant (repeatable) [required] | - | No |
-| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
-| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
-| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
-| `--json` | Output in JSON format | - | No |
-
-#### `vault project create-session`
-
-Create access session
-
-**Usage:** `vault project create-session <vault-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--bundle-id <value>` | Body field bundle_id [required] | - | No |
-| `--bundle-version <n>` | Body field bundle_version [required] | - | No |
-| `--consumer <json>` | Body field consumer (JSON) [required] | - | No |
-| `--request-id <value>` | Stable for retries of this approval [required] | - | No |
-| `--services <json>` | Exact policies the operator reviewed, one per bundle service (maximum 16) (JSON) [required] | - | No |
-| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
-| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
-| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
-| `--json` | Output in JSON format | - | No |
-
-#### `vault project project`
-
-Project access vaults
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--page <n>` | Query parameter page | - | No |
-| `--page-size <n>` | Query parameter page_size | - | No |
-| `--json` | Output in JSON format | - | No |
-
-### `vault sandbox`
-
-Sandbox access vaults
-
-**Usage:** `vault sandbox <sandbox-id> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--page <n>` | Query parameter page | - | No |
-| `--page-size <n>` | Query parameter page_size | - | No |
-| `--json` | Output in JSON format | - | No |
-
-### `vault capability`
-
-General access capability
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--json` | Output in JSON format | - | No |
-
-### `vault service-catalog`
-
-Service catalog
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--page <n>` | Query parameter page | - | No |
-| `--page-size <n>` | Query parameter page_size | - | No |
-| `--search <value>` | Query parameter search | - | No |
-| `--id <value>` | Query parameter id | - | No |
 | `--json` | Output in JSON format | - | No |
 
 

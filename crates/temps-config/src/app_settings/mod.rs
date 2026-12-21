@@ -192,6 +192,12 @@ pub struct AppSettings {
     /// stored value.
     pub blob: BlobSettings,
 
+    /// The agent proxy listener (ADR-132). Owned by
+    /// `PATCH /vault-agent/proxy-settings`; the generic settings update
+    /// preserves the stored value.
+    #[serde(default)]
+    pub vault_agent_proxy: VaultAgentProxySettings,
+
     /// Instance-wide defaults for the Docker healthcheck of managed service
     /// containers. Owned by `PUT /external-services/healthcheck-defaults`,
     /// which validates and audits them; the generic settings update
@@ -1785,7 +1791,7 @@ pub struct PreviewGatewaySettings {
     /// Docker image reference. Empty follows this Temps release's digest;
     /// a nonempty value is an explicit operator pin.
     #[schema(
-        example = "ghcr.io/gotempsh/temps-preview-gateway@sha256:02d5cdd382c3285d569032e84321d5ce8fc089372a3f08651119f6eda8cb1448"
+        example = "ghcr.io/gotempsh/temps-preview-gateway@sha256:b056d295c95489fd8d7fbaedec01aba51006f4161d80b0108b1d72ff58ce225a"
     )]
     pub image: String,
     /// Host port to publish the gateway on (always bound to 127.0.0.1).
@@ -1886,6 +1892,40 @@ pub struct BlobSettings {
     /// per-instance default. A custom value must start with `rustfs-`.
     #[schema(example = "rustfs-temps-blob-staging")]
     pub container_name: String,
+}
+
+/// The listener that lets an outside agent's `temps vault run` reach the
+/// credential proxy (ADR-132). Off until an administrator turns it on, since
+/// it is a public port.
+///
+/// A row-stored setting, not an environment variable: it changes at runtime
+/// through `PATCH /vault-agent/proxy-settings`, which audits it and restarts
+/// the listener; the generic settings update preserves the stored value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct VaultAgentProxySettings {
+    /// Whether the listener accepts connections.
+    #[schema(example = true)]
+    pub enabled: bool,
+    /// TCP port the listener binds on every interface.
+    #[schema(example = 7443)]
+    pub port: u16,
+    /// Host name agents connect to. Empty means the host of the external URL.
+    #[schema(example = "temps.example.com")]
+    pub public_host: String,
+}
+
+/// The listener's port when an administrator has not chosen one.
+pub const DEFAULT_VAULT_AGENT_PROXY_PORT: u16 = 7443;
+
+impl Default for VaultAgentProxySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_VAULT_AGENT_PROXY_PORT,
+            public_host: String::new(),
+        }
+    }
 }
 
 /// Instance-wide defaults for the Docker healthcheck every managed database
@@ -2624,6 +2664,7 @@ impl Default for AppSettings {
             kv: KvSettings::default(),
             blob: BlobSettings::default(),
             managed_service_healthchecks: ManagedServiceHealthcheckSettings::default(),
+            vault_agent_proxy: VaultAgentProxySettings::default(),
             // New installations opt in: stable environment URLs not covered by
             // a wildcard certificate are ordered over HTTP-01 without any setup
             // step. It still does nothing until a public zone can be derived and
@@ -2930,6 +2971,14 @@ impl AppSettings {
                     serde_json::from_value::<PreviewGatewaySettings>(section.clone()).ok()
                 })
                 .unwrap_or_default();
+            // An unrelated bad section must not reopen or move a public
+            // listener an administrator configured.
+            let vault_agent_proxy = value
+                .get("vault_agent_proxy")
+                .and_then(|section| {
+                    serde_json::from_value::<VaultAgentProxySettings>(section.clone()).ok()
+                })
+                .unwrap_or_default();
             Self {
                 anonymous_telemetry_enabled,
                 expose_platform_identity,
@@ -2938,6 +2987,7 @@ impl AppSettings {
                 shield,
                 managed_service_healthchecks,
                 preview_gateway,
+                vault_agent_proxy,
                 ..Self::default()
             }
         })

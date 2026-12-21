@@ -10,6 +10,7 @@ import {
   resolveDefaultEnvironment,
   resolveEnvironmentSelection,
   withReachability,
+  selectsEveryEnvironment,
 } from './project-environment-selection'
 
 const staging = { id: 1, slug: 'staging', is_preview: false }
@@ -342,5 +343,34 @@ describe('worker health in the environment bar', () => {
         detail: 'Probe timed out',
       })
     }
+  })
+})
+
+describe('selectsEveryEnvironment', () => {
+  const params = (query: string) => new URLSearchParams(query)
+  test('the URL asking for every environment is settled', () => {
+    expect(
+      selectsEveryEnvironment({ all: true, source: 'url' }, params('env=all'))
+    ).toBe(true)
+  })
+  test('a remembered "all" is settled when the URL names no environment', () => {
+    expect(
+      selectsEveryEnvironment({ all: true, source: 'remembered' }, params(''))
+    ).toBe(true)
+  })
+  test('a remembered "all" standing in for a URL environment is not', () => {
+    for (const query of ['env=staging', 'environment=5']) {
+      expect(
+        selectsEveryEnvironment(
+          { all: true, source: 'remembered' },
+          params(query)
+        )
+      ).toBe(false)
+    }
+  })
+  test('one environment is not every environment', () => {
+    expect(
+      selectsEveryEnvironment({ all: false, source: 'url' }, params('env=all'))
+    ).toBe(false)
   })
 })

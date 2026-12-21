@@ -158,6 +158,26 @@
         ],
         "type": "string"
       },
+      "AccessLogCoverage": {
+        "description": "What the access log records for a filter.",
+        "properties": {
+          "reason": {
+            "description": "Why the requests are not recorded, when they are not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recorded": {
+            "description": "`false` when the filter names a sandbox whose requests are not\nrecorded (it runs on a worker node).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "recorded"
+        ],
+        "type": "object"
+      },
       "AccessMethod": {
         "enum": [
           "GET",
@@ -2788,6 +2808,202 @@
         ],
         "type": "object"
       },
+      "AgentKeyList": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AgentKeyResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "type": "object"
+      },
+      "AgentKeyResponse": {
+        "description": "An agent key as listed on its vault. The secret is never included.",
+        "properties": {
+          "active": {
+            "description": "False once the key is revoked; it then cannot be used again.",
+            "type": "boolean"
+          },
+          "bundle_id": {
+            "type": "string"
+          },
+          "bundle_name": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "key_prefix": {
+            "description": "The first characters of the key, to tell keys apart.",
+            "example": "tkv_Ab3d",
+            "type": "string"
+          },
+          "last_used_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "live_sessions": {
+            "description": "Sessions this key holds that have not ended or expired.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "vault_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "key_prefix",
+          "vault_id",
+          "bundle_id",
+          "bundle_name",
+          "active",
+          "live_sessions",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "AgentPlaceholder": {
+        "properties": {
+          "name": {
+            "example": "ANTHROPIC_API_KEY",
+            "type": "string"
+          },
+          "value": {
+            "description": "Not a secret: the proxy replaces it with the real credential.",
+            "example": "temps-vault-placeholder",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "value"
+        ],
+        "type": "object"
+      },
+      "AgentProxyEndpoint": {
+        "description": "Where `temps vault run` relays the agent's connections.",
+        "properties": {
+          "certificate_pem": {
+            "description": "The listener's own certificate (PEM). Trust exactly this certificate.",
+            "type": "string"
+          },
+          "host": {
+            "example": "temps.example.com",
+            "type": "string"
+          },
+          "port": {
+            "example": 7443,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "server_name": {
+            "description": "The name the listener's certificate is issued for; connect with it as\nthe TLS server name.",
+            "example": "vault-agent-proxy.temps.invalid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host",
+          "port",
+          "server_name",
+          "certificate_pem"
+        ],
+        "type": "object"
+      },
+      "AgentProxyStatus": {
+        "description": "The agent proxy listener: its settings and whether it runs.",
+        "properties": {
+          "effective_host": {
+            "description": "The host agents are told to connect to, when one is known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "listening": {
+            "description": "Whether the listener is accepting connections now.",
+            "type": "boolean"
+          },
+          "port": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "public_host": {
+            "description": "The host name configured for agents; empty uses the external URL's.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why agents cannot connect yet, when they cannot.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "setup_path": {
+            "description": "Where an administrator fixes it.",
+            "example": "/settings/vault-agent-proxy",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "enabled",
+          "port",
+          "public_host",
+          "listening"
+        ],
+        "type": "object"
+      },
       "AgentRunLogResponse": {
         "properties": {
           "created_at": {
@@ -3312,6 +3528,95 @@
           "memory_limit_mb",
           "network_mode",
           "sandbox_backend"
+        ],
+        "type": "object"
+      },
+      "AgentSessionResponse": {
+        "description": "A started or renewed agent session. `token` is shown here once.",
+        "properties": {
+          "bundle_id": {
+            "type": "string"
+          },
+          "bundle_version": {
+            "description": "The bundle version this session is pinned to.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "ca_certificate_pem": {
+            "description": "The certificate authority the proxy signs intercepted connections\nwith (PEM). The agent must trust it, on top of the system roots.",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "placeholders": {
+            "items": {
+              "$ref": "#/components/schemas/AgentPlaceholder"
+            },
+            "type": "array"
+          },
+          "proxy": {
+            "$ref": "#/components/schemas/AgentProxyEndpoint"
+          },
+          "services": {
+            "items": {
+              "$ref": "#/components/schemas/AgentSessionService"
+            },
+            "type": "array"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "token": {
+            "description": "Sent as `Proxy-Authorization: Bearer <token>` on each connection to\nthe proxy listener. Never give it to the agent process.",
+            "type": "string"
+          },
+          "vault_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "token",
+          "expires_at",
+          "vault_id",
+          "bundle_id",
+          "bundle_version",
+          "proxy",
+          "ca_certificate_pem",
+          "placeholders",
+          "services"
+        ],
+        "type": "object"
+      },
+      "AgentSessionService": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "origin": {
+            "example": "https://api.anthropic.com",
+            "type": "string"
+          },
+          "provider": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AccessServiceProvider"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "origin"
         ],
         "type": "object"
       },
@@ -5725,6 +6030,229 @@
           }
         ]
       },
+      "AnthropicAccessError": {
+        "description": "A 401 or 403 from the Messages routes, which comes in either of two\nshapes. Temps refusing the credential or its permission answers with RFC\n7807 Problem Details (`application/problem+json`). The model policy\nrefusing a model the request names, or Anthropic refusing a caller's own\nkey, answers in Anthropic's error shape (`application/json`).",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/AnthropicErrorResponse"
+          },
+          {
+            "$ref": "#/components/schemas/ProblemDetails"
+          }
+        ]
+      },
+      "AnthropicCountTokensRequest": {
+        "allOf": [
+          {
+            "description": "`messages`, `system`, `tools`, `thinking` and the other fields of the\nMessages request being counted, forwarded unchanged.",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "model": {
+                "description": "Claude model whose tokenizer counts the request.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "model"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "Request body of `POST /ai/v1/messages/count_tokens`."
+      },
+      "AnthropicError": {
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "type": {
+            "description": "`invalid_request_error`, `authentication_error`, `permission_error`,\n`not_found_error`, `request_too_large`, `rate_limit_error`,\n`api_error`, `timeout_error` or `overloaded_error`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AnthropicErrorResponse": {
+        "description": "An error in Anthropic's shape, which Anthropic's SDKs read. Errors from\nAnthropic are forwarded as they came; the gateway's own (limits, routing,\nvalidation) use the same shape.",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/AnthropicError"
+          },
+          "type": {
+            "description": "Always `error`",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "error"
+        ],
+        "type": "object"
+      },
+      "AnthropicMessage": {
+        "allOf": [
+          {
+            "description": "`stop_sequence`, `stop_details`, `container` and every other field.",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "content": {
+                "description": "Text, `thinking`, `redacted_thinking`, `tool_use` and server tool\nresult blocks, exactly as Anthropic returned them.",
+                "items": {
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "role": {
+                "description": "Always `assistant`",
+                "type": "string"
+              },
+              "stop_reason": {
+                "description": "`end_turn`, `max_tokens`, `tool_use`, `pause_turn`, `refusal`, …",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "description": "Always `message`",
+                "type": "string"
+              },
+              "usage": {
+                "$ref": "#/components/schemas/AnthropicMessageUsage"
+              }
+            },
+            "required": [
+              "id",
+              "type",
+              "role",
+              "model",
+              "content",
+              "usage"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "A message as returned by Anthropic."
+      },
+      "AnthropicMessageUsage": {
+        "allOf": [
+          {
+            "description": "`server_tool_use`, `service_tier` and any other usage field.",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "cache_creation_input_tokens": {
+                "description": "Input tokens written to the prompt cache.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "cache_read_input_tokens": {
+                "description": "Input tokens read from the prompt cache.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "input_tokens": {
+                "description": "Input tokens neither read from nor written to the prompt cache.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "output_tokens": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        ],
+        "description": "Token usage of a message, as Anthropic reports it."
+      },
+      "AnthropicMessagesRequest": {
+        "allOf": [
+          {
+            "description": "`messages`, `system`, `tools`, `thinking`, `output_config`,\n`metadata` and every other Messages API field, forwarded unchanged.\nWith the gateway's shared key, `file_id`, `container` and `thread`\nare refused: they name objects in the provider account. Send your own\nkey in `X-Provider-Api-Key` to use them.",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "max_tokens": {
+                "description": "Most tokens to generate.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "model": {
+                "description": "Claude model to run, e.g. `claude-opus-5-5`. Must be served by an\nAnthropic provider key.",
+                "type": "string"
+              },
+              "stream": {
+                "description": "Stream the reply as Anthropic's server-sent events.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "model",
+              "max_tokens"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "Request body of `POST /ai/v1/messages`, Anthropic's Messages API."
+      },
+      "AnthropicStreamEvent": {
+        "allOf": [
+          {
+            "type": "object"
+          },
+          {
+            "properties": {
+              "type": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "One JSON payload of the Messages SSE stream (`message_start`,\n`content_block_delta`, `message_delta`, `ping`, `error`, …)."
+      },
+      "AnthropicTokenCount": {
+        "description": "Reply of `POST /ai/v1/messages/count_tokens`.",
+        "properties": {
+          "input_tokens": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "input_tokens"
+        ],
+        "type": "object"
+      },
       "ApiCallerEntry": {
         "description": "A single caller entry in the top-callers breakdown.",
         "properties": {
@@ -6757,6 +7285,15 @@
               "block": true
             },
             "description": "What a hostname under `preview_domain` that no application uses\nanswers: a 404, or the console for the hosts listed here."
+          },
+          "vault_agent_proxy": {
+            "$ref": "#/components/schemas/VaultAgentProxySettings",
+            "default": {
+              "enabled": false,
+              "port": 7443,
+              "public_host": ""
+            },
+            "description": "The agent proxy listener (ADR-132). Owned by\n`PATCH /vault-agent/proxy-settings`; the generic settings update\npreserves the stored value."
           }
         },
         "type": "object"
@@ -23822,17 +24359,16 @@
             ]
           },
           "response_time_ms": {
+            "description": "How long the `http` call took. `0` while `state` is `running`.",
             "format": "int32",
             "type": "integer"
           },
           "state": {
-            "description": "`running | succeeded | failed | skipped` for a `job` or `workflow`\nrun; absent for an `http` call, whose outcome is `status_code`.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "$ref": "#/components/schemas/CronRunState",
+            "description": "Whether the run is still going, and how it ended: read this before\n`status_code`, which an `http` call only has once it is answered."
           },
           "status_code": {
+            "description": "The `http` call's answer status. `0` while `state` is `running` and\nfor a skipped occurrence; set by the gateway for `job` and `workflow`\nruns (200 succeeded, 500 failed).",
             "format": "int32",
             "type": "integer"
           },
@@ -23863,7 +24399,8 @@
           "url",
           "status_code",
           "headers",
-          "response_time_ms"
+          "response_time_ms",
+          "state"
         ],
         "type": "object"
       },
@@ -24208,6 +24745,16 @@
           "consecutive_successes"
         ],
         "type": "object"
+      },
+      "CronRunState": {
+        "description": "Where a cron run is: still going, or how it ended.",
+        "enum": [
+          "running",
+          "succeeded",
+          "failed",
+          "skipped"
+        ],
+        "type": "string"
       },
       "CrossProjectSiblingRef": {
         "description": "A sibling project that shares the same `trace_id`, returned by the\nPhase 1 cross-project banner endpoint.",
@@ -26263,6 +26810,20 @@
         "required": [
           "static_bundle_id"
         ],
+        "type": "object"
+      },
+      "DeployFromUploadedSourceQuery": {
+        "description": "Query parameters for deploying an uploaded source archive",
+        "properties": {
+          "upload_request_id": {
+            "description": "Client-generated ID for this upload attempt (a UUID): 1 to 128 ASCII\nletters, digits, `-`, `_` or `.`. It is stored on the deployment,\nunique per project and environment. A retry with the same ID gets the\ndeployment the first attempt started instead of deploying again, and\n`GET …/deploy/source/{upload_request_id}` finds it after a lost\nresponse. Without it every call starts a new deployment.",
+            "example": "9b1f7a4e-6e3e-4d9b-8c34-5b6b6a6d7e21",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "DeploymentConfig": {
@@ -51873,6 +52434,33 @@
         ],
         "type": "string"
       },
+      "IssueAgentKeyRequest": {
+        "additionalProperties": false,
+        "description": "Issue an agent key for one bundle of a vault.",
+        "properties": {
+          "bundle_id": {
+            "description": "The bundle of this vault the key may start sessions for.",
+            "example": "bundle_0f9c2d5e7a8b4c1d9e0f1a2b3c4d5e6f",
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "When the key stops working: required, at most 90 days ahead.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "name": {
+            "description": "A name to recognise the key by, such as the machine or agent using it.",
+            "example": "Laptop coding agent",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "bundle_id",
+          "expires_at"
+        ],
+        "type": "object"
+      },
       "IssueLinkList": {
         "description": "The issues of a group.",
         "properties": {
@@ -51966,6 +52554,30 @@
           "url",
           "title",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "IssuedAgentKeyResponse": {
+        "description": "A newly issued agent key. `api_key` is shown here once and never again.",
+        "properties": {
+          "api_key": {
+            "description": "The key itself. Store it where the agent runs; Temps keeps only a hash.",
+            "example": "tkv_Ab3dEf5gHi7jKl9mNo1pQr3sTu5vWx7yZa9bCd1e",
+            "type": "string"
+          },
+          "command": {
+            "description": "The command that runs an agent with this key, once the key is in\n`TEMPS_API_KEY`. It does not contain the key.",
+            "example": "TEMPS_URL=https://temps.example.com bunx @temps-sdk/cli vault run -- claude",
+            "type": "string"
+          },
+          "key": {
+            "$ref": "#/components/schemas/AgentKeyResponse"
+          }
+        },
+        "required": [
+          "key",
+          "api_key",
+          "command"
         ],
         "type": "object"
       },
@@ -63228,7 +63840,7 @@
             "type": "string"
           },
           "reason": {
-            "description": "Why none were, when `configured` is false.",
+            "description": "Why none were, when `configured` is false; when `configured` is true,\nwhy the requests found are partial (a path key Temps Cloud could not\nbe asked about). Null for a complete result.",
             "type": [
               "string",
               "null"
@@ -64767,6 +65379,32 @@
           "enabled",
           "passwordHash"
         ],
+        "type": "object"
+      },
+      "PatchAgentProxySettings": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "port": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "public_host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "PatchSettingsRequest": {
@@ -67798,7 +68436,7 @@
           "image": {
             "default": "",
             "description": "Docker image reference. Empty follows this Temps release's digest;\na nonempty value is an explicit operator pin.",
-            "example": "ghcr.io/gotempsh/temps-preview-gateway@sha256:02d5cdd382c3285d569032e84321d5ce8fc089372a3f08651119f6eda8cb1448",
+            "example": "ghcr.io/gotempsh/temps-preview-gateway@sha256:b056d295c95489fd8d7fbaedec01aba51006f4161d80b0108b1d72ff58ce225a",
             "type": "string"
           },
           "shared_secret": {
@@ -73869,6 +74507,13 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "enabled": {
+            "description": "Whether these rate limits apply. `true` replaces the instance limits;\na limit left unset comes from the project for an environment, and then\nfrom the instance. `false` lifts the instance limits too; the instance\nblacklist still applies while instance rate limiting is on. When absent,\nthe older shared `security.enabled` decides if it is set: `true` applies\nthese limits and `false` leaves only the instance's. Otherwise an\nenvironment inherits from its project and a project from the instance.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "maxRequestsPerHour": {
             "description": "Override rate limit per hour",
@@ -80021,6 +80666,10 @@
               }
             ]
           },
+          "log_path": {
+            "description": "Record the request paths this rule allows in the access log. Off by\ndefault: every path segment is stored as `*`. On, only this rule's\nown literal prefix segments are kept; whatever a request adds past\nthem is still `*`. Turn it on only for prefixes that name no secret.",
+            "type": "boolean"
+          },
           "methods": {
             "items": {
               "$ref": "#/components/schemas/AccessMethod"
@@ -82876,7 +83525,7 @@
             ]
           },
           "enabled": {
-            "description": "Enable/disable security features at this level\nIf None, inherits from parent level",
+            "description": "Older switch shared by security headers and rate limiting, kept for\nconfigurations saved before each had its own. It is only read for a\nfeature whose own `enabled` is not set. Its `false` then adds no\nsecurity headers at all: not a preset's, not headers set here, and not\nthe instance's that a missing `headers` would otherwise inherit. For\nrate limiting it withholds the limits stored here but not the\ninstance's. Its `true` switches on a `rateLimiting` object stored here.\nPrefer `headers.enabled` and `rateLimiting.enabled`.",
             "type": [
               "boolean",
               "null"
@@ -82933,35 +83582,42 @@
         "description": "Security headers configuration (subset of global SecurityHeadersSettings)",
         "properties": {
           "contentSecurityPolicy": {
-            "description": "Custom CSP (only used if preset is \"custom\")",
+            "description": "Content-Security-Policy. Setting it, or any other header here,\nreplaces the preset's headers rather than overriding this one.",
             "type": [
               "string",
               "null"
             ]
           },
+          "enabled": {
+            "description": "Whether a project's security headers are added. `true` with no preset\nand no header of its own uses the instance's headers; `false` adds\nnone, even when the instance does, and so does the preset \"disabled\".\nWhen absent, the older shared `security.enabled: false` adds none, an\nempty `headers` object adds none whatever that switch says, a `headers`\nobject with a preset or a header of its own adds those (none for a\n\"custom\" or unknown preset with no header set), and no `headers` at\nall inherits from the instance. An environment's headers\nare stored but not applied: the proxy uses the project's.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "preset": {
-            "description": "Use a preset: \"strict\", \"moderate\", \"permissive\", \"disabled\", \"custom\"",
+            "description": "Use a preset: \"strict\", \"moderate\", \"permissive\", \"disabled\", \"custom\".\nIts headers are sent only while none of the four headers below is\nset: setting any of them replaces the whole preset, so only the\nheaders set here are sent. \"disabled\" sends none, even then.\n\"custom\", or a name not listed here, has no headers of its own: with\nnone of the four set it sends none, not the instance's.",
             "type": [
               "string",
               "null"
             ]
           },
           "referrerPolicy": {
-            "description": "Referrer-Policy override",
+            "description": "Referrer-Policy. Setting it, or any other header here, replaces the\npreset's headers rather than overriding this one.",
             "type": [
               "string",
               "null"
             ]
           },
           "strictTransportSecurity": {
-            "description": "HSTS override",
+            "description": "Strict-Transport-Security (HSTS). Setting it, or any other header\nhere, replaces the preset's headers rather than overriding this one.",
             "type": [
               "string",
               "null"
             ]
           },
           "xFrameOptions": {
-            "description": "X-Frame-Options override",
+            "description": "X-Frame-Options. Setting it, or any other header here, replaces the\npreset's headers rather than overriding this one.",
             "type": [
               "string",
               "null"
@@ -89910,6 +90566,20 @@
           "active",
           "retained_bytes"
         ],
+        "type": "object"
+      },
+      "StartAgentSessionRequest": {
+        "additionalProperties": false,
+        "description": "Start a session for the calling agent key's bundle.",
+        "properties": {
+          "env": {
+            "description": "Environment variable names the agent reads its credentials from, such\nas `ANTHROPIC_API_KEY`. Each gets a placeholder value: the proxy\nreplaces whatever the agent sends with the real credential. Names for\nthe bundle's known providers are added without asking.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
         "type": "object"
       },
       "StartAnalysisRequest": {
@@ -97719,7 +98389,7 @@
           },
           "update_path": {
             "$ref": "#/components/schemas/SelfUpdatePath",
-            "description": "How the new binary is put into service: `socket_handoff` (the public\nports never close), `restart` (they close for the restart) or\n`install` (nothing changes until the operator restarts). ADR-130."
+            "description": "How the new binary is put into service: `socket_handoff` (the public\nports never close), `restart` (they close for the restart) or\n`install` (nothing changes until the operator restarts). ADR-132."
           },
           "update_path_reason": {
             "description": "Operator-facing explanation of `update_path`, naming the specific\nthing that decided it.",
@@ -102811,6 +103481,219 @@
           "variant",
           "weight"
         ],
+        "type": "object"
+      },
+      "VaultAccessEventList": {
+        "properties": {
+          "coverage": {
+            "$ref": "#/components/schemas/AccessLogCoverage",
+            "description": "Whether the log records what this filter asks about, so an empty\nlist can be told apart from requests that are not recorded."
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/VaultAccessEventResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "page",
+          "page_size",
+          "total",
+          "coverage"
+        ],
+        "type": "object"
+      },
+      "VaultAccessEventResponse": {
+        "description": "One request a sandbox made through the credential proxy. Never carries\nheaders, bodies, query strings or credentials.",
+        "properties": {
+          "action": {
+            "description": "e.g. `proxy.inject`, `proxy.response`, `proxy.deny`, or\n`access_log.dropped` where events could not be recorded.",
+            "type": "string"
+          },
+          "api_key_issuer_name": {
+            "description": "For an agent key's events: who issued the key.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "api_key_name": {
+            "description": "For an agent key's events: the key's name, kept after it is deleted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "consumer_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detail": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Why a request was refused or failed, its request and credential IDs,\nand rate-limit figures.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "duration_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "grant_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "host": {
+            "description": "`host:port` of the upstream.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "method": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "description": "`success`, `denied` or `failure`.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The request path, without its query string.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sandbox_id": {
+            "description": "The sandbox's public ID, when it still exists.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sandbox_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_id": {
+            "description": "The Temps access session the request was granted by.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "The upstream's HTTP status, on `proxy.response`.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "vault_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vault_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "event_id",
+          "at",
+          "action",
+          "outcome",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "VaultAgentProxySettings": {
+        "description": "The listener that lets an outside agent's `temps vault run` reach the\ncredential proxy (ADR-132). Off until an administrator turns it on, since\nit is a public port.\n\nA row-stored setting, not an environment variable: it changes at runtime\nthrough `PATCH /vault-agent/proxy-settings`, which audits it and restarts\nthe listener; the generic settings update preserves the stored value.",
+        "properties": {
+          "enabled": {
+            "default": false,
+            "description": "Whether the listener accepts connections.",
+            "example": true,
+            "type": "boolean"
+          },
+          "port": {
+            "default": 7443,
+            "description": "TCP port the listener binds on every interface.",
+            "example": 7443,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "public_host": {
+            "default": "",
+            "description": "Host name agents connect to. Empty means the host of the external URL.",
+            "example": "temps.example.com",
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "VaultLinkList": {
@@ -109662,6 +110545,195 @@
         ],
         "tags": [
           "Vault"
+        ]
+      }
+    },
+    "/access-vaults/{vault_id}/agent-keys": {
+      "get": {
+        "operationId": "list_agent_keys",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "vault_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Page number, from 1.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Keys per page: 20 by default, at most 100.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentKeyList"
+                }
+              }
+            },
+            "description": "The vault's agent keys, newest first"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an administrator"
+          },
+          "404": {
+            "description": "Vault not found"
+          },
+          "500": {
+            "description": "Storage failure"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Vault agent access"
+        ]
+      },
+      "post": {
+        "operationId": "issue_agent_key",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "vault_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueAgentKeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedAgentKeyResponse"
+                }
+              }
+            },
+            "description": "Issued; the key is shown once"
+          },
+          "400": {
+            "description": "Invalid name or expiry (required, at most 90 days)"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an administrator"
+          },
+          "404": {
+            "description": "Vault or bundle not found"
+          },
+          "409": {
+            "description": "A key with this name exists"
+          },
+          "428": {
+            "description": "Recent MFA verification is required first"
+          },
+          "500": {
+            "description": "Storage failure"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Vault agent access"
+        ]
+      }
+    },
+    "/access-vaults/{vault_id}/agent-keys/{key_id}": {
+      "delete": {
+        "operationId": "revoke_agent_key",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "vault_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "key_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentKeyResponse"
+                }
+              }
+            },
+            "description": "Revoked, with its link and sessions"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an administrator"
+          },
+          "404": {
+            "description": "No such key on this vault"
+          },
+          "500": {
+            "description": "Storage failure"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Vault agent access"
         ]
       }
     },
@@ -120363,6 +121435,16 @@
               }
             },
             "description": "Internal error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAiErrorResponse"
+                }
+              }
+            },
+            "description": "On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After"
           }
         },
         "security": [
@@ -120429,6 +121511,16 @@
               }
             },
             "description": "Model not found"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAiErrorResponse"
+                }
+              }
+            },
+            "description": "On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After"
           }
         },
         "security": [
@@ -120706,6 +121798,345 @@
         "x-maturity": "beta"
       }
     },
+    "/ai/v1/messages": {
+      "post": {
+        "operationId": "create_message",
+        "parameters": [
+          {
+            "description": "Anthropic API version, forwarded. Defaults to 2023-06-01.",
+            "in": "header",
+            "name": "anthropic-version",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Comma-separated Anthropic betas, forwarded.",
+            "in": "header",
+            "name": "anthropic-beta",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "A Temps API key or deployment token, as Anthropic's SDKs send their key. `Authorization: Bearer` works too.",
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnthropicMessagesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicMessage"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicStreamEvent"
+                }
+              }
+            },
+            "description": "A message when stream is false; Anthropic's server-sent events when stream is true"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request, or the model is not served by Anthropic"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicAccessError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicAccessError"
+                }
+              }
+            },
+            "description": "No valid Temps credential, answered as RFC 7807 Problem Details before the request is read; or Anthropic refused a caller's own key, forwarded in Anthropic's error shape"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicAccessError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicAccessError"
+                }
+              }
+            },
+            "description": "Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the model policy does not allow a model the request names, or Anthropic refused a caller's own key, in Anthropic's error shape"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Model or provider not configured"
+          },
+          "413": {
+            "description": "Request body larger than 32 MiB"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Project rate limit or budget reached, or Anthropic rate limited the request"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Anthropic refused the shared key's credentials, or could not be reached"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "On the shared key, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After"
+          },
+          "529": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Anthropic is overloaded"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "AI Gateway"
+        ],
+        "x-maturity": "beta"
+      }
+    },
+    "/ai/v1/messages/count_tokens": {
+      "post": {
+        "operationId": "count_tokens",
+        "parameters": [
+          {
+            "description": "Anthropic API version, forwarded. Defaults to 2023-06-01.",
+            "in": "header",
+            "name": "anthropic-version",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Comma-separated Anthropic betas, forwarded.",
+            "in": "header",
+            "name": "anthropic-beta",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "A Temps API key or deployment token, as Anthropic's SDKs send their key. `Authorization: Bearer` works too.",
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnthropicCountTokensRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicTokenCount"
+                }
+              }
+            },
+            "description": "Input tokens the request would use"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request, or the model is not served by Anthropic"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicAccessError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicAccessError"
+                }
+              }
+            },
+            "description": "No valid Temps credential, answered as RFC 7807 Problem Details before the request is read; or Anthropic refused a caller's own key, forwarded in Anthropic's error shape"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicAccessError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicAccessError"
+                }
+              }
+            },
+            "description": "Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the model policy does not allow a model the request names, or Anthropic refused a caller's own key, in Anthropic's error shape"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Model or provider not configured"
+          },
+          "413": {
+            "description": "Request body larger than 32 MiB"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Project rate limit reached (a spent budget does not refuse a count)"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Anthropic refused the shared key's credentials, or could not be reached"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "AI Gateway"
+        ],
+        "x-maturity": "beta"
+      }
+    },
     "/ai/v1/models": {
       "get": {
         "operationId": "list_models",
@@ -120820,6 +122251,16 @@
               }
             },
             "description": "Internal error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAiErrorResponse"
+                }
+              }
+            },
+            "description": "On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After"
           }
         },
         "security": [
@@ -160720,6 +162161,16 @@
             }
           },
           {
+            "description": "Only this environment's logs: by the log's deployment, or for a log with no deployment (an External project) by its deployment.environment resource attribute matching the environment's name or slug, ignoring case; also the outbound connections the platform records for the environment",
+            "in": "query",
+            "name": "environment_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
             "description": "Filter by severity (TRACE, DEBUG, INFO, WARN, ERROR, FATAL)",
             "in": "query",
             "name": "severity",
@@ -163095,6 +164546,16 @@
             },
             "description": "Missing or invalid API key"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The path's environment or deployment is outside the token's scope, or not where the path says"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -163208,6 +164669,16 @@
             },
             "description": "Missing or invalid API key"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The path's environment or deployment is outside the token's scope, or not where the path says"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -163320,6 +164791,16 @@
               }
             },
             "description": "Missing or invalid API key"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The path's environment or deployment is outside the token's scope, or not where the path says"
           },
           "413": {
             "content": {
@@ -184722,7 +186203,7 @@
             "description": "Project or environment not found"
           },
           "409": {
-            "description": "Deployment method unavailable in stateless mode"
+            "description": "Deployment method unavailable in stateless mode, or the upload_request_id belongs to a source upload"
           },
           "413": {
             "description": "Image tarball too large"
@@ -184817,6 +186298,18 @@
         "operationId": "deploy_from_uploaded_source",
         "parameters": [
           {
+            "description": "Client-generated ID for this upload attempt (a UUID): 1 to 128 ASCII\nletters, digits, `-`, `_` or `.`. It is stored on the deployment,\nunique per project and environment. A retry with the same ID gets the\ndeployment the first attempt started instead of deploying again, and\n`GET …/deploy/source/{upload_request_id}` finds it after a lost\nresponse. Without it every call starts a new deployment.",
+            "in": "query",
+            "name": "upload_request_id",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
             "in": "path",
             "name": "project_id",
             "required": true,
@@ -184854,16 +186347,16 @@
                 }
               }
             },
-            "description": "Source deployment started"
+            "description": "Source deployment started, or the deployment an earlier request with the same upload_request_id started"
           },
           "400": {
-            "description": "Invalid source archive"
+            "description": "Invalid source archive or upload_request_id"
           },
           "404": {
             "description": "Project or environment not found"
           },
           "409": {
-            "description": "Deployment method unavailable in stateless mode"
+            "description": "Deployment method unavailable in stateless mode, or the upload_request_id belongs to another kind of upload"
           }
         },
         "security": [
@@ -184872,6 +186365,79 @@
           }
         ],
         "summary": "Upload source code and immediately start a preset-based deployment.",
+        "tags": [
+          "Deployments"
+        ]
+      }
+    },
+    "/projects/{project_id}/environments/{environment_id}/deploy/source/{upload_request_id}": {
+      "get": {
+        "description": "A client that lost the response to `POST …/deploy/source` (a timeout, a\ndropped connection, a proxy error) can ask with the same\n`upload_request_id` it sent whether that upload started a deployment,\nwithout uploading again. Returns 404 until a source upload with this ID\nhas created one; an ID used by another kind of upload is also a 404 here.",
+        "operationId": "get_source_deployment_by_upload_request_id",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The upload_request_id sent with the original source upload",
+            "in": "path",
+            "name": "upload_request_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoteDeploymentResponse"
+                }
+              }
+            },
+            "description": "Deployment started by this source upload"
+          },
+          "400": {
+            "description": "Invalid upload_request_id"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "No source deployment for this upload request"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Look up the deployment a source upload started, by its `upload_request_id`",
         "tags": [
           "Deployments"
         ]
@@ -220569,6 +222135,9 @@
           "404": {
             "description": "User not found"
           },
+          "409": {
+            "description": "The user's original email now belongs to another account, or cannot be recovered"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -221033,7 +222602,7 @@
                 }
               }
             },
-            "description": "The project stores no clone URL and its git connection could not look up the project's repository"
+            "description": "The project's git connection could not look up the project's repository"
           }
         },
         "security": [
@@ -224083,6 +225652,366 @@
         "x-maturity": "experimental"
       }
     },
+    "/vault-access-events": {
+      "get": {
+        "description": "Every request a sandbox on this control plane made through the credential proxy, newest first: what it asked for, whether it was brokered or refused, and what the upstream answered. Headers, bodies, query strings and credentials are never recorded. Requests from sandboxes on worker nodes are not logged yet. Kept for 30 days.",
+        "operationId": "list_vault_access_events",
+        "parameters": [
+          {
+            "description": "Only events that used this vault's credentials.",
+            "in": "query",
+            "name": "vault_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only events from this sandbox (its public ID, as in `/sandboxes/{id}`).",
+            "in": "query",
+            "name": "sandbox_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only events from this consumer (`consumer_sandbox_<id>`).",
+            "in": "query",
+            "name": "consumer_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`success`, `denied` or `failure`.",
+            "in": "query",
+            "name": "outcome",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Events at or after this time (ISO 8601).",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Events before this time (ISO 8601).",
+            "in": "query",
+            "name": "until",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Page number, from 1.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Events per page: 20 by default, at most 100.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VaultAccessEventList"
+                }
+              }
+            },
+            "description": "Access events, newest first"
+          },
+          "400": {
+            "description": "Invalid filter"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Requires an instance administrator"
+          },
+          "500": {
+            "description": "Storage failure"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List requests sandboxes made with vault credentials",
+        "tags": [
+          "Vault"
+        ]
+      }
+    },
+    "/vault-agent/proxy": {
+      "get": {
+        "operationId": "get_agent_proxy",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProxyStatus"
+                }
+              }
+            },
+            "description": "Whether agents can connect, and why not"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an administrator"
+          },
+          "500": {
+            "description": "Storage failure"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Vault agent access"
+        ]
+      },
+      "patch": {
+        "operationId": "update_agent_proxy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchAgentProxySettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProxyStatus"
+                }
+              }
+            },
+            "description": "Saved and applied to the listener"
+          },
+          "400": {
+            "description": "Invalid port or host"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an administrator"
+          },
+          "500": {
+            "description": "Storage failure"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Vault agent access"
+        ]
+      }
+    },
+    "/vault-agent/sessions": {
+      "post": {
+        "operationId": "start_agent_session",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartAgentSessionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentSessionResponse"
+                }
+              }
+            },
+            "description": "Started; the session token is shown once"
+          },
+          "400": {
+            "description": "Invalid variable names, or the key expires within a minute"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an agent key, or the key or its link is revoked"
+          },
+          "404": {
+            "description": "The key's bundle is retired"
+          },
+          "409": {
+            "description": "The bundle holds a service agents cannot use, or the key holds too many sessions"
+          },
+          "500": {
+            "description": "Storage failure"
+          },
+          "503": {
+            "description": "The agent proxy is off, not listening or full, or did not serve the new session, which was then ended: start again"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Vault agent access"
+        ]
+      }
+    },
+    "/vault-agent/sessions/{session_id}": {
+      "delete": {
+        "operationId": "end_agent_session",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Ended; its connections are closed"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an agent key"
+          },
+          "404": {
+            "description": "No such session of this key"
+          },
+          "500": {
+            "description": "Storage failure"
+          },
+          "503": {
+            "description": "Ended, but the agent proxy has not confirmed its connections are closed: end it again"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Vault agent access"
+        ]
+      }
+    },
+    "/vault-agent/sessions/{session_id}/renew": {
+      "post": {
+        "operationId": "renew_agent_session",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartAgentSessionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentSessionResponse"
+                }
+              }
+            },
+            "description": "The replacing session; the old one serves its open connections until it expires"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an agent key, or the key or its link is revoked"
+          },
+          "404": {
+            "description": "No such session of this key"
+          },
+          "409": {
+            "description": "The session has ended"
+          },
+          "500": {
+            "description": "Storage failure"
+          },
+          "503": {
+            "description": "The agent proxy is off, not listening or full, or did not serve the new session, which was then ended: start again"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Vault agent access"
+        ]
+      }
+    },
     "/visitors/{visitor_id}/session-replays": {
       "get": {
         "operationId": "get_visitor_sessions",
@@ -226281,6 +228210,10 @@
     {
       "description": "Saved service policies and time-limited access requests; runtime integration is not installed",
       "name": "Sandbox service access"
+    },
+    {
+      "description": "Agent keys scoped to one vault bundle, the sessions they start, and the proxy listener `temps vault run` connects to (ADR-132)",
+      "name": "Vault agent access"
     },
     {
       "description": "Log search, context, live tail, and retention management",
