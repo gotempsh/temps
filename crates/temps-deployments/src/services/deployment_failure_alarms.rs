@@ -38,7 +38,11 @@
 
 use std::sync::Arc;
 
-use sea_orm::{ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter};
+use sea_orm::sea_query::{Expr, SimpleExpr};
+use sea_orm::{
+    ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect,
+};
 use temps_core::retry::RetryConfig;
 use temps_core::{DeploymentFailedJob, DeploymentSucceededJob, Job, JobQueue, QueueError};
 use temps_entities::{alarms, deployments, projects};
@@ -60,6 +64,10 @@ use super::failure_classifier::{
 /// must not lose a notification, and a database that stays down must not
 /// hold up the events behind it for long.
 const MAX_ATTEMPTS: u32 = 4;
+
+/// Open alarms a success reads and closes at a time: an environment that
+/// kept failing can have any number of them.
+pub(crate) const RESOLVE_BATCH: u64 = 100;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DeploymentFailureAlarmError {
@@ -282,14 +290,38 @@ fn stored_silently(alarm: &alarms::Model) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether `alarm` is one [`failed_deployment_alarm`] raised: it names the
-/// kind of failure, which a failover recovery's alarm does not.
-pub(crate) fn raised_by_failure_alarms(alarm: &alarms::Model) -> bool {
-    alarm
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("failure_kind"))
-        .is_some()
+/// SQL for an alarm [`failed_deployment_alarm`] raised: it names the kind of
+/// failure, which a failover recovery's alarm does not.
+pub(crate) fn raised_by_failure_alarms() -> SimpleExpr {
+    Expr::cust("metadata->>'failure_kind' IS NOT NULL")
+}
+
+/// SQL for an alarm [`failed_deployment_alarm`] did not raise.
+pub(crate) fn not_raised_by_failure_alarms() -> SimpleExpr {
+    Expr::cust("metadata->>'failure_kind' IS NULL")
+}
+
+/// The next [`RESOLVE_BATCH`] open failed-deployment alarms of the
+/// environment `event` names that match `owned`, in ID order after
+/// `after_id`. Continuing after the last alarm read, whether or not it was
+/// closed, ends the walk and skips none.
+pub(crate) async fn next_open_alarms(
+    db: &DatabaseConnection,
+    event: &DeploymentSucceededJob,
+    owned: Condition,
+    after_id: i32,
+) -> Result<Vec<alarms::Model>, DbErr> {
+    alarms::Entity::find()
+        .filter(alarms::Column::ProjectId.eq(event.project_id))
+        .filter(alarms::Column::EnvironmentId.eq(event.environment_id))
+        .filter(alarms::Column::AlarmType.eq(AlarmType::DeploymentFailed.as_str()))
+        .filter(alarms::Column::Status.is_in(["firing", "acknowledged"]))
+        .filter(owned)
+        .filter(alarms::Column::Id.gt(after_id))
+        .order_by_asc(alarms::Column::Id)
+        .limit(RESOLVE_BATCH)
+        .all(db)
+        .await
 }
 
 /// Raises an alarm for every failed deployment the notification preferences
@@ -533,45 +565,47 @@ impl DeploymentFailureAlarms {
             deployment_id: event.deployment_id,
             source,
         };
-        let open: Vec<alarms::Model> = alarms::Entity::find()
-            .filter(alarms::Column::ProjectId.eq(event.project_id))
-            .filter(alarms::Column::EnvironmentId.eq(event.environment_id))
-            .filter(alarms::Column::AlarmType.eq(AlarmType::DeploymentFailed.as_str()))
-            .filter(alarms::Column::Status.is_in(["firing", "acknowledged"]))
-            .filter(alarms::Column::DeploymentId.lte(event.deployment_id))
-            .all(self.db.as_ref())
-            .await
-            .map_err(|source| resolve_error(AlarmError::from(source)))?
-            .into_iter()
-            .filter(raised_by_failure_alarms)
-            .collect();
-        if open.is_empty() {
-            return Ok(0);
-        }
-        // An alarm nobody was told about closes without a recovery
-        // notification either.
-        let (silent, notified): (Vec<_>, Vec<_>) = open.into_iter().partition(stored_silently);
-        let mut closed = self
-            .alarm_service
-            .resolve_open_alarms(notified, AlarmType::DeploymentFailed)
-            .await
-            .map_err(resolve_error)?;
-        closed.extend(
-            self.alarm_service
+        let mut closed = 0;
+        let mut after_id = 0;
+        loop {
+            let owned = Condition::all()
+                .add(raised_by_failure_alarms())
+                .add(alarms::Column::DeploymentId.lte(event.deployment_id));
+            let open = next_open_alarms(self.db.as_ref(), event, owned, after_id)
+                .await
+                .map_err(|source| resolve_error(AlarmError::from(source)))?;
+            let Some(last) = open.last() else { break };
+            after_id = last.id;
+            let last_batch = (open.len() as u64) < RESOLVE_BATCH;
+            // An alarm nobody was told about closes without a recovery
+            // notification either.
+            let (silent, notified): (Vec<_>, Vec<_>) = open.into_iter().partition(stored_silently);
+            closed += self
+                .alarm_service
+                .resolve_open_alarms(notified, AlarmType::DeploymentFailed)
+                .await
+                .map_err(resolve_error)?
+                .len();
+            closed += self
+                .alarm_service
                 .resolve_open_alarms_silent(silent, AlarmType::DeploymentFailed)
                 .await
-                .map_err(resolve_error)?,
-        );
-        if !closed.is_empty() {
+                .map_err(resolve_error)?
+                .len();
+            if last_batch {
+                break;
+            }
+        }
+        if closed > 0 {
             info!(
                 project_id = event.project_id,
                 environment_id = event.environment_id,
                 deployment_id = event.deployment_id,
-                closed = closed.len(),
+                closed,
                 "Environment deployed successfully; closed its failed-deployment alarms"
             );
         }
-        Ok(closed.len())
+        Ok(closed)
     }
 }
 
@@ -579,6 +613,7 @@ impl DeploymentFailureAlarms {
 mod tests {
     use super::*;
     use sea_orm::{DatabaseBackend, MockDatabase};
+    use std::collections::BTreeMap;
     use std::sync::Mutex;
     use temps_core::notifications::{
         EmailMessage, NotificationData, NotificationError, NotificationService,
@@ -1482,6 +1517,158 @@ mod tests {
             FailureKind::of_failure(Some(IMAGE_PULL_FAILURE), pull.as_ref()),
             FailureKind::Deployment
         );
+    }
+
+    /// An environment that failed many times in a row: its alarms are read
+    /// and closed a batch at a time, each batch after the last alarm of the
+    /// one before.
+    #[tokio::test]
+    async fn a_success_closes_many_alarms_in_batches() {
+        let silent = |id| {
+            let mut alarm = inserted_alarm(id);
+            alarm.metadata = Some(serde_json::json!({
+                "failure_kind": "deployment",
+                (SILENT_KEY): true,
+            }));
+            alarm
+        };
+        let closed_row = |id: i32| BTreeMap::from([("id", sea_orm::Value::from(id))]);
+        let batch = i32::try_from(RESOLVE_BATCH).expect("a small batch");
+        let first: Vec<i32> = (1001..=1000 + batch).collect();
+        let last = 1001 + batch;
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([first.iter().copied().map(silent).collect::<Vec<_>>()])
+                .append_query_results([first.iter().copied().map(closed_row).collect::<Vec<_>>()])
+                .append_query_results([vec![silent(last)]])
+                .append_query_results([vec![closed_row(last)]])
+                .into_connection(),
+        );
+        let listener = listener(
+            db.clone(),
+            Arc::new(RecordingNotifications::default()),
+            Arc::new(RecordingQueue::default()),
+        );
+        let closed = listener
+            .on_deployment_succeeded(&DeploymentSucceededJob {
+                deployment_id: 43,
+                project_id: 3,
+                environment_id: 7,
+                environment_name: "production".to_string(),
+                commit_sha: None,
+                url: None,
+                health_check_path: None,
+            })
+            .await
+            .expect("resolved");
+        assert_eq!(closed, first.len() + 1);
+        drop(listener);
+        let log = Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("db still has owners"))
+            .into_transaction_log();
+        let sql = format!("{log:?}");
+        assert_eq!(sql.matches(" LIMIT ").count(), 2, "{sql}");
+        assert!(
+            sql.contains(&format!("Int(Some({}))", 1000 + batch)),
+            "the second batch starts after the first one's last alarm: {sql}"
+        );
+    }
+
+    /// Against the real schema: more than a batch of alarms that must stay
+    /// open, stored before the ones to close, keeps neither listener from
+    /// reaching its own. The failover listener closes its recovery alarm
+    /// alone, and this one every alarm of the deployments up to the
+    /// succeeded one.
+    #[tokio::test]
+    async fn alarms_a_success_must_leave_open_never_hide_those_it_closes() {
+        use sea_orm::Set;
+
+        let Some(test_db) = database_or_skip().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, environment, older) = failed_deployment_in(&db).await;
+        let newer = current_deployment(&db, &environment, "shop-newer-failed", "failed").await;
+        let now = chrono::Utc::now();
+        let alarm = |deployment_id: i32, metadata: serde_json::Value| alarms::ActiveModel {
+            project_id: Set(Some(project.id)),
+            environment_id: Set(Some(environment.id)),
+            deployment_id: Set(Some(deployment_id)),
+            alarm_type: Set(AlarmType::DeploymentFailed.as_str().to_string()),
+            severity: Set("warning".to_string()),
+            status: Set("firing".to_string()),
+            title: Set("failed".to_string()),
+            metadata: Set(Some(metadata)),
+            fired_at: Set(now),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        };
+        let ordinary = serde_json::json!({ "failure_kind": "deployment", (SILENT_KEY): true });
+        let recovery = serde_json::json!({ "trigger": "failover_recovery" });
+        for (deployment_id, metadata, count) in [
+            (newer.id, &ordinary, RESOLVE_BATCH + 1),
+            (older.id, &recovery, 1),
+            (older.id, &ordinary, RESOLVE_BATCH + 1),
+        ] {
+            alarms::Entity::insert_many((0..count).map(|_| alarm(deployment_id, metadata.clone())))
+                .exec(db.as_ref())
+                .await
+                .expect("alarms");
+        }
+        // Open alarms: the newer deployment's, the recovery's and the older
+        // deployment's.
+        let open = || async {
+            let alarms = alarms::Entity::find()
+                .filter(alarms::Column::Status.eq("firing"))
+                .all(db.as_ref())
+                .await
+                .expect("alarm query");
+            let recovery = alarms
+                .iter()
+                .filter(|alarm| alarm.metadata.as_ref() == Some(&recovery))
+                .count();
+            let of_newer = alarms
+                .iter()
+                .filter(|alarm| alarm.deployment_id == Some(newer.id))
+                .count();
+            (of_newer, recovery, alarms.len() - of_newer - recovery)
+        };
+        let many = usize::try_from(RESOLVE_BATCH + 1).expect("a small batch");
+        assert_eq!(open().await, (many, 1, many));
+
+        let success = DeploymentSucceededJob {
+            deployment_id: older.id,
+            project_id: project.id,
+            environment_id: environment.id,
+            environment_name: environment.name.clone(),
+            commit_sha: None,
+            url: None,
+            health_check_path: None,
+        };
+        super::super::FailoverRecoveryAlarms::new(
+            db.clone(),
+            Arc::new(AlarmService::new(
+                db.clone(),
+                Arc::new(RecordingNotifications::default()),
+                Arc::new(RecordingQueue::default()),
+            )),
+        )
+        .on_deployment_succeeded(&success)
+        .await
+        .expect("recovery alarm resolved");
+        assert_eq!(open().await, (many, 0, many));
+
+        let closed = listener(
+            db.clone(),
+            Arc::new(RecordingNotifications::default()),
+            Arc::new(RecordingQueue::default()),
+        )
+        .on_deployment_succeeded(&success)
+        .await
+        .expect("failure alarms resolved");
+        assert_eq!(closed, many);
+        assert_eq!(open().await, (many, 0, 0));
     }
 
     /// The success of a newer deployment can be published, and handled,
