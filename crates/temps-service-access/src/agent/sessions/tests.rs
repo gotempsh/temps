@@ -208,6 +208,7 @@ async fn fixture(name: &str) -> Option<Fixture> {
                 enabled: Some(true),
                 port: Some(port),
                 public_host: Some("127.0.0.1".into()),
+                bind_address: Some("127.0.0.1".into()),
             },
             |_| async {},
         )
@@ -245,6 +246,18 @@ fn no_env() -> StartAgentSessionRequest {
 /// Sends a CONNECT through the agent listener with `token`, trusting only
 /// the certificate the session response pinned, and returns the reply head.
 async fn connect_through(session: &AgentSessionResponse, token: &str, host: &str) -> String {
+    open_tunnel(session, token, host).await.0
+}
+
+/// [`connect_through`], keeping the connection open for the caller.
+async fn open_tunnel(
+    session: &AgentSessionResponse,
+    token: &str,
+    host: &str,
+) -> (
+    String,
+    tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+) {
     let body: String = session
         .proxy
         .certificate_pem
@@ -279,7 +292,7 @@ async fn connect_through(session: &AgentSessionResponse, token: &str, host: &str
     )
     .await
     .unwrap();
-    tokio::time::timeout(StdDuration::from_secs(10), async {
+    let head = tokio::time::timeout(StdDuration::from_secs(10), async {
         let mut head = Vec::new();
         let mut byte = [0u8; 1];
         while !head.ends_with(b"\r\n\r\n") && head.len() < 8192 {
@@ -291,7 +304,8 @@ async fn connect_through(session: &AgentSessionResponse, token: &str, host: &str
         String::from_utf8_lossy(&head).into_owned()
     })
     .await
-    .expect("the proxy answers a CONNECT within ten seconds")
+    .expect("the proxy answers a CONNECT within ten seconds");
+    (head, tls)
 }
 
 fn refused(reply: &str) -> bool {
@@ -904,6 +918,7 @@ async fn turning_the_proxy_off_stops_serving_live_sessions() {
         enabled: Some(enabled),
         port: None,
         public_host: None,
+        bind_address: None,
     };
     f.agent
         .update_proxy_settings(switch(false), |_| async {})
@@ -946,6 +961,7 @@ async fn an_older_proxy_save_applied_late_does_not_undo_a_newer_one() {
                     enabled: Some(false),
                     port: None,
                     public_host: None,
+                    bind_address: None,
                 },
                 |_| async {},
             )
@@ -1019,6 +1035,7 @@ async fn a_disable_saved_by_a_dropped_request_still_cuts_access() {
             enabled: Some(false),
             port: None,
             public_host: None,
+            bind_address: None,
         },
         |_| async {},
     ));
@@ -1228,6 +1245,7 @@ async fn no_session_starts_while_the_agent_proxy_is_off() {
                 enabled: Some(false),
                 port: None,
                 public_host: None,
+                bind_address: None,
             },
             |_| async {},
         )
@@ -1769,4 +1787,471 @@ async fn deleting_an_agent_key_from_the_api_keys_list_ends_its_sessions() {
         matches!(error, AgentAccessError::KeyInactive { .. }),
         "{error}"
     );
+}
+
+/// A revocation whose cut the proxy could not confirm says so, rather than
+/// answering as if the key's sessions were closed; revoking it again, once
+/// the proxy is free, cuts them without waiting for a reconciliation.
+#[tokio::test]
+async fn a_revocation_the_proxy_could_not_cut_is_reported_and_can_be_repeated() {
+    let Some(f) = fixture("agent key revocation not confirmed").await else {
+        return;
+    };
+    let gateway = f.agent.gateway();
+    let session = f
+        .agent
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gateway.live_sessions(), 1);
+
+    // A reconciliation under way holds the proxy past the revocation's deadline.
+    gateway.set_apply_deadline(StdDuration::from_millis(300));
+    gateway.stall_reconciliation(true);
+    let busy = tokio::spawn({
+        let gateway = Arc::clone(gateway);
+        async move { gateway.reconcile().await }
+    });
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+    let error = f.agent.revoke_key(&f.vault_id, f.key_id).await.unwrap_err();
+    assert!(
+        matches!(&error, AgentAccessError::KeyNotCut { api_key_id, .. } if *api_key_id == f.key_id),
+        "{error}"
+    );
+    // The revocation itself is committed.
+    let row = session_row(f.db.as_ref(), &session.session_id)
+        .await
+        .unwrap();
+    assert!(row.revoked_at.is_some());
+
+    busy.abort();
+    let _ = busy.await;
+    gateway.stall_reconciliation(false);
+    // Repeating cuts it directly, even while reconciliations keep stalling.
+    let revoked = f.agent.revoke_key(&f.vault_id, f.key_id).await.unwrap();
+    assert!(!revoked.active);
+    assert!(gateway.route(&token_hash(&session.token)).is_none());
+    assert_eq!(gateway.live_sessions(), 0);
+    let reply = connect_through(&session, &session.token, "api0.example.com:443").await;
+    assert!(refused(&reply), "{reply}");
+}
+
+/// A revocation is confirmed only once the tunnels the key's sessions had
+/// open are closed, not as soon as their bindings refuse new ones.
+#[tokio::test]
+async fn a_revocation_waits_for_the_key_s_open_tunnels_to_close() {
+    let Some(f) = fixture("agent key revocation closes tunnels").await else {
+        return;
+    };
+    let gateway = f.agent.gateway();
+    let session = f
+        .agent
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
+        .await
+        .unwrap();
+    let binding = gateway.binding_of(&session.session_id).await.unwrap();
+    let (reply, tunnel) = open_tunnel(&session, &session.token, "api0.example.com:443").await;
+    assert!(!refused(&reply), "{reply}");
+    assert!(binding.status().open_connections > 0);
+
+    f.agent.revoke_key(&f.vault_id, f.key_id).await.unwrap();
+    assert_eq!(
+        binding.status().open_connections,
+        0,
+        "the revocation answered while the key's tunnel was still open"
+    );
+    drop(tunnel);
+}
+
+/// A reconciliation that stops serving a key's ended session before the
+/// key cut runs keeps its binding until its tunnels close, so the cut still
+/// waits on them instead of finding nothing and confirming at once.
+#[tokio::test]
+async fn a_key_cut_waits_on_tunnels_a_reconciliation_cut_first() {
+    let Some(f) = fixture("agent key cut after a reconciliation").await else {
+        return;
+    };
+    let gateway = f.agent.gateway();
+    let session = f
+        .agent
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
+        .await
+        .unwrap();
+    let binding = gateway.binding_of(&session.session_id).await.unwrap();
+    let (reply, tunnel) = open_tunnel(&session, &session.token, "api0.example.com:443").await;
+    assert!(!refused(&reply), "{reply}");
+
+    // The session ends in storage, and a reconciliation sees it first.
+    f.db.execute_unprepared(&format!(
+        "UPDATE access_sessions SET revoked_at = now() WHERE id = '{}'",
+        session.session_id
+    ))
+    .await
+    .unwrap();
+    gateway.reconcile().await.unwrap();
+    assert_eq!(gateway.live_sessions(), 0);
+    assert_eq!(gateway.closing_bindings(f.key_id), 1);
+
+    gateway.cut_ended_sessions_of_key(f.key_id).await.unwrap();
+    assert_eq!(binding.status().open_connections, 0);
+    assert_eq!(gateway.closing_bindings(f.key_id), 0);
+    drop(tunnel);
+}
+
+/// Deleting, deactivating or rotating an agent key from the API keys list
+/// waits for the proxy to cut the key's ended sessions, without a
+/// reconciliation, and reports when it could not; a key still live (its
+/// expiry moved, not past) keeps its sessions served.
+#[tokio::test]
+async fn an_agent_key_change_waits_for_the_proxy_to_cut_its_ended_sessions() {
+    use temps_auth::AgentKeyChangeListener;
+    let Some(f) = fixture("agent key change cut").await else {
+        return;
+    };
+    let gateway = f.agent.gateway();
+    let session = f
+        .agent
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gateway.live_sessions(), 1);
+
+    // A change that ends nothing cuts nothing.
+    gateway.agent_key_changed(f.key_id).await.unwrap();
+    assert_eq!(gateway.live_sessions(), 1);
+
+    // Ended in storage, but the proxy is busy past the deadline: reported.
+    let keys = temps_auth::ApiKeyService::new(f.db.clone());
+    keys.deactivate_api_key(ADMIN, f.key_id).await.unwrap();
+    gateway.set_apply_deadline(StdDuration::from_millis(300));
+    gateway.stall_reconciliation(true);
+    let busy = tokio::spawn({
+        let gateway = Arc::clone(gateway);
+        async move { gateway.reconcile().await }
+    });
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+    let error = gateway.agent_key_changed(f.key_id).await.unwrap_err();
+    assert_eq!(error.api_key_id, f.key_id);
+    assert!(gateway.route(&token_hash(&session.token)).is_some());
+    busy.abort();
+    let _ = busy.await;
+
+    // Once the proxy is free it cuts at once; no reconciliation runs here.
+    gateway.agent_key_changed(f.key_id).await.unwrap();
+    assert!(gateway.route(&token_hash(&session.token)).is_none());
+    assert_eq!(gateway.live_sessions(), 0);
+    let reply = connect_through(&session, &session.token, "api0.example.com:443").await;
+    assert!(refused(&reply), "{reply}");
+    gateway.stall_reconciliation(false);
+}
+
+/// Makes the next `failures` attempts to end an agent session fail inside
+/// their transaction, as a database error before the commit would. A
+/// sequence counts them: it advances even in a transaction that rolls back.
+async fn fail_session_ends(db: &sea_orm::DatabaseConnection, failures: i64) {
+    db.execute_unprepared(&format!(
+        "CREATE SEQUENCE test_end_failures; \
+         CREATE FUNCTION test_fail_session_end() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF nextval('test_end_failures') <= {failures} THEN \
+           RAISE EXCEPTION 'injected failure ending agent session'; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER test_fail_session_end BEFORE UPDATE OF revoked_at ON access_sessions \
+           FOR EACH ROW WHEN (OLD.revoked_at IS NULL AND NEW.revoked_at IS NOT NULL) \
+           EXECUTE FUNCTION test_fail_session_end();"
+    ))
+    .await
+    .unwrap();
+}
+
+async fn stop_failing_session_ends(db: &sea_orm::DatabaseConnection) {
+    db.execute_unprepared(
+        "DROP TRIGGER test_fail_session_end ON access_sessions; \
+         DROP FUNCTION test_fail_session_end(); DROP SEQUENCE test_end_failures;",
+    )
+    .await
+    .unwrap();
+}
+
+/// The proxy did not serve a new session, and the first tries at ending it
+/// failed before they committed: it is retried and ended, not left live.
+#[tokio::test]
+async fn an_unserved_session_whose_end_fails_at_first_is_still_ended() {
+    let Some(f) = fixture("unserved session end retried").await else {
+        return;
+    };
+    let gateway = f.agent.gateway();
+    gateway.set_apply_deadline(StdDuration::from_millis(300));
+    gateway.stall_reconciliation(true);
+    fail_session_ends(f.db.as_ref(), 2).await;
+    let error = f
+        .agent
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
+        .await
+        .unwrap_err();
+    stop_failing_session_ends(f.db.as_ref()).await;
+    gateway.stall_reconciliation(false);
+    assert!(
+        matches!(
+            error,
+            AgentAccessError::SessionNotServed {
+                cleanup: crate::agent::error::UnservedCleanup::Ended,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("so it was ended"), "{error}");
+    assert_eq!(live_agent_sessions(f.db.as_ref()).await, 0);
+}
+
+/// When ending an unserved session keeps failing, the answer says the end
+/// is pending and when the session expires, rather than that it was ended.
+#[tokio::test]
+async fn an_unserved_session_that_cannot_be_ended_is_reported_pending() {
+    let Some(f) = fixture("unserved session end pending").await else {
+        return;
+    };
+    let gateway = f.agent.gateway();
+    gateway.set_apply_deadline(StdDuration::from_millis(300));
+    gateway.stall_reconciliation(true);
+    fail_session_ends(f.db.as_ref(), 1_000).await;
+    // A clock that reads nanoseconds, which PostgreSQL does not store.
+    super::CLOCK_EXTRA_NANOS.with(|extra| extra.set(789));
+    let error = f
+        .agent
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
+        .await
+        .unwrap_err();
+    stop_failing_session_ends(f.db.as_ref()).await;
+    gateway.stall_reconciliation(false);
+    let AgentAccessError::SessionNotServed {
+        session_id,
+        cleanup: crate::agent::error::UnservedCleanup::Pending { expires_at },
+        ..
+    } = &error
+    else {
+        panic!("expected a pending cleanup: {error}");
+    };
+    let message = error.to_string();
+    assert!(message.contains("still pending"), "{message}");
+    assert!(!message.contains("so it was ended"), "{message}");
+    let row = session_row(f.db.as_ref(), session_id).await.unwrap();
+    assert!(row.revoked_at.is_none(), "the end did not commit");
+    // The 503 reports the expiry the row holds.
+    assert_eq!(row.expires_at, *expires_at);
+    super::CLOCK_EXTRA_NANOS.with(|extra| extra.set(0));
+    // It was never handed out; ending it later works.
+    f.agent.end_session(f.key_id, session_id).await.unwrap();
+}
+
+/// A started session reports the expiry its row holds, even on a clock
+/// that reads nanoseconds, which PostgreSQL does not store.
+#[tokio::test]
+async fn a_started_session_reports_the_expiry_its_row_holds() {
+    let Some(f) = fixture("agent session expiry precision").await else {
+        return;
+    };
+    super::CLOCK_EXTRA_NANOS.with(|extra| extra.set(789));
+    let session = f
+        .agent
+        .start_session(
+            f.key_id,
+            &credential(&f.db, f.key_id).await,
+            &f.bundle.id,
+            no_env(),
+        )
+        .await
+        .unwrap();
+    super::CLOCK_EXTRA_NANOS.with(|extra| extra.set(0));
+    let row = session_row(f.db.as_ref(), &session.session_id)
+        .await
+        .unwrap();
+    assert_eq!(session.expires_at, row.expires_at);
+}
+
+/// The live sessions that replace `renewed`.
+async fn live_replacements(db: &sea_orm::DatabaseConnection, renewed: &str) -> Vec<String> {
+    #[derive(FromQueryResult)]
+    struct Row {
+        id: String,
+    }
+    Row::find_by_statement(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT id FROM access_sessions WHERE consent->>'renews' = $1 \
+         AND revoked_at IS NULL AND expires_at > now() ORDER BY id",
+        [renewed.into()],
+    ))
+    .all(db)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| row.id)
+    .collect()
+}
+
+/// A renewal retried because its first response was lost leaves one
+/// replacement: the retry ends the one whose token never arrived, and two
+/// renewals of one session at once leave one too.
+#[tokio::test]
+async fn a_retried_renewal_leaves_a_single_replacement() {
+    let Some(f) = fixture("agent renewal retried").await else {
+        return;
+    };
+    let presented = credential(&f.db, f.key_id).await;
+    let first = f
+        .agent
+        .start_session(f.key_id, &presented, &f.bundle.id, no_env())
+        .await
+        .unwrap();
+    let lost = f
+        .agent
+        .renew_session(
+            f.key_id,
+            &presented,
+            &f.bundle.id,
+            &first.session_id,
+            no_env(),
+        )
+        .await
+        .unwrap();
+    let retried = f
+        .agent
+        .renew_session(
+            f.key_id,
+            &presented,
+            &f.bundle.id,
+            &first.session_id,
+            no_env(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        live_replacements(f.db.as_ref(), &first.session_id).await,
+        vec![retried.session_id.clone()]
+    );
+    let superseded = session_row(f.db.as_ref(), &lost.session_id).await.unwrap();
+    assert!(superseded.revoked_at.is_some());
+    assert!(session_grants(f.db.as_ref(), &superseded)
+        .await
+        .iter()
+        .all(|g| g.revoked_at.is_some()));
+    // The renewed session keeps serving; the superseded one does not.
+    assert!(!refused(
+        &connect_through(&first, &first.token, "api0.example.com:443").await
+    ));
+    assert!(refused(
+        &connect_through(&lost, &lost.token, "api0.example.com:443").await
+    ));
+    assert!(!refused(
+        &connect_through(&retried, &retried.token, "api0.example.com:443").await
+    ));
+
+    // Two renewals of the same session racing each other.
+    let race = |agent: Arc<AgentAccessService>| {
+        let (key_id, bundle, renewed, presented) = (
+            f.key_id,
+            f.bundle.id.clone(),
+            retried.session_id.clone(),
+            presented.clone(),
+        );
+        tokio::spawn(async move {
+            agent
+                .renew_session(key_id, &presented, &bundle, &renewed, no_env())
+                .await
+                .map(|session| session.session_id)
+        })
+    };
+    let (a, b) = (race(Arc::clone(&f.agent)), race(Arc::clone(&f.agent)));
+    // The renewal that commits first can be superseded by the other before
+    // its own check that the proxy serves it; it then reports the session
+    // unserved, as documented, and the other one is the replacement.
+    let mut served = Vec::new();
+    for outcome in [a.await.unwrap(), b.await.unwrap()] {
+        match outcome {
+            Ok(session_id) => served.push(session_id),
+            Err(error) => assert!(
+                matches!(error, AgentAccessError::SessionNotServed { .. }),
+                "{error}"
+            ),
+        }
+    }
+    let live = live_replacements(f.db.as_ref(), &retried.session_id).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(served.contains(&live[0]), "{live:?} {served:?}");
+    assert!(live_agent_sessions(f.db.as_ref()).await <= 2);
+}
+
+/// The listener binds the address saved in its settings, and a bind
+/// address that is not an IP address is refused before anything is saved.
+#[tokio::test]
+async fn the_agent_proxy_listens_on_its_configured_bind_address() {
+    let Some(f) = fixture("agent proxy bind address").await else {
+        return;
+    };
+    let supervisor = f.agent.gateway().supervisor();
+    let address = supervisor.listening_address().unwrap();
+    assert_eq!(address.ip(), std::net::IpAddr::from([127, 0, 0, 1]));
+    let status = f.agent.proxy_status().await.unwrap();
+    assert_eq!(status.bind_address, "127.0.0.1");
+
+    for bad in ["localhost", "10.0.0.5:7443", "", "0.0.0.0/0"] {
+        let error = f
+            .agent
+            .update_proxy_settings(
+                PatchAgentProxySettings {
+                    enabled: None,
+                    port: None,
+                    public_host: None,
+                    bind_address: Some(bad.into()),
+                },
+                |_| async {},
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                AgentAccessError::ProxySetting {
+                    field: "bind_address",
+                    ..
+                }
+            ),
+            "{bad}: {error}"
+        );
+    }
+    let stored = f.agent.config.get_settings_uncached().await.unwrap();
+    assert_eq!(
+        stored.vault_agent_proxy.bind_address,
+        std::net::IpAddr::from([127, 0, 0, 1])
+    );
+    assert_eq!(supervisor.listening_address(), Some(address));
 }
