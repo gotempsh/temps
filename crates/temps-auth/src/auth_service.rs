@@ -2488,7 +2488,6 @@ mod tests {
         .await
         .unwrap();
 
-        let before = Utc::now();
         let token = auth_service
             .create_session(user.id)
             .await
@@ -2499,11 +2498,11 @@ mod tests {
             .await
             .unwrap()
             .expect("the session was written");
-        let lifetime = session.expires_at - before;
-        let shortest = Duration::hours(i64::from(temps_config::SESSION_LIFETIME_HOURS_MIN));
-        assert!(
-            lifetime <= shortest && lifetime > shortest - Duration::minutes(1),
-            "expected the shortest lifetime, got {lifetime}"
+        // Both stored timestamps come from the same clock reading.
+        let issued_at = session.created_at.expect("a new session has an issue time");
+        assert_eq!(
+            session.expires_at - issued_at,
+            Duration::hours(i64::from(temps_config::SESSION_LIFETIME_HOURS_MIN))
         );
     }
 
@@ -2640,9 +2639,15 @@ mod tests {
             .one(&revocation)
             .await
             .unwrap();
+        let revocation_pid = crate::test_locks::backend_pid(&revocation).await;
         let (completed, ()) =
             tokio::join!(auth.complete_mfa_sign_in(&pending, &next_code), async {
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                crate::test_locks::wait_until_blocked_by(
+                    db.db.as_ref(),
+                    revocation_pid,
+                    crate::test_locks::REACHES_LOCK_WITHIN,
+                )
+                .await;
                 crate::user_service::revoke_sessions_except(&revocation, user.id, None)
                     .await
                     .unwrap();
@@ -2738,8 +2743,14 @@ mod tests {
         .insert(&confirmation)
         .await
         .unwrap();
+        let confirmation_pid = crate::test_locks::backend_pid(&confirmation).await;
         let (signed_in, ()) = tokio::join!(auth.create_oidc_session(user.id, provider.id), async {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            crate::test_locks::wait_until_blocked_by(
+                db.db.as_ref(),
+                confirmation_pid,
+                crate::test_locks::REACHES_LOCK_WITHIN,
+            )
+            .await;
             confirmation.commit().await.unwrap();
         });
         assert!(
@@ -2807,10 +2818,16 @@ mod tests {
             .one(&teardown)
             .await
             .unwrap();
+        let teardown_pid = crate::test_locks::backend_pid(&teardown).await;
         let (completed, torn_down) =
-            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 tokio::join!(auth.complete_mfa_sign_in(&pending, &code), async {
-                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    crate::test_locks::wait_until_blocked_by(
+                        db.db.as_ref(),
+                        teardown_pid,
+                        crate::test_locks::REACHES_LOCK_WITHIN,
+                    )
+                    .await;
                     sessions::Entity::delete_many()
                         .filter(sessions::Column::MfaPendingOrigin.eq(origin.clone()))
                         .exec(&teardown)

@@ -51,6 +51,8 @@ mod sso_mfa_enrollment;
 mod sso_role_elevation_handler;
 pub mod state;
 mod temps_middleware;
+#[cfg(test)]
+mod test_locks;
 mod types;
 mod user_read_handler;
 mod user_service;

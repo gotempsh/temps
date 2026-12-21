@@ -503,9 +503,6 @@ mod tests {
         assert!(row.created_at.is_some_and(|at| at >= before));
     }
 
-    /// Issuing a session reads the lifetime through its own transaction, so
-    /// a one-connection pool neither waits for a second connection nor falls
-    /// back to the lifetime issued when the setting cannot be read.
     /// Signing a user out everywhere takes the user's lock, as completing a
     /// sign-in challenge does when it writes the session that replaces the
     /// challenge. A session committed while the sign-out waits is therefore
@@ -540,10 +537,16 @@ mod tests {
         .insert(&completion)
         .await
         .unwrap();
+        let completion_pid = crate::test_locks::backend_pid(&completion).await;
         let (revoked, ()) = tokio::join!(
             fx.state.user_service.revoke_user_sessions(user.id, None),
             async {
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                crate::test_locks::wait_until_blocked_by(
+                    fx.db.as_ref(),
+                    completion_pid,
+                    crate::test_locks::REACHES_LOCK_WITHIN,
+                )
+                .await;
                 completion.commit().await.unwrap();
             }
         );
@@ -556,6 +559,9 @@ mod tests {
         assert_eq!(fx.session_count(neighbour.id).await, 1);
     }
 
+    /// Issuing a session reads the lifetime through its own transaction, so
+    /// a one-connection pool neither waits for a second connection nor falls
+    /// back to the lifetime issued when the setting cannot be read.
     #[tokio::test]
     async fn a_one_connection_pool_issues_sessions_with_the_configured_lifetime() {
         let Some(fx) = fixture().await else {

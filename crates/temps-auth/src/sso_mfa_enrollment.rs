@@ -242,8 +242,8 @@ mod tests {
         insert_user, recording_auth_state, router, send, send_with_headers, RecordingAudit,
     };
     use sea_orm::{
-        ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-        QuerySelect, TransactionTrait,
+        ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QuerySelect,
+        TransactionTrait,
     };
     use temps_entities::types::RoleType;
     use temps_entities::users;
@@ -454,47 +454,6 @@ mod tests {
         assert!(fx.reload(admin.id).await.mfa_secret.is_some());
     }
 
-    /// The server process behind `conn`, a transaction holding a lock.
-    async fn backend_pid<C: ConnectionTrait>(conn: &C) -> i32 {
-        conn.query_one(sea_orm::Statement::from_string(
-            sea_orm::DatabaseBackend::Postgres,
-            "SELECT pg_backend_pid() AS pid",
-        ))
-        .await
-        .unwrap()
-        .and_then(|row| row.try_get::<i32>("", "pid").ok())
-        .expect("the holder's backend pid")
-    }
-
-    /// Wait until a `FOR SHARE` read (setup's challenge read) is blocked by
-    /// the transaction on server process `holder`, or until `deadline`.
-    /// Returns whether one was seen. Only a query `holder` blocks counts, so
-    /// another test's wait on the same server cannot satisfy it.
-    async fn setup_waits_on_a_row_lock(
-        db: &sea_orm::DatabaseConnection,
-        holder: i32,
-        deadline: chrono::DateTime<chrono::Utc>,
-    ) -> bool {
-        while chrono::Utc::now() < deadline {
-            let waiting = db
-                .query_one(sea_orm::Statement::from_sql_and_values(
-                    sea_orm::DatabaseBackend::Postgres,
-                    "SELECT count(*) AS waiting FROM pg_stat_activity \
-                     WHERE $1 = ANY(pg_blocking_pids(pid)) AND query ILIKE '%FOR SHARE%'",
-                    [holder.into()],
-                ))
-                .await
-                .unwrap()
-                .and_then(|row| row.try_get::<i64>("", "waiting").ok())
-                .unwrap_or(0);
-            if waiting > 0 {
-                return true;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        false
-    }
-
     /// A revocation that deletes the challenge while setup is preparing the
     /// second factor, without the user lock (provider teardown deletes
     /// challenges by origin), is waited for: setup reads the challenge
@@ -513,7 +472,7 @@ mod tests {
             .await
             .unwrap();
         let revocation = fx.db.begin().await.unwrap();
-        let revocation_pid = backend_pid(&revocation).await;
+        let revocation_pid = crate::test_locks::backend_pid(&revocation).await;
         let deleted = temps_entities::sessions::Entity::delete_many()
             .filter(temps_entities::sessions::Column::MfaPendingOrigin.eq(fx.sso_origin.clone()))
             .exec(&revocation)
@@ -526,13 +485,12 @@ mod tests {
                 .user_service
                 .setup_mfa_at_sso_sign_in(admin.id, &token),
             async {
-                // Commit once setup waits on the challenge row (or after a
-                // deadline, when nothing waits: without the row lock setup
-                // has already read the uncommitted row and written).
-                setup_waits_on_a_row_lock(
+                // Without the row lock setup would read the uncommitted row
+                // and write; nothing would wait here.
+                crate::test_locks::wait_until_blocked_by(
                     &fx.db,
                     revocation_pid,
-                    chrono::Utc::now() + chrono::Duration::seconds(30),
+                    crate::test_locks::REACHES_LOCK_WITHIN,
                 )
                 .await;
                 revocation.commit().await.unwrap();
@@ -582,7 +540,7 @@ mod tests {
             .await
             .unwrap()
             .expect("the challenge exists");
-        let holder_pid = backend_pid(&holder).await;
+        let holder_pid = crate::test_locks::backend_pid(&holder).await;
         let (setup, ()) = tokio::join!(
             fx.state
                 .user_service
@@ -590,10 +548,10 @@ mod tests {
             async {
                 // Setup must be waiting on the row before the challenge
                 // expires, or this would not exercise the wait.
-                assert!(
-                    setup_waits_on_a_row_lock(&fx.db, holder_pid, expires_at).await,
-                    "setup reached the challenge row lock before it expired"
-                );
+                let before_expiry = (expires_at - chrono::Utc::now())
+                    .to_std()
+                    .expect("the challenge is still live");
+                crate::test_locks::wait_until_blocked_by(&fx.db, holder_pid, before_expiry).await;
                 // Hold the row past the challenge's expiry, then let go
                 // without changing it.
                 let until = expires_at + chrono::Duration::milliseconds(500);

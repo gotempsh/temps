@@ -1145,6 +1145,7 @@ async fn a_sign_in_racing_a_confirmation_syncs_from_the_confirmed_roles() {
         .unwrap();
     let admin_id = fx.role_id("admin").await;
     let user_id = fx.role_id("user").await;
+    let confirmation_pid = crate::test_locks::backend_pid(&confirmation).await;
     let withdrawn = claims("subject-1", "person@example.test");
     let no_role = no_groups();
 
@@ -1152,7 +1153,12 @@ async fn a_sign_in_racing_a_confirmation_syncs_from_the_confirmed_roles() {
         // The IdP no longer claims the privileged role.
         fx.service.resolve_user(provider.id, &withdrawn, &no_role),
         async {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            crate::test_locks::wait_until_blocked_by(
+                fx.db.db.as_ref(),
+                confirmation_pid,
+                crate::test_locks::REACHES_LOCK_WITHIN,
+            )
+            .await;
             let now = Utc::now();
             temps_entities::user_roles::ActiveModel {
                 user_id: Set(account.id),
@@ -1427,13 +1433,21 @@ async fn a_returning_sign_in_overtaken_by_a_reset_leaves_the_new_owner_alone() {
     owner.oidc_subject = Set(Some("subject-1".to_string()));
     owner.update(&moved).await.unwrap();
 
+    let moved_pid = crate::test_locks::backend_pid(&moved).await;
     let returning_claims = claims("subject-1", "first@example.test");
     let groups = no_groups();
     let (returning, ()) = tokio::join!(
         fx.service
             .resolve_user(provider.id, &returning_claims, &groups),
         async {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            // Only once the unlocked lookup is behind it, and it waits on the
+            // user lock: committing earlier would show it the new owner.
+            crate::test_locks::wait_until_blocked_by(
+                fx.db.db.as_ref(),
+                moved_pid,
+                crate::test_locks::REACHES_LOCK_WITHIN,
+            )
+            .await;
             moved.commit().await.unwrap();
         }
     );
