@@ -38,7 +38,10 @@ import {
 } from '@/api/client/@tanstack/react-query.gen'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { isVerifiedNotFound } from '@/lib/read-failure'
-import { invalidateApiKeyQueries } from '@/lib/api-key-queries'
+import {
+  invalidateApiKeyQueries,
+  keyChangeWasSaved,
+} from '@/lib/api-key-queries'
 import { AGENT_KEY_ROLE } from '@/components/api-keys/api-key-display'
 import {
   earliestExpiryDate,
@@ -99,9 +102,10 @@ export default function ApiKeyEdit() {
       navigate('/settings/keys')
     },
     // An update saved before the agent proxy confirmed the cut stands: show
-    // the stored key again.
+    // the stored key again. Any other failure saved nothing, and keeps the
+    // edits on the form.
     onSettled: (_data, error) => {
-      if (!error) return
+      if (!keyChangeWasSaved(error)) return
       void invalidateApiKeyQueries(queryClient)
       void queryClient.invalidateQueries({
         queryKey: getApiKeyQueryKey({ path: { id: apiKeyId } }),
