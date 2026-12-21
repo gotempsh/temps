@@ -36,6 +36,7 @@ use temps_core::{AuditLogger, AuditOperation, DBDateTime};
 use temps_entities::cloud_telemetry_fidelity::CloudTelemetryFidelity;
 use tracing::error;
 
+use crate::services::cloud_backfill::AppliedBackfillPolicies;
 use crate::services::cloud_backfill_progress::truncate_failure_reason;
 
 /// Recorded before anything is offered to Temps Cloud.
@@ -67,11 +68,14 @@ pub struct CloudTelemetryBackfillAudit {
     pub project_id: i32,
     pub window_from: String,
     pub window_to: String,
-    /// The fidelity the run projected at — i.e. how much of each span left.
+    /// The fidelity when the run started. The policy is read again before
+    /// every batch, so what each part of the run actually shipped under is in
+    /// `policies_applied` on the terminal entry.
     pub fidelity: CloudTelemetryFidelity,
-    /// How many attribute keys were permitted to leave. The keys themselves are
-    /// project configuration and readable from the project row; the count is
-    /// what makes the entry self-contained without growing unboundedly.
+    /// How many attribute keys were permitted to leave when the run started.
+    /// The keys themselves are project configuration and readable from the
+    /// project row; the count is what makes the entry self-contained without
+    /// growing unboundedly.
     pub allowlisted_attribute_keys: usize,
     /// Which local table the spans were read from.
     pub source: String,
@@ -92,6 +96,39 @@ pub struct CloudTelemetryBackfillAudit {
     /// unbounded driver dump than a read endpoint is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+    /// Terminal entry only: each consent the shipped batches were projected
+    /// under, oldest first. A key added or removed, or the fidelity changed,
+    /// while the run was going starts a new entry; consecutive batches under
+    /// the same consent share one. Empty when nothing shipped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policies_applied: Option<Vec<AppliedPolicyAudit>>,
+    /// Terminal entry only, and only when non-zero: further consent changes
+    /// past the bounded list above.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_changes_not_listed: Option<u64>,
+}
+
+/// One consent a run's batches were shipped under, as the audit records it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AppliedPolicyAudit {
+    pub fidelity: CloudTelemetryFidelity,
+    pub allowlisted_attribute_keys: usize,
+}
+
+fn applied(policies: &AppliedBackfillPolicies) -> (Option<Vec<AppliedPolicyAudit>>, Option<u64>) {
+    (
+        Some(
+            policies
+                .recorded()
+                .iter()
+                .map(|policy| AppliedPolicyAudit {
+                    fidelity: policy.fidelity,
+                    allowlisted_attribute_keys: policy.attribute_allowlist.len(),
+                })
+                .collect(),
+        ),
+        (policies.not_recorded() > 0).then_some(policies.not_recorded()),
+    )
 }
 
 impl CloudTelemetryBackfillAudit {
@@ -118,12 +155,22 @@ impl CloudTelemetryBackfillAudit {
             estimated_metered_bytes: None,
             outcome: None,
             failure_reason: None,
+            policies_applied: None,
+            policy_changes_not_listed: None,
         }
     }
 
     /// The terminal entry for a run that finished every chunk.
-    pub fn succeeded(&self, spans_shipped: u64, estimated_metered_bytes: u64) -> Self {
+    pub fn succeeded(
+        &self,
+        spans_shipped: u64,
+        estimated_metered_bytes: u64,
+        policies: &AppliedBackfillPolicies,
+    ) -> Self {
+        let (policies_applied, policy_changes_not_listed) = applied(policies);
         Self {
+            policies_applied,
+            policy_changes_not_listed,
             operation_type: CLOUD_TELEMETRY_BACKFILL_FINISHED,
             spans_shipped: Some(spans_shipped),
             estimated_metered_bytes: Some(estimated_metered_bytes),
@@ -141,9 +188,13 @@ impl CloudTelemetryBackfillAudit {
         &self,
         spans_shipped: u64,
         estimated_metered_bytes: u64,
+        policies: &AppliedBackfillPolicies,
         reason: impl AsRef<str>,
     ) -> Self {
+        let (policies_applied, policy_changes_not_listed) = applied(policies);
         Self {
+            policies_applied,
+            policy_changes_not_listed,
             operation_type: CLOUD_TELEMETRY_BACKFILL_FINISHED,
             spans_shipped: Some(spans_shipped),
             estimated_metered_bytes: Some(estimated_metered_bytes),
@@ -287,7 +338,7 @@ mod tests {
     fn the_terminal_entry_keeps_the_windows_context_and_adds_the_result() {
         // A reader filtering on the terminal operation type must not have to
         // join back to the start entry to know what was sent.
-        let event = started().succeeded(4_987, 1_250_000);
+        let event = started().succeeded(4_987, 1_250_000, &AppliedBackfillPolicies::default());
 
         assert_eq!(event.operation_type(), CLOUD_TELEMETRY_BACKFILL_FINISHED);
         let payload = payload(&event);
@@ -309,7 +360,12 @@ mod tests {
     fn a_failed_run_records_the_spans_that_already_left() {
         // Those bytes are gone and billed; an audit entry that reported zero
         // because the run failed would be actively misleading.
-        let event = started().failed(1_200, 300_000, "Temps Cloud refused the batch");
+        let event = started().failed(
+            1_200,
+            300_000,
+            &AppliedBackfillPolicies::default(),
+            "Temps Cloud refused the batch",
+        );
 
         let payload = payload(&event);
         assert!(payload.contains(r#""spans_shipped":1200"#), "{payload}");
@@ -320,9 +376,66 @@ mod tests {
         );
     }
 
+    fn policy(
+        fidelity: CloudTelemetryFidelity,
+        keys: &[&str],
+    ) -> crate::services::cloud_backfill::AppliedBackfillPolicy {
+        crate::services::cloud_backfill::AppliedBackfillPolicy {
+            fidelity,
+            attribute_allowlist: std::sync::Arc::new(keys.iter().map(|k| k.to_string()).collect()),
+        }
+    }
+
+    #[test]
+    fn the_terminal_entry_lists_every_consent_the_run_shipped_under() {
+        // The start entry says the allowlist had no keys. The operator added
+        // one while the run was going, so later batches shipped it; the
+        // terminal entry must say so rather than repeat the starting count.
+        let mut policies = AppliedBackfillPolicies::default();
+        policies.note(policy(CloudTelemetryFidelity::Queryable, &[]));
+        policies.note(policy(CloudTelemetryFidelity::Queryable, &[]));
+        policies.note(policy(CloudTelemetryFidelity::Queryable, &["url.path"]));
+
+        let payload = payload(&started().failed(
+            12,
+            3_000,
+            &policies,
+            "Temps Cloud telemetry fidelity was lowered",
+        ));
+        assert!(
+            payload.contains(
+                r#""policies_applied":[{"fidelity":"queryable","allowlisted_attribute_keys":0},{"fidelity":"queryable","allowlisted_attribute_keys":1}]"#
+            ),
+            "{payload}"
+        );
+        assert!(!payload.contains("policy_changes_not_listed"), "{payload}");
+    }
+
+    #[test]
+    fn a_run_that_changed_consent_too_often_counts_what_it_did_not_list() {
+        let mut policies = AppliedBackfillPolicies::default();
+        let flips = crate::services::cloud_backfill::MAX_RECORDED_BACKFILL_POLICIES + 3;
+        for flip in 0..flips {
+            let keys: &[&str] = if flip % 2 == 0 { &[] } else { &["url.path"] };
+            policies.note(policy(CloudTelemetryFidelity::Queryable, keys));
+        }
+
+        let event = started().succeeded(1, 1, &policies);
+        assert_eq!(
+            event.policies_applied.as_ref().map(Vec::len),
+            Some(crate::services::cloud_backfill::MAX_RECORDED_BACKFILL_POLICIES)
+        );
+        assert_eq!(event.policy_changes_not_listed, Some(3));
+    }
+
     #[test]
     fn a_failure_reason_is_bounded_before_it_reaches_the_audit_payload() {
-        let event = started().failed(0, 0, "x".repeat(10_000));
+        let event = started().failed(
+            0,
+            0,
+            &AppliedBackfillPolicies::default(),
+            "x".repeat(10_000),
+        );
 
         let reason = event.failure_reason.expect("a failed run records a reason");
         assert!(reason.chars().count() < 400, "{}", reason.chars().count());
@@ -354,7 +467,11 @@ mod tests {
         let start = started();
 
         record_backfill_audit(logger.as_ref(), &start).await;
-        record_backfill_audit(logger.as_ref(), &start.succeeded(10, 20)).await;
+        record_backfill_audit(
+            logger.as_ref(),
+            &start.succeeded(10, 20, &AppliedBackfillPolicies::default()),
+        )
+        .await;
 
         let recorded = logger
             .recorded

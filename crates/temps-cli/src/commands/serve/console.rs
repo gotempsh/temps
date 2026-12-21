@@ -1513,7 +1513,7 @@ async fn run_cloud_enrollment_bootstrap<
     )
     .await
     {
-        Ok(Ok(FirstLinkEnrollment::Established(kind))) => kind,
+        Ok(Ok(FirstLinkEnrollment::Established(enrollment))) => enrollment.kind,
         Ok(Ok(FirstLinkEnrollment::AlreadyLinked)) => {
             debug!(
                 "{TEMPS_CLOUD_ENROLLMENT_CODE_VAR} is set but this instance is already linked \
@@ -3166,7 +3166,10 @@ mod initial_admin_tests {
 
     fn established() -> EnrollResult {
         Ok(FirstLinkEnrollment::Established(
-            temps_cloud_client::EnrollmentKind::First,
+            temps_cloud_client::Enrollment {
+                kind: temps_cloud_client::EnrollmentKind::First,
+                credential_issued_at: chrono::Utc::now(),
+            },
         ))
     }
 

@@ -1401,6 +1401,12 @@ impl TempsPlugin for OtelPlugin {
             // back to disk and would otherwise send them straight back out.
             let local_storage = storage.clone();
             let cloud_link = context.get_service::<temps_cloud_client::CloudLink>();
+            // Mirror batches re-apply each project's current attribute consent
+            // before they are sent, including a batch persisted before a
+            // restart (ADR-040 §10).
+            if let Some(link) = cloud_link.as_ref() {
+                link.set_consent_source(cloud_policy_cache.clone());
+            }
 
             // ── ADR-041 §3: the durable Cloud-primary span outbox ─────────
             //
@@ -1431,6 +1437,7 @@ impl TempsPlugin for OtelPlugin {
                 Arc::new(crate::services::OutboxSpiller::new(
                     outbox,
                     local_storage.clone(),
+                    db.clone(),
                 ))
             });
 
@@ -1462,12 +1469,27 @@ impl TempsPlugin for OtelPlugin {
             // constructed, even with no Cloud link — the write-mode control
             // renders in every project's settings and must onboard rather than
             // disappear, which needs an endpoint that answers.
+            // Shared by the metric outbox worker and the settings writes that
+            // withdraw consent; see `MetricConsentGate`.
+            let metric_consent_gate = crate::storage::MetricConsentGate::default();
             let telemetry_write_modes = Arc::new({
                 let mut service = crate::services::TelemetryWriteModeService::new(db.clone())
-                    .with_policy_cache(cloud_policy_cache.clone());
+                    .with_policy_cache(cloud_policy_cache.clone())
+                    .with_metric_consent_gate(metric_consent_gate.clone());
+                if let Some(outbox) = metric_outbox.clone() {
+                    service = service.with_metric_outbox(outbox);
+                }
                 if let Some(spiller) = outbox_spiller.clone() {
                     service = service.with_spiller(
                         spiller as Arc<dyn crate::services::telemetry_write_mode::TelemetrySpiller>,
+                    );
+                }
+                // Every switch to Cloud-primary is re-checked against the link
+                // as it is when the row is written, so one racing a disconnect
+                // or approved for an earlier credential is refused.
+                if let Some(link) = cloud_link.clone() {
+                    service = service.with_live_link(
+                        link as Arc<dyn crate::services::telemetry_write_mode::LiveCloudLink>,
                     );
                 }
                 service
@@ -1709,8 +1731,10 @@ impl TempsPlugin for OtelPlugin {
             // have a service to call, and so an instance can *read* a job's
             // history whether or not a link exists today. The worker below is
             // the part that needs a link.
-            let bulk_activation =
-                Arc::new(crate::services::CloudBulkActivationService::new(db.clone()));
+            let bulk_activation = Arc::new(crate::services::CloudBulkActivationService::new(
+                db.clone(),
+                cloud_link.clone(),
+            ));
             context.register_service(bulk_activation.clone());
 
             // The span source an activation estimate reads history from, and
@@ -1817,14 +1841,18 @@ impl TempsPlugin for OtelPlugin {
                     Arc::new(crate::services::OutboxSpiller::new(
                         outbox.clone(),
                         local_storage.clone(),
+                        db.clone(),
                     ))
                 });
+                let worker_spill: Arc<dyn temps_cloud_client::outbox_worker::OutboxSpill> =
+                    spiller.clone();
                 link.set_telemetry_fallback(Arc::new(
                     crate::services::CloudPrimaryFallback::with_spiller(
                         telemetry_write_modes.clone(),
                         outbox.clone(),
                         spiller,
                         link.clone(),
+                        cloud_policy_cache.clone(),
                     ),
                 ));
 
@@ -1846,6 +1874,10 @@ impl TempsPlugin for OtelPlugin {
                 let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
                 let worker_link = link.clone();
                 let worker_outbox = outbox.clone();
+                // Queued spans are checked against each project's current
+                // consent before they ship (ADR-040 §10).
+                let worker_consent: Arc<dyn temps_cloud_client::ConsentReprojector> =
+                    cloud_policy_cache.clone();
                 tokio::spawn(async move {
                     // The sender is moved into the task so it lives exactly as
                     // long as the loop that reads it. Dropping it out here would
@@ -1856,6 +1888,8 @@ impl TempsPlugin for OtelPlugin {
                     temps_cloud_client::outbox_worker::run(
                         worker_link,
                         worker_outbox,
+                        worker_consent,
+                        worker_spill,
                         cap_source,
                         Some(observer),
                         cancel_rx,
@@ -1880,10 +1914,21 @@ impl TempsPlugin for OtelPlugin {
                 let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
                 let worker_link = link.clone();
                 let worker_outbox = outbox.clone();
+                // Queued metrics are checked against each project's current
+                // consent before they ship, like queued spans.
+                let worker_consent: Arc<dyn temps_cloud_client::ConsentReprojector> =
+                    cloud_policy_cache.clone();
+                let worker_gate = metric_consent_gate.clone();
                 tokio::spawn(async move {
                     let _cancel = cancel;
-                    crate::storage::run_metric_outbox_worker(worker_link, worker_outbox, cancel_rx)
-                        .await;
+                    crate::storage::run_metric_outbox_worker(
+                        worker_link,
+                        worker_outbox,
+                        worker_consent,
+                        worker_gate,
+                        cancel_rx,
+                    )
+                    .await;
                 });
             }
 

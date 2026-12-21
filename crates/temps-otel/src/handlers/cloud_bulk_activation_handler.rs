@@ -54,7 +54,7 @@ use uuid::Uuid;
 use crate::handlers::cloud_telemetry_handler::{
     instance_capability, link_snapshot, local_retention_days,
 };
-use crate::services::cloud_backfill::{estimate_backfill, CloudBackfillError};
+use crate::services::cloud_backfill::{estimate_backfill_from, CloudBackfillError};
 use crate::services::cloud_bulk_activation::{
     BulkJobDetail, BulkJobProjectPlan, BulkSkipReason, CloudBulkActivationError,
     EnqueueBulkJobRequest,
@@ -97,7 +97,51 @@ impl From<CloudBulkActivationError> for Problem {
                         CloudBulkActivationError::JobAlreadyActive { job_id, status }.to_string(),
                     )
                     .value("batch_id", job_id.to_string())
-                    .value("status", status.to_string())
+                    // Not `status`: that key is the Problem's numeric HTTP
+                    // status, and a string there hides the 409 from clients.
+                    .value("job_status", status.to_string())
+                    .value(
+                        "status_path",
+                        format!("/otel/cloud-telemetry/bulk-jobs/{job_id}"),
+                    )
+                    .build()
+            }
+
+            // 409: the plan is valid but describes a starting point that is no
+            // longer true. The client re-estimates and confirms the new plan.
+            CloudBulkActivationError::ResumePointChanged { .. } => {
+                problemdetails::new(axum::http::StatusCode::CONFLICT)
+                    .with_title("The Activation Plan Is Out of Date")
+                    .with_detail(error.to_string())
+            }
+
+            // 409: the plan was approved for a Temps Cloud link that is no
+            // longer the one this instance holds (disconnected, or renewed).
+            // The client re-estimates against the current link.
+            CloudBulkActivationError::CredentialChanged { .. } => {
+                ErrorBuilder::new(axum::http::StatusCode::CONFLICT)
+                    .type_("https://temps.sh/probs/bulk-activation-credential-changed")
+                    .title("The Temps Cloud Link Changed Since This Estimate")
+                    .detail(error.to_string())
+                    .value("blocked_by", "credential_changed")
+                    .build()
+            }
+
+            // 409 with the job the plan already created, so a client whose
+            // first response was lost can open that job instead of sending
+            // the same history a second time.
+            CloudBulkActivationError::PlanAlreadySubmitted { job_id, status } => {
+                ErrorBuilder::new(axum::http::StatusCode::CONFLICT)
+                    .type_("https://temps.sh/probs/bulk-activation-plan-already-submitted")
+                    .title("This Activation Plan Was Already Submitted")
+                    .detail(
+                        CloudBulkActivationError::PlanAlreadySubmitted { job_id, status }
+                            .to_string(),
+                    )
+                    .value("batch_id", job_id.to_string())
+                    // Not `status`: that key is the Problem's numeric HTTP
+                    // status, and a string there hides the 409 from clients.
+                    .value("job_status", status.to_string())
                     .value(
                         "status_path",
                         format!("/otel/cloud-telemetry/bulk-jobs/{job_id}"),
@@ -197,9 +241,17 @@ impl From<CloudBackfillError> for Problem {
                     .detail(error.to_string())
                     .build()
             }
+            CloudBackfillError::LinkChanged { .. } => {
+                ErrorBuilder::new(axum::http::StatusCode::CONFLICT)
+                    .title("The Temps Cloud Link Changed")
+                    .detail(error.to_string())
+                    .build()
+            }
 
             CloudBackfillError::Database { .. }
             | CloudBackfillError::ClickHouse { .. }
+            | CloudBackfillError::PolicyLookup { .. }
+            | CloudBackfillError::ExportSwitchLookup { .. }
             | CloudBackfillError::ProjectionFailed { .. }
             | CloudBackfillError::ShipmentRefused { .. } => {
                 problemdetails::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
@@ -535,7 +587,21 @@ pub async fn estimate_bulk_activation(
         }));
     };
 
+    // The credential this quote is for, read before the resume points are:
+    // they are delivery evidence for exactly this credential, and submitting
+    // the plan is refused if the link has been renewed or disconnected since.
+    let approved_credential_issued_at = cloud_link.credential_issued_at();
+
     let candidates = resolve_candidates(&state, scope).await?;
+
+    // A project whose earlier run stopped partway resumes at that run's
+    // cursor (ADR-042 §7), so the quote starts there too: the signed plan, the
+    // job's estimate and its percentage then count only what is left to send.
+    let wanted: Vec<(i32, DBDateTime)> = candidates
+        .iter()
+        .map(|project_id| (*project_id, window_from))
+        .collect();
+    let resume_points = state.bulk_activation.resume_points(&wanted).await?;
 
     let mut rows: Vec<BulkActivationProjectEstimateResponse> = Vec::with_capacity(candidates.len());
     let mut plan: Vec<BulkJobProjectPlan> = Vec::with_capacity(candidates.len());
@@ -576,13 +642,15 @@ pub async fn estimate_bulk_activation(
             continue;
         }
 
-        let estimate = estimate_backfill(
+        let resume_from = resume_points.get(&project_id).cloned().unwrap_or_default();
+        let estimate = estimate_backfill_from(
             source.as_ref(),
             cloud_link.as_ref(),
             &policy,
             project_id,
             window_from,
             window_to,
+            &resume_from,
         )
         .await?;
 
@@ -606,6 +674,7 @@ pub async fn estimate_bulk_activation(
             window_to,
             estimated_spans: estimate.spans,
             estimated_bytes: estimate.estimated_metered_bytes,
+            resume_from,
         });
     }
 
@@ -625,7 +694,12 @@ pub async fn estimate_bulk_activation(
     let minted = if plan.is_empty() {
         None
     } else {
-        Some(mint_plan_token(&state.plan_signing_key, &plan, now)?)
+        Some(mint_plan_token(
+            &state.plan_signing_key,
+            &plan,
+            now,
+            approved_credential_issued_at,
+        )?)
     };
 
     let active_batch_id = state
@@ -693,6 +767,8 @@ pub async fn create_bulk_activation_job(
             requested_by_user_id: auth.user_id_opt(),
             plan_hash: Some(plan.plan_hash.clone()),
             projects: plan.projects.clone(),
+            plan_token_digest: Some(plan.token_digest.clone()),
+            approved_credential_issued_at: plan.approved_credential_issued_at,
         })
         .await?;
 
@@ -1131,6 +1207,22 @@ fn percent(shipped: i64, total: i64) -> Option<f64> {
     crate::services::cloud_backfill_progress::percent_complete(shipped, total)
 }
 
+/// [`percent`], pinned to 100% once the work it measures has finished.
+///
+/// The estimate is a count taken before the run; the run sends what local
+/// storage holds when it gets there. Retention dropping old spans in between,
+/// or a count that raced late ingest, leaves `shipped` short of or past the
+/// estimate on a run that did deliver everything, and a finished job reading
+/// 97% (or a resumed one reading the fraction its predecessor left) would say
+/// work remains when none does. A total of zero still reads as "nothing to
+/// send" rather than 100%.
+fn finished_percent(shipped: i64, total: i64, finished: bool) -> Option<f64> {
+    match percent(shipped, total) {
+        Some(_) if finished => Some(100.0),
+        other => other,
+    }
+}
+
 fn build_job_response(detail: &BulkJobDetail, now: DBDateTime) -> BulkActivationJobResponse {
     let job = &detail.job;
     let (eta_seconds, eta_state) = estimate_eta(job, now);
@@ -1152,7 +1244,11 @@ fn build_job_response(detail: &BulkJobDetail, now: DBDateTime) -> BulkActivation
         estimated_bytes: job.estimated_bytes,
         spans_shipped: job.spans_shipped,
         bytes_shipped: job.bytes_shipped,
-        percent_complete: percent(job.spans_shipped, job.estimated_spans),
+        percent_complete: finished_percent(
+            job.spans_shipped,
+            job.estimated_spans,
+            job.status == BulkJobStatus::Completed,
+        ),
         eta_seconds,
         eta_state,
         observed_spans_per_sec: observed_spans_per_sec(job, now),
@@ -1209,7 +1305,11 @@ fn build_job_project_response(project: &BulkJobProject) -> BulkActivationJobProj
         estimated_bytes: project.estimated_bytes,
         spans_shipped: project.spans_shipped,
         bytes_shipped: project.bytes_shipped,
-        percent_complete: percent(project.spans_shipped, project.estimated_spans),
+        percent_complete: finished_percent(
+            project.spans_shipped,
+            project.estimated_spans,
+            project.status == BulkJobProjectStatus::Done,
+        ),
         // Only while the row is actually failed. A `done` row keeps whatever
         // the previous attempt wrote, and showing it would make a healthy
         // project read as broken.
@@ -1274,6 +1374,8 @@ mod tests {
             spans_shipped: 0,
             bytes_shipped: 0,
             plan_hash: Some("deadbeef".to_string()),
+            destination_credential_issued_at: None,
+            plan_token_digest: None,
             created_at: at("2026-09-01T12:00:00Z"),
             started_at: None,
             completed_at: None,
@@ -1491,6 +1593,69 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_job_and_its_done_projects_read_100_percent_even_off_the_estimate() {
+        // The estimate is a count taken before the run. Retention dropping
+        // spans before the run reaches them (or late ingest the count raced)
+        // leaves a run that delivered everything short of, or past, it. A
+        // completed job must not read as if work remained.
+        let mut completed = job(BulkJobStatus::Completed);
+        completed.spans_shipped = 9_700;
+        let mut short = project(4, BulkJobProjectStatus::Done);
+        short.spans_shipped = 4_700;
+        let mut over = project(5, BulkJobProjectStatus::Done);
+        over.spans_shipped = 5_200;
+        let mut empty = project(6, BulkJobProjectStatus::Done);
+        empty.estimated_spans = 0;
+
+        let response = build_job_response(
+            &BulkJobDetail {
+                job: completed,
+                projects: vec![short, over, empty],
+            },
+            at("2026-09-01T12:01:40Z"),
+        );
+
+        assert_eq!(response.percent_complete, Some(100.0));
+        assert_eq!(response.projects[0].percent_complete, Some(100.0));
+        assert_eq!(response.projects[1].percent_complete, Some(100.0));
+        assert_eq!(
+            response.projects[2].percent_complete, None,
+            "a project with nothing to send still reads as nothing to send"
+        );
+    }
+
+    #[test]
+    fn an_unfinished_job_or_project_still_reports_its_real_fraction() {
+        // Pinning applies to finished work only: a job that stopped partway
+        // (or a project still running) must keep showing what is left.
+        for status in [
+            BulkJobStatus::Running,
+            BulkJobStatus::Cancelled,
+            BulkJobStatus::Aborted,
+            BulkJobStatus::CompletedWithFailures,
+        ] {
+            let mut stopped = job(status);
+            stopped.spans_shipped = 2_000;
+            let mut backfilling = project(4, BulkJobProjectStatus::Backfilling);
+            backfilling.spans_shipped = 1_000;
+            let mut failed = project(5, BulkJobProjectStatus::Failed);
+            failed.spans_shipped = 2_500;
+
+            let response = build_job_response(
+                &BulkJobDetail {
+                    job: stopped,
+                    projects: vec![backfilling, failed],
+                },
+                at("2026-09-01T12:01:40Z"),
+            );
+
+            assert_eq!(response.percent_complete, Some(20.0), "{status}");
+            assert_eq!(response.projects[0].percent_complete, Some(20.0));
+            assert_eq!(response.projects[1].percent_complete, Some(50.0));
+        }
+    }
+
+    #[test]
     fn a_cancel_is_visible_before_the_worker_honours_it() {
         // The worker acts at the next chunk boundary, which can be minutes
         // away. Without this the UI would keep offering a Cancel button that
@@ -1556,6 +1721,66 @@ mod tests {
         let body = format!("{problem:?}");
         assert!(body.contains(&job_id.to_string()), "{body}");
         assert!(body.contains("batch_id"), "{body}");
+    }
+
+    /// The body a client parses. The job's state goes in `job_status`, never
+    /// in `status`: the console copies the HTTP status onto an error body only
+    /// when the body has no `status` of its own, so a string there hid the
+    /// 409 and the console never switched to the job.
+    async fn problem_body(problem: Problem) -> serde_json::Map<String, serde_json::Value> {
+        use axum::response::IntoResponse;
+        let response = problem.into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("problem body");
+        serde_json::from_slice(&bytes).expect("problem body is a JSON object")
+    }
+
+    #[tokio::test]
+    async fn a_conflict_reports_the_job_state_outside_the_status_field() {
+        let job_id = Uuid::new_v4();
+        for problem in [
+            Problem::from(CloudBulkActivationError::JobAlreadyActive {
+                job_id,
+                status: BulkJobStatus::Running,
+            }),
+            Problem::from(CloudBulkActivationError::PlanAlreadySubmitted {
+                job_id,
+                status: BulkJobStatus::Completed,
+            }),
+        ] {
+            let body = problem_body(problem).await;
+            assert!(
+                body.get("status").is_none_or(serde_json::Value::is_number),
+                "{body:?}"
+            );
+            assert_eq!(
+                body.get("batch_id"),
+                Some(&serde_json::json!(job_id.to_string())),
+                "{body:?}"
+            );
+            assert!(
+                body.get("job_status")
+                    .is_some_and(serde_json::Value::is_string),
+                "{body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plan_whose_resume_point_moved_is_a_409_that_asks_for_a_new_estimate() {
+        // The plan is authentic and unexpired, but another activation of the
+        // project changed where a new job would start. The client re-quotes;
+        // it is neither a malformed request nor a server fault.
+        let problem = Problem::from(CloudBulkActivationError::ResumePointChanged {
+            project_id: 7,
+            quoted: "the span after 2026-08-01T00:00:00+00:00".to_string(),
+            current: "the start of its window".to_string(),
+        });
+        assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+        let body = format!("{problem:?}");
+        assert!(body.contains("Estimate again"), "{body}");
+        assert!(body.contains("project 7"), "{body}");
     }
 
     #[test]

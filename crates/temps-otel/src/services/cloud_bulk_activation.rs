@@ -117,6 +117,11 @@ pub enum BulkAbortReason {
     /// instance-wide: the claim is process-global, so every remaining project
     /// would hit it too.
     SubmissionScopeBusy,
+    /// The link holds a different Temps Cloud credential than the one the job
+    /// was approved for: the instance was disconnected and enrolled again, or
+    /// its credential was renewed, after the approval. The job never continues
+    /// under a credential it was not approved for.
+    DestinationChanged,
 }
 
 impl BulkAbortReason {
@@ -127,6 +132,7 @@ impl BulkAbortReason {
             BulkAbortReason::CredentialRejected => "credential_rejected",
             BulkAbortReason::TelemetryExportDisabled => "telemetry_export_disabled",
             BulkAbortReason::SubmissionScopeBusy => "submission_scope_busy",
+            BulkAbortReason::DestinationChanged => "destination_changed",
         }
     }
 
@@ -155,6 +161,13 @@ impl BulkAbortReason {
                  Only one may be in flight at a time. Let it finish, then resume this job."
                     .to_string()
             }
+            BulkAbortReason::DestinationChanged => format!(
+                "This instance's Temps Cloud link changed after this job was approved (it was \
+                 disconnected and enrolled again, or its credential was renewed), so the job was \
+                 stopped rather than continued under a credential it was not approved for. \
+                 Nothing more was sent. Estimate the activation again from {CLOUD_SETUP_PATH} to \
+                 start it for the current link."
+            ),
         }
     }
 }
@@ -197,6 +210,34 @@ pub enum CloudBulkActivationError {
         from: String,
         to: String,
     },
+
+    #[error(
+        "The activation plan for project {project_id} was estimated to start at {quoted}, but \
+         a job for it would now start at {current}: another activation of this project \
+         started, finished or stopped after the estimate. Nothing was queued. Estimate again \
+         so the confirmed plan matches what would be sent."
+    )]
+    ResumePointChanged {
+        project_id: i32,
+        quoted: String,
+        current: String,
+    },
+
+    #[error(
+        "This activation was approved for the Temps Cloud credential issued at {approved}, but \
+         this instance now holds {current}: it was disconnected, or enrolled again, after the \
+         approval. Nothing was queued. Estimate the activation again so it is approved for the \
+         current link."
+    )]
+    CredentialChanged { approved: String, current: String },
+
+    #[error(
+        "This activation plan was already submitted as bulk Temps Cloud telemetry activation \
+         job {job_id}, which is {status}. A confirmed estimate creates one job, so retrying it \
+         never ships the same history twice. Open that job, or estimate again to start a new \
+         activation."
+    )]
+    PlanAlreadySubmitted { job_id: Uuid, status: BulkJobStatus },
 
     #[error(
         "Bulk Temps Cloud telemetry activation job {job_id} does not exist on this instance. \
@@ -242,6 +283,12 @@ pub struct BulkJobProjectPlan {
     /// not estimated — the job still runs and still records actuals.
     pub estimated_spans: u64,
     pub estimated_bytes: u64,
+    /// Where the estimate started counting: the cursor an earlier unfinished
+    /// run of this project left ([`CloudBulkActivationService::resume_points`]),
+    /// or the default cursor for the window's start. Enqueueing refuses a plan
+    /// whose starting point is no longer the one a new job would inherit, so
+    /// an estimate is never billed against a different range than it counted.
+    pub resume_from: CloudBackfillCursor,
 }
 
 /// Everything needed to create a job.
@@ -258,6 +305,15 @@ pub struct EnqueueBulkJobRequest {
     pub requested_by_user_id: Option<i32>,
     /// Binds an operator-path job to the exact estimate that was confirmed.
     pub plan_hash: Option<String>,
+    /// Digest of the signed plan token that was confirmed. One confirmed
+    /// estimate creates at most one job: a second submission of the same
+    /// token is refused with the first job named. `None` on the purchase path.
+    pub plan_token_digest: Option<String>,
+    /// Issue time of the Temps Cloud credential the approval was given under
+    /// (the operator's estimate, or the purchase enrollment). The job is
+    /// refused if the link holds a different credential when it is queued,
+    /// and stopped if that changes while it runs.
+    pub approved_credential_issued_at: Option<DBDateTime>,
     pub projects: Vec<BulkJobProjectPlan>,
 }
 
@@ -288,11 +344,45 @@ impl BulkJobDetail {
 /// Reads and writes the bulk activation job tables.
 pub struct CloudBulkActivationService {
     db: Arc<DatabaseConnection>,
+    /// The link whose credential a job is approved for. `None` on an instance
+    /// with no Cloud link, where no job can run and nothing is ever stale.
+    link: Option<Arc<temps_cloud_client::CloudLink>>,
 }
 
 impl CloudBulkActivationService {
-    pub fn new(db: Arc<DatabaseConnection>) -> Self {
-        Self { db }
+    pub fn new(
+        db: Arc<DatabaseConnection>,
+        link: Option<Arc<temps_cloud_client::CloudLink>>,
+    ) -> Self {
+        Self { db, link }
+    }
+
+    /// When the link's current credential was issued. A job approved for a
+    /// different credential, and the resume cursors its runs left, belong to
+    /// another destination.
+    fn credential_issued_at(&self) -> Option<DBDateTime> {
+        self.link
+            .as_ref()
+            .and_then(|link| link.credential_issued_at())
+    }
+
+    /// Whether `job` may still run under the link as it is now.
+    fn targets_current_credential(&self, job: &BulkJob) -> bool {
+        match self.link.as_ref() {
+            Some(link) => job_targets_credential(job, link.credential_issued_at()),
+            None => true,
+        }
+    }
+
+    /// Why the active job can no longer run under the link as it is now, if
+    /// it cannot: the link is gone (a disconnect stops the job), or it holds a
+    /// credential the job was not approved for.
+    fn stale_job_reason(&self, job: &BulkJob) -> Option<BulkAbortReason> {
+        let link = self.link.as_ref()?;
+        if !link.is_linked() {
+            return Some(BulkAbortReason::NotLinked);
+        }
+        (!self.targets_current_credential(job)).then_some(BulkAbortReason::DestinationChanged)
     }
 
     // ── Creation and cancellation (the P2/P3 seam) ───────────────────────
@@ -325,6 +415,37 @@ impl CloudBulkActivationService {
             }
         }
 
+        // The approval was given under one credential. A disconnect, another
+        // enrollment or a renewal since then means it does not carry over.
+        if let Some(link) = self.link.as_ref() {
+            let current = link.credential_issued_at();
+            if !link.is_linked()
+                || link.is_disconnecting()
+                || current != request.approved_credential_issued_at
+            {
+                return Err(CloudBulkActivationError::CredentialChanged {
+                    approved: describe_credential(request.approved_credential_issued_at),
+                    current: if link.is_linked() && !link.is_disconnecting() {
+                        describe_credential(current)
+                    } else {
+                        "no Temps Cloud credential".to_string()
+                    },
+                });
+            }
+        }
+
+        // A confirmed estimate creates one job. A retry of the same token —
+        // after a lost response, even after that job finished — is pointed at
+        // it instead of shipping the same history again.
+        if let Some(digest) = request.plan_token_digest.as_deref() {
+            if let Some(existing) = self.job_for_plan_token(digest).await? {
+                return Err(CloudBulkActivationError::PlanAlreadySubmitted {
+                    job_id: existing.id,
+                    status: existing.status,
+                });
+            }
+        }
+
         // Checked here for the good error message, and again by the partial
         // unique index underneath for the race. Both are needed: the check
         // alone loses a race, the index alone reports a constraint name.
@@ -333,6 +454,22 @@ impl CloudBulkActivationService {
                 job_id: active.job.id,
                 status: active.job.status,
             });
+        }
+
+        // ADR-042 §7: a Retry or Resume is a new job, but batches an earlier
+        // job already had acknowledged are gone and billed. Start each project
+        // where its last unfinished run stopped, or they ship again under new
+        // submission ids.
+        let carried = self.carried_cursors(&request.projects).await?;
+        for plan in &request.projects {
+            let current = carried.get(&plan.project_id).cloned().unwrap_or_default();
+            if current != plan.resume_from {
+                return Err(CloudBulkActivationError::ResumePointChanged {
+                    project_id: plan.project_id,
+                    quoted: describe_resume_point(&plan.resume_from),
+                    current: describe_resume_point(&current),
+                });
+            }
         }
 
         let job_id = Uuid::new_v4();
@@ -363,6 +500,8 @@ impl CloudBulkActivationService {
             spans_shipped: Set(0),
             bytes_shipped: Set(0),
             plan_hash: Set(request.plan_hash.clone()),
+            destination_credential_issued_at: Set(request.approved_credential_issued_at),
+            plan_token_digest: Set(request.plan_token_digest.clone()),
             created_at: Set(now),
             started_at: Set(None),
             completed_at: Set(None),
@@ -379,6 +518,14 @@ impl CloudBulkActivationService {
                 // rather than a constraint name — the caller's next move is to
                 // watch that job, and it cannot do that from a `DbErr`.
                 let _ = transaction.rollback().await;
+                if let Some(digest) = request.plan_token_digest.as_deref() {
+                    if let Some(existing) = self.job_for_plan_token(digest).await? {
+                        return Err(CloudBulkActivationError::PlanAlreadySubmitted {
+                            job_id: existing.id,
+                            status: existing.status,
+                        });
+                    }
+                }
                 if let Some(active) = self.active_job().await? {
                     return Err(CloudBulkActivationError::JobAlreadyActive {
                         job_id: active.job.id,
@@ -394,6 +541,7 @@ impl CloudBulkActivationService {
         };
 
         for plan in &request.projects {
+            let resume = carried.get(&plan.project_id).cloned().unwrap_or_default();
             job_projects::ActiveModel {
                 job_id: Set(job_id),
                 project_id: Set(plan.project_id),
@@ -405,9 +553,9 @@ impl CloudBulkActivationService {
                 estimated_bytes: Set(clamp_to_i64(plan.estimated_bytes)),
                 spans_shipped: Set(0),
                 bytes_shipped: Set(0),
-                resume_start_time: Set(None),
-                resume_row_id: Set(None),
-                resume_span_id: Set(None),
+                resume_start_time: Set(resume.last_start_time),
+                resume_row_id: Set(resume.last_row_id),
+                resume_span_id: Set(resume.last_span_id),
                 last_error: Set(None),
                 started_at: Set(None),
                 completed_at: Set(None),
@@ -446,6 +594,97 @@ impl CloudBulkActivationService {
         })
     }
 
+    /// The resume cursor each planned project inherits from its most recent
+    /// earlier run, read in one query.
+    async fn carried_cursors(
+        &self,
+        plans: &[BulkJobProjectPlan],
+    ) -> Result<std::collections::HashMap<i32, CloudBackfillCursor>, CloudBulkActivationError> {
+        let wanted: Vec<(i32, DBDateTime)> = plans
+            .iter()
+            .map(|plan| (plan.project_id, plan.window_from))
+            .collect();
+        self.resume_points(&wanted).await
+    }
+
+    /// Where a new job's run for each `(project_id, window_from)` would start:
+    /// the cursor of the project's most recent earlier run, read in one query.
+    /// A project absent from the answer starts at its window's beginning.
+    ///
+    /// Inherited only when that run did not finish (a `done` row means the
+    /// history was delivered, and a new job for the project is a deliberate
+    /// re-send), it got far enough to record a cursor, and its window started
+    /// no later than the new one: otherwise the cursor would skip history the
+    /// earlier run never covered.
+    ///
+    /// The estimate behind a plan token reads the same answer, so the quote an
+    /// operator confirms counts only what the job will actually send.
+    pub async fn resume_points(
+        &self,
+        wanted: &[(i32, DBDateTime)],
+    ) -> Result<std::collections::HashMap<i32, CloudBackfillCursor>, CloudBulkActivationError> {
+        if wanted.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let project_ids: Vec<i32> = wanted.iter().map(|(project_id, _)| *project_id).collect();
+        let mut earlier =
+            job_projects::Entity::find().filter(job_projects::Column::ProjectId.is_in(project_ids));
+        // A cursor is delivery evidence for the credential its job was
+        // approved for. One left by a job approved for another credential says
+        // nothing about what this destination holds, so it is not inherited.
+        // Nor is one from a job that recorded no credential, unless the link
+        // records none either: that job's destination is unknown
+        // (`job_targets_credential`).
+        if self.link.is_some() {
+            let same_credential = match self.credential_issued_at() {
+                Some(issued_at) => sea_orm::Condition::all()
+                    .add(bulk_jobs::Column::DestinationCredentialIssuedAt.eq(issued_at)),
+                None => sea_orm::Condition::all()
+                    .add(bulk_jobs::Column::DestinationCredentialIssuedAt.is_null()),
+            };
+            earlier = earlier.filter(
+                job_projects::Column::JobId.in_subquery(
+                    sea_orm::sea_query::Query::select()
+                        .column(bulk_jobs::Column::Id)
+                        .from(bulk_jobs::Entity)
+                        .cond_where(same_credential)
+                        .to_owned(),
+                ),
+            );
+        }
+        // Only the most recent qualifying run of each project matters, so the
+        // database returns exactly that one (`DISTINCT ON`): the read is
+        // bounded by the number of projects asked about, not by how many
+        // activation attempts they have ever had.
+        let latest: std::collections::HashMap<i32, BulkJobProject> = earlier
+            .filter(
+                sea_orm::Condition::any()
+                    .add(job_projects::Column::Status.eq(BulkJobProjectStatus::Done))
+                    .add(job_projects::Column::ResumeStartTime.is_not_null()),
+            )
+            .distinct_on([job_projects::Column::ProjectId])
+            .order_by_asc(job_projects::Column::ProjectId)
+            .order_by_desc(job_projects::Column::Id)
+            .all(self.db.as_ref())
+            .await
+            .map_err(|source| CloudBulkActivationError::Store {
+                operation: "read the resume cursors of earlier runs",
+                source,
+            })?
+            .into_iter()
+            .map(|row| (row.project_id, row))
+            .collect();
+        Ok(wanted
+            .iter()
+            .filter_map(|(project_id, window_from)| {
+                let row = latest.get(project_id)?;
+                let unfinished = row.status != BulkJobProjectStatus::Done;
+                (unfinished && row.window_from <= *window_from)
+                    .then(|| (*project_id, cursor_of(row)))
+            })
+            .collect())
+    }
+
     /// Ask a job to stop.
     ///
     /// Only records the request; the worker honours it at the next chunk
@@ -479,7 +718,62 @@ impl CloudBulkActivationService {
     // ── Reads ────────────────────────────────────────────────────────────
 
     /// The job the worker should be running, if any.
+    ///
+    /// A pending or running job that can no longer run under the link is
+    /// aborted here rather than returned: with [`BulkAbortReason::NotLinked`]
+    /// once the instance is disconnected, and with
+    /// [`BulkAbortReason::DestinationChanged`] when the link holds a credential
+    /// the job was not approved for. No caller (the worker, a new enqueue, the
+    /// purchase path) may treat such a job as the instance's active work. Read
+    /// on every call, so the abort also happens after a restart.
     pub async fn active_job(&self) -> Result<Option<BulkJobDetail>, CloudBulkActivationError> {
+        let Some(detail) = self.find_active_job().await? else {
+            return Ok(None);
+        };
+        let Some(reason) = self.stale_job_reason(&detail.job) else {
+            return Ok(Some(detail));
+        };
+        self.abort_stale_job(&detail, reason).await?;
+        // At most one job is active (a unique index enforces it), so there is
+        // nothing else to return.
+        Ok(None)
+    }
+
+    /// The job created from the plan token whose digest is `digest`, if any.
+    async fn job_for_plan_token(
+        &self,
+        digest: &str,
+    ) -> Result<Option<BulkJob>, CloudBulkActivationError> {
+        bulk_jobs::Entity::find()
+            .filter(bulk_jobs::Column::PlanTokenDigest.eq(digest))
+            .one(self.db.as_ref())
+            .await
+            .map_err(|source| CloudBulkActivationError::Store {
+                operation: "find the job a plan token already created",
+                source,
+            })
+    }
+
+    /// Abort a job that can no longer run under the link, putting any project
+    /// it had in flight back to `pending`.
+    async fn abort_stale_job(
+        &self,
+        detail: &BulkJobDetail,
+        reason: BulkAbortReason,
+    ) -> Result<BulkJob, CloudBulkActivationError> {
+        for project in &detail.projects {
+            if matches!(
+                project.status,
+                BulkJobProjectStatus::Switching | BulkJobProjectStatus::Backfilling
+            ) {
+                self.release_project_to_pending(detail.job.id, project.project_id)
+                    .await?;
+            }
+        }
+        self.abort_job(detail.job.id, reason).await
+    }
+
+    async fn find_active_job(&self) -> Result<Option<BulkJobDetail>, CloudBulkActivationError> {
         let job = bulk_jobs::Entity::find()
             .filter(
                 bulk_jobs::Column::Status.is_in([BulkJobStatus::Running, BulkJobStatus::Pending]),
@@ -1070,6 +1364,39 @@ fn clamp_to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
+/// Whether `job` was approved for the credential issued at `current`.
+///
+/// Jobs record the credential they were approved for. A row that records
+/// none, from before that was recorded, was approved for an unknown
+/// credential: it is approved only while the link records none either. Once
+/// the link holds a recorded credential, "created after it was issued" is not
+/// proof of approval (the job would adopt a renewed credential and switch
+/// projects to Cloud-primary under it), so the job stops and the operator
+/// estimates again.
+pub fn job_targets_credential(job: &BulkJob, current: Option<DBDateTime>) -> bool {
+    match (job.destination_credential_issued_at, current) {
+        (Some(approved), Some(current)) => approved == current,
+        (None, None) => true,
+        (Some(_), None) | (None, Some(_)) => false,
+    }
+}
+
+/// A credential for an error message: when it was issued, never the secret.
+fn describe_credential(issued_at: Option<DBDateTime>) -> String {
+    match issued_at {
+        Some(at) => at.to_rfc3339(),
+        None => "an unrecorded time".to_string(),
+    }
+}
+
+/// A resume point as an operator reads it in an error message.
+fn describe_resume_point(cursor: &CloudBackfillCursor) -> String {
+    match cursor.last_start_time {
+        Some(start_time) => format!("the span after {}", start_time.to_rfc3339()),
+        None => "the start of its window".to_string(),
+    }
+}
+
 /// The resume cursor a project row carries, as the backfill wants it.
 ///
 /// A fresh row yields [`CloudBackfillCursor::default`], which
@@ -1121,12 +1448,82 @@ mod tests {
             spans_shipped: 0,
             bytes_shipped: 0,
             plan_hash: None,
+            destination_credential_issued_at: None,
+            plan_token_digest: None,
             created_at: chrono::Utc::now(),
             started_at: None,
             completed_at: None,
             cancel_requested_at: None,
             abort_reason: None,
         }
+    }
+
+    #[tokio::test]
+    async fn resume_points_read_one_row_per_project_not_every_earlier_run() {
+        // The estimate and the enqueue both ask for resume points. Reading
+        // every earlier run and keeping the newest in memory made that cost
+        // grow with a project's whole activation history; the database now
+        // returns only the newest qualifying run of each project.
+        use sea_orm::MockDatabase;
+        let mut unfinished = project_row(BulkJobProjectStatus::Failed);
+        unfinished.resume_start_time = Some(unfinished.window_from + chrono::Duration::hours(1));
+        unfinished.resume_row_id = Some(41);
+        let window_from = unfinished.window_from;
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![unfinished]])
+                .into_connection(),
+        );
+        let service = CloudBulkActivationService::new(db.clone(), None);
+
+        let points = service
+            .resume_points(&[(7, window_from), (8, window_from)])
+            .await
+            .expect("resume points");
+        assert_eq!(points.len(), 1, "only project 7 has an unfinished run");
+        assert_eq!(points[&7].last_row_id, Some(41));
+
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("sole test database owner")
+            .into_transaction_log();
+        let sql = format!("{log:?}");
+        assert_eq!(log.len(), 1, "{sql}");
+        assert!(sql.contains("DISTINCT ON"), "one row per project: {sql}");
+        assert!(
+            sql.contains(r#"ORDER BY \"cloud_telemetry_bulk_job_projects\".\"project_id\" ASC, \"cloud_telemetry_bulk_job_projects\".\"id\" DESC"#),
+            "the newest run of each project is the one kept: {sql}"
+        );
+    }
+
+    #[test]
+    fn a_job_targets_only_the_credential_it_was_approved_for() {
+        let issued = chrono::Utc::now() - chrono::Duration::hours(2);
+        let renewed = issued + chrono::Duration::hours(1);
+        let approved_for = |at: Option<DBDateTime>| BulkJob {
+            destination_credential_issued_at: at,
+            created_at: issued + chrono::Duration::minutes(30),
+            ..job_row(BulkJobStatus::Pending)
+        };
+
+        assert!(job_targets_credential(
+            &approved_for(Some(issued)),
+            Some(issued)
+        ));
+        assert!(
+            !job_targets_credential(&approved_for(Some(issued)), Some(renewed)),
+            "a renewed or re-linked credential is another destination"
+        );
+        assert!(
+            !job_targets_credential(&approved_for(Some(issued)), None),
+            "a disconnected link is no destination at all"
+        );
+        // A row from before the credential was recorded was approved for an
+        // unknown credential: never for one the link records, even one issued
+        // before the row was created.
+        assert!(!job_targets_credential(&approved_for(None), Some(issued)));
+        assert!(!job_targets_credential(&approved_for(None), Some(renewed)));
+        assert!(job_targets_credential(&approved_for(None), None));
     }
 
     #[test]

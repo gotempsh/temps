@@ -48,7 +48,7 @@
 //! there. [`CloudPolicyCache::resolve_project`] keeps the three outcomes apart
 //! for callers that can act on the difference.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -227,10 +227,11 @@ struct ProjectPolicyRow {
     cloud_telemetry_attribute_allowlist: Vec<String>,
     cloud_telemetry_write_mode: CloudTelemetryWriteMode,
     cloud_analytics_write_mode: CloudAnalyticsWriteMode,
-    /// Read, but only acted on by [`CloudPolicyCache::resolve_project`]: a
-    /// soft-deleted project is "gone" to an operator naming it on a command
-    /// line, while the ingest path has no reason to care — spans still arriving
-    /// for it are still spans it was told to mirror.
+    /// Acted on by [`CloudPolicyCache::resolve_project`], where a soft-deleted
+    /// project is "gone" to an operator naming it on a command line, and by
+    /// the consent read before queued spans leave, where it consents to the
+    /// metered shape only. The ingest path has no reason to care: spans still
+    /// arriving for it are still spans it was told to mirror.
     deleted_at: Option<DBDateTime>,
 }
 
@@ -244,6 +245,11 @@ pub struct CloudPolicyCache {
     db: Arc<DatabaseConnection>,
     ttl: Duration,
     entries: Mutex<HashMap<i32, CacheEntry>>,
+    /// Bumped by every invalidation, under the `entries` lock. A fill records
+    /// it before its `SELECT` and caches nothing if it moved meanwhile: the
+    /// rows it read may predate the change that invalidated, and caching them
+    /// would restore the withdrawn consent for a whole TTL.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl CloudPolicyCache {
@@ -256,7 +262,13 @@ impl CloudPolicyCache {
             db,
             ttl,
             entries: Mutex::new(HashMap::new()),
+            generation: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The invalidation generation a fill observes before it reads.
+    fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Resolve the policy for every distinct project id in `project_ids`.
@@ -295,6 +307,7 @@ impl CloudPolicyCache {
             return resolved;
         }
 
+        let generation = self.generation();
         let rows = match self.fetch_policy_rows(&missing).await {
             Ok(rows) => rows,
             Err(error) => {
@@ -310,7 +323,7 @@ impl CloudPolicyCache {
             }
         };
 
-        for (project_id, policy) in self.cache_rows(&rows) {
+        for (project_id, policy) in self.cache_rows(&rows, generation) {
             resolved.insert(project_id, policy);
         }
 
@@ -344,11 +357,12 @@ impl CloudPolicyCache {
         &self,
         project_id: i32,
     ) -> Result<CloudTelemetryPolicy, CloudPolicyError> {
+        let generation = self.generation();
         let rows = self
             .fetch_policy_rows(&[project_id])
             .await
             .map_err(|source| CloudPolicyError::Lookup { project_id, source })?;
-        self.cache_rows(&rows);
+        self.cache_rows(&rows, generation);
 
         rows.iter()
             .find(|row| row.id == project_id && row.deleted_at.is_none())
@@ -377,9 +391,23 @@ impl CloudPolicyCache {
     }
 
     /// Store freshly-read rows and hand back the policies they resolved to.
-    fn cache_rows(&self, rows: &[ProjectPolicyRow]) -> Vec<(i32, CloudTelemetryPolicy)> {
+    ///
+    /// `read_generation` is [`Self::generation`] from before the rows were
+    /// read. If an invalidation happened since, the rows are still returned
+    /// to this caller but not cached, so the next lookup reads the new row.
+    fn cache_rows(
+        &self,
+        rows: &[ProjectPolicyRow],
+        read_generation: u64,
+    ) -> Vec<(i32, CloudTelemetryPolicy)> {
         let now = Instant::now();
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if self.generation() != read_generation {
+            return rows
+                .iter()
+                .map(|row| (row.id, CloudTelemetryPolicy::from_project_row(row)))
+                .collect();
+        }
         // Prune before inserting so a long-lived process cannot accumulate an
         // entry per project that ever sent a span.
         entries.retain(|_, entry| entry.resolved_at.elapsed() < self.ttl * 2);
@@ -404,18 +432,73 @@ impl CloudPolicyCache {
     /// Used after an operator edits fidelity so the change is visible on the
     /// very next batch rather than up to one TTL later.
     pub fn invalidate_all(&self) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        entries.clear();
     }
 
-    /// Forget the cached decision for one project.
+    /// Forget the cached decision for one project, and stop any lookup
+    /// already in flight from caching what it read before this call.
     pub fn invalidate(&self, project_id: i32) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&project_id);
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        entries.remove(&project_id);
+    }
+}
+
+/// Each project's Cloud attribute consent as stored now, for the outbox
+/// worker and the mirror flush to apply before anything leaves (ADR-040 §10).
+/// Reads the rows uncached: a key removed a moment ago must not be served from
+/// a cache entry filled before it. A project below `queryable` allows no
+/// attribute; a project that no longer exists is absent, which allows none.
+#[async_trait::async_trait]
+impl temps_cloud_client::ConsentReprojector for CloudPolicyCache {
+    async fn current_consent(
+        &self,
+        project_ids: &[i32],
+    ) -> Result<temps_cloud_client::AttributeConsent, temps_cloud_client::ConsentLookupError> {
+        if project_ids.is_empty() {
+            return Ok(temps_cloud_client::AttributeConsent::default());
+        }
+        let generation = self.generation();
+        let rows = self.fetch_policy_rows(project_ids).await.map_err(|error| {
+            temps_cloud_client::ConsentLookupError {
+                project_ids: project_ids.to_vec(),
+                reason: error.to_string(),
+            }
+        })?;
+        // Live rows only: a project deleted after its spans were queued no
+        // longer consents to anything beyond the metered shape, even though
+        // the cache (which the ingest path reads) still holds its row.
+        let live: HashSet<i32> = rows
+            .iter()
+            .filter(|row| row.deleted_at.is_none())
+            .map(|row| row.id)
+            .collect();
+        let policies: HashMap<i32, CloudTelemetryPolicy> =
+            self.cache_rows(&rows, generation).into_iter().collect();
+        // Every project asked about is answered, so the caller can tell
+        // "answered: metered only" from "never asked".
+        Ok(temps_cloud_client::AttributeConsent::new(
+            project_ids
+                .iter()
+                .map(|project_id| {
+                    let consent = match policies.get(project_id) {
+                        Some(policy)
+                            if live.contains(project_id) && policy.fidelity.is_queryable() =>
+                        {
+                            temps_cloud_client::ProjectConsent::Queryable {
+                                allowed_keys: policy.attribute_allowlist.iter().cloned().collect(),
+                            }
+                        }
+                        _ => temps_cloud_client::ProjectConsent::MeteredOnly,
+                    };
+                    (*project_id, consent)
+                })
+                .collect(),
+        ))
     }
 }
 
@@ -698,6 +781,168 @@ mod tests {
             CloudTelemetryFidelity::Metered,
             "lowering fidelity must take effect without a restart"
         );
+    }
+
+    #[tokio::test]
+    async fn a_lookup_that_read_before_an_invalidation_does_not_cache_the_old_row() {
+        // The interleaving, step by step: a miss records the generation and
+        // reads the row while it still allows `url.path`; the operator then
+        // removes the key and the write path invalidates; only then does the
+        // miss reach `cache_rows`. Caching that read would restore the
+        // withdrawn key for a whole TTL.
+        let cache = cache_with(vec![
+            vec![row(7, CloudTelemetryFidelity::Queryable, &["url.path"])],
+            vec![row(7, CloudTelemetryFidelity::Queryable, &[])],
+        ]);
+        let generation = cache.generation();
+        let stale = cache
+            .fetch_policy_rows(&[7])
+            .await
+            .expect("the in-flight lookup reads the old row");
+        cache.invalidate(7);
+        let answered = cache.cache_rows(&stale, generation);
+        assert_eq!(
+            answered.len(),
+            1,
+            "the in-flight caller still gets its answer"
+        );
+
+        let policy = cache.policy_for(7).await;
+        assert!(
+            !policy.allows_attribute("url.path"),
+            "the next lookup must read the row written after the invalidation"
+        );
+    }
+
+    /// A queued span as the queryable projection captured it.
+    fn wire_span(attributes: &[(&str, &str)]) -> temps_cloud_protocol::SpanRecord {
+        temps_cloud_protocol::SpanRecord {
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".into(),
+            span_id: "00f067aa0ba902b7".into(),
+            name: "GET /orders/{id}".into(),
+            attributes: attributes
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            project_ref: "project-pseudonym".into(),
+            service_name: Some("orders".into()),
+            ..Default::default()
+        }
+    }
+
+    fn pseudonym(domain: &'static str, value: &str) -> Option<String> {
+        Some(format!("{domain}-pseudonym-of-{value}"))
+    }
+
+    fn assert_metered_shape(span: &temps_cloud_protocol::SpanRecord) {
+        assert_eq!(
+            span,
+            &temps_cloud_protocol::SpanRecord {
+                trace_id: "trace-pseudonym-of-4bf92f3577b34da6a3ce929d0e0e4736".into(),
+                span_id: "span-pseudonym-of-00f067aa0ba902b7".into(),
+                name: "span".into(),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_span_loses_a_key_removed_after_it_was_enqueued() {
+        use temps_cloud_client::ConsentReprojector;
+        // Enqueued while `url.path` and `gen_ai.request.model` were allowed;
+        // the operator has since removed `url.path`. A cached entry from before
+        // the removal must not be what decides.
+        let cache = cache_with(vec![
+            vec![row(
+                7,
+                CloudTelemetryFidelity::Queryable,
+                &["url.path", "gen_ai.request.model"],
+            )],
+            vec![row(
+                7,
+                CloudTelemetryFidelity::Queryable,
+                &["gen_ai.request.model"],
+            )],
+        ]);
+        assert!(cache.policy_for(7).await.allows_attribute("url.path"));
+
+        let consent = cache.current_consent(&[7]).await.expect("consent read");
+        let span = consent
+            .apply(
+                Some(7),
+                wire_span(&[("url.path", "/orders/42"), ("gen_ai.request.model", "m-1")]),
+                &pseudonym,
+            )
+            .expect("still queryable, so it leaves");
+        let kept: Vec<&str> = span.attributes.keys().map(String::as_str).collect();
+        assert_eq!(kept, vec!["gen_ai.request.model"]);
+        assert_eq!(span.name, "GET /orders/{id}");
+    }
+
+    #[tokio::test]
+    async fn queued_spans_of_a_project_below_queryable_or_gone_leave_only_the_metered_shape() {
+        // ADR-040 §10: lowering fidelity reaches what is already queued.
+        // Removing attributes alone would still send the real name and ids,
+        // the service and the project pseudonym.
+        use temps_cloud_client::ConsentReprojector;
+        let cache = cache_with(vec![vec![row(
+            7,
+            CloudTelemetryFidelity::Metered,
+            &["url.path"],
+        )]]);
+        let consent = cache.current_consent(&[7, 8]).await.expect("consent read");
+        assert!(
+            consent.covers(8),
+            "a vanished project is answered, not skipped"
+        );
+        for project_id in [7, 8] {
+            let shipped = consent
+                .apply(
+                    Some(project_id),
+                    wire_span(&[("url.path", "/orders/42")]),
+                    &pseudonym,
+                )
+                .expect("the metered shape still leaves");
+            assert_metered_shape(&shipped);
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_spans_of_a_project_deleted_after_they_were_claimed_leave_only_the_metered_shape(
+    ) {
+        // The claim checks `deleted_at` before the deletion fence is set; the
+        // consent read happens after. A deleted project's row still reads
+        // back queryable, and must not be what lets its spans leave as such.
+        use temps_cloud_client::ConsentReprojector;
+        let cache = cache_with(vec![vec![
+            row(6, CloudTelemetryFidelity::Queryable, &["url.path"]),
+            deleted_row(7, CloudTelemetryFidelity::Queryable, &["url.path"]),
+        ]]);
+        let consent = cache.current_consent(&[6, 7]).await.expect("consent read");
+
+        let live = consent
+            .apply(Some(6), wire_span(&[("url.path", "/a")]), &pseudonym)
+            .expect("a live queryable project's span leaves");
+        assert_eq!(live.attributes.len(), 1, "the live project keeps its key");
+        let deleted = consent
+            .apply(Some(7), wire_span(&[("url.path", "/b")]), &pseudonym)
+            .expect("the metered shape still leaves");
+        assert_metered_shape(&deleted);
+    }
+
+    #[tokio::test]
+    async fn a_consent_that_cannot_be_read_is_an_error_not_a_guess() {
+        use temps_cloud_client::ConsentReprojector;
+        let cache = CloudPolicyCache::new(Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_errors([DbErr::Custom("connection reset".into())])
+                .into_connection(),
+        ));
+        let error = cache
+            .current_consent(&[7])
+            .await
+            .expect_err("the lookup failed");
+        assert_eq!(error.project_ids, vec![7]);
     }
 
     #[tokio::test]

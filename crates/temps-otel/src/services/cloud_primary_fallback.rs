@@ -97,13 +97,22 @@ pub struct OutboxSpiller {
     /// are on their way back from Cloud, and routing them would send them
     /// straight back out again.
     local_storage: Arc<dyn OtelStorage>,
+    /// Where each spill's time range is recorded, so the read path serves it
+    /// from the local store and the local store stays required while it is
+    /// retained (see [`crate::services::telemetry_spill_windows`]).
+    db: Arc<sea_orm::DatabaseConnection>,
 }
 
 impl OutboxSpiller {
-    pub fn new(outbox: Arc<SpanOutbox>, local_storage: Arc<dyn OtelStorage>) -> Self {
+    pub fn new(
+        outbox: Arc<SpanOutbox>,
+        local_storage: Arc<dyn OtelStorage>,
+        db: Arc<sea_orm::DatabaseConnection>,
+    ) -> Self {
         Self {
             outbox,
             local_storage,
+            db,
         }
     }
 
@@ -138,40 +147,134 @@ impl OutboxSpiller {
             if claimed.is_empty() {
                 break;
             }
-
-            let ids: Vec<i64> = claimed.iter().map(|row| row.id).collect();
-            let spans: Vec<SpanRecord> = claimed
-                .iter()
-                .map(|row| rehydrate(row.project_id, &row.span))
-                .collect();
-            let count = spans.len();
-
-            if let Err(error) = self.local_storage.store_spans(spans).await {
-                tracing::error!(
-                    spans = count,
-                    %error,
-                    "Could not write queued Cloud-primary spans back to local storage; they \
-                     remain queued rather than being discarded"
-                );
-                break;
+            match self.spill_batch(claimed).await {
+                Some(count) => spilled += count,
+                None => break,
             }
-
-            if let Err(error) = self.outbox.mark_spilled(&ids).await {
-                // The spans are safely in local storage. Failing to mark them
-                // means a later drain may ship them to Cloud as well, which is
-                // duplication rather than loss — the safe side of this trade.
-                tracing::warn!(
-                    rows = ids.len(),
-                    %error,
-                    "Wrote queued spans to local storage but could not mark them spilled; they \
-                     may also be delivered to Cloud if the link returns"
-                );
-                break;
-            }
-            spilled += count;
         }
 
         spilled
+    }
+
+    /// Write exactly the pending rows `row_ids` into the local span store,
+    /// then mark them spilled. Other rows of the same projects are untouched.
+    pub async fn spill_rows(&self, row_ids: &[i64]) -> usize {
+        let mut spilled = 0usize;
+        for ids in row_ids.chunks(SPILL_BATCH as usize) {
+            let claimed = match self.outbox.pending_by_ids(ids).await {
+                Ok(claimed) => claimed,
+                Err(error) => {
+                    tracing::error!(
+                        rows = ids.len(),
+                        %error,
+                        "Could not read queued Cloud-primary spans to write them back to local \
+                         storage; they remain queued"
+                    );
+                    break;
+                }
+            };
+            if claimed.is_empty() {
+                continue;
+            }
+            match self.spill_batch(claimed).await {
+                Some(count) => spilled += count,
+                None => break,
+            }
+        }
+        spilled
+    }
+
+    /// Record where `claimed` will land, write it locally, then settle it.
+    /// `None` when a step failed and the rows stay queued.
+    async fn spill_batch(&self, claimed: Vec<temps_cloud_client::ClaimedSpan>) -> Option<usize> {
+        let ids: Vec<i64> = claimed.iter().map(|row| row.id).collect();
+        let spans: Vec<SpanRecord> = claimed
+            .iter()
+            .map(|row| rehydrate(row.project_id, &row.span))
+            .collect();
+        let count = spans.len();
+
+        // Recorded before the write: spans on disk with no record of where
+        // they are would be unreadable, and the decommission signal would call
+        // the store that holds them unneeded.
+        if let Err(error) = self.record_placement(&spans).await {
+            tracing::error!(
+                spans = count,
+                %error,
+                "Could not record where queued Cloud-primary spans would be written locally, so \
+                 they were not written; they remain queued rather than being stored where no \
+                 read would find them"
+            );
+            return None;
+        }
+
+        if let Err(error) = self.local_storage.store_spans(spans).await {
+            tracing::error!(
+                spans = count,
+                %error,
+                "Could not write queued Cloud-primary spans back to local storage; they \
+                 remain queued rather than being discarded"
+            );
+            return None;
+        }
+
+        if let Err(error) = self.outbox.mark_spilled(&ids).await {
+            // The spans are safely in local storage. Failing to mark them
+            // means a later drain may ship them to Cloud as well, which is
+            // duplication rather than loss — the safe side of this trade.
+            tracing::warn!(
+                rows = ids.len(),
+                %error,
+                "Wrote queued spans to local storage but could not mark them spilled; they \
+                 may also be delivered to Cloud if the link returns"
+            );
+            return None;
+        }
+        Some(count)
+    }
+
+    /// One spill range per project in `spans`, from its earliest start to its
+    /// latest end.
+    async fn record_placement(&self, spans: &[SpanRecord]) -> Result<(), sea_orm::DbErr> {
+        let mut ranges: std::collections::BTreeMap<
+            i32,
+            (temps_core::DBDateTime, temps_core::DBDateTime, i64),
+        > = std::collections::BTreeMap::new();
+        for span in spans {
+            let entry =
+                ranges
+                    .entry(span.project_id)
+                    .or_insert((span.start_time, span.end_time, 0));
+            entry.0 = entry.0.min(span.start_time);
+            entry.1 = entry.1.max(span.end_time);
+            entry.2 += 1;
+        }
+        for (project_id, (from, to, count)) in ranges {
+            crate::services::telemetry_spill_windows::record_spill_window(
+                self.db.as_ref(),
+                project_id,
+                from,
+                to,
+                count,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+/// The outbox worker's hook for a project whose queued spans may no longer go
+/// to Cloud as queryable data: they are written back here rather than replaced
+/// by a metered placeholder (ADR-040 §10). Bounded like a settings spill, so a
+/// slow local store cannot hold the drain for long.
+#[async_trait]
+impl temps_cloud_client::outbox_worker::OutboxSpill for OutboxSpiller {
+    async fn spill_projects(&self, project_ids: &[i32]) -> usize {
+        self.spill(project_ids, SETTINGS_SPILL_BUDGET).await
+    }
+
+    async fn spill_rows(&self, row_ids: &[i64]) -> usize {
+        OutboxSpiller::spill_rows(self, row_ids).await
     }
 }
 
@@ -188,6 +291,9 @@ pub struct CloudPrimaryFallback {
     outbox: Arc<SpanOutbox>,
     spiller: Arc<OutboxSpiller>,
     link: Arc<CloudLink>,
+    /// Re-applies each project's current consent to what the final drain
+    /// ships (ADR-040 §10), as the outbox worker does.
+    consent: Arc<dyn temps_cloud_client::ConsentReprojector>,
 }
 
 impl CloudPrimaryFallback {
@@ -195,13 +301,16 @@ impl CloudPrimaryFallback {
         write_modes: Arc<TelemetryWriteModeService>,
         outbox: Arc<SpanOutbox>,
         local_storage: Arc<dyn OtelStorage>,
+        db: Arc<sea_orm::DatabaseConnection>,
         link: Arc<CloudLink>,
+        consent: Arc<dyn temps_cloud_client::ConsentReprojector>,
     ) -> Self {
         Self::with_spiller(
             write_modes,
             outbox.clone(),
-            Arc::new(OutboxSpiller::new(outbox, local_storage)),
+            Arc::new(OutboxSpiller::new(outbox, local_storage, db)),
             link,
+            consent,
         )
     }
 
@@ -213,12 +322,14 @@ impl CloudPrimaryFallback {
         outbox: Arc<SpanOutbox>,
         spiller: Arc<OutboxSpiller>,
         link: Arc<CloudLink>,
+        consent: Arc<dyn temps_cloud_client::ConsentReprojector>,
     ) -> Self {
         Self {
             write_modes,
             outbox,
             spiller,
             link,
+            consent,
         }
     }
 
@@ -235,7 +346,13 @@ impl CloudPrimaryFallback {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let drained = tokio::time::timeout(
                 remaining,
-                temps_cloud_client::outbox_worker::drain_until_idle(&self.link, &self.outbox, 1),
+                temps_cloud_client::outbox_worker::drain_until_idle(
+                    &self.link,
+                    &self.outbox,
+                    self.consent.as_ref(),
+                    self.spiller.as_ref(),
+                    1,
+                ),
             )
             .await;
 
@@ -288,7 +405,10 @@ impl CloudPrimaryFallback {
 
 #[async_trait]
 impl CloudTelemetryFallback for CloudPrimaryFallback {
-    async fn revert_to_local(&self, reason: CloudFallbackReason) -> usize {
+    async fn revert_to_local(
+        &self,
+        reason: CloudFallbackReason,
+    ) -> Result<usize, temps_cloud_client::CloudFallbackFailed> {
         let ledger_reason = match reason {
             CloudFallbackReason::Disconnected | CloudFallbackReason::TelemetryDisabled => {
                 TelemetryWriteIntervalReason::CloudDisconnected
@@ -326,18 +446,22 @@ impl CloudTelemetryFallback for CloudPrimaryFallback {
                     reason = ?reason,
                     "Cloud-primary projects reverted to local span storage"
                 );
-                reverted.len()
+                Ok(reverted.len())
             }
             Err(error) => {
+                // Reported to the caller, which stops a disconnect before the
+                // credential is revoked and queues a feature-switch fallback
+                // again: project rows must not keep claiming `cloud` behind a
+                // link that reported success.
                 tracing::error!(
                     %error,
                     shipped,
                     spilled,
-                    "Could not revert Cloud-primary projects to local span storage. Span writes \
-                     have already resumed locally because the link is gone, but the project rows \
-                     still say `cloud` — set them back to `local` in project settings."
+                    "Could not revert Cloud-primary projects to local span storage"
                 );
-                0
+                Err(temps_cloud_client::CloudFallbackFailed {
+                    detail: error.to_string(),
+                })
             }
         }
     }

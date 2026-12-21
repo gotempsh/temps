@@ -39,6 +39,16 @@ export function isTerminalJobStatus(status: BulkJobStatus): boolean {
   return TERMINAL_JOB_STATUSES.includes(status)
 }
 
+/**
+ * [`isTerminalJobStatus`] for a job state read out of a Problem body, where
+ * it arrives as an untyped string (`job_status`).
+ */
+export function isTerminalJobStatusName(status: string | undefined): boolean {
+  return (
+    !!status && (TERMINAL_JOB_STATUSES as readonly string[]).includes(status)
+  )
+}
+
 export function isJobActive(
   job: BulkActivationJobResponse | null | undefined
 ): boolean {

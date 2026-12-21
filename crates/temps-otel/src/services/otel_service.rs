@@ -897,6 +897,11 @@ impl OtelService {
         // can only ever store *more*.
         let policies = self.resolve_cloud_policies(&spans).await;
         let metered = CloudTelemetryPolicy::metered();
+        // Read before anything is projected. The mirror copy is recorded only
+        // after the local write (and its retries) succeed; a re-enrollment in
+        // between must not let spans projected for the previous credential be
+        // offered under the new one.
+        let mirror_generation = link.mirror_generation();
 
         // Cloud-primary writes are suspended process-wide while Cloud is
         // refusing for a reason only the operator can fix (ADR-041 §7b). One
@@ -939,11 +944,18 @@ impl OtelService {
         }
 
         // The mirror projection for `Local` projects, unchanged from before.
-        let mirror: Vec<temps_cloud_protocol::SpanRecord> = local_spans
+        // Each record keeps its project, so the project's consent at send
+        // time decides which attributes leave (ADR-040 §10).
+        let mirror: Vec<temps_cloud_client::spool::SpooledSpan> = local_spans
             .iter()
             .filter_map(|span| {
                 let policy = policies.get(&span.project_id).unwrap_or(&metered);
-                cloud_span(link, span, policy)
+                cloud_span(link, span, policy).map(|projected| {
+                    temps_cloud_client::spool::SpooledSpan {
+                        project_id: Some(span.project_id),
+                        span: projected,
+                    }
+                })
             })
             .collect();
 
@@ -957,7 +969,9 @@ impl OtelService {
                 // Kept as a branch rather than an `expect` because losing a
                 // customer's spans to a panic on the ingest path is the worst
                 // possible way to be wrong about that.
-                return self.store_spans_locally(spans, Some((link, mirror))).await;
+                return self
+                    .store_spans_locally(spans, Some((link, mirror_generation, mirror)))
+                    .await;
             };
             for (project_id, projected) in &cloud_by_project {
                 match outbox.enqueue(*project_id, projected).await {
@@ -1014,7 +1028,7 @@ impl OtelService {
         }
 
         let stored = self
-            .store_spans_locally(local_spans, Some((link, mirror)))
+            .store_spans_locally(local_spans, Some((link, mirror_generation, mirror)))
             .await?;
         Ok(stored + queued)
     }
@@ -1031,7 +1045,8 @@ impl OtelService {
         spans: Vec<SpanRecord>,
         mirror: Option<(
             &Arc<temps_cloud_client::CloudLink>,
-            Vec<temps_cloud_protocol::SpanRecord>,
+            u64,
+            Vec<temps_cloud_client::spool::SpooledSpan>,
         )>,
     ) -> Result<u64, OtelError> {
         let count = spans.len() as u64;
@@ -1048,8 +1063,8 @@ impl OtelService {
         match result {
             Ok(stored) => {
                 self.stats.spans_stored.fetch_add(stored, Ordering::Relaxed);
-                if let Some((link, mirror)) = mirror {
-                    link.record(mirror);
+                if let Some((link, generation, mirror)) = mirror {
+                    link.record_for_projects_from(generation, mirror);
                 }
                 Ok(stored)
             }

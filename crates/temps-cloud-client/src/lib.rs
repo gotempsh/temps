@@ -23,6 +23,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod consent;
 /// ADR-045 §1–§3: the instance side of the console-proxy tunnel, on its own
 /// dedicated connection for the same reason [`heartbeat`] is split out.
 pub mod console_proxy;
@@ -41,14 +42,17 @@ pub mod state;
 pub mod status;
 pub mod status_provider;
 
+pub use consent::{AttributeConsent, ConsentLookupError, ConsentReprojector, ProjectConsent};
 pub use console_proxy::{
     ConsoleDispatchSlot, ConsoleDispatchTarget, ConsoleOidcSink, ConsoleProxyWorker,
     ConsoleRouterHandle, NoopConsoleOidcSink,
 };
 pub use heartbeat::{ConsoleLogoutOutcome, ConsoleLogoutSink};
 pub use link::{
-    CloudFallbackReason, CloudLink, CloudTelemetryFallback, EnrollmentKind, FirstLinkEnrollment,
-    FlushOutcome, OutboxShipOutcome, SubmissionScope, SubmissionScopeBusy,
+    CloudFallbackFailed, CloudFallbackReason, CloudLink, CloudTelemetryFallback, CredentialHold,
+    CredentialScopeRefused, Enrollment, EnrollmentKind, FirstLinkEnrollment, FlushOutcome,
+    LinkedDestination, OutboxShipOutcome, PreparedDisconnect, ScopedOfferCheck, SubmissionScope,
+    SubmissionScopeBusy,
 };
 pub use outbox::{
     ClaimedSpan, ClaimedTelemetryRow, DeadLetterSummary, DeliveryFailureSummary, DeliveryGap,
@@ -218,6 +222,16 @@ pub enum CloudError {
     #[error("Not linked to an account. Paste an enrollment code to connect one.")]
     NotEnrolled,
 
+    /// Disconnecting could not hand Cloud-primary projects back to local
+    /// span storage, so the instance stays linked rather than leave project
+    /// rows pointing at a link that no longer exists.
+    #[error(
+        "Could not disconnect from Temps Cloud: switching Cloud-primary projects back to \
+         local span storage failed ({detail}). The instance is still linked and nothing \
+         was revoked; retry the disconnect once the database is reachable"
+    )]
+    TelemetryFallbackFailed { detail: String },
+
     #[error(
         "Cloud link state at {path} is unreadable. Restore the original encryption key, or back up and remove the state file before reconnecting"
     )]
@@ -231,6 +245,27 @@ pub enum CloudError {
 
     #[error("Enrollment was refused: {detail}")]
     EnrollmentRefused { detail: String },
+
+    /// An enrollment code for another organization, redeemed while this
+    /// instance is linked. Cloud names the code's organization only in its
+    /// enroll response, so the code has already been redeemed; nothing on
+    /// this instance changed and the existing link is kept.
+    #[error(
+        "This instance is linked to Temps Cloud organization {}, and the enrollment code is \
+         for organization {requested_tenant_id}. Disconnect from Cloud first, then enroll for \
+         the new organization. Temps Cloud only names a code's organization when the code is \
+         redeemed, so this code has been used: request a new one after disconnecting. Nothing \
+         on this instance changed and the current link is kept.",
+        linked_tenant_id.map_or_else(|| "(not recorded on this instance)".to_string(), |id| id.to_string())
+    )]
+    LinkedToDifferentOrganization {
+        /// The organization this instance is linked to; `None` for an older
+        /// link that never recorded one, which cannot be shown to be the
+        /// same organization.
+        linked_tenant_id: Option<Uuid>,
+        /// The organization the redeemed code belongs to.
+        requested_tenant_id: Uuid,
+    },
 
     #[error("Credential rejected by the backend — re-enroll this instance")]
     CredentialRejected,

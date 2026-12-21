@@ -55,7 +55,9 @@ use temps_core::{
 };
 use temps_entities::cloud_telemetry_bulk_jobs::BulkJobTrigger;
 
-use crate::services::cloud_backfill::{estimate_backfill, CloudBackfillSource};
+use crate::services::cloud_backfill::{
+    estimate_backfill_from, CloudBackfillCursor, CloudBackfillSource,
+};
 use crate::services::cloud_bulk_activation::{
     BulkJobProjectPlan, CloudBulkActivationError, CloudBulkActivationService, EnqueueBulkJobRequest,
 };
@@ -147,6 +149,26 @@ impl PurchaseActivationTrigger {
         None
     }
 
+    /// `Some` when the link no longer holds the credential a purchase was
+    /// authorized for: it is disconnecting, or it was renewed since.
+    fn credential_moved_on(
+        &self,
+        authorized_credential_issued_at: chrono::DateTime<chrono::Utc>,
+    ) -> Option<TelemetryActivationSkipped> {
+        let authorized = chrono::SubsecRound::trunc_subsecs(authorized_credential_issued_at, 6);
+        if !self.link.is_disconnecting() && self.link.credential_issued_at() == Some(authorized) {
+            return None;
+        }
+        Some(TelemetryActivationSkipped::NotConfigured {
+            reason: "The Temps Cloud link this purchase was made on changed before the \
+                     activation was queued (it was disconnected or its credential was renewed), \
+                     so nothing was activated automatically. Start the activation from the \
+                     Cloud telemetry status card for the current link."
+                .to_string(),
+            setup_path: Some(CLOUD_SETUP_PATH.to_string()),
+        })
+    }
+
     /// Estimate one project, or fall back to an unestimated plan entry.
     ///
     /// An estimate is bookkeeping about a transfer, never part of one, and on
@@ -168,6 +190,7 @@ impl PurchaseActivationTrigger {
         policy: &CloudTelemetryPolicy,
         window_from: DBDateTime,
         window_to: DBDateTime,
+        resume_from: &CloudBackfillCursor,
     ) -> BulkJobProjectPlan {
         let mut plan = BulkJobProjectPlan {
             project_id,
@@ -175,6 +198,7 @@ impl PurchaseActivationTrigger {
             window_to,
             estimated_spans: 0,
             estimated_bytes: 0,
+            resume_from: resume_from.clone(),
         };
 
         // An ineligible project is enqueued so the worker can record the skip
@@ -184,13 +208,14 @@ impl PurchaseActivationTrigger {
             return plan;
         }
 
-        match estimate_backfill(
+        match estimate_backfill_from(
             self.source.as_ref(),
             self.link.as_ref(),
             policy,
             project_id,
             window_from,
             window_to,
+            resume_from,
         )
         .await
         {
@@ -217,8 +242,16 @@ impl PurchaseActivationTrigger {
 impl CloudTelemetryActivationTrigger for PurchaseActivationTrigger {
     async fn start_purchase_activation(
         &self,
+        authorized_credential_issued_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<TelemetryActivationOutcome, Box<dyn std::error::Error + Send + Sync>> {
         if let Some(skipped) = self.link_readiness() {
+            return Ok(TelemetryActivationOutcome::Skipped(skipped));
+        }
+        // The purchase authorized an activation for the link it was made on.
+        // If that link was disconnected or renewed since (before planning
+        // started), the approval belongs to a link this instance no longer
+        // holds, so nothing is queued.
+        if let Some(skipped) = self.credential_moved_on(authorized_credential_issued_at) {
             return Ok(TelemetryActivationOutcome::Skipped(skipped));
         }
 
@@ -262,6 +295,15 @@ impl CloudTelemetryActivationTrigger for PurchaseActivationTrigger {
         let window_to = chrono::Utc::now();
         let window_from = window_to - chrono::Duration::days(self.retention_days as i64);
 
+        // A project an earlier job stopped partway through resumes at that
+        // job's cursor, so its estimate starts there too and the job's
+        // percentage counts only what is left to send.
+        let wanted: Vec<(i32, DBDateTime)> = project_ids
+            .iter()
+            .map(|project_id| (*project_id, window_from))
+            .collect();
+        let resume_points = self.jobs.resume_points(&wanted).await?;
+
         let mut projects = Vec::with_capacity(project_ids.len());
         for project_id in &project_ids {
             let policy = match self.policies.resolve_project(*project_id).await {
@@ -285,8 +327,14 @@ impl CloudTelemetryActivationTrigger for PurchaseActivationTrigger {
                 }
             };
             projects.push(
-                self.plan_for(*project_id, &policy, window_from, window_to)
-                    .await,
+                self.plan_for(
+                    *project_id,
+                    &policy,
+                    window_from,
+                    window_to,
+                    &resume_points.get(project_id).cloned().unwrap_or_default(),
+                )
+                .await,
             );
         }
 
@@ -311,6 +359,14 @@ impl CloudTelemetryActivationTrigger for PurchaseActivationTrigger {
                 // confirm happened.
                 plan_hash: None,
                 projects: projects.clone(),
+                // No confirmed estimate, so no plan token to be idempotent on;
+                // the active-job check is what refuses a second purchase run.
+                plan_token_digest: None,
+                // Enqueue refuses if the link moved on while this was planning.
+                approved_credential_issued_at: Some(chrono::SubsecRound::trunc_subsecs(
+                    authorized_credential_issued_at,
+                    6,
+                )),
             })
             .await
         {
@@ -321,6 +377,16 @@ impl CloudTelemetryActivationTrigger for PurchaseActivationTrigger {
                 return Ok(TelemetryActivationOutcome::Skipped(
                     TelemetryActivationSkipped::AlreadyActive {
                         batch_id: job_id.to_string(),
+                    },
+                ))
+            }
+            // The link was disconnected or renewed while the projects were
+            // being estimated: the purchase's approval does not carry over.
+            Err(error @ CloudBulkActivationError::CredentialChanged { .. }) => {
+                return Ok(TelemetryActivationOutcome::Skipped(
+                    TelemetryActivationSkipped::NotConfigured {
+                        reason: error.to_string(),
+                        setup_path: Some(CLOUD_SETUP_PATH.to_string()),
                     },
                 ))
             }
@@ -359,7 +425,10 @@ mod tests {
         let link = Arc::new(CloudLink::load(directory.path().to_path_buf(), "test"));
         let db = Arc::new(sea_orm::DatabaseConnection::Disconnected);
         let trigger = PurchaseActivationTrigger::new(
-            Arc::new(CloudBulkActivationService::new(db.clone())),
+            Arc::new(CloudBulkActivationService::new(
+                db.clone(),
+                Some(link.clone()),
+            )),
             Arc::new(TelemetryWriteModeService::new(db.clone())),
             Arc::new(CloudPolicyCache::new(db.clone())),
             link,
@@ -377,7 +446,7 @@ mod tests {
         let (_directory, trigger) = unlinked_trigger();
 
         let outcome = trigger
-            .start_purchase_activation()
+            .start_purchase_activation(chrono::Utc::now())
             .await
             .expect("an unlinked instance is not an error");
 
@@ -411,7 +480,10 @@ mod tests {
 
         let db = Arc::new(sea_orm::DatabaseConnection::Disconnected);
         let trigger = PurchaseActivationTrigger::new(
-            Arc::new(CloudBulkActivationService::new(db.clone())),
+            Arc::new(CloudBulkActivationService::new(
+                db.clone(),
+                Some(link.clone()),
+            )),
             Arc::new(TelemetryWriteModeService::new(db.clone())),
             Arc::new(CloudPolicyCache::new(db.clone())),
             link,
@@ -420,7 +492,7 @@ mod tests {
         );
 
         let outcome = trigger
-            .start_purchase_activation()
+            .start_purchase_activation(chrono::Utc::now())
             .await
             .expect("withheld consent is not an error");
 
@@ -446,6 +518,7 @@ mod tests {
                 &CloudTelemetryPolicy::metered(),
                 at("2026-08-01T00:00:00Z"),
                 at("2026-09-01T00:00:00Z"),
+                &CloudBackfillCursor::default(),
             )
             .await;
 
@@ -472,6 +545,7 @@ mod tests {
                 &CloudTelemetryPolicy::queryable(["http.route".to_string()]),
                 at("2026-08-01T00:00:00Z"),
                 at("2026-09-01T00:00:00Z"),
+                &CloudBackfillCursor::default(),
             )
             .await;
 

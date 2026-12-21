@@ -1270,6 +1270,12 @@ impl CloudRoutedOtelStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The spill-window lookup a read makes once its window touches Cloud
+    /// time: no spans were written back from the outbox here.
+    fn no_spills() -> Vec<std::collections::BTreeMap<&'static str, sea_orm::Value>> {
+        Vec::new()
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use temps_entities::cloud_telemetry_fidelity::CloudTelemetryFidelity;
 
@@ -1537,9 +1543,13 @@ mod tests {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![interval.clone()]])
+                .append_query_results([no_spills()])
                 .append_query_results([vec![interval.clone()]])
+                .append_query_results([no_spills()])
                 .append_query_results([vec![interval.clone()]])
+                .append_query_results([no_spills()])
                 .append_query_results([vec![interval]])
+                .append_query_results([no_spills()])
                 .into_connection(),
         );
         let cloud = Arc::new(CountingCloudSource::default());
@@ -1609,7 +1619,9 @@ mod tests {
         };
         let mut db = MockDatabase::new(DatabaseBackend::Postgres);
         for _ in 0..reads {
-            db = db.append_query_results([vec![interval.clone()]]);
+            db = db
+                .append_query_results([vec![interval.clone()]])
+                .append_query_results([no_spills()]);
         }
         let cloud = Arc::new(CountingCloudSource::default());
         let routed = CloudRoutedOtelStorage::new(
@@ -1777,7 +1789,8 @@ mod tests {
             db = db
                 .append_query_results([vec![BTreeMap::from([("project_id", Value::Int(Some(1)))])]])
                 .append_query_results([vec![project(1), project(2)]])
-                .append_query_results([vec![cloud_interval.clone()]]);
+                .append_query_results([vec![cloud_interval.clone()]])
+                .append_query_results([no_spills()]);
         }
         let cloud = Arc::new(CountingCloudSource::default());
         let local = Arc::new(crate::test_support::MockOtelStorage::default());
@@ -1949,6 +1962,7 @@ mod tests {
         for _ in 0..reads {
             db = db
                 .append_query_results([vec![interval.clone()]])
+                .append_query_results([no_spills()])
                 .append_query_results([vec![row.clone()]]);
         }
         let cloud = Arc::new(CountingCloudSource::default());
@@ -2307,7 +2321,8 @@ mod tests {
                     now - chrono::Duration::days(30),
                     None,
                 ),
-            ]]);
+            ]])
+            .append_query_results([no_spills()]);
         let cloud = Arc::new(CountingCloudSource::default());
         let local = Arc::new(crate::test_support::MockOtelStorage::default());
         let routed = CloudRoutedOtelStorage::new(

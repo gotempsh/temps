@@ -498,6 +498,7 @@ impl From<temps_cloud_client::SpanOutboxError> for OtelError {
         let kind = match &error {
             E::Enqueue { source, .. }
             | E::Claim { source, .. }
+            | E::PeekProjects { source, .. }
             | E::Settle { source, .. }
             | E::Stats { source }
             | E::Purge { source, .. }

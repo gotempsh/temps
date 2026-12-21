@@ -28,6 +28,7 @@
 
 use std::sync::Arc;
 
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, Unchanged,
 };
@@ -72,6 +73,17 @@ pub enum CloudBackfillProgressError {
     )]
     Read {
         project_id: i32,
+        #[source]
+        source: sea_orm::DbErr,
+    },
+
+    #[error(
+        "Failed to close the Cloud telemetry backfill progress of project {project_id} for \
+         bulk activation job {bulk_job_id} as stopped: {source}"
+    )]
+    Stop {
+        project_id: i32,
+        bulk_job_id: uuid::Uuid,
         #[source]
         source: sea_orm::DbErr,
     },
@@ -221,6 +233,63 @@ impl CloudBackfillProgressService {
             None,
         )
         .await
+    }
+
+    /// Close a bulk job's record for `project_id` as stopped, with `reason`
+    /// and the spans Cloud acknowledged before the stop, if it is still
+    /// running and still belongs to `bulk_job_id`.
+    ///
+    /// The counts are written in the same conditional statement: the record
+    /// is only updated after each completed chunk, so a stop partway through
+    /// a chunk would otherwise show fewer spans sent than Cloud acknowledged.
+    ///
+    /// For a job that stops a project partway (cancelled, or aborted because
+    /// the link changed): left `running`, the record read as a stalled run
+    /// forever. Conditional, so a run another job or the CLI has since
+    /// started on the same project is left alone. Returns whether a record
+    /// was closed.
+    pub async fn stop_for_bulk_job(
+        &self,
+        project_id: i32,
+        bulk_job_id: uuid::Uuid,
+        spans_processed: u64,
+        spans_total: u64,
+        reason: impl AsRef<str>,
+    ) -> Result<bool, CloudBackfillProgressError> {
+        let result = cloud_telemetry_backfills::Entity::update_many()
+            .col_expr(
+                cloud_telemetry_backfills::Column::Status,
+                Expr::value(CloudTelemetryBackfillStatus::Failed),
+            )
+            .col_expr(
+                cloud_telemetry_backfills::Column::SpansProcessed,
+                Expr::value(clamp_to_i64(spans_processed)),
+            )
+            .col_expr(
+                cloud_telemetry_backfills::Column::SpansTotal,
+                Expr::value(clamp_to_i64(spans_total.max(spans_processed))),
+            )
+            .col_expr(
+                cloud_telemetry_backfills::Column::LastError,
+                Expr::value(truncate_failure_reason(reason.as_ref())),
+            )
+            .col_expr(
+                cloud_telemetry_backfills::Column::UpdatedAt,
+                Expr::value(chrono::Utc::now()),
+            )
+            .filter(cloud_telemetry_backfills::Column::ProjectId.eq(project_id))
+            .filter(cloud_telemetry_backfills::Column::BulkJobId.eq(bulk_job_id))
+            .filter(
+                cloud_telemetry_backfills::Column::Status.eq(CloudTelemetryBackfillStatus::Running),
+            )
+            .exec(self.db.as_ref())
+            .await
+            .map_err(|source| CloudBackfillProgressError::Stop {
+                project_id,
+                bulk_job_id,
+                source,
+            })?;
+        Ok(result.rows_affected > 0)
     }
 
     /// Mark the run failed, keeping the reason verbatim up to
@@ -437,6 +506,59 @@ mod tests {
     fn a_reason_exactly_at_the_cap_is_not_marked_as_truncated() {
         let reason = "x".repeat(MAX_LAST_ERROR_CHARS);
         assert_eq!(truncate_failure_reason(&reason), reason);
+    }
+
+    #[tokio::test]
+    async fn stopping_a_bulk_jobs_record_only_closes_a_run_it_still_owns() {
+        // The update is conditional on the job that opened the record and on
+        // it still running, so a run another job or the CLI started since is
+        // left alone.
+        let job = uuid::Uuid::new_v4();
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let service = CloudBackfillProgressService::new(db.clone());
+
+        let closed = service
+            .stop_for_bulk_job(7, job, 500, 501, "stopped: cancelled")
+            .await
+            .expect("the update runs");
+
+        assert!(closed);
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("sole owner")
+            .into_transaction_log();
+        let statements: Vec<_> = log
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .collect();
+        assert_eq!(statements.len(), 1, "{statements:?}");
+        let statement = &statements[0];
+        let condition = &statement.sql[statement.sql.find("WHERE").expect("a WHERE clause")..];
+        assert!(
+            condition.contains("\"bulk_job_id\" = $"),
+            "{}",
+            statement.sql
+        );
+        assert!(condition.contains("\"status\" = $"), "{}", statement.sql);
+        let values = format!("{:?}", statement.values);
+        assert!(values.contains(&job.to_string()), "{values}");
+        assert!(values.contains("running"), "{values}");
+        let assignments = &statement.sql[..statement.sql.find("WHERE").expect("a WHERE clause")];
+        assert!(
+            assignments.contains("\"spans_processed\" = $")
+                && assignments.contains("\"spans_total\" = $"),
+            "the acknowledged counts are written with the stop: {}",
+            statement.sql
+        );
+        assert!(values.contains("BigInt(Some(500))"), "{values}");
+        assert!(values.contains("BigInt(Some(501))"), "{values}");
     }
 
     #[test]

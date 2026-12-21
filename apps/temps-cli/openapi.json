@@ -69026,6 +69026,15 @@
             "description": "Whether older delivery gaps exist beyond the ones listed. Their spans\nare still counted in `dead_lettered_spans`, so a client can say how many\nolder undelivered spans the list leaves out rather than presenting it as\ncomplete.",
             "type": "boolean"
           },
+          "discarded_queued_metrics": {
+            "description": "Only in the response to a settings change: how many queued analytics\nmetric rows it discarded (dead-lettered, never delivered) because the\nrequest confirmed `discard_queued_metrics`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "effective_reason": {
             "oneOf": [
               {
@@ -100206,6 +100215,10 @@
               "array",
               "null"
             ]
+          },
+          "discard_queued_metrics": {
+            "description": "Confirms that lowering fidelity may discard the analytics metric rows\nstill queued for Cloud when they cannot be delivered first (export\noff or the instance unlinked). Discarded rows are never delivered.\nWithout it, such a downgrade is refused with 409 and the count.",
+            "type": "boolean"
           },
           "fidelity": {
             "oneOf": [
@@ -159580,7 +159593,7 @@
                 }
               }
             },
-            "description": "A prerequisite is missing"
+            "description": "A prerequisite is missing, or lowering fidelity would discard queued analytics without `discard_queued_metrics`"
           },
           "500": {
             "content": {
@@ -159591,6 +159604,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The consent change waited too long for a metric delivery in flight; nothing changed, retry"
           }
         },
         "security": [

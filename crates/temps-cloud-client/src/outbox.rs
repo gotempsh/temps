@@ -95,6 +95,21 @@ pub const OUTBOX_BATCH_SIZE: u32 = 500;
 /// how they find out, rather than the row spinning forever behind newer work.
 pub const OUTBOX_MAX_ATTEMPTS: i32 = 10;
 
+/// `payload_bytes` of the rows an exhaustion UPDATE turned into dead letters.
+#[derive(FromQueryResult)]
+struct ExhaustedBytes {
+    payload_bytes: i32,
+}
+
+/// Subtract the bytes of rows that just left the `pending` state from the
+/// cached queue total the cap is enforced against.
+fn release_bytes(pending_bytes: &AtomicI64, rows: &[ExhaustedBytes]) {
+    let freed: i64 = rows.iter().map(|row| i64::from(row.payload_bytes)).sum();
+    if freed > 0 {
+        pending_bytes.fetch_sub(freed, Ordering::AcqRel);
+    }
+}
+
 /// How long a settled (delivered or spilled) row is kept before the sweep
 /// removes it.
 ///
@@ -148,6 +163,13 @@ pub enum SpanOutboxError {
 
     #[error("Failed to claim a batch from the Temps Cloud telemetry outbox (batch_size {batch_size}): {source}")]
     Claim {
+        batch_size: u32,
+        #[source]
+        source: DbErr,
+    },
+
+    #[error("Failed to read which projects the next Temps Cloud telemetry outbox batch (batch_size {batch_size}) belongs to: {source}")]
+    PeekProjects {
         batch_size: u32,
         #[source]
         source: DbErr,
@@ -812,6 +834,42 @@ impl SpanOutbox {
         Ok(())
     }
 
+    /// The projects of the rows the next [`Self::claim`] of `batch_size`
+    /// would take, without claiming them.
+    ///
+    /// The worker reads their consent before claiming, so a consent that
+    /// cannot be read leaves the rows exactly as they were: no attempt spent,
+    /// nothing to roll back. Same selection as `claim`, minus the lock; a row
+    /// that changes in between is caught by the worker's check that every
+    /// claimed project was answered.
+    pub async fn next_claim_project_ids(
+        &self,
+        batch_size: u32,
+    ) -> Result<Vec<i32>, SpanOutboxError> {
+        #[derive(FromQueryResult)]
+        struct ProjectId {
+            project_id: i32,
+        }
+        let rows = ProjectId::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT DISTINCT next.project_id FROM ( \
+                 SELECT o.project_id FROM cloud_telemetry_outbox o \
+                 WHERE o.entity_type = 'span' AND o.state = 'pending' AND o.attempts < $1 \
+                   AND EXISTS ( \
+                       SELECT 1 FROM projects p \
+                       WHERE p.id = o.project_id AND p.deleted_at IS NULL \
+                   ) \
+                 ORDER BY o.enqueued_at, o.id \
+                 LIMIT $2 \
+             ) next ORDER BY next.project_id",
+            vec![OUTBOX_MAX_ATTEMPTS.into(), (batch_size as i64).into()],
+        ))
+        .all(self.db.as_ref())
+        .await
+        .map_err(|source| SpanOutboxError::PeekProjects { batch_size, source })?;
+        Ok(rows.into_iter().map(|row| row.project_id).collect())
+    }
+
     /// Claim up to `batch_size` pending rows, incrementing their attempt count.
     ///
     /// `FOR UPDATE SKIP LOCKED` so two workers (or a worker and a drain
@@ -927,24 +985,40 @@ impl SpanOutbox {
     /// dead-letter a queue for a reason that has nothing to do with the spans
     /// in it.
     pub async fn release_claim(&self, ids: &[i64]) -> Result<(), SpanOutboxError> {
+        release_span_claim(self.db.as_ref(), ids).await
+    }
+
+    /// [`Self::release_claim`] from a context that cannot await, such as the
+    /// drop of a drain cancelled before it offered its batch. Runs on the
+    /// current Tokio runtime and logs instead of returning its outcome; with
+    /// no runtime (process teardown) the rows keep the attempt, and that is
+    /// logged too.
+    pub fn release_claim_detached(&self, ids: Vec<i64>) {
         if ids.is_empty() {
-            return Ok(());
+            return;
         }
-        self.db
-            .execute(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "UPDATE cloud_telemetry_outbox \
-                 SET attempts = GREATEST(attempts - 1, 0) \
-                 WHERE id = ANY($1) AND entity_type = 'span' AND state = 'pending'",
-                vec![ids.to_vec().into()],
-            ))
-            .await
-            .map_err(|source| SpanOutboxError::Settle {
-                row_count: ids.len(),
-                state: "pending",
-                source,
-            })?;
-        Ok(())
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(
+                rows = ids.len(),
+                "No runtime left to return claimed Temps Cloud telemetry outbox rows that were \
+                 never sent; they keep the attempt"
+            );
+            return;
+        };
+        let db = Arc::clone(&self.db);
+        runtime.spawn(async move {
+            if let Err(error) = release_span_claim(db.as_ref(), &ids).await {
+                tracing::error!(
+                    rows = ids.len(),
+                    first_id = ids.first().copied(),
+                    last_id = ids.last().copied(),
+                    %error,
+                    "Could not return Temps Cloud telemetry outbox rows claimed by a cancelled \
+                     drain; they keep the attempt, and a row on its last attempt will not be \
+                     retried"
+                );
+            }
+        });
     }
 
     /// Record why an attempt failed without settling the rows — they stay
@@ -974,20 +1048,25 @@ impl SpanOutbox {
         // A row that has now exhausted its attempts must leave the claim window
         // in the same cycle. Otherwise the worker re-reads it forever and the
         // dead-letter count an operator watches never moves.
-        self.db
-            .execute(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "UPDATE cloud_telemetry_outbox \
-                 SET state = 'dead_letter', settled_at = NOW() \
-                 WHERE id = ANY($1) AND entity_type = 'span' AND state = 'pending' AND attempts >= $2",
-                vec![ids.to_vec().into(), OUTBOX_MAX_ATTEMPTS.into()],
-            ))
-            .await
-            .map_err(|source| SpanOutboxError::Settle {
-                row_count: ids.len(),
-                state: "dead_letter",
-                source,
-            })?;
+        // The rows it turns into dead letters no longer count against the
+        // cap: subtract their bytes, or the cached total stays at the cap and
+        // every new span is refused until a restart re-reads it.
+        let exhausted = ExhaustedBytes::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE cloud_telemetry_outbox \
+             SET state = 'dead_letter', settled_at = NOW() \
+             WHERE id = ANY($1) AND entity_type = 'span' AND state = 'pending' AND attempts >= $2 \
+             RETURNING payload_bytes",
+            vec![ids.to_vec().into(), OUTBOX_MAX_ATTEMPTS.into()],
+        ))
+        .all(self.db.as_ref())
+        .await
+        .map_err(|source| SpanOutboxError::Settle {
+            row_count: ids.len(),
+            state: "dead_letter",
+            source,
+        })?;
+        release_bytes(&self.pending_bytes, &exhausted);
         Ok(())
     }
 
@@ -1062,6 +1141,45 @@ impl SpanOutbox {
         .await
         .map_err(|source| SpanOutboxError::Claim {
             batch_size: limit,
+            source,
+        })?;
+
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                serde_json::from_str::<SpanRecord>(&row.payload)
+                    .ok()
+                    .map(|span| ClaimedSpan {
+                        id: row.id,
+                        project_id: row.project_id,
+                        span,
+                        bytes: i64::from(row.payload_bytes),
+                    })
+            })
+            .collect())
+    }
+
+    /// Exactly the pending rows `ids`, oldest first, for a spill that must
+    /// reach these rows and no others of the same projects.
+    ///
+    /// Does **not** settle them — the caller stores them locally first, then
+    /// calls [`Self::mark_spilled`].
+    pub async fn pending_by_ids(&self, ids: &[i64]) -> Result<Vec<ClaimedSpan>, SpanOutboxError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = ClaimedRow::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id, project_id, payload, payload_bytes, enqueued_at \
+             FROM cloud_telemetry_outbox \
+             WHERE entity_type = 'span' AND state = 'pending' AND id = ANY($1) \
+             ORDER BY enqueued_at, id",
+            vec![ids.to_vec().into()],
+        ))
+        .all(self.db.as_ref())
+        .await
+        .map_err(|source| SpanOutboxError::Claim {
+            batch_size: u32::try_from(ids.len()).unwrap_or(u32::MAX),
             source,
         })?;
 
@@ -1642,13 +1760,15 @@ impl TelemetryOutbox {
         Ok(())
     }
 
+    /// Record why an attempt failed. Rows that have now used their last
+    /// attempt become dead letters; returns how many did.
     pub async fn record_attempt_failure(
         &self,
         ids: &[i64],
         reason: &str,
-    ) -> Result<(), TelemetryOutboxError> {
+    ) -> Result<u64, TelemetryOutboxError> {
         if ids.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let entity_type = self.entity_type.as_sql_str();
         self.db
@@ -1670,26 +1790,30 @@ impl TelemetryOutbox {
                 source,
             })?;
 
-        self.db
-            .execute(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "UPDATE cloud_telemetry_outbox \
-                 SET state = 'dead_letter', settled_at = NOW() \
-                 WHERE id = ANY($1) AND entity_type = $3 AND state = 'pending' AND attempts >= $2",
-                vec![
-                    ids.to_vec().into(),
-                    OUTBOX_MAX_ATTEMPTS.into(),
-                    entity_type.into(),
-                ],
-            ))
-            .await
-            .map_err(|source| TelemetryOutboxError::Settle {
-                entity_type: self.entity_type,
-                row_count: ids.len(),
-                state: "dead_letter",
-                source,
-            })?;
-        Ok(())
+        // Same as the span outbox: an exhausted row leaves the queue, so its
+        // bytes leave the cached total with it.
+        let exhausted = ExhaustedBytes::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE cloud_telemetry_outbox \
+             SET state = 'dead_letter', settled_at = NOW() \
+             WHERE id = ANY($1) AND entity_type = $3 AND state = 'pending' AND attempts >= $2 \
+             RETURNING payload_bytes",
+            vec![
+                ids.to_vec().into(),
+                OUTBOX_MAX_ATTEMPTS.into(),
+                entity_type.into(),
+            ],
+        ))
+        .all(self.db.as_ref())
+        .await
+        .map_err(|source| TelemetryOutboxError::Settle {
+            entity_type: self.entity_type,
+            row_count: ids.len(),
+            state: "dead_letter",
+            source,
+        })?;
+        release_bytes(&self.pending_bytes, &exhausted);
+        Ok(exhausted.len() as u64)
     }
 
     async fn settle(
@@ -1882,6 +2006,27 @@ fn truncate_error(reason: &str) -> String {
         out.push('…');
     }
     out
+}
+
+/// Undo a claim's attempt increment on the given span rows.
+async fn release_span_claim(db: &DatabaseConnection, ids: &[i64]) -> Result<(), SpanOutboxError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE cloud_telemetry_outbox \
+         SET attempts = GREATEST(attempts - 1, 0) \
+         WHERE id = ANY($1) AND entity_type = 'span' AND state = 'pending'",
+        vec![ids.to_vec().into()],
+    ))
+    .await
+    .map_err(|source| SpanOutboxError::Settle {
+        row_count: ids.len(),
+        state: "pending",
+        source,
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2230,6 +2375,88 @@ mod tests {
             .mark_delivered(&ids)
             .await
             .expect("mark_delivered must succeed");
+    }
+
+    fn payload_bytes_row(bytes: i32) -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
+        let mut row: std::collections::BTreeMap<&str, sea_orm::Value> =
+            std::collections::BTreeMap::new();
+        row.insert("payload_bytes", bytes.into());
+        row
+    }
+
+    fn one_row_affected() -> sea_orm::MockExecResult {
+        sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_metric_batch_that_exhausts_its_attempts_releases_the_cap() {
+        // The final failed attempt turns the batch into dead letters. Their
+        // bytes must leave the cached total, or the queue stays "full" and
+        // every new point is refused until a restart re-reads it.
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(DatabaseBackend::Postgres)
+                .append_exec_results(vec![one_row_affected()])
+                .append_query_results(vec![vec![payload_bytes_row(600), payload_bytes_row(400)]])
+                .into_connection(),
+        );
+        let outbox = TelemetryOutbox::new(db, CloudTelemetryOutboxEntityType::Metric, 1_000);
+        outbox.pending_bytes.store(1_000, Ordering::Release);
+        assert!(outbox.is_at_capacity());
+
+        let dead_lettered = outbox
+            .record_attempt_failure(&[1, 2], "insert timed out")
+            .await
+            .expect("recording the failure must succeed");
+
+        assert_eq!(dead_lettered, 2);
+        assert_eq!(outbox.pending_bytes(), 0);
+        assert!(!outbox.is_at_capacity());
+    }
+
+    #[tokio::test]
+    async fn a_span_batch_that_exhausts_its_attempts_releases_the_cap() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(DatabaseBackend::Postgres)
+                .append_exec_results(vec![one_row_affected()])
+                .append_query_results(vec![vec![payload_bytes_row(1_000)]])
+                .into_connection(),
+        );
+        let outbox = SpanOutbox::new(db, 1_000);
+        outbox.pending_bytes.store(1_000, Ordering::Release);
+        assert!(outbox.is_at_capacity());
+
+        outbox
+            .record_attempt_failure(&[1], "export failed")
+            .await
+            .expect("recording the failure must succeed");
+
+        assert_eq!(outbox.pending_bytes(), 0);
+        assert!(!outbox.is_at_capacity());
+    }
+
+    #[tokio::test]
+    async fn a_failed_attempt_that_exhausts_nothing_keeps_the_bytes_queued() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(DatabaseBackend::Postgres)
+                .append_exec_results(vec![one_row_affected()])
+                .append_query_results(vec![Vec::<
+                    std::collections::BTreeMap<&'static str, sea_orm::Value>,
+                >::new()])
+                .into_connection(),
+        );
+        let outbox = TelemetryOutbox::new(db, CloudTelemetryOutboxEntityType::Metric, 1_000);
+        outbox.pending_bytes.store(700, Ordering::Release);
+
+        let dead_lettered = outbox
+            .record_attempt_failure(&[1], "insert timed out")
+            .await
+            .expect("recording the failure must succeed");
+
+        assert_eq!(dead_lettered, 0);
+        assert_eq!(outbox.pending_bytes(), 700);
     }
 
     #[tokio::test]

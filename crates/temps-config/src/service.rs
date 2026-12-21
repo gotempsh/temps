@@ -937,6 +937,41 @@ pub async fn stored_clickhouse_compression(db: &DbConnection) -> ClickHouseCompr
     }
 }
 
+/// Whether the operator has switched Temps Cloud telemetry export on
+/// (`cloud.telemetry_enabled` in the stored settings), for a process that
+/// drives the Cloud link without a [`ConfigService`] (the CLI backfill).
+///
+/// Read from the key itself, so a malformed unrelated settings section cannot
+/// change the answer. A missing row or key reads as off, the setting's
+/// default; a failed read is an error rather than a guess.
+pub async fn stored_cloud_telemetry_enabled(db: &DbConnection) -> Result<bool, ConfigServiceError> {
+    let record = settings::Entity::find_by_id(1).one(db).await?;
+    Ok(record
+        .as_ref()
+        .and_then(|row| row.data.get("cloud"))
+        .and_then(|cloud| cloud.get("telemetry_enabled"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false))
+}
+
+/// The Temps Cloud backend the stored settings name (`cloud.backend_url`),
+/// for a process that drives the Cloud link without a [`ConfigService`] (the
+/// CLI backfill), so it compares the link with the same backend `temps serve`
+/// applies at startup.
+///
+/// Decoded as [`ConfigService::get_settings`] decodes the row (a row that
+/// does not decode as a whole reads section by section), so both read the
+/// same value; a missing row reads as the default backend.
+pub async fn stored_cloud_backend_url(db: &DbConnection) -> Result<String, ConfigServiceError> {
+    let record = settings::Entity::find_by_id(1).one(db).await?;
+    let settings = match record {
+        Some(row) => serde_json::from_value::<AppSettings>(row.data.clone())
+            .unwrap_or_else(|_| AppSettings::from_json(row.data)),
+        None => AppSettings::default(),
+    };
+    Ok(settings.cloud.backend_url)
+}
+
 /// Return the stable instance identifier for a stateless installation.
 pub async fn stateless_instance_id(
     db: &DbConnection,
@@ -4275,6 +4310,79 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    #[tokio::test]
+    async fn the_stored_cloud_backend_is_the_one_the_server_reads() {
+        let row = |data: serde_json::Value| settings::Model {
+            id: 1,
+            data,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let stored = serde_json::json!({"cloud": {"backend_url": "https://cloud.example.test"}});
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![row(stored)]])
+            .into_connection();
+        assert_eq!(
+            stored_cloud_backend_url(&db).await.unwrap(),
+            "https://cloud.example.test"
+        );
+
+        let empty = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![Vec::<settings::Model>::new()])
+            .into_connection();
+        assert_eq!(
+            stored_cloud_backend_url(&empty).await.unwrap(),
+            AppSettings::default().cloud.backend_url,
+            "no settings row reads as the default backend, as the server reads it"
+        );
+
+        let failing = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors(vec![sea_orm::DbErr::Custom("connection reset".to_string())])
+            .into_connection();
+        assert!(stored_cloud_backend_url(&failing).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_stored_cloud_telemetry_switch_is_read_from_its_own_key() {
+        let row = |data: serde_json::Value| settings::Model {
+            id: 1,
+            data,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        for (data, expected) in [
+            (
+                serde_json::json!({"cloud": {"telemetry_enabled": true}}),
+                true,
+            ),
+            (
+                serde_json::json!({"cloud": {"telemetry_enabled": false}}),
+                false,
+            ),
+            (serde_json::json!({"cloud": {}}), false),
+            // A malformed unrelated section does not reset the switch.
+            (
+                serde_json::json!({"cloud": {"telemetry_enabled": true}, "smtp": 7}),
+                true,
+            ),
+        ] {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![row(data.clone())]])
+                .into_connection();
+            assert_eq!(
+                stored_cloud_telemetry_enabled(&db)
+                    .await
+                    .expect("the row is readable"),
+                expected,
+                "{data}"
+            );
+        }
+        let failing = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors(vec![sea_orm::DbErr::Custom("connection reset".to_string())])
+            .into_connection();
+        assert!(stored_cloud_telemetry_enabled(&failing).await.is_err());
     }
 
     #[tokio::test]

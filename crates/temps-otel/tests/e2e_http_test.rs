@@ -371,6 +371,7 @@ async fn setup_e2e_as_full(
         // Cloud; the span source and worker are the parts that need a link.
         bulk_activation: Arc::new(temps_otel::services::CloudBulkActivationService::new(
             db.clone(),
+            None,
         )),
         cloud_backfill_source: None,
         plan_signing_key: Arc::new([0u8; 32]),

@@ -12,6 +12,7 @@ import {
   isInternalConsolePath,
   isJobActive,
   isTerminalJobStatus,
+  isTerminalJobStatusName,
   percentLabel,
   problemStatus,
   problemValue,
@@ -200,6 +201,12 @@ describe('problem bodies', () => {
     expect(problemStatus(conflict)).toBe(409)
     expect(problemValue(conflict, 'batch_id')).toBe('abc')
     expect(problemValue(conflict, 'missing')).toBeUndefined()
+  })
+
+  test('reads a job state from job_status, never from the numeric status', () => {
+    expect(isTerminalJobStatusName('completed')).toBe(true)
+    expect(isTerminalJobStatusName('running')).toBe(false)
+    expect(isTerminalJobStatusName(undefined)).toBe(false)
   })
 
   test('tolerates a non-object rejection', () => {

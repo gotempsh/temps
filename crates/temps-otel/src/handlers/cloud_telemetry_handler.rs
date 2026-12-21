@@ -29,9 +29,11 @@ use tracing::error;
 use utoipa::ToSchema;
 
 use crate::services::telemetry_write_mode::{
-    project_telemetry_settings_path, CloudLinkSnapshot, ProjectTelemetryWriteSettings,
-    TelemetryWriteModeError, CLOUD_SETUP_PATH,
+    project_telemetry_settings_path, CloudLinkSnapshot, ProjectTelemetrySettingsUpdate,
+    ProjectTelemetrySettingsUpdated, ProjectTelemetryWriteSettings, TelemetryWriteModeError,
+    CLOUD_SETUP_PATH,
 };
+use crate::services::TelemetryWriteModeService;
 use crate::OtelAppState;
 use temps_authz::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
 use temps_core::problemdetails::{self, Problem};
@@ -93,6 +95,15 @@ impl From<TelemetryWriteModeError> for Problem {
                     .value("blocked_by", "telemetry_switch")
                     .build()
             }
+            TelemetryWriteModeError::LocalFallbackPending { setup_path, .. } => {
+                ErrorBuilder::new(axum::http::StatusCode::CONFLICT)
+                    .title("Cloud-Primary Projects Are Still Being Switched Back To Local")
+                    .detail(error.to_string())
+                    .value("configured", true)
+                    .value("setup_path", setup_path)
+                    .value("blocked_by", "local_fallback_pending")
+                    .build()
+            }
             TelemetryWriteModeError::CredentialRejected { setup_path, .. } => {
                 ErrorBuilder::new(axum::http::StatusCode::CONFLICT)
                     .title("Temps Cloud Rejected This Instance's Credential")
@@ -100,6 +111,15 @@ impl From<TelemetryWriteModeError> for Problem {
                     .value("configured", false)
                     .value("setup_path", setup_path)
                     .value("blocked_by", "credential")
+                    .build()
+            }
+            TelemetryWriteModeError::CredentialChanged { setup_path, .. } => {
+                ErrorBuilder::new(axum::http::StatusCode::CONFLICT)
+                    .title("Approved For A Previous Temps Cloud Link")
+                    .detail(error.to_string())
+                    .value("configured", true)
+                    .value("setup_path", setup_path)
+                    .value("blocked_by", "credential_changed")
                     .build()
             }
 
@@ -112,6 +132,18 @@ impl From<TelemetryWriteModeError> for Problem {
                     .title("Cannot Lower Fidelity While Writes Are Cloud-Primary")
                     .detail(error.to_string())
                     .value("blocked_by", "write_mode")
+                    .value("setup_path", setup_path)
+                    .build()
+            }
+            TelemetryWriteModeError::FidelityDowngradeBlockedByAnalyticsWriteMode {
+                ref project_slug,
+                ..
+            } => {
+                let setup_path = project_telemetry_settings_path(project_slug);
+                ErrorBuilder::new(axum::http::StatusCode::CONFLICT)
+                    .title("Cannot Lower Fidelity While Analytics Are Cloud-Primary")
+                    .detail(error.to_string())
+                    .value("blocked_by", "analytics_write_mode")
                     .value("setup_path", setup_path)
                     .build()
             }
@@ -131,6 +163,37 @@ impl From<TelemetryWriteModeError> for Problem {
                 .value("queued_spans", queued_spans)
                 .value("setup_path", CLOUD_SETUP_PATH)
                 .build(),
+            TelemetryWriteModeError::FidelityDowngradeBlockedByQueuedMetrics {
+                queued_metrics,
+                ..
+            } => ErrorBuilder::new(axum::http::StatusCode::CONFLICT)
+                .title("Cannot Lower Fidelity While Captured Analytics Are Still Queued")
+                .detail(error.to_string())
+                .value("blocked_by", "queued_metrics")
+                .value("queued_metrics", queued_metrics)
+                .value("setup_path", CLOUD_SETUP_PATH)
+                .build(),
+            // Export is off or the instance unlinked, so the rows cannot
+            // drain; the request may go through only if the operator confirms
+            // that they are discarded. `confirm_with` names the field to send.
+            TelemetryWriteModeError::FidelityDowngradeNeedsQueuedMetricsDiscard {
+                queued_metrics,
+                ..
+            } => ErrorBuilder::new(axum::http::StatusCode::CONFLICT)
+                .title("Lowering Fidelity Would Discard Queued Analytics")
+                .detail(error.to_string())
+                .value("blocked_by", "queued_metrics_discard")
+                .value("queued_metrics", queued_metrics)
+                .value("confirm_with", "discard_queued_metrics")
+                .value("setup_path", CLOUD_SETUP_PATH)
+                .build(),
+            TelemetryWriteModeError::ConsentWithdrawalTimedOut { .. } => {
+                ErrorBuilder::new(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                    .title("Telemetry Consent Change Timed Out")
+                    .detail(error.to_string())
+                    .value("retryable", true)
+                    .build()
+            }
 
             TelemetryWriteModeError::Read { .. }
             | TelemetryWriteModeError::Write { .. }
@@ -323,6 +386,11 @@ pub struct ProjectCloudTelemetryResponse {
     pub gap_windows: Vec<TelemetryGapWindowResponse>,
     /// The write-mode ledger, newest first.
     pub intervals: Vec<TelemetryWriteIntervalResponse>,
+    /// Only in the response to a settings change: how many queued analytics
+    /// metric rows it discarded (dead-lettered, never delivered) because the
+    /// request confirmed `discard_queued_metrics`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discarded_queued_metrics: Option<u64>,
 }
 
 /// Instance-wide aggregate for the Cloud settings page.
@@ -392,6 +460,12 @@ pub struct UpdateProjectCloudTelemetryRequest {
     /// Cloud-primary for spans and local for analytics, or vice versa.
     #[serde(default)]
     pub analytics_write_mode: Option<CloudAnalyticsWriteMode>,
+    /// Confirms that lowering fidelity may discard the analytics metric rows
+    /// still queued for Cloud when they cannot be delivered first (export
+    /// off or the instance unlinked). Discarded rows are never delivered.
+    /// Without it, such a downgrade is refused with 409 and the count.
+    #[serde(default)]
+    pub discard_queued_metrics: bool,
 }
 
 // ── Handlers ───────────────────────────────────────────────────────────────
@@ -436,8 +510,9 @@ pub async fn get_project_cloud_telemetry(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 404, description = "Project not found", body = ProblemDetails),
-        (status = 409, description = "A prerequisite is missing", body = ProblemDetails),
+        (status = 409, description = "A prerequisite is missing, or lowering fidelity would discard queued analytics without `discard_queued_metrics`", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "The consent change waited too long for a metric delivery in flight; nothing changed, retry", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -454,73 +529,157 @@ pub async fn update_project_cloud_telemetry(
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
 
-    let before = state.telemetry_write_modes.settings(project_id).await?;
-
-    // Fidelity first. Raising it is what makes a Cloud-primary write mode
-    // reachable in the same request; lowering it while the mode is already
-    // `cloud` is refused by the service, which is exactly the ordering that
-    // keeps the forbidden pair unreachable.
-    if request.fidelity.is_some() || request.attribute_allowlist.is_some() {
-        state
-            .telemetry_write_modes
-            .set_fidelity(
-                project_id,
-                request.fidelity.unwrap_or(before.fidelity),
-                request.attribute_allowlist.clone(),
-            )
-            .await?;
-    }
-
-    if let Some(write_mode) = request.write_mode {
-        state
-            .telemetry_write_modes
-            .set_write_mode(project_id, write_mode, link_snapshot(&state))
-            .await?;
-    }
-
-    if let Some(analytics_write_mode) = request.analytics_write_mode {
-        state
-            .telemetry_write_modes
-            .set_analytics_write_mode(project_id, analytics_write_mode, link_snapshot(&state))
-            .await?;
-    }
-
-    let after = state.telemetry_write_modes.settings(project_id).await?;
-
-    let audit = crate::handlers::audit::CloudTelemetryWriteModeChangedAudit {
-        context: AuditContext {
+    // Every gate is checked before anything is written, so a refusal leaves
+    // the project as it was and is not audited.
+    let updated = update_settings_and_audit(
+        std::sync::Arc::clone(&state.telemetry_write_modes),
+        std::sync::Arc::clone(&state.audit_service),
+        AuditContext {
             user_id: auth.user_id(),
             ip_address: Some(metadata.ip_address.clone()),
             user_agent: metadata.user_agent.clone(),
         },
         project_id,
-        previous_write_mode: before.write_mode.to_string(),
-        write_mode: after.write_mode.to_string(),
-        previous_fidelity: before.fidelity.to_string(),
-        fidelity: after.fidelity.to_string(),
+        ProjectTelemetrySettingsUpdate {
+            fidelity: request.fidelity,
+            attribute_allowlist: request.attribute_allowlist.clone(),
+            write_mode: request.write_mode,
+            analytics_write_mode: request.analytics_write_mode,
+            discard_queued_metrics: request.discard_queued_metrics,
+        },
+        link_snapshot(&state),
+    )
+    .await?;
+
+    // The change is committed and audited; reading it back is separate, and
+    // a failure here must not read as "nothing changed".
+    let mut response = match build_project_response(&state, project_id).await {
+        Ok(response) => response,
+        Err(read_error) => {
+            error!(
+                project_id,
+                status = %read_error.status_code,
+                "Saved a project's Cloud telemetry settings but could not read them back"
+            );
+            return Err(settings_saved_but_unreadable(project_id));
+        }
     };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+    response.discarded_queued_metrics = Some(updated.discarded_queued_metrics);
+    Ok(Json(response))
+}
+
+/// The answer when a settings change committed but the response could not be
+/// built: the client must not retry as if nothing happened.
+fn settings_saved_but_unreadable(project_id: i32) -> Problem {
+    temps_core::error_builder::ErrorBuilder::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+        .type_("https://temps.sh/probs/cloud-telemetry-settings-saved-unreadable")
+        .title("Settings Saved, But Could Not Be Read Back")
+        .detail(format!(
+            "The Cloud telemetry settings of project {project_id} were saved and audited, but \
+             reading them back failed. Reload the project's settings to see them; do not \
+             repeat the change."
+        ))
+        .value("saved", true)
+        .build()
+}
+
+/// Apply one settings request and audit what it changed.
+///
+/// Runs on a task of its own, awaited here: a client that disconnects (or a
+/// proxy that times out) drops the handler's future, and a change cut short
+/// there would be committed without its audit entries (a discard of queued
+/// analytics among them).
+pub async fn update_settings_and_audit(
+    write_modes: std::sync::Arc<TelemetryWriteModeService>,
+    audit: std::sync::Arc<dyn temps_core::AuditLogger>,
+    context: AuditContext,
+    project_id: i32,
+    update: ProjectTelemetrySettingsUpdate,
+    link: CloudLinkSnapshot,
+) -> Result<ProjectTelemetrySettingsUpdated, Problem> {
+    let task = tokio::spawn(async move {
+        let updated = write_modes
+            .update_settings(project_id, update, link)
+            .await?;
+        audit_settings_update(audit.as_ref(), context, &updated).await;
+        Ok::<_, TelemetryWriteModeError>(updated)
+    });
+    match task.await {
+        Ok(result) => result.map_err(Problem::from),
+        Err(join_error) => {
+            error!(
+                project_id,
+                %join_error,
+                "Cloud telemetry settings change did not complete"
+            );
+            Err(temps_core::error_builder::ErrorBuilder::new(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            )
+            .type_("https://temps.sh/probs/cloud-telemetry-settings-incomplete")
+            .title("Settings Change Did Not Complete")
+            .detail(format!(
+                "The Cloud telemetry settings change for project {project_id} did not complete: \
+                 {join_error}. Reload the project's settings to see what was saved."
+            ))
+            .build())
+        }
+    }
+}
+
+/// Audit a committed settings change: the write mode and fidelity entry,
+/// the analytics write mode when it changed, and any queued analytics the
+/// change discarded. A failed write is logged; the change stands.
+async fn audit_settings_update(
+    audit: &dyn temps_core::AuditLogger,
+    context: AuditContext,
+    updated: &ProjectTelemetrySettingsUpdated,
+) {
+    let project_id = updated.project_id;
+    let change = crate::handlers::audit::CloudTelemetryWriteModeChangedAudit {
+        context: context.clone(),
+        project_id,
+        previous_write_mode: updated.before.write_mode.to_string(),
+        write_mode: updated.after.write_mode.to_string(),
+        previous_fidelity: updated.before.fidelity.to_string(),
+        fidelity: updated.after.fidelity.to_string(),
+    };
+    if let Err(e) = audit.create_audit_log(&change).await {
         error!("Failed to create audit log: {}", e);
     }
 
-    if before.analytics_write_mode != after.analytics_write_mode {
-        let analytics_audit = crate::handlers::audit::CloudAnalyticsWriteModeChangedAudit {
-            context: AuditContext {
-                user_id: auth.user_id(),
-                ip_address: Some(metadata.ip_address.clone()),
-                user_agent: metadata.user_agent.clone(),
-            },
-            project_id,
-            previous_analytics_write_mode: before.analytics_write_mode.to_string(),
-            analytics_write_mode: after.analytics_write_mode.to_string(),
-        };
-        if let Err(e) = state.audit_service.create_audit_log(&analytics_audit).await {
+    if let Some(discarded) = discarded_metrics_audit(context.clone(), updated) {
+        if let Err(e) = audit.create_audit_log(&discarded).await {
             error!("Failed to create audit log: {}", e);
         }
     }
 
-    let response = build_project_response(&state, project_id).await?;
-    Ok(Json(response))
+    if updated.before.analytics_write_mode != updated.after.analytics_write_mode {
+        let analytics = crate::handlers::audit::CloudAnalyticsWriteModeChangedAudit {
+            context,
+            project_id,
+            previous_analytics_write_mode: updated.before.analytics_write_mode.to_string(),
+            analytics_write_mode: updated.after.analytics_write_mode.to_string(),
+        };
+        if let Err(e) = audit.create_audit_log(&analytics).await {
+            error!("Failed to create audit log: {}", e);
+        }
+    }
+}
+
+/// The audit entry for analytics metric rows a settings request discarded,
+/// when it discarded any.
+fn discarded_metrics_audit(
+    context: AuditContext,
+    updated: &ProjectTelemetrySettingsUpdated,
+) -> Option<crate::handlers::audit::CloudQueuedMetricsDiscardedAudit> {
+    (updated.discarded_queued_metrics > 0).then(|| {
+        crate::handlers::audit::CloudQueuedMetricsDiscardedAudit {
+            context,
+            project_id: updated.project_id,
+            fidelity: updated.after.fidelity.to_string(),
+            discarded_metric_rows: updated.discarded_queued_metrics,
+        }
+    })
 }
 
 /// Instance-wide Cloud telemetry write status.
@@ -903,6 +1062,7 @@ async fn build_project_response(
     delivery_gaps.truncate(MAX_ITEMS as usize);
 
     Ok(ProjectCloudTelemetryResponse {
+        discarded_queued_metrics: None,
         project_id,
         fidelity: settings.fidelity,
         attribute_allowlist: settings.attribute_allowlist.clone(),
@@ -1093,6 +1253,14 @@ mod tests {
                 project_id: 7,
                 setup_path: CLOUD_SETUP_PATH,
             },
+            TelemetryWriteModeError::CredentialChanged {
+                project_id: 7,
+                setup_path: CLOUD_SETUP_PATH,
+            },
+            TelemetryWriteModeError::LocalFallbackPending {
+                project_id: 7,
+                setup_path: CLOUD_SETUP_PATH,
+            },
         ] {
             let problem = Problem::from(error);
             assert_eq!(
@@ -1114,6 +1282,11 @@ mod tests {
                 fidelity: CloudTelemetryFidelity::Metered,
             },
             TelemetryWriteModeError::FidelityDowngradeBlockedByWriteMode {
+                project_id: 7,
+                project_slug: "storefront".to_string(),
+                requested: CloudTelemetryFidelity::Metered,
+            },
+            TelemetryWriteModeError::FidelityDowngradeBlockedByAnalyticsWriteMode {
                 project_id: 7,
                 project_slug: "storefront".to_string(),
                 requested: CloudTelemetryFidelity::Metered,
@@ -1236,6 +1409,105 @@ mod tests {
 
         let problem = Problem::from(error);
         assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn a_downgrade_blocked_by_queued_analytics_is_a_conflict_that_names_the_depth() {
+        let error = TelemetryWriteModeError::FidelityDowngradeBlockedByQueuedMetrics {
+            project_id: 7,
+            requested: CloudTelemetryFidelity::Metered,
+            queued_metrics: 12,
+        };
+        let message = error.to_string();
+        assert!(message.contains("12 analytics metric row(s)"), "{message}");
+
+        let response = Problem::from(error).into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .expect("problem body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("problem body is JSON");
+        assert_eq!(body["blocked_by"], "queued_metrics", "{body}");
+        assert_eq!(body["queued_metrics"], 12, "{body}");
+    }
+
+    /// With export off, a downgrade that would discard queued analytics is a
+    /// 409 naming the count and the field that confirms the discard.
+    #[tokio::test]
+    async fn a_downgrade_that_would_discard_queued_analytics_asks_for_confirmation() {
+        let error = TelemetryWriteModeError::FidelityDowngradeNeedsQueuedMetricsDiscard {
+            project_id: 7,
+            requested: CloudTelemetryFidelity::Metered,
+            queued_metrics: 5,
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("discarding 5 analytics metric row(s)"),
+            "{message}"
+        );
+        assert!(message.contains("never delivered"), "{message}");
+
+        let response = Problem::from(error).into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .expect("problem body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("problem body is JSON");
+        assert_eq!(body["blocked_by"], "queued_metrics_discard", "{body}");
+        assert_eq!(body["queued_metrics"], 5, "{body}");
+        assert_eq!(body["confirm_with"], "discard_queued_metrics", "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_consent_change_that_timed_out_is_retryable() {
+        let response = Problem::from(TelemetryWriteModeError::ConsentWithdrawalTimedOut {
+            project_id: 7,
+            after_secs: 60,
+        })
+        .into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    /// A downgrade that discarded queued analytics rows (export off or the
+    /// instance unlinked) is audited with the count; one that discarded none
+    /// adds no entry.
+    #[test]
+    fn a_downgrade_that_discarded_queued_analytics_is_audited_with_the_count() {
+        let context = || AuditContext {
+            user_id: 3,
+            ip_address: Some("203.0.113.10".to_string()),
+            user_agent: "cloud-telemetry-test".to_string(),
+        };
+        let settings = crate::services::telemetry_write_mode::CommittedTelemetrySettings {
+            fidelity: CloudTelemetryFidelity::Metered,
+            write_mode: CloudTelemetryWriteMode::Local,
+            analytics_write_mode: CloudAnalyticsWriteMode::Local,
+        };
+        let updated =
+            |discarded| crate::services::telemetry_write_mode::ProjectTelemetrySettingsUpdated {
+                project_id: 7,
+                before: crate::services::telemetry_write_mode::CommittedTelemetrySettings {
+                    fidelity: CloudTelemetryFidelity::Queryable,
+                    ..settings
+                },
+                after: settings,
+                discarded_queued_metrics: discarded,
+            };
+
+        let audit = discarded_metrics_audit(context(), &updated(4)).expect("a discard is audited");
+        assert_eq!(
+            temps_core::AuditOperation::operation_type(&audit),
+            "OTEL_CLOUD_QUEUED_METRICS_DISCARDED"
+        );
+        let entry = temps_core::AuditOperation::serialize(&audit).expect("serializes");
+        assert!(
+            entry.contains("\"discarded_metric_rows\":4") && entry.contains("\"project_id\":7"),
+            "{entry}"
+        );
+        assert!(discarded_metrics_audit(context(), &updated(0)).is_none());
     }
 
     fn retrying(rows: i64) -> temps_cloud_client::DeliveryFailureSummary {

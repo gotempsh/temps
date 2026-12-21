@@ -35,6 +35,9 @@ pub mod metric_alert_evaluator;
 pub mod metric_alert_service;
 pub mod operation_trends;
 pub mod otel_service;
+/// Where spilled spans live, so reads find them and the local store stays
+/// required while they are retained.
+pub mod telemetry_spill_windows;
 /// Per-project telemetry write mode, its gate and its interval ledger
 /// (ADR-041 §1, §7, §8).
 pub mod telemetry_write_mode;
@@ -42,8 +45,10 @@ pub mod telemetry_write_mode;
 pub mod trace_reader;
 
 pub use cloud_backfill::{
-    backfill_cloud_telemetry_window, count_spans_window, estimate_backfill, CloudBackfillCursor,
-    CloudBackfillError, CloudBackfillEstimate, CloudBackfillReport, CloudBackfillSource,
+    backfill_cloud_telemetry_window, count_spans_after, count_spans_window, estimate_backfill,
+    estimate_backfill_from, AppliedBackfillPolicies, AppliedBackfillPolicy, BackfillDestination,
+    CloudBackfillCursor, CloudBackfillError, CloudBackfillEstimate, CloudBackfillReport,
+    CloudBackfillSource, CloudBackfillWindowFailure,
     DEFAULT_BATCH_SIZE as CLOUD_BACKFILL_DEFAULT_BATCH_SIZE,
 };
 pub use cloud_backfill_audit::{

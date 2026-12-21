@@ -59,18 +59,20 @@ use std::time::Duration;
 use temps_cloud_client::CloudLink;
 use temps_core::DBDateTime;
 use temps_entities::cloud_telemetry_bulk_job_projects::Model as BulkJobProject;
+use temps_entities::cloud_telemetry_bulk_jobs::Model as BulkJob;
 use temps_entities::cloud_telemetry_write_mode::CloudTelemetryWriteMode;
 use uuid::Uuid;
 
 use crate::services::cloud_backfill::{
-    backfill_cloud_telemetry_window, CloudBackfillError, CloudBackfillSource, DEFAULT_BATCH_SIZE,
+    backfill_cloud_telemetry_window, BackfillDestination, CloudBackfillError, CloudBackfillSource,
+    DEFAULT_BATCH_SIZE,
 };
 use crate::services::cloud_backfill_progress::CloudBackfillProgressService;
 use crate::services::cloud_bulk_activation::{
-    cursor_of, BulkAbortReason, BulkSkipReason, CloudBulkActivationError,
+    cursor_of, job_targets_credential, BulkAbortReason, BulkSkipReason, CloudBulkActivationError,
     CloudBulkActivationService,
 };
-use crate::services::cloud_fidelity::{CloudPolicyCache, CloudPolicyError, CloudTelemetryPolicy};
+use crate::services::cloud_fidelity::{CloudPolicyCache, CloudPolicyError};
 use crate::services::telemetry_write_mode::{
     CloudLinkSnapshot, TelemetryWriteModeError, TelemetryWriteModeService,
 };
@@ -500,6 +502,9 @@ impl CloudBulkActivationWorker {
             Err(error) => return defer("find the active job", error),
         };
         let job_id = detail.job.id;
+        // The job is bound to the credential it was approved under; every
+        // project and chunk below re-checks that the link still holds it.
+        let approved = detail.job.clone();
         let planned = detail.projects.len();
 
         if let Err(error) = self.jobs.mark_job_running(job_id).await {
@@ -528,6 +533,13 @@ impl CloudBulkActivationWorker {
                 Err(error) => return defer("read the cancellation flag", error),
             }
 
+            if let Some(reason) = no_longer_approved(&self.link, &approved) {
+                return match self.jobs.abort_job(job_id, reason).await {
+                    Ok(_) => BulkActivationCycle::Aborted { job_id, reason },
+                    Err(error) => defer("abort the job", error),
+                };
+            }
+
             let project = match self.jobs.next_pending_project(job_id).await {
                 Ok(Some(project)) => project,
                 Ok(None) => {
@@ -542,7 +554,10 @@ impl CloudBulkActivationWorker {
                 Err(error) => return defer("find the next pending project", error),
             };
 
-            match self.activate_project(job_id, &project, shutdown).await {
+            match self
+                .activate_project(job_id, &approved, &project, shutdown)
+                .await
+            {
                 ProjectOutcome::Settled => continue,
                 ProjectOutcome::Abort(reason) => {
                     // The project the abort interrupted goes back to `pending`
@@ -605,6 +620,7 @@ impl CloudBulkActivationWorker {
     async fn activate_project(
         &self,
         job_id: Uuid,
+        approved: &BulkJob,
         project: &BulkJobProject,
         shutdown: &tokio::sync::watch::Receiver<bool>,
     ) -> ProjectOutcome {
@@ -629,16 +645,27 @@ impl CloudBulkActivationWorker {
                 .await;
         }
 
+        // Not switched for a destination the job was not approved for, nor
+        // while a disconnect is under way.
+        if let Some(reason) = no_longer_approved(&self.link, approved) {
+            return ProjectOutcome::Abort(reason);
+        }
+
         if let Err(error) = self.jobs.mark_project_switching(job_id, project_id).await {
             tracing::warn!(%job_id, project_id, %error, "Could not mark a project switching");
         }
 
+        // Pinned to the credential the job was approved for, and re-checked
+        // against the live link while the write-mode barrier is held, so the
+        // switch cannot land after a disconnect started reverting projects or
+        // after the link moved to another credential.
         if let Err(error) = self
             .write_modes
-            .set_write_mode(
+            .set_write_mode_for_credential(
                 project_id,
                 CloudTelemetryWriteMode::Cloud,
                 link_snapshot(&self.link),
+                approved_credential(approved),
             )
             .await
         {
@@ -646,10 +673,16 @@ impl CloudBulkActivationWorker {
                 TelemetryWriteModeError::NotLinked { .. } => {
                     ProjectOutcome::Abort(BulkAbortReason::NotLinked)
                 }
+                TelemetryWriteModeError::CredentialChanged { .. } => {
+                    ProjectOutcome::Abort(BulkAbortReason::DestinationChanged)
+                }
                 TelemetryWriteModeError::CredentialRejected { .. } => {
                     ProjectOutcome::Abort(BulkAbortReason::CredentialRejected)
                 }
-                TelemetryWriteModeError::TelemetryExportDisabled { .. } => {
+                // Export was switched off since the job was queued, and the
+                // projects of that moment are not yet back on local storage.
+                TelemetryWriteModeError::TelemetryExportDisabled { .. }
+                | TelemetryWriteModeError::LocalFallbackPending { .. } => {
                     ProjectOutcome::Abort(BulkAbortReason::TelemetryExportDisabled)
                 }
                 TelemetryWriteModeError::ProjectNotFound { .. } => {
@@ -671,17 +704,70 @@ impl CloudBulkActivationWorker {
             tracing::warn!(%job_id, project_id, %error, "Could not mark a project backfilling");
         }
 
-        self.backfill_project(job_id, project, &policy, shutdown)
+        self.backfill_project(job_id, approved, project, shutdown)
             .await
     }
 
     /// Ship one project's window, chunk by chunk, persisting after each.
+    ///
+    /// A job that stops this project partway (cancelled, or aborted because
+    /// the link changed) closes the progress record it opened, so the Console
+    /// does not show it as a stalled run forever. An interrupted run is left
+    /// running: the next start re-enters it from its cursor.
     async fn backfill_project(
         &self,
         job_id: Uuid,
+        approved: &BulkJob,
         project: &BulkJobProject,
-        policy: &CloudTelemetryPolicy,
         shutdown: &tokio::sync::watch::Receiver<bool>,
+    ) -> ProjectOutcome {
+        // The spans Cloud has acknowledged for this project, kept current by
+        // the window as batches are acknowledged, so a stop records them
+        // although the chunk it stopped in never completed.
+        let mut acknowledged = project.spans_shipped.max(0) as u64;
+        let outcome = self
+            .backfill_project_window(job_id, approved, project, shutdown, &mut acknowledged)
+            .await;
+        let estimated_spans = project.estimated_spans.max(0) as u64;
+        let reason = match &outcome {
+            ProjectOutcome::Abort(reason) => format!("stopped: {}", reason.detail()),
+            ProjectOutcome::Cancelled => {
+                "stopped: the bulk activation was cancelled before this project finished; its \
+                 progress is kept, and a new activation resumes it"
+                    .to_string()
+            }
+            ProjectOutcome::Settled | ProjectOutcome::Interrupted => return outcome,
+        };
+        if let Err(error) = self
+            .progress
+            .stop_for_bulk_job(
+                project.project_id,
+                job_id,
+                acknowledged,
+                estimated_spans.max(acknowledged),
+                reason,
+            )
+            .await
+        {
+            tracing::warn!(
+                %job_id, project_id = project.project_id, %error,
+                "Could not close the shared backfill progress record of a stopped project; the \
+                 Console may show it as a stalled run"
+            );
+        }
+        outcome
+    }
+
+    /// [`Self::backfill_project`] without closing the progress record.
+    /// `acknowledged` follows the spans Cloud has acknowledged for the
+    /// project, including batches of a chunk that stopped partway.
+    async fn backfill_project_window(
+        &self,
+        job_id: Uuid,
+        approved: &BulkJob,
+        project: &BulkJobProject,
+        shutdown: &tokio::sync::watch::Receiver<bool>,
+        acknowledged: &mut u64,
     ) -> ProjectOutcome {
         let project_id = project.project_id;
         let estimated_spans = project.estimated_spans.max(0) as u64;
@@ -737,6 +823,16 @@ impl CloudBulkActivationWorker {
             if *shutdown.borrow() {
                 return ProjectOutcome::Interrupted;
             }
+            // Read before the check below and carried into the window, which
+            // opens its submission scope only while the link still holds this
+            // credential: the awaits between here and the scope (the
+            // cancellation flag, the window's policy read) are long enough for
+            // a disconnect and an enrollment for another organization.
+            let destination =
+                BackfillDestination::ApprovedCredential(approved_credential(approved));
+            if let Some(reason) = no_longer_approved(&self.link, approved) {
+                return ProjectOutcome::Abort(reason);
+            }
             match self.jobs.cancel_requested(job_id).await {
                 Ok(true) => return ProjectOutcome::Cancelled,
                 Ok(false) => {}
@@ -752,7 +848,10 @@ impl CloudBulkActivationWorker {
             let report = match backfill_cloud_telemetry_window(
                 self.source.as_ref(),
                 self.link.as_ref(),
-                policy,
+                destination,
+                // Re-read before every batch: a consent change made while this
+                // job runs applies from the next batch.
+                self.policies.as_ref(),
                 project_id,
                 chunk_from,
                 chunk_to,
@@ -764,7 +863,39 @@ impl CloudBulkActivationWorker {
             .await
             {
                 Ok(report) => report,
-                Err(error) => {
+                Err(failure) => {
+                    let crate::services::CloudBackfillWindowFailure {
+                        progress: partial,
+                        error,
+                    } = *failure;
+                    // Batches Cloud acknowledged before the stop are gone and
+                    // billed: keep them in the totals and move the cursor past
+                    // them, so a resume does not ship them again.
+                    if partial.batches > 0 {
+                        cursor = partial.final_cursor.clone();
+                        spans_shipped = spans_shipped.saturating_add(partial.spans_shipped);
+                        *acknowledged = spans_shipped;
+                        bytes_shipped =
+                            bytes_shipped.saturating_add(partial.estimated_metered_bytes);
+                        if let Err(persist_error) = self
+                            .jobs
+                            .record_project_progress(
+                                job_id,
+                                project_id,
+                                &cursor,
+                                spans_shipped,
+                                bytes_shipped,
+                            )
+                            .await
+                        {
+                            tracing::error!(
+                                %job_id, project_id, error = %persist_error,
+                                shipped_before_stop = partial.spans_shipped,
+                                "Could not persist the resume cursor of a chunk that stopped \
+                                 partway; a resume will ship its acknowledged batches again"
+                            );
+                        }
+                    }
                     return match self.classify(&error) {
                         Some(reason) => ProjectOutcome::Abort(reason),
                         None => {
@@ -777,12 +908,13 @@ impl CloudBulkActivationWorker {
                             )
                             .await
                         }
-                    }
+                    };
                 }
             };
 
             cursor = report.final_cursor.clone();
             spans_shipped = spans_shipped.saturating_add(report.spans_shipped);
+            *acknowledged = spans_shipped;
             bytes_shipped = bytes_shipped.saturating_add(report.estimated_metered_bytes);
 
             // The cursor write is what makes a kill survivable. It happens
@@ -942,6 +1074,14 @@ impl CloudBulkActivationWorker {
             CloudBackfillError::SubmissionScopeBusy { .. } => {
                 Some(BulkAbortReason::SubmissionScopeBusy)
             }
+            // The batch was refused because the link moved on while it waited.
+            // If it was disconnected or export was switched off, say that;
+            // otherwise it was re-enrolled, and the job (approved for the
+            // previous destination) stops as a whole rather than carrying on
+            // with the next project against the new one.
+            CloudBackfillError::LinkChanged { .. } => {
+                instance_wide_link_failure(&self.link).or(Some(BulkAbortReason::DestinationChanged))
+            }
             _ => instance_wide_link_failure(&self.link),
         }
     }
@@ -1075,6 +1215,25 @@ fn link_snapshot(link: &CloudLink) -> CloudLinkSnapshot {
 ///
 /// Free function so the classification is testable without a worker, a
 /// database or a job.
+/// Why `job` may not take another step under the link as it is now, if it
+/// may not: a disconnect is under way or done, or the link holds a credential
+/// the job was not approved for.
+fn no_longer_approved(link: &CloudLink, job: &BulkJob) -> Option<BulkAbortReason> {
+    if !link.is_linked() || link.is_disconnecting() {
+        return Some(BulkAbortReason::NotLinked);
+    }
+    (!job_targets_credential(job, link.credential_issued_at()))
+        .then_some(BulkAbortReason::DestinationChanged)
+}
+
+/// The credential a write-mode switch and a backfill scope are pinned to: the
+/// one recorded on the job. `None` (a job from before that was recorded) is
+/// accepted only by a link that records none either, never adopted from the
+/// link.
+fn approved_credential(job: &BulkJob) -> Option<DBDateTime> {
+    job.destination_credential_issued_at
+}
+
 fn instance_wide_link_failure(link: &CloudLink) -> Option<BulkAbortReason> {
     if !link.is_linked() {
         return Some(BulkAbortReason::NotLinked);
@@ -1091,7 +1250,8 @@ fn instance_wide_link_failure(link: &CloudLink) -> Option<BulkAbortReason> {
     None
 }
 
-/// Slice `[from, to]` into non-overlapping chunks of `chunk_days`.
+/// Slice `[from, to]` into contiguous chunks of `chunk_days`, each starting
+/// where the previous one ended.
 ///
 /// Identical in shape to the CLI's own window splitter, deliberately: the two
 /// paths must advance their cursors over the same boundaries, or an operator
@@ -1109,7 +1269,13 @@ fn split_window(
     while cursor < to {
         let end = std::cmp::min(cursor + chunk, to);
         chunks.push((cursor, end));
-        cursor = end + chrono::Duration::milliseconds(1);
+        // The next chunk starts exactly where this one ended. Both bounds are
+        // inclusive, so the boundary instant is in both; the keyset cursor
+        // carried from one chunk into the next (`(start_time, id) > cursor`)
+        // skips whatever the first already read, so nothing is read twice and,
+        // unlike stepping past the boundary, nothing between the two chunks
+        // (a span 500 µs after it, at storage precision) is skipped.
+        cursor = end;
     }
     if chunks.is_empty() {
         chunks.push((from, to));
@@ -1163,7 +1329,7 @@ mod tests {
     }
 
     #[test]
-    fn the_window_splits_into_chunks_that_cover_it_without_overlap() {
+    fn the_window_splits_into_contiguous_chunks_with_no_gap_between_them() {
         let from = at("2026-08-01T00:00:00Z");
         let to = at("2026-08-04T00:00:00Z");
 
@@ -1173,11 +1339,10 @@ mod tests {
         assert_eq!(chunks[0].0, from);
         assert_eq!(chunks.last().expect("non-empty").1, to);
         for pair in chunks.windows(2) {
-            assert!(
-                pair[0].1 < pair[1].0,
-                "chunks must not overlap: {:?} then {:?}",
-                pair[0],
-                pair[1]
+            assert_eq!(
+                pair[0].1, pair[1].0,
+                "chunks must be contiguous, leaving no instant between them: {:?} then {:?}",
+                pair[0], pair[1]
             );
         }
     }

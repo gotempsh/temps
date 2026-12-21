@@ -64,7 +64,8 @@ fn classify(error: CloudError, request: &ScopedS3CredentialRequest) -> ScopedS3C
             prefixes,
             reason,
         },
-        error @ CloudError::BackupUploadIdleTimeout { .. } => ScopedS3CredentialError::Transient {
+        error @ (CloudError::BackupUploadIdleTimeout { .. }
+        | CloudError::TelemetryFallbackFailed { .. }) => ScopedS3CredentialError::Transient {
             access,
             prefixes,
             reason: error.to_string(),
@@ -78,6 +79,7 @@ fn classify(error: CloudError, request: &ScopedS3CredentialRequest) -> ScopedS3C
         | CloudError::ConfigurationBlocked { .. }
         | CloudError::FeatureDisabled { .. }
         | CloudError::EnrollmentRefused { .. }
+        | CloudError::LinkedToDifferentOrganization { .. }
         | CloudError::InvalidBackendUrl { .. }
         | CloudError::ClientConfiguration { .. }
         | CloudError::InvalidBackupTarget { .. }

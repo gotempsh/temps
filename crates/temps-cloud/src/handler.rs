@@ -194,14 +194,175 @@ impl AuditOperation for CloudLinkAudit {
     }
 }
 
+/// `cloud.telemetry.projects_reverted_to_local`: a disconnect attempt
+/// switched Cloud-primary projects back to storing their telemetry on this
+/// instance. Written whether the disconnect then completed or stopped at a
+/// later step: the persisted mode change happened either way.
+#[derive(Debug, Serialize)]
+struct CloudProjectsRevertedAudit {
+    context: CloudAuditActor,
+    /// Switched back by this attempt.
+    projects_reverted: usize,
+    /// Switched back since the disconnect was first attempted, as the link
+    /// counts it: includes attempts that stopped at a later step.
+    projects_reverted_since_first_attempt: usize,
+    disconnect_completed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_step: Option<&'static str>,
+}
+
+impl AuditOperation for CloudProjectsRevertedAudit {
+    fn operation_type(&self) -> String {
+        CLOUD_PROJECTS_REVERTED_TO_LOCAL.to_string()
+    }
+    fn user_id(&self) -> Option<i32> {
+        self.context.user_id
+    }
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+const CLOUD_PROJECTS_REVERTED_TO_LOCAL: &str = "cloud.telemetry.projects_reverted_to_local";
+
+/// `cloud.backup_schedules.released`: a disconnect attempt stopped the backup
+/// schedules targeting the managed destination (deleted the ones enrollment
+/// created, disabled the operator's). Written whether the disconnect then
+/// completed or stopped at a later step: the schedules stay changed.
+#[derive(Debug, Serialize)]
+struct CloudBackupSchedulesReleasedAudit {
+    context: CloudAuditActor,
+    deleted_schedule_ids: Vec<i32>,
+    disabled_schedule_ids: Vec<i32>,
+    disconnect_completed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_step: Option<&'static str>,
+}
+
+const CLOUD_BACKUP_SCHEDULES_RELEASED: &str = "cloud.backup_schedules.released";
+
+impl AuditOperation for CloudBackupSchedulesReleasedAudit {
+    fn operation_type(&self) -> String {
+        CLOUD_BACKUP_SCHEDULES_RELEASED.to_string()
+    }
+    fn user_id(&self) -> Option<i32> {
+        self.context.user_id
+    }
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
 fn problem(error: CloudServiceError) -> Problem {
-    let status = match &error {
+    if let CloudServiceError::DisconnectIncomplete {
+        progress,
+        failed_step,
+        source,
+    } = &error
+    {
+        let status = problem_status(source);
+        let cause = if status.is_server_error() {
+            tracing::error!(%error, http_status = status.as_u16(), "Cloud disconnect stopped after it had changed something");
+            "Check the server logs for details.".to_string()
+        } else {
+            source.to_string()
+        };
+        // Once the credential is forgotten the disconnect happened; a retry
+        // would only answer "not linked".
+        let action = if progress.link_disconnected {
+            "none"
+        } else {
+            "retry_disconnect"
+        };
+        return ErrorBuilder::new(status)
+            .type_("https://temps.sh/probs/cloud-disconnect-incomplete")
+            .title("Disconnect Incomplete")
+            .detail(format!(
+                "Disconnect stopped while {failed_step}, after {}. {cause}",
+                progress.describe()
+            ))
+            .value("error_code", "CLOUD_DISCONNECT_INCOMPLETE")
+            .value("projects_reverted", progress.projects_reverted)
+            .value(
+                "deleted_backup_schedule_ids",
+                progress.released_backup_schedules.deleted.clone(),
+            )
+            .value(
+                "disabled_backup_schedule_ids",
+                progress.released_backup_schedules.disabled.clone(),
+            )
+            .value("link_disconnected", progress.link_disconnected)
+            .value("failed_step", failed_step)
+            .value("action", action)
+            .build();
+    }
+    // Linking to another organization while linked is the operator's to fix,
+    // and the console needs both organizations and the way out, not prose
+    // alone. Never a credential: only the two organization ids.
+    if let CloudServiceError::Client(
+        temps_cloud_client::CloudError::LinkedToDifferentOrganization {
+            linked_tenant_id,
+            requested_tenant_id,
+        },
+    ) = &error
+    {
+        return ErrorBuilder::new(StatusCode::CONFLICT)
+            .type_("https://temps.sh/probs/cloud-link-organization-change")
+            .title("Disconnect from Cloud First")
+            .detail(error.to_string())
+            .value("error_code", "CLOUD_LINKED_TO_DIFFERENT_ORGANIZATION")
+            .value("linked_organization_id", linked_tenant_id)
+            .value("requested_organization_id", requested_tenant_id)
+            .value("action", "disconnect")
+            .build();
+    }
+    let status = problem_status(&error);
+    let detail = if status.is_server_error() {
+        tracing::error!(%error, http_status = status.as_u16(), "managed control-plane request failed");
+        "Managed control-plane operation could not be completed. Check the server logs for details."
+            .to_string()
+    } else {
+        error.to_string()
+    };
+    ErrorBuilder::new(status)
+        .type_("https://temps.sh/probs/cloud-link")
+        .title("Managed control plane error")
+        .detail(detail)
+        .build()
+}
+
+fn problem_status(error: &CloudServiceError) -> StatusCode {
+    match error {
+        // Answered with its own metadata in `problem`; the status is the
+        // failed step's.
+        CloudServiceError::DisconnectIncomplete { source, .. } => problem_status(source),
         CloudServiceError::Client(temps_cloud_client::CloudError::EnrollmentRefused { .. }) => {
             StatusCode::UNPROCESSABLE_ENTITY
         }
+        // Answered above with its own metadata; kept here so the match stays
+        // exhaustive and a new variant cannot fall through unmapped.
+        CloudServiceError::Client(
+            temps_cloud_client::CloudError::LinkedToDifferentOrganization { .. },
+        ) => StatusCode::CONFLICT,
+        // A disconnect stopped because the local database could not switch
+        // Cloud-primary projects back; nothing was revoked, and it can be
+        // retried.
         CloudServiceError::Client(
             temps_cloud_client::CloudError::Unreachable { .. }
-            | temps_cloud_client::CloudError::BackupUploadIdleTimeout { .. },
+            | temps_cloud_client::CloudError::BackupUploadIdleTimeout { .. }
+            | temps_cloud_client::CloudError::TelemetryFallbackFailed { .. },
         ) => StatusCode::SERVICE_UNAVAILABLE,
         CloudServiceError::Client(temps_cloud_client::CloudError::CredentialRejected) => {
             StatusCode::UNAUTHORIZED
@@ -243,19 +404,7 @@ fn problem(error: CloudServiceError) -> Problem {
             temps_cloud_client::CloudError::InvalidBackendUrl { .. }
             | temps_cloud_client::CloudError::ClientConfiguration { .. },
         ) => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    let detail = if status.is_server_error() {
-        tracing::error!(%error, http_status = status.as_u16(), "managed control-plane request failed");
-        "Managed control-plane operation could not be completed. Check the server logs for details."
-            .to_string()
-    } else {
-        error.to_string()
-    };
-    ErrorBuilder::new(status)
-        .type_("https://temps.sh/probs/cloud-link")
-        .title("Managed control plane error")
-        .detail(detail)
-        .build()
+    }
 }
 
 #[utoipa::path(get, path = "/cloud/capability", tag = "Cloud", responses((status = 200, body = CloudCapability)), security(("bearer_auth" = [])))]
@@ -367,9 +516,10 @@ async fn enroll_cloud(
     // The handle is dropped, not awaited: dropping it detaches the task rather
     // than cancelling it, which is exactly the fire-and-forget semantics the ADR
     // requires. It is returned at all so a test can join it deterministically.
-    let _activation = if may_start_activation(&auth, enrollment) {
+    let _activation = if may_start_activation(&auth, enrollment.kind) {
         start_telemetry_activation(
             state.activation.clone(),
+            enrollment.credential_issued_at,
             state.audit.clone(),
             AuditContext {
                 user_id: auth.user_id(),
@@ -480,6 +630,7 @@ fn may_start_activation(
 /// path's button — which is the honest state, not a silent one.
 fn start_telemetry_activation(
     activation: Option<Arc<dyn CloudTelemetryActivationTrigger>>,
+    authorized_credential_issued_at: chrono::DateTime<chrono::Utc>,
     audit_logger: Arc<dyn AuditLogger>,
     context: AuditContext,
 ) -> Option<tokio::task::JoinHandle<()>> {
@@ -495,7 +646,10 @@ fn start_telemetry_activation(
     };
 
     Some(tokio::spawn(async move {
-        let outcome = match activation.start_purchase_activation().await {
+        let outcome = match activation
+            .start_purchase_activation(authorized_credential_issued_at)
+            .await
+        {
             Ok(outcome) => outcome,
             Err(error) => {
                 // The enrollment stands. The activation's failure surfaces on
@@ -692,13 +846,86 @@ async fn disconnect_cloud(
     permission_guard!(auth, BackupsWrite);
     permission_guard!(auth, BackupsDelete);
     require_managed_schedule_admin(&auth)?;
-    let (result, backup_credential_revoked, console_oidc_revoked) = state
+    // On a task of its own, awaited here: a client that disconnects (or a
+    // proxy that times out) drops this handler's future, and a disconnect
+    // cut short there would keep the changes it had already committed (the
+    // projects moved to local storage, the schedules released, the console
+    // provider revoked) without auditing them.
+    let task = tokio::spawn(disconnect_and_audit(state, auth, metadata));
+    match task.await {
+        Ok(result) => result.map(Json).map_err(problem),
+        Err(join_error) => {
+            tracing::error!(%join_error, "Cloud disconnect task did not complete");
+            Err(ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .type_("https://temps.sh/probs/cloud-disconnect-incomplete")
+                .title("Disconnect Did Not Complete")
+                .detail(format!(
+                    "The Cloud disconnect did not complete: {join_error}. Check the Cloud \
+                     status and retry the disconnect."
+                ))
+                .value("error_code", "CLOUD_DISCONNECT_INCOMPLETE")
+                .build())
+        }
+    }
+}
+
+/// Disconnect and audit everything it changed, whether it completed or
+/// stopped partway. Runs to the end even when nobody waits for it, so it logs
+/// its own failure.
+async fn disconnect_and_audit(
+    state: CloudState,
+    auth: temps_auth::AuthContext,
+    metadata: RequestMetadata,
+) -> Result<CloudStatus, CloudServiceError> {
+    let disconnected = match state
         .service
         .disconnect(temps_core::BackupScheduleAuthority::from_instance_admin(
             auth.is_instance_admin(),
         ))
         .await
-        .map_err(problem)?;
+    {
+        Ok(disconnected) => disconnected,
+        Err(error) => {
+            tracing::warn!(%error, "Cloud disconnect failed");
+            // Stopped after changing something: what it changed persisted,
+            // so it is audited although the request failed.
+            if let CloudServiceError::DisconnectIncomplete {
+                progress,
+                failed_step,
+                ..
+            } = &error
+            {
+                audit_disconnect_progress(&state, &auth, &metadata, progress, Some(*failed_step))
+                    .await;
+            }
+            return Err(error);
+        }
+    };
+    audit_projects_reverted(
+        &state,
+        &auth,
+        &metadata,
+        disconnected.reverted_by_this_attempt,
+        disconnected.projects_reverted,
+        true,
+        None,
+    )
+    .await;
+    audit_released_schedules(
+        &state,
+        &auth,
+        &metadata,
+        &disconnected.released_backup_schedules,
+        true,
+        None,
+    )
+    .await;
+    let crate::Disconnected {
+        status: result,
+        backup_credential_revoked,
+        console_oidc_revoked,
+        ..
+    } = disconnected;
     audit(
         &state,
         &auth,
@@ -730,7 +957,115 @@ async fn disconnect_cloud(
         )
         .await;
     }
-    Ok(Json(result))
+    Ok(result)
+}
+
+/// Audit what a disconnect that stopped partway had already changed: the
+/// projects it switched back to local storage, the console provider it
+/// revoked, and the disconnect itself when only cleanup after it failed.
+async fn audit_disconnect_progress(
+    state: &CloudState,
+    auth: &temps_auth::AuthContext,
+    metadata: &RequestMetadata,
+    progress: &crate::DisconnectProgress,
+    failed_step: Option<&'static str>,
+) {
+    audit_projects_reverted(
+        state,
+        auth,
+        metadata,
+        progress.reverted_by_this_attempt,
+        progress.projects_reverted,
+        progress.link_disconnected,
+        failed_step,
+    )
+    .await;
+    audit_released_schedules(
+        state,
+        auth,
+        metadata,
+        &progress.released_backup_schedules,
+        progress.link_disconnected,
+        failed_step,
+    )
+    .await;
+    if progress.link_disconnected {
+        audit(state, auth, metadata, "CLOUD_LINK_DISCONNECTED", None, None).await;
+    }
+    if progress.console_oidc_revoked {
+        audit(
+            state,
+            auth,
+            metadata,
+            "cloud.console_oidc_provider.revoked",
+            None,
+            None,
+        )
+        .await;
+    }
+}
+
+/// Audit the projects a disconnect attempt switched back to local storage,
+/// with the link's count since the first attempt. Nothing for a stopped
+/// attempt that switched none (an earlier attempt switched and audited
+/// them); a completed disconnect records the total whenever there is one.
+async fn audit_projects_reverted(
+    state: &CloudState,
+    auth: &temps_auth::AuthContext,
+    metadata: &RequestMetadata,
+    projects_reverted: usize,
+    projects_reverted_since_first_attempt: usize,
+    disconnect_completed: bool,
+    failed_step: Option<&'static str>,
+) {
+    if projects_reverted == 0
+        && !(disconnect_completed && projects_reverted_since_first_attempt > 0)
+    {
+        return;
+    }
+    let event = CloudProjectsRevertedAudit {
+        context: CloudEnrollmentActor::Operator(audit_context(auth, metadata)).into(),
+        projects_reverted,
+        projects_reverted_since_first_attempt,
+        disconnect_completed,
+        failed_step,
+    };
+    if let Err(error) = state.audit.create_audit_log(&event).await {
+        tracing::error!(
+            %error,
+            action = CLOUD_PROJECTS_REVERTED_TO_LOCAL,
+            "failed to record managed control-plane audit event"
+        );
+    }
+}
+
+/// Audit the backup schedules a disconnect attempt deleted or disabled;
+/// nothing when it released none.
+async fn audit_released_schedules(
+    state: &CloudState,
+    auth: &temps_auth::AuthContext,
+    metadata: &RequestMetadata,
+    released: &temps_core::ReleasedManagedBackupSchedules,
+    disconnect_completed: bool,
+    failed_step: Option<&'static str>,
+) {
+    if released.deleted.is_empty() && released.disabled.is_empty() {
+        return;
+    }
+    let event = CloudBackupSchedulesReleasedAudit {
+        context: CloudEnrollmentActor::Operator(audit_context(auth, metadata)).into(),
+        deleted_schedule_ids: released.deleted.clone(),
+        disabled_schedule_ids: released.disabled.clone(),
+        disconnect_completed,
+        failed_step,
+    };
+    if let Err(error) = state.audit.create_audit_log(&event).await {
+        tracing::error!(
+            %error,
+            action = CLOUD_BACKUP_SCHEDULES_RELEASED,
+            "failed to record managed control-plane audit event"
+        );
+    }
 }
 
 fn audit_context(auth: &temps_auth::AuthContext, metadata: &RequestMetadata) -> AuditContext {
@@ -1252,6 +1587,7 @@ mod tests {
     impl CloudTelemetryActivationTrigger for StubTrigger {
         async fn start_purchase_activation(
             &self,
+            _authorized_credential_issued_at: chrono::DateTime<chrono::Utc>,
         ) -> Result<TelemetryActivationOutcome, Box<dyn std::error::Error + Send + Sync>> {
             match &self.0 {
                 Ok(outcome) => Ok(outcome.clone()),
@@ -1286,6 +1622,7 @@ mod tests {
         let audit = RecordingAudit::new(false);
         let handle = start_telemetry_activation(
             Some(Arc::new(StubTrigger(Ok(started())))),
+            chrono::Utc::now(),
             audit.clone(),
             context(),
         )
@@ -1305,6 +1642,7 @@ mod tests {
         let audit = RecordingAudit::new(false);
         let handle = start_telemetry_activation(
             Some(Arc::new(StubTrigger(Err("the job store is unreachable")))),
+            chrono::Utc::now(),
             audit.clone(),
             context(),
         )
@@ -1327,6 +1665,7 @@ mod tests {
         let audit = RecordingAudit::new(true);
         let handle = start_telemetry_activation(
             Some(Arc::new(StubTrigger(Ok(started())))),
+            chrono::Utc::now(),
             audit.clone(),
             context(),
         )
@@ -1357,6 +1696,7 @@ mod tests {
                 Some(Arc::new(StubTrigger(Ok(
                     TelemetryActivationOutcome::Skipped(skipped.clone()),
                 )))),
+                chrono::Utc::now(),
                 audit.clone(),
                 context(),
             )
@@ -1377,7 +1717,8 @@ mod tests {
         // end of enroll having done nothing extra at all.
         let audit = RecordingAudit::new(false);
         assert!(
-            start_telemetry_activation(None, audit.clone(), context()).is_none(),
+            start_telemetry_activation(None, chrono::Utc::now(), audit.clone(), context())
+                .is_none(),
             "no trigger means no task"
         );
         assert!(audit.recorded().is_empty());
@@ -1461,19 +1802,6 @@ mod tests {
             !may_start_activation(&principal(temps_auth::Role::Admin), reconnected()),
             "a replacement installation reconnecting historical identity must not repeat purchase activation"
         );
-    }
-
-    #[test]
-    fn enrolling_a_different_tenant_is_a_new_link_and_does_trigger_one() {
-        // The other half of Finding 3: a stale credential from a previous owner
-        // must not deny a genuinely new customer the activation they paid for.
-        let rebound = temps_cloud_client::EnrollmentKind::ReboundToNewTenant {
-            previous_tenant_id: Some(uuid::Uuid::new_v4()),
-        };
-        assert!(may_start_activation(
-            &principal(temps_auth::Role::Admin),
-            rebound
-        ));
     }
 
     #[test]
@@ -1691,6 +2019,55 @@ mod tests {
         assert!(!detail.contains(secret));
         assert!(!detail.contains("do-not-leak"));
         assert!(detail.contains("server logs"));
+    }
+
+    #[test]
+    fn an_enrollment_for_another_organization_is_a_409_that_names_both_and_points_to_disconnect() {
+        let linked = uuid::Uuid::from_u128(0x0a);
+        let requested = uuid::Uuid::from_u128(0x0b);
+
+        let response = problem(CloudServiceError::Client(
+            temps_cloud_client::CloudError::LinkedToDifferentOrganization {
+                linked_tenant_id: Some(linked),
+                requested_tenant_id: requested,
+            },
+        ));
+
+        assert_eq!(response.status_code, StatusCode::CONFLICT);
+        let field = |key: &str| {
+            response
+                .body
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        };
+        assert_eq!(
+            field("title").as_deref(),
+            Some("Disconnect from Cloud First")
+        );
+        assert_eq!(
+            field("error_code").as_deref(),
+            Some("CLOUD_LINKED_TO_DIFFERENT_ORGANIZATION")
+        );
+        assert_eq!(field("linked_organization_id"), Some(linked.to_string()));
+        assert_eq!(
+            field("requested_organization_id"),
+            Some(requested.to_string())
+        );
+        assert_eq!(field("action").as_deref(), Some("disconnect"));
+        let detail = field("detail").expect("problem detail");
+        assert!(
+            detail.contains("Disconnect from Cloud first, then enroll for the new organization"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("request a new one"),
+            "the detail says the code was used: {detail}"
+        );
+        assert!(
+            !detail.contains("inst_"),
+            "no credential appears in the body"
+        );
     }
 
     #[test]
@@ -2217,6 +2594,465 @@ mod tests {
                 status != StatusCode::FORBIDDEN && status != StatusCode::UNAUTHORIZED,
                 "a telemetry-only switch was refused: {status} {body}"
             );
+        }
+
+        /// A disconnect that completes after an earlier attempt switched the
+        /// projects back records the link's total, although this attempt
+        /// switched none; a stopped retry that switched none adds no row.
+        #[tokio::test]
+        async fn a_completed_disconnect_audits_the_projects_reverted_since_its_first_attempt() {
+            let (_temp, service) = cloud_service();
+            let audit = RecordingAudit::new(false);
+            let state = CloudState {
+                service,
+                audit: audit.clone(),
+                activation: None,
+            };
+            let metadata = RequestMetadata {
+                ip_address: "203.0.113.10".to_string(),
+                user_agent: "cloud-disconnect-test".to_string(),
+                headers: HeaderMap::new(),
+                visitor_id_cookie: None,
+                session_id_cookie: None,
+                base_url: "http://localhost".to_string(),
+                scheme: "http".to_string(),
+                host: "localhost".to_string(),
+                is_secure: false,
+            };
+            let auth = principal(Role::Admin);
+
+            audit_projects_reverted(&state, &auth, &metadata, 0, 3, false, Some("a step")).await;
+            assert!(audit.recorded().is_empty(), "{:?}", audit.recorded());
+
+            audit_projects_reverted(&state, &auth, &metadata, 0, 3, true, None).await;
+            assert_eq!(
+                audit.recorded(),
+                vec![CLOUD_PROJECTS_REVERTED_TO_LOCAL.to_string()]
+            );
+        }
+
+        /// A disconnect whose credential was forgotten and whose cleanup
+        /// failed happened: the disconnect, the console-provider revocation
+        /// and the projects moved to local storage are each audited, though
+        /// the request failed.
+        #[tokio::test]
+        async fn a_disconnect_that_failed_only_in_cleanup_audits_everything_it_did() {
+            use axum::response::IntoResponse;
+            let (_temp, service) = cloud_service();
+            let audit = RecordingAudit::new(false);
+            let state = CloudState {
+                service,
+                audit: audit.clone(),
+                activation: None,
+            };
+            let metadata = RequestMetadata {
+                ip_address: "203.0.113.10".to_string(),
+                user_agent: "cloud-disconnect-test".to_string(),
+                headers: HeaderMap::new(),
+                visitor_id_cookie: None,
+                session_id_cookie: None,
+                base_url: "http://localhost".to_string(),
+                scheme: "http".to_string(),
+                host: "localhost".to_string(),
+                is_secure: false,
+            };
+            let progress = crate::DisconnectProgress {
+                projects_reverted: 2,
+                reverted_by_this_attempt: 2,
+                console_oidc_revoked: true,
+                link_disconnected: true,
+                ..Default::default()
+            };
+
+            audit_disconnect_progress(
+                &state,
+                &principal(Role::Admin),
+                &metadata,
+                &progress,
+                Some("removing the managed backup destination"),
+            )
+            .await;
+
+            assert_eq!(
+                audit.recorded(),
+                vec![
+                    CLOUD_PROJECTS_REVERTED_TO_LOCAL.to_string(),
+                    "CLOUD_LINK_DISCONNECTED".to_string(),
+                    "cloud.console_oidc_provider.revoked".to_string(),
+                ]
+            );
+
+            // And the problem says the link is gone, with nothing to retry.
+            let problem = problem(CloudServiceError::DisconnectIncomplete {
+                progress,
+                failed_step: "removing the managed backup destination",
+                source: Box::new(CloudServiceError::Database(sea_orm::DbErr::Custom(
+                    "connection reset".to_string(),
+                ))),
+            });
+            let response = problem.into_response();
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("body");
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON body");
+            assert_eq!(body["link_disconnected"], true, "{body}");
+            assert_eq!(body["action"], "none", "{body}");
+            assert!(
+                body["detail"]
+                    .as_str()
+                    .is_some_and(|detail| !detail.contains("still active")),
+                "{body}"
+            );
+        }
+
+        struct RevertsTwoProjects;
+
+        #[async_trait::async_trait]
+        impl temps_cloud_client::CloudTelemetryFallback for RevertsTwoProjects {
+            async fn revert_to_local(
+                &self,
+                _reason: temps_cloud_client::CloudFallbackReason,
+            ) -> Result<usize, temps_cloud_client::CloudFallbackFailed> {
+                Ok(2)
+            }
+        }
+
+        /// A linked service whose disconnect fails when it revokes the
+        /// managed console provider. `db` answers the service's own queries
+        /// (the managed-backup lookup first).
+        fn disconnect_failing_at_console_revocation(
+            db: Arc<sea_orm::DatabaseConnection>,
+            fallback: Option<Arc<dyn temps_cloud_client::CloudTelemetryFallback>>,
+            provisioner: Option<Arc<dyn temps_core::ManagedBackupScheduleProvisioner>>,
+        ) -> (tempfile::TempDir, Arc<CloudService>) {
+            let temp = tempfile::tempdir().expect("cloud-link state dir");
+            let state_dir = temp.path().join("cloud-link");
+            std::fs::create_dir_all(&state_dir).expect("state dir");
+            std::fs::write(
+                state_dir.join("state.json"),
+                serde_json::json!({
+                    "instance_id": uuid::Uuid::new_v4(),
+                    "base_url": "http://127.0.0.1:9/",
+                    "allow_loopback_development": true,
+                    "token": "test-link-token",
+                    "tenant_id": serde_json::Value::Null,
+                    "account_email": serde_json::Value::Null,
+                })
+                .to_string(),
+            )
+            .expect("state file");
+            let link = Arc::new(
+                temps_cloud_client::CloudLink::load_for_loopback_development(
+                    temp.path().to_path_buf(),
+                    "test-agent",
+                ),
+            );
+            if let Some(fallback) = fallback {
+                link.set_telemetry_fallback(fallback);
+            }
+            let config = Arc::new(temps_config::ConfigService::new(
+                Arc::new(
+                    temps_config::ServerConfig::new(
+                        "127.0.0.1:3000".to_string(),
+                        "postgresql://test".to_string(),
+                        None,
+                        Some("127.0.0.1:8000".to_string()),
+                    )
+                    .expect("ServerConfig::new"),
+                ),
+                db.clone(),
+            ));
+            let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+                "cloud-handler-test",
+            ));
+            let service = Arc::new(CloudService::new(link, config, db, encryption, true));
+            if let Some(provisioner) = provisioner {
+                service.set_schedule_provisioner(provisioner);
+            }
+            // Revoking the console provider fails at its first query.
+            let oidc_db = Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_errors(vec![sea_orm::DbErr::Custom(
+                        "connection reset while revoking the managed provider".to_string(),
+                    )])
+                    .into_connection(),
+            );
+            service.set_oidc_service(Arc::new(temps_auth::oidc_service::OidcService::new(
+                oidc_db.clone(),
+                Arc::new(temps_core::EncryptionService::new_from_password(
+                    "oidc-revocation-test",
+                )),
+                Arc::new(temps_auth::UserService::new(
+                    oidc_db,
+                    Arc::new(
+                        temps_core::EncryptionService::new(&"7a".repeat(32))
+                            .expect("fixed test key must be valid"),
+                    ),
+                )),
+            )));
+            (temp, service)
+        }
+
+        /// The managed-backup lookup finds nothing to release.
+        fn no_managed_destination() -> Arc<sea_orm::DatabaseConnection> {
+            Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results(vec![Vec::<temps_entities::s3_sources::Model>::new()])
+                    .into_connection(),
+            )
+        }
+
+        fn disconnect_request() -> Request<Body> {
+            let mut request = Request::builder()
+                .method(Method::DELETE)
+                .uri("/cloud")
+                .body(Body::empty())
+                .expect("request builds");
+            request.extensions_mut().insert(RequestMetadata {
+                ip_address: "203.0.113.10".to_string(),
+                user_agent: "cloud-disconnect-test".to_string(),
+                headers: HeaderMap::new(),
+                visitor_id_cookie: None,
+                session_id_cookie: None,
+                base_url: "http://localhost".to_string(),
+                scheme: "http".to_string(),
+                host: "localhost".to_string(),
+                is_secure: false,
+            });
+            request.extensions_mut().insert(principal(Role::Admin));
+            request
+        }
+
+        /// A disconnect that switched projects back to local storage and then
+        /// failed to revoke the console provider: the mode change persisted,
+        /// so it is audited, and the problem names the count and the step.
+        #[tokio::test]
+        async fn a_disconnect_stopped_after_its_fallback_audits_the_projects_it_moved() {
+            let (_temp, service) = disconnect_failing_at_console_revocation(
+                no_managed_destination(),
+                Some(Arc::new(RevertsTwoProjects)),
+                None,
+            );
+            let audit = RecordingAudit::new(false);
+            let app = cloud_routes(service, audit.clone(), None);
+            let request = disconnect_request();
+
+            let response = app.oneshot(request).await.expect("router answers");
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("body");
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON body");
+
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert_eq!(body["error_code"], "CLOUD_DISCONNECT_INCOMPLETE", "{body}");
+            assert_eq!(body["projects_reverted"], 2, "{body}");
+            assert_eq!(
+                body["failed_step"], "revoking the managed console-access provider",
+                "{body}"
+            );
+            assert!(
+                body["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("2 project(s)")),
+                "{body}"
+            );
+            assert_eq!(
+                audit.recorded(),
+                vec![CLOUD_PROJECTS_REVERTED_TO_LOCAL.to_string()],
+                "the persisted mode change is audited, the failed disconnect is not"
+            );
+        }
+
+        /// Releases one schedule enrollment created and disables one the
+        /// operator set up.
+        struct ReleasesTwoSchedules;
+
+        #[temps_core::async_trait::async_trait]
+        impl temps_core::ManagedBackupScheduleProvisioner for ReleasesTwoSchedules {
+            async fn schedule_for_source(
+                &self,
+                _s3_source_id: i32,
+            ) -> Result<
+                Option<temps_core::ManagedBackupSchedule>,
+                temps_core::ManagedBackupScheduleError,
+            > {
+                Ok(None)
+            }
+
+            async fn ensure_schedule_for_source(
+                &self,
+                s3_source_id: i32,
+                _retention_days: u16,
+                _authority: temps_core::BackupScheduleAuthority,
+            ) -> Result<temps_core::ManagedBackupSchedule, temps_core::ManagedBackupScheduleError>
+            {
+                Err(temps_core::ManagedBackupScheduleError::Create {
+                    s3_source_id,
+                    reason: "not used by this test".to_string(),
+                })
+            }
+
+            async fn archive_conflicts_for_source(
+                &self,
+                _s3_source_id: i32,
+            ) -> Result<
+                Vec<temps_core::ManagedBackupArchiveConflict>,
+                temps_core::ManagedBackupScheduleError,
+            > {
+                Ok(Vec::new())
+            }
+
+            async fn release_schedules_for_source(
+                &self,
+                _s3_source_id: i32,
+            ) -> Result<
+                temps_core::ReleasedManagedBackupSchedules,
+                temps_core::ManagedBackupScheduleError,
+            > {
+                Ok(temps_core::ReleasedManagedBackupSchedules {
+                    deleted: vec![11],
+                    disabled: vec![12],
+                })
+            }
+        }
+
+        fn managed_destination(id: i32) -> temps_entities::s3_sources::Model {
+            temps_entities::s3_sources::Model {
+                id,
+                backing_service_id: None,
+                name: "Temps Cloud".to_string(),
+                bucket_name: "tenant-bucket".to_string(),
+                bucket_path: "tenant".to_string(),
+                access_key_id: "AKIA-test".to_string(),
+                secret_key: "secret".to_string(),
+                session_token: None,
+                credentials_expire_at: None,
+                region: "auto".to_string(),
+                endpoint: Some("https://storage.example.test".to_string()),
+                force_path_style: Some(false),
+                is_default: true,
+                managed_by_cloud: true,
+                lifecycle_reconcile_failed_at: None,
+                lifecycle_reconcile_generation: 0,
+                worker_credentials: "scoped".to_string(),
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            }
+        }
+
+        /// No Cloud-primary project, so releasing the schedules is the only
+        /// change before the console revocation fails. It used to be dropped:
+        /// the bare revocation error said nothing of the deleted and disabled
+        /// schedules, and nothing audited them.
+        #[tokio::test]
+        async fn a_disconnect_stopped_after_releasing_schedules_reports_and_audits_them() {
+            let db = Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results(vec![vec![managed_destination(5)]])
+                    .into_connection(),
+            );
+            let (_temp, service) = disconnect_failing_at_console_revocation(
+                db,
+                None,
+                Some(Arc::new(ReleasesTwoSchedules)),
+            );
+            let audit = RecordingAudit::new(false);
+            let app = cloud_routes(service, audit.clone(), None);
+
+            let response = app
+                .oneshot(disconnect_request())
+                .await
+                .expect("router answers");
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("body");
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON body");
+
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert_eq!(body["error_code"], "CLOUD_DISCONNECT_INCOMPLETE", "{body}");
+            assert_eq!(
+                body["deleted_backup_schedule_ids"],
+                serde_json::json!([11]),
+                "{body}"
+            );
+            assert_eq!(
+                body["disabled_backup_schedule_ids"],
+                serde_json::json!([12]),
+                "{body}"
+            );
+            assert_eq!(body["projects_reverted"], 0, "{body}");
+            assert_eq!(body["action"], "retry_disconnect", "{body}");
+            assert!(
+                body["detail"].as_str().is_some_and(|detail| {
+                    detail.contains("[11]")
+                        && detail.contains("[12]")
+                        && detail.contains("disabled")
+                }),
+                "{body}"
+            );
+            assert_eq!(
+                audit.recorded(),
+                vec![CLOUD_BACKUP_SCHEDULES_RELEASED.to_string()]
+            );
+        }
+
+        /// Switches two projects back once released, as a fallback that runs
+        /// longer than the client waits.
+        struct RevertsTwoProjectsWhenReleased {
+            released: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl temps_cloud_client::CloudTelemetryFallback for RevertsTwoProjectsWhenReleased {
+            async fn revert_to_local(
+                &self,
+                _reason: temps_cloud_client::CloudFallbackReason,
+            ) -> Result<usize, temps_cloud_client::CloudFallbackFailed> {
+                if let Some(released) = self.released.lock().await.take() {
+                    let _ = released.await;
+                }
+                Ok(2)
+            }
+        }
+
+        /// A client that gives up (its request future is dropped) while the
+        /// disconnect is moving projects back to local storage must not cut
+        /// it short: the disconnect runs on and audits what it changed.
+        #[tokio::test]
+        async fn a_disconnect_whose_client_left_still_audits_what_it_changed() {
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let (_temp, service) = disconnect_failing_at_console_revocation(
+                no_managed_destination(),
+                Some(Arc::new(RevertsTwoProjectsWhenReleased {
+                    released: tokio::sync::Mutex::new(Some(released)),
+                })),
+                None,
+            );
+            let audit = RecordingAudit::new(false);
+            let app = cloud_routes(service, audit.clone(), None);
+
+            let request = tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                app.oneshot(disconnect_request()),
+            )
+            .await;
+            assert!(request.is_err(), "the client gives up first");
+
+            release.send(()).expect("the fallback still waits");
+            let recorded = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let recorded = audit.recorded();
+                    if !recorded.is_empty() {
+                        return recorded;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the disconnect finishes and audits without its client");
+            assert_eq!(recorded, vec![CLOUD_PROJECTS_REVERTED_TO_LOCAL.to_string()]);
         }
 
         #[tokio::test]
