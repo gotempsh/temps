@@ -964,6 +964,19 @@ async fn cancellation_is_honoured_at_a_chunk_boundary_with_the_cursor_intact() {
     );
     // The switch already happened and is never rolled back (ADR-042 §7).
     assert_eq!(harness.write_mode_of(project).await, "cloud");
+    // The project's progress record is closed, not left `running` for the
+    // Console to report as a stalled run forever.
+    assert_eq!(
+        harness
+            .scalar::<String>(
+                "SELECT status AS v FROM cloud_telemetry_backfills \
+                 WHERE project_id = $1 AND bulk_job_id = $2",
+                vec![project.into(), job_id.into()],
+            )
+            .await
+            .as_deref(),
+        Some("failed")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

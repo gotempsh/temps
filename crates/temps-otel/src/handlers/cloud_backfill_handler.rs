@@ -109,7 +109,9 @@ impl CloudBackfillStatusResponse {
 impl From<CloudBackfillProgressError> for Problem {
     fn from(error: CloudBackfillProgressError) -> Self {
         match error {
-            CloudBackfillProgressError::Read { .. } | CloudBackfillProgressError::Write { .. } => {
+            CloudBackfillProgressError::Read { .. }
+            | CloudBackfillProgressError::Stop { .. }
+            | CloudBackfillProgressError::Write { .. } => {
                 problemdetails::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Cloud Backfill Progress Unavailable")
                     .with_detail(error.to_string())

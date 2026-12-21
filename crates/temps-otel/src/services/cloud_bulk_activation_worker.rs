@@ -709,7 +709,46 @@ impl CloudBulkActivationWorker {
     }
 
     /// Ship one project's window, chunk by chunk, persisting after each.
+    ///
+    /// A job that stops this project partway (cancelled, or aborted because
+    /// the link changed) closes the progress record it opened, so the Console
+    /// does not show it as a stalled run forever. An interrupted run is left
+    /// running: the next start re-enters it from its cursor.
     async fn backfill_project(
+        &self,
+        job_id: Uuid,
+        approved: &BulkJob,
+        project: &BulkJobProject,
+        shutdown: &tokio::sync::watch::Receiver<bool>,
+    ) -> ProjectOutcome {
+        let outcome = self
+            .backfill_project_window(job_id, approved, project, shutdown)
+            .await;
+        let reason = match &outcome {
+            ProjectOutcome::Abort(reason) => format!("stopped: {}", reason.detail()),
+            ProjectOutcome::Cancelled => {
+                "stopped: the bulk activation was cancelled before this project finished; its \
+                 progress is kept, and a new activation resumes it"
+                    .to_string()
+            }
+            ProjectOutcome::Settled | ProjectOutcome::Interrupted => return outcome,
+        };
+        if let Err(error) = self
+            .progress
+            .stop_for_bulk_job(project.project_id, job_id, reason)
+            .await
+        {
+            tracing::warn!(
+                %job_id, project_id = project.project_id, %error,
+                "Could not close the shared backfill progress record of a stopped project; the \
+                 Console may show it as a stalled run"
+            );
+        }
+        outcome
+    }
+
+    /// [`Self::backfill_project`] without closing the progress record.
+    async fn backfill_project_window(
         &self,
         job_id: Uuid,
         approved: &BulkJob,
