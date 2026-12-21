@@ -47,7 +47,12 @@ test('a key reads revoked, expired or active', () => {
 })
 
 test('the proxy is ready only when on, listening and without a reason', () => {
-  const base = { port: 7443, public_host: '', effective_host: 'temps.test' }
+  const base = {
+    port: 7443,
+    bind_address: '0.0.0.0',
+    public_host: '',
+    effective_host: 'temps.test',
+  }
   expect(proxyReady(undefined)).toBe(false)
   expect(proxyReady({ ...base, enabled: true, listening: true })).toBe(true)
   expect(
