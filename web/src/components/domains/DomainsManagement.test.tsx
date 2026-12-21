@@ -42,11 +42,12 @@ function DomainPage() {
 function renderTable(
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
   routes: Parameters<typeof mockApi>[0] = {},
-  accessInfo?: ServiceAccessInfo
+  accessInfo?: ServiceAccessInfo,
+  domains: DomainResponse[] = [domain]
 ) {
   // Tunnels and capabilities answer 404: the table still lists certificates.
-  mockApi(routes)
-  return render(
+  const api = mockApi(routes)
+  const view = render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={['/domains']}>
         <PlatformAccessContext.Provider
@@ -66,14 +67,14 @@ function renderTable(
               path="/domains"
               element={
                 <DomainsManagement
-                  domains={[domain]}
+                  domains={domains}
                   sort="domain"
                   direction="asc"
                   onSortChange={() => {}}
                   isError={false}
                   isLoading={false}
                   reloadDomains={() => {}}
-                  total={1}
+                  total={domains.length}
                   page={1}
                   pageSize={20}
                   totalPages={1}
@@ -90,6 +91,7 @@ function renderTable(
       </MemoryRouter>
     </QueryClientProvider>
   )
+  return Object.assign(view, { api })
 }
 
 test('the domain name links to the domain, and a click on the row follows it', async () => {
@@ -336,5 +338,43 @@ test('without a tunnel there is no tunnel status line', async () => {
   expect(view.getByRole('link', { name: /^Add domain/ })).toBeTruthy()
   await waitFor(() =>
     expect(view.queryByRole('list', { name: 'Tunnels' })).toBeNull()
+  )
+})
+
+test('a duplicate is badged, explained, never renewed, and deleted by its own id', async () => {
+  const duplicate: DomainResponse = {
+    ...domain,
+    id: 13,
+    domain: 'App.example.com',
+    duplicate_of: 'app.example.com',
+    duplicate_of_id: 12,
+    superseded_at: new Date(1_767_225_600_000).toISOString(),
+  }
+  const view = renderTable(
+    undefined,
+    {
+      'DELETE /domains/by-id/13': () => new Response(null, { status: 204 }),
+    },
+    undefined,
+    [domain, duplicate]
+  )
+
+  expect(view.getByText('Duplicate of app.example.com')).toBeTruthy()
+  expect(view.getByText('1 duplicate domain not served')).toBeTruthy()
+
+  fireEvent.pointerDown(
+    view.getByRole('button', { name: 'Actions for App.example.com' }),
+    { button: 0, ctrlKey: false }
+  )
+  const remove = await view.findByText('Delete')
+  expect(view.queryByText('Renew certificate')).toBeNull()
+  fireEvent.click(remove)
+  const confirm = await view.findByRole('button', { name: 'Delete' })
+  fireEvent.click(confirm)
+
+  await waitFor(() =>
+    expect(view.api.calls.filter((call) => call.method === 'DELETE')).toEqual([
+      { method: 'DELETE', path: '/domains/by-id/13' },
+    ])
   )
 })

@@ -131,6 +131,10 @@ import {
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
+import {
+  duplicateLabel,
+  isDuplicateDomain,
+} from '@/components/domains/domain-duplicates'
 
 type ChallengeData = {
   challenge_type: 'dns-01' | 'http-01'
@@ -656,15 +660,24 @@ export function DomainDetail() {
 
   // The user can (re)create an order when the domain is awaiting issuance and either
   // no order exists or the existing order is in a terminal state.
+  // A duplicate of a name another row serves is never issued for or renewed.
+  const isDuplicate = isDuplicateDomain(domain)
   const canCreateOrder =
-    isPendingState && !activeOrder && orderKnown && !orderReadFailed
+    !isDuplicate &&
+    isPendingState &&
+    !activeOrder &&
+    orderKnown &&
+    !orderReadFailed
 
   // Renew is meaningful for any ACME-issued certificate. DNS-01 renewals
   // require the user to re-add TXT records, so we expose it as "Start renewal"
   // instead of "Renew". Legacy/unknown values (e.g. "acme") are treated as
   // auto-renewable since the backend resolves the challenge type.
   const canRenew =
-    canManageCertificates && !!domain.verification_method && !cleanupReceipt
+    canManageCertificates &&
+    !isDuplicate &&
+    !!domain.verification_method &&
+    !cleanupReceipt
   const renewLabel =
     domain.verification_method === 'dns-01'
       ? 'Start renewal'
@@ -675,6 +688,19 @@ export function DomainDetail() {
       <div className="lg:col-span-2 space-y-6">
         <Card>
           <div className="p-6 space-y-4">
+            {isDuplicate && (
+              <Alert>
+                <AlertTriangle className="size-4" />
+                <AlertTitle>{duplicateLabel(domain)}</AlertTitle>
+                <AlertDescription>
+                  This domain is not served, renewed or issued for: another
+                  domain of the same name serves its certificate. It is kept so
+                  nothing is lost; delete it from Domains once you no longer
+                  need it.
+                </AlertDescription>
+              </Alert>
+            )}
+
             {domain.status === STATUS_ACTIVE_RENEWAL_FAILED && (
               <Alert variant="warning">
                 <AlertTriangle className="size-4" />
@@ -1078,7 +1104,7 @@ export function DomainDetail() {
                 onNewOrder={handleCreateOrder}
                 onCancel={handleCancelOrder}
                 retrying={finalizeOrder.isPending || createOrder.isPending}
-                canManage={canManageCertificates}
+                canManage={canManageCertificates && !isDuplicate}
                 keyPrefix="current-failed"
                 withHeader
               />
@@ -1238,6 +1264,9 @@ export function DomainDetail() {
                 </Badge>
                 {domain.is_wildcard && (
                   <Badge variant="outline">Wildcard</Badge>
+                )}
+                {isDuplicate && (
+                  <Badge variant="outline">{duplicateLabel(domain)}</Badge>
                 )}
               </>
             }

@@ -32108,6 +32108,21 @@
           "domain": {
             "type": "string"
           },
+          "duplicate_of": {
+            "description": "Set when this domain duplicates another of the same name (they differ\nonly in case, from before names were stored lowercase): the name it\nduplicates, the one that is used. A duplicate is never served,\nrenewed or issued for; delete it by id. `None` for a domain in use.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "duplicate_of_id": {
+            "description": "The id of the domain this one duplicates, while it exists.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "expiration_time": {
             "format": "date-time",
             "type": [
@@ -32160,8 +32175,23 @@
               "null"
             ]
           },
+          "original_domain": {
+            "description": "The spelling this domain had before it was stored lowercase, when it\nhad another.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "status": {
             "type": "string"
+          },
+          "superseded_at": {
+            "description": "When this domain was set aside as a duplicate.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "updated_at": {
             "format": "date-time",
@@ -52814,7 +52844,8 @@
           "pending",
           "done",
           "absent",
-          "conflict"
+          "conflict",
+          "kept"
         ],
         "type": "string"
       },
@@ -79581,9 +79612,17 @@
             "type": "object"
           },
           {
+            "description": "The `domains` row the run created for `domain`. Undo deletes the row\nwith id `domain_id` and nothing else, so a row created later under\nany spelling of the name is never removed. `None` only in journals\nwritten before the id was kept; undo then keeps the row, since a name\nalone cannot prove which row the run made.",
             "properties": {
               "domain": {
                 "type": "string"
+              },
+              "domain_id": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "type": {
                 "enum": [
@@ -97280,9 +97319,16 @@
         "type": "object"
       },
       "UndoResult": {
-        "description": "What undoing one resource did.",
+        "description": "What undoing one resource did. Built only through [`UndoResult::done`],\n[`UndoResult::kept`], [`UndoResult::failed`] and [`UndoResult::of`]: a\nresource left in place on purpose always carries its reason in `kept`,\nso the run, the console and the audit never count it as removed.",
         "properties": {
           "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kept": {
+            "description": "Set when undo left the resource in place on purpose, with why and\nwhat the user can do about it; it was not removed.",
             "type": [
               "string",
               "null"
@@ -97292,6 +97338,7 @@
             "type": "string"
           },
           "ok": {
+            "description": "The resource is settled: removed, put back, or kept on purpose.",
             "type": "boolean"
           },
           "resource": {
@@ -133797,6 +133844,49 @@
           }
         ],
         "summary": "Get on-demand TLS certificate status for a hostname",
+        "tags": [
+          "Domains"
+        ]
+      }
+    },
+    "/domains/by-id/{domain_id}": {
+      "delete": {
+        "operationId": "delete_domain_by_id",
+        "parameters": [
+          {
+            "description": "Domain id",
+            "in": "path",
+            "name": "domain_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Domain deleted successfully"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Domain not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Delete a domain by id: the way to remove a duplicate set aside for\nanother domain of the same name, which no name reaches.",
         "tags": [
           "Domains"
         ]

@@ -6,7 +6,7 @@
 import { PageHeader } from '@/components/layout/PageContainer'
 
 import {
-  deleteDomainMutation,
+  deleteDomainByIdMutation,
   listDomainsQueryKey,
   listIngressHostnamesOptions,
   listIngressHostnamesQueryKey,
@@ -48,6 +48,7 @@ import {
   ArrowUpDown,
   ChevronRight,
   Cloud,
+  Copy,
   EllipsisVertical,
   Globe,
   Plus,
@@ -64,6 +65,11 @@ import {
   isServingCert,
 } from '@/lib/domain-status'
 import { DNSConfigurationHelper } from './DNSConfigurationHelper'
+import {
+  countDuplicates,
+  duplicateLabel,
+  isDuplicateDomain,
+} from './domain-duplicates'
 import { RetryHostnameDns, StateBadge } from './TunnelHostnames'
 import {
   domainRowHref,
@@ -130,8 +136,9 @@ export function DomainsManagement({
   const { handleSensitiveActionError, verificationDialog } =
     useSensitiveActionVerification()
 
+  // By id: the row the user picked, live or a duplicate of the same name.
   const deleteDomain = useMutation({
-    ...deleteDomainMutation(),
+    ...deleteDomainByIdMutation(),
     meta: {
       errorTitle: 'Failed to delete domain',
     },
@@ -162,12 +169,8 @@ export function DomainsManagement({
     },
   })
 
-  const handleDeleteDomain = (domain: string) => {
-    deleteDomain.mutate({
-      path: {
-        domain: domain,
-      },
-    })
+  const handleDeleteDomain = (domain: DomainResponse) => {
+    deleteDomain.mutate({ path: { domain_id: domain.id } })
   }
 
   const handleRenewDomain = async (domainName: string) => {
@@ -219,12 +222,14 @@ export function DomainsManagement({
   // Open by default only while there is nothing to list; then it is noise.
   const [dnsTipsOpen, setDnsTipsOpen] = useState<boolean>()
 
+  const duplicateCount = countDuplicates(domains ?? [])
   const pendingProvisioningCount =
     domains?.filter(
       (domain) =>
-        domain.status === 'pending_dns' ||
-        domain.status === 'pending' ||
-        domain.status === 'failed'
+        !isDuplicateDomain(domain) &&
+        (domain.status === 'pending_dns' ||
+          domain.status === 'pending' ||
+          domain.status === 'failed')
     ).length || 0
 
   const sortable = (key: DomainSort, label: string) => ({
@@ -260,7 +265,10 @@ export function DomainsManagement({
       ...sortable('domain', 'Domain'),
       render: (row) => (
         // The row follows this link (RecordRow, DESIGN.md).
-        <RecordLink to={domainRowHref(row)}>{row.name}</RecordLink>
+        <div className="flex flex-wrap items-center gap-2">
+          <RecordLink to={domainRowHref(row)}>{row.name}</RecordLink>
+          {row.kind === 'certificate' && <DuplicateBadge domain={row.domain} />}
+        </div>
       ),
     },
     {
@@ -382,6 +390,23 @@ export function DomainsManagement({
         </Alert>
       )}
 
+      {duplicateCount > 0 && (
+        <Alert>
+          <Copy className="h-4 w-4" />
+          <AlertTitle>
+            {duplicateCount} duplicate domain{duplicateCount > 1 ? 's' : ''} not
+            served
+          </AlertTitle>
+          <AlertDescription>
+            Earlier versions stored a name once per spelling, such as
+            App.example.com and app.example.com. Each name now has one domain,
+            which serves its certificate; the others are kept with their
+            certificates so nothing is lost. Delete a duplicate once you no
+            longer need it.
+          </AlertDescription>
+        </Alert>
+      )}
+
       {pendingProvisioningCount > 0 && (
         <Alert className="border-yellow-200 dark:border-yellow-900 bg-yellow-50/50 dark:bg-yellow-950/10">
           <AlertTriangle className="h-4 w-4 text-yellow-600" />
@@ -426,7 +451,7 @@ export function DomainsManagement({
         consequences="All TLS certificates issued for this domain are removed with it."
         isPending={deleteDomain.isPending}
         onConfirm={() => {
-          if (domainToDelete) handleDeleteDomain(domainToDelete.domain)
+          if (domainToDelete) handleDeleteDomain(domainToDelete)
         }}
       />
 
@@ -487,6 +512,20 @@ export function DomainsManagement({
         />
       )}
     </div>
+  )
+}
+
+function DuplicateBadge({ domain }: { domain: DomainResponse }) {
+  const label = duplicateLabel(domain)
+  if (label == null) return null
+  return (
+    <Badge
+      variant="outline"
+      className="text-xs"
+      title="Not served: another domain of the same name serves it"
+    >
+      {label}
+    </Badge>
   )
 }
 
@@ -551,7 +590,7 @@ function DomainRowMenu({
             <Globe className="mr-2 h-4 w-4" />
             View details
           </DropdownMenuItem>
-          {isServingCert(domain.status) && (
+          {isServingCert(domain.status) && !isDuplicateDomain(domain) && (
             <DropdownMenuItem
               onSelect={(e) => {
                 e.preventDefault()

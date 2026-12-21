@@ -9,6 +9,7 @@ import {
   getDomainByHost,
   createDomain,
   deleteDomain,
+  deleteDomainById,
   provisionDomain,
   renewDomain,
   checkDomainStatus,
@@ -74,6 +75,35 @@ export function pendingProvisionHint(domain: string, txtRecordCount: number): st
   return `The HTTP-01 challenge is started. Once port 80 of ${domain} reaches your server, run "temps domains orders finalize --domain-id <id>"`
 }
 
+/**
+ * The name the server stored for a domain just created: it lowercases the
+ * submitted name and drops a trailing dot, and every follow-up (`verify
+ * --domain`, the challenge record name, provider lookups) matches the stored
+ * name exactly. Falls back to the submitted name when the response has none.
+ */
+export function storedDomainName(submitted: string, created?: { domain?: string } | null): string {
+  return created?.domain || submitted
+}
+
+/** Which domain `domains remove` deletes: by ID, or the live domain of a name. */
+export type RemoveTarget = { kind: 'id'; id: number } | { kind: 'name'; domain: string }
+
+export function removeTarget(options: { domain?: string; id?: string }): RemoveTarget {
+  const domain = options.domain?.trim()
+  const id = options.id?.trim()
+  if (domain && id) {
+    throw new Error('Pass either --domain or --id, not both')
+  }
+  if (id) {
+    if (!/^[1-9][0-9]*$/.test(id) || !Number.isSafeInteger(Number(id))) {
+      throw new Error(`--id must be a positive whole number, got "${options.id}"`)
+    }
+    return { kind: 'id', id: Number(id) }
+  }
+  if (domain) return { kind: 'name', domain }
+  throw new Error('Pass --domain <name> or --id <id>')
+}
+
 export function isProvisionedStatus(status: string): boolean {
   return status === 'active' || status === 'provisioned'
 }
@@ -95,7 +125,8 @@ interface VerifyOptions {
 }
 
 interface RemoveOptions {
-  domain: string
+  domain?: string
+  id?: string
   force?: boolean
   yes?: boolean
 }
@@ -181,7 +212,11 @@ export function registerDomainsCommands(program: Command): void {
     .command('remove')
     .alias('rm')
     .description('Remove a domain')
-    .requiredOption('-d, --domain <domain>', 'Domain name')
+    .option('-d, --domain <domain>', 'Domain name')
+    .option(
+      '--id <id>',
+      'Domain ID: removes that domain only, including a duplicate of another domain with the same name'
+    )
     .option('-f, --force', 'Skip confirmation')
     .option('-y, --yes', 'Skip confirmation prompts (alias for --force)')
     .action(removeDomain)
@@ -342,22 +377,23 @@ async function addDomain(options: AddOptions): Promise<void> {
   await requireAuth()
   await setupClient()
 
-  const domain = options.domain
-
   newline()
-  info(`Adding domain ${colors.bold(domain)}`)
+  info(`Adding domain ${colors.bold(options.domain)}`)
 
   const result = await withSpinner('Adding domain...', async () => {
     const { data, error } = await createDomain({
       client,
       body: {
-        domain,
+        domain: options.domain,
         challenge_type: options.challenge || 'http-01',
       },
     })
     if (error) throw new Error(getErrorMessage(error))
     return data
   })
+
+  // Everything after this refers to the row the server stored.
+  const domain = storedDomainName(options.domain, result)
 
   newline()
   success(`Domain ${domain} added`)
@@ -511,12 +547,13 @@ async function verifyDomain(options: VerifyOptions): Promise<void> {
 async function removeDomain(options: RemoveOptions): Promise<void> {
   await requireAuth()
 
-  const domain = options.domain
+  const target = removeTarget(options)
+  const label = target.kind === 'id' ? `domain ID ${target.id}` : `domain ${target.domain}`
   const skipConfirmation = options.force || options.yes
 
   if (!skipConfirmation) {
     const confirmed = await promptConfirm({
-      message: `Remove domain ${domain}?`,
+      message: `Remove ${label}?`,
       default: false,
     })
     if (!confirmed) {
@@ -527,15 +564,15 @@ async function removeDomain(options: RemoveOptions): Promise<void> {
 
   await setupClient()
 
-  await withSpinner(`Removing ${domain}...`, async () => {
-    const { error } = await deleteDomain({
-      client,
-      path: { domain },
-    })
+  await withSpinner(`Removing ${label}...`, async () => {
+    const { error } =
+      target.kind === 'id'
+        ? await deleteDomainById({ client, path: { domain_id: target.id } })
+        : await deleteDomain({ client, path: { domain: target.domain } })
     if (error) throw new Error(getErrorMessage(error))
   })
 
-  success(`Domain ${domain} removed`)
+  success(`Removed ${label}`)
 }
 
 async function manageSsl(options: SslOptions): Promise<void> {

@@ -8,6 +8,8 @@ import {
   wildcardBaseDomain,
   isProvisionedStatus,
   pendingProvisionHint,
+  removeTarget,
+  storedDomainName,
 } from './index.js'
 import type { AddressRecordPlan } from '../../api/types.gen.js'
 
@@ -22,6 +24,18 @@ describe('wildcardBaseDomain', () => {
 
   test('only strips a leading wildcard, not one that appears elsewhere', () => {
     expect(wildcardBaseDomain('sub.*.example.com')).toBe('sub.*.example.com')
+  })
+})
+
+describe('storedDomainName', () => {
+  test('follow-up commands use the name the server stored, not the submitted spelling', () => {
+    expect(storedDomainName('App.Example.TEST.', { domain: 'app.example.test' })).toBe('app.example.test')
+    expect(storedDomainName('*.Example.TEST', { domain: '*.example.test' })).toBe('*.example.test')
+  })
+
+  test('falls back to the submitted name when the response carries none', () => {
+    expect(storedDomainName('app.example.test', undefined)).toBe('app.example.test')
+    expect(storedDomainName('app.example.test', { domain: '' })).toBe('app.example.test')
   })
 })
 
@@ -94,5 +108,26 @@ describe('pendingProvisionHint', () => {
     const hint = pendingProvisionHint('app.example.com', 2)
     expect(hint).toContain('DNS records')
     expect(hint).not.toContain('finalize')
+  })
+})
+
+describe('removeTarget', () => {
+  test('an id removes that row, a duplicate included', () => {
+    expect(removeTarget({ id: '13' })).toEqual({ kind: 'id', id: 13 })
+  })
+
+  test('a name removes the live domain of that name', () => {
+    expect(removeTarget({ domain: ' app.example.test ' })).toEqual({
+      kind: 'name',
+      domain: 'app.example.test',
+    })
+  })
+
+  test('exactly one of --domain and --id, and an id is a positive whole number', () => {
+    expect(() => removeTarget({})).toThrow('Pass --domain <name> or --id <id>')
+    expect(() => removeTarget({ domain: 'a.example.test', id: '1' })).toThrow('not both')
+    for (const id of ['0', '-1', '1.5', 'abc', '99999999999999999999']) {
+      expect(() => removeTarget({ id })).toThrow('--id must be a positive whole number')
+    }
   })
 })

@@ -340,6 +340,30 @@ test('failed domain whose challenge the CA invalidated starts a new order instea
   client.clear()
 })
 
+test('a duplicate domain says which name it duplicates and offers no order', () => {
+  const client = createClient()
+  client.setQueryData(domainKey, {
+    ...failedDomain,
+    domain: 'App.example.test',
+    duplicate_of: 'app.example.test',
+    duplicate_of_id: 7,
+    superseded_at: '2026-01-02T00:00:00Z',
+  })
+  client.setQueryData(orderKey, {
+    order: null,
+    reason: 'No ACME order has been created for this domain.',
+  })
+  const html = render(client)
+  expect(html).toContain('Duplicate of app.example.test')
+  expect(html).toContain('This domain is not served, renewed or issued for')
+  const startOrder = html.match(
+    /<button[^>]*>(?:(?!<\/button>).)*Start new order/
+  )
+  expect(startOrder?.[0]).toContain('disabled')
+  expect(html).not.toContain('Create order')
+  client.clear()
+})
+
 test('failed domain without any order starts a new order', () => {
   const client = createClient()
   client.setQueryData(domainKey, failedDomain)
