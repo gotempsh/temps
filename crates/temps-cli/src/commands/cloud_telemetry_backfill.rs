@@ -150,6 +150,36 @@ struct CheckpointFile {
     destination_instance_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     destination_origin: Option<String>,
+    /// The Cloud organization the link was enrolled in. The instance id and
+    /// origin survive a disconnect and a re-enrollment for another
+    /// organization at the same backend; this does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination_organization: Option<String>,
+}
+
+/// Where the spans of a run go, as a `--resume` checkpoint records it: the
+/// verified link (instance id and origin) and the Cloud organization it is
+/// enrolled in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CheckpointDestination {
+    instance_id: uuid::Uuid,
+    base_url: String,
+    /// `None` for a link from before enrollments recorded their organization;
+    /// a checkpoint for such a link cannot be resumed.
+    organization: Option<uuid::Uuid>,
+}
+
+impl CheckpointDestination {
+    fn new(
+        linked: temps_cloud_client::LinkedDestination,
+        organization: Option<uuid::Uuid>,
+    ) -> Self {
+        Self {
+            instance_id: linked.instance_id,
+            base_url: linked.base_url,
+            organization,
+        }
+    }
 }
 
 /// A `--resume` checkpoint that cannot be resumed against this run's
@@ -158,43 +188,58 @@ struct CheckpointFile {
 #[derive(Debug, PartialEq, thiserror::Error)]
 enum CheckpointRefused {
     #[error(
-        "The --resume checkpoint for project {project_id} ({location}) was written for Temps Cloud instance {checkpoint_instance} at {checkpoint_origin}, but this run sends to instance {current_instance} at {current_origin}. Resuming would skip spans this destination never received. Run without --resume to backfill the window from its start, and remove the old checkpoint ({location}) before resuming against this destination."
+        "The --resume checkpoint for project {project_id} ({location}) was written for {checkpoint_destination}, but this run sends to {current_destination}. Resuming would skip spans this destination never received. Run without --resume to backfill the window from its start, and remove the old checkpoint ({location}) before resuming against this destination."
     )]
     DestinationChanged {
         project_id: i32,
         location: String,
-        checkpoint_instance: String,
-        checkpoint_origin: String,
-        current_instance: uuid::Uuid,
-        current_origin: String,
+        /// "Temps Cloud instance … at … in organization …", as recorded.
+        checkpoint_destination: String,
+        current_destination: String,
     },
 }
 
-/// Refuse a checkpoint whose recorded destination is not `destination`. One
-/// that recorded none predates the check and cannot be shown to match.
+/// Refuse a checkpoint whose recorded destination is not `destination`:
+/// another instance, origin or organization. One that recorded none of them,
+/// or no organization, cannot be shown to match; nor can any checkpoint while
+/// the link records no organization.
 fn check_checkpoint_destination(
     file: &CheckpointFile,
-    destination: &temps_cloud_client::LinkedDestination,
+    destination: &CheckpointDestination,
     project_id: i32,
     location: &str,
 ) -> Result<(), CheckpointRefused> {
     let current_instance = destination.instance_id.to_string();
+    let current_organization = destination.organization.map(|id| id.to_string());
     if file.destination_instance_id.as_deref() == Some(current_instance.as_str())
         && file.destination_origin.as_deref() == Some(destination.base_url.as_str())
+        && current_organization.is_some()
+        && file.destination_organization == current_organization
     {
         return Ok(());
     }
-    let not_recorded = || "(not recorded)".to_string();
+    let describe = |instance: Option<&str>, origin: Option<&str>, organization: Option<&str>| {
+        const NOT_RECORDED: &str = "(not recorded)";
+        format!(
+            "Temps Cloud instance {} at {} in organization {}",
+            instance.unwrap_or(NOT_RECORDED),
+            origin.unwrap_or(NOT_RECORDED),
+            organization.unwrap_or(NOT_RECORDED),
+        )
+    };
     Err(CheckpointRefused::DestinationChanged {
         project_id,
         location: location.to_string(),
-        checkpoint_instance: file
-            .destination_instance_id
-            .clone()
-            .unwrap_or_else(not_recorded),
-        checkpoint_origin: file.destination_origin.clone().unwrap_or_else(not_recorded),
-        current_instance: destination.instance_id,
-        current_origin: destination.base_url.clone(),
+        checkpoint_destination: describe(
+            file.destination_instance_id.as_deref(),
+            file.destination_origin.as_deref(),
+            file.destination_organization.as_deref(),
+        ),
+        current_destination: describe(
+            Some(&current_instance),
+            Some(&destination.base_url),
+            current_organization.as_deref(),
+        ),
     })
 }
 
@@ -312,7 +357,7 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
     }
 
     // The destination printed with the plan; a live run needs it proven.
-    let destination = destination?;
+    let destination = CheckpointDestination::new(destination?, link.tenant_id());
 
     if estimate.spans == 0 {
         println!(
@@ -1082,7 +1127,7 @@ fn load_checkpoint_or_default(
     path: &Path,
     window_from: DBDateTime,
     window_to: DBDateTime,
-    destination: &temps_cloud_client::LinkedDestination,
+    destination: &CheckpointDestination,
 ) -> Result<CloudBackfillCursor, CheckpointRefused> {
     if !args.resume || !path.exists() {
         return Ok(CloudBackfillCursor::default());
@@ -1181,7 +1226,7 @@ struct Checkpoint<'a> {
     window: (DBDateTime, DBDateTime),
     /// Recorded with every save, so a resume against another destination is
     /// refused.
-    destination: &'a temps_cloud_client::LinkedDestination,
+    destination: &'a CheckpointDestination,
 }
 
 impl Checkpoint<'_> {
@@ -1224,7 +1269,7 @@ fn persist_checkpoint(
     window_from: DBDateTime,
     window_to: DBDateTime,
     cursor: &CloudBackfillCursor,
-    destination: &temps_cloud_client::LinkedDestination,
+    destination: &CheckpointDestination,
 ) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -1238,6 +1283,7 @@ fn persist_checkpoint(
         project_id: Some(args.project),
         destination_instance_id: Some(destination.instance_id.to_string()),
         destination_origin: Some(destination.base_url.clone()),
+        destination_organization: destination.organization.map(|id| id.to_string()),
     };
     fs::write(path, serde_json::to_string_pretty(&file)?)?;
     Ok(())
@@ -1248,7 +1294,7 @@ async fn load_postgres_checkpoint(
     args: &CloudTelemetryBackfillArgs,
     window_from: DBDateTime,
     window_to: DBDateTime,
-    destination: &temps_cloud_client::LinkedDestination,
+    destination: &CheckpointDestination,
 ) -> anyhow::Result<CloudBackfillCursor> {
     if !args.resume {
         return Ok(CloudBackfillCursor::default());
@@ -1316,7 +1362,7 @@ async fn persist_postgres_checkpoint(
     window_from: DBDateTime,
     window_to: DBDateTime,
     cursor: &CloudBackfillCursor,
-    destination: &temps_cloud_client::LinkedDestination,
+    destination: &CheckpointDestination,
 ) -> anyhow::Result<()> {
     let cursor = serde_json::to_string(&CheckpointFile {
         last_start_time: cursor
@@ -1329,6 +1375,7 @@ async fn persist_postgres_checkpoint(
         project_id: None,
         destination_instance_id: Some(destination.instance_id.to_string()),
         destination_origin: Some(destination.base_url.clone()),
+        destination_organization: destination.organization.map(|id| id.to_string()),
     })?;
     db.execute(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
@@ -1762,11 +1809,13 @@ mod tests {
         );
     }
 
-    /// A verified destination: a fixed instance at `origin`.
-    fn checkpoint_destination(origin: &str) -> temps_cloud_client::LinkedDestination {
-        temps_cloud_client::LinkedDestination {
+    /// A verified destination: a fixed instance at `origin`, in a fixed
+    /// organization.
+    fn checkpoint_destination(origin: &str) -> CheckpointDestination {
+        CheckpointDestination {
             instance_id: uuid::Uuid::from_u128(0x5eed),
             base_url: origin.to_string(),
+            organization: Some(uuid::Uuid::from_u128(0x0a)),
         }
     }
 
@@ -1801,7 +1850,7 @@ mod tests {
             "{message}"
         );
 
-        let other_instance = temps_cloud_client::LinkedDestination {
+        let other_instance = CheckpointDestination {
             instance_id: uuid::Uuid::from_u128(0xbeef),
             ..destination_a.clone()
         };
@@ -1814,6 +1863,57 @@ mod tests {
         );
         assert_eq!(
             load_checkpoint_or_default(&args, &path, from, to, &destination_a),
+            Ok(cursor)
+        );
+    }
+
+    /// Disconnecting keeps the instance id, and a re-enrollment for another
+    /// organization at the same backend keeps the origin: only the
+    /// organization tells the two destinations apart. A checkpoint from the
+    /// first is refused against the second, and so is any checkpoint while
+    /// the link records no organization.
+    #[test]
+    fn a_checkpoint_from_another_organization_at_the_same_instance_is_refused_on_resume() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("cloud-telemetry-backfill.state");
+        let mut args = args();
+        args.resume = true;
+        let (from, to) = parse_window(&args).expect("window must parse");
+        let cursor = CloudBackfillCursor {
+            last_start_time: Some(from + chrono::Duration::hours(1)),
+            last_row_id: Some(42),
+            last_span_id: None,
+        };
+        let first = checkpoint_destination("https://cloud-a.example.test/");
+        persist_checkpoint(&path, &args, from, to, &cursor, &first)
+            .expect("checkpoint must persist");
+
+        let relinked = CheckpointDestination {
+            organization: Some(uuid::Uuid::from_u128(0x0b)),
+            ..first.clone()
+        };
+        let refused = load_checkpoint_or_default(&args, &path, from, to, &relinked)
+            .expect_err("another organization is another destination");
+        assert!(
+            refused
+                .to_string()
+                .contains(&uuid::Uuid::from_u128(0x0b).to_string()),
+            "{refused}"
+        );
+
+        let unrecorded = CheckpointDestination {
+            organization: None,
+            ..first.clone()
+        };
+        assert!(
+            matches!(
+                load_checkpoint_or_default(&args, &path, from, to, &unrecorded),
+                Err(CheckpointRefused::DestinationChanged { .. })
+            ),
+            "a link that records no organization cannot be shown to match"
+        );
+        assert_eq!(
+            load_checkpoint_or_default(&args, &path, from, to, &first),
             Ok(cursor)
         );
     }
