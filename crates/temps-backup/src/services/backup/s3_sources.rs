@@ -626,31 +626,12 @@ impl BackupService {
             .exec(&txn)
             .await?;
         let promoted_default = if was_default && result.rows_affected > 0 {
-            let next = temps_entities::s3_sources::Entity::find()
-                .order_by_asc(temps_entities::s3_sources::Column::Id)
-                .one(&txn)
-                .await?;
-            match next {
-                Some(next) => {
-                    temps_entities::s3_sources::Entity::update_many()
-                        .col_expr(
-                            temps_entities::s3_sources::Column::IsDefault,
-                            sea_orm::sea_query::Expr::value(true),
-                        )
-                        .col_expr(
-                            temps_entities::s3_sources::Column::UpdatedAt,
-                            sea_orm::sea_query::Expr::value(Utc::now()),
-                        )
-                        .filter(temps_entities::s3_sources::Column::Id.eq(next.id))
-                        .exec(&txn)
-                        .await?;
-                    Some(PromotedDefaultSource {
-                        id: next.id,
-                        name: next.name,
-                    })
-                }
-                None => None,
-            }
+            temps_entities::s3_sources::promote_next_default(&txn)
+                .await?
+                .map(|next| PromotedDefaultSource {
+                    id: next.id,
+                    name: next.name,
+                })
         } else {
             None
         };

@@ -337,6 +337,33 @@ pub fn decrypt_session_token(
         .transpose()
 }
 
+/// Make the oldest remaining source the default, after the caller deleted
+/// the default one in `db` (its transaction). Returns the promoted source, or
+/// `None` when no source is left.
+///
+/// Shared by every path that deletes a source — the operator's
+/// (`temps-backup`) and the Cloud disconnect's (`temps-cloud`) — so a backup
+/// that names no destination keeps resolving to one whichever path removed
+/// the default.
+pub async fn promote_next_default<C: ConnectionTrait>(db: &C) -> Result<Option<Model>, DbErr> {
+    let Some(next) = sea_orm::QueryOrder::order_by_asc(Entity::find(), Column::Id)
+        .one(db)
+        .await?
+    else {
+        return Ok(None);
+    };
+    Entity::update_many()
+        .col_expr(Column::IsDefault, sea_orm::sea_query::Expr::value(true))
+        .col_expr(
+            Column::UpdatedAt,
+            sea_orm::sea_query::Expr::value(chrono::Utc::now()),
+        )
+        .filter(Column::Id.eq(next.id))
+        .exec(db)
+        .await?;
+    Ok(Some(next))
+}
+
 /// Encrypt `credentials` and insert a new row.
 ///
 /// Shared by every call site that creates an S3 source — operator-provided

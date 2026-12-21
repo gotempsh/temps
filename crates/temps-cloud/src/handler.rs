@@ -279,9 +279,14 @@ fn problem(error: CloudServiceError) -> Problem {
         } else {
             source.to_string()
         };
-        // Once the credential is forgotten the disconnect happened; a retry
-        // would only answer "not linked".
-        let action = if progress.link_disconnected {
+        // A continuous archive still writing to the managed destination is
+        // the operator's to repoint first. Otherwise, once the credential is
+        // forgotten the disconnect happened; a retry would only answer "not
+        // linked".
+        let pinned = archive_pinned_service_ids(source);
+        let action = if !pinned.is_empty() {
+            "repoint_continuous_archive"
+        } else if progress.link_disconnected {
             "none"
         } else {
             "retry_disconnect"
@@ -305,7 +310,23 @@ fn problem(error: CloudServiceError) -> Problem {
             )
             .value("link_disconnected", progress.link_disconnected)
             .value("failed_step", failed_step)
+            .value("archive_pinned_service_ids", pinned)
             .value("action", action)
+            .build();
+    }
+    if let CloudServiceError::ManagedBackupDestinationArchivePinned {
+        s3_source_id,
+        service_ids,
+    } = &error
+    {
+        return ErrorBuilder::new(StatusCode::CONFLICT)
+            .type_("https://temps.sh/probs/cloud-backup-destination-archive-pinned")
+            .title("Repoint Continuous Archives First")
+            .detail(error.to_string())
+            .value("error_code", "CLOUD_BACKUP_DESTINATION_ARCHIVE_PINNED")
+            .value("s3_source_id", s3_source_id)
+            .value("archive_pinned_service_ids", service_ids.clone())
+            .value("action", "repoint_continuous_archive")
             .build();
     }
     // Linking to another organization while linked is the operator's to fix,
@@ -343,6 +364,17 @@ fn problem(error: CloudServiceError) -> Problem {
         .build()
 }
 
+/// The services whose continuous archive kept the disconnect from removing
+/// the managed backup destination, if that is why it stopped.
+fn archive_pinned_service_ids(error: &CloudServiceError) -> Vec<i32> {
+    match error {
+        CloudServiceError::ManagedBackupDestinationArchivePinned { service_ids, .. } => {
+            service_ids.clone()
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn problem_status(error: &CloudServiceError) -> StatusCode {
     match error {
         // Answered with its own metadata in `problem`; the status is the
@@ -375,6 +407,8 @@ fn problem_status(error: &CloudServiceError) -> StatusCode {
         CloudServiceError::Client(temps_cloud_client::CloudError::FeatureDisabled { .. }) => {
             StatusCode::CONFLICT
         }
+        // The operator repoints the archive, then retries.
+        CloudServiceError::ManagedBackupDestinationArchivePinned { .. } => StatusCode::CONFLICT,
         // The reason is the operator's to act on ("Cloud did not answer the
         // plan's retention", "backup plugin not enabled"), so it is returned
         // rather than hidden behind a 500.
@@ -835,7 +869,7 @@ async fn ensure_cloud_backup_schedule(
     Ok(Json(result))
 }
 
-#[utoipa::path(delete, path = "/cloud", tag = "Cloud", responses((status = 200, body = CloudStatus)), security(("bearer_auth" = [])))]
+#[utoipa::path(delete, path = "/cloud", tag = "Cloud", responses((status = 200, body = CloudStatus), (status = 409, description = "Not linked, or a service's continuous archive still writes to the managed backup destination: repoint it (`archive_pinned_service_ids`), then retry", body = temps_core::ProblemDetails)), security(("bearer_auth" = [])))]
 async fn disconnect_cloud(
     RequireAuth(auth): RequireAuth,
     State(state): State<CloudState>,
@@ -1934,6 +1968,45 @@ mod tests {
         problem(error).status_code
     }
 
+    /// A continuous archive still writing to the managed destination stops
+    /// the disconnect with the services to repoint, whether nothing had
+    /// changed yet or the credential was already forgotten.
+    #[test]
+    fn a_disconnect_kept_for_a_continuous_archive_names_the_services_to_repoint() {
+        let pinned = || CloudServiceError::ManagedBackupDestinationArchivePinned {
+            s3_source_id: 4,
+            service_ids: vec![11, 12],
+        };
+        let refused = problem(pinned());
+        assert_eq!(refused.status_code, StatusCode::CONFLICT);
+        let body = serde_json::to_value(&refused.body).expect("problem serialises");
+        assert_eq!(
+            body["archive_pinned_service_ids"],
+            serde_json::json!([11, 12])
+        );
+        assert_eq!(body["action"], "repoint_continuous_archive");
+        assert_eq!(
+            body["error_code"],
+            "CLOUD_BACKUP_DESTINATION_ARCHIVE_PINNED"
+        );
+
+        let incomplete = problem(CloudServiceError::DisconnectIncomplete {
+            progress: crate::service::DisconnectProgress {
+                link_disconnected: true,
+                ..Default::default()
+            },
+            failed_step: "removing the managed backup destination",
+            source: Box::new(pinned()),
+        });
+        assert_eq!(incomplete.status_code, StatusCode::CONFLICT);
+        let body = serde_json::to_value(&incomplete.body).expect("problem serialises");
+        assert_eq!(
+            body["archive_pinned_service_ids"],
+            serde_json::json!([11, 12])
+        );
+        assert_eq!(body["action"], "repoint_continuous_archive");
+    }
+
     #[test]
     fn the_started_audit_records_the_spend_and_names_the_purchase_trigger() {
         let event = CloudTelemetryActivationStartedAudit {
@@ -2797,6 +2870,9 @@ mod tests {
         fn no_managed_destination() -> Arc<sea_orm::DatabaseConnection> {
             Arc::new(
                 sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results(vec![Vec::<
+                        std::collections::BTreeMap<String, sea_orm::Value>,
+                    >::new()])
                     .append_query_results(vec![Vec::<temps_entities::s3_sources::Model>::new()])
                     .into_connection(),
             )
@@ -2949,6 +3025,9 @@ mod tests {
         async fn a_disconnect_stopped_after_releasing_schedules_reports_and_audits_them() {
             let db = Arc::new(
                 sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results(vec![Vec::<
+                        std::collections::BTreeMap<String, sea_orm::Value>,
+                    >::new()])
                     .append_query_results(vec![vec![managed_destination(5)]])
                     .into_connection(),
             );

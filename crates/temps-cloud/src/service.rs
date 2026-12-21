@@ -7,8 +7,8 @@ use std::{
 };
 
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect,
-    TransactionTrait,
+    ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect, TransactionTrait,
 };
 use serde::Serialize;
 use std::sync::OnceLock;
@@ -61,6 +61,19 @@ pub enum CloudServiceError {
     ConsoleOidcProvisioning(#[from] temps_auth::oidc_errors::OidcError),
     #[error("Managed console-access OIDC provisioning is not configured on this instance")]
     ConsoleOidcUnavailable,
+    /// The continuous WAL archive of these services still writes to the
+    /// managed backup destination. Removing it would only unpin them (the
+    /// foreign key sets the pin to NULL) while WAL-G kept archiving to the
+    /// bucket the disconnect is about to lose access to.
+    #[error(
+        "The continuous WAL archive of service(s) {service_ids:?} still writes to the Temps \
+         Cloud managed backup destination (S3 source {s3_source_id}). Point those archives at \
+         another backup destination, then retry the disconnect."
+    )]
+    ManagedBackupDestinationArchivePinned {
+        s3_source_id: i32,
+        service_ids: Vec<i32>,
+    },
     /// A disconnect that stopped at a step after it had already changed
     /// something: switched Cloud-primary projects back to local span storage
     /// (kept: the safe direction), revoked the managed console provider, or
@@ -186,6 +199,46 @@ fn disconnect_incomplete(
             source: Box::new(source),
         }
     }
+}
+
+/// Refuse when a service's continuous WAL archive is pinned to the managed
+/// backup destination (`s3_source_id`, or any Cloud-managed source when
+/// `None`); see [`CloudServiceError::ManagedBackupDestinationArchivePinned`].
+/// One query either way.
+async fn refuse_archive_pinned_destination<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    s3_source_id: Option<i32>,
+) -> Result<(), CloudServiceError> {
+    use temps_entities::external_services::Column as Service;
+    let pinned_to = match s3_source_id {
+        Some(id) => Service::ContinuousArchiveS3SourceId.eq(id),
+        None => Service::ContinuousArchiveS3SourceId.in_subquery(
+            sea_orm::sea_query::Query::select()
+                .column(temps_entities::s3_sources::Column::Id)
+                .from(temps_entities::s3_sources::Entity)
+                .and_where(temps_entities::s3_sources::Column::ManagedByCloud.eq(true))
+                .to_owned(),
+        ),
+    };
+    let pinned: Vec<(i32, Option<i32>)> = temps_entities::external_services::Entity::find()
+        .select_only()
+        .column(Service::Id)
+        .column(Service::ContinuousArchiveS3SourceId)
+        .filter(pinned_to)
+        .order_by_asc(Service::Id)
+        .into_tuple()
+        .all(db)
+        .await?;
+    let Some(s3_source_id) = pinned.iter().find_map(|(_, source_id)| *source_id) else {
+        return Ok(());
+    };
+    Err(CloudServiceError::ManagedBackupDestinationArchivePinned {
+        s3_source_id,
+        service_ids: pinned
+            .into_iter()
+            .map(|(service_id, _)| service_id)
+            .collect(),
+    })
 }
 
 /// Outcome of attempting to provision a Cloud-managed backup source as part
@@ -1823,6 +1876,11 @@ impl CloudService {
             // `revoke` would give, before any schedule is touched.
             return Err(CloudServiceError::Client(CloudError::NotEnrolled));
         }
+        // Before anything is changed: a continuous archive pinned to the
+        // managed destination keeps the disconnect from removing it, and the
+        // operator repoints the archive first. Checked again, under the
+        // source's row lock, when the source is removed.
+        refuse_archive_pinned_destination(self.db.as_ref(), None).await?;
         // First, before anything below that cannot be undone: switching
         // Cloud-primary projects back to local span storage is the step that
         // can still refuse the disconnect, and its error says nothing was
@@ -1971,6 +2029,10 @@ impl CloudService {
         else {
             return Ok(false);
         };
+        // Pinning a continuous archive to the source takes a key-share lock
+        // on its row, so a pin made since the check before the disconnect
+        // started is counted here rather than nulled by the delete.
+        refuse_archive_pinned_destination(&txn, Some(source.id)).await?;
 
         let schedule_count = temps_entities::backup_schedules::Entity::find()
             .filter(temps_entities::backup_schedules::Column::S3SourceId.eq(source.id))
@@ -2002,6 +2064,25 @@ impl CloudService {
         temps_entities::s3_sources::Entity::delete_by_id(source.id)
             .exec(&txn)
             .await?;
+        // A backup that names no destination uses the default: when that was
+        // the managed one, the oldest remaining source takes over, in the
+        // same transaction, as when an operator deletes the default.
+        if source.is_default {
+            match temps_entities::s3_sources::promote_next_default(&txn).await? {
+                Some(next) => tracing::info!(
+                    removed_source_id = source.id,
+                    promoted_source_id = next.id,
+                    "Removed the default Temps Cloud managed backup destination; '{}' is now the \
+                     default backup destination",
+                    next.name
+                ),
+                None => tracing::info!(
+                    removed_source_id = source.id,
+                    "Removed the default Temps Cloud managed backup destination; no other backup \
+                     destination remains to become the default"
+                ),
+            }
+        }
         txn.commit().await?;
         // Nothing of this instance's is in Cloud storage any more, so the
         // mirror goes back to being gated purely on operator consent.
@@ -2542,6 +2623,10 @@ mod tests {
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
                 .append_query_results(vec![vec![managed_row(4, "temps-cloud-tenant-abc")]])
+                // No continuous archive pinned to it.
+                .append_query_results(vec![Vec::<
+                    std::collections::BTreeMap<String, sea_orm::Value>,
+                >::new()])
                 // No schedules, no whole-server backups, two per-database dumps.
                 .append_query_results(vec![vec![count_row(0)]])
                 .append_query_results(vec![vec![count_row(0)]])
@@ -4041,8 +4126,13 @@ mod tests {
     /// instead), and the link stays as it was.
     #[tokio::test]
     async fn a_disconnect_whose_telemetry_fallback_fails_releases_and_revokes_nothing() {
+        // Only the check for continuous archives pinned to the destination.
         let db = Arc::new(
-            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![Vec::<
+                    std::collections::BTreeMap<String, sea_orm::Value>,
+                >::new()])
+                .into_connection(),
         );
         let (_temp, service) = linked_cloud_service(db);
         service
@@ -4120,13 +4210,18 @@ mod tests {
     #[tokio::test]
     async fn a_disconnect_stopped_after_its_fallback_reports_the_projects_it_moved_and_so_does_the_retry(
     ) {
-        // One managed-backup lookup per attempt, each finding nothing.
+        // Per attempt: the pinned-archive check, then the managed-backup
+        // lookup, each finding nothing.
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-                .append_query_results(vec![
-                    Vec::<temps_entities::s3_sources::Model>::new(),
-                    Vec::<temps_entities::s3_sources::Model>::new(),
-                ])
+                .append_query_results(vec![Vec::<
+                    std::collections::BTreeMap<String, sea_orm::Value>,
+                >::new()])
+                .append_query_results(vec![Vec::<temps_entities::s3_sources::Model>::new()])
+                .append_query_results(vec![Vec::<
+                    std::collections::BTreeMap<String, sea_orm::Value>,
+                >::new()])
+                .append_query_results(vec![Vec::<temps_entities::s3_sources::Model>::new()])
                 .into_connection(),
         );
         let (_temp, service) = linked_cloud_service(db);
@@ -4200,10 +4295,13 @@ mod tests {
         let Some(backend) = revoking_backend().await else {
             return;
         };
-        // Release finds no managed destination; the removal after the
-        // disconnect fails at its first query.
+        // No archive is pinned and release finds no managed destination; the
+        // removal after the disconnect fails at its first query.
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![Vec::<
+                    std::collections::BTreeMap<String, sea_orm::Value>,
+                >::new()])
                 .append_query_results(vec![Vec::<temps_entities::s3_sources::Model>::new()])
                 .append_query_errors(vec![sea_orm::DbErr::Custom(
                     "connection reset while removing the managed destination".to_string(),
@@ -4327,6 +4425,189 @@ mod tests {
             .is_some());
     }
 
+    /// A test database, or `None` (skipping the test) without Docker.
+    async fn test_database(what: &str) -> Option<temps_test_utils::TestDatabase> {
+        match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => Some(database),
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping {what}: {error}");
+                None
+            }
+            Err(error) => panic!("test database: {error}"),
+        }
+    }
+
+    /// An S3 source row: the managed one, or an operator's.
+    async fn insert_s3_source(
+        db: &sea_orm::DatabaseConnection,
+        name: &str,
+        is_default: bool,
+        managed_by_cloud: bool,
+    ) -> temps_entities::s3_sources::Model {
+        use sea_orm::ActiveModelTrait;
+        let now = chrono::Utc::now();
+        temps_entities::s3_sources::ActiveModel {
+            name: sea_orm::Set(name.to_owned()),
+            bucket_name: sea_orm::Set("test-bucket".to_owned()),
+            region: sea_orm::Set("auto".to_owned()),
+            endpoint: sea_orm::Set(Some("https://storage.example.test".to_owned())),
+            bucket_path: sea_orm::Set("backups".to_owned()),
+            access_key_id: sea_orm::Set("encrypted-test-key".to_owned()),
+            secret_key: sea_orm::Set("encrypted-test-secret".to_owned()),
+            force_path_style: sea_orm::Set(Some(false)),
+            is_default: sea_orm::Set(is_default),
+            managed_by_cloud: sea_orm::Set(managed_by_cloud),
+            created_at: sea_orm::Set(now),
+            updated_at: sea_orm::Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("source inserts")
+    }
+
+    /// A Postgres service whose continuous WAL archive is pinned to
+    /// `s3_source_id`; returns its id.
+    async fn insert_archive_pinned_service(
+        db: &sea_orm::DatabaseConnection,
+        name: &str,
+        s3_source_id: i32,
+    ) -> i32 {
+        use sea_orm::ConnectionTrait;
+        let row = db
+            .query_one(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "INSERT INTO external_services (name, service_type, status, topology, created_at, \
+                 updated_at, continuous_archive_s3_source_id, continuous_archive_pinned_at) \
+                 VALUES ($1, 'postgres', 'running', 'standalone', now(), now(), $2, now()) \
+                 RETURNING id",
+                vec![name.into(), s3_source_id.into()],
+            ))
+            .await
+            .expect("service inserts")
+            .expect("the insert returns the row");
+        row.try_get("", "id").expect("service id")
+    }
+
+    /// Deleting the managed source would only unpin the archive (the foreign
+    /// key sets it to NULL) while WAL-G kept writing to the bucket. The
+    /// disconnect refuses before changing anything and names the service.
+    #[tokio::test]
+    async fn a_disconnect_keeps_a_destination_a_continuous_archive_writes_to() {
+        let Some(database) = test_database("the archive-pinned disconnect").await else {
+            return;
+        };
+        let db = database.db.clone();
+        let source = insert_s3_source(&db, MANAGED_BACKUP_SOURCE_NAME, true, true).await;
+        let service_id = insert_archive_pinned_service(&db, "archived-pg", source.id).await;
+        let (_temp, service) = linked_cloud_service(db.clone());
+
+        let error = service
+            .disconnect(BackupScheduleAuthority::InstanceAdmin)
+            .await
+            .expect_err("a pinned destination keeps the disconnect from removing it");
+
+        match &error {
+            CloudServiceError::ManagedBackupDestinationArchivePinned {
+                s3_source_id,
+                service_ids,
+            } => {
+                assert_eq!(*s3_source_id, source.id);
+                assert_eq!(service_ids, &vec![service_id]);
+            }
+            other => panic!("expected the archive-pinned refusal, got {other:?}"),
+        }
+        assert!(
+            error.to_string().contains(&format!("[{service_id}]")),
+            "{error}"
+        );
+        assert!(service.link.is_linked(), "nothing was revoked");
+        assert!(temps_entities::s3_sources::Entity::find_by_id(source.id)
+            .one(db.as_ref())
+            .await
+            .expect("source reads")
+            .is_some());
+        let pin = temps_entities::external_services::Entity::find_by_id(service_id)
+            .one(db.as_ref())
+            .await
+            .expect("service reads")
+            .expect("service exists")
+            .continuous_archive_s3_source_id;
+        assert_eq!(
+            pin,
+            Some(source.id),
+            "the archive was not silently unpinned"
+        );
+    }
+
+    /// The removal checks again under the source's row lock: a pin made after
+    /// the disconnect started keeps the source too.
+    #[tokio::test]
+    async fn removing_the_destination_refuses_while_a_continuous_archive_writes_to_it() {
+        let Some(database) = test_database("the archive-pinned removal").await else {
+            return;
+        };
+        let db = database.db.clone();
+        let source = insert_s3_source(&db, MANAGED_BACKUP_SOURCE_NAME, true, true).await;
+        let service_id = insert_archive_pinned_service(&db, "late-pinned-pg", source.id).await;
+        let (_temp, service) = linked_cloud_service(db.clone());
+
+        let error = service
+            .remove_managed_backup_source()
+            .await
+            .expect_err("a pinned destination is kept");
+
+        assert!(
+            matches!(
+                &error,
+                CloudServiceError::ManagedBackupDestinationArchivePinned { service_ids, .. }
+                    if service_ids == &vec![service_id]
+            ),
+            "{error:?}"
+        );
+        assert!(temps_entities::s3_sources::Entity::find_by_id(source.id)
+            .one(db.as_ref())
+            .await
+            .expect("source reads")
+            .is_some());
+    }
+
+    /// Backups that name no destination use the default. Removing the
+    /// managed default must leave another source as the default.
+    #[tokio::test]
+    async fn removing_the_default_managed_destination_promotes_another_source() {
+        let Some(database) = test_database("the default promotion on disconnect").await else {
+            return;
+        };
+        let db = database.db.clone();
+        let managed = insert_s3_source(&db, MANAGED_BACKUP_SOURCE_NAME, true, true).await;
+        let operator = insert_s3_source(&db, "operator bucket", false, false).await;
+        let (_temp, service) = linked_cloud_service(db.clone());
+
+        let removed = service
+            .remove_managed_backup_source()
+            .await
+            .expect("an unreferenced destination is removed");
+
+        assert!(removed);
+        assert!(temps_entities::s3_sources::Entity::find_by_id(managed.id)
+            .one(db.as_ref())
+            .await
+            .expect("source reads")
+            .is_none());
+        let promoted = temps_entities::s3_sources::Entity::find_by_id(operator.id)
+            .one(db.as_ref())
+            .await
+            .expect("source reads")
+            .expect("the operator's source is kept");
+        assert!(
+            promoted.is_default,
+            "the remaining source became the default"
+        );
+    }
+
     /// SECURITY: disconnecting must not report success while the managed
     /// console-access provider — and every session it issued — is still
     /// live. If revocation fails, the link stays intact so the operator sees
@@ -4334,10 +4615,14 @@ mod tests {
     /// disconnected while Cloud identities keep console access.
     #[tokio::test]
     async fn disconnect_fails_when_the_managed_console_provider_cannot_be_revoked() {
-        // The service's own DB: one lookup for the managed backup source,
-        // which finds nothing, so schedule release is a no-op.
+        // The service's own DB: no pinned archive, and one lookup for the
+        // managed backup source, which finds nothing, so schedule release is
+        // a no-op.
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![Vec::<
+                    std::collections::BTreeMap<String, sea_orm::Value>,
+                >::new()])
                 .append_query_results(vec![Vec::<temps_entities::s3_sources::Model>::new()])
                 .into_connection(),
         );
