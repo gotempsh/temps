@@ -60,11 +60,13 @@ fn build_registry_credentials(
     else {
         return Default::default();
     };
+    // An empty login is no account, whatever the registry: sending it could
+    // turn an anonymous pull that works into a failed login.
+    if username.trim().is_empty() || password.is_empty() {
+        return Default::default();
+    }
     let registry_url = match registry.registry_url.as_deref() {
         Some(url) if !url.trim().is_empty() => url,
-        // Docker Hub only with a real account: an empty login would turn
-        // every anonymous Docker Hub pull into a failed one.
-        _ if username.trim().is_empty() || password.is_empty() => return Default::default(),
         _ => BLANK_URL_REGISTRY,
     };
     let credentials = temps_deployer::remote::RemotePullCredentials {
@@ -802,17 +804,16 @@ mod tests {
     }
 
     /// A disabled or incomplete registry, or one whose URL names no host,
-    /// gives the build no credentials: it pulls anonymously, as before. A
-    /// blank URL with an empty login is incomplete too, so anonymous Docker
-    /// Hub pulls are not turned into failed logins.
+    /// gives the build no credentials: it pulls anonymously, as before.
+    /// An empty login is incomplete too, with a URL or without one, so
+    /// anonymous pulls are not turned into failed logins.
     #[test]
     fn builds_pull_anonymously_without_a_usable_configured_registry() {
-        let blank_login = |username: &str, password: &str| temps_config::DockerRegistrySettings {
-            enabled: true,
-            registry_url: None,
-            username: Some(username.to_string()),
-            password: Some(password.to_string()),
-            ..Default::default()
+        let login = |registry_url: Option<&str>, username: &str, password: &str| {
+            temps_config::DockerRegistrySettings {
+                username: Some(username.to_string()),
+                ..registry(true, registry_url, Some(password))
+            }
         };
         for settings in [
             registry(false, Some("registry.example.com"), Some("pw")),
@@ -820,8 +821,12 @@ mod tests {
             registry(true, None, None),
             registry(true, Some("registry.example.com"), None),
             registry(true, Some("https://"), Some("pw")),
-            blank_login(" ", "pw"),
-            blank_login("builder", ""),
+            login(None, " ", "pw"),
+            login(None, "builder", ""),
+            login(Some("registry.example.com"), "", "pw"),
+            login(Some("registry.example.com"), " ", "pw"),
+            login(Some("registry.example.com"), "builder", ""),
+            login(Some("registry.example.com"), "", ""),
         ] {
             assert!(
                 build_registry_credentials(&settings).is_empty(),
