@@ -290,9 +290,10 @@ pub trait RunOps: Send + Sync {
         host: &str,
         initial: Option<&AddressAudience>,
     ) -> Result<i32, String>;
-    /// Detach the custom domain `id` this run attached, only while it still
-    /// belongs to the run's project and environment.
-    async fn detach_domain(&self, id: i32) -> Result<DomainDetach, String>;
+    /// Detach the custom domain `id` this run attached as `hostname`, only
+    /// while it still belongs to the run's project and environment under
+    /// that hostname.
+    async fn detach_domain(&self, id: i32, hostname: &str) -> Result<DomainDetach, String>;
     /// See `IngressConnectorService::hostname_choice`.
     async fn hostname_choice(&self, host: &str) -> Result<Option<Option<i32>>, String>;
     /// Chooses the tunnel for `host` only while its choice is still
@@ -1011,6 +1012,13 @@ async fn look(ops: &dyn RunOps, run_id: i32, intent: &Intent) -> Result<Found, S
         // made nothing it can show; a row it did make is kept, and a resume
         // renews it in place like any record the address already had.
         Intent::Certificate { .. } => Ok(Found::Missing),
+        // Same for an address: nothing on a custom domain row says which
+        // request created it, so a row under the name (another operator's,
+        // created between the run's check and its own create, which then
+        // failed as a duplicate) is never adopted. Only the id a successful
+        // create returned is the run's; an address the run may have made
+        // without recording it is left in place, never removed by undo.
+        Intent::CustomDomain { .. } => Ok(Found::Missing),
         other => Ok(match ops.find(other).await? {
             Some(resource) => Found::Made(Box::new(resource)),
             None => Found::Missing,
@@ -2745,11 +2753,17 @@ pub enum DomainDetach {
     /// It belongs to another project or environment now, and was left as
     /// it is: an ID shows which row the run created, not who owns it now.
     Moved,
+    /// It holds another hostname now, and was left as it is.
+    Renamed,
 }
 
 /// Why undo keeps an address that moved away since the run attached it.
 pub const ADDRESS_MOVED: &str = "it was moved to another project or environment since this run \
                                  attached it, so it is no longer this run's to remove";
+
+/// Why undo keeps an address renamed since the run attached it.
+pub const ADDRESS_RENAMED: &str = "it was renamed since this run attached it, so it is no longer \
+                                   the address this run made";
 
 /// How undo settled an address this run attached, which the choices made
 /// on it follow.
@@ -3092,6 +3106,23 @@ pub async fn undo(
                 }
                 continue;
             }
+            // Something else still serves the address through what undo
+            // kept: who it is for and how it answers stay, whoever attached
+            // it.
+            RunResource::HttpPolicy { hostname, .. }
+            | RunResource::AddressAudience { hostname, .. }
+                if kept_addresses.contains_key(hostname) =>
+            {
+                entry.state = JournalState::Kept;
+                entry.at = now;
+                let why = kept_addresses.get(hostname).cloned().unwrap_or_default();
+                results.push(UndoResult::kept(
+                    resource.clone(),
+                    format!("Kept {} with {hostname}", resource.describe()),
+                    why,
+                ));
+                continue;
+            }
             // What the kept tunnel runs on stays.
             RunResource::DnsProvider { .. }
             | RunResource::ManagedDomain { .. }
@@ -3373,18 +3404,24 @@ pub async fn undo(
                     kept = kept_addresses.get(domain).cloned();
                     Ok(())
                 }
-                RunResource::CustomDomain { id, .. } => match ops.detach_domain(*id).await {
-                    Ok(DomainDetach::Detached) => Ok(()),
-                    Ok(DomainDetach::Gone) => {
-                        gone = true;
-                        Ok(())
+                RunResource::CustomDomain { id, domain } => {
+                    match ops.detach_domain(*id, domain).await {
+                        Ok(DomainDetach::Detached) => Ok(()),
+                        Ok(DomainDetach::Gone) => {
+                            gone = true;
+                            Ok(())
+                        }
+                        Ok(DomainDetach::Moved) => {
+                            kept = Some(ADDRESS_MOVED.to_string());
+                            Ok(())
+                        }
+                        Ok(DomainDetach::Renamed) => {
+                            kept = Some(ADDRESS_RENAMED.to_string());
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
                     }
-                    Ok(DomainDetach::Moved) => {
-                        kept = Some(ADDRESS_MOVED.to_string());
-                        Ok(())
-                    }
-                    Err(error) => Err(error),
-                },
+                }
                 RunResource::HostnameChoice {
                     hostname, previous, ..
                 } => ops.restore_hostname_choice(hostname, *previous).await,
@@ -3831,7 +3868,7 @@ mod tests {
             }
             Ok(50)
         }
-        async fn detach_domain(&self, id: i32) -> Result<DomainDetach, String> {
+        async fn detach_domain(&self, id: i32, _hostname: &str) -> Result<DomainDetach, String> {
             self.log(format!("detach_domain {id}"));
             if self.fail.contains(&"detach_domain") {
                 return Err("database is down".into());
@@ -8540,5 +8577,87 @@ mod tests {
                 .unwrap_or_else(|| panic!("no {kind} result in {:?}", outcome.results));
             assert_eq!(result.kept.as_deref(), Some(why), "{result:?}");
         }
+    }
+
+    /// Another operator added the same address between the run's check and
+    /// its own create, which then failed: that row is theirs. The run never
+    /// adopts it by name, so rolling the failed run back never removes it.
+    #[tokio::test]
+    async fn an_address_someone_else_created_meanwhile_is_never_adopted_nor_removed() {
+        let input = RunInput {
+            steps: steps(&[StepKind::AttachDomain]),
+            ..token_input()
+        };
+        let intent = Intent::CustomDomain {
+            domain: input.address.clone(),
+            environment_id: input.environment_id,
+        };
+        let ops = Fake {
+            fail: vec!["attach_domain"],
+            ..Default::default()
+        };
+        // What a lookup by name would find now: the other operator's row.
+        ops.found.lock().expect("lock").push((
+            intent.key(0),
+            RunResource::CustomDomain {
+                id: 77,
+                domain: input.address.clone(),
+            },
+        ));
+        let record = execute(&input, &ops, &Saved::default(), timing()).await;
+        assert_eq!(record.state, RunState::Failed, "{:?}", record.error);
+        assert!(
+            !record
+                .created()
+                .iter()
+                .any(|r| matches!(r, RunResource::CustomDomain { .. })),
+            "{:?}",
+            record.journal
+        );
+        assert!(
+            !ops.calls().iter().any(|c| c.starts_with("detach_domain")),
+            "{:?}",
+            ops.calls()
+        );
+    }
+
+    /// ADR 065 D4: a Serve entry another setup still uses keeps who its
+    /// address is for, even on an address that was there before this run:
+    /// undo never makes the other setup's private address public.
+    #[tokio::test]
+    async fn a_shared_serve_entry_keeps_who_an_existing_address_is_for() {
+        let why = "homelab still serves it for another setup (set up on 3 October)";
+        let input = serve_input();
+        let ops = Fake {
+            reachable: true,
+            existing_domain: Some((50, input.environment_id)),
+            serve_status: Mutex::new(Some(applied())),
+            serve_release: Some(ServeRelease::Kept(why.into())),
+            ..Default::default()
+        };
+        let record = execute(&input, &ops, &Saved::default(), timing()).await;
+        assert!(
+            !record
+                .created()
+                .iter()
+                .any(|r| matches!(r, RunResource::CustomDomain { .. })),
+            "the address was there before: {:?}",
+            record.created()
+        );
+        let mut journal = record.journal.clone();
+        let before = ops.calls().len();
+        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
+        assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
+        let undone = ops.calls()[before..].to_vec();
+        assert!(
+            !undone.iter().any(|c| c.starts_with("set_address_audience")),
+            "{undone:?}"
+        );
+        let audience = outcome
+            .results
+            .iter()
+            .find(|r| matches!(r.resource, RunResource::AddressAudience { .. }))
+            .expect("the audience's result");
+        assert_eq!(audience.kept.as_deref(), Some(why), "{audience:?}");
     }
 }

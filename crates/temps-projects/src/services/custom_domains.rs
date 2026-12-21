@@ -1450,18 +1450,21 @@ impl CustomDomainService {
     }
 
     /// Delete custom domain
-    /// Delete custom domain `id` only while it still belongs to `project_id`
-    /// and `environment_id`, checked under the row's lock: an ID proves which
-    /// row was created, not who owns it now, and a domain can be reassigned
-    /// to another project keeping its ID. A row that moved is left untouched
-    /// and reported as [`OwnedDomainDelete::Moved`]; one that no longer
-    /// exists as [`OwnedDomainDelete::Gone`].
+    /// Delete custom domain `id` only while it is still the row that was
+    /// created: in `project_id` and `environment_id`, under `hostname` (in
+    /// any letter case), checked under the row's lock. An ID proves which row
+    /// was created, not that it is still that address: a domain can be
+    /// reassigned to another project, or renamed, keeping its ID. A row that
+    /// moved or was renamed is left untouched and reported as such; one that
+    /// no longer exists as [`OwnedDomainDelete::Gone`].
     pub async fn delete_owned_custom_domain(
         &self,
         id: i32,
         project_id: i32,
         environment_id: i32,
+        hostname: &str,
     ) -> Result<OwnedDomainDelete, CustomDomainError> {
+        let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
         let database_backend = self.db.get_database_backend();
         let outcome = self
             .db
@@ -1478,6 +1481,9 @@ impl CustomDomainService {
                             project_id: row.project_id,
                             environment_id: row.environment_id,
                         });
+                    }
+                    if row.domain.trim_end_matches('.').to_ascii_lowercase() != hostname {
+                        return Ok(OwnedDomainDelete::Renamed { domain: row.domain });
                     }
                     if let Some(binding) = Self::find_delivery_binding(transaction, id).await? {
                         return Err(CustomDomainError::DeliveryBindingExists {
@@ -1555,7 +1561,7 @@ impl CustomDomainService {
 }
 
 /// What [`CustomDomainService::delete_owned_custom_domain`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnedDomainDelete {
     Deleted,
     /// No row has the ID any more: it was removed already.
@@ -1564,6 +1570,10 @@ pub enum OwnedDomainDelete {
     Moved {
         project_id: i32,
         environment_id: i32,
+    },
+    /// The row now holds another hostname and was left untouched.
+    Renamed {
+        domain: String,
     },
 }
 
