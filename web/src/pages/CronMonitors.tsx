@@ -806,10 +806,14 @@ function CronForm({
         const result = await updateCronMonitor({
           path: { project_id: project.id, monitor_id: monitor.id },
           body: {
-            config: changedConfig(
-              config,
-              (name) => form.getFieldState(name).isDirty
-            ),
+            // A monitor its check-ins never configured has nothing to keep:
+            // its first save sends everything the form shows.
+            config: monitor.config
+              ? changedConfig(
+                  config,
+                  (name) => form.getFieldState(name).isDirty
+                )
+              : config,
           },
           throwOnError: true,
         })

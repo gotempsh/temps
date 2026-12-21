@@ -126,8 +126,13 @@ test('cron limits validate before transport; a native API error preserves inputs
 })
 
 /** Serves one existing monitor and records every create or update body,
- * and every requested URL when `urls` is given. */
-function serveMonitorWrites(bodies: Record<string, unknown>[], urls?: URL[]) {
+ * and every requested URL when `urls` is given. An unconfigured one is what
+ * a check-in without a schedule creates. */
+function serveMonitorWrites(
+  bodies: Record<string, unknown>[],
+  urls?: URL[],
+  { configured = true } = {}
+) {
   const monitor = {
     id: 4,
     slug: 'nightly-export',
@@ -135,15 +140,17 @@ function serveMonitorWrites(bodies: Record<string, unknown>[], urls?: URL[]) {
     environment_id: null,
     last_check_in_at: null,
     next_expected_at: null,
-    config: {
-      schedule: { type: 'crontab', value: '0 * * * *' },
-      timezone: 'UTC',
-      checkin_margin: 1,
-      max_runtime: 30,
-      failure_issue_threshold: 1,
-      recovery_threshold: 1,
-      severity: 'critical',
-    },
+    config: configured
+      ? {
+          schedule: { type: 'crontab', value: '0 * * * *' },
+          timezone: 'UTC',
+          checkin_margin: 1,
+          max_runtime: 30,
+          failure_issue_threshold: 1,
+          recovery_threshold: 1,
+          severity: 'critical',
+        }
+      : null,
   }
   apiClient.setConfig({
     baseUrl: 'https://console.example.test/api',
@@ -270,6 +277,34 @@ test('an edit that changes the schedule sends the whole schedule', async () => {
     schedule: { type: 'crontab', value: '15 3 * * *' },
   })
 })
+
+// The server has nothing to merge a partial configuration into: without the
+// schedule the form shows, it refuses the save.
+for (const severity of [undefined, 'Critical']) {
+  test(`the first configuration of a monitor sends everything shown (${severity ? 'severity changed' : 'unchanged'})`, async () => {
+    const bodies: Record<string, unknown>[] = []
+    serveMonitorWrites(bodies, undefined, { configured: false })
+    const view = renderCronForm('/check-ins/4/edit')
+    const field = await view.findByLabelText('Alarm severity')
+    if (severity) {
+      fireEvent.keyDown(field, { key: 'ArrowDown' })
+      fireEvent.click(await view.findByRole('option', { name: severity }))
+    }
+    await act(async () => {
+      fireEvent.submit(field.closest('form')!)
+    })
+    await waitFor(() => expect(bodies.length).toBe(1))
+    expect(bodies[0].config).toEqual({
+      schedule: { type: 'crontab', value: '0 * * * *' },
+      timezone: 'UTC',
+      checkin_margin: 1,
+      max_runtime: 30,
+      failure_issue_threshold: 1,
+      recovery_threshold: 1,
+      severity: severity?.toLowerCase() ?? 'warning',
+    })
+  })
+}
 
 test('a monitor page checks notification delivery at the monitor severity', async () => {
   const urls: URL[] = []
