@@ -1062,27 +1062,8 @@ async fn drain_metric_outbox_batch_through(
                 .collect();
             break;
         }
-        let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
-        let outcome = tokio::time::timeout(INSERT_TIMEOUT, async {
-            let prepared = match client.prepare(target_table).await {
-                Ok(prepared) => prepared,
-                Err(source) => return TableInsert::Failed(source),
-            };
-            // Preparing is a round trip to Cloud (the schema fetch). Export
-            // switched off while it was in flight stops the batch here,
-            // before the first row starts the insert request.
-            if !export_open() {
-                return TableInsert::Refused;
-            }
-            match prepared.send(rows).await {
-                Ok(()) => TableInsert::Sent,
-                Err(source) => TableInsert::Failed(source),
-            }
-        })
-        .await
-        .unwrap_or(TableInsert::TimedOut);
-        match outcome {
-            TableInsert::Sent => delivered_ids.extend(ids),
+        match insert_table(client.as_ref(), target_table, rows, &export_open).await {
+            TableInsert::Sent => delivered_ids.extend(rows.iter().map(|(id, _)| *id)),
             TableInsert::Refused => {
                 held_back = tables[index..]
                     .iter()
@@ -1091,38 +1072,10 @@ async fn drain_metric_outbox_batch_through(
                 break;
             }
             TableInsert::TimedOut => {
-                let reason = format!(
-                    "Temps Cloud did not answer an insert into {target_table} ({} row(s)) \
-                     within {} s",
-                    rows.len(),
-                    INSERT_TIMEOUT.as_secs()
-                );
-                // A failure to record it leaves the rows pending with the
-                // attempt spent, so none of them became a dead letter.
-                let dead_lettered = outbox
-                    .record_attempt_failure(&ids, &reason)
-                    .await
-                    .unwrap_or(0);
-                return Err(MetricDrainError::InsertTimedOut {
-                    target_table: target_table.clone(),
-                    row_count: rows.len(),
-                    after_secs: INSERT_TIMEOUT.as_secs(),
-                    dead_lettered,
-                });
+                return Err(failed_insert(outbox, target_table, rows, None).await);
             }
             TableInsert::Failed(source) => {
-                // Left `pending` (not dead-lettered): a rejected insert may be
-                // transient (Cloud restart, network blip), so this batch stays
-                // eligible for `claim()` again once `attempts` allows it,
-                // exactly like `SpanOutbox`'s worker leaves a failed shipment
-                // for the shared retry/backoff curve rather than discarding it.
-                let reason = source.to_string();
-                let _ = outbox.record_attempt_failure(&ids, &reason).await;
-                return Err(MetricDrainError::Insert {
-                    target_table: target_table.clone(),
-                    row_count: rows.len(),
-                    source,
-                });
+                return Err(failed_insert(outbox, target_table, rows, Some(source)).await);
             }
         }
     }
@@ -1156,6 +1109,82 @@ async fn drain_metric_outbox_batch_through(
         delivered_ids,
         dead_lettered_ids,
     })
+}
+
+/// Send one table's rows, within [`INSERT_TIMEOUT`].
+///
+/// Preparing the insert is a round trip to Cloud (the schema fetch). Export
+/// switched off, or the link moved on, while it was in flight refuses the
+/// table before the first row starts the insert request.
+async fn insert_table(
+    sink: &dyn MetricInsertSink,
+    target_table: &str,
+    rows: &[(i64, CloudMetricRow)],
+    export_open: &(dyn Fn() -> bool + Sync),
+) -> TableInsert {
+    tokio::time::timeout(INSERT_TIMEOUT, async {
+        let prepared = match sink.prepare(target_table).await {
+            Ok(prepared) => prepared,
+            Err(source) => return TableInsert::Failed(source),
+        };
+        if !export_open() {
+            return TableInsert::Refused;
+        }
+        match prepared.send(rows).await {
+            Ok(()) => TableInsert::Sent,
+            Err(source) => TableInsert::Failed(source),
+        }
+    })
+    .await
+    .unwrap_or(TableInsert::TimedOut)
+}
+
+/// Record a failed insert on its rows and build the error the drain returns.
+/// `source` is `None` when the insert timed out.
+///
+/// The rows stay `pending` (not dead-lettered): a failed insert may be
+/// transient (Cloud restart, network blip), so they stay eligible for
+/// `claim()` again while `attempts` allows it, exactly like `SpanOutbox`'s
+/// worker leaves a failed shipment for the shared retry/backoff curve. Rows on
+/// their last attempt become dead letters, and a timeout says how many.
+async fn failed_insert(
+    outbox: &temps_cloud_client::TelemetryOutbox,
+    target_table: &str,
+    rows: &[(i64, CloudMetricRow)],
+    source: Option<clickhouse::error::Error>,
+) -> MetricDrainError {
+    let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+    match source {
+        Some(source) => {
+            let _ = outbox
+                .record_attempt_failure(&ids, &source.to_string())
+                .await;
+            MetricDrainError::Insert {
+                target_table: target_table.to_string(),
+                row_count: rows.len(),
+                source,
+            }
+        }
+        None => {
+            let reason = format!(
+                "Temps Cloud did not answer an insert into {target_table} ({} row(s)) within {} s",
+                rows.len(),
+                INSERT_TIMEOUT.as_secs()
+            );
+            // A failure to record it leaves the rows pending with the
+            // attempt spent, so none of them became a dead letter.
+            let dead_lettered = outbox
+                .record_attempt_failure(&ids, &reason)
+                .await
+                .unwrap_or(0);
+            MetricDrainError::InsertTimedOut {
+                target_table: target_table.to_string(),
+                row_count: rows.len(),
+                after_secs: INSERT_TIMEOUT.as_secs(),
+                dead_lettered,
+            }
+        }
+    }
 }
 
 /// Return a claim's attempt for rows this drain never offered to Cloud.
