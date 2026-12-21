@@ -274,35 +274,24 @@ pub async fn status(
     Ok(Some(status_of(&row, node.is_some(), report.as_ref())))
 }
 
-/// When run `run_id` started, if it is still recorded.
-async fn run_started<C: ConnectionTrait>(
-    conn: &C,
-    run_id: i32,
-) -> Result<Option<temps_core::DBDateTime>, DbErr> {
-    Ok(
-        temps_entities::reachability_runs::Entity::find_by_id(run_id)
-            .one(conn)
-            .await?
-            .map(|run| run.created_at),
-    )
-}
-
 /// Whether `reference` is a later setup's, one that depends on what run
-/// `run_id` changed: another run's, made after `run_id` started. Runs on an
-/// environment take turns, so one made after this run started came after
-/// this run's changes; one made before is an earlier setup's, whose state
-/// this run's undo puts back. A run no longer recorded leaves every other
-/// reference counted as later, so nothing is changed on a guess.
+/// `run_id` changed: another run's, made after `changed_at`, when that run
+/// changed the address (its journal entry's applied time, never when the
+/// run was created: a run that paused and resumed changed nothing in
+/// between). One made before is an earlier setup's, whose state this run's
+/// undo puts back. Callers pass the earliest time the change may have
+/// landed, so a doubt counts a reference as later and keeps what it uses.
 fn is_later(
     reference: &tailnet_serve_refs::Model,
     run_id: i32,
-    started: Option<temps_core::DBDateTime>,
+    changed_at: temps_core::DBDateTime,
 ) -> bool {
-    reference.run_id != run_id && started.is_none_or(|at| reference.created_at > at)
+    reference.run_id != run_id && reference.created_at > changed_at
 }
 
 /// The workers with an active entry serving `hostname` (in any letter
-/// case) for a later setup than run `run_id` (see [`is_later`]): what
+/// case) for a later setup than run `run_id`, which changed the address at
+/// `changed_at` (see [`is_later`]): what
 /// still answers for the address through what that run changed. An entry
 /// being removed is on its way out, and one only earlier setups use is
 /// theirs, whose state undo puts back; neither counts.
@@ -310,6 +299,7 @@ pub async fn nodes_serving<C: ConnectionTrait>(
     conn: &C,
     run_id: i32,
     hostname: &str,
+    changed_at: temps_core::DBDateTime,
 ) -> Result<Vec<String>, DbErr> {
     let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
     let entries = tailnet_serve_entries::Entity::find()
@@ -326,7 +316,6 @@ pub async fn nodes_serving<C: ConnectionTrait>(
     if entries.is_empty() {
         return Ok(Vec::new());
     }
-    let started = run_started(conn, run_id).await?;
     let references = tailnet_serve_refs::Entity::find()
         .filter(tailnet_serve_refs::Column::EntryId.is_in(entries.iter().map(|e| e.id)))
         .all(conn)
@@ -336,7 +325,7 @@ pub async fn nodes_serving<C: ConnectionTrait>(
         .filter(|entry| {
             references
                 .iter()
-                .any(|r| r.entry_id == entry.id && is_later(r, run_id, started))
+                .any(|r| r.entry_id == entry.id && is_later(r, run_id, changed_at))
         })
         .map(|entry| entry.node_name)
         .collect())
@@ -454,12 +443,14 @@ pub fn last_reference(report: Option<&str>) -> LastReference {
 }
 
 /// Drop this run's reference under the entry's lock; the last one retires
-/// the entry by its last report.
+/// the entry by its last report. `changed_at` is when the run put the entry
+/// to use (see [`is_later`]).
 pub async fn release(
     db: &DatabaseConnection,
     run_id: i32,
     node_id: i32,
     address_id: &str,
+    changed_at: temps_core::DBDateTime,
 ) -> Result<ServeRelease, ServeEntryError> {
     let wrap = |operation: &'static str| {
         move |source: DbErr| ServeEntryError::Database {
@@ -513,10 +504,7 @@ pub async fn release(
         .all(&txn)
         .await
         .map_err(wrap("reading the references of"))?;
-    let started = run_started(&txn, run_id)
-        .await
-        .map_err(wrap("reading when this run started, for"))?;
-    let outcome = if let Some(oldest) = others.iter().find(|r| is_later(r, run_id, started)) {
+    let outcome = if let Some(oldest) = others.iter().find(|r| is_later(r, run_id, changed_at)) {
         ServeRelease::Kept(format!(
             "{} still serves it for another setup (set up on {})",
             row.node_name,
@@ -761,6 +749,8 @@ mod tests {
         };
         let db = test_db.connection_arc();
         let wish = wish("tailscale_serve", None);
+        // When the runs put the entry to use: every other reference is later.
+        let changed = chrono::Utc::now() - chrono::Duration::seconds(1);
 
         let created = claim(&db, first, &wish).await.expect("claim");
         let ServeClaim::Created { entry_id } = created else {
@@ -795,13 +785,17 @@ mod tests {
 
         // The first run's undo leaves the entry to the second.
         assert!(matches!(
-            release(&db, first, 2, "custom:12").await.expect("release"),
+            release(&db, first, 2, "custom:12", changed)
+                .await
+                .expect("release"),
             ServeRelease::Kept(_)
         ));
         // Retried (its journal save failed after the release committed):
         // still kept for the second, never reported gone.
         assert!(matches!(
-            release(&db, first, 2, "custom:12").await.expect("again"),
+            release(&db, first, 2, "custom:12", changed)
+                .await
+                .expect("again"),
             ServeRelease::Kept(_)
         ));
 
@@ -820,7 +814,9 @@ mod tests {
             .await
             .expect("report");
         assert_eq!(
-            release(&db, second, 2, "custom:12").await.expect("last"),
+            release(&db, second, 2, "custom:12", changed)
+                .await
+                .expect("last"),
             ServeRelease::Removing
         );
         let removing = tailnet_serve_entries::Entity::find_by_id(entry_id)
@@ -832,7 +828,9 @@ mod tests {
         assert_eq!(removing.applied_etag.as_deref(), Some("\"v3\""));
         // Retried: still being removed, never gone before the agent says so.
         assert_eq!(
-            release(&db, second, 2, "custom:12").await.expect("again"),
+            release(&db, second, 2, "custom:12", changed)
+                .await
+                .expect("again"),
             ServeRelease::Removing
         );
         // Never revived while it is being removed.
@@ -862,7 +860,9 @@ mod tests {
             .await
             .expect("report");
         assert_eq!(
-            release(&db, first, 2, "custom:12").await.expect("release"),
+            release(&db, first, 2, "custom:12", changed)
+                .await
+                .expect("release"),
             ServeRelease::Deleted
         );
 
@@ -872,7 +872,9 @@ mod tests {
             panic!("expected a new entry");
         };
         assert_eq!(
-            release(&db, first, 2, "custom:12").await.expect("release"),
+            release(&db, first, 2, "custom:12", changed)
+                .await
+                .expect("release"),
             ServeRelease::Removing
         );
         let removing = tailnet_serve_entries::Entity::find_by_id(entry_id)
@@ -897,41 +899,44 @@ mod tests {
         else {
             panic!("expected a new entry");
         };
-        // `second` started after `first` made its entry.
-        temps_entities::reachability_runs::Entity::update_many()
-            .col_expr(
-                temps_entities::reachability_runs::Column::CreatedAt,
-                Expr::value(chrono::Utc::now() + chrono::Duration::minutes(1)),
-            )
-            .filter(temps_entities::reachability_runs::Column::Id.eq(second))
-            .exec(db.as_ref())
-            .await
-            .expect("started later");
+        // `second` put the entry to use after `first` made it.
+        let joined = chrono::Utc::now() + chrono::Duration::milliseconds(1);
         assert_eq!(
             claim(&db, second, &wish).await.expect("found"),
             ServeClaim::Found { entry_id }
         );
         assert!(matches!(
-            release(&db, second, 2, "custom:12").await.expect("release"),
+            release(&db, second, 2, "custom:12", joined)
+                .await
+                .expect("release"),
             ServeRelease::Earlier(_)
         ));
         // Retried: the same.
         assert!(matches!(
-            release(&db, second, 2, "custom:12").await.expect("again"),
+            release(&db, second, 2, "custom:12", joined)
+                .await
+                .expect("again"),
             ServeRelease::Earlier(_)
         ));
         assert_eq!(
             reference(&db, first, 2, "custom:12").await.expect("ref"),
             Some((entry_id, true))
         );
-        assert!(nodes_serving(db.as_ref(), second, "master.example.ts.net")
-            .await
-            .expect("serving")
-            .is_empty());
-        assert_eq!(
-            nodes_serving(db.as_ref(), first - 1_000, "MASTER.example.ts.net")
+        assert!(
+            nodes_serving(db.as_ref(), second, "master.example.ts.net", joined)
                 .await
-                .expect("serving"),
+                .expect("serving")
+                .is_empty()
+        );
+        assert_eq!(
+            nodes_serving(
+                db.as_ref(),
+                first - 1_000,
+                "MASTER.example.ts.net",
+                joined - chrono::Duration::minutes(1)
+            )
+            .await
+            .expect("serving"),
             vec!["master".to_string()]
         );
     }

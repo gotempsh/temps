@@ -489,11 +489,13 @@ pub trait ProviderRun: Send + Sync {
     /// setup, one that depends on what run `run_id` changed, and why: undo
     /// then keeps the address and the choices on it, however this run's
     /// own resources were settled (now or by an earlier attempt). Something
-    /// set up before the run never counts: undo puts back what it had.
+    /// set up before `changed_at`, when the run first changed the address,
+    /// never counts: undo puts back what it had.
     async fn serves_address(
         &self,
         _run_id: i32,
         _hostname: &str,
+        _changed_at: temps_core::DBDateTime,
     ) -> Result<Option<String>, String> {
         Ok(None)
     }
@@ -2946,22 +2948,55 @@ pub(crate) fn undo_conflict_message(entry: &JournalEntry) -> String {
 fn journaled_hostnames(journal: &[JournalEntry]) -> std::collections::BTreeSet<String> {
     journal
         .iter()
-        .filter_map(|e| match &e.intent {
-            Intent::CustomDomain { domain, .. } => Some(domain.clone()),
-            Intent::HostnameChoice { hostname, .. }
-            | Intent::DnsRecord { hostname, .. }
-            | Intent::DnsChange { hostname, .. }
-            | Intent::AddressAudience { hostname, .. } => Some(hostname.clone()),
-            Intent::Certificate { domain } => Some(domain.clone()),
-            Intent::AccessApp { hostname, .. } => Some(hostname.clone()),
-            Intent::EdgeRule { hostname, .. } | Intent::HttpPolicy { hostname, .. } => {
-                Some(hostname.clone())
-            }
-            Intent::TailscaleServe { hostname, .. } => Some(hostname.clone()),
-            _ => None,
-        })
-        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .filter_map(|e| intent_hostname(&e.intent))
         .collect()
+}
+
+/// The address an intent is about, in canonical form.
+fn intent_hostname(intent: &Intent) -> Option<String> {
+    let hostname = match intent {
+        Intent::CustomDomain { domain, .. } | Intent::Certificate { domain } => domain,
+        Intent::HostnameChoice { hostname, .. }
+        | Intent::DnsRecord { hostname, .. }
+        | Intent::DnsChange { hostname, .. }
+        | Intent::AddressAudience { hostname, .. }
+        | Intent::AccessApp { hostname, .. }
+        | Intent::EdgeRule { hostname, .. }
+        | Intent::HttpPolicy { hostname, .. }
+        | Intent::TailscaleServe { hostname, .. } => hostname,
+        _ => return None,
+    };
+    Some(hostname.trim_end_matches('.').to_ascii_lowercase())
+}
+
+/// When this run first changed each address it journaled: the earliest
+/// applied time (or start of a write, for one resolved later) among its
+/// entries for that address, never when the run was created. A run that
+/// paused and resumed changed nothing while it waited, so a setup made in
+/// between came before its changes. Read before undo touches any entry.
+/// The earliest time is taken so a doubt counts another setup as later and
+/// keeps what that setup uses.
+fn first_changed(
+    journal: &[JournalEntry],
+) -> std::collections::BTreeMap<String, temps_core::DBDateTime> {
+    let mut first: std::collections::BTreeMap<String, temps_core::DBDateTime> =
+        std::collections::BTreeMap::new();
+    for entry in journal {
+        if entry.state == JournalState::Conflict && entry.unwritten {
+            continue;
+        }
+        let Some(hostname) = intent_hostname(&entry.intent) else {
+            continue;
+        };
+        let at = entry
+            .pending_since
+            .map_or(entry.at, |since| since.min(entry.at));
+        first
+            .entry(hostname)
+            .and_modify(|earliest| *earliest = (*earliest).min(at))
+            .or_insert(at);
+    }
+    first
 }
 
 /// Mark the entry at `index` in conflict with `current` and stop there.
@@ -3019,6 +3054,10 @@ pub async fn undo(
         stop(results, why)
     };
     let journaled = journaled_hostnames(journal);
+    let changed = first_changed(journal);
+    // An address no entry names (never expected) counts from the run's
+    // earliest change, so a doubt keeps what another setup uses.
+    let earliest_change = changed.values().min().copied();
     let kept_tunnel = journal.iter().find_map(|e| match &e.intent {
         Intent::Connector { name } if e.undo_decision == Some(Decision::Keep) => Some(name.clone()),
         _ => None,
@@ -3165,8 +3204,13 @@ pub async fn undo(
         | RunResource::HttpPolicy { hostname, .. } = &resource
         {
             if !kept_addresses.contains_key(hostname) && asked.insert(hostname.clone()) {
+                let changed_at = changed
+                    .get(&hostname.trim_end_matches('.').to_ascii_lowercase())
+                    .copied()
+                    .or(earliest_change)
+                    .unwrap_or(now);
                 for provider in ops.providers() {
-                    match provider.serves_address(run_id, hostname).await {
+                    match provider.serves_address(run_id, hostname, changed_at).await {
                         Ok(None) => {}
                         Ok(Some(why)) => {
                             kept_addresses.insert(hostname.clone(), why);
@@ -3902,6 +3946,8 @@ mod tests {
         http_policy: Mutex<Option<HttpPolicy>>,
         /// Why releasing the saved OAuth client keeps it; `None` removes it.
         credential_kept: Option<String>,
+        /// Workers with no active Serve entry for the address.
+        not_serving: Vec<i32>,
         /// What detaching an address finds; `None` detaches it.
         detach: Option<DomainDetach>,
     }
@@ -4297,6 +4343,7 @@ mod tests {
             _run_id: i32,
             _node_id: i32,
             address_id: &str,
+            _changed_at: temps_core::DBDateTime,
         ) -> Result<ServeRelease, String> {
             self.log(format!("release_serve_entry {address_id}"));
             *self.serve_ref.lock().expect("lock") = None;
@@ -4366,9 +4413,17 @@ mod tests {
         }
         async fn node_serves(&self, node_id: i32, hostname: &str) -> Result<bool, String> {
             self.log(format!("node_serves {node_id} {hostname}"));
-            Ok(true)
+            if self.fail.contains(&"node_serves") {
+                return Err("node_serves broke".into());
+            }
+            Ok(!self.not_serving.contains(&node_id))
         }
-        async fn nodes_serving(&self, _run_id: i32, hostname: &str) -> Result<Vec<String>, String> {
+        async fn nodes_serving(
+            &self,
+            _run_id: i32,
+            hostname: &str,
+            _changed_at: temps_core::DBDateTime,
+        ) -> Result<Vec<String>, String> {
             self.log(format!("nodes_serving {hostname}"));
             Ok(self.serving.lock().expect("lock").clone())
         }
@@ -5357,6 +5412,87 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["delete_tunnel 40", "delete_dns_provider 30"]
         );
+    }
+
+    /// A move between workers: `homelab.example.com` was bound to worker 1
+    /// and this run bound it to worker 2, after writing a DNS record.
+    fn moved_between_workers() -> Vec<JournalEntry> {
+        let on = |node: i32| AddressAudience {
+            audience: Audience::Private,
+            private_node_id: Some(node),
+            private_via: Some("tailscale_serve".into()),
+            ..AddressAudience::default()
+        };
+        vec![
+            created_record("203.0.113.5"),
+            done(
+                Intent::AddressAudience {
+                    hostname: "myapp.example.com".into(),
+                    before: on(1),
+                    after: on(2),
+                },
+                RunResource::AddressAudience {
+                    hostname: "myapp.example.com".into(),
+                    before: on(1),
+                    after: on(2),
+                },
+            ),
+        ]
+    }
+
+    /// Undo never binds an address to a worker without asking: when no
+    /// worker serves it now, or Temps cannot tell, it stops there. Nothing
+    /// is written, the entry stays to retry, and nothing older is undone.
+    #[tokio::test]
+    async fn undo_stops_without_writing_when_no_worker_is_known_to_serve_the_address() {
+        let nowhere = Fake {
+            not_serving: vec![1, 2],
+            ..Default::default()
+        };
+        let unknown = Fake {
+            fail: vec!["node_serves"],
+            ..Default::default()
+        };
+        for (ops, why) in [
+            (nowhere, "no worker serves myapp.example.com now"),
+            (unknown, "node_serves broke"),
+        ] {
+            let journal = moved_between_workers();
+            let RunResource::AddressAudience { after, .. } =
+                journal[1].resource.clone().expect("resource")
+            else {
+                panic!("an audience");
+            };
+            *ops.audience.lock().expect("lock") = Some(after.clone());
+            // Still this run's: undo would remove it if it got there.
+            *ops.dns.lock().expect("lock") = Some(record("203.0.113.5", Some(9), "written"));
+            let mut journal = journal;
+            let outcome = undo(&mut journal, &ops, 9, &Journaled::default()).await;
+
+            let Some(Stop::Failed(error)) = &outcome.stopped else {
+                panic!("expected a failed stop, got {:?}", outcome.stopped);
+            };
+            assert!(error.contains(why), "{error}");
+            assert!(
+                outcome
+                    .results
+                    .iter()
+                    .any(|r| !r.ok && matches!(r.resource, RunResource::AddressAudience { .. })),
+                "{:?}",
+                outcome.results
+            );
+            let calls = ops.calls();
+            assert!(
+                !calls
+                    .iter()
+                    .any(|c| c.starts_with("set_address_audience")
+                        || c.starts_with("remove_dns_record")),
+                "{calls:?}"
+            );
+            assert_eq!(ops.audience.lock().expect("lock").as_ref(), Some(&after));
+            assert_eq!(journal[1].state, JournalState::Done);
+            assert_eq!(journal[0].state, JournalState::Done);
+        }
     }
 
     fn created_record(content: &str) -> JournalEntry {

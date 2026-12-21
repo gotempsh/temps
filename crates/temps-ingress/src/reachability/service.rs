@@ -4322,14 +4322,7 @@ impl RunOps for LiveOps {
         host: &str,
         listener: Listener,
     ) -> Result<CertificateState, String> {
-        let host = temps_domains::normalize_domain_name(host);
-        let rows = certificate_rows_for(self.deps.db.as_ref(), &host, listener).await?;
-        Ok(certificate_state_of(
-            &host,
-            &rows,
-            listener,
-            chrono::Utc::now(),
-        ))
+        certificate_state_in(self.deps.db.as_ref(), host, listener, chrono::Utc::now()).await
     }
 
     async fn start_certificate(&self, host: &str, challenge: &str) -> Result<i32, String> {
@@ -5268,6 +5261,36 @@ fn certificate_state_of(
     }
 }
 
+/// Where `host` stands for the certificate step, read from `db`. A name
+/// several legacy rows share (none stored in lowercase) is refused only when
+/// nothing else covers the host: the proxy serves none of those rows, and
+/// serves the host from whichever row does cover it.
+async fn certificate_state_in(
+    db: &DatabaseConnection,
+    host: &str,
+    listener: Listener,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<CertificateState, String> {
+    let host = temps_domains::normalize_domain_name(host);
+    let found = certificate_rows_for(db, &host, listener).await?;
+    match (
+        certificate_state_of(&host, &found.rows, listener, now),
+        found.ambiguous,
+    ) {
+        (CertificateState::Covered, _) => Ok(CertificateState::Covered),
+        (_, Some(ambiguous)) => Err(ambiguous),
+        (state, None) => Ok(state),
+    }
+}
+
+/// The rows a name resolves to, and the first name several legacy rows
+/// share, which resolves to none of them.
+#[derive(Debug)]
+struct CertificateRows {
+    rows: Vec<StoredCertificateRow>,
+    ambiguous: Option<String>,
+}
+
 /// The stored rows `certificate_state` judges canonical `host` by: its own,
 /// and on the control plane the wildcards that could serve it.
 ///
@@ -5280,7 +5303,7 @@ async fn certificate_rows_for(
     db: &DatabaseConnection,
     host: &str,
     listener: Listener,
-) -> Result<Vec<StoredCertificateRow>, String> {
+) -> Result<CertificateRows, String> {
     let mut names = vec![host.to_string()];
     if listener == Listener::ControlPlane {
         names.extend(domains::wildcard_covering(host));
@@ -5298,18 +5321,17 @@ async fn certificate_rows_for(
         .all(db)
         .await
         .map_err(text)?;
-    rows_by_canonical_name(&names, rows)
+    Ok(rows_by_canonical_name(&names, rows))
 }
 
 /// For each of `names` (canonical), the one row it means among `rows` by
 /// [`domains::pick_by_name`], renamed to that canonical name so the
-/// judgment compares names exactly. A name several legacy rows share is
-/// refused: nothing can tell which of them is the record.
-fn rows_by_canonical_name(
-    names: &[String],
-    rows: Vec<StoredCertificateRow>,
-) -> Result<Vec<StoredCertificateRow>, String> {
+/// judgment compares names exactly. A name several legacy rows share means
+/// none of them (nothing can tell which is the record): it is reported, and
+/// refused only when nothing else covers the host.
+fn rows_by_canonical_name(names: &[String], rows: Vec<StoredCertificateRow>) -> CertificateRows {
     let mut picked = Vec::new();
+    let mut ambiguous = None;
     for name in names {
         match domains::pick_by_name(name, rows.iter(), |row| row.0.as_str()) {
             domains::NameMatch::None => {}
@@ -5319,15 +5341,20 @@ fn rows_by_canonical_name(
                 picked.push(row);
             }
             domains::NameMatch::Ambiguous { first, second } => {
-                return Err(format!(
-                    "{name} is stored as several domains that differ only in case ({first} and \
-                     {second}), and none as {name}. Delete the ones you do not need in Domains, \
-                     then resume this setup."
-                ))
+                ambiguous.get_or_insert_with(|| {
+                    format!(
+                        "{name} is stored as several domains that differ only in case ({first} \
+                         and {second}), and none as {name}. Delete the ones you do not need in \
+                         Domains, then resume this setup."
+                    )
+                });
             }
         }
     }
-    Ok(picked)
+    CertificateRows {
+        rows: picked,
+        ambiguous,
+    }
 }
 
 /// A stored certificate row: its name, PEM and expiry.
@@ -6058,9 +6085,15 @@ mod tests {
 
         // The first undo released its reference; saving its journal failed.
         assert!(matches!(
-            super::super::serve_entries::release(db, first.id, 9_999, &address_id)
-                .await
-                .expect("release"),
+            super::super::serve_entries::release(
+                db,
+                first.id,
+                9_999,
+                &address_id,
+                Utc::now() - chrono::Duration::minutes(1)
+            )
+            .await
+            .expect("release"),
             super::super::run::ServeRelease::Kept(_)
         ));
         let retried = service
@@ -6641,6 +6674,134 @@ mod tests {
             ],
         )
         .await;
+
+        let attempt = service
+            .undo(project_id, environment_id, row.id)
+            .await
+            .expect("undo");
+        let result = attempt
+            .results
+            .iter()
+            .find(|r| r.resource == audience)
+            .expect("the audience's result");
+        assert!(result.ok && result.kept.is_none(), "{result:?}");
+        let now = project_custom_domains::Entity::find_by_id(domain.id)
+            .one(db)
+            .await
+            .expect("read")
+            .expect("address");
+        assert_eq!(now.private_node_id, Some(first.id));
+    }
+
+    /// A move from worker A to B that paused before changing anything: while
+    /// it waited, another setup started using A's entry. Resumed, the move
+    /// bound the address to B. That setup came before the move changed the
+    /// address, so it does not depend on the move: undo binds the address
+    /// back to A, judging by when the move changed it, never by when the run
+    /// was created.
+    #[tokio::test]
+    async fn undoing_a_resumed_move_puts_back_a_binding_a_setup_from_its_pause_uses() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let Some((test_db, service)) = reachability_service(
+            "undoing_a_resumed_move_puts_back_a_binding_a_setup_from_its_pause_uses",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let (project_id, environment_id) = seed_environment(db, "undo-resumed").await;
+        let first = seed_worker(db, "worker-1", "10.100.0.11").await;
+        let second = seed_worker(db, "worker-2", "10.100.0.12").await;
+        let domain = seed_custom_domain(db, project_id, environment_id, "myapp.example.com").await;
+        let address_id = format!("custom:{}", domain.id);
+        let on_first = seed_earlier_setup(
+            db,
+            project_id,
+            environment_id,
+            first.id,
+            &address_id,
+            "myapp.example.com",
+        )
+        .await;
+        let on = |node: i32| AddressAudience {
+            audience: Audience::Private,
+            private_via: Some("tailscale_serve".into()),
+            private_node_id: Some(node),
+            ..AddressAudience::default()
+        };
+        // The move to the second worker, resumed an hour ago.
+        let mut moved: project_custom_domains::ActiveModel = domain.clone().into();
+        moved.audience = Set(temps_entities::audience::PRIVATE.into());
+        moved.private_via = Set(Some("tailscale_serve".into()));
+        moved.private_node_id = Set(Some(second.id));
+        moved.update(db).await.expect("moved");
+        let mut on_second: tailnet_serve_entries::ActiveModel =
+            seed_serve_entry(db, &address_id, "myapp.example.com")
+                .await
+                .into();
+        on_second.node_id = Set(second.id);
+        on_second.report = Set(Some(tailnet_serve_entries::REPORT_CONFLICT.into()));
+        let on_second = on_second.update(db).await.expect("its worker");
+        let changed = Utc::now() - chrono::Duration::hours(1);
+        let at = |entry: JournalEntry| JournalEntry {
+            at: changed,
+            pending_since: Some(changed),
+            ..entry
+        };
+        let audience = RunResource::AddressAudience {
+            hostname: "myapp.example.com".into(),
+            before: on(first.id),
+            after: on(second.id),
+        };
+        let row = seed_run_started_now(
+            db,
+            project_id,
+            environment_id,
+            &[
+                at(done_entry(
+                    Intent::AddressAudience {
+                        hostname: "myapp.example.com".into(),
+                        before: on(first.id),
+                        after: on(second.id),
+                    },
+                    audience.clone(),
+                )),
+                at(serve_made_on(
+                    second.id,
+                    on_second.id,
+                    &address_id,
+                    "myapp.example.com",
+                )),
+            ],
+        )
+        .await;
+        // Created three hours ago, before it paused.
+        let mut created: reachability_runs::ActiveModel = row.into();
+        created.created_at = Set(Utc::now() - chrono::Duration::hours(3));
+        let row = created.update(db).await.expect("created earlier");
+        seed_serve_ref(db, on_second.id, row.id).await;
+        // Another setup started using the first worker's entry while the
+        // move waited: two hours ago.
+        let during = seed_run_in(
+            db,
+            project_id,
+            environment_id,
+            RunState::Succeeded,
+            &[],
+            None,
+        )
+        .await;
+        temps_entities::tailnet_serve_refs::ActiveModel {
+            entry_id: Set(on_first.id),
+            run_id: Set(during.id),
+            kind: Set("found".into()),
+            created_at: Set(Utc::now() - chrono::Duration::hours(2)),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("its reference");
 
         let attempt = service
             .undo(project_id, environment_id, row.id)
@@ -7640,27 +7801,70 @@ mod tests {
         domain_row("App.Example.TEST").insert(db).await.unwrap();
 
         for listener in [Listener::ControlPlane, Listener::Worker] {
-            let rows = certificate_rows_for(db, "app.example.test", listener)
-                .await
-                .unwrap();
             assert_eq!(
-                certificate_state_of("app.example.test", &rows, listener, chrono::Utc::now()),
-                CertificateState::Recorded,
-                "{listener:?}: {rows:?}"
+                certificate_state_in(db, "app.example.test", listener, chrono::Utc::now()).await,
+                Ok(CertificateState::Recorded),
+                "{listener:?}"
             );
         }
 
         domain_row("Twin.Example.TEST").insert(db).await.unwrap();
         domain_row("TWIN.Example.TEST").insert(db).await.unwrap();
-        let refused = certificate_rows_for(db, "twin.example.test", Listener::Worker)
-            .await
-            .unwrap_err();
+        let refused = certificate_state_in(
+            db,
+            "twin.example.test",
+            Listener::Worker,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap_err();
         assert!(refused.contains("differ only in case"), "{refused}");
         domain_row("twin.example.test").insert(db).await.unwrap();
-        let rows = certificate_rows_for(db, "twin.example.test", Listener::Worker)
+        let found = certificate_rows_for(db, "twin.example.test", Listener::Worker)
             .await
             .unwrap();
-        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(found.rows.len(), 1, "{found:?}");
+        assert!(found.ambiguous.is_none(), "{found:?}");
+    }
+
+    /// Legacy wildcards that differ only in case never block a host an
+    /// exact certificate already covers: the proxy serves that one and
+    /// never consults them. They still block one nothing else covers.
+    #[tokio::test]
+    async fn duplicate_legacy_wildcards_never_block_a_host_an_exact_certificate_covers() {
+        use sea_orm::{ActiveModelTrait, Set};
+
+        let Some((test_db, _)) = domains_test_service("duplicate legacy wildcards").await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        domain_row("*.Example.TEST").insert(db).await.unwrap();
+        domain_row("*.EXAMPLE.test").insert(db).await.unwrap();
+        let mut exact = domain_row("app.example.test");
+        exact.status = Set("active".to_string());
+        exact.certificate = Set(Some("CERT".to_string()));
+        exact.expiration_time = Set(Some(chrono::Utc::now() + chrono::Duration::days(30)));
+        exact.insert(db).await.unwrap();
+
+        assert_eq!(
+            certificate_state_in(
+                db,
+                "app.example.test",
+                Listener::ControlPlane,
+                chrono::Utc::now()
+            )
+            .await,
+            Ok(CertificateState::Covered)
+        );
+        let refused = certificate_state_in(
+            db,
+            "other.example.test",
+            Listener::ControlPlane,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.contains("differ only in case"), "{refused}");
     }
 
     /// #2407: the reachability setup does not order a certificate for an apex

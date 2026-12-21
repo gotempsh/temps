@@ -74,10 +74,17 @@ impl TailscaleOps for LiveOps {
         run_id: i32,
         node_id: i32,
         address_id: &str,
+        changed_at: temps_core::DBDateTime,
     ) -> Result<ServeRelease, String> {
-        serve_entries::release(self.deps.db.as_ref(), run_id, node_id, address_id)
-            .await
-            .map_err(text)
+        serve_entries::release(
+            self.deps.db.as_ref(),
+            run_id,
+            node_id,
+            address_id,
+            changed_at,
+        )
+        .await
+        .map_err(text)
     }
 
     async fn forget_serve_entry(&self, entry_id: i32) -> Result<(), String> {
@@ -169,8 +176,13 @@ impl TailscaleOps for LiveOps {
             .map_err(text)
     }
 
-    async fn nodes_serving(&self, run_id: i32, hostname: &str) -> Result<Vec<String>, String> {
-        serve_entries::nodes_serving(self.deps.db.as_ref(), run_id, hostname)
+    async fn nodes_serving(
+        &self,
+        run_id: i32,
+        hostname: &str,
+        changed_at: temps_core::DBDateTime,
+    ) -> Result<Vec<String>, String> {
+        serve_entries::nodes_serving(self.deps.db.as_ref(), run_id, hostname, changed_at)
             .await
             .map_err(text)
     }

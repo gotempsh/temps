@@ -136,6 +136,32 @@ pub fn pick_by_name<T>(
     }
 }
 
+/// Of `rows` (stored rows in a stable order, the query's by id), the one each
+/// name means by [`pick_by_name`], keyed by the canonical name: the row the
+/// proxy's certificate loader serves for that name, and so the only one a
+/// coverage check, the HTTPS-redirect cache or an edge node may count. A
+/// name several legacy rows share, none stored in lowercase, means none of
+/// them, as the loader serves none.
+pub fn served_rows<T>(
+    rows: impl IntoIterator<Item = T>,
+    name_of: impl Fn(&T) -> &str,
+) -> std::collections::HashMap<String, T> {
+    let mut by_name: std::collections::HashMap<String, Vec<T>> = std::collections::HashMap::new();
+    for row in rows {
+        by_name
+            .entry(normalize_name(name_of(&row)))
+            .or_default()
+            .push(row);
+    }
+    by_name
+        .into_iter()
+        .filter_map(|(name, rows)| match pick_by_name(&name, rows, &name_of) {
+            NameMatch::One(row) => Some((name, row)),
+            NameMatch::None | NameMatch::Ambiguous { .. } => None,
+        })
+        .collect()
+}
+
 /// The filter selecting every row any of `canonical_names` could resolve to
 /// under [`pick_by_name`]: `lower(domain) IN (...)`. Pass canonical names.
 pub fn stored_under_any_spelling<I>(canonical_names: I) -> sea_orm::sea_query::SimpleExpr
@@ -278,6 +304,25 @@ impl ActiveModelBehavior for ActiveModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each name is served by one row, chosen as the certificate loader
+    /// chooses: the canonical row, else the single legacy spelling, else
+    /// none when several legacy spellings share it.
+    #[test]
+    fn each_name_is_served_by_the_row_the_loader_picks() {
+        let rows = vec![
+            (1, "App.Example.com"),
+            (2, "app.example.com"),
+            (3, "Legacy.Example.COM"),
+            (4, "Twin.Example.com"),
+            (5, "TWIN.example.com"),
+        ];
+        let served = served_rows(rows, |row| row.1);
+        assert_eq!(served.get("app.example.com").map(|r| r.0), Some(2));
+        assert_eq!(served.get("legacy.example.com").map(|r| r.0), Some(3));
+        assert!(!served.contains_key("twin.example.com"), "{served:?}");
+        assert_eq!(served.len(), 2);
+    }
 
     #[test]
     fn a_name_is_normalized_to_its_stored_form() {

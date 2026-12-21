@@ -2227,9 +2227,11 @@ impl DomainService {
             return Ok(covered);
         }
 
-        // Names are compared in their canonical form: a row an earlier
-        // version stored with capitals (`App.Example.COM`) serves the
-        // lowercase host too (`domains::find_by_name`), so it covers it.
+        // Names are compared in their canonical form, each judged by the row
+        // the certificate loader serves for it (`domains::served_rows`): a
+        // row an earlier version stored with capitals (`App.Example.COM`)
+        // covers the lowercase host when it is that row, and never when a
+        // lowercase row without a certificate is.
         // Chunked so a large route table never builds an unbounded IN list.
         for chunk in hostnames.chunks(500) {
             let canonical: Vec<String> = chunk.iter().map(|h| normalize_domain_name(h)).collect();
@@ -2242,20 +2244,28 @@ impl DomainService {
             candidates.sort();
             candidates.dedup();
 
-            let served: std::collections::HashSet<String> = domains::Entity::find()
+            let rows = domains::Entity::find()
                 .select_only()
                 .column(domains::Column::Domain)
+                .expr_as(
+                    Expr::col(domains::Column::Certificate)
+                        .is_not_null()
+                        .and(Expr::col(domains::Column::PrivateKey).is_not_null()),
+                    "serves",
+                )
                 .filter(
                     Expr::expr(Func::lower(Expr::col(domains::Column::Domain))).is_in(candidates),
                 )
-                .filter(domains::Column::Certificate.is_not_null())
-                .filter(domains::Column::PrivateKey.is_not_null())
-                .into_tuple::<String>()
+                .order_by_asc(domains::Column::Id)
+                .into_tuple::<(String, bool)>()
                 .all(self.db.as_ref())
-                .await?
-                .into_iter()
-                .map(|name| normalize_domain_name(&name))
-                .collect();
+                .await?;
+            let served: std::collections::HashSet<String> =
+                domains::served_rows(rows, |(name, _)| name.as_str())
+                    .into_iter()
+                    .filter(|(_, (_, serves))| *serves)
+                    .map(|(name, _)| name)
+                    .collect();
 
             // Hosts only a base-name wildcard could cover, by that wildcard.
             let mut by_base_name: Vec<(&String, &String, String)> = Vec::new();
@@ -2281,23 +2291,32 @@ impl DomainService {
             // (or undated) one must not stop the apex getting its own order,
             // which is what happened before the base-name rule existed.
             let now = Utc::now();
-            let certificates: std::collections::HashMap<String, String> = domains::Entity::find()
+            let wildcard_rows = domains::Entity::find()
                 .select_only()
                 .column(domains::Column::Domain)
                 .column(domains::Column::Certificate)
+                .expr_as(
+                    Expr::col(domains::Column::PrivateKey).is_not_null(),
+                    "has_key",
+                )
                 .column(domains::Column::ExpirationTime)
                 .filter(
                     Expr::expr(Func::lower(Expr::col(domains::Column::Domain))).is_in(wildcards),
                 )
-                .filter(domains::Column::Certificate.is_not_null())
-                .filter(domains::Column::PrivateKey.is_not_null())
-                .into_tuple::<(String, String, Option<DateTime<Utc>>)>()
+                .order_by_asc(domains::Column::Id)
+                .into_tuple::<(String, Option<String>, bool, Option<DateTime<Utc>>)>()
                 .all(self.db.as_ref())
-                .await?
-                .into_iter()
-                .filter(|(_, _, expires)| expires.is_some_and(|at| at > now))
-                .map(|(domain, pem, _)| (normalize_domain_name(&domain), pem))
-                .collect();
+                .await?;
+            let certificates: std::collections::HashMap<String, String> =
+                domains::served_rows(wildcard_rows, |(name, _, _, _)| name.as_str())
+                    .into_iter()
+                    .filter_map(|(name, (_, pem, has_key, expires))| {
+                        (has_key && expires.is_some_and(|at| at > now))
+                            .then_some(pem)
+                            .flatten()
+                            .map(|pem| (name, pem))
+                    })
+                    .collect();
             for (requested, host, wildcard) in by_base_name {
                 let lists_host = certificates.get(&wildcard).is_some_and(|pem| {
                     temps_core::certificate_names::pem_leaf_lists_dns_name(pem, host)
@@ -2474,8 +2493,15 @@ impl DomainService {
     ) -> Result<DateTime<Utc>, DomainServiceError> {
         use sea_orm::QuerySelect;
         let txn = self.db.begin().await?;
-        let domain = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(hostname))
+        // The row `begin_on_demand_issuing` used, by the same rule: a legacy
+        // row stored with capitals is this host's record, so its failure,
+        // backoff and rate-limit deadline are saved on it. Locked by its id
+        // and read again under the lock, so concurrent failures all count.
+        let id = find_domain_row_by_name(&txn, hostname)
+            .await?
+            .ok_or_else(|| DomainServiceError::NotFound(hostname.to_string()))?
+            .id;
+        let domain = domains::Entity::find_by_id(id)
             .lock_exclusive()
             .one(&txn)
             .await?
@@ -4372,6 +4398,35 @@ mod tests {
         assert!(covered.contains("web.apps.example.com"), "{covered:?}");
     }
 
+    /// A host counts as covered only by the row the certificate loader
+    /// serves for it: a pending lowercase row without a certificate is that
+    /// row, so a legacy capitalized row's certificate beside it does not
+    /// cover the host, and on-demand issuance is not skipped.
+    #[tokio::test]
+    async fn test_find_covered_hostnames_judges_the_row_tls_serves() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::ImmediateCert).await
+        else {
+            return;
+        };
+        insert_served_cert(db.as_ref(), "App.Example.com", true).await;
+        domains::ActiveModel {
+            domain: Set("app.example.com".to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("pending lowercase row");
+
+        let covered = service
+            .find_covered_hostnames(&["app.example.com".to_string()])
+            .await
+            .expect("coverage query should succeed");
+        assert!(covered.is_empty(), "{covered:?}");
+    }
+
     async fn rows_named(db: &DatabaseConnection, name: &str) -> Vec<domains::Model> {
         domains::Entity::find()
             .filter(Expr::expr(Func::lower(Expr::col(domains::Column::Domain))).eq(name))
@@ -4413,6 +4468,53 @@ mod tests {
             "got {err:?}"
         );
         assert_eq!(rows_named(db.as_ref(), "legacy.example.com").await.len(), 1);
+    }
+
+    /// An on-demand failure for a host whose record is a legacy row stored
+    /// with capitals is saved on that row: its backoff, failure count and
+    /// rate-limit deadline persist, so retries keep their growing delay.
+    #[tokio::test]
+    async fn test_on_demand_failure_on_a_legacy_mixed_case_row_keeps_its_backoff() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::Fail(
+            "challenge failed: incorrect key authorization".to_string(),
+        ))
+        .await
+        else {
+            return;
+        };
+        domains::ActiveModel {
+            domain: Set("Legacy.Example.COM".to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("legacy row");
+        let reused = service
+            .begin_on_demand_issuing("legacy.example.com")
+            .await
+            .expect("the legacy row is reused");
+        assert_eq!(reused.domain, "Legacy.Example.COM");
+
+        let deadline = Utc::now() + Duration::hours(3);
+        let until = service
+            .mark_on_demand_failed(
+                "legacy.example.com",
+                "too many certificates already issued",
+                "rate_limited",
+                Some(deadline),
+            )
+            .await
+            .expect("the failure is saved on the legacy row");
+        let rows = rows_named(db.as_ref(), "legacy.example.com").await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].id, reused.id);
+        assert_eq!(rows[0].status, "on_demand_failed");
+        assert_eq!(rows[0].on_demand_failure_streak, 1);
+        assert_eq!(rows[0].on_demand_backoff_until, Some(until));
+        assert_eq!(until, deadline.trunc_subsecs(6));
     }
 
     /// Seed a served row whose certificate lists `names`, valid for 60 days.

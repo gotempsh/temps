@@ -50,12 +50,15 @@ pub trait TailscaleOps: Send + Sync {
         address_id: &str,
     ) -> Result<Option<ServeEntryStatus>, String>;
     /// Drops this run's reference under the entry's lock; the last one
-    /// decides what happens to the entry by the agent's last report.
+    /// decides what happens to the entry by the agent's last report. A
+    /// reference made after `changed_at`, when the run put the entry to use,
+    /// is a later setup's.
     async fn release_serve_entry(
         &self,
         run_id: i32,
         node_id: i32,
         address_id: &str,
+        changed_at: temps_core::DBDateTime,
     ) -> Result<ServeRelease, String>;
     /// Deletes a `removing` entry the user decided to leave on the worker
     /// as it is, so nothing more is asked of the agent.
@@ -81,8 +84,14 @@ pub trait TailscaleOps: Send + Sync {
     /// Whether worker `node_id` has an active Serve entry for `hostname`.
     async fn node_serves(&self, node_id: i32, hostname: &str) -> Result<bool, String>;
     /// The workers with an active Serve entry for `hostname`, on any node,
-    /// that a later setup than run `run_id` references.
-    async fn nodes_serving(&self, run_id: i32, hostname: &str) -> Result<Vec<String>, String>;
+    /// that a later setup references: one made after `changed_at`, when run
+    /// `run_id` changed the address.
+    async fn nodes_serving(
+        &self,
+        run_id: i32,
+        hostname: &str,
+        changed_at: temps_core::DBDateTime,
+    ) -> Result<Vec<String>, String>;
     /// The Service run `creator_run_id` of this install journaled as
     /// `created`, with when: `None` when no journal records creating it.
     async fn service_creation(
@@ -666,9 +675,15 @@ impl<'a> TailscaleRun<'a> {
                  on once its agent reports it."
             )));
         }
+        // When this run put the entry to use: the entry's applied time, or
+        // when its write began if that is earlier (a write resolved after a
+        // lookup), so a doubt counts another setup's reference as later.
+        let changed_at = entry
+            .pending_since
+            .map_or(entry.at, |since| since.min(entry.at));
         match self
             .ops
-            .release_serve_entry(run_id, *node_id, address_id)
+            .release_serve_entry(run_id, *node_id, address_id, changed_at)
             .await
         {
             Ok(ServeRelease::Gone) => {
@@ -1137,8 +1152,13 @@ impl ProviderRun for TailscaleRun<'_> {
 
     /// ADR 065 D4: an address a Serve entry still serves for a later setup,
     /// on any worker, stays: that setup answers through it.
-    async fn serves_address(&self, run_id: i32, hostname: &str) -> Result<Option<String>, String> {
-        let nodes = self.ops.nodes_serving(run_id, hostname).await?;
+    async fn serves_address(
+        &self,
+        run_id: i32,
+        hostname: &str,
+        changed_at: temps_core::DBDateTime,
+    ) -> Result<Option<String>, String> {
+        let nodes = self.ops.nodes_serving(run_id, hostname, changed_at).await?;
         Ok(nodes
             .first()
             .map(|node| format!("{node} still serves it for another setup")))
