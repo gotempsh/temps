@@ -235,8 +235,13 @@ impl CloudBackfillProgressService {
         .await
     }
 
-    /// Close a bulk job's record for `project_id` as stopped, with `reason`,
-    /// if it is still running and still belongs to `bulk_job_id`.
+    /// Close a bulk job's record for `project_id` as stopped, with `reason`
+    /// and the spans Cloud acknowledged before the stop, if it is still
+    /// running and still belongs to `bulk_job_id`.
+    ///
+    /// The counts are written in the same conditional statement: the record
+    /// is only updated after each completed chunk, so a stop partway through
+    /// a chunk would otherwise show fewer spans sent than Cloud acknowledged.
     ///
     /// For a job that stops a project partway (cancelled, or aborted because
     /// the link changed): left `running`, the record read as a stalled run
@@ -247,12 +252,22 @@ impl CloudBackfillProgressService {
         &self,
         project_id: i32,
         bulk_job_id: uuid::Uuid,
+        spans_processed: u64,
+        spans_total: u64,
         reason: impl AsRef<str>,
     ) -> Result<bool, CloudBackfillProgressError> {
         let result = cloud_telemetry_backfills::Entity::update_many()
             .col_expr(
                 cloud_telemetry_backfills::Column::Status,
                 Expr::value(CloudTelemetryBackfillStatus::Failed),
+            )
+            .col_expr(
+                cloud_telemetry_backfills::Column::SpansProcessed,
+                Expr::value(clamp_to_i64(spans_processed)),
+            )
+            .col_expr(
+                cloud_telemetry_backfills::Column::SpansTotal,
+                Expr::value(clamp_to_i64(spans_total.max(spans_processed))),
             )
             .col_expr(
                 cloud_telemetry_backfills::Column::LastError,
@@ -510,7 +525,7 @@ mod tests {
         let service = CloudBackfillProgressService::new(db.clone());
 
         let closed = service
-            .stop_for_bulk_job(7, job, "stopped: cancelled")
+            .stop_for_bulk_job(7, job, 500, 501, "stopped: cancelled")
             .await
             .expect("the update runs");
 
@@ -535,6 +550,15 @@ mod tests {
         let values = format!("{:?}", statement.values);
         assert!(values.contains(&job.to_string()), "{values}");
         assert!(values.contains("running"), "{values}");
+        let assignments = &statement.sql[..statement.sql.find("WHERE").expect("a WHERE clause")];
+        assert!(
+            assignments.contains("\"spans_processed\" = $")
+                && assignments.contains("\"spans_total\" = $"),
+            "the acknowledged counts are written with the stop: {}",
+            statement.sql
+        );
+        assert!(values.contains("BigInt(Some(500))"), "{values}");
+        assert!(values.contains("BigInt(Some(501))"), "{values}");
     }
 
     #[test]

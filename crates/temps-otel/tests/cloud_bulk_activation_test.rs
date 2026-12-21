@@ -103,6 +103,13 @@ struct Stub {
     /// Artificial per-submission latency, so a test can reliably interrupt a
     /// job in the middle rather than racing a run that finishes in microseconds.
     delay: Duration,
+    /// Submissions received so far.
+    submissions: Arc<std::sync::atomic::AtomicUsize>,
+    /// When set, the second submission switches telemetry export off on this
+    /// link before it is answered, as an operator doing so in the Console
+    /// while the batch is in flight: the first batch is acknowledged, the
+    /// second never is.
+    switch_off_at_second_submission: Arc<Mutex<Option<Arc<CloudLink>>>>,
 }
 
 impl Stub {
@@ -110,6 +117,8 @@ impl Stub {
         Self {
             received: Arc::new(Mutex::new(Vec::new())),
             delay,
+            submissions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            switch_off_at_second_submission: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -174,6 +183,25 @@ async fn serve_stub(stub: Stub) -> Option<String> {
                  Json(batch): Json<temps_cloud_protocol::TelemetryBatch>| async move {
                     if !stub.delay.is_zero() {
                         tokio::time::sleep(stub.delay).await;
+                    }
+                    let submission = stub
+                        .submissions
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                        + 1;
+                    let switch_off = (submission == 2)
+                        .then(|| {
+                            stub.switch_off_at_second_submission
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .take()
+                        })
+                        .flatten();
+                    if let Some(link) = switch_off {
+                        link.set_feature_switches(CloudFeatureSwitches::default())
+                            .expect("telemetry export must switch off");
+                        // Long enough for the link to give up on this
+                        // submission, which export no longer covers.
+                        tokio::time::sleep(Duration::from_millis(500)).await;
                     }
                     let spans = batch.spans.len();
                     {
@@ -976,6 +1004,83 @@ async fn cancellation_is_honoured_at_a_chunk_boundary_with_the_cursor_intact() {
             .await
             .as_deref(),
         Some("failed")
+    );
+}
+
+/// A project stopped partway through a chunk records the spans Cloud
+/// acknowledged, not the count from the last completed chunk: the progress
+/// record is only written after each chunk, so a stop inside the first one
+/// showed nothing sent although 500 spans had been acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_stopped_inside_a_chunk_records_the_spans_cloud_acknowledged() {
+    let Some(harness) = Harness::start(Duration::ZERO).await else {
+        return;
+    };
+    let project = harness
+        .project("bulk-stopped-mid-chunk", CloudTelemetryFidelity::Queryable)
+        .await;
+    // One chunk, two submissions: 500 acknowledged, then 1 that export no
+    // longer covers.
+    harness
+        .insert_spans(project, "mid-chunk", day(0), 501)
+        .await;
+    *harness
+        .stub
+        .switch_off_at_second_submission
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&harness.link));
+
+    let jobs = harness.jobs();
+    let job_id = jobs
+        .enqueue_job(EnqueueBulkJobRequest {
+            trigger: BulkJobTrigger::Operator,
+            approved_credential_issued_at: harness.link.credential_issued_at(),
+            plan_token_digest: None,
+            requested_by_user_id: None,
+            plan_hash: None,
+            projects: vec![plan(project, day(0), day(1), 501)],
+        })
+        .await
+        .expect("the job must be queued")
+        .job
+        .id;
+
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let worker = harness.worker(jobs.clone(), Arc::clone(&harness.link));
+    let cycle = tokio::time::timeout(TEST_TIMEOUT, worker.run_once(&rx))
+        .await
+        .expect("the worker must return");
+
+    assert!(
+        matches!(cycle, BulkActivationCycle::Aborted { .. }),
+        "switching export off stops the job: {cycle:?}"
+    );
+    let detail = jobs.job_detail(job_id).await.expect("job must be readable");
+    assert_eq!(
+        detail.projects[0].spans_shipped, 500,
+        "the job's own record"
+    );
+    assert_eq!(
+        harness
+            .scalar::<String>(
+                "SELECT status AS v FROM cloud_telemetry_backfills \
+                 WHERE project_id = $1 AND bulk_job_id = $2",
+                vec![project.into(), job_id.into()],
+            )
+            .await
+            .as_deref(),
+        Some("failed")
+    );
+    assert_eq!(
+        harness
+            .scalar::<i64>(
+                "SELECT spans_processed AS v FROM cloud_telemetry_backfills \
+                 WHERE project_id = $1 AND bulk_job_id = $2",
+                vec![project.into(), job_id.into()],
+            )
+            .await,
+        Some(500),
+        "the Console's progress record shows what Cloud acknowledged"
     );
 }
 

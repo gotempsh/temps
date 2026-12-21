@@ -721,9 +721,14 @@ impl CloudBulkActivationWorker {
         project: &BulkJobProject,
         shutdown: &tokio::sync::watch::Receiver<bool>,
     ) -> ProjectOutcome {
+        // The spans Cloud has acknowledged for this project, kept current by
+        // the window as batches are acknowledged, so a stop records them
+        // although the chunk it stopped in never completed.
+        let mut acknowledged = project.spans_shipped.max(0) as u64;
         let outcome = self
-            .backfill_project_window(job_id, approved, project, shutdown)
+            .backfill_project_window(job_id, approved, project, shutdown, &mut acknowledged)
             .await;
+        let estimated_spans = project.estimated_spans.max(0) as u64;
         let reason = match &outcome {
             ProjectOutcome::Abort(reason) => format!("stopped: {}", reason.detail()),
             ProjectOutcome::Cancelled => {
@@ -735,7 +740,13 @@ impl CloudBulkActivationWorker {
         };
         if let Err(error) = self
             .progress
-            .stop_for_bulk_job(project.project_id, job_id, reason)
+            .stop_for_bulk_job(
+                project.project_id,
+                job_id,
+                acknowledged,
+                estimated_spans.max(acknowledged),
+                reason,
+            )
             .await
         {
             tracing::warn!(
@@ -748,12 +759,15 @@ impl CloudBulkActivationWorker {
     }
 
     /// [`Self::backfill_project`] without closing the progress record.
+    /// `acknowledged` follows the spans Cloud has acknowledged for the
+    /// project, including batches of a chunk that stopped partway.
     async fn backfill_project_window(
         &self,
         job_id: Uuid,
         approved: &BulkJob,
         project: &BulkJobProject,
         shutdown: &tokio::sync::watch::Receiver<bool>,
+        acknowledged: &mut u64,
     ) -> ProjectOutcome {
         let project_id = project.project_id;
         let estimated_spans = project.estimated_spans.max(0) as u64;
@@ -860,6 +874,7 @@ impl CloudBulkActivationWorker {
                     if partial.batches > 0 {
                         cursor = partial.final_cursor.clone();
                         spans_shipped = spans_shipped.saturating_add(partial.spans_shipped);
+                        *acknowledged = spans_shipped;
                         bytes_shipped =
                             bytes_shipped.saturating_add(partial.estimated_metered_bytes);
                         if let Err(persist_error) = self
@@ -899,6 +914,7 @@ impl CloudBulkActivationWorker {
 
             cursor = report.final_cursor.clone();
             spans_shipped = spans_shipped.saturating_add(report.spans_shipped);
+            *acknowledged = spans_shipped;
             bytes_shipped = bytes_shipped.saturating_add(report.estimated_metered_bytes);
 
             // The cursor write is what makes a kill survivable. It happens
