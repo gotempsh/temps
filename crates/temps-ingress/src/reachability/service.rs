@@ -2819,6 +2819,19 @@ impl ReachabilityService {
     ) -> Result<RunView, ReachabilityError> {
         let scope = self.scope(project_id, environment_id).await?;
         let row = self.find_run(project_id, environment_id, run_id).await?;
+        self.resume_from(&scope, row, request).await
+    }
+
+    /// Resume the run as `row` read it. It is reopened only while it is
+    /// still that version: an undo or decision that finished between this
+    /// read and the claim is never undone by starting the run again.
+    pub(super) async fn resume_from(
+        &self,
+        scope: &Scope,
+        row: reachability_runs::Model,
+        request: ResumeRequest,
+    ) -> Result<RunView, ReachabilityError> {
+        let (run_id, project_id, environment_id) = (row.id, scope.project.id, scope.environment.id);
         let state = RunState::parse(&row.state);
         // ADR 065 D4: a Serve slot held by something else, or Funnel on the
         // name, stops the run in conflict with nothing for Temps to
@@ -2914,12 +2927,23 @@ impl ReachabilityService {
             input.tailscale_credential = Some(credential);
         }
         let claim = self.claim(environment_id, &scope.environment.name).await?;
+        let (read_state, read_at) = (row.state.clone(), row.updated_at);
         let mut active: reachability_runs::ActiveModel = row.into();
         active.state = Set(RunState::Running.as_str().to_string());
         active.error = Set(None);
         active.updated_at = Set(Utc::now());
         active.finished_at = Set(None);
-        let row = active.update(self.deps.db.as_ref()).await?;
+        // Written under the claim, only over the version read above.
+        let row = save_if_unchanged(self.deps.db.as_ref(), run_id, &read_state, read_at, active)
+            .await
+            .map_err(|error| match error {
+                ReachabilityError::Conflict(_) => ReachabilityError::Conflict(format!(
+                    "Run {run_id} changed after this resume read it (an undo or a decision \
+                     finished first), so it was not started again. Reload the run to see where \
+                     it stands."
+                )),
+                other => other,
+            })?;
         info!(
             run_id,
             project_id, environment_id, "resuming a reachability run"
@@ -6184,6 +6208,200 @@ mod tests {
             .await
             .expect("run");
         assert_eq!(now, changed);
+    }
+
+    /// A resume planned from a read taken before an undo finished never
+    /// reopens the undone run: under its claim the switch to running is
+    /// made only over that read, so it is refused, and the undo's results
+    /// and the removed address stay as the undo left them.
+    #[tokio::test]
+    async fn a_resume_planned_before_an_undo_finished_never_reopens_it() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let Some((test_db, service)) =
+            reachability_service("a_resume_planned_before_an_undo_finished_never_reopens_it").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let (project_id, environment_id) = seed_environment(db, "resume-stale").await;
+        let made = seed_custom_domain(db, project_id, environment_id, "myapp.example.com").await;
+        let row = seed_run_in(
+            db,
+            project_id,
+            environment_id,
+            RunState::Waiting,
+            &[attached(made.id, "myapp.example.com")],
+            None,
+        )
+        .await;
+        let mut resumable: reachability_runs::ActiveModel = row.into();
+        resumable.context = Set(serde_json::json!({
+            "run_id": 0, // resume sets the run's own
+            "project_id": project_id,
+            "environment_id": environment_id,
+            "environment_name": "production",
+            "option": "direct_manual_dns",
+            "address": "myapp.example.com",
+            "steps": [],
+            "tunnel": null,
+            "new_tunnel": null,
+            "direct": null,
+            "acme_email": null,
+        }));
+        let row = resumable.update(db).await.expect("context");
+        let stale = service
+            .find_run(project_id, environment_id, row.id)
+            .await
+            .expect("run");
+
+        // An undo finishes between that read and the resume's claim.
+        let removed = RunResource::CustomDomain {
+            id: made.id,
+            domain: "myapp.example.com".into(),
+        };
+        project_custom_domains::Entity::delete_by_id(made.id)
+            .exec(db)
+            .await
+            .expect("removed");
+        let mut undone: reachability_runs::ActiveModel = row.into();
+        undone.state = Set(RunState::Undone.as_str().to_string());
+        undone.journal = Set(serde_json::to_value(vec![JournalEntry {
+            state: JournalState::Absent,
+            ..attached(made.id, "myapp.example.com")
+        }])
+        .expect("journal"));
+        undone.undo = Set(Some(
+            serde_json::to_value(vec![UndoResult::done(removed, "Removed myapp.example.com")])
+                .expect("undo"),
+        ));
+        undone.live_url = Set(None);
+        undone.updated_at = Set(Utc::now());
+        let undone = undone.update(db).await.expect("undone");
+
+        let scope = service
+            .scope(project_id, environment_id)
+            .await
+            .expect("scope");
+        let refused = service
+            .resume_from(&scope, stale, ResumeRequest::default())
+            .await;
+        assert!(
+            matches!(refused, Err(ReachabilityError::Conflict(_))),
+            "{refused:?}"
+        );
+        let now = service
+            .find_run(project_id, environment_id, undone.id)
+            .await
+            .expect("run");
+        assert_eq!(now, undone);
+        assert!(!custom_domain_exists(db, made.id).await);
+        let attached_again = project_custom_domains::Entity::find()
+            .filter(project_custom_domains::Column::Domain.eq("myapp.example.com"))
+            .count(db)
+            .await
+            .expect("count");
+        assert_eq!(attached_again, 0);
+    }
+
+    /// ADR 065 D4: after the app moved, a second setup serves the same
+    /// address through the same Service from another worker. Undoing the
+    /// first, whose own worker's entry is gone, keeps the Service, and the
+    /// address with who it is for: the other worker still answers for it.
+    #[tokio::test]
+    async fn undo_keeps_an_address_another_worker_still_serves() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let Some((test_db, service)) =
+            reachability_service("undo_keeps_an_address_another_worker_still_serves").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let (project_id, environment_id) = seed_environment(db, "undo-moved").await;
+        let domain = seed_custom_domain(db, project_id, environment_id, "myapp.example.com").await;
+        let mut private: project_custom_domains::ActiveModel = domain.into();
+        private.audience = Set(temps_entities::audience::PRIVATE.into());
+        private.private_via = Set(Some("tailscale_service".into()));
+        private.private_service = Set(Some("svc:myapp".into()));
+        let domain = private.update(db).await.expect("private");
+        let address_id = format!("custom:{}", domain.id);
+        // The second worker's entry, for the same address and Service.
+        let now = Utc::now();
+        tailnet_serve_entries::ActiveModel {
+            node_id: Set(8_888),
+            node_name: Set("worker-2".into()),
+            address_id: Set(address_id.clone()),
+            hostname: Set("myapp.example.com".into()),
+            private_via: Set("tailscale_service".into()),
+            service_name: Set(Some("svc:myapp".into())),
+            tailnet: Set(Some("example.ts.net".into())),
+            state: Set(tailnet_serve_entries::STATE_ACTIVE.into()),
+            report: Set(Some(tailnet_serve_entries::REPORT_APPLIED.into())),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("second worker's entry");
+        let (_, mut audience) = audience_in_conflict();
+        audience.state = JournalState::Done;
+        audience.conflict = None;
+        let tailscale_service = done_entry(
+            Intent::TailscaleService {
+                tailnet: "example.ts.net".into(),
+                name: "svc:myapp".into(),
+                marker: "temps:install:1".into(),
+            },
+            RunResource::TailscaleService {
+                tailnet: "example.ts.net".into(),
+                name: "svc:myapp".into(),
+                created: true,
+                creator_run_id: 1,
+                definition: ServiceDefinition::default(),
+            },
+        );
+        // The first worker's entry was taken off and is gone.
+        let first_worker = JournalEntry {
+            state: JournalState::Absent,
+            ..serve_made(999_999, &address_id, "myapp.example.com")
+        };
+        let row = seed_run_in(
+            db,
+            project_id,
+            environment_id,
+            RunState::Succeeded,
+            &[
+                attached(domain.id, "myapp.example.com"),
+                audience,
+                tailscale_service,
+                first_worker,
+            ],
+            None,
+        )
+        .await;
+
+        let attempt = service
+            .undo(project_id, environment_id, row.id)
+            .await
+            .expect("undo");
+        let kept = project_custom_domains::Entity::find_by_id(domain.id)
+            .one(db)
+            .await
+            .expect("read")
+            .expect("the address the second worker serves was deleted");
+        assert_eq!(kept.audience, temps_entities::audience::PRIVATE);
+        assert_eq!(kept.private_service.as_deref(), Some("svc:myapp"));
+        for result in &attempt.results {
+            assert!(result.ok && result.kept.is_some(), "{result:?}");
+        }
+        assert!(
+            attempt
+                .results
+                .iter()
+                .any(|r| matches!(r.resource, RunResource::CustomDomain { .. })),
+            "{:?}",
+            attempt.results
+        );
     }
 
     /// Of two answers to the same conflict made from the same read, only the

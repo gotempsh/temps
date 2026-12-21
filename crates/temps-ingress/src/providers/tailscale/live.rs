@@ -163,6 +163,12 @@ impl TailscaleOps for LiveOps {
             .map_err(text)
     }
 
+    async fn nodes_serving(&self, hostname: &str) -> Result<Vec<String>, String> {
+        serve_entries::nodes_serving(self.deps.db.as_ref(), hostname)
+            .await
+            .map_err(text)
+    }
+
     async fn service_creation(
         &self,
         name: &str,

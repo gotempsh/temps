@@ -23,7 +23,7 @@
 //! | `conflict` (the agent wrote nothing) | deleted, the agent told nothing |
 //! | `error`, or none | `removing` without an etag; deleted on `removed` or `absent` |
 
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, Func};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, Set, Statement, TransactionTrait,
@@ -272,6 +272,30 @@ pub async fn status(
         .and_then(|r| r.tailscale)
         .and_then(|v| serde_json::from_value(v).ok());
     Ok(Some(status_of(&row, node.is_some(), report.as_ref())))
+}
+
+/// The workers with an active entry serving `hostname` (in any letter
+/// case), on any node: what still answers for the address. An entry being
+/// removed is on its way out and does not count.
+pub async fn nodes_serving<C: ConnectionTrait>(
+    conn: &C,
+    hostname: &str,
+) -> Result<Vec<String>, DbErr> {
+    let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
+    Ok(tailnet_serve_entries::Entity::find()
+        .filter(
+            Expr::expr(Func::lower(Expr::col(
+                tailnet_serve_entries::Column::Hostname,
+            )))
+            .eq(hostname),
+        )
+        .filter(tailnet_serve_entries::Column::State.eq(tailnet_serve_entries::STATE_ACTIVE))
+        .order_by_asc(tailnet_serve_entries::Column::Id)
+        .all(conn)
+        .await?
+        .into_iter()
+        .map(|row| row.node_name)
+        .collect())
 }
 
 /// Every entry naming the Service `service`, on any node, with what

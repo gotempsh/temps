@@ -78,6 +78,8 @@ pub trait TailscaleOps: Send + Sync {
     async fn service_hosts(&self, name: &str) -> Result<Vec<ServiceHost>, String>;
     /// Every Serve entry naming `name`, on any node.
     async fn service_entries(&self, name: &str) -> Result<Vec<ServiceEntryHost>, String>;
+    /// The workers with an active Serve entry for `hostname`, on any node.
+    async fn nodes_serving(&self, hostname: &str) -> Result<Vec<String>, String>;
     /// The Service run `creator_run_id` of this install journaled as
     /// `created`, with when: `None` when no journal records creating it.
     async fn service_creation(
@@ -1111,6 +1113,15 @@ impl ProviderRun for TailscaleRun<'_> {
     /// Never reached: [`Self::undo`] settles every Tailscale resource.
     async fn remove(&self, _resource: &RunResource) -> Result<(), String> {
         Ok(())
+    }
+
+    /// ADR 065 D4: an address a Serve entry still serves, on any worker,
+    /// stays: another setup answers through it.
+    async fn serves_address(&self, hostname: &str) -> Result<Option<String>, String> {
+        let nodes = self.ops.nodes_serving(hostname).await?;
+        Ok(nodes
+            .first()
+            .map(|node| format!("{node} still serves it for another setup")))
     }
 
     /// A Serve entry being taken off its worker is gone once the agent

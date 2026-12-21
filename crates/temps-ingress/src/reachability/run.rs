@@ -475,6 +475,12 @@ pub trait ProviderRun: Send + Sync {
     fn waiting_for(&self, _intent: &Intent) -> Option<String> {
         None
     }
+    /// Whether something of this provider's still serves `hostname`, and
+    /// why: undo then keeps the address and the choices on it, however this
+    /// run's own resources were settled (now or by an earlier attempt).
+    async fn serves_address(&self, _hostname: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
     /// Undo `resource` wholly, when that is more than a check and a
     /// removal; [`ProviderUndo::Engine`] leaves it to [`Self::check_undo`]
     /// and [`Self::remove`].
@@ -2963,6 +2969,8 @@ pub async fn undo(
     // Addresses something else still serves through what undo kept.
     let mut kept_addresses: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
+    // Addresses already asked about whether something else serves them.
+    let mut asked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut with_address: std::collections::BTreeMap<String, Vec<(usize, RunResource, String)>> =
         std::collections::BTreeMap::new();
     for index in (0..journal.len()).rev() {
@@ -3070,6 +3078,38 @@ pub async fn undo(
                 UndoCheck::Changed(now_is) => return stop(results, pause(entry, now_is, now)),
                 UndoCheck::Unreadable(why) => {
                     return stop_at(results, &resource, Stop::Failed(why))
+                }
+            }
+        }
+        // An address something else still serves stays, with who it is for
+        // and how it answers, whatever this pass or an earlier attempt of
+        // it settled: asked once per address, under the undo's claim.
+        if let RunResource::CustomDomain {
+            domain: hostname, ..
+        }
+        | RunResource::AddressAudience { hostname, .. }
+        | RunResource::HttpPolicy { hostname, .. } = &resource
+        {
+            if !kept_addresses.contains_key(hostname) && asked.insert(hostname.clone()) {
+                for provider in ops.providers() {
+                    match provider.serves_address(hostname).await {
+                        Ok(None) => {}
+                        Ok(Some(why)) => {
+                            kept_addresses.insert(hostname.clone(), why);
+                            break;
+                        }
+                        Err(error) => {
+                            return stop_at(
+                                results,
+                                &resource,
+                                Stop::Failed(format!(
+                                    "Temps could not tell whether something else still serves \
+                                     {hostname}, so it left it and everything this run did \
+                                     before it: {error} Undo again to retry."
+                                )),
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -3725,6 +3765,8 @@ mod tests {
         service_hosts: Mutex<Vec<ServiceHost>>,
         /// The Serve entries naming it.
         service_entries: Mutex<Vec<ServiceEntryHost>>,
+        /// The workers whose active Serve entry serves the address.
+        serving: Mutex<Vec<String>>,
         /// What `service_creation` answers.
         creation: Option<(ServiceDefinition, temps_core::DBDateTime)>,
         /// What a confirmed delete finds; `None` deletes.
@@ -4199,7 +4241,14 @@ mod tests {
         }
         async fn service_entries(&self, name: &str) -> Result<Vec<ServiceEntryHost>, String> {
             self.log(format!("service_entries {name}"));
+            if self.fail.contains(&"service_entries") {
+                return Err("database is down".into());
+            }
             Ok(self.service_entries.lock().expect("lock").clone())
+        }
+        async fn nodes_serving(&self, hostname: &str) -> Result<Vec<String>, String> {
+            self.log(format!("nodes_serving {hostname}"));
+            Ok(self.serving.lock().expect("lock").clone())
         }
         async fn service_creation(
             &self,
@@ -8659,5 +8708,56 @@ mod tests {
             .find(|r| matches!(r.resource, RunResource::AddressAudience { .. }))
             .expect("the audience's result");
         assert_eq!(audience.kept.as_deref(), Some(why), "{audience:?}");
+    }
+
+    /// ADR 065 D4: an undo that kept a shared Serve entry, then stopped on
+    /// a failed Service lookup with that journal saved, is retried from it:
+    /// the address the other setup still serves stays, with who it is for.
+    #[tokio::test]
+    async fn a_retried_service_undo_keeps_the_address_a_shared_entry_serves() {
+        let record = execute(
+            &service_input(),
+            &approved_service(),
+            &Saved::default(),
+            timing(),
+        )
+        .await;
+        assert_eq!(record.state, RunState::Succeeded, "{:?}", record.error);
+        let mut journal = record.journal.clone();
+        let why = "homelab still serves it for another setup (set up on 3 October)";
+        let first = Fake {
+            serve_release: Some(ServeRelease::Kept(why.into())),
+            fail: vec!["service_entries"],
+            ..Default::default()
+        };
+        let outcome = undo(&mut journal, &first, 0, &Journaled::default()).await;
+        assert!(outcome.stopped.is_some(), "{:?}", outcome.results);
+        assert!(
+            !first.calls().iter().any(|c| c.starts_with("detach_domain")),
+            "{:?}",
+            first.calls()
+        );
+
+        // That journal was saved; the retry starts from it, the entry
+        // still shared.
+        let retry = Fake {
+            service_entries: Mutex::new(vec![homelab_entry()]),
+            serving: Mutex::new(vec!["homelab".into()]),
+            ..Default::default()
+        };
+        let outcome = undo(&mut journal, &retry, 0, &Journaled::default()).await;
+        let calls = retry.calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with("detach_domain") || c.starts_with("set_address_audience")),
+            "{calls:?}"
+        );
+        let address = outcome
+            .results
+            .iter()
+            .find(|r| matches!(r.resource, RunResource::CustomDomain { .. }))
+            .expect("the address's result");
+        assert!(address.kept.is_some(), "{address:?}");
     }
 }
