@@ -46364,6 +46364,12 @@ export type UpdateContainerSecurityRequest = {
 export type UpdateCronMonitor = {
     config?: MonitorConfigPatch | null;
     enabled?: boolean | null;
+    /**
+     * Refuse the change with a 409 if the monitor already has a
+     * configuration. Set it when `config` was written for a monitor read as
+     * unconfigured, so it cannot replace what a check-in has configured since.
+     */
+    expect_unconfigured?: boolean;
 };
 
 /**
@@ -92707,7 +92713,7 @@ export type UpdateCronMonitorErrors = {
      */
     404: unknown;
     /**
-     * Already exists
+     * Configured since it was read, with `expect_unconfigured`
      */
     409: unknown;
     /**

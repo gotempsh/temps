@@ -28,7 +28,9 @@ impl From<CronMonitorError> for Problem {
             CronMonitorError::NotFound { .. } | CronMonitorError::ScopeNotFound { .. } => {
                 StatusCode::NOT_FOUND
             }
-            CronMonitorError::Conflict { .. } => StatusCode::CONFLICT,
+            CronMonitorError::Conflict { .. } | CronMonitorError::AlreadyConfigured { .. } => {
+                StatusCode::CONFLICT
+            }
             CronMonitorError::Limit => StatusCode::TOO_MANY_REQUESTS,
             CronMonitorError::Database(_)
             | CronMonitorError::StoredConfiguration { .. }
@@ -45,6 +47,7 @@ impl From<CronMonitorError> for Problem {
             | CronMonitorError::Limit
             | CronMonitorError::NotFound { .. }
             | CronMonitorError::Conflict { .. }
+            | CronMonitorError::AlreadyConfigured { .. }
             | CronMonitorError::ScopeNotFound { .. }
             | CronMonitorError::StoredConfiguration { .. } => error.to_string(),
         };
@@ -178,7 +181,7 @@ pub async fn get_one(
 /// the omitted ones are kept. Requires `environments:write` (see `listCronMonitors`).
 #[utoipa::path(patch,path="/projects/{project_id}/cron-monitors/{monitor_id}",tag="Cron Monitors",operation_id="updateCronMonitor",params(("project_id"=i32,Path,description="Project ID"),("monitor_id"=i32,Path,description="Monitor ID")),
 request_body=UpdateCronMonitor,
-responses((status=200,description="Success",body=CronMonitorView),(status=400,description="Invalid configuration"),(status=401,description="Unauthorized"),(status=403,description="Forbidden"),(status=404,description="Not found"),(status=409,description="Already exists"),(status=429,description="Monitor limit reached"),(status=500,description="Internal error")),security(("bearer_auth"=[])))]
+responses((status=200,description="Success",body=CronMonitorView),(status=400,description="Invalid configuration"),(status=401,description="Unauthorized"),(status=403,description="Forbidden"),(status=404,description="Not found"),(status=409,description="Configured since it was read, with `expect_unconfigured`"),(status=429,description="Monitor limit reached"),(status=500,description="Internal error")),security(("bearer_auth"=[])))]
 pub async fn update(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<CronMonitorsState>>,
@@ -218,12 +221,11 @@ pub async fn delete(
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
     // In a task of its own: a client that disconnects drops this handler, and
-    // a committed deletion must still be audited. The recovery comes last and
-    // is not waited for, since providers can be slow.
+    // a committed deletion must still be audited.
     let user_id = auth.user_id();
     let deletion = tokio::spawn(
         async move {
-            let recovery = state
+            state
                 .service
                 .delete_monitor(project_id, monitor_id, &state.alarms)
                 .await?;
@@ -236,9 +238,6 @@ pub async fn delete(
                 "CRON_MONITOR_DELETED",
             )
             .await;
-            if let Some(notice) = recovery {
-                tokio::spawn(async move { state.service.deliver(&state.alarms, notice).await });
-            }
             Ok::<(), CronMonitorError>(())
         }
         .in_current_span(),
@@ -356,6 +355,14 @@ mod tests {
                 },
                 StatusCode::CONFLICT,
                 "Cron monitor 'nightly' already exists in project 3 with no environment",
+            ),
+            (
+                CronMonitorError::AlreadyConfigured {
+                    project_id: 3,
+                    monitor_id: 9,
+                },
+                StatusCode::CONFLICT,
+                "Cron monitor 9 in project 3 was configured since it was read; review its configuration before changing it",
             ),
             (
                 CronMonitorError::ScopeNotFound {
@@ -805,10 +812,10 @@ mod tests {
             assert_eq!(json["page_size"], served, "requested {requested}");
         }
     }
-    /// Accepts, refuses or never answers the recovery it is given.
+    /// Refuses the recovery it is given, or takes it once told to.
     enum Recovery {
         Fails,
-        Hangs,
+        Waits(Arc<tokio::sync::Notify>),
     }
     #[async_trait::async_trait]
     impl temps_core::notifications::NotificationService for Recovery {
@@ -820,7 +827,10 @@ mod tests {
                 Self::Fails => Err(temps_core::notifications::NotificationError::SendError(
                     "synthetic refusal".into(),
                 )),
-                Self::Hangs => std::future::pending().await,
+                Self::Waits(answer) => {
+                    answer.notified().await;
+                    Ok(())
+                }
             }
         }
         async fn send_email(
@@ -886,9 +896,7 @@ mod tests {
             status: "firing".into(),
             title: "Synthetic".into(),
             message: None,
-            metadata: Some(serde_json::json!({
-                crate::ANNOUNCED_DESTINATIONS: ["severity:warning"]
-            })),
+            metadata: None,
             fired_at: now,
             acknowledged_at: None,
             acknowledged_by: None,
@@ -942,34 +950,25 @@ mod tests {
             }),
         )
     }
-    /// A deletion is audited and answered whatever becomes of the recovery
-    /// notification of the alarm it closes.
-    #[tokio::test(start_paused = true)]
-    async fn a_deletion_is_audited_when_its_recovery_hangs_or_fails() {
-        for recovery in [Recovery::Hangs, Recovery::Fails] {
-            let (state, mut audited) = deletable(recovery);
-            let status = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                delete_request(state.clone()),
-            )
-            .await
-            .expect("the response does not wait for the recovery");
-            assert!(matches!(status, Ok(StatusCode::NO_CONTENT)));
-            assert_eq!(
-                audited.try_recv().as_deref(),
-                Ok("CRON_MONITOR_DELETED"),
-                "audited before the response"
-            );
-        }
+    /// A deletion is audited and answered when the recovery of the alarm it
+    /// closes cannot be sent.
+    #[tokio::test]
+    async fn a_deletion_is_audited_when_its_recovery_fails() {
+        let (state, mut audited) = deletable(Recovery::Fails);
+        let status = delete_request(state).await;
+        assert!(matches!(status, Ok(StatusCode::NO_CONTENT)));
+        assert_eq!(audited.try_recv().as_deref(), Ok("CRON_MONITOR_DELETED"));
     }
-    /// A client that disconnects drops the handler, but not the deletion it
-    /// started nor the audit of it.
-    #[tokio::test(start_paused = true)]
+    /// A client that disconnects while the recovery is sent drops the
+    /// handler, but not the deletion it started nor the audit of it.
+    #[tokio::test]
     async fn a_deletion_is_audited_when_its_client_disconnects() {
-        let (state, mut audited) = deletable(Recovery::Hangs);
+        let answer = Arc::new(tokio::sync::Notify::new());
+        let (state, mut audited) = deletable(Recovery::Waits(answer.clone()));
         let mut request = Box::pin(delete_request(state));
         assert!(futures::poll!(&mut request).is_pending());
         drop(request);
+        answer.notify_one();
         let operation = tokio::time::timeout(std::time::Duration::from_secs(5), audited.recv());
         assert_eq!(
             operation.await.expect("audited in time").as_deref(),

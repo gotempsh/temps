@@ -15,7 +15,7 @@ import { installBrowserWindow } from '@/test/dom'
 import { client as apiClient } from '@/api/client/client.gen'
 import { restoreApiClient } from '@/test/api-client'
 import { getEnvironmentsOptions } from '@/api/client/@tanstack/react-query.gen'
-import type { ProjectResponse } from '@/api/client'
+import type { MonitorConfig, ProjectResponse } from '@/api/client'
 import {
   ProjectEnvironmentContext,
   type ProjectEnvironmentContextValue,
@@ -127,12 +127,18 @@ test('cron limits validate before transport; a native API error preserves inputs
 
 /** Serves one existing monitor and records every create or update body,
  * and every requested URL when `urls` is given. An unconfigured one is what
- * a check-in without a schedule creates. */
+ * a check-in without a schedule creates. With `configuredMeanwhile`, a
+ * check-in configures it with that once it was read: a write expecting it
+ * unconfigured is refused, as the server does. */
 function serveMonitorWrites(
   bodies: Record<string, unknown>[],
   urls?: URL[],
-  { configured = true } = {}
+  {
+    configured = true,
+    configuredMeanwhile,
+  }: { configured?: boolean; configuredMeanwhile?: MonitorConfig } = {}
 ) {
+  let reads = 0
   const monitor = {
     id: 4,
     slug: 'nightly-export',
@@ -163,10 +169,25 @@ function serveMonitorWrites(
         if (request.method === 'POST' || request.method === 'PATCH') {
           const body = (await request.json()) as Record<string, unknown>
           bodies.push(body)
+          if (configuredMeanwhile && body.expect_unconfigured)
+            return Response.json(
+              {
+                title: 'Cron monitor operation failed',
+                status: 409,
+                detail: 'Cron monitor 4 was configured since it was read',
+              },
+              { status: 409 }
+            )
           return Response.json({ ...monitor, ...body })
         }
-        if (path === '/projects/17/cron-monitors/4')
-          return Response.json(monitor)
+        if (path === '/projects/17/cron-monitors/4') {
+          reads += 1
+          return Response.json(
+            configuredMeanwhile && reads > 1
+              ? { ...monitor, config: configuredMeanwhile }
+              : monitor
+          )
+        }
         if (path === '/projects/17/cron-monitors/4/runs')
           return Response.json({ items: [], total: 0, page: 1, page_size: 20 })
         return Response.json([])
@@ -303,8 +324,56 @@ for (const severity of [undefined, 'Critical']) {
       recovery_threshold: 1,
       severity: severity?.toLowerCase() ?? 'warning',
     })
+    expect(bodies[0].expect_unconfigured).toBe(true)
   })
 }
+
+test('a first configuration does not replace one a check-in saved meanwhile', async () => {
+  const bodies: Record<string, unknown>[] = []
+  serveMonitorWrites(bodies, undefined, {
+    configured: false,
+    configuredMeanwhile: {
+      schedule: { type: 'interval', value: 6, unit: 'hour' },
+      timezone: 'UTC',
+      checkin_margin: 5,
+      max_runtime: 30,
+      failure_issue_threshold: 1,
+      recovery_threshold: 1,
+      severity: 'critical',
+    },
+  })
+  const view = renderCronForm('/check-ins/4/edit')
+  const severity = await view.findByLabelText('Alarm severity')
+  fireEvent.change(view.getByLabelText('Crontab expression'), {
+    target: { value: '15 3 * * *' },
+  })
+  fireEvent.change(view.getByLabelText('Maximum runtime (minutes)'), {
+    target: { value: '45' },
+  })
+  const form = severity.closest('form')!
+  await act(async () => {
+    fireEvent.submit(form)
+  })
+  await view.findByText('This monitor was configured while you were editing')
+  expect(bodies.length).toBe(1)
+  // What the check-in set is shown, and the edits made here are kept.
+  const value = (label: string) =>
+    (view.getByLabelText(label) as HTMLInputElement).value
+  expect(view.getByLabelText('Alarm severity').textContent).toBe('Critical')
+  expect(value('Crontab expression')).toBe('15 3 * * *')
+  expect(value('Maximum runtime (minutes)')).toBe('45')
+
+  await act(async () => {
+    fireEvent.submit(form)
+  })
+  await waitFor(() => expect(bodies.length).toBe(2))
+  expect(bodies[1]).toEqual({
+    config: {
+      schedule: { type: 'crontab', value: '15 3 * * *' },
+      max_runtime: 45,
+    },
+  })
+})
 
 test('a monitor page checks notification delivery at the monitor severity', async () => {
   const urls: URL[] = []

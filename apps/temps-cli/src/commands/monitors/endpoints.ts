@@ -109,6 +109,7 @@ export function registerMonitorsEndpoints(program: Command): void {
     body: {
       config: 'json',
       enabled: 'bool',
+      expect_unconfigured: 'bool',
     },
   })
 

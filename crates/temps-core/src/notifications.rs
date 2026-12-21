@@ -6,28 +6,6 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// Prefix of a destination key meaning every destination a notification at
-/// that severity reaches (`severity:critical`).
-pub const SEVERITY_DESTINATION: &str = "severity:";
-
-/// The destination key for every destination of `severity`.
-pub fn severity_destination(severity: &str) -> String {
-    format!("{SEVERITY_DESTINATION}{severity}")
-}
-
-/// Orders severity names least severe first; unknown ones last.
-fn severity_rank(severity: &str) -> u8 {
-    match severity {
-        "debug" => 0,
-        "info" => 1,
-        "warning" => 2,
-        "error" => 3,
-        "critical" => 4,
-        "emergency" => 5,
-        _ => 6,
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmailMessage {
     pub to: Vec<String>,
@@ -59,87 +37,6 @@ pub trait NotificationService: Send + Sync {
         notification: NotificationData,
     ) -> Result<bool, NotificationError> {
         self.send_notification(notification).await.map(|()| true)
-    }
-
-    /// Send `notification` once to every destination that a notification at
-    /// any of `severities` would reach, and to no other, so a destination on
-    /// a route covering several of them hears it once. Its own `severity`
-    /// only decides how it renders. Used for a recovery that must reach
-    /// every route its failure was announced on (an alarm raised from
-    /// `warning` to `critical` while open) without itself reading as a
-    /// critical event.
-    ///
-    /// Default impl, for a service that cannot resolve destinations: one
-    /// send per severity, carrying that severity, which may repeat at a
-    /// destination but misses none.
-    async fn send_notification_routed_at(
-        &self,
-        notification: NotificationData,
-        severities: &[String],
-    ) -> Result<(), NotificationError> {
-        if severities.is_empty() {
-            return self.send_notification(notification).await;
-        }
-        for severity in severities {
-            self.send_notification(NotificationData {
-                severity: Some(severity.clone()),
-                ..notification.clone()
-            })
-            .await?;
-        }
-        Ok(())
-    }
-
-    /// [`send_notification`](Self::send_notification), naming the
-    /// destinations that accepted it: empty when it was throttled or none
-    /// accepted it. Each is a key [`send_notification_to`](Self::send_notification_to)
-    /// takes, so a follow-up (a recovery) can reach exactly the destinations
-    /// that received this notification and no other.
-    ///
-    /// Default impl, for a service that cannot tell destinations apart:
-    /// a delivered notification names every destination of its severity
-    /// ([`severity_destination`]).
-    async fn send_notification_tracked(
-        &self,
-        notification: NotificationData,
-    ) -> Result<Vec<String>, NotificationError> {
-        let severity = notification.routing_severity().to_string();
-        Ok(if self.send_notification_confirmed(notification).await? {
-            vec![severity_destination(&severity)]
-        } else {
-            Vec::new()
-        })
-    }
-
-    /// Send `notification` once to each of `destinations`, as named by
-    /// [`send_notification_tracked`](Self::send_notification_tracked), and to
-    /// no other. A destination since removed or disabled is skipped. It is
-    /// throttled and counted under `batch_key` rather than its title, so a
-    /// caller sending one per incident (a recovery keyed by its alarm) is
-    /// neither held back nor counted against an earlier incident's.
-    ///
-    /// Default impl, for a service that cannot tell destinations apart: it
-    /// routes at the severities named by [`severity_destination`] keys, and
-    /// sends as [`send_notification`](Self::send_notification) when there are
-    /// none.
-    async fn send_notification_to(
-        &self,
-        notification: NotificationData,
-        destinations: &[String],
-        _batch_key: &str,
-    ) -> Result<(), NotificationError> {
-        let mut severities: Vec<String> = destinations
-            .iter()
-            .filter_map(|destination| destination.strip_prefix(SEVERITY_DESTINATION))
-            .map(str::to_string)
-            .collect();
-        severities.sort_by_key(|severity| severity_rank(severity));
-        severities.dedup();
-        if severities.is_empty() {
-            return self.send_notification(notification).await;
-        }
-        self.send_notification_routed_at(notification, &severities)
-            .await
     }
 
     /// Send a one-to-one transactional email to the exact recipients in
@@ -226,19 +123,6 @@ pub struct NotificationData {
     pub timestamp: DateTime<Utc>,
     pub metadata: std::collections::HashMap<String, String>,
     pub bypass_throttling: bool,
-}
-
-impl NotificationData {
-    /// The severity routes see: its own, or the one its priority implies.
-    pub fn routing_severity(&self) -> &str {
-        match (&self.severity, &self.priority) {
-            (Some(severity), _) => severity,
-            (None, NotificationPriority::Low) => "info",
-            (None, NotificationPriority::Normal) => "warning",
-            (None, NotificationPriority::High) => "error",
-            (None, NotificationPriority::Critical) => "critical",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -47,6 +47,7 @@ import type {
 import {
   createCronMonitor,
   deleteCronMonitor,
+  getCronMonitor,
   updateCronMonitor,
 } from '@/api/client'
 import {
@@ -63,6 +64,7 @@ import { RefreshButton } from '@/components/ui/refresh-button'
 import { queryKeyPrefix } from '@/lib/refresh'
 import { CodeBlock } from '@/components/ui/code-block'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
+import { problemStatus } from '@/lib/cloud-telemetry-activation'
 import { readFailureServerDetail } from '@/lib/read-failure'
 
 const stamp = (value?: string | null) =>
@@ -740,6 +742,26 @@ function changedConfig(
   return patch
 }
 
+/** The form's values for `config`, or its defaults for a monitor without one. */
+function configValues(config?: MonitorConfig | null) {
+  const schedule = config?.schedule
+  return {
+    kind: schedule?.type ?? 'crontab',
+    cron: schedule?.type === 'crontab' ? schedule.value : '0 * * * *',
+    interval: schedule?.type === 'interval' ? String(schedule.value) : '1',
+    unit:
+      schedule?.type === 'interval'
+        ? (schedule.unit as CronFormValues['unit'])
+        : 'hour',
+    timezone: config?.timezone ?? 'UTC',
+    margin: String(config?.checkin_margin ?? 1),
+    runtime: String(config?.max_runtime ?? 30),
+    failures: String(config?.failure_issue_threshold ?? 1),
+    recoveries: String(config?.recovery_threshold ?? 1),
+    severity: config?.severity ?? 'warning',
+  } satisfies Partial<CronFormValues>
+}
+
 function CronForm({
   project,
   monitor,
@@ -752,31 +774,15 @@ function CronForm({
   const environments = useQuery(
     getEnvironmentsOptions({ path: { project_id: project.id } })
   )
-  const existing = monitor?.config
+  // The configuration the form was filled from. A refresh of `monitor` does
+  // not refill it, so what to send is decided against this one.
+  const [loaded, setLoaded] = useState(monitor?.config ?? null)
   const form = useForm<CronFormValues>({
     resolver: zodResolver(cronFormSchema),
     defaultValues: {
       slug: monitor?.slug ?? '',
       environment: String(monitor?.environment_id ?? 'project'),
-      kind: existing?.schedule.type ?? 'crontab',
-      cron:
-        existing?.schedule.type === 'crontab'
-          ? existing.schedule.value
-          : '0 * * * *',
-      interval:
-        existing?.schedule.type === 'interval'
-          ? String(existing.schedule.value)
-          : '1',
-      unit:
-        existing?.schedule.type === 'interval'
-          ? (existing.schedule.unit as CronFormValues['unit'])
-          : 'hour',
-      timezone: existing?.timezone ?? 'UTC',
-      margin: String(existing?.checkin_margin ?? 1),
-      runtime: String(existing?.max_runtime ?? 30),
-      failures: String(existing?.failure_issue_threshold ?? 1),
-      recoveries: String(existing?.recovery_threshold ?? 1),
-      severity: existing?.severity ?? 'warning',
+      ...configValues(loaded),
     },
   })
   const [kind, environment, unit, severity] = useWatch({
@@ -784,6 +790,46 @@ function CronForm({
     name: ['kind', 'environment', 'unit', 'severity'],
   })
   const error = form.formState.errors.root?.server?.message
+  const configured = form.formState.errors.root?.server?.type === 'configured'
+  // An SDK check-in configured the monitor while this form was open on it
+  // unconfigured: show that configuration, with the edits made here on top.
+  const review = async (monitorId: number) => {
+    const { data: current } = await getCronMonitor({
+      path: { project_id: project.id, monitor_id: monitorId },
+      throwOnError: true,
+    })
+    const edited = form.getValues()
+    const dirty = (name: keyof CronFormValues) =>
+      form.getFieldState(name).isDirty
+    // The schedule is one choice: part of it means nothing in another's.
+    const schedule = ['kind', 'cron', 'interval', 'unit'] as const
+    const others = [
+      'timezone',
+      'margin',
+      'runtime',
+      'failures',
+      'recoveries',
+      'severity',
+    ] as const
+    const kept = [
+      ...(schedule.some(dirty) ? schedule : []),
+      ...others.filter(dirty),
+    ]
+    setLoaded(current.config ?? null)
+    form.reset({
+      slug: edited.slug,
+      environment: edited.environment,
+      ...configValues(current.config),
+    })
+    for (const name of kept)
+      form.setValue(name, edited[name], { shouldDirty: true })
+    cache.setQueryData(
+      getCronMonitorOptions({
+        path: { project_id: project.id, monitor_id: monitorId },
+      }).queryKey,
+      current
+    )
+  }
   const save = useMutation({
     mutationFn: async (values: CronFormValues) => {
       const config: MonitorConfig = {
@@ -805,16 +851,17 @@ function CronForm({
       if (monitor) {
         const result = await updateCronMonitor({
           path: { project_id: project.id, monitor_id: monitor.id },
-          body: {
-            // A monitor its check-ins never configured has nothing to keep:
-            // its first save sends everything the form shows.
-            config: monitor.config
-              ? changedConfig(
+          // A monitor its check-ins never configured has nothing to keep: its
+          // first save sends everything the form shows, and is refused if a
+          // check-in configured it meanwhile.
+          body: loaded
+            ? {
+                config: changedConfig(
                   config,
                   (name) => form.getFieldState(name).isDirty
-                )
-              : config,
-          },
+                ),
+              }
+            : { config, expect_unconfigured: true },
           throwOnError: true,
         })
         return result.data
@@ -846,7 +893,26 @@ function CronForm({
       )
       navigate(`${basePath(project)}/${data.id}`)
     },
-    onError: (e) => form.setError('root.server', { message: failure(e) }),
+    onError: async (e) => {
+      if (monitor && !loaded && problemStatus(e) === 409) {
+        try {
+          await review(monitor.id)
+          form.setError('root.server', {
+            type: 'configured',
+            message:
+              'The form now shows its current configuration with your changes. Review it, then save again.',
+          })
+          return
+        } catch (refresh) {
+          form.setError('root.server', {
+            type: 'configured',
+            message: `Its current configuration could not be loaded: ${failure(refresh)} Save again to retry.`,
+          })
+          return
+        }
+      }
+      form.setError('root.server', { message: failure(e) })
+    },
   })
   const submit = form.handleSubmit((values) => {
     form.clearErrors('root')
@@ -884,7 +950,14 @@ function CronForm({
       }
     >
       {error && (
-        <Callout tone="error" title="Could not save monitor">
+        <Callout
+          tone={configured ? 'warning' : 'error'}
+          title={
+            configured
+              ? 'This monitor was configured while you were editing'
+              : 'Could not save monitor'
+          }
+        >
           {error}
         </Callout>
       )}
@@ -1065,9 +1138,9 @@ function CronForm({
         </Field>
       </div>
       <Callout tone="info" title="Managed in Temps">
-        Saving makes this configuration authoritative over SDK settings and
-        resets the health counters. Paused monitors stay paused. Configure
-        notification destinations in{' '}
+        Saving makes this configuration authoritative over SDK settings. Any
+        change but the severity resets the health counters. Paused monitors stay
+        paused. Configure notification destinations in{' '}
         <Link className="underline" to="/settings/notifications">
           Settings → Notifications
         </Link>{' '}

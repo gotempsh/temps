@@ -44,9 +44,6 @@ rcgen = { workspace = true }
 tower = { workspace = true }
 temps-migrations = { path = "../temps-migrations" }
 maplit = { workspace = true }
-# `test-util` gives the paused clock used to exercise a notification that hangs
-# without waiting for its timeout.
-tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

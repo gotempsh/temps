@@ -17,6 +17,11 @@ pub struct UpdateCronMonitor {
     /// Fields to change; the ones omitted keep their stored values.
     pub config: Option<MonitorConfigPatch>,
     pub enabled: Option<bool>,
+    /// Refuse the change with a 409 if the monitor already has a
+    /// configuration. Set it when `config` was written for a monitor read as
+    /// unconfigured, so it cannot replace what a check-in has configured since.
+    #[serde(default)]
+    pub expect_unconfigured: bool,
 }
 #[derive(Serialize, ToSchema)]
 pub struct CronMonitorView {
@@ -305,6 +310,9 @@ impl CronMonitorService {
         }
         let tx = self.management_lock(project).await?;
         let monitor = Self::locked_monitor(&tx, project, id).await?;
+        if input.expect_unconfigured && !monitor.config.is_null() {
+            return Err(CronMonitorError::AlreadyConfigured { project_id: project, monitor_id: id });
+        }
         let old_enabled = monitor.enabled;
         let enabled = input.enabled.unwrap_or(old_enabled);
         let changed_config = input.config.is_some();
@@ -368,31 +376,25 @@ impl CronMonitorService {
 
         }.await.map_err(|error: CronMonitorError| error.with_context("update_monitor", Some(project), Some(id)))
     }
-    /// Delete a monitor and close its alarm, in one transaction. Returns the
-    /// recovery the caller sends with [`CronMonitorService::deliver`].
     pub async fn delete_monitor(
         &self,
         project: i32,
         id: i32,
         alarms: &crate::AlarmService,
-    ) -> Result<Option<AlarmNotice>, CronMonitorError> {
+    ) -> Result<(), CronMonitorError> {
         async {
             let tx = self.management_lock(project).await?;
             let monitor = Self::locked_monitor(&tx, project, id).await?;
-            let closed = match monitor.alarm_id {
-                Some(alarm) => alarms.close_alarm_in(&tx, alarm, Some(project)).await?,
-                None => None,
-            };
+            if let Some(alarm) = monitor.alarm_id {
+                alarms.resolve_alarm(alarm, Some(project)).await?;
+            }
             tx.execute(sql(
                 "DELETE FROM cron_monitors WHERE id=$1",
                 vec![id.into()],
             ))
             .await?;
             tx.commit().await?;
-            Ok(match closed {
-                Some(alarm) => Some(Self::publish_closed(alarms, alarm).await),
-                None => None,
-            })
+            Ok(())
         }
         .await
         .map_err(|error: CronMonitorError| {
@@ -405,25 +407,20 @@ impl CronMonitorService {
 mod tests {
     use super::*;
     use sea_orm::{ActiveModelTrait, Set};
-    /// An edit queues its monitor only for an alarm that is still open, so it
-    /// cannot raise again a failure an operator resolved. (Its effect on a
-    /// real database: `an_edit_does_not_reopen_an_alarm_resolved_by_hand`.)
-    #[tokio::test]
-    async fn an_edit_queues_a_monitor_only_for_its_open_alarm() {
+    /// Apply `edit` to a failing monitor stored with `config`, and return its
+    /// result with the statements that ran.
+    async fn edited(
+        config: serde_json::Value,
+        edit: serde_json::Value,
+    ) -> (Result<CronMonitorView, CronMonitorError>, Vec<String>) {
         let now = Utc::now();
+        let live = std::collections::BTreeMap::from([("live", 1.into())]);
         let monitor: std::collections::BTreeMap<&str, sea_orm::Value> = [
             ("id", 4.into()),
             ("project_id", 9.into()),
             ("environment_id", None::<i32>.into()),
             ("slug", "synthetic-job".into()),
-            (
-                "config",
-                serde_json::json!({
-                    "schedule": {"type": "interval", "value": 5, "unit": "minute"},
-                    "severity": "critical",
-                })
-                .into(),
-            ),
+            ("config", config.into()),
             ("status", "failing".into()),
             ("consecutive_failures", 1.into()),
             ("consecutive_successes", 0.into()),
@@ -431,46 +428,95 @@ mod tests {
             ("next_check_at", now.into()),
             ("last_check_in_at", None::<DateTime<Utc>>.into()),
             ("enabled", true.into()),
-            ("managed_config", true.into()),
+            ("managed_config", false.into()),
             ("alarm_id", 7.into()),
         ]
         .into();
+        let done = sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        };
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[live], [monitor.clone()], [monitor]])
+                .append_exec_results(vec![done; 5])
+                .into_connection(),
+        );
+        let result = CronMonitorService::new(db.clone())
+            .update_monitor(9, 4, serde_json::from_value(edit).unwrap())
+            .await;
+        let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
+        let statements = log
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .map(|statement| statement.sql.clone())
+            .collect();
+        (result, statements)
+    }
+    fn critical() -> serde_json::Value {
+        serde_json::json!({
+            "schedule": {"type": "interval", "value": 5, "unit": "minute"},
+            "severity": "critical",
+        })
+    }
+    /// An edit queues its monitor only for an alarm that is still open, so it
+    /// cannot raise again a failure an operator resolved. (Its effect on a
+    /// real database: `an_edit_does_not_reopen_an_alarm_resolved_by_hand`.)
+    #[tokio::test]
+    async fn an_edit_queues_a_monitor_only_for_its_open_alarm() {
         for edit in [
             serde_json::json!({"config": {"severity": "info"}}),
             serde_json::json!({"config": {"failure_issue_threshold": 3}}),
         ] {
-            let live = std::collections::BTreeMap::from([("live", 1.into())]);
-            let done = sea_orm::MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 1,
-            };
-            let db = Arc::new(
-                sea_orm::MockDatabase::new(DatabaseBackend::Postgres)
-                    .append_query_results([[live], [monitor.clone()], [monitor.clone()]])
-                    .append_exec_results(vec![done; 5])
-                    .into_connection(),
-            );
-            CronMonitorService::new(db.clone())
-                .update_monitor(9, 4, serde_json::from_value(edit).unwrap())
-                .await
-                .unwrap();
-            let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
-            let update = log
+            let (result, statements) = edited(critical(), edit).await;
+            result.unwrap();
+            let update = statements
                 .iter()
-                .flat_map(|transaction| transaction.statements())
-                .find(|statement| {
-                    statement
-                        .sql
-                        .starts_with("UPDATE cron_monitors SET enabled")
-                })
+                .find(|sql| sql.starts_with("UPDATE cron_monitors SET enabled"))
                 .unwrap();
             assert!(
-                update.sql.contains(&format!(
+                update.contains(&format!(
                     "alarm_pending=alarm_pending OR (($6 OR $7 OR NOT $2) AND {LINKED_ALARM_OPEN})"
                 )),
-                "{}",
-                update.sql
+                "{update}"
             );
+        }
+    }
+    /// A first configuration never replaces the one a check-in has set since
+    /// the monitor was read, but still applies to a monitor without one.
+    #[tokio::test]
+    async fn a_first_configuration_is_refused_once_the_monitor_has_one() {
+        let first = |expect_unconfigured: bool| {
+            serde_json::json!({
+                "config": {"schedule": {"type": "crontab", "value": "0 * * * *"}, "severity": "warning"},
+                "expect_unconfigured": expect_unconfigured,
+            })
+        };
+        let changes = |statements: &[String]| {
+            statements
+                .iter()
+                .filter(|sql| sql.starts_with("UPDATE"))
+                .count()
+        };
+        let (result, statements) = edited(critical(), first(true)).await;
+        assert!(
+            matches!(
+                result,
+                Err(CronMonitorError::AlreadyConfigured {
+                    project_id: 9,
+                    monitor_id: 4
+                })
+            ),
+            "{:?}",
+            result.err()
+        );
+        assert_eq!(changes(&statements), 0, "{statements:?}");
+
+        for (stored, expect_unconfigured) in [(serde_json::Value::Null, true), (critical(), false)]
+        {
+            let (result, statements) = edited(stored, first(expect_unconfigured)).await;
+            assert!(result.is_ok(), "{:?}", result.err());
+            assert!(changes(&statements) > 0, "{statements:?}");
         }
     }
     #[tokio::test]
@@ -568,7 +614,7 @@ mod tests {
             Arc::new(super::super::tests::Notifications),
             Arc::new(super::super::tests::Queue),
         );
-        service.sync_and_deliver(&alarms).await;
+        service.sync_alarms(&alarms).await.unwrap();
         assert!(service
             .get_monitor(project.id, monitor.id)
             .await
@@ -582,13 +628,14 @@ mod tests {
                 UpdateCronMonitor {
                     config: None,
                     enabled: Some(false),
+                    expect_unconfigured: false,
                 },
             )
             .await
             .unwrap();
         assert_eq!(paused.status, "paused");
         assert!(paused.next_expected_at.is_none());
-        service.sync_and_deliver(&alarms).await;
+        service.sync_alarms(&alarms).await.unwrap();
         assert!(service
             .get_monitor(project.id, monitor.id)
             .await
@@ -631,6 +678,7 @@ mod tests {
                 UpdateCronMonitor {
                     config: None,
                     enabled: Some(false),
+                    expect_unconfigured: false,
                 },
             )
             .await
@@ -707,6 +755,7 @@ mod tests {
                 UpdateCronMonitor {
                     config: None,
                     enabled: Some(true),
+                    expect_unconfigured: false,
                 },
             )
             .await
@@ -724,6 +773,7 @@ mod tests {
                         ..Default::default()
                     }),
                     enabled: None,
+                    expect_unconfigured: false,
                 },
             )
             .await
@@ -749,6 +799,7 @@ mod tests {
                         .unwrap(),
                     ),
                     enabled: None,
+                    expect_unconfigured: false,
                 },
             )
             .await
@@ -767,6 +818,7 @@ mod tests {
                         .unwrap(),
                     ),
                     enabled: None,
+                    expect_unconfigured: false,
                 },
             )
             .await

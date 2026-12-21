@@ -98595,6 +98595,10 @@
               "boolean",
               "null"
             ]
+          },
+          "expect_unconfigured": {
+            "description": "Refuse the change with a 409 if the monitor already has a\nconfiguration. Set it when `config` was written for a monitor read as\nunconfigured, so it cannot replace what a check-in has configured since.",
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -177935,7 +177939,7 @@
             "description": "Not found"
           },
           "409": {
-            "description": "Already exists"
+            "description": "Configured since it was read, with `expect_unconfigured`"
           },
           "429": {
             "description": "Monitor limit reached"
