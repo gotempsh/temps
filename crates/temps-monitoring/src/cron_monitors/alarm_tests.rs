@@ -55,8 +55,8 @@ fn none() -> Vec<Row> {
     Vec::new()
 }
 /// Pending monitor 4 of project 9, configured as critical and linked to
-/// `linked`, joined with that alarm's severity when it is `open`.
-fn pending(status: &str, enabled: bool, linked: Option<i32>, open: Option<&str>) -> Vec<Row> {
+/// alarm `linked`, which is `open` or resolved.
+fn pending(status: &str, enabled: bool, linked: Option<i32>, open: bool) -> Vec<Row> {
     let now = Utc::now();
     vec![Row::from([
         ("id", 4.into()),
@@ -76,8 +76,7 @@ fn pending(status: &str, enabled: bool, linked: Option<i32>, open: Option<&str>)
         ("enabled", enabled.into()),
         ("managed_config", false.into()),
         ("alarm_id", linked.into()),
-        ("active_alarm_id", open.and(linked).into()),
-        ("active_alarm_severity", open.map(str::to_string).into()),
+        ("active_alarm_id", linked.filter(|_| open).into()),
     ])]
 }
 fn alarm(id: i32, severity: &str, status: &str) -> Alarm {
@@ -158,7 +157,7 @@ fn page(severity: &str) -> (String, Option<String>) {
 async fn a_failing_monitor_fires_and_pages_at_its_severity() {
     // No lost link, a live scope and no run; then no cooldown.
     let monitors = mock().append_query_results([
-        pending("failing", true, None, None),
+        pending("failing", true, None, false),
         none(),
         row("live", 1),
         none(),
@@ -178,44 +177,26 @@ async fn a_failing_monitor_fires_and_pages_at_its_severity() {
         swept.left
     );
 }
-/// An alarm open at a lower severity is raised and announced once at the
-/// new one; an alarm already there, or above it, is left alone.
+/// A monitor whose alarm is open neither pages again nor changes that alarm,
+/// whatever severity it is configured with by now.
 #[tokio::test]
-async fn an_open_alarm_is_raised_to_its_monitors_severity_but_never_lowered() {
-    let monitors = |open: &str| {
-        mock().append_query_results([
-            pending("failing", true, Some(7), Some(open)),
-            row("live", 1),
-            none(),
-        ])
-    };
-    let raised = mock().append_query_results([row("silenced", false), none()]);
-    let swept = sweep(monitors("warning"), raised).await;
-    assert_eq!(swept.sent, vec![page("critical")]);
-    let update = &swept.alarms[0];
-    assert!(update.starts_with("UPDATE alarms SET severity"), "{update}");
-    assert!(swept.left.contains("Int(Some(7)), Bool(Some(false))"));
-
-    let swept = sweep(monitors("critical"), mock()).await;
-    assert!(swept.sent.is_empty() && swept.alarms.is_empty());
-    assert!(swept.left.contains("Int(Some(7)), Bool(Some(false))"));
-
-    // A monitor whose severity was lowered to the default since.
-    let mut lowered = pending("failing", true, Some(7), Some("critical"));
-    lowered[0].insert(
-        "config",
-        serde_json::json!({"recovery_threshold": 1}).into(),
-    );
-    let monitors = mock().append_query_results([lowered, row("live", 1), none()]);
+async fn an_open_alarm_is_left_as_it_was_paged() {
+    let monitors = mock().append_query_results([pending("failing", true, Some(7), true)]);
     let swept = sweep(monitors, mock()).await;
-    assert!(swept.sent.is_empty() && swept.alarms.is_empty());
+    assert!(swept.sent.is_empty(), "{:?}", swept.sent);
+    assert!(swept.alarms.is_empty(), "{:?}", swept.alarms);
+    assert!(
+        swept.left.contains("Int(Some(7)), Bool(Some(false))"),
+        "{}",
+        swept.left
+    );
 }
 /// A monitor whose project or environment was deleted after its last
 /// check-in raises nothing.
 #[tokio::test]
 async fn a_monitor_of_a_deleted_scope_raises_no_alarm() {
     let monitors = mock().append_query_results([
-        pending("failing", true, None, None),
+        pending("failing", true, None, false),
         none(),
         none(), // not live
     ]);
@@ -234,7 +215,7 @@ async fn a_failure_resolved_by_hand_is_not_raised_again() {
     // Its linked alarm is closed, it has no other, and its scope is live.
     let resolved = |since_last_failure: Vec<Row>| {
         mock().append_query_results([
-            pending("failing", true, Some(7), None),
+            pending("failing", true, Some(7), false),
             none(),
             row("live", 1),
             since_last_failure,
@@ -260,8 +241,7 @@ async fn a_failure_resolved_by_hand_is_not_raised_again() {
 /// A paused monitor's alarm is closed and unlinked in the same sweep.
 #[tokio::test]
 async fn a_paused_monitors_alarm_is_closed_and_unlinked() {
-    let monitors =
-        mock().append_query_results([pending("failing", false, Some(7), Some("critical"))]);
+    let monitors = mock().append_query_results([pending("failing", false, Some(7), true)]);
     let alarms = mock()
         .append_query_results([
             [alarm(7, "critical", "firing")],
@@ -432,92 +412,61 @@ fn epoch() -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
-/// Raising a failing monitor's severity in an SDK check-in, even one that only
-/// starts a run and so records no result, raises its open alarm and pages
-/// once at the new severity. Lowering it does neither, and no other
-/// monitor's alarm changes.
+/// A severity an SDK check-in changes, whether the check-in fails or only
+/// starts a run, applies from the next failure: the open alarm keeps the one
+/// it was paged at, and nothing is sent for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_sdk_severity_change_raises_the_open_alarm_and_no_other() {
-    let Some(real) = Real::new("Synthetic escalation").await else {
+async fn an_sdk_severity_change_applies_from_the_next_failure() {
+    let Some(real) = Real::new("Synthetic SDK severity").await else {
         return;
     };
     let slug = "synthetic-sdk";
     real.check_in(slug, 'a', "error", None).await;
-    real.check_in("synthetic-neighbour", 'b', "error", Some("info"))
-        .await;
     real.sync().await;
-    let (before, neighbour) = (
-        real.alarm_of(slug).await,
-        real.alarm_of("synthetic-neighbour").await,
-    );
-    assert_eq!(before.severity, "warning");
-    assert_eq!(real.sent.counts(), (2, 0));
+    let paged = real.alarm_of(slug).await;
+    assert_eq!(paged.severity, "warning");
+    for (id, status, severity) in [
+        ('b', "in_progress", "critical"),
+        ('c', "error", "critical"),
+        ('d', "error", "info"),
+    ] {
+        real.check_in(slug, id, status, Some(severity)).await;
+        real.sync().await;
+        assert_eq!(real.alarms().await, vec![paged.clone()], "{severity}");
+        assert_eq!(real.sent.counts(), (1, 0), "{severity}");
+    }
 
-    real.check_in(slug, 'c', "in_progress", Some("critical"))
-        .await;
+    real.check_in(slug, 'e', "ok", Some("critical")).await;
     real.sync().await;
-    let raised = real.alarm_of(slug).await;
-    assert_eq!(raised.id, before.id, "the open alarm is kept, not re-fired");
-    assert_eq!(raised.status, "firing");
-    assert_eq!(raised.severity, "critical");
-    assert_eq!(real.sent.counts(), (3, 0));
-    assert_eq!(real.sent.all()[2].1.as_deref(), Some("critical"));
-
-    real.check_in(slug, 'd', "error", Some("info")).await;
+    real.check_in(slug, 'f', "error", Some("critical")).await;
     real.sync().await;
-    assert_eq!(real.alarm_of(slug).await.severity, "critical");
-    assert_eq!(real.sent.counts(), (3, 0), "lowering it pages no one");
-
-    let after = real.alarm_of("synthetic-neighbour").await;
-    assert_eq!(after.id, neighbour.id);
-    assert_eq!(after.severity, "info");
-    assert_eq!(after.updated_at, neighbour.updated_at);
+    let sent: Vec<_> = real.sent.all().into_iter().map(|sent| sent.1).collect();
+    let severities = ["warning", "warning", "critical"].map(|severity| Some(severity.into()));
+    assert_eq!(sent, severities, "page, its all-clear, next page");
 }
-/// A silenced alarm that is raised takes the new severity but pages no one.
+/// Changing only the severity of a failing monitor from the console or the
+/// API sends nothing, keeps the monitor failing and leaves its open alarm as
+/// it is. Changing its schedule still resets it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn raising_a_silenced_alarm_pages_no_one() {
-    let Some(real) = Real::new("Synthetic silenced escalation").await else {
-        return;
-    };
-    let slug = "synthetic-silenced";
-    real.check_in(slug, 'a', "error", Some("warning")).await;
-    real.sync().await;
-    let open = real.alarm_of(slug).await;
-    real.alarms
-        .silence_alarm(open.id, Some(real.project), Duration::hours(1))
-        .await
-        .unwrap();
-    real.check_in(slug, 'b', "error", Some("critical")).await;
-    real.sync().await;
-    assert_eq!(real.alarm_of(slug).await.severity, "critical");
-    assert_eq!(real.sent.counts(), (1, 0));
-}
-/// Raising a failing monitor's severity from the console or the API keeps it
-/// failing and raises its open alarm; it must not reset the monitor, which
-/// would resolve the alarm while the job still fails. Changing its schedule
-/// still resets it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_managed_severity_change_raises_the_alarm_without_resolving_it() {
+async fn a_managed_severity_change_leaves_the_open_alarm_alone() {
     let Some(real) = Real::new("Synthetic managed severity").await else {
         return;
     };
     let slug = "synthetic-managed";
     real.check_in(slug, 'a', "error", None).await;
     real.sync().await;
-    let updated = real
-        .edit(
-            slug,
-            serde_json::json!({"config": {"severity": "critical"}}),
-        )
-        .await;
-    assert_eq!(updated.status, "failing", "it keeps its health");
-    real.sync().await;
-    assert_eq!(real.sent.counts(), (2, 0), "the job still fails");
-    assert_eq!(real.sent.all()[1].1.as_deref(), Some("critical"));
-    let alarms = real.alarms().await;
-    assert_eq!(alarms.len(), 1);
-    assert_eq!(alarms[0].status, "firing");
-    assert_eq!(alarms[0].severity, "critical");
+    let paged = real.alarms().await;
+    assert_eq!(paged.len(), 1);
+    for severity in ["critical", "info"] {
+        let updated = real
+            .edit(slug, serde_json::json!({"config": {"severity": severity}}))
+            .await;
+        assert_eq!(updated.status, "failing", "it keeps its health");
+        assert_eq!(updated.consecutive_failures, 1);
+        real.sync().await;
+        assert_eq!(real.alarms().await, paged, "{severity}");
+        assert_eq!(real.sent.counts(), (1, 0), "{severity}");
+    }
 
     let schedule = serde_json::json!({"type": "interval", "value": 10, "unit": "minute"});
     let rescheduled = real
@@ -581,8 +530,8 @@ async fn pausing_closes_and_unlinks_the_alarm_in_one_sweep() {
     );
 }
 /// Editing a monitor whose alarm an operator resolved raises no alarm for the
-/// failure they resolved, whether the edit comes after the resolution or was
-/// still pending at it. The next failure does.
+/// failure they resolved, even when the monitor is due for a sweep for
+/// another reason. The next failure does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_edit_does_not_reopen_an_alarm_resolved_by_hand() {
     let Some(real) = Real::new("Synthetic manual resolve").await else {
@@ -610,21 +559,24 @@ async fn an_edit_does_not_reopen_an_alarm_resolved_by_hand() {
     }
     real.edit(slug, severity("info")).await;
 
-    // A later run fails: a new alarm. Edited, then resolved before the
-    // sweep sees the edit.
+    // A later run fails: a new alarm. Resolved, and then swept again.
     let later = Utc::now() + Duration::minutes(1);
     real.check_in_at(slug, 'b', "error", None, later).await;
     real.sync().await;
     assert_eq!(real.alarms().await.len(), 2, "a new failure raises one");
-    real.edit(slug, severity("critical")).await;
     resolve(slug).await;
+    real.run(
+        "UPDATE cron_monitors SET alarm_pending=true WHERE project_id=$1",
+        real.project,
+    )
+    .await;
     real.run(
         "UPDATE alarms SET resolved_at=now()+INTERVAL '2 minutes' WHERE project_id=$1",
         real.project,
     )
     .await;
     real.sync().await;
-    assert_eq!(real.alarms().await.len(), 2, "the edit was still pending");
+    assert_eq!(real.alarms().await.len(), 2, "that failure was resolved");
 
     // The same for a severity an SDK check-in changes as a run starts.
     let slug = "synthetic-resolved-sdk";

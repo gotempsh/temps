@@ -264,6 +264,14 @@ impl AlarmSeverity {
         }
     }
 
+    /// The severity an alarm row stores, `None` for one this server cannot
+    /// read.
+    fn parse(severity: &str) -> Option<Self> {
+        [Self::Info, Self::Warning, Self::Critical]
+            .into_iter()
+            .find(|known| known.as_str() == severity)
+    }
+
     pub fn to_notification_priority(&self) -> NotificationPriority {
         match self {
             Self::Info => NotificationPriority::Low,
@@ -701,48 +709,6 @@ impl AlarmService {
         }
 
         Ok(Some(alarm_id))
-    }
-
-    /// Raise an open alarm from severity `from` to `request`'s and, like
-    /// [`Self::fire_alarm`], send its individual notification: routes that
-    /// match only the new severity never heard of the alarm.
-    ///
-    /// Returns whether it changed, which it does not once the alarm was
-    /// resolved or its severity is no longer `from`. A silenced alarm takes
-    /// the severity but notifies no one: the operator muted it.
-    pub async fn escalate_alarm(
-        &self,
-        alarm_id: i32,
-        from: &str,
-        request: &FireAlarmRequest,
-    ) -> Result<bool, AlarmError> {
-        let severity = request.severity.as_str();
-        let raised = self
-            .db
-            .query_one(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "UPDATE alarms SET severity=$2,updated_at=now() WHERE id=$1 AND project_id IS NOT DISTINCT FROM $3 AND severity=$4 AND status IN ('firing','acknowledged') RETURNING COALESCE(silenced_until>now(),false) AS silenced",
-                [
-                    alarm_id.into(),
-                    severity.into(),
-                    request.project_id.into(),
-                    from.into(),
-                ],
-            ))
-            .await
-            .map_err(|e| AlarmError::Database {
-                operation: format!("raise alarm {alarm_id} from {from} to {severity}"),
-                reason: e.to_string(),
-            })?;
-        let Some(raised) = raised else {
-            return Ok(false);
-        };
-        let silenced: bool = raised.try_get("", "silenced")?;
-        info!(alarm_id, from, severity, silenced, "Alarm escalated");
-        if !silenced {
-            self.send_alarm_notification(request, alarm_id).await;
-        }
-        Ok(true)
     }
 
     /// Validate the live assignment and coordinator in the insertion itself;
@@ -1833,8 +1799,8 @@ impl AlarmService {
             .filter(project_id_filter(project_id))
             .filter(alarms::Column::Id.is_in(target_ids.clone()))
             .filter(alarms::Column::Status.is_in(eligible.iter().copied()));
-        // The selection read no locks: an alarm whose severity (or any other
-        // filtered column) changed since must no longer match.
+        // The selection read no locks: an alarm whose status changed since,
+        // such as one acknowledged meanwhile, must no longer match.
         if let BulkAlarmSelector::Matching(filters) = &selector {
             update = update.filter(alarm_filters_condition(filters));
         }
@@ -2342,7 +2308,8 @@ impl AlarmService {
         }
     }
 
-    /// Send recovery notification when an alarm resolves (failure is logged, not propagated)
+    /// Send recovery notification when an alarm resolves (failure is logged, not propagated),
+    /// routed at the alarm's own severity.
     /// `detail`, when given, says why it resolved (an automatic recovery).
     async fn send_resolved_notification(&self, alarm: &alarms::Model, detail: Option<&str>) {
         let mut metadata = self
@@ -2362,7 +2329,7 @@ impl AlarmService {
             ),
             notification_type: NotificationType::Info,
             priority: NotificationPriority::Normal,
-            severity: None,
+            severity: recovery_severity(alarm),
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: false,
@@ -2379,6 +2346,21 @@ impl AlarmService {
             );
         }
     }
+}
+
+/// The severity `alarm`'s recovery is routed at: its own, so the all-clear
+/// goes where the failure went. `None`, routed as a warning, when the stored
+/// one cannot be read.
+fn recovery_severity(alarm: &alarms::Model) -> Option<String> {
+    let severity = AlarmSeverity::parse(&alarm.severity);
+    if severity.is_none() {
+        warn!(
+            alarm_id = alarm.id,
+            severity = %alarm.severity,
+            "Unknown alarm severity; its recovery is routed as a warning"
+        );
+    }
+    severity.map(|severity| severity.as_str().to_string())
 }
 
 /// Filters for listing alarms
@@ -3067,70 +3049,9 @@ mod tests {
         assert_eq!(metadata.get("rule_id").map(String::as_str), Some("9"));
     }
 
-    /// Escalating an open alarm notifies like firing one does, at the new
-    /// severity. A silenced alarm changes without a notification, and one
-    /// closed or changed meanwhile does neither.
-    #[tokio::test]
-    async fn an_escalated_alarm_notifies_unless_it_is_silenced_or_changed() {
-        for (silenced, changed, sent) in [
-            (Some(false), true, 1),
-            (Some(true), true, 0),
-            (None, false, 0),
-        ] {
-            let updated: Vec<_> = silenced
-                .into_iter()
-                .map(|silenced| {
-                    maplit::btreemap! { "silenced" => sea_orm::Value::Bool(Some(silenced)) }
-                })
-                .collect();
-            let db = Arc::new(
-                MockDatabase::new(DatabaseBackend::Postgres)
-                    .append_query_results([updated])
-                    .append_query_results([Vec::<temps_entities::projects::Model>::new()])
-                    .into_connection(),
-            );
-            let notifications = Arc::new(TrackingNotificationService::new());
-            let jobs = Arc::new(TrackingJobQueue::new());
-            let service = AlarmService::new(db.clone(), notifications.clone(), jobs.clone());
-            let request = FireAlarmRequest {
-                severity: AlarmSeverity::Critical,
-                environment_id: None,
-                service_id: None,
-                ..sample_fire_request()
-            };
-            assert_eq!(
-                service
-                    .escalate_alarm(7, "warning", &request)
-                    .await
-                    .expect("escalates"),
-                changed
-            );
-            assert_eq!(notifications.send_count(), sent, "silenced: {silenced:?}");
-            assert_eq!(jobs.send_count(), 0, "no alarm fired");
-            if sent == 1 {
-                let notification = notifications.last_notification.lock().expect("lock");
-                let notification = notification.as_ref().expect("a notification");
-                assert_eq!(notification.severity.as_deref(), Some("critical"));
-                assert!(notification.bypass_throttling, "as a critical alarm does");
-            }
-            drop(service);
-            let log = Arc::try_unwrap(db)
-                .expect("the service released its handle")
-                .into_transaction_log();
-            let update = &log[0].statements()[0];
-            assert!(
-                update
-                    .sql
-                    .contains("severity=$4 AND status IN ('firing','acknowledged')"),
-                "{}",
-                update.sql
-            );
-        }
-    }
-
     /// A bulk action selects its alarms without a lock, so the write
-    /// re-applies the filter: an alarm raised to critical since the select
-    /// is not resolved by a warning-only bulk resolve.
+    /// re-applies the filter: an alarm acknowledged since the select is not
+    /// resolved by a bulk resolve of the firing ones.
     #[tokio::test]
     async fn a_bulk_action_rechecks_its_filter_in_the_write() {
         let db = Arc::new(
@@ -3156,7 +3077,7 @@ mod tests {
             .bulk_update_alarms(
                 Some(1),
                 BulkAlarmSelector::Matching(AlarmFilters {
-                    severity: Some(AlarmSeverity::Warning),
+                    status: Some(AlarmStatus::Firing),
                     ..Default::default()
                 }),
                 BulkAlarmAction::Resolve,
@@ -3166,7 +3087,7 @@ mod tests {
             .expect("bulk resolve");
         assert!(
             outcome.updated_ids.is_empty(),
-            "the raised alarm was left alone"
+            "the alarm acknowledged meanwhile was left alone"
         );
         drop(service);
         let log = Arc::try_unwrap(db)
@@ -3178,7 +3099,37 @@ mod tests {
             .map(|statement| &statement.sql)
             .find(|sql| sql.starts_with("UPDATE \"alarms\""))
             .expect("the guarded update ran");
-        assert!(update.contains(r#""severity" = "#), "{update}");
+        let (_, condition) = update.split_once(" WHERE ").expect("a condition");
+        assert!(condition.contains(r#""status" = "#), "{update}");
+    }
+
+    /// A recovery goes out at its alarm's severity, or at none when that
+    /// cannot be read. (The routes this selects: `temps-notifications`,
+    /// `a_recovery_selects_the_routes_of_its_alarms_severity`.)
+    #[tokio::test]
+    async fn a_recovery_carries_its_alarms_severity() {
+        for (stored, sent) in [
+            ("critical", Some("critical")),
+            ("warning", Some("warning")),
+            ("info", Some("info")),
+            ("unheard-of", None),
+        ] {
+            let alarm = sample_alarm(1, "outage", stored, "firing");
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[alarm.clone()], [alarm]])
+                .into_connection();
+            let notifications = Arc::new(TrackingNotificationService::new());
+            let service = AlarmService::new(
+                Arc::new(db),
+                notifications.clone(),
+                Arc::new(TrackingJobQueue::new()),
+            );
+            service.resolve_alarm(1, Some(1)).await.expect("resolves");
+            let recovery = notifications.last_notification.lock().expect("lock");
+            let recovery = recovery.as_ref().expect("a recovery was sent");
+            assert!(recovery.title.starts_with("Resolved: "));
+            assert_eq!(recovery.severity.as_deref(), sent, "stored as {stored}");
+        }
     }
 
     // ── AlarmService.resolve_alarm tests ──────────────────────────────

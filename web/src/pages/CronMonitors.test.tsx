@@ -375,6 +375,69 @@ test('a first configuration does not replace one a check-in saved meanwhile', as
   })
 })
 
+async function choose(
+  view: ReturnType<typeof renderCronForm>,
+  field: string,
+  option: string
+) {
+  fireEvent.keyDown(view.getByLabelText(field), { key: 'ArrowDown' })
+  fireEvent.click(await view.findByRole('option', { name: option }))
+}
+
+/** Tries an interval, then returns to the crontab the form was loaded with. */
+async function toggleSchedule(view: ReturnType<typeof renderCronForm>) {
+  await choose(view, 'Schedule type', 'Interval')
+  fireEvent.change(view.getByLabelText('Interval'), { target: { value: '3' } })
+  await choose(view, 'Schedule type', 'Crontab')
+}
+
+test('a schedule tried and undone is not an edit when a check-in configured the monitor meanwhile', async () => {
+  const bodies: Record<string, unknown>[] = []
+  serveMonitorWrites(bodies, undefined, {
+    configured: false,
+    configuredMeanwhile: {
+      schedule: { type: 'crontab', value: '0 0 * * *' },
+      timezone: 'UTC',
+      checkin_margin: 1,
+      max_runtime: 30,
+      failure_issue_threshold: 1,
+      recovery_threshold: 1,
+    },
+  })
+  const view = renderCronForm('/check-ins/4/edit')
+  const form = (await view.findByLabelText('Alarm severity')).closest('form')!
+  await toggleSchedule(view)
+  await choose(view, 'Alarm severity', 'Critical')
+  await act(async () => {
+    fireEvent.submit(form)
+  })
+  await view.findByText('This monitor was configured while you were editing')
+  expect(
+    (view.getByLabelText('Crontab expression') as HTMLInputElement).value
+  ).toBe('0 0 * * *')
+  expect(view.getByLabelText('Alarm severity').textContent).toBe('Critical')
+
+  await act(async () => {
+    fireEvent.submit(form)
+  })
+  await waitFor(() => expect(bodies.length).toBe(2))
+  expect(bodies[1]).toEqual({ config: { severity: 'critical' } })
+})
+
+test('a schedule tried and undone is not sent with an edit', async () => {
+  const bodies: Record<string, unknown>[] = []
+  serveMonitorWrites(bodies)
+  const view = renderCronForm('/check-ins/4/edit')
+  const form = (await view.findByLabelText('Alarm severity')).closest('form')!
+  await toggleSchedule(view)
+  await choose(view, 'Alarm severity', 'Info')
+  await act(async () => {
+    fireEvent.submit(form)
+  })
+  await waitFor(() => expect(bodies.length).toBe(1))
+  expect(bodies[0]).toEqual({ config: { severity: 'info' } })
+})
+
 test('a monitor page checks notification delivery at the monitor severity', async () => {
   const urls: URL[] = []
   serveMonitorWrites([], urls)

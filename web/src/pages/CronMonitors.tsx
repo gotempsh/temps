@@ -720,28 +720,6 @@ const cronFormSchema = z
   })
 type CronFormValues = z.infer<typeof cronFormSchema>
 
-/**
- * The fields of `config` edited in the form. A value loaded in an older tab
- * must not undo a change saved since in another, so an edit sends only what
- * was changed here; the server keeps the rest.
- */
-function changedConfig(
-  config: MonitorConfig,
-  dirty: (name: keyof CronFormValues) => boolean
-): MonitorConfigPatch {
-  const patch: MonitorConfigPatch = {}
-  if ((['kind', 'cron', 'interval', 'unit'] as const).some(dirty))
-    patch.schedule = config.schedule
-  if (dirty('timezone')) patch.timezone = config.timezone
-  if (dirty('margin')) patch.checkin_margin = config.checkin_margin
-  if (dirty('runtime')) patch.max_runtime = config.max_runtime
-  if (dirty('failures'))
-    patch.failure_issue_threshold = config.failure_issue_threshold
-  if (dirty('recoveries')) patch.recovery_threshold = config.recovery_threshold
-  if (dirty('severity')) patch.severity = config.severity
-  return patch
-}
-
 /** The form's values for `config`, or its defaults for a monitor without one. */
 function configValues(config?: MonitorConfig | null) {
   const schedule = config?.schedule
@@ -760,6 +738,66 @@ function configValues(config?: MonitorConfig | null) {
     recoveries: String(config?.recovery_threshold ?? 1),
     severity: config?.severity ?? 'warning',
   } satisfies Partial<CronFormValues>
+}
+
+/** The configuration `values` describe. Only the fields of the chosen
+ * schedule type count: the other type's keep whatever was typed in them. */
+function formConfig(values: ReturnType<typeof configValues>) {
+  return {
+    schedule:
+      values.kind === 'crontab'
+        ? { type: 'crontab', value: values.cron }
+        : {
+            type: 'interval',
+            value: Number(values.interval),
+            unit: values.unit,
+          },
+    timezone: values.timezone,
+    checkin_margin: Number(values.margin),
+    max_runtime: Number(values.runtime),
+    failure_issue_threshold: Number(values.failures),
+    recovery_threshold: Number(values.recoveries),
+    severity: values.severity,
+  } satisfies MonitorConfig
+}
+
+/** The form fields behind each part of the configuration. */
+const configFields = {
+  schedule: ['kind', 'cron', 'interval', 'unit'],
+  timezone: ['timezone'],
+  checkin_margin: ['margin'],
+  max_runtime: ['runtime'],
+  failure_issue_threshold: ['failures'],
+  recovery_threshold: ['recoveries'],
+  severity: ['severity'],
+} as const satisfies Record<keyof MonitorConfig, (keyof CronFormValues)[]>
+
+/** The parts of the configuration whose value in the form differs from
+ * `loaded`, the one the form was filled from. */
+function editedParts(
+  values: CronFormValues,
+  loaded: MonitorConfig | null
+): (keyof MonitorConfig)[] {
+  const now = formConfig(values)
+  const before = formConfig(configValues(loaded))
+  return (Object.keys(configFields) as (keyof MonitorConfig)[]).filter(
+    (part) => JSON.stringify(now[part]) !== JSON.stringify(before[part])
+  )
+}
+
+/**
+ * What an edit sends: only the parts changed in the form. A value loaded in
+ * an older tab must not undo a change saved since in another, and the server
+ * keeps what is not sent.
+ */
+function changedConfig(
+  values: CronFormValues,
+  loaded: MonitorConfig | null
+): MonitorConfigPatch {
+  const config = formConfig(values)
+  return Object.fromEntries(
+    editedParts(values, loaded).map((part) => [part, config[part]])
+  )
 }
 
 function CronForm({
@@ -798,31 +836,16 @@ function CronForm({
       path: { project_id: project.id, monitor_id: monitorId },
       throwOnError: true,
     })
-    const edited = form.getValues()
-    const dirty = (name: keyof CronFormValues) =>
-      form.getFieldState(name).isDirty
-    // The schedule is one choice: part of it means nothing in another's.
-    const schedule = ['kind', 'cron', 'interval', 'unit'] as const
-    const others = [
-      'timezone',
-      'margin',
-      'runtime',
-      'failures',
-      'recoveries',
-      'severity',
-    ] as const
-    const kept = [
-      ...(schedule.some(dirty) ? schedule : []),
-      ...others.filter(dirty),
-    ]
+    const values = form.getValues()
+    const kept = editedParts(values, loaded).flatMap((part) =>
+      configFields[part].map((name) => [name, values[name]])
+    )
     setLoaded(current.config ?? null)
     form.reset({
-      slug: edited.slug,
-      environment: edited.environment,
+      ...values,
       ...configValues(current.config),
+      ...Object.fromEntries(kept),
     })
-    for (const name of kept)
-      form.setValue(name, edited[name], { shouldDirty: true })
     cache.setQueryData(
       getCronMonitorOptions({
         path: { project_id: project.id, monitor_id: monitorId },
@@ -832,22 +855,7 @@ function CronForm({
   }
   const save = useMutation({
     mutationFn: async (values: CronFormValues) => {
-      const config: MonitorConfig = {
-        schedule:
-          values.kind === 'crontab'
-            ? { type: 'crontab', value: values.cron }
-            : {
-                type: 'interval',
-                value: Number(values.interval),
-                unit: values.unit,
-              },
-        timezone: values.timezone,
-        checkin_margin: Number(values.margin),
-        max_runtime: Number(values.runtime),
-        failure_issue_threshold: Number(values.failures),
-        recovery_threshold: Number(values.recoveries),
-        severity: values.severity,
-      }
+      const config = formConfig(values)
       if (monitor) {
         const result = await updateCronMonitor({
           path: { project_id: project.id, monitor_id: monitor.id },
@@ -856,10 +864,7 @@ function CronForm({
           // check-in configured it meanwhile.
           body: loaded
             ? {
-                config: changedConfig(
-                  config,
-                  (name) => form.getFieldState(name).isDirty
-                ),
+                config: changedConfig(values, loaded),
               }
             : { config, expect_unconfigured: true },
           throwOnError: true,
@@ -1038,9 +1043,7 @@ function CronForm({
             <Select
               value={kind}
               onValueChange={(v) =>
-                form.setValue('kind', v as CronFormValues['kind'], {
-                  shouldDirty: true,
-                })
+                form.setValue('kind', v as CronFormValues['kind'])
               }
             >
               <SelectTrigger {...props}>
@@ -1075,9 +1078,7 @@ function CronForm({
                 <Select
                   value={unit}
                   onValueChange={(value) =>
-                    form.setValue('unit', value as CronFormValues['unit'], {
-                      shouldDirty: true,
-                    })
+                    form.setValue('unit', value as CronFormValues['unit'])
                   }
                 >
                   <SelectTrigger {...props}>
@@ -1114,15 +1115,13 @@ function CronForm({
         {numeric('Successes before recovery', 'recoveries', 100)}
         <Field
           label="Alarm severity"
-          description="Notification routes filter alarms by severity."
+          description="Notification routes filter alarms by severity. Applies from the next failure. An alarm that is already open keeps its severity."
         >
           {(props) => (
             <Select
               value={severity}
               onValueChange={(value) =>
-                form.setValue('severity', value as CronFormValues['severity'], {
-                  shouldDirty: true,
-                })
+                form.setValue('severity', value as CronFormValues['severity'])
               }
             >
               <SelectTrigger {...props}>

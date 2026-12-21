@@ -186,20 +186,7 @@ pub struct MonitorConfig {
 
 /// Severity of a failing cron monitor's alarm, which notification routes
 /// filter on.
-// Declared from least to most severe: the derived order says which change escalates.
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Default,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    utoipa::ToSchema,
-)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MonitorSeverity {
     Info,
@@ -219,10 +206,6 @@ impl MonitorSeverity {
             .get("severity")
             .and_then(|value| Self::deserialize(value).ok())
             .unwrap_or_default()
-    }
-    /// The severity an alarm row stores, `None` for one this server cannot read.
-    fn of_alarm(severity: &str) -> Option<Self> {
-        Self::deserialize(serde_json::Value::from(severity)).ok()
     }
 }
 impl From<MonitorSeverity> for crate::AlarmSeverity {
@@ -557,8 +540,6 @@ fn sql(text: &str, values: Vec<sea_orm::Value>) -> Statement {
 fn live_scope(project: &str, environment: &str) -> String {
     format!("EXISTS(SELECT 1 FROM projects WHERE id={project} AND NOT is_deleted AND deleted_at IS NULL) AND ({environment} IS NULL OR EXISTS(SELECT 1 FROM environments WHERE id={environment} AND project_id={project} AND deleted_at IS NULL))")
 }
-/// SQL condition that the alarm a monitor links to is open.
-const LINKED_ALARM_OPEN: &str = "EXISTS(SELECT 1 FROM alarms a WHERE a.id=cron_monitors.alarm_id AND a.status IN ('firing','acknowledged'))";
 
 #[derive(Debug, Default)]
 pub struct CheckInIngestResult {
@@ -810,17 +791,11 @@ impl CronMonitorService {
         config: &MonitorConfig,
         now: DateTime<Utc>,
     ) -> Result<(), CronMonitorError> {
-        // A failing monitor's open alarm carries the configured severity, and
-        // only a pending row is synchronized: queue it when the severity
-        // changes, even on a start check-in that records no result. Without
-        // an open alarm there is nothing to change, and queueing it would
-        // raise again a failure an operator has resolved.
-        let severity_changed = MonitorSeverity::configured(&monitor.config) != config.severity;
         monitor.config = serde_json::to_value(config).map_err(|_| CronMonitorError::Invalid {
             reason: "configuration".into(),
         })?;
         monitor.next_expected_at = config.next_after(now)?;
-        tx.execute(sql(&format!("UPDATE cron_monitors SET config=$2,next_expected_at=$3,alarm_pending=alarm_pending OR status='unconfigured' OR ($6 AND {LINKED_ALARM_OPEN}),status=CASE WHEN status='unconfigured' THEN CASE WHEN consecutive_failures >= $4 THEN 'failing' WHEN consecutive_successes >= $5 THEN 'ok' ELSE 'unknown' END ELSE status END WHERE id=$1"),vec![monitor.id.into(),monitor.config.clone().into(),monitor.next_expected_at.into(),(config.failure_issue_threshold as i32).into(),(config.recovery_threshold as i32).into(),severity_changed.into()])).await?;
+        tx.execute(sql("UPDATE cron_monitors SET config=$2,next_expected_at=$3,alarm_pending=alarm_pending OR status='unconfigured',status=CASE WHEN status='unconfigured' THEN CASE WHEN consecutive_failures >= $4 THEN 'failing' WHEN consecutive_successes >= $5 THEN 'ok' ELSE 'unknown' END ELSE status END WHERE id=$1",vec![monitor.id.into(),monitor.config.clone().into(),monitor.next_expected_at.into(),(config.failure_issue_threshold as i32).into(),(config.recovery_threshold as i32).into()])).await?;
         Ok(())
     }
     async fn initialize_deadlines(
@@ -1034,7 +1009,7 @@ impl CronMonitorService {
     pub async fn sync_alarms(&self, alarms: &crate::AlarmService) -> Result<(), CronMonitorError> {
         async {
         let tx = self.db.begin().await?;
-        let pending=tx.query_all(sql("SELECT m.*,a.id AS active_alarm_id,a.severity AS active_alarm_severity FROM cron_monitors m LEFT JOIN alarms a ON a.id=m.alarm_id AND a.project_id=m.project_id AND a.alarm_type='cron_job_failed' AND a.status IN ('firing','acknowledged') AND a.metadata->>'cron_monitor_id'=m.id::text WHERE m.alarm_pending ORDER BY m.id LIMIT 100 FOR UPDATE OF m SKIP LOCKED",vec![])).await?;
+        let pending=tx.query_all(sql("SELECT m.*,a.id AS active_alarm_id FROM cron_monitors m LEFT JOIN alarms a ON a.id=m.alarm_id AND a.project_id=m.project_id AND a.alarm_type='cron_job_failed' AND a.status IN ('firing','acknowledged') AND a.metadata->>'cron_monitor_id'=m.id::text WHERE m.alarm_pending ORDER BY m.id LIMIT 100 FOR UPDATE OF m SKIP LOCKED",vec![])).await?;
         for row in pending {
             let monitor = CronMonitor::from_query_result(&row, "")?;
             let project_id = monitor.project_id;
@@ -1043,7 +1018,6 @@ impl CronMonitorService {
             // The bounded batch joins active alarms. A manually resolved
             // historical link cannot suppress the next failing run.
             let mut alarm_id: Option<i32> = row.try_get("", "active_alarm_id")?;
-            let mut alarm_severity: Option<String> = row.try_get("", "active_alarm_severity")?;
             // A failure an operator resolved, or whose project or environment
             // is deleted: it raises nothing until a later run fails.
             let mut settled = false;
@@ -1051,29 +1025,26 @@ impl CronMonitorService {
                 if alarm_id.is_none() {
                     // Recover the link if the process stopped after AlarmService
                     // committed but before this transaction committed its pointer.
-                    let lost=tx.query_one(sql("SELECT id,severity FROM alarms WHERE project_id=$1 AND alarm_type='cron_job_failed' AND status IN ('firing','acknowledged') AND metadata->>'cron_monitor_id'=$2 ORDER BY id DESC LIMIT 1",vec![monitor.project_id.into(),monitor.id.to_string().into()])).await?;
-                    if let Some(lost) = lost {
-                        alarm_id = Some(lost.try_get("", "id")?);
-                        alarm_severity = Some(lost.try_get("", "severity")?);
-                    }
+                    alarm_id=tx.query_one(sql("SELECT id FROM alarms WHERE project_id=$1 AND alarm_type='cron_job_failed' AND status IN ('firing','acknowledged') AND metadata->>'cron_monitor_id'=$2 ORDER BY id DESC LIMIT 1",vec![monitor.project_id.into(),monitor.id.to_string().into()])).await?.map(|r|r.try_get("","id")).transpose()?;
                 }
-                let configured = MonitorSeverity::configured(&monitor.config);
-                if !Self::scope_is_live(&tx, monitor.project_id, monitor.environment_id).await?
-                    || (alarm_id.is_none() && Self::resolved_since_last_failure(&tx, &monitor).await?)
-                {
-                    alarm_id = monitor.alarm_id;
-                    settled = true;
-                } else if let (Some(id), Some(active)) = (alarm_id, &alarm_severity) {
-                    // A severity change does not reset the monitor, so its
-                    // alarm may be open at the previous one. Only a raise is
-                    // carried onto it; a lower severity applies to the next.
-                    if MonitorSeverity::of_alarm(active).is_none_or(|active| configured > active) {
-                        let request = self.failure_alarm_request(&monitor, configured).await?;
-                        alarms.escalate_alarm(id, active, &request).await.map_err(|source| CronMonitorError::from(source).with_context("escalate cron failure alarm", Some(monitor.project_id), Some(monitor.id)))?;
+                // An open alarm keeps the severity it was paged at: a changed
+                // one applies from the next failure.
+                if alarm_id.is_none() {
+                    settled = !Self::scope_is_live(&tx, monitor.project_id, monitor.environment_id).await?
+                        || Self::resolved_since_last_failure(&tx, &monitor).await?;
+                    if settled {
+                        alarm_id = monitor.alarm_id;
+                    } else {
+                        let recent = self.runs(monitor.project_id, monitor.id, 1, 0).await?;
+                        alarm_id=alarms.fire_alarm(crate::FireAlarmRequest {
+                            project_id:Some(monitor.project_id),environment_id:monitor.environment_id,
+                            deployment_id:None,container_id:None,service_id:None,
+                            alarm_type:crate::AlarmType::CronJobFailed,severity:MonitorSeverity::configured(&monitor.config).into(),
+                            title:format!("Cron monitor {} is failing", monitor.slug),
+                            message:format!("Latest run: {}. Consecutive failures: {}; consecutive successes: {}. Recovery requires {} successful runs.",recent.first().map(|run|run.status.as_str()).unwrap_or("unknown"),monitor.consecutive_failures,monitor.consecutive_successes,monitor.config["recovery_threshold"]),
+                            metadata:Some(serde_json::json!({"cron_monitor_id":monitor.id,"monitor_slug":monitor.slug,"config":monitor.config,"latest_run":recent.first(),"consecutive_failures":monitor.consecutive_failures})),
+                        }).await.map_err(|source| CronMonitorError::from(source).with_context("raise cron failure alarm", Some(monitor.project_id), Some(monitor.id)))?;
                     }
-                } else {
-                    let request = self.failure_alarm_request(&monitor, configured).await?;
-                    alarm_id=alarms.fire_alarm(request).await.map_err(|source| CronMonitorError::from(source).with_context("raise cron failure alarm", Some(monitor.project_id), Some(monitor.id)))?;
                 }
             } else if monitor.status == "ok" || monitor.status == "unknown" || !monitor.enabled {
                 if let Some(id) = alarm_id {
@@ -1106,22 +1077,6 @@ impl CronMonitorService {
             return Ok(false);
         };
         Ok(tx.query_one(sql("SELECT a.id FROM alarms a WHERE a.id=$1 AND a.status='resolved' AND NOT EXISTS(SELECT 1 FROM cron_monitor_runs r WHERE r.monitor_id=$2 AND r.status IN ('error','missed','timeout') AND r.finished_at > a.resolved_at)",vec![alarm.into(),monitor.id.into()])).await?.is_some())
-    }
-    /// The alarm a failing monitor raises, or is escalated with.
-    async fn failure_alarm_request(
-        &self,
-        monitor: &CronMonitor,
-        severity: MonitorSeverity,
-    ) -> Result<crate::FireAlarmRequest, CronMonitorError> {
-        let recent = self.runs(monitor.project_id, monitor.id, 1, 0).await?;
-        Ok(crate::FireAlarmRequest {
-            project_id:Some(monitor.project_id),environment_id:monitor.environment_id,
-            deployment_id:None,container_id:None,service_id:None,
-            alarm_type:crate::AlarmType::CronJobFailed,severity:severity.into(),
-            title:format!("Cron monitor {} is failing", monitor.slug),
-            message:format!("Latest run: {}. Consecutive failures: {}; consecutive successes: {}. Recovery requires {} successful runs.",recent.first().map(|run|run.status.as_str()).unwrap_or("unknown"),monitor.consecutive_failures,monitor.consecutive_successes,monitor.config["recovery_threshold"]),
-            metadata:Some(serde_json::json!({"cron_monitor_id":monitor.id,"monitor_slug":monitor.slug,"config":monitor.config,"latest_run":recent.first(),"consecutive_failures":monitor.consecutive_failures})),
-        })
     }
     pub fn start(self: &Arc<Self>, alarms: Arc<crate::AlarmService>) {
         let service = self.clone();

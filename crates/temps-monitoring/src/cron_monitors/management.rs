@@ -336,20 +336,11 @@ impl CronMonitorService {
         if enabled && config.is_none() {
             return Err(CronMonitorError::Invalid { reason: "configure a schedule before resuming".into() });
         }
-        // Severity only chooses the failure alarm's severity, so changing it
-        // alone keeps the monitor's health: resetting a failing monitor would
-        // resolve its open alarm while the job still fails. Its open alarm is
-        // queued instead, and `sync_alarms` raises it as it does for an SDK
-        // check-in that changes the severity.
-        //
-        // An edit only ever changes an alarm that is open: without one there
-        // is nothing to queue, and queueing a failing monitor would raise
-        // again a failure an operator has resolved.
+        // Severity applies from the next failure, so changing it alone keeps
+        // the monitor's health: resetting a failing monitor would resolve its
+        // open alarm while the job still fails.
         let health_config_changed = changed_config
             && without_severity(stored.as_ref(), id)? != without_severity(config.as_ref(), id)?;
-        let severity_changed = changed_config
-            && MonitorSeverity::configured(&monitor.config)
-                != config.as_ref().map(|config| config.severity).unwrap_or_default();
         let reset = health_config_changed || (!old_enabled && enabled);
         let next = if reset {
             config
@@ -361,7 +352,7 @@ impl CronMonitorService {
         };
         let json = serde_json::to_value(&config)
             .map_err(|_| CronMonitorError::Invalid { reason: "configuration could not be encoded".into() })?;
-        tx.execute(sql(&format!("UPDATE cron_monitors SET enabled=$2,config=$3,managed_config=managed_config OR $4,next_expected_at=$5,status=CASE WHEN $6 THEN 'unknown' ELSE status END,consecutive_failures=CASE WHEN $6 THEN 0 ELSE consecutive_failures END,consecutive_successes=CASE WHEN $6 THEN 0 ELSE consecutive_successes END,alarm_pending=alarm_pending OR (($6 OR $7 OR NOT $2) AND {LINKED_ALARM_OPEN}) WHERE id=$1"),vec![id.into(),enabled.into(),json.into(),changed_config.into(),next.into(),reset.into(),severity_changed.into()])).await?;
+        tx.execute(sql("UPDATE cron_monitors SET enabled=$2,config=$3,managed_config=managed_config OR $4,next_expected_at=$5,status=CASE WHEN $6 THEN 'unknown' ELSE status END,consecutive_failures=CASE WHEN $6 THEN 0 ELSE consecutive_failures END,consecutive_successes=CASE WHEN $6 THEN 0 ELSE consecutive_successes END,alarm_pending=alarm_pending OR $6 OR NOT $2 WHERE id=$1",vec![id.into(),enabled.into(),json.into(),changed_config.into(),next.into(),reset.into()])).await?;
         if reset {
             if let Some(config) = &config {
                 tx.execute(sql("UPDATE cron_monitor_runs SET deadline_at=CASE WHEN $3 THEN $4 ELSE started_at END + $2::int * INTERVAL '1 minute' WHERE monitor_id=$1 AND status='in_progress'",vec![id.into(),(config.max_runtime as i32).into(),(!old_enabled && enabled).into(),now.into()])).await?;
@@ -449,7 +440,7 @@ mod tests {
         let statements = log
             .iter()
             .flat_map(|transaction| transaction.statements())
-            .map(|statement| statement.sql.clone())
+            .map(|statement| format!("{} {:?}", statement.sql, statement.values))
             .collect();
         (result, statements)
     }
@@ -459,14 +450,18 @@ mod tests {
             "severity": "critical",
         })
     }
-    /// An edit queues its monitor only for an alarm that is still open, so it
-    /// cannot raise again a failure an operator resolved. (Its effect on a
-    /// real database: `an_edit_does_not_reopen_an_alarm_resolved_by_hand`.)
+    /// Changing only the severity of a failing monitor keeps its health, so
+    /// its open alarm is not resolved while the job still fails, and queues
+    /// no sweep. Any other change resets it. (On a real database:
+    /// `a_managed_severity_change_leaves_the_open_alarm_alone`.)
     #[tokio::test]
-    async fn an_edit_queues_a_monitor_only_for_its_open_alarm() {
-        for edit in [
-            serde_json::json!({"config": {"severity": "info"}}),
-            serde_json::json!({"config": {"failure_issue_threshold": 3}}),
+    async fn an_edit_resets_a_monitor_unless_only_its_severity_changed() {
+        for (edit, reset) in [
+            (serde_json::json!({"config": {"severity": "info"}}), false),
+            (
+                serde_json::json!({"config": {"failure_issue_threshold": 3}}),
+                true,
+            ),
         ] {
             let (result, statements) = edited(critical(), edit).await;
             result.unwrap();
@@ -474,10 +469,11 @@ mod tests {
                 .iter()
                 .find(|sql| sql.starts_with("UPDATE cron_monitors SET enabled"))
                 .unwrap();
+            // $6 resets the health, and is the only reason but a pause to queue.
+            assert!(update.contains("status=CASE WHEN $6 THEN 'unknown'"));
+            assert!(update.contains("alarm_pending=alarm_pending OR $6 OR NOT $2 WHERE"));
             assert!(
-                update.contains(&format!(
-                    "alarm_pending=alarm_pending OR (($6 OR $7 OR NOT $2) AND {LINKED_ALARM_OPEN})"
-                )),
+                update.ends_with(&format!("Bool(Some({reset}))]))")),
                 "{update}"
             );
         }

@@ -18,7 +18,7 @@
 //! human-readable `resolution_detail`), so the UI and API can tell an
 //! automatic recovery from an operator's manual resolve.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::Utc;
 use sea_orm::{DatabaseBackend, FromQueryResult, Statement, Value};
@@ -355,18 +355,39 @@ impl AlarmService {
         }
     }
 
-    /// One recovery notification for a container whose alarms cleared,
-    /// carrying the recorded `resolution_detail` of each.
+    /// One recovery notification for a container whose alarms cleared, or one
+    /// per severity they had, since each severity has its own routes.
     async fn send_container_recovery_notification(
         &self,
         container_id: i32,
         resolved: &[alarms::Model],
     ) {
+        let mut by_severity: BTreeMap<&str, Vec<&alarms::Model>> = BTreeMap::new();
+        for alarm in resolved {
+            by_severity.entry(&alarm.severity).or_default().push(alarm);
+        }
+        let mixed = by_severity.len() > 1;
+        for alarms in by_severity.values() {
+            self.send_recovery_of_one_severity(container_id, alarms, mixed)
+                .await;
+        }
+    }
+
+    /// The recovery of container alarms sharing a severity, carrying the
+    /// recorded `resolution_detail` of each. When others `mixed` with them
+    /// recover on their own, the title says the severity: notifications are
+    /// throttled by title, so equal ones would hold each other back.
+    async fn send_recovery_of_one_severity(
+        &self,
+        container_id: i32,
+        resolved: &[&alarms::Model],
+        mixed: bool,
+    ) {
         let [first, ..] = resolved else {
             return;
         };
         let mut details: Vec<&str> = Vec::new();
-        for detail in resolved.iter().filter_map(resolution_detail) {
+        for detail in resolved.iter().copied().filter_map(resolution_detail) {
             if !details.contains(&detail) {
                 details.push(detail);
             }
@@ -402,13 +423,18 @@ impl AlarmService {
         let notification = NotificationData {
             id: uuid::Uuid::new_v4().to_string(),
             title: format!(
-                "Resolved: {} alarms for container '{container_name}'",
-                resolved.len()
+                "Resolved: {}{} alarms for container '{container_name}'",
+                resolved.len(),
+                if mixed {
+                    format!(" {}", first.severity)
+                } else {
+                    String::new()
+                }
             ),
             message: format!("{}\nResolved: {}.", details.join("\n"), counts.join(", ")),
             notification_type: NotificationType::Info,
             priority: NotificationPriority::Normal,
-            severity: None,
+            severity: super::recovery_severity(first),
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: false,
@@ -433,7 +459,7 @@ fn resolution_detail(alarm: &alarms::Model) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::alarm_db;
+    use super::super::test_support::{alarm_db, RecordingJobs, RecordingNotifications};
     use super::*;
     use chrono::Duration;
     use sea_orm::{ActiveModelTrait, Set};
@@ -557,6 +583,70 @@ mod tests {
             .unwrap();
         assert!(again.is_empty());
         assert_eq!(fx.notifications.sent().len(), 1);
+    }
+
+    /// Alarms of one container that recover together are announced on the
+    /// routes of each severity they had, under titles that do not throttle
+    /// one another.
+    #[tokio::test]
+    async fn a_container_recovers_once_per_severity_its_alarms_had() {
+        let alarm = |id: i32, severity: &str| alarms::Model {
+            id,
+            project_id: None,
+            environment_id: None,
+            deployment_id: None,
+            container_id: Some(7),
+            service_id: None,
+            alarm_type: "high_cpu".into(),
+            severity: severity.into(),
+            status: "resolved".into(),
+            title: format!("Synthetic alarm {id}"),
+            message: None,
+            metadata: Some(serde_json::json!({"container_name": "web"})),
+            fired_at: Utc::now(),
+            acknowledged_at: None,
+            acknowledged_by: None,
+            resolved_at: None,
+            silenced_until: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        for (severities, expected) in [
+            (
+                vec!["critical", "critical"],
+                vec![("Resolved: 2 alarms for container 'web'", "critical")],
+            ),
+            (
+                vec!["warning", "critical", "warning", "critical", "info"],
+                vec![
+                    (
+                        "Resolved: 2 critical alarms for container 'web'",
+                        "critical",
+                    ),
+                    ("Resolved: Synthetic alarm 4", "info"),
+                    ("Resolved: 2 warning alarms for container 'web'", "warning"),
+                ],
+            ),
+        ] {
+            let notifications = std::sync::Arc::new(RecordingNotifications::default());
+            let service = AlarmService::new(
+                std::sync::Arc::new(
+                    sea_orm::MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
+                ),
+                notifications.clone(),
+                std::sync::Arc::new(RecordingJobs::default()),
+            );
+            let resolved: Vec<_> = (0..).zip(severities).map(|(id, s)| alarm(id, s)).collect();
+            service
+                .send_container_recovery_notification(7, &resolved)
+                .await;
+            let sent = notifications.sent();
+            let sent: Vec<_> = sent
+                .iter()
+                .map(|sent| (sent.title.as_str(), sent.severity.as_deref().unwrap_or("-")))
+                .collect();
+            assert_eq!(sent, expected);
+        }
     }
 
     #[tokio::test]

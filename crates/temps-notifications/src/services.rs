@@ -3867,7 +3867,7 @@ fn episode_marked(metadata: &str, marker: &str) -> bool {
 }
 
 /// The core trait's notification as this crate's.
-fn notification_from_core(notification_data: NotificationData) -> Notification {
+pub(crate) fn notification_from_core(notification_data: NotificationData) -> Notification {
     Notification {
         id: notification_data.id,
         title: notification_data.title,

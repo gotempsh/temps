@@ -895,6 +895,151 @@ mod tests {
         ));
     }
 
+    /// Keeps the notification it is given, as delivery reads it.
+    #[derive(Default)]
+    struct Kept(std::sync::Mutex<Option<crate::types::Notification>>);
+    #[async_trait::async_trait]
+    impl temps_core::notifications::NotificationService for Kept {
+        async fn send_notification(
+            &self,
+            sent: temps_core::notifications::NotificationData,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            *self.0.lock().expect("lock") = Some(crate::services::notification_from_core(sent));
+            Ok(())
+        }
+        async fn send_email(
+            &self,
+            _: temps_core::notifications::EmailMessage,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+        async fn is_configured(
+            &self,
+        ) -> Result<bool, temps_core::notifications::NotificationError> {
+            Ok(true)
+        }
+    }
+    struct NoJobs;
+    #[async_trait::async_trait]
+    impl temps_core::JobQueue for NoJobs {
+        async fn send(&self, _: temps_core::Job) -> Result<(), temps_core::jobs::QueueError> {
+            Ok(())
+        }
+        fn subscribe(&self) -> Box<dyn temps_core::JobReceiver> {
+            unreachable!("nothing here reads jobs")
+        }
+    }
+    /// The severity delivery routes the recovery of a `stored` alarm at, by
+    /// resolving one through the alarm service.
+    async fn recovery_routed_at(stored: &str) -> NotificationSeverity {
+        let now = Utc::now();
+        let alarm = temps_entities::alarms::Model {
+            id: 1,
+            project_id: None,
+            environment_id: None,
+            deployment_id: None,
+            container_id: None,
+            service_id: None,
+            alarm_type: "outage".into(),
+            severity: stored.into(),
+            status: "firing".into(),
+            title: "Synthetic outage".into(),
+            message: None,
+            metadata: None,
+            fired_at: now,
+            acknowledged_at: None,
+            acknowledged_by: None,
+            resolved_at: None,
+            silenced_until: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([[alarm.clone()], [alarm]])
+            .into_connection();
+        let kept = Arc::new(Kept::default());
+        temps_alarms::AlarmService::new(Arc::new(db), kept.clone(), Arc::new(NoJobs))
+            .resolve_alarm(1, None)
+            .await
+            .expect("the alarm resolves");
+        let recovery = kept.0.lock().expect("lock").take();
+        recovery.expect("a recovery was sent").effective_severity()
+    }
+
+    /// The all-clear of an alarm selects the routes its failure selected: a
+    /// critical-only route hears that a critical alarm recovered, and a
+    /// warning-only route does not.
+    #[tokio::test]
+    async fn a_recovery_selects_the_routes_of_its_alarms_severity() {
+        for (stored, selected) in [("critical", 1), ("warning", 2), ("info", 3)] {
+            let now = Utc::now();
+            let routes = [(1, "critical"), (2, "warning"), (3, "info")].map(|(id, severity)| {
+                notification_routes::Model {
+                    id,
+                    name: format!("{severity} only"),
+                    enabled: true,
+                    min_severity: severity.into(),
+                    max_severity: severity.into(),
+                    catch_all_provider_id: None,
+                    created_at: now,
+                    updated_at: now,
+                }
+            });
+            let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([routes])
+                .append_query_results([Vec::<notification_route_providers::Model>::new()])
+                .into_connection();
+            let (routed, _) = NotificationRoutingService::new(Arc::new(db))
+                .routed_providers(recovery_routed_at(stored).await)
+                .await
+                .expect("routing resolves");
+            assert_eq!(routed, vec![selected], "recovery of a {stored} alarm");
+        }
+    }
+    /// The same, down to the providers of stored routes.
+    #[tokio::test]
+    async fn a_recovery_reaches_the_providers_of_its_alarms_severity() {
+        let test_db = routing_test_database_or_skip!();
+        let service = NotificationRoutingService::new(test_db.connection_arc());
+        let now = Utc::now();
+        let mut providers = Vec::new();
+        for severity in ["critical", "warning"] {
+            let provider = notification_providers::ActiveModel {
+                name: Set(format!("Synthetic {severity}")),
+                provider_type: Set("slack".to_string()),
+                config: Set("test-config".to_string()),
+                enabled: Set(true),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(test_db.db.as_ref())
+            .await
+            .expect("provider should insert");
+            service
+                .create(CreateNotificationRoute {
+                    name: format!("Synthetic {severity} only"),
+                    enabled: true,
+                    min_severity: severity.to_string(),
+                    max_severity: severity.to_string(),
+                    provider_ids: vec![provider.id],
+                })
+                .await
+                .expect("route should create");
+            providers.push((severity, provider.id));
+        }
+        for (severity, provider) in providers {
+            let reached: Vec<i32> = service
+                .resolve_provider_models(recovery_routed_at(severity).await)
+                .await
+                .expect("routing resolves")
+                .into_iter()
+                .map(|reached| reached.id)
+                .collect();
+            assert_eq!(reached, vec![provider], "recovery of a {severity} alarm");
+        }
+    }
+
     #[tokio::test]
     async fn route_crud_filters_severity_ranges_and_providers() {
         let test_db = routing_test_database_or_skip!();
