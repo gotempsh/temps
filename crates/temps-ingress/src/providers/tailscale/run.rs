@@ -85,12 +85,15 @@ pub trait TailscaleOps: Send + Sync {
     async fn node_serves(&self, node_id: i32, hostname: &str) -> Result<bool, String>;
     /// The workers with an active Serve entry for `hostname`, on any node,
     /// that a later setup references: one made after `changed_at`, when run
-    /// `run_id` changed the address.
+    /// `run_id` changed the address. Only entries for the run's own
+    /// addresses count: `address_ids`, and the address as attached to the
+    /// run's own environment now.
     async fn nodes_serving(
         &self,
         run_id: i32,
         hostname: &str,
         changed_at: temps_core::DBDateTime,
+        address_ids: &[String],
     ) -> Result<Vec<String>, String>;
     /// The Service run `creator_run_id` of this install journaled as
     /// `created`, with when: `None` when no journal records creating it.
@@ -1157,8 +1160,12 @@ impl ProviderRun for TailscaleRun<'_> {
         run_id: i32,
         hostname: &str,
         changed_at: temps_core::DBDateTime,
+        address_ids: &[String],
     ) -> Result<Option<String>, String> {
-        let nodes = self.ops.nodes_serving(run_id, hostname, changed_at).await?;
+        let nodes = self
+            .ops
+            .nodes_serving(run_id, hostname, changed_at, address_ids)
+            .await?;
         Ok(nodes
             .first()
             .map(|node| format!("{node} still serves it for another setup")))

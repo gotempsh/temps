@@ -231,8 +231,10 @@ describe('runs', () => {
       record_type: 'A',
       content: '203.0.113.5',
     }
-    const undone = run({
-      state: 'undone',
+    // Undo removed some, kept one on purpose, and failed on one: the run
+    // keeps its state until a retry settles the rest.
+    const partly = run({
+      state: 'failed',
       created: [],
       undo: [
         { resource: domain, label: 'Detached app.example.com', ok: true },
@@ -250,12 +252,42 @@ describe('runs', () => {
         },
       ],
     })
-    const { removed, kept, failed } = undoResultsByOutcome(undone)
+    const { removed, kept, failed } = undoResultsByOutcome(partly)
     expect(removed.map((u) => u.label)).toEqual(['Detached app.example.com'])
     expect(kept.map((u) => u.kept)).toEqual(['recorded before ids were kept'])
     expect(failed.map((u) => u.error)).toEqual(['the provider is down'])
     // A run undone with a record kept on purpose offers no second undo.
+    const undone = run({
+      state: 'undone',
+      created: [],
+      undo: partly.undo.filter((u) => u.ok),
+    })
+    expect(undoResultsByOutcome(undone).kept).toHaveLength(1)
     expect(canUndoRun(undone)).toBe(false)
+  })
+
+  test('an undone run shows no failure an earlier attempt reported', () => {
+    const record = {
+      type: 'dns_record' as const,
+      hostname: 'app.example.com',
+      label: 'app',
+      record_type: 'A',
+      content: '203.0.113.5',
+    }
+    const failedFirst = {
+      resource: record,
+      label: 'Removed the record',
+      ok: false,
+      error: 'the provider timed out',
+    }
+    const stillFailing = run({
+      state: 'failed',
+      created: [],
+      undo: [failedFirst],
+    })
+    expect(undoResultsByOutcome(stillFailing).failed).toHaveLength(1)
+    const undone = run({ state: 'undone', created: [], undo: [failedFirst] })
+    expect(undoResultsByOutcome(undone).failed).toEqual([])
   })
 
   test('the undone toast says when something was kept on purpose', () => {

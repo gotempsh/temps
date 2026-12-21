@@ -3077,6 +3077,7 @@ impl ReachabilityService {
         let settled = settle_undo(state, &outcome);
         let mut all = record.undo.clone();
         merge_undo_results(&mut all, outcome.results.iter().cloned());
+        forget_settled_failures(&mut all, &journal, settled.undone);
         let mut active: reachability_runs::ActiveModel = row.into();
         active.journal = Set(serde_json::to_value(&journal).unwrap_or(Value::Array(vec![])));
         active.undo = Set(Some(serde_json::to_value(&all).unwrap_or(Value::Null)));
@@ -3190,9 +3191,10 @@ impl ReachabilityService {
         let (read_state, read_at) = (row.state.clone(), row.updated_at);
         let mut active: reachability_runs::ActiveModel = row.into();
         active.journal = Set(serde_json::to_value(&record.journal).unwrap_or(Value::Array(vec![])));
-        if let Some(kept) = &kept {
+        if kept.is_some() || settled {
             let mut all = record.undo.clone();
-            merge_undo_results(&mut all, [kept.clone()]);
+            merge_undo_results(&mut all, kept.iter().cloned());
+            forget_settled_failures(&mut all, &record.journal, settled);
             active.undo = Set(Some(serde_json::to_value(&all).unwrap_or(Value::Null)));
         }
         active.updated_at = Set(now);
@@ -3585,7 +3587,7 @@ impl LiveOps {
     /// `host` as attached to the run's own environment. An address on any
     /// other environment, or a run without one, is never read or changed
     /// here: a run, or its undo, only ever acts on its own addresses.
-    async fn own_address(
+    pub(crate) async fn own_address(
         &self,
         host: &str,
     ) -> Result<Option<project_custom_domains::Model>, String> {
@@ -3641,6 +3643,28 @@ pub(crate) fn merge_undo_results(
         all.retain(|earlier| earlier.resource != result.resource);
         all.push(result);
     }
+}
+
+/// Drop what earlier attempts reported as failed for a resource that is
+/// settled now: its journal entry is gone (`absent`) or kept on purpose,
+/// whether this attempt settled it with a result of its own or found it
+/// already settled (a record a retry finds gone reports nothing). A run that
+/// is undone has nothing left to retry, so no failure of it stands. What
+/// each attempt reported is audited as it was; this is only where the run
+/// stands now.
+pub(crate) fn forget_settled_failures(
+    all: &mut Vec<UndoResult>,
+    journal: &[JournalEntry],
+    undone: bool,
+) {
+    all.retain(|result| {
+        result.ok
+            || (!undone
+                && !journal.iter().any(|entry| {
+                    matches!(entry.state, JournalState::Absent | JournalState::Kept)
+                        && entry.resource.as_ref() == Some(&result.resource)
+                }))
+    });
 }
 
 /// The result a `keep` decision while undoing settles: the resource is left
@@ -5236,16 +5260,17 @@ type StoredCertificateRow = (
 );
 
 /// What the certificate step finds for `host` among `rows` (name, PEM,
-/// expiry, status): covered by an active row [`active_rows_cover`] accepts,
-/// else its own record if it has one, whatever its state, else nothing.
+/// expiry, status): covered when the row the listener serves `host` from
+/// ([`served_row`]) is active and [`active_rows_cover`] accepts it, else its
+/// own record if it has one, whatever its state, else nothing.
 fn certificate_state_of(
     host: &str,
     rows: &[StoredCertificateRow],
     listener: Listener,
     now: chrono::DateTime<chrono::Utc>,
 ) -> CertificateState {
-    let active: Vec<CertificateRow> = rows
-        .iter()
+    let active: Vec<CertificateRow> = served_row(host, rows, listener)
+        .into_iter()
         .filter(|(_, _, _, status)| status.starts_with("active"))
         .map(|(domain, certificate, expires, _)| (domain.clone(), certificate.clone(), *expires))
         .collect();
@@ -5259,6 +5284,40 @@ fn certificate_state_of(
     } else {
         CertificateState::Missing
     }
+}
+
+/// The row the listener serves `host` from, in the proxy's order
+/// (`tls_cert_loader`): the host's own row whenever it holds a certificate,
+/// expired or not; else, on the control plane, the wildcard covering it;
+/// else the wildcard named after it when its certificate lists `host`. A
+/// valid wildcard never stands in for an expired certificate of the host's
+/// own, which is what the listener hands out.
+fn served_row<'a>(
+    host: &str,
+    rows: &'a [StoredCertificateRow],
+    listener: Listener,
+) -> Option<&'a StoredCertificateRow> {
+    let holding = |name: &str| {
+        rows.iter()
+            .find(|row| row.0.eq_ignore_ascii_case(name) && row.1.is_some())
+    };
+    if let Some(own) = holding(host) {
+        return Some(own);
+    }
+    if listener != Listener::ControlPlane {
+        return None;
+    }
+    domains::wildcard_covering(host)
+        .and_then(|wildcard| holding(&wildcard))
+        .or_else(|| {
+            domains::base_name_wildcard(host)
+                .and_then(|wildcard| holding(&wildcard))
+                .filter(|row| {
+                    row.1.as_deref().is_some_and(|pem| {
+                        temps_core::certificate_names::pem_leaf_lists_dns_name(pem, host)
+                    })
+                })
+        })
 }
 
 /// Where `host` stands for the certificate step, read from `db`. A name
@@ -6821,6 +6880,83 @@ mod tests {
         assert_eq!(now.private_node_id, Some(first.id));
     }
 
+    /// A hostname project A attached and lost (deleted), then project B
+    /// attached and serves through Serve on its own worker. Undoing A's run
+    /// is about A's address only: it never reports A's gone address as kept
+    /// for B's setup, nor names B's worker to A's readers.
+    #[tokio::test]
+    async fn undoing_a_run_never_reports_another_projects_setup_on_a_reused_hostname() {
+        use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+        let Some((test_db, service)) = reachability_service(
+            "undoing_a_run_never_reports_another_projects_setup_on_a_reused_hostname",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let (project_a, environment_a) = seed_environment(db, "reused-a").await;
+        let (project_b, environment_b) = seed_environment(db, "reused-b").await;
+        let theirs = seed_worker(db, "their-worker", "10.100.0.21").await;
+        let gone = seed_custom_domain(db, project_a, environment_a, "myapp.example.com").await;
+        project_custom_domains::Entity::delete_by_id(gone.id)
+            .exec(db)
+            .await
+            .expect("A's address deleted");
+        let taken = seed_custom_domain(db, project_b, environment_b, "myapp.example.com").await;
+        let mut entry: tailnet_serve_entries::ActiveModel =
+            seed_serve_entry(db, &format!("custom:{}", taken.id), "myapp.example.com")
+                .await
+                .into();
+        entry.node_id = Set(theirs.id);
+        entry.node_name = Set("their-worker".into());
+        let entry = entry.update(db).await.expect("their entry");
+        let their_run =
+            seed_run_in(db, project_b, environment_b, RunState::Succeeded, &[], None).await;
+        let changed = Utc::now() - chrono::Duration::hours(1);
+        let row = seed_run_started_now(
+            db,
+            project_a,
+            environment_a,
+            &[JournalEntry {
+                at: changed,
+                pending_since: Some(changed),
+                ..attached(gone.id, "myapp.example.com")
+            }],
+        )
+        .await;
+        // B set its address up after A's run changed A's.
+        seed_serve_ref(db, entry.id, their_run.id).await;
+
+        let attempt = service
+            .undo(project_a, environment_a, row.id)
+            .await
+            .expect("undo");
+        for result in &attempt.results {
+            assert!(result.kept.is_none(), "{result:?}");
+            let shown = format!("{result:?}");
+            assert!(!shown.contains("their-worker"), "{shown}");
+        }
+        let stored = reachability_runs::Entity::find_by_id(row.id)
+            .one(db)
+            .await
+            .expect("read")
+            .expect("run");
+        let stored = format!("{:?} {:?}", stored.undo, stored.error);
+        assert!(!stored.contains("their-worker"), "{stored}");
+        // B's address and its entry are untouched.
+        assert!(project_custom_domains::Entity::find_by_id(taken.id)
+            .one(db)
+            .await
+            .expect("read")
+            .is_some());
+        assert!(tailnet_serve_entries::Entity::find_by_id(entry.id)
+            .one(db)
+            .await
+            .expect("read")
+            .is_some());
+    }
+
     /// A worker node named `name` at `ip`.
     async fn seed_worker(db: &sea_orm::DatabaseConnection, name: &str, ip: &str) -> nodes::Model {
         use sea_orm::{ActiveModelTrait, Set};
@@ -7156,6 +7292,50 @@ mod tests {
             ..JournalEntry::pending(intent.key(0), intent, Utc::now())
         };
         (audience, conflict)
+    }
+
+    /// A removal that failed, then was found already settled by a retry
+    /// (which reports nothing for it), no longer shows as failed; one still
+    /// to retry does. Once the run is undone, no failure stands.
+    #[test]
+    fn a_failure_settled_by_a_retry_no_longer_shows() {
+        let record = RunResource::DnsRecord {
+            hostname: "myapp.example.com".into(),
+            label: "myapp".into(),
+            record_type: "A".into(),
+            content: None,
+        };
+        let other = RunResource::DnsProvider {
+            id: 3,
+            name: "Cloudflare".into(),
+        };
+        let entry = |resource: &RunResource, state: JournalState| JournalEntry {
+            state,
+            resource: Some(resource.clone()),
+            ..JournalEntry::pending(
+                format!("{resource:?}"),
+                Intent::DnsProvider {
+                    name: "Cloudflare".into(),
+                },
+                Utc::now(),
+            )
+        };
+        let failed = vec![
+            UndoResult::failed(record.clone(), "Removed the record", "the provider is down"),
+            UndoResult::failed(other.clone(), "Removed the provider", "still in use"),
+        ];
+        let journal = [
+            entry(&record, JournalState::Absent),
+            entry(&other, JournalState::Done),
+        ];
+        let mut all = failed.clone();
+        forget_settled_failures(&mut all, &journal, false);
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(all[0].resource, other);
+
+        let mut all = failed;
+        forget_settled_failures(&mut all, &journal, true);
+        assert!(all.is_empty(), "{all:?}");
     }
 
     /// The run shows where each resource stands now: a removal that failed
@@ -8015,6 +8195,47 @@ mod tests {
             assert_eq!(
                 certificate_state_of("app.example.com", &[], listener, now),
                 CertificateState::Missing
+            );
+        }
+        // The listener serves the host's own certificate first, expired or
+        // not: a valid wildcard beside it covers nothing, and the expired
+        // one is renewed.
+        let wildcard = {
+            let sans = vec!["*.example.com".to_string(), "example.com".to_string()];
+            let ca = temps_core::node_pki::generate_cluster_ca().expect("cluster CA");
+            let csr =
+                temps_core::node_pki::generate_node_keypair_csr(&sans[0], &sans).expect("csr");
+            temps_core::node_pki::sign_node_csr(&ca.cert_pem, &ca.key_pem, &csr.csr_pem, &sans)
+                .expect("sign")
+                .cert_pem
+        };
+        for (host, wildcard_name) in [
+            ("app.example.com", "*.example.com"),
+            ("example.com", "*.example.com"),
+        ] {
+            let rows = [
+                row(host, expired, "active_renewal_failed"),
+                (
+                    wildcard_name.to_string(),
+                    Some(wildcard.clone()),
+                    current,
+                    "active".to_string(),
+                ),
+            ];
+            assert_eq!(
+                certificate_state_of(host, &rows, Listener::ControlPlane, now),
+                CertificateState::Recorded,
+                "{host}"
+            );
+            // Without a certificate of its own, the wildcard is what it is
+            // served.
+            let mut pending = rows.clone();
+            pending[0].1 = None;
+            pending[0].3 = "pending".to_string();
+            assert_eq!(
+                certificate_state_of(host, &pending, Listener::ControlPlane, now),
+                CertificateState::Covered,
+                "{host}"
             );
         }
         // A wildcard alone is no record of the host's.

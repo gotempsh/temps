@@ -490,12 +490,16 @@ pub trait ProviderRun: Send + Sync {
     /// then keeps the address and the choices on it, however this run's
     /// own resources were settled (now or by an earlier attempt). Something
     /// set up before `changed_at`, when the run first changed the address,
-    /// never counts: undo puts back what it had.
+    /// never counts: undo puts back what it had. Only what serves the run's
+    /// own address counts (`address_ids`, or the address as attached to the
+    /// run's environment now), never another project's that took the
+    /// hostname since.
     async fn serves_address(
         &self,
         _run_id: i32,
         _hostname: &str,
         _changed_at: temps_core::DBDateTime,
+        _address_ids: &[String],
     ) -> Result<Option<String>, String> {
         Ok(None)
     }
@@ -2188,8 +2192,31 @@ impl Runner<'_> {
                     domain: address.clone(),
                     environment_id: input.environment_id,
                 };
+                // An earlier attempt of this run began attaching it and
+                // cannot show what it made (interrupted before it recorded
+                // the row's id). A row there now may be that one, or
+                // another operator's: nothing says which, so it is never
+                // adopted, and never taken as the address as it was before
+                // this run (undo would put that back, opening a private
+                // address to everyone).
+                let began_before =
+                    self.record.journal.iter().any(|e| {
+                        e.key == intent.key(input.run_id) && e.state == JournalState::Absent
+                    });
                 if !self.known(&intent) {
                     match self.ops.find_custom_domain(&address).await {
+                        Ok(Some((_, environment_id)))
+                            if environment_id == input.environment_id && began_before =>
+                        {
+                            return Outcome::Failed(format!(
+                                "{address} is attached to {} now, but this run was interrupted \
+                                 while attaching it, so Temps cannot tell whether it is the \
+                                 address this run made. It left it as it is and changed nothing \
+                                 on it. Check who {address} is for in its domain settings, then \
+                                 set it up again.",
+                                input.environment_name
+                            ));
+                        }
                         Ok(Some((_, environment_id))) if environment_id == input.environment_id => {
                             return Outcome::Skipped(format!(
                                 "Already on {}.",
@@ -2969,6 +2996,33 @@ fn intent_hostname(intent: &Intent) -> Option<String> {
     Some(hostname.trim_end_matches('.').to_ascii_lowercase())
 }
 
+/// The ids of the addresses named `hostname` that this run's journal
+/// records: one it attached, and one it set Serve up for.
+fn journaled_address_ids(journal: &[JournalEntry], hostname: &str) -> Vec<String> {
+    let wanted = hostname.trim_end_matches('.').to_ascii_lowercase();
+    let mut ids: Vec<String> = journal
+        .iter()
+        .filter_map(|entry| match entry.resource.as_ref()? {
+            RunResource::CustomDomain { id, domain }
+                if domain.trim_end_matches('.').eq_ignore_ascii_case(&wanted) =>
+            {
+                Some(temps_core::worker_ingress::private_address_id(true, *id))
+            }
+            RunResource::TailscaleServe {
+                address_id,
+                hostname,
+                ..
+            } if hostname.trim_end_matches('.').eq_ignore_ascii_case(&wanted) => {
+                Some(address_id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 /// When this run first changed each address it journaled: the earliest
 /// applied time (or start of a write, for one resolved later) among its
 /// entries for that address, never when the run was created. A run that
@@ -3055,6 +3109,12 @@ pub async fn undo(
     };
     let journaled = journaled_hostnames(journal);
     let changed = first_changed(journal);
+    // The run's own address ids per address, read before undo touches any
+    // entry.
+    let own_address_ids: std::collections::BTreeMap<String, Vec<String>> = journaled
+        .iter()
+        .map(|hostname| (hostname.clone(), journaled_address_ids(journal, hostname)))
+        .collect();
     // An address no entry names (never expected) counts from the run's
     // earliest change, so a doubt keeps what another setup uses.
     let earliest_change = changed.values().min().copied();
@@ -3209,8 +3269,15 @@ pub async fn undo(
                     .copied()
                     .or(earliest_change)
                     .unwrap_or(now);
+                let address_ids = own_address_ids
+                    .get(&hostname.trim_end_matches('.').to_ascii_lowercase())
+                    .cloned()
+                    .unwrap_or_default();
                 for provider in ops.providers() {
-                    match provider.serves_address(run_id, hostname, changed_at).await {
+                    match provider
+                        .serves_address(run_id, hostname, changed_at, &address_ids)
+                        .await
+                    {
                         Ok(None) => {}
                         Ok(Some(why)) => {
                             kept_addresses.insert(hostname.clone(), why);
@@ -4423,6 +4490,7 @@ mod tests {
             _run_id: i32,
             hostname: &str,
             _changed_at: temps_core::DBDateTime,
+            _address_ids: &[String],
         ) -> Result<Vec<String>, String> {
             self.log(format!("nodes_serving {hostname}"));
             Ok(self.serving.lock().expect("lock").clone())
@@ -5414,6 +5482,57 @@ mod tests {
         );
     }
 
+    /// A private run interrupted while attaching its address, before it
+    /// recorded the row: recovery found nothing it can show it made. The
+    /// resume finds a row under the name and stops there instead of taking
+    /// it as the address as it was before the run (public), which a rollback
+    /// would then put back, opening the private address to everyone.
+    #[tokio::test]
+    async fn a_resumed_private_run_never_adopts_an_address_its_interrupted_attach_may_have_made() {
+        let input = private_input(15);
+        let intent = Intent::CustomDomain {
+            domain: input.address.clone(),
+            environment_id: input.environment_id,
+        };
+        let mut interrupted = RunRecord::new(&input.steps);
+        interrupted.journal = vec![JournalEntry {
+            state: JournalState::Absent,
+            ..JournalEntry::pending(intent.key(input.run_id), intent, chrono::Utc::now())
+        }];
+        interrupted.state = RunState::Interrupted;
+        let ops = Fake {
+            reachable: true,
+            existing_domain: Some((50, input.environment_id)),
+            ..Default::default()
+        };
+        let resumed = resume(&input, interrupted, &ops, &Saved::default(), timing()).await;
+
+        assert_eq!(resumed.state, RunState::Failed, "{:?}", resumed.error);
+        assert!(
+            resumed
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("cannot tell whether it is the address this run made")),
+            "{:?}",
+            resumed.error
+        );
+        let calls = ops.calls();
+        assert!(
+            !calls.iter().any(|c| c.starts_with("set_address_audience")
+                || c.starts_with("attach_domain")
+                || c.starts_with("write_dns_record")),
+            "{calls:?}"
+        );
+        assert!(
+            !resumed
+                .journal
+                .iter()
+                .any(|e| matches!(e.intent, Intent::AddressAudience { .. })),
+            "no audience is recorded with a made-up earlier state: {:?}",
+            resumed.journal
+        );
+    }
+
     /// A move between workers: `homelab.example.com` was bound to worker 1
     /// and this run bound it to worker 2, after writing a DNS record.
     fn moved_between_workers() -> Vec<JournalEntry> {
@@ -5493,6 +5612,36 @@ mod tests {
             assert_eq!(journal[1].state, JournalState::Done);
             assert_eq!(journal[0].state, JournalState::Done);
         }
+    }
+
+    /// An undo whose read of the record failed reports it; the retry finds
+    /// the record already gone, which settles it without a result of its
+    /// own. The run is undone, and the earlier failure no longer stands.
+    #[tokio::test]
+    async fn a_retry_that_finds_a_failed_record_gone_leaves_no_failure_standing() {
+        use super::super::service::{forget_settled_failures, merge_undo_results, settle_undo};
+        let mut journal = vec![created_record("203.0.113.5")];
+        let broken = Fake {
+            fail: vec!["read_dns_record"],
+            ..Default::default()
+        };
+        let first = undo(&mut journal, &broken, 9, &Journaled::default()).await;
+        let settled = settle_undo(RunState::Failed, &first);
+        assert!(!settled.undone, "{first:?}");
+        let mut all = Vec::new();
+        merge_undo_results(&mut all, first.results.iter().cloned());
+        forget_settled_failures(&mut all, &journal, settled.undone);
+        assert!(all.iter().any(|r| !r.ok), "{all:?}");
+
+        // Removed meanwhile: the retry finds nothing there.
+        let retry = undo(&mut journal, &Fake::default(), 9, &Journaled::default()).await;
+        assert!(retry.results.is_empty(), "{retry:?}");
+        assert_eq!(journal[0].state, JournalState::Absent);
+        let settled = settle_undo(RunState::Failed, &retry);
+        assert!(settled.undone);
+        merge_undo_results(&mut all, retry.results.iter().cloned());
+        forget_settled_failures(&mut all, &journal, settled.undone);
+        assert!(all.iter().all(|r| r.ok), "{all:?}");
     }
 
     fn created_record(content: &str) -> JournalEntry {

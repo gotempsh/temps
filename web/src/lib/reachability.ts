@@ -259,7 +259,9 @@ export function canUndoRun(run: RunView): boolean {
  * on purpose with the reason in `kept` (a certificate record Temps cannot
  * show is still the run's), and failed, to retry by undoing again. Only the
  * latest result for a resource counts: a removal that failed and then
- * succeeded on a later undo shows as removed.
+ * succeeded on a later undo shows as removed. An undone run has nothing
+ * left to retry, so a failure an earlier attempt reported (a run saved
+ * before the server dropped those) shows nowhere.
  */
 export function undoResultsByOutcome(run: RunView): {
   removed: UndoResult[]
@@ -276,7 +278,7 @@ export function undoResultsByOutcome(run: RunView): {
   return {
     removed: current.filter((u) => u.ok && !u.kept),
     kept: current.filter((u) => u.ok && !!u.kept),
-    failed: current.filter((u) => !u.ok),
+    failed: run.state === 'undone' ? [] : current.filter((u) => !u.ok),
   }
 }
 

@@ -295,14 +295,24 @@ fn is_later(
 /// still answers for the address through what that run changed. An entry
 /// being removed is on its way out, and one only earlier setups use is
 /// theirs, whose state undo puts back; neither counts.
+///
+/// Only entries for `address_ids`, the addresses that run's own, count: a
+/// hostname can be deleted and attached again elsewhere (another project),
+/// and an entry for that other address is none of this run's business,
+/// nor may its worker be named to this run's readers.
 pub async fn nodes_serving<C: ConnectionTrait>(
     conn: &C,
     run_id: i32,
     hostname: &str,
     changed_at: temps_core::DBDateTime,
+    address_ids: &[String],
 ) -> Result<Vec<String>, DbErr> {
+    if address_ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
     let entries = tailnet_serve_entries::Entity::find()
+        .filter(tailnet_serve_entries::Column::AddressId.is_in(address_ids.iter().cloned()))
         .filter(
             Expr::expr(Func::lower(Expr::col(
                 tailnet_serve_entries::Column::Hostname,
@@ -922,22 +932,42 @@ mod tests {
             reference(&db, first, 2, "custom:12").await.expect("ref"),
             Some((entry_id, true))
         );
+        let ours = ["custom:12".to_string()];
         assert!(
-            nodes_serving(db.as_ref(), second, "master.example.ts.net", joined)
+            nodes_serving(db.as_ref(), second, "master.example.ts.net", joined, &ours)
                 .await
                 .expect("serving")
                 .is_empty()
         );
+        let before = joined - chrono::Duration::minutes(1);
         assert_eq!(
             nodes_serving(
                 db.as_ref(),
                 first - 1_000,
                 "MASTER.example.ts.net",
-                joined - chrono::Duration::minutes(1)
+                before,
+                &ours
             )
             .await
             .expect("serving"),
             vec!["master".to_string()]
         );
+        // The same hostname as another address (attached again elsewhere)
+        // is not this run's: its entry never counts, nor is its worker named.
+        for theirs in [vec!["custom:99".to_string()], Vec::new()] {
+            assert!(
+                nodes_serving(
+                    db.as_ref(),
+                    first - 1_000,
+                    "master.example.ts.net",
+                    before,
+                    &theirs
+                )
+                .await
+                .expect("serving")
+                .is_empty(),
+                "{theirs:?}"
+            );
+        }
     }
 }
