@@ -161,6 +161,16 @@ impl From<TelemetryWriteModeError> for Problem {
                 .value("queued_spans", queued_spans)
                 .value("setup_path", CLOUD_SETUP_PATH)
                 .build(),
+            TelemetryWriteModeError::FidelityDowngradeBlockedByQueuedMetrics {
+                queued_metrics,
+                ..
+            } => ErrorBuilder::new(axum::http::StatusCode::CONFLICT)
+                .title("Cannot Lower Fidelity While Captured Analytics Are Still Queued")
+                .detail(error.to_string())
+                .value("blocked_by", "queued_metrics")
+                .value("queued_metrics", queued_metrics)
+                .value("setup_path", CLOUD_SETUP_PATH)
+                .build(),
 
             TelemetryWriteModeError::Read { .. }
             | TelemetryWriteModeError::Write { .. }
@@ -1264,6 +1274,26 @@ mod tests {
 
         let problem = Problem::from(error);
         assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn a_downgrade_blocked_by_queued_analytics_is_a_conflict_that_names_the_depth() {
+        let error = TelemetryWriteModeError::FidelityDowngradeBlockedByQueuedMetrics {
+            project_id: 7,
+            requested: CloudTelemetryFidelity::Metered,
+            queued_metrics: 12,
+        };
+        let message = error.to_string();
+        assert!(message.contains("12 analytics metric row(s)"), "{message}");
+
+        let response = Problem::from(error).into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .expect("problem body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("problem body is JSON");
+        assert_eq!(body["blocked_by"], "queued_metrics", "{body}");
+        assert_eq!(body["queued_metrics"], 12, "{body}");
     }
 
     fn retrying(rows: i64) -> temps_cloud_client::DeliveryFailureSummary {

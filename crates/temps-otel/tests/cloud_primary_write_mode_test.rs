@@ -955,6 +955,76 @@ async fn one_request_moves_analytics_back_to_local_and_lowers_fidelity() {
     );
 }
 
+/// Analytics rows queued while a project's analytics were Cloud-primary were
+/// captured at its `queryable` fidelity, and nothing re-checks it before they
+/// ship. Moving analytics back to local and lowering fidelity in one request
+/// used to succeed and let them leave anyway; it is refused while they are
+/// queued, and nothing changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lowering_fidelity_while_analytics_rows_are_still_queued_for_cloud_is_refused() {
+    let Some(harness) = Harness::start().await else {
+        return;
+    };
+    let project = analytics_cloud_primary_project(&harness, "analytics-down-queued").await;
+    harness
+        .db
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO cloud_telemetry_outbox \
+                 (project_id, entity_type, payload, payload_bytes, enqueued_at, attempts, state) \
+             VALUES ($1, 'metric', '{\"name\":\"page_views\"}', 21, now(), 0, 'pending')",
+            vec![project.into()],
+        ))
+        .await
+        .expect("a queued metric row must insert");
+
+    let error = harness
+        .write_modes()
+        .update_settings(
+            project,
+            temps_otel::services::telemetry_write_mode::ProjectTelemetrySettingsUpdate {
+                fidelity: Some(CloudTelemetryFidelity::Metered),
+                analytics_write_mode: Some(CloudAnalyticsWriteMode::Local),
+                ..Default::default()
+            },
+            linked(),
+        )
+        .await
+        .expect_err("the downgrade waits for the queued analytics");
+
+    assert!(
+        matches!(
+            error,
+            TelemetryWriteModeError::FidelityDowngradeBlockedByQueuedMetrics {
+                queued_metrics: 1,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        harness
+            .scalar::<String>(
+                "SELECT cloud_telemetry_fidelity AS v FROM projects WHERE id = $1",
+                vec![project.into()],
+            )
+            .await
+            .as_deref(),
+        Some("queryable")
+    );
+    assert_eq!(
+        harness
+            .scalar::<String>(
+                "SELECT cloud_analytics_write_mode AS v FROM projects WHERE id = $1",
+                vec![project.into()],
+            )
+            .await
+            .as_deref(),
+        Some("cloud"),
+        "nothing changes: the analytics write mode stays where it was"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lowering_fidelity_while_analytics_are_cloud_primary_is_an_actionable_refusal() {
     // Before, the write reached the CHECK constraint and failed as a database

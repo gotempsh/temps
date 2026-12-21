@@ -207,6 +207,19 @@ pub enum TelemetryWriteModeError {
         spill_blocked_reason: &'static str,
     },
 
+    #[error(
+        "Project {project_id} cannot lower its Cloud telemetry fidelity to `{requested}` yet: \
+         {queued_metrics} analytics metric row(s) captured while its analytics were stored in \
+         Temps Cloud are still queued for delivery, and lowering the fidelity now would not stop \
+         them being sent. Wait for the queue to drain — the Cloud telemetry status page shows \
+         its depth — then lower the fidelity."
+    )]
+    FidelityDowngradeBlockedByQueuedMetrics {
+        project_id: i32,
+        requested: CloudTelemetryFidelity,
+        queued_metrics: i64,
+    },
+
     #[error("Failed to read the telemetry write mode for project {project_id}: {source}")]
     Read {
         project_id: i32,
@@ -1231,6 +1244,26 @@ impl TelemetryWriteModeService {
         Ok(row.map_or(0, |row| row.n.max(0)))
     }
 
+    /// Analytics metric rows still queued for delivery to Temps Cloud for
+    /// `project_id`. They were captured while its analytics were Cloud-primary,
+    /// at the fidelity of that moment, and nothing re-checks it before they
+    /// ship.
+    pub async fn queued_metric_count(
+        &self,
+        project_id: i32,
+    ) -> Result<i64, TelemetryWriteModeError> {
+        let row = ModeCount::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT COUNT(*)::bigint AS n FROM cloud_telemetry_outbox \
+             WHERE entity_type = 'metric' AND project_id = $1 AND state = 'pending'",
+            vec![project_id.into()],
+        ))
+        .one(self.db.as_ref())
+        .await
+        .map_err(|source| TelemetryWriteModeError::Read { project_id, source })?;
+        Ok(row.map_or(0, |row| row.n.max(0)))
+    }
+
     /// Set a project's fidelity, refusing a downgrade that would strand a
     /// Cloud-primary project or leak spans already captured under the higher
     /// tier.
@@ -1347,6 +1380,19 @@ impl TelemetryWriteModeService {
                         } else {
                             "it has no local span store wired for Temps Cloud fallback"
                         },
+                    },
+                );
+            }
+            // Analytics have no local write-back for their queue: a downgrade
+            // in the same request that moves them back to local storage would
+            // still let the rows captured under the higher tier ship.
+            let queued_metrics = self.queued_metric_count(project_id).await?;
+            if queued_metrics > 0 {
+                return Err(
+                    TelemetryWriteModeError::FidelityDowngradeBlockedByQueuedMetrics {
+                        project_id,
+                        requested,
+                        queued_metrics,
                     },
                 );
             }
