@@ -1907,16 +1907,35 @@ pub struct VaultAgentProxySettings {
     /// Whether the listener accepts connections.
     #[schema(example = true)]
     pub enabled: bool,
-    /// TCP port the listener binds on every interface.
+    /// TCP port the listener binds.
     #[schema(example = 7443)]
     pub port: u16,
     /// Host name agents connect to. Empty means the host of the external URL.
     #[schema(example = "temps.example.com")]
     pub public_host: String,
+    /// The local IP address the listener binds: `0.0.0.0` (the default,
+    /// every IPv4 interface), `::` (every interface), or one address of this
+    /// server, such as a private or VPN interface's. A stored value that is
+    /// not an IP address does not parse, so the section falls back to its
+    /// default (off) rather than opening a port somewhere unintended.
+    #[schema(value_type = String, example = "0.0.0.0")]
+    pub bind_address: std::net::IpAddr,
 }
 
 /// The listener's port when an administrator has not chosen one.
 pub const DEFAULT_VAULT_AGENT_PROXY_PORT: u16 = 7443;
+
+/// The listener's address when an administrator has not chosen one: every
+/// IPv4 interface, as before the setting existed.
+pub const DEFAULT_VAULT_AGENT_PROXY_BIND_ADDRESS: std::net::IpAddr =
+    std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+
+impl VaultAgentProxySettings {
+    /// The socket address the listener binds.
+    pub fn listen_address(&self) -> std::net::SocketAddr {
+        std::net::SocketAddr::new(self.bind_address, self.port)
+    }
+}
 
 impl Default for VaultAgentProxySettings {
     fn default() -> Self {
@@ -1924,6 +1943,7 @@ impl Default for VaultAgentProxySettings {
             enabled: false,
             port: DEFAULT_VAULT_AGENT_PROXY_PORT,
             public_host: String::new(),
+            bind_address: DEFAULT_VAULT_AGENT_PROXY_BIND_ADDRESS,
         }
     }
 }

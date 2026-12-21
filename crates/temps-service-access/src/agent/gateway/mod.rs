@@ -63,6 +63,16 @@ struct Registered {
 struct Live {
     binding: Arc<SandboxBinding>,
     token_hash: String,
+    api_key_id: i32,
+}
+
+/// What the listener looks a token up to: the binding that serves it, and
+/// whose session it is, so a key's sessions can be cut by key.
+#[derive(Clone)]
+struct Route {
+    binding: Arc<SandboxBinding>,
+    session_id: String,
+    api_key_id: i32,
 }
 
 #[derive(Default)]
@@ -79,8 +89,8 @@ pub struct AgentGateway {
     authorities: AuthorityStore,
     control: WorkerControl,
     listener: ListenerIdentity,
-    /// Token hash -> binding, read by the listener without locking.
-    routes: ArcSwap<HashMap<String, Arc<SandboxBinding>>>,
+    /// Token hash -> route, read by the listener without locking.
+    routes: ArcSwap<HashMap<String, Route>>,
     state: Mutex<State>,
     wake: Arc<Notify>,
     reconciler: std::sync::Mutex<Option<JoinHandle<()>>>,
@@ -138,7 +148,10 @@ impl AgentGateway {
 
     /// The binding serving the session whose token hashes to `token_hash`.
     pub fn route(&self, token_hash: &str) -> Option<Arc<SandboxBinding>> {
-        self.routes.load().get(token_hash).cloned()
+        self.routes
+            .load()
+            .get(token_hash)
+            .map(|route| Arc::clone(&route.binding))
     }
 
     /// Registers this process's worker boot once, and returns the interception
@@ -251,7 +264,9 @@ impl AgentGateway {
             })?;
         let held = state.live.remove(session_id).map(|live| live.binding);
         let mut routes = HashMap::clone(&self.routes.load());
-        let routed = token_hash.and_then(|hash| routes.remove(hash));
+        let routed = token_hash
+            .and_then(|hash| routes.remove(hash))
+            .map(|route| route.binding);
         if let Some(binding) = &held {
             binding.revoke();
         }
@@ -266,6 +281,87 @@ impl AgentGateway {
         // Under the state lock, so no reconciliation publishes in between.
         self.routes.store(Arc::new(routes));
         Ok(())
+    }
+
+    /// Stops serving every session of agent key `api_key_id` that storage no
+    /// longer holds live (revoked, expired, deleted, or its key no longer
+    /// active), and cuts their tunnels now, without a reconciliation: a key
+    /// change must not depend on one completing. Sessions of the key still
+    /// live (an expiry moved, not past) keep their binding. Waits for a
+    /// reconciliation under way, and fails if that and the read outlast the
+    /// deadline; nothing is cut halfway then, and calling it again confirms.
+    pub async fn cut_ended_sessions_of_key(&self, api_key_id: i32) -> Result<usize, GatewayError> {
+        let deadline = self.apply_deadline();
+        tokio::time::timeout(deadline, self.cut_ended_of_key(api_key_id))
+            .await
+            .map_err(|_| GatewayError::Timeout {
+                seconds: deadline.as_secs(),
+            })?
+    }
+
+    async fn cut_ended_of_key(&self, api_key_id: i32) -> Result<usize, GatewayError> {
+        use sea_orm::{ConnectionTrait, Statement};
+        let mut state = self.state.lock().await;
+        let rows = self
+            .db
+            .query_all(Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT s.id FROM access_sessions s \
+                 JOIN access_consumers c ON c.id = s.access_consumer_id AND c.kind = 'api_key' \
+                 JOIN api_keys k ON k.id = c.api_key_id AND k.is_active \
+                   AND (k.expires_at IS NULL OR k.expires_at > now()) \
+                 WHERE c.api_key_id = $1 AND s.consumer_kind = 'api_key' \
+                   AND s.revoked_at IS NULL AND s.expires_at > now()",
+                [api_key_id.into()],
+            ))
+            .await
+            .map_err(|source| plan::PlanError::Database {
+                operation: "read an agent key's live sessions",
+                source,
+            })?;
+        let live: std::collections::HashSet<String> = rows
+            .iter()
+            .filter_map(|row| row.try_get::<String>("", "id").ok())
+            .collect();
+        let ended = |key: i32, session_id: &str| key == api_key_id && !live.contains(session_id);
+        let mut cut: Vec<Arc<SandboxBinding>> = Vec::new();
+        state.live.retain(|session_id, held| {
+            if ended(held.api_key_id, session_id) {
+                cut.push(Arc::clone(&held.binding));
+                false
+            } else {
+                true
+            }
+        });
+        // By route too: a reconciliation interrupted by its deadline can
+        // leave a route its state no longer holds.
+        let mut routes = HashMap::clone(&self.routes.load());
+        routes.retain(|_, route| {
+            if ended(route.api_key_id, &route.session_id) {
+                if !cut
+                    .iter()
+                    .any(|binding| Arc::ptr_eq(binding, &route.binding))
+                {
+                    cut.push(Arc::clone(&route.binding));
+                }
+                false
+            } else {
+                true
+            }
+        });
+        for binding in &cut {
+            binding.revoke();
+        }
+        // Under the state lock, so no reconciliation publishes in between.
+        self.routes.store(Arc::new(routes));
+        if !cut.is_empty() {
+            tracing::info!(
+                api_key_id,
+                sessions = cut.len(),
+                "Agent key changed; cut the proxy bindings of its ended sessions"
+            );
+        }
+        Ok(cut.len())
     }
 
     /// Shortens how long session starts and ends wait for the proxy.
@@ -322,7 +418,10 @@ impl AgentGateway {
             .into_iter()
             .map(|session| {
                 let incarnation = session.binding.plan.target().incarnation_id;
-                hashes.insert(incarnation, (session.session_id, session.token_hash));
+                hashes.insert(
+                    incarnation,
+                    (session.session_id, session.token_hash, session.api_key_id),
+                );
                 session.binding
             })
             .collect();
@@ -353,7 +452,7 @@ impl AgentGateway {
             .await
             .map_err(|e| install(e.to_string()))?;
         let mut live = HashMap::new();
-        for (incarnation, (session_id, token_hash)) in hashes {
+        for (incarnation, (session_id, token_hash, api_key_id)) in hashes {
             // Omitted for space by the issuer: not served this lease.
             let Ok(delivery) = issued.binding_delivery(incarnation, true) else {
                 continue;
@@ -369,6 +468,7 @@ impl AgentGateway {
                         Live {
                             binding,
                             token_hash,
+                            api_key_id,
                         },
                     );
                 }
@@ -466,8 +566,17 @@ impl AgentGateway {
     fn publish(&self, state: &State) {
         let routes = state
             .live
-            .values()
-            .map(|live| (live.token_hash.clone(), Arc::clone(&live.binding)))
+            .iter()
+            .map(|(session_id, live)| {
+                (
+                    live.token_hash.clone(),
+                    Route {
+                        binding: Arc::clone(&live.binding),
+                        session_id: session_id.clone(),
+                        api_key_id: live.api_key_id,
+                    },
+                )
+            })
             .collect();
         self.routes.store(Arc::new(routes));
     }
@@ -484,12 +593,19 @@ impl AgentGateway {
 }
 
 impl temps_auth::AgentKeyChangeListener for AgentGateway {
-    fn agent_key_changed(&self, api_key_id: i32) {
-        tracing::debug!(
-            api_key_id,
-            "Agent key changed; reconciling the agent proxy now"
-        );
-        self.wake();
+    /// Cuts the key's ended sessions now, then wakes the reconciler so the
+    /// sessions still live (an expiry moved) are applied at once too.
+    fn agent_key_changed(&self, api_key_id: i32) -> temps_auth::AgentKeyCutFuture<'_> {
+        Box::pin(async move {
+            tracing::debug!(api_key_id, "Agent key changed; cutting its ended sessions");
+            let cut = self.cut_ended_sessions_of_key(api_key_id).await;
+            self.wake();
+            cut.map(|_| ())
+                .map_err(|source| temps_auth::AgentKeyCutError {
+                    api_key_id,
+                    source: Box::new(source),
+                })
+        })
     }
 }
 

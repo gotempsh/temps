@@ -16,6 +16,7 @@ use temps_authz::{deny_deployment_token, permission_guard, AuthContext, RequireA
 use temps_core::{problemdetails::Problem, RequestMetadata};
 
 use super::{handler::audit, AccessAppState};
+use crate::agent::error::UnservedCleanup;
 use crate::agent::types::{
     AgentKeyList, AgentKeyQuery, AgentKeyResponse, AgentProxyStatus, AgentSessionResponse,
     IssueAgentKeyRequest, IssuedAgentKeyResponse, PatchAgentProxySettings,
@@ -52,6 +53,11 @@ impl From<AgentAccessError> for Problem {
             AgentAccessError::SessionNotCut { .. } => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Agent proxy has not closed the session yet",
+                false,
+            ),
+            AgentAccessError::KeyNotCut { .. } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Agent key revoked, sessions not yet cut",
                 false,
             ),
             AgentAccessError::KeyRotated { .. } => {
@@ -132,22 +138,28 @@ fn require_admin(auth: &AuthContext) -> Result<(), Problem> {
         .build())
 }
 
-/// The calling agent key and its bundle; any other caller is refused.
 /// A start or renewal the proxy did not serve committed a session, then
-/// ended it: that write is audited like any other before the 503 goes out.
+/// ended it, or tried to and left the end pending (the session expires
+/// unused): that write is audited like any other before the 503 goes out,
+/// under an operation that says which.
 async fn unserved_audit(
     state: &AccessAppState,
     auth: &AuthContext,
     metadata: RequestMetadata,
     error: &AgentAccessError,
-    operation: &'static str,
+    operation: UnservedOperation,
 ) {
     if let AgentAccessError::SessionNotServed {
         session_id,
         bundle_version,
+        cleanup,
         ..
     } = error
     {
+        let operation = match cleanup {
+            UnservedCleanup::Ended => operation.ended,
+            UnservedCleanup::Pending { .. } => operation.pending,
+        };
         audit(
             state,
             auth,
@@ -161,6 +173,13 @@ async fn unserved_audit(
     }
 }
 
+/// The audit operations of an unserved start or renewal.
+struct UnservedOperation {
+    ended: &'static str,
+    pending: &'static str,
+}
+
+/// The calling agent key and its bundle; any other caller is refused.
 fn require_agent_key(auth: &AuthContext) -> Result<(i32, String), Problem> {
     auth.agent_key()
         .map(|(id, bundle)| (id, bundle.to_owned()))
@@ -300,6 +319,7 @@ pub async fn list_agent_keys(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Not an administrator"),
         (status = 404, description = "No such key on this vault"),
+        (status = 503, description = "Revoked, but the agent proxy has not confirmed its sessions are cut: they stop within 30 seconds at the latest, and revoking again confirms"),
         (status = 500, description = "Storage failure")
     ),
     security(("bearer_auth" = [])))]
@@ -312,19 +332,22 @@ pub async fn revoke_agent_key(
     deny_deployment_token!(auth);
     permission_guard!(auth, ProjectsWrite);
     require_admin(&auth)?;
-    let key = state.agent.revoke_key(&vault_id, key_id).await?;
-    let audited_id = key.id.to_string();
-    audit(
-        &state,
-        &auth,
-        metadata,
-        None,
-        (&audited_id, &vault_id),
-        1,
-        "REVOKE_VAULT_AGENT_KEY",
-    )
-    .await;
-    Ok((StatusCode::OK, Json(key)))
+    let revoked = state.agent.revoke_key(&vault_id, key_id).await;
+    // The revocation is committed even when the proxy has not confirmed the cut.
+    if matches!(revoked, Ok(_) | Err(AgentAccessError::KeyNotCut { .. })) {
+        let audited_id = key_id.to_string();
+        audit(
+            &state,
+            &auth,
+            metadata,
+            None,
+            (&audited_id, &vault_id),
+            1,
+            "REVOKE_VAULT_AGENT_KEY",
+        )
+        .await;
+    }
+    Ok((StatusCode::OK, Json(revoked?)))
 }
 
 #[utoipa::path(post, path = "/vault-agent/sessions", tag = "Vault agent access",
@@ -336,7 +359,7 @@ pub async fn revoke_agent_key(
         (status = 403, description = "Not an agent key, or the key or its link is revoked"),
         (status = 404, description = "The key's bundle is retired"),
         (status = 409, description = "The bundle holds a service agents cannot use, or the key holds too many sessions"),
-        (status = 503, description = "The agent proxy is off, not listening or full, or did not serve the new session, which was then ended: start again"),
+        (status = 503, description = "The agent proxy is off, not listening or full, or did not serve the new session. An unserved session is ended, or, if ending it failed after retries, left to expire unused; the detail says which. Start again"),
         (status = 500, description = "Storage failure")
     ),
     security(("bearer_auth" = [])))]
@@ -362,7 +385,10 @@ pub async fn start_agent_session(
                 &auth,
                 metadata,
                 &error,
-                "START_VAULT_AGENT_SESSION_UNSERVED",
+                UnservedOperation {
+                    ended: "START_VAULT_AGENT_SESSION_UNSERVED",
+                    pending: "START_VAULT_AGENT_SESSION_UNSERVED_END_PENDING",
+                },
             )
             .await;
             return Err(error.into());
@@ -390,7 +416,7 @@ pub async fn start_agent_session(
         (status = 403, description = "Not an agent key, or the key or its link is revoked"),
         (status = 404, description = "No such session of this key"),
         (status = 409, description = "The session has ended"),
-        (status = 503, description = "The agent proxy is off, not listening or full, or did not serve the new session, which was then ended: start again"),
+        (status = 503, description = "The agent proxy is off, not listening or full, or did not serve the new session. An unserved session is ended, or, if ending it failed after retries, left to expire unused; the detail says which. Start again"),
         (status = 500, description = "Storage failure")
     ),
     security(("bearer_auth" = [])))]
@@ -417,7 +443,10 @@ pub async fn renew_agent_session(
                 &auth,
                 metadata,
                 &error,
-                "RENEW_VAULT_AGENT_SESSION_UNSERVED",
+                UnservedOperation {
+                    ended: "RENEW_VAULT_AGENT_SESSION_UNSERVED",
+                    pending: "RENEW_VAULT_AGENT_SESSION_UNSERVED_END_PENDING",
+                },
             )
             .await;
             return Err(error.into());
@@ -506,7 +535,7 @@ pub async fn get_agent_proxy(
     request_body = PatchAgentProxySettings,
     responses(
         (status = 200, description = "Saved and applied to the listener", body = AgentProxyStatus),
-        (status = 400, description = "Invalid port or host"),
+        (status = 400, description = "Invalid port, host or bind address"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Not an administrator"),
         (status = 500, description = "Storage failure")
@@ -530,7 +559,7 @@ pub async fn update_agent_proxy(
             let resource = format!(
                 "vault_agent_proxy:{}:{}",
                 if saved.enabled { "on" } else { "off" },
-                saved.port
+                saved.listen_address()
             );
             audit(
                 &audit_state,

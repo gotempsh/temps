@@ -51,15 +51,63 @@ pub struct ApiKeyState {
 }
 
 impl ApiKeyState {
-    /// Tells the agent proxy, if one runs, that this agent key changed.
-    fn agent_key_changed(&self, role_type: &str, api_key_id: i32) {
+    /// Tells the agent proxy, if one runs, that this agent key changed, and
+    /// waits (within the proxy's own deadline) until it has stopped serving
+    /// the key's ended sessions. The change is committed before this runs.
+    async fn agent_key_changed(
+        &self,
+        role_type: &str,
+        api_key_id: i32,
+    ) -> Result<(), crate::apikey_service::AgentKeyCutError> {
         if temps_authz::Role::from_str(role_type) != Some(temps_authz::Role::VaultLauncher) {
-            return;
+            return Ok(());
         }
-        if let Some(listener) = &self.agent_key_listener {
-            listener.agent_key_changed(api_key_id);
-        }
+        let Some(listener) = &self.agent_key_listener else {
+            return Ok(());
+        };
+        listener.agent_key_changed(api_key_id).await
     }
+
+    /// [`Self::agent_key_changed`], answering a cut the proxy did not
+    /// confirm with 503 that says the change itself is saved. `change` says
+    /// what happened to the key ("deleted").
+    async fn confirm_agent_key_cut(
+        &self,
+        role_type: &str,
+        api_key_id: i32,
+        change: &'static str,
+    ) -> Result<(), Problem> {
+        self.agent_key_changed(role_type, api_key_id)
+            .await
+            .map_err(|error| agent_key_cut_problem(&error, change))
+    }
+}
+
+/// Why an agent key change was answered without a confirmed cut: the change
+/// stands, and the sessions it ended stop being served within the proxy's
+/// 30-second policy lease at the latest.
+fn agent_key_cut_message(error: &crate::apikey_service::AgentKeyCutError, change: &str) -> String {
+    tracing::warn!(
+        api_key_id = error.api_key_id,
+        %error,
+        "Agent key {change}, but the agent proxy did not confirm its ended sessions are cut"
+    );
+    format!(
+        "API key {} was {change}, and that change is saved. The agent proxy has not confirmed \
+         that the sessions it ended are cut ({}); it stops serving them at its next pass, and \
+         within 30 seconds at the latest, when their policy lease ends.",
+        error.api_key_id, error.source
+    )
+}
+
+fn agent_key_cut_problem(error: &crate::apikey_service::AgentKeyCutError, change: &str) -> Problem {
+    temps_core::error_builder::ErrorBuilder::new(StatusCode::SERVICE_UNAVAILABLE)
+        .type_("https://temps.sh/probs/agent-key-sessions-not-cut")
+        .title("Agent key change saved, sessions not yet cut")
+        .detail(agent_key_cut_message(error, change))
+        .value("api_key_id", error.api_key_id)
+        .value("change_saved", true)
+        .build()
 }
 
 /// Agent keys are issued by administrators (ADR-132 §1), so only an
@@ -348,6 +396,7 @@ pub async fn get_api_key(
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Not found"),
         (status = 409, description = "Conflict - API key name already exists"),
+        (status = 503, description = "The change is saved, but the agent proxy did not confirm in time that the sessions it ended for this agent key are cut; they stop within 30 seconds at the latest"),
         (status = 500, description = "Internal server error")
     ),
     tag = "API Keys",
@@ -383,8 +432,10 @@ pub async fn update_api_key(
         .await
         .map_err(|e| e.to_problem())?;
 
-    state.agent_key_changed(&api_key.role_type, api_key.id);
     audit_api_key_update(&state, &auth, &metadata, &api_key, changed_fields).await;
+    state
+        .confirm_agent_key_cut(&api_key.role_type, api_key.id, "updated")
+        .await?;
     Ok(Json(api_key))
 }
 
@@ -428,6 +479,7 @@ async fn audit_api_key_update(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Not found"),
+        (status = 503, description = "The change is saved, but the agent proxy did not confirm in time that the sessions it ended for this agent key are cut; they stop within 30 seconds at the latest"),
         (status = 500, description = "Internal server error")
     ),
     tag = "API Keys",
@@ -448,7 +500,7 @@ pub async fn delete_api_key(
         .delete_api_key(auth.user_id(), api_key_id)
         .await
         .map_err(|e| e.to_problem())?;
-    state.agent_key_changed(&deleted.role_type, deleted.id);
+    let (deleted_id, deleted_role) = (deleted.id, deleted.role_type.clone());
 
     let audit = ApiKeyDeletedAudit {
         context: AuditContext {
@@ -463,9 +515,14 @@ pub async fn delete_api_key(
     if let Err(e) = state.audit_service.create_audit_log(&audit).await {
         error!(
             "Failed to create audit log for API key {} deletion: {}",
-            deleted.id, e
+            deleted_id, e
         );
     }
+    // Audited first: the deletion is committed whether or not the cut is
+    // confirmed in time.
+    state
+        .confirm_agent_key_cut(&deleted_role, deleted_id, "deleted")
+        .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -481,6 +538,7 @@ pub async fn delete_api_key(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Not found"),
+        (status = 503, description = "The change is saved, but the agent proxy did not confirm in time that the sessions it ended for this agent key are cut; they stop within 30 seconds at the latest"),
         (status = 500, description = "Internal server error")
     ),
     tag = "API Keys",
@@ -501,8 +559,10 @@ pub async fn deactivate_api_key(
         .deactivate_api_key(auth.user_id(), api_key_id)
         .await
         .map_err(|e| e.to_problem())?;
-    state.agent_key_changed(&api_key.role_type, api_key.id);
     audit_api_key_update(&state, &auth, &metadata, &api_key, vec!["is_active"]).await;
+    state
+        .confirm_agent_key_cut(&api_key.role_type, api_key.id, "deactivated")
+        .await?;
     Ok(Json(api_key))
 }
 
@@ -548,7 +608,7 @@ pub async fn activate_api_key(
         ("id" = i32, Path, description = "API key ID")
     ),
     responses(
-        (status = 200, description = "API key rotated successfully; the response contains the new plaintext secret, shown only once", body = CreateApiKeyResponse),
+        (status = 200, description = "API key rotated successfully; the response contains the new plaintext secret, shown only once. For an agent key whose ended sessions the agent proxy did not confirm are cut in time, `warning` says so", body = CreateApiKeyResponse),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Not found"),
@@ -593,12 +653,11 @@ pub async fn rotate_api_key(
         )?;
     }
 
-    let rotated = state
+    let mut rotated = state
         .api_key_service
         .rotate_api_key(auth.user_id(), api_key_id)
         .await
         .map_err(|e| e.to_problem())?;
-    state.agent_key_changed(&rotated.role_type, rotated.id);
 
     let audit = ApiKeyRotatedAudit {
         context: AuditContext {
@@ -614,6 +673,16 @@ pub async fn rotate_api_key(
             "Failed to create audit log for API key {} rotation: {}",
             api_key_id, e
         );
+    }
+
+    // The rotation ended the old secret's sessions. A cut the proxy did not
+    // confirm cannot fail the response, which is the only copy of the new
+    // secret: it is reported in `warning` instead.
+    if let Err(error) = state
+        .agent_key_changed(&rotated.role_type, rotated.id)
+        .await
+    {
+        rotated.warning = Some(agent_key_cut_message(&error, "rotated"));
     }
 
     // The new secret is shown this once, like a created key's.
@@ -975,6 +1044,191 @@ mod tests {
             Ok(_) => panic!("only an administrator moves an agent key's expiry"),
         };
         assert_admin_only(error);
+    }
+
+    /// Stands in for the agent proxy: confirms or refuses the cut of a key's
+    /// ended sessions after `delay`, and records that it finished.
+    struct CutListener {
+        delay: std::time::Duration,
+        confirm: bool,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        finished: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::apikey_service::AgentKeyChangeListener for CutListener {
+        fn agent_key_changed(&self, api_key_id: i32) -> crate::AgentKeyCutFuture<'_> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(self.delay).await;
+                self.finished
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                if self.confirm {
+                    Ok(())
+                } else {
+                    Err(crate::AgentKeyCutError {
+                        api_key_id,
+                        source: "the agent proxy was busy past its 10-second deadline".into(),
+                    })
+                }
+            })
+        }
+    }
+
+    struct CountingAuditLogger(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait]
+    impl temps_core::AuditLogger for CountingAuditLogger {
+        async fn create_audit_log(
+            &self,
+            _operation: &dyn temps_core::AuditOperation,
+        ) -> temps_core::AuditResult<()> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct CutHarness {
+        state: Arc<ApiKeyState>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        finished: Arc<std::sync::atomic::AtomicBool>,
+        audits: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    /// API key state over a mock database holding `row` as the result of
+    /// each of `reads` queries (and one delete), with a [`CutListener`].
+    fn cut_harness(
+        row: temps_entities::api_keys::Model,
+        reads: usize,
+        confirm: bool,
+    ) -> CutHarness {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![row]; reads])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let audits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let state = Arc::new(ApiKeyState {
+            api_key_service: Arc::new(ApiKeyService::new(db)),
+            telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+            audit_service: Arc::new(CountingAuditLogger(Arc::clone(&audits))),
+            sensitive_action_authorizer: Arc::new(AllowAuthorizer),
+            agent_key_listener: Some(Arc::new(CutListener {
+                delay: std::time::Duration::from_millis(100),
+                confirm,
+                calls: Arc::clone(&calls),
+                finished: Arc::clone(&finished),
+            })),
+        });
+        CutHarness {
+            state,
+            calls,
+            finished,
+            audits,
+        }
+    }
+
+    async fn delete_as_admin(state: Arc<ApiKeyState>) -> Result<axum::response::Response, Problem> {
+        delete_api_key(
+            RequireAuth(user_auth(Role::Admin)),
+            State(state),
+            Extension(request_metadata()),
+            Path(123),
+        )
+        .await
+        .map(IntoResponse::into_response)
+    }
+
+    /// Deleting an agent key answers only once the agent proxy has cut the
+    /// sessions the deletion ended.
+    #[tokio::test]
+    async fn deleting_an_agent_key_waits_for_the_proxy_to_cut_its_sessions() {
+        let harness = cut_harness(agent_key_row(), 1, true);
+        let response = delete_as_admin(Arc::clone(&harness.state))
+            .await
+            .unwrap_or_else(|error| panic!("delete failed: {:?}", error.body));
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(harness.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            harness.finished.load(std::sync::atomic::Ordering::SeqCst),
+            "the response waited for the cut"
+        );
+        assert_eq!(harness.audits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A cut the proxy did not confirm is reported as such (503), never as
+    /// a plain success, and the deletion, which is committed, is audited.
+    #[tokio::test]
+    async fn an_agent_key_deletion_the_proxy_could_not_cut_is_reported() {
+        let harness = cut_harness(agent_key_row(), 1, false);
+        let error = match delete_as_admin(Arc::clone(&harness.state)).await {
+            Err(error) => error,
+            Ok(response) => panic!("answered {} for an unconfirmed cut", response.status()),
+        };
+        assert_eq!(error.status_code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error.body["type"],
+            "https://temps.sh/probs/agent-key-sessions-not-cut"
+        );
+        assert_eq!(error.body["change_saved"], true);
+        assert_eq!(error.body["api_key_id"], 123);
+        let detail = error.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("API key 123 was deleted"), "{detail}");
+        assert!(
+            detail.contains("busy past its 10-second deadline"),
+            "{detail}"
+        );
+        assert_eq!(harness.audits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A rotation's response is the only copy of the new secret, so a cut
+    /// the proxy did not confirm is reported in `warning`, not as an error.
+    #[tokio::test]
+    async fn an_agent_key_rotation_the_proxy_could_not_cut_still_returns_the_secret() {
+        let harness = cut_harness(agent_key_row(), 3, false);
+        let response = match rotate_api_key(
+            RequireAuth(persisted_admin_auth()),
+            State(Arc::clone(&harness.state)),
+            Extension(request_metadata()),
+            Path(123),
+        )
+        .await
+        {
+            Ok(response) => response.into_response(),
+            Err(error) => panic!("rotation failed: {:?}", error.body),
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["api_key"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with(crate::AGENT_KEY_PREFIX));
+        let warning = body["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("API key 123 was rotated"), "{warning}");
+        assert!(harness.finished.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// Only agent keys have sessions to cut: other keys never wait on the proxy.
+    #[tokio::test]
+    async fn deleting_another_key_does_not_wait_on_the_agent_proxy() {
+        let mut row = agent_key_row();
+        row.role_type = "admin".into();
+        row.bundle_id = None;
+        let harness = cut_harness(row, 1, false);
+        let response = delete_as_admin(Arc::clone(&harness.state))
+            .await
+            .unwrap_or_else(|error| panic!("delete failed: {:?}", error.body));
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(harness.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     fn custom_request(permissions: Vec<&str>) -> CreateApiKeyRequest {

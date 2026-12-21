@@ -21,6 +21,7 @@ use temps_entities::{
 };
 use uuid::Uuid;
 
+use super::error::UnservedCleanup;
 use super::gateway::{token_hash, LISTENER_SERVER_NAME};
 use super::types::{
     AgentPlaceholder, AgentProxyEndpoint, AgentSessionResponse, AgentSessionService,
@@ -48,6 +49,9 @@ const RESERVED_ENV: &[&str] = &[
     "NODE_USE_ENV_PROXY",
 ];
 const MAX_ENV_NAMES: usize = 16;
+/// Tries at ending a session the proxy did not serve, before it is reported
+/// pending.
+const UNSERVED_END_ATTEMPTS: u32 = 4;
 
 /// One service of the pinned bundle revision, as it is now.
 #[derive(Debug, FromQueryResult)]
@@ -128,6 +132,11 @@ impl AgentAccessService {
     /// until the new one is renewed in turn: renewing a session ends the one
     /// it replaced, so a chain of renewals holds at most two live sessions.
     /// Refused once the key is revoked or expired, or the old session ended.
+    ///
+    /// A session has at most one live replacement. Renewing it again (a
+    /// retry whose first response was lost) ends the replacement the earlier
+    /// renewal made, whose token its caller never received, in the same
+    /// transaction that records the new one.
     pub async fn renew_session(
         &self,
         api_key_id: i32,
@@ -267,8 +276,10 @@ impl AgentAccessService {
                 "the session would last under a minute: the key is about to expire, or the bundle's lifetime is too short",
             ));
         }
+        let mut superseded = Vec::new();
         if let Some(previous) = renewing {
             Self::end_replaced_session(&tx, &consumer, previous, now).await?;
+            superseded = Self::end_earlier_replacements(&tx, &consumer, previous, now).await?;
         }
         Self::check_capacity(&tx, &consumer, api_key_id, renewing).await?;
         let mut grant_ids = Vec::with_capacity(selected.len());
@@ -340,6 +351,17 @@ impl AgentAccessService {
         .await
         .map_err(db("create agent session"))?;
         tx.commit().await.map_err(db("commit agent session"))?;
+        // An earlier replacement this renewal superseded stops being served
+        // now; the reconciliation below drops it too if this cannot.
+        for (session_id, token_hash) in &superseded {
+            if let Err(error) = self
+                .gateway
+                .retire_session(session_id, token_hash.as_deref())
+                .await
+            {
+                tracing::warn!(%session_id, %error, "Agent proxy did not cut a superseded replacement at once; the next reconciliation does");
+            }
+        }
         // Answer only for a session the proxy serves: the caller starts its
         // command, or moves to the replacement, on this response.
         let applied = self.gateway.apply_now().await;
@@ -351,13 +373,12 @@ impl AgentAccessService {
             tracing::warn!(session_id = %id, %reason, "Agent proxy did not serve a new session; ending it");
             // Ended so it holds no grants or capacity. The renewed session,
             // if any, keeps serving.
-            if let Err(error) = self.end_session(api_key_id, &id).await {
-                tracing::warn!(session_id = %id, %error, "Could not end an agent session the proxy did not serve; it expires with its lease");
-            }
+            let cleanup = self.end_unserved_session(api_key_id, &id, expires_at).await;
             return Err(AgentAccessError::SessionNotServed {
                 session_id: id,
                 bundle_version: bundle.version,
                 reason,
+                cleanup,
             });
         }
         Ok(AgentSessionResponse {
@@ -442,6 +463,37 @@ impl AgentAccessService {
                 session_id: session_id.into(),
                 source,
             })
+    }
+
+    /// Ends a session the proxy did not serve, retrying an end that failed
+    /// before it committed (a database error) a bounded number of times.
+    /// Reports it pending if it still did not commit: the session then stays
+    /// live, though no caller holds its token, until it expires.
+    async fn end_unserved_session(
+        &self,
+        api_key_id: i32,
+        session_id: &str,
+        expires_at: DateTime<Utc>,
+    ) -> UnservedCleanup {
+        let retry = temps_core::retry::RetryConfig::new(UNSERVED_END_ATTEMPTS)
+            .with_base_delay(std::time::Duration::from_millis(100))
+            .with_max_delay(std::time::Duration::from_secs(1));
+        let ended = retry
+            .retry_if(
+                || self.end_session(api_key_id, session_id),
+                |error| matches!(error, AgentAccessError::Database { .. }),
+            )
+            .await;
+        match ended {
+            Ok(()) => UnservedCleanup::Ended,
+            // Committed; the proxy drops it at its next pass. It was not
+            // routed when checked, so nothing used it.
+            Err(AgentAccessError::SessionNotCut { .. }) => UnservedCleanup::Ended,
+            Err(error) => {
+                tracing::error!(%session_id, api_key_id, %error, %expires_at, "Could not end an agent session the proxy did not serve; it stays live, unused, until it expires");
+                UnservedCleanup::Pending { expires_at }
+            }
+        }
     }
 
     async fn live_key(
@@ -530,6 +582,55 @@ impl AgentAccessService {
             AgentAccessError::database("end the session a renewed session replaced", renewed, e)
         })?;
         Ok(())
+    }
+
+    /// Ends, with their grants, the live replacements an earlier renewal of
+    /// `renewed` made: a renewal retried after its response was lost must
+    /// leave one replacement, not two. Every renewal runs under the session
+    /// advisory lock, so no other renewal of `renewed` interleaves between
+    /// this and the insert of the new replacement. Returns the ended
+    /// sessions and their token hashes, for the proxy to cut.
+    async fn end_earlier_replacements(
+        tx: &DatabaseTransaction,
+        consumer: &str,
+        renewed: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(String, Option<String>)>, AgentAccessError> {
+        #[derive(FromQueryResult)]
+        struct Ended {
+            id: String,
+            agent_token_hash: Option<String>,
+        }
+        let ended = Ended::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "WITH ended AS ( \
+               UPDATE access_sessions SET revoked_at = $1 \
+               WHERE access_consumer_id = $3 AND consumer_kind = 'api_key' \
+                 AND revoked_at IS NULL AND consent->>'renews' = $2 \
+               RETURNING id, grant_ids, agent_token_hash), \
+             grants AS ( \
+               UPDATE access_grants SET revoked_at = $1, version = version + 1 \
+               WHERE id IN (SELECT unnest(grant_ids) FROM ended) \
+                 AND access_consumer_id = $3 AND revoked_at IS NULL) \
+             SELECT id, agent_token_hash FROM ended",
+            [now.into(), renewed.into(), consumer.into()],
+        ))
+        .all(tx)
+        .await
+        .map_err(|e| {
+            AgentAccessError::database(
+                "end an earlier replacement of a renewed session",
+                renewed,
+                e,
+            )
+        })?;
+        for session in &ended {
+            tracing::info!(session_id = %session.id, renewed, "Renewal retried; ended the replacement the earlier renewal made");
+        }
+        Ok(ended
+            .into_iter()
+            .map(|session| (session.id, session.agent_token_hash))
+            .collect())
     }
 
     /// Refuses a session past the per-key or the instance cap. Per key, a
