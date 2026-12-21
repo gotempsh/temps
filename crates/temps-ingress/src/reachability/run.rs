@@ -242,8 +242,13 @@ pub struct ServeEntryStatus {
 pub enum ServeRelease {
     /// The run held no reference: nothing to do.
     Gone,
-    /// Other runs still reference it, so the worker keeps serving: why.
+    /// A later setup still references it, so the worker keeps serving the
+    /// address through what this run changed: why.
     Kept(String),
+    /// Only setups from before this run still reference it: the worker
+    /// keeps serving it for them, and what this run changed on the address
+    /// is put back as it was. Why.
+    Earlier(String),
     /// The agent wrote nothing (it reported `conflict`): the row was
     /// deleted without telling the agent anything.
     Deleted,
@@ -475,10 +480,16 @@ pub trait ProviderRun: Send + Sync {
     fn waiting_for(&self, _intent: &Intent) -> Option<String> {
         None
     }
-    /// Whether something of this provider's still serves `hostname`, and
-    /// why: undo then keeps the address and the choices on it, however this
-    /// run's own resources were settled (now or by an earlier attempt).
-    async fn serves_address(&self, _hostname: &str) -> Result<Option<String>, String> {
+    /// Whether something of this provider's serves `hostname` for a later
+    /// setup, one that depends on what run `run_id` changed, and why: undo
+    /// then keeps the address and the choices on it, however this run's
+    /// own resources were settled (now or by an earlier attempt). Something
+    /// set up before the run never counts: undo puts back what it had.
+    async fn serves_address(
+        &self,
+        _run_id: i32,
+        _hostname: &str,
+    ) -> Result<Option<String>, String> {
         Ok(None)
     }
     /// Undo `resource` wholly, when that is more than a check and a
@@ -3081,9 +3092,10 @@ pub async fn undo(
                 }
             }
         }
-        // An address something else still serves stays, with who it is for
+        // An address a later setup still serves stays, with who it is for
         // and how it answers, whatever this pass or an earlier attempt of
-        // it settled: asked once per address, under the undo's claim.
+        // it settled: asked once per address, under the undo's claim. One
+        // only an earlier setup serves gets back what it had before.
         if let RunResource::CustomDomain {
             domain: hostname, ..
         }
@@ -3092,7 +3104,7 @@ pub async fn undo(
         {
             if !kept_addresses.contains_key(hostname) && asked.insert(hostname.clone()) {
                 for provider in ops.providers() {
-                    match provider.serves_address(hostname).await {
+                    match provider.serves_address(run_id, hostname).await {
                         Ok(None) => {}
                         Ok(Some(why)) => {
                             kept_addresses.insert(hostname.clone(), why);
@@ -4246,7 +4258,7 @@ mod tests {
             }
             Ok(self.service_entries.lock().expect("lock").clone())
         }
-        async fn nodes_serving(&self, hostname: &str) -> Result<Vec<String>, String> {
+        async fn nodes_serving(&self, _run_id: i32, hostname: &str) -> Result<Vec<String>, String> {
             self.log(format!("nodes_serving {hostname}"));
             Ok(self.serving.lock().expect("lock").clone())
         }

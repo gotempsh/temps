@@ -163,8 +163,8 @@ impl TailscaleOps for LiveOps {
             .map_err(text)
     }
 
-    async fn nodes_serving(&self, hostname: &str) -> Result<Vec<String>, String> {
-        serve_entries::nodes_serving(self.deps.db.as_ref(), hostname)
+    async fn nodes_serving(&self, run_id: i32, hostname: &str) -> Result<Vec<String>, String> {
+        serve_entries::nodes_serving(self.deps.db.as_ref(), run_id, hostname)
             .await
             .map_err(text)
     }

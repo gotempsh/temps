@@ -274,15 +274,45 @@ pub async fn status(
     Ok(Some(status_of(&row, node.is_some(), report.as_ref())))
 }
 
+/// When run `run_id` started, if it is still recorded.
+async fn run_started<C: ConnectionTrait>(
+    conn: &C,
+    run_id: i32,
+) -> Result<Option<temps_core::DBDateTime>, DbErr> {
+    Ok(
+        temps_entities::reachability_runs::Entity::find_by_id(run_id)
+            .one(conn)
+            .await?
+            .map(|run| run.created_at),
+    )
+}
+
+/// Whether `reference` is a later setup's, one that depends on what run
+/// `run_id` changed: another run's, made after `run_id` started. Runs on an
+/// environment take turns, so one made after this run started came after
+/// this run's changes; one made before is an earlier setup's, whose state
+/// this run's undo puts back. A run no longer recorded leaves every other
+/// reference counted as later, so nothing is changed on a guess.
+fn is_later(
+    reference: &tailnet_serve_refs::Model,
+    run_id: i32,
+    started: Option<temps_core::DBDateTime>,
+) -> bool {
+    reference.run_id != run_id && started.is_none_or(|at| reference.created_at > at)
+}
+
 /// The workers with an active entry serving `hostname` (in any letter
-/// case), on any node: what still answers for the address. An entry being
-/// removed is on its way out and does not count.
+/// case) for a later setup than run `run_id` (see [`is_later`]): what
+/// still answers for the address through what that run changed. An entry
+/// being removed is on its way out, and one only earlier setups use is
+/// theirs, whose state undo puts back; neither counts.
 pub async fn nodes_serving<C: ConnectionTrait>(
     conn: &C,
+    run_id: i32,
     hostname: &str,
 ) -> Result<Vec<String>, DbErr> {
     let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
-    Ok(tailnet_serve_entries::Entity::find()
+    let entries = tailnet_serve_entries::Entity::find()
         .filter(
             Expr::expr(Func::lower(Expr::col(
                 tailnet_serve_entries::Column::Hostname,
@@ -292,9 +322,23 @@ pub async fn nodes_serving<C: ConnectionTrait>(
         .filter(tailnet_serve_entries::Column::State.eq(tailnet_serve_entries::STATE_ACTIVE))
         .order_by_asc(tailnet_serve_entries::Column::Id)
         .all(conn)
-        .await?
+        .await?;
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let started = run_started(conn, run_id).await?;
+    let references = tailnet_serve_refs::Entity::find()
+        .filter(tailnet_serve_refs::Column::EntryId.is_in(entries.iter().map(|e| e.id)))
+        .all(conn)
+        .await?;
+    Ok(entries
         .into_iter()
-        .map(|row| row.node_name)
+        .filter(|entry| {
+            references
+                .iter()
+                .any(|r| r.entry_id == entry.id && is_later(r, run_id, started))
+        })
+        .map(|entry| entry.node_name)
         .collect())
 }
 
@@ -446,9 +490,20 @@ pub async fn release(
         .all(&txn)
         .await
         .map_err(wrap("reading the references of"))?;
-    let outcome = if let Some(oldest) = others.first() {
+    let started = run_started(&txn, run_id)
+        .await
+        .map_err(wrap("reading when this run started, for"))?;
+    let outcome = if let Some(oldest) = others.iter().find(|r| is_later(r, run_id, started)) {
         ServeRelease::Kept(format!(
             "{} still serves it for another setup (set up on {})",
+            row.node_name,
+            oldest.created_at.format("%-d %B")
+        ))
+    } else if let Some(oldest) = others.first() {
+        // Only setups from before this run use it: the entry stays theirs,
+        // and what this run changed on the address goes back as it was.
+        ServeRelease::Earlier(format!(
+            "{} serves it for a setup from before this run (set up on {})",
             row.node_name,
             oldest.created_at.format("%-d %B")
         ))
@@ -803,5 +858,58 @@ mod tests {
             .expect("read")
             .expect("row");
         assert_eq!(removing.applied_etag, None);
+    }
+
+    /// A run that only joined an entry an earlier setup made leaves it to
+    /// that setup when undone, and says so: the address is not kept for the
+    /// earlier setup, whose state undo puts back.
+    #[tokio::test]
+    async fn an_entry_only_an_earlier_setup_uses_never_keeps_the_address() {
+        let Some((test_db, first, second)) = database().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let wish = wish("tailscale_serve", None);
+        let ServeClaim::Created { entry_id } = claim(&db, first, &wish).await.expect("claim")
+        else {
+            panic!("expected a new entry");
+        };
+        // `second` started after `first` made its entry.
+        temps_entities::reachability_runs::Entity::update_many()
+            .col_expr(
+                temps_entities::reachability_runs::Column::CreatedAt,
+                Expr::value(chrono::Utc::now() + chrono::Duration::minutes(1)),
+            )
+            .filter(temps_entities::reachability_runs::Column::Id.eq(second))
+            .exec(db.as_ref())
+            .await
+            .expect("started later");
+        assert_eq!(
+            claim(&db, second, &wish).await.expect("found"),
+            ServeClaim::Found { entry_id }
+        );
+        assert!(matches!(
+            release(&db, second, 2, "custom:12").await.expect("release"),
+            ServeRelease::Earlier(_)
+        ));
+        // Retried: the same.
+        assert!(matches!(
+            release(&db, second, 2, "custom:12").await.expect("again"),
+            ServeRelease::Earlier(_)
+        ));
+        assert_eq!(
+            reference(&db, first, 2, "custom:12").await.expect("ref"),
+            Some((entry_id, true))
+        );
+        assert!(nodes_serving(db.as_ref(), second, "master.example.ts.net")
+            .await
+            .expect("serving")
+            .is_empty());
+        assert_eq!(
+            nodes_serving(db.as_ref(), first - 1_000, "MASTER.example.ts.net")
+                .await
+                .expect("serving"),
+            vec!["master".to_string()]
+        );
     }
 }

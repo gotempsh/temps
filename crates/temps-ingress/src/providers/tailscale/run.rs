@@ -78,8 +78,9 @@ pub trait TailscaleOps: Send + Sync {
     async fn service_hosts(&self, name: &str) -> Result<Vec<ServiceHost>, String>;
     /// Every Serve entry naming `name`, on any node.
     async fn service_entries(&self, name: &str) -> Result<Vec<ServiceEntryHost>, String>;
-    /// The workers with an active Serve entry for `hostname`, on any node.
-    async fn nodes_serving(&self, hostname: &str) -> Result<Vec<String>, String>;
+    /// The workers with an active Serve entry for `hostname`, on any node,
+    /// that a later setup than run `run_id` references.
+    async fn nodes_serving(&self, run_id: i32, hostname: &str) -> Result<Vec<String>, String>;
     /// The Service run `creator_run_id` of this install journaled as
     /// `created`, with when: `None` when no journal records creating it.
     async fn service_creation(
@@ -687,6 +688,17 @@ impl<'a> TailscaleRun<'a> {
                     hostname: hostname.clone(),
                 }
             }
+            // The worker keeps it for a setup from before this run: what
+            // this run changed on the address goes back.
+            Ok(ServeRelease::Earlier(why)) => {
+                entry.state = JournalState::Absent;
+                entry.at = now;
+                report(UndoResult::kept(
+                    resource.clone(),
+                    format!("Left {hostname} on {node_name} to the setup it served before"),
+                    why,
+                ))
+            }
             Ok(ServeRelease::Deleted) => {
                 entry.state = JournalState::Absent;
                 entry.at = now;
@@ -1115,10 +1127,10 @@ impl ProviderRun for TailscaleRun<'_> {
         Ok(())
     }
 
-    /// ADR 065 D4: an address a Serve entry still serves, on any worker,
-    /// stays: another setup answers through it.
-    async fn serves_address(&self, hostname: &str) -> Result<Option<String>, String> {
-        let nodes = self.ops.nodes_serving(hostname).await?;
+    /// ADR 065 D4: an address a Serve entry still serves for a later setup,
+    /// on any worker, stays: that setup answers through it.
+    async fn serves_address(&self, run_id: i32, hostname: &str) -> Result<Option<String>, String> {
+        let nodes = self.ops.nodes_serving(run_id, hostname).await?;
         Ok(nodes
             .first()
             .map(|node| format!("{node} still serves it for another setup")))
