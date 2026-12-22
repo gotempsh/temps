@@ -466,7 +466,7 @@ describe('remote command', () => {
   test('only piped mode switches the PTY to raw and uses the pipe helper', () => {
     const base = { dir: '/w', binary: 'claude', args: [], tab: 't' }
     expect(buildRemoteCommand({ ...base, tty: false })).toContain('stty raw -echo')
-    expect(buildRemoteCommand({ ...base, tty: false })).toContain('exec perl')
+    expect(buildRemoteCommand({ ...base, tty: false })).toContain('exec env PERL_BADLANG=0 perl')
     expect(buildRemoteCommand({ ...base, tty: true })).not.toContain('stty')
     expect(buildRemoteCommand({ ...base, tty: true })).not.toContain('perl')
   })
@@ -494,10 +494,57 @@ describe('remote command', () => {
     expect(r.status).toBe(0)
   })
 
-  test('a missing directory fails before the marker, so the message reaches the user', () => {
-    const r = sh('/', buildRemoteCommand({ dir: '/no/such/dir', binary: 'echo', args: [], tty: false, tab: tabId() }))
-    expect(r.code).toBe(127)
+  test('a directory that cannot be entered fails before the marker, so the message reaches the user', () => {
+    // Under a file, so it cannot be made either.
+    const file = join(scratch(), 'file')
+    writeFileSync(file, '')
+    const dir = join(file, 'sub')
+    const r = spawnSync('sh', ['-c', buildRemoteCommand({ dir, binary: 'echo', args: [], tty: false, tab: tabId() })], {
+      cwd: '/',
+      encoding: 'utf8',
+    })
+    expect(r.status).toBe(127)
     expect(r.stdout).not.toContain(READY_MARKER)
+    expect(r.stderr).toBe(
+      `temps run: could not enter ${dir} in the sandbox. It is where this directory maps to; ` +
+        'run from the top of the checkout, or use --new to upload it again.\n',
+    )
+  })
+
+  test('a directory the sandbox does not have yet is made, as it exists where the run was started', () => {
+    // Made here after the upload, or holding only ignored files.
+    const dir = join(scratch(), 'packages', 'new')
+    const tab = tabId()
+    const r = sh('/', buildRemoteCommand({ dir, binary: 'pwd', args: [], tty: true, tab }))
+    rmSync(`/tmp/temps-run/${tab}.pid`, { force: true })
+    expect(r.code).toBe(0)
+    expect(r.stdout.replace(READY_MARKER, '').trim()).toBe(dir)
+  })
+
+  test('a locale the sandbox does not have does not put a perl warning among the frames', () => {
+    const d = scratch()
+    const helper = join(d, 'pipe.pl')
+    writeFileSync(helper, PIPE_HELPER)
+    const bin = scratch()
+    writeFileSync(join(bin, 'stty'), '#!/bin/sh\nexit 0\n')
+    chmodSync(join(bin, 'stty'), 0o755)
+    const tab = tabId()
+    const r = spawnSync(
+      'sh',
+      // The terminal carries stderr too: perl's warning would land among the frames.
+      ['-c', `{ ${buildRemoteCommand({ dir: d, binary: 'sh', args: ['-c', 'echo "${PERL_BADLANG-unset}"'], tty: false, tab, helper })}; } 2>&1`],
+      { cwd: '/', env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, LC_ALL: 'xx_XX.UTF-8', LANG: 'xx_XX.UTF-8' } },
+    )
+    rmSync(`/tmp/temps-run/${tab}.pid`, { force: true })
+    const marker = Buffer.from(READY_MARKER)
+    const at = r.stdout.indexOf(marker)
+    expect(at).toBeGreaterThanOrEqual(0)
+    // Everything after the marker decodes, and the agent does not inherit the variable.
+    const frames = new FrameDecoder().push(r.stdout.subarray(at + marker.length))
+    expect(frames.filter((f) => f.type === FRAME_STDOUT || f.type === FRAME_EXIT).map((f) => [f.type, f.payload.toString()])).toEqual([
+      [FRAME_STDOUT, 'unset\n'],
+      [FRAME_EXIT, '0'],
+    ])
   })
 
   test('an agent that is not installed fails before the start marker, in both modes', () => {

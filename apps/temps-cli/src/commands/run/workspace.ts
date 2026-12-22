@@ -552,7 +552,15 @@ export function buildRemoteCommand(opts: {
 }): string {
   const argv = [opts.binary, ...opts.args].map(shq).join(' ')
   const pid = pidFile(opts.tab)
-  const runner = opts.tty ? 'exec' : `exec perl ${shq(opts.helper ?? PIPE_HELPER_PATH)}`
+  // `PERL_BADLANG=0`: with a LANG or LC_* the image has no locale for, perl
+  // says so on the terminal as it starts, in the middle of the frames. It is
+  // for the helper's own start only, so what the helper runs unsets it again.
+  const runner = opts.tty ? 'exec' : `exec env PERL_BADLANG=0 perl ${shq(opts.helper ?? PIPE_HELPER_PATH)}`
+  const start = opts.tty ? 'exec "$@"' : 'unset PERL_BADLANG; exec "$@"'
+  const noDir = shq(
+    `temps run: could not enter ${opts.dir} in the sandbox. It is where this directory maps to; ` +
+      'run from the top of the checkout, or use --new to upload it again.',
+  )
   const bin = shq(opts.binary)
   const missing = shq(`temps run: ${opts.binary} is not installed in the sandbox`)
   return [
@@ -560,7 +568,9 @@ export function buildRemoteCommand(opts: {
       ? `[ "\${${SESSION_TOKEN_VAR}:-}" = ${shq(opts.sessionToken)} ] || { echo ${shq(OLD_SERVER)} >&2; exit 125; }; `
       : '',
     `mkdir -p /tmp/temps-run && echo $$ > ${shq(pid)}; `,
-    `cd ${shq(opts.dir)} || exit 127; `,
+    // A directory made here after the upload, or one holding only ignored
+    // files, is not in the sandbox yet: it exists here, so it does there.
+    `{ mkdir -p ${shq(opts.dir)} 2>/dev/null; cd ${shq(opts.dir)} 2>/dev/null; } || { echo ${noDir} >&2; exit 127; }; `,
     opts.tty
       ? ''
       : 'command -v perl >/dev/null 2>&1 || { echo "temps run: piped mode needs perl in the sandbox image" >&2; exit 127; }; ',
@@ -574,8 +584,8 @@ export function buildRemoteCommand(opts: {
       ? ''
       : 'stty raw -echo || { echo "temps run: piped mode needs a working stty in the sandbox image to put the terminal in raw mode" >&2; exit 127; }; ',
     `printf '\\033]777;temps-run-ready\\007'; `,
-    `if command -v bash >/dev/null 2>&1; then ${runner} bash -lc 'exec "$@"' temps-run ${argv}; `,
-    `else ${runner} ${argv}; fi`,
+    `if command -v bash >/dev/null 2>&1; then ${runner} bash -lc '${start}' temps-run ${argv}; `,
+    opts.tty ? `else ${runner} ${argv}; fi` : `else ${runner} sh -c '${start}' temps-run ${argv}; fi`,
   ].join('')
 }
 

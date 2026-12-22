@@ -6,7 +6,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { WebSocketServer, type WebSocket as ServerSocket } from 'ws'
 
-import { encodeOutputFrame, FRAME_EXIT, FRAME_STDERR, FRAME_STDOUT } from './pipe.js'
+import { encodeFrame, encodeOutputFrame, FRAME_EXIT, FRAME_STDERR, FRAME_STDIN_EOF, FRAME_STDOUT } from './pipe.js'
 import { DetachDetector, outputLimits, runAgentSession, type SessionOptions, type SessionResult } from './session.js'
 import { READY_MARKER } from './workspace.js'
 
@@ -823,4 +823,116 @@ test('session variables are announced and sent only when there are some', async 
   expect((await run({ TOKEN: 'value' })).code).toBe(0)
   expect(opened[1]?.url).toContain('session_env=true')
   expect(opened[1]?.text[0]).toBe(JSON.stringify({ type: 'env', vars: { TOKEN: 'value' } }))
+})
+
+test('a piped run whose own stdin is a terminal ends the agent\'s input at once', async () => {
+  // `temps run codex exec "…" | tee log` from a shell: stdout is redirected,
+  // stdin is still the terminal, and nobody is going to type Ctrl-D.
+  const binary: Buffer[] = []
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' })
+  await new Promise<void>((r) => wss.once('listening', () => r()))
+  servers.push(() => wss.close())
+  wss.on('connection', (ws) => {
+    ws.on('message', (m: Buffer, isBinary: boolean) => {
+      if (isBinary) binary.push(Buffer.from(m))
+    })
+    ws.send(JSON.stringify({ type: 'ready', existed: false }))
+    ws.send(Buffer.from(READY_MARKER))
+    // The agent reads its input to the end before it does anything.
+    setTimeout(() => {
+      ws.send(encodeOutputFrame(FRAME_EXIT, 0, Buffer.from('0')))
+      ws.send(JSON.stringify({ type: 'exit', code: 0 }))
+      ws.close()
+    }, 300)
+  })
+  const was = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY')
+  Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true })
+  const realOn = process.stdin.on.bind(process.stdin)
+  const listened: string[] = []
+  process.stdin.on = ((event: string, fn: (...args: unknown[]) => void) => {
+    listened.push(event)
+    return realOn(event, fn)
+  }) as typeof process.stdin.on
+  try {
+    const result = await runAgentSession({
+      baseUrl: `http://127.0.0.1:${(wss.address() as AddressInfo).port}`,
+      apiKey: 'tk_test',
+      sandboxId: 'sbx_test',
+      tab: 'run-test',
+      cmd: 'agent',
+      env: {},
+      stopRemote: async () => undefined,
+      log: () => undefined,
+      readyMarker: READY_MARKER,
+    })
+    expect(result.code).toBe(0)
+  } finally {
+    process.stdin.on = realOn as typeof process.stdin.on
+    if (was) Object.defineProperty(process.stdin, 'isTTY', was)
+    else delete (process.stdin as { isTTY?: boolean }).isTTY
+  }
+  // The end of input, and nothing read from the terminal on the way.
+  expect(binary.map((b) => b.toString('latin1'))).toEqual([encodeFrame(FRAME_STDIN_EOF).toString('latin1')])
+  expect(listened.filter((e) => e === 'data' || e === 'end')).toEqual([])
+})
+
+test('an interrupt sent to an interactive run stops the agent instead of leaving it behind', async () => {
+  // `kill -INT` or a launcher: with the terminal raw, Ctrl-C is a byte for
+  // the agent and never this signal.
+  let agent: ServerSocket | undefined
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' })
+  await new Promise<void>((r) => wss.once('listening', () => r()))
+  servers.push(() => wss.close())
+  wss.on('connection', (ws) => {
+    agent = ws
+    ws.send(JSON.stringify({ type: 'ready', existed: false }))
+    ws.send(Buffer.from(READY_MARKER))
+    // An agent nobody stopped goes on and ends by itself much later.
+    setTimeout(() => {
+      if (ws.readyState !== ws.OPEN) return
+      ws.send(JSON.stringify({ type: 'exit', code: 0 }))
+      ws.close()
+    }, 1500)
+  })
+  const fakeTty = (stream: NodeJS.ReadStream | NodeJS.WriteStream) => {
+    const was = Object.getOwnPropertyDescriptor(stream, 'isTTY')
+    Object.defineProperty(stream, 'isTTY', { value: true, configurable: true })
+    return () => {
+      if (was) Object.defineProperty(stream, 'isTTY', was)
+      else delete (stream as { isTTY?: boolean }).isTTY
+    }
+  }
+  const restore = [fakeTty(process.stdin), fakeTty(process.stdout)]
+  const stdin = process.stdin as unknown as { setRawMode?: (on: boolean) => unknown }
+  const realRaw = stdin.setRawMode
+  stdin.setRawMode = () => process.stdin
+  const signals: string[] = []
+  setTimeout(() => process.emit('SIGINT', 'SIGINT'), 150)
+  try {
+    const result = await runAgentSession({
+      baseUrl: `http://127.0.0.1:${(wss.address() as AddressInfo).port}`,
+      apiKey: 'tk_test',
+      sandboxId: 'sbx_test',
+      tab: 'run-test',
+      cmd: 'agent',
+      env: {},
+      log: () => undefined,
+      startMarker: READY_MARKER,
+      stopGraceMs: 2000,
+      stopRemote: async (signal = 'TERM') => {
+        signals.push(signal)
+        // The agent takes the signal and exits with its status.
+        agent?.send(JSON.stringify({ type: 'exit', code: 130 }))
+        agent?.close()
+        return true
+      },
+    })
+    expect(signals[0]).toBe('INT')
+    expect(result.code).toBe(130)
+    expect(result.lost).toBe(false)
+  } finally {
+    for (const undo of restore) undo()
+    if (realRaw) stdin.setRawMode = realRaw
+    else delete stdin.setRawMode
+  }
 })

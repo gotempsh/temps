@@ -8,7 +8,7 @@
  * `session_env=true`: the first frame carries the agent's credential, which
  * reaches only that process and is never stored with the sandbox.
  *
- * Two modes, chosen by whether stdin is a terminal:
+ * Two modes, chosen by whether stdin and stdout are both terminals:
  *
  * - **Interactive** (a person, or an ADE pane that gives the agent a PTY):
  *   raw mode, resize forwarding, Ctrl-P Ctrl-Q detaches and leaves the agent
@@ -16,10 +16,12 @@
  * - **Piped** (an ADE driving `claude -p --output-format stream-json`): the
  *   agent runs under the pipe helper (`pipe.ts`), so its stdout, stderr and
  *   stdin are real pipes carried as frames: stdout stays machine-readable,
- *   stderr goes to stderr, and the end of our stdin closes the agent's.
+ *   stderr goes to stderr, and the end of our stdin closes the agent's
+ *   (at once when only our stdout is redirected and stdin is a terminal).
  *
- * Closing `temps run` (SIGTERM/SIGHUP from an ADE closing a pane, Ctrl-C in
- * piped mode) stops the remote agent too, like a local process would. A
+ * Closing `temps run` (SIGTERM/SIGHUP from an ADE closing a pane, SIGINT from
+ * Ctrl-C in piped mode or from a launcher) stops the remote agent too, like
+ * a local process would. A
  * connection lost before the agent exits is an error, never a quiet detach.
  */
 
@@ -297,6 +299,17 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       sendAll([...encodeStdin(rest), encodeFrame(FRAME_STDIN_EOF)])
     }
     const startStdin = () => {
+      // Piped, with our own stdin on a terminal (`temps run codex exec "…" |
+      // tee log`, `out=$(temps run …)`): run locally, the agent would see
+      // that terminal and leave it alone. Here its stdin is a pipe, and one
+      // left open makes an agent that reads its input to the end (as `codex
+      // exec` does, prompt or not) wait for a Ctrl-D nobody knows to type.
+      // It gets the end of input at once instead, as with `< /dev/null`.
+      if (piped && process.stdin.isTTY === true) {
+        stdinEnded = true
+        sendAll([encodeFrame(FRAME_STDIN_EOF)])
+        return
+      }
       process.stdin.on('data', onStdin)
       process.stdin.on('end', onStdinEnd)
       process.stdin.resume()
@@ -444,7 +457,11 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       }
       stopAgent(signal === 'SIGINT' ? 'INT' : signal === 'SIGHUP' ? 'HUP' : 'TERM')
     }
-    const signals: NodeJS.Signals[] = tty ? ['SIGTERM', 'SIGHUP'] : ['SIGINT', 'SIGTERM', 'SIGHUP']
+    // SIGINT in both modes. Interactively Ctrl-C is a byte for the agent (the
+    // terminal is raw) and never this signal, but a launcher or `kill -INT`
+    // can still send it, and unhandled it would end this process with the
+    // agent left running, the terminal left raw and no final sync.
+    const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP']
 
     const cleanup = () => {
       if (rawMode && process.stdin.isTTY) process.stdin.setRawMode(false)

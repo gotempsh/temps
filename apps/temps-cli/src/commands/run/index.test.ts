@@ -1073,7 +1073,7 @@ test('a VM sandbox is seeded, run and synced in the work directory its server re
   })
   const commands = [...execScripts, ...writeBodies.map((b) => Buffer.from((JSON.parse(b) as { contents_b64?: string }).contents_b64 ?? '', 'base64').toString())]
   expect(commands.some((c) => c.includes("tar -xzPf - -C '/workspace'"))).toBe(true)
-  expect(commands.some((c) => c.includes("cd '/workspace' || exit 127"))).toBe(true)
+  expect(commands.some((c) => c.includes("{ mkdir -p '/workspace' 2>/dev/null; cd '/workspace' 2>/dev/null; } || "))).toBe(true)
   expect(commands.some((c) => c.includes('/home/temps/workspace'))).toBe(false)
 })
 
