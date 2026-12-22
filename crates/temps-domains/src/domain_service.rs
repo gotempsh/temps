@@ -3769,6 +3769,54 @@ mod tests {
         assert!(delete.contains("Int(Some(41))"), "{delete}");
     }
 
+    /// Two rows of one name, both in use (spellings beyond ASCII, which the
+    /// database does not hold to one row): the name does not say which is
+    /// meant, so nothing is deleted and both are listed to delete by id.
+    #[tokio::test]
+    async fn deleting_a_name_two_rows_share_deletes_neither() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        let now = Utc::now();
+        let row = |id: i32, domain: &str| {
+            serde_json::from_value::<domains::Model>(serde_json::json!({
+                "id": id,
+                "domain": domain,
+                "status": "active",
+                "created_at": now,
+                "updated_at": now,
+                "is_wildcard": false,
+                "verification_method": "http-01",
+                "on_demand_attempts": 0,
+            }))
+            .expect("a row")
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![
+                    row(41, "b\u{fc}cher.example.test"),
+                    row(42, "B\u{fc}cher.example.test"),
+                ]])
+                .into_connection(),
+        );
+        let service = on_demand_service_on(db.clone(), OnDemandMockMode::ImmediateCert);
+
+        let error = service
+            .delete_domain("b\u{fc}cher.example.test")
+            .await
+            .expect_err("nothing was deleted");
+        let DomainServiceError::NameHasDuplicates { rows, .. } = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(
+            rows.iter().map(|r| (r.id, r.live)).collect::<Vec<_>>(),
+            [(41, true), (42, true)]
+        );
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("only this test holds it")
+            .into_transaction_log();
+        assert_eq!(log.len(), 1, "only the lookup ran: {log:?}");
+    }
+
     /// Move the stored backoff deadline of `hostname` into the past, as if the
     /// wait had elapsed, so the next attempt may run.
     async fn expire_on_demand_backoff(db: &DatabaseConnection, hostname: &str) {

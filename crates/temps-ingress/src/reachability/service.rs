@@ -7791,6 +7791,38 @@ mod tests {
             .expect("applied");
         assert!(serves().await);
 
+        // What A's agent last said about the machine's Tailscale.
+        let mut facts = temps_core::tailnet::TailscaleReport {
+            consent: true,
+            root: true,
+            state: temps_core::tailnet::TailscaleState::Ready,
+            backend_state: Some("Stopped".into()),
+            dns_name: Some("worker-a.example.ts.net".into()),
+            magic_dns: true,
+            cert_domains: vec!["worker-a.example.ts.net".into()],
+            ..Default::default()
+        };
+        let now = Utc::now();
+        let said = node_public_ingress::ActiveModel {
+            node_id: Set(seeded.a.id),
+            http_port: Set(80),
+            https_port: Set(443),
+            tailscale: Set(Some(serde_json::to_value(&facts).expect("facts"))),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("A's report");
+        assert!(!serves().await, "Tailscale is stopped there");
+        undo_leaves_the_entry(db, &service, run, entry.id, seeded.domain.id, seeded.b.id).await;
+        facts.backend_state = Some("Running".into());
+        let mut said: node_public_ingress::ActiveModel = said.into();
+        said.tailscale = Set(Some(serde_json::to_value(&facts).expect("facts")));
+        said.update(db).await.expect("running again");
+        assert!(serves().await);
+
         nodes::Entity::delete_by_id(seeded.a.id)
             .exec(db)
             .await
