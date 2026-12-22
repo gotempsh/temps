@@ -4,10 +4,11 @@
 //! Backing up managed PostgreSQL to S3 with WAL-G or pg_dumpall.
 
 use super::*;
+use crate::externalsvc::container_dump::{upload_container_dump, ContainerDumpError};
+use crate::externalsvc::s3_multipart::UploadTarget;
 use crate::externalsvc::ServiceConfig;
-use bollard::Docker;
 use temps_entities::external_service_backups;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 /// Hard ceiling for a single backup `docker exec`. Hit this and we give up,
 /// surface the captured output, and mark the backup row as failed. Six hours
@@ -297,12 +298,9 @@ impl PostgresService {
         }
     }
 
-    /// Pull image, run `pg_dumpall | gzip` in a sidecar, copy the dump out,
-    /// upload it to S3, clean up. Returns `(backup_key, size_bytes)`.
-    ///
-    /// All cleanup (sidecar removal, temp file deletion) is best-effort and
-    /// runs regardless of which step failed — so the caller only has to
-    /// decide whether to mark the DB row as completed or failed.
+    /// Pull the image, run `pg_dumpall | gzip` in a sidecar and stream it into
+    /// S3. Returns `(backup_key, size_bytes)`; a failure leaves no object and
+    /// no sidecar.
     async fn run_pg_dumpall_to_s3(
         &self,
         s3_client: &aws_sdk_s3::Client,
@@ -324,41 +322,10 @@ impl PostgresService {
                 reason,
             })?;
 
-        // This attempt's own host directory, deleted when it goes out of
-        // scope on every path.
-        let work_dir = tempfile::Builder::new()
-            .prefix("temps-extpg-backup-")
-            .tempdir()
-            .map_err(|e| PgDumpallBackupError::WorkDir {
-                service: self.name.clone(),
-                parent: std::env::temp_dir().display().to_string(),
-                reason: e.to_string(),
-            })?;
-        let port_str = POSTGRES_INTERNAL_PORT.to_string();
-
         info!(
             "Running pg_dumpall sidecar for service '{}' (host={})",
             self.name, db_container_name
         );
-
-        let (host_backup_path, size_bytes) = run_pg_dumpall_sidecar(
-            &self.docker,
-            &PgDumpallSidecar {
-                image: &sidecar_image,
-                network: &temps_core::NETWORK_NAME,
-                host: &db_container_name,
-                port: &port_str,
-                username: &postgres_config.username,
-                password: &postgres_config.password,
-                database: &postgres_config.database,
-            },
-            work_dir.path(),
-        )
-        .await
-        .map_err(|source| PgDumpallBackupError::Sidecar {
-            service: self.name.clone(),
-            source: Box::new(source),
-        })?;
 
         let timestamp = Utc::now().format("%Y%m%d_%H%M%S");
         let backup_key = format!(
@@ -366,33 +333,40 @@ impl PostgresService {
             subpath.trim_matches('/'),
             timestamp
         );
-
-        let body = aws_sdk_s3::primitives::ByteStream::from_path(&host_backup_path)
+        let sidecar_name = format!("temps-pg-backup-{}", uuid::Uuid::new_v4());
+        let dump = upload_container_dump(
+            &self.docker,
+            s3_client,
+            UploadTarget {
+                bucket: &s3_source.bucket_name,
+                key: &backup_key,
+                service: &self.name,
+                content_type: "application/x-gzip",
+            },
+            &sidecar_name,
+            pg_dumpall_container(&PgDumpallSidecar {
+                image: &sidecar_image,
+                network: &temps_core::NETWORK_NAME,
+                host: &db_container_name,
+                port: POSTGRES_INTERNAL_PORT,
+                username: &postgres_config.username,
+                password: &postgres_config.password,
+                database: &postgres_config.database,
+            }),
+        );
+        let size = tokio::time::timeout(BACKUP_EXEC_TIMEOUT, dump)
             .await
-            .map_err(|e| PgDumpallBackupError::OpenDump {
+            .map_err(|_| PgDumpallBackupError::TimedOut {
                 service: self.name.clone(),
-                path: host_backup_path.display().to_string(),
-                reason: e.to_string(),
+                host: db_container_name.clone(),
+            })?
+            .map_err(|source| PgDumpallBackupError::Dump {
+                service: self.name.clone(),
+                host: db_container_name.clone(),
+                source: Box::new(source),
             })?;
+        let size_bytes = i64::try_from(size).unwrap_or(i64::MAX);
 
-        if let Err(e) = s3_client
-            .put_object()
-            .bucket(&s3_source.bucket_name)
-            .key(&backup_key)
-            .body(body)
-            .content_type("application/x-gzip")
-            .send()
-            .await
-        {
-            return Err(PgDumpallBackupError::Upload {
-                service: self.name.clone(),
-                bucket: s3_source.bucket_name.clone(),
-                key: backup_key.clone(),
-                reason: e.to_string(),
-            });
-        }
-
-        drop(work_dir);
         info!(
             "Successfully uploaded pg_dumpall backup to s3://{}/{} ({} bytes)",
             s3_source.bucket_name, backup_key, size_bytes
@@ -402,7 +376,7 @@ impl PostgresService {
     }
 }
 
-/// Where a [`run_pg_dumpall_sidecar`] connects, and with what.
+/// Where a [`pg_dumpall_container`] connects, and with what.
 pub(super) struct PgDumpallSidecar<'a> {
     image: &'a str,
     /// Docker network shared with the database container.
@@ -431,378 +405,91 @@ pub(super) enum PgDumpallBackupError {
         reason: String,
     },
 
-    #[error(
-        "Failed to create a working directory for the pg_dumpall backup of service '{service}' \
-         under '{parent}': {reason}"
-    )]
-    WorkDir {
+    #[error("pg_dumpall backup of service '{service}' (database host '{host}') failed: {source}")]
+    Dump {
         service: String,
-        parent: String,
-        reason: String,
-    },
-
-    #[error("pg_dumpall backup of service '{service}' failed: {source}")]
-    Sidecar {
-        service: String,
-        /// Boxed: the sidecar error carries several paths and would make
-        /// every `Result` of this type large.
+        host: String,
+        /// Boxed: it carries several strings and would make every `Result`
+        /// of this type large.
         #[source]
-        source: Box<PgDumpallSidecarError>,
+        source: Box<ContainerDumpError>,
     },
 
-    #[error("Failed to open the pg_dumpall backup of service '{service}' at '{path}' for upload: {reason}")]
-    OpenDump {
-        service: String,
-        path: String,
-        reason: String,
-    },
-
-    #[error("Failed to upload the pg_dumpall backup of service '{service}' to s3://{bucket}/{key}: {reason}")]
-    Upload {
-        service: String,
-        bucket: String,
-        key: String,
-        reason: String,
-    },
+    #[error(
+        "pg_dumpall backup of service '{service}' (database host '{host}') did not finish within \
+         {} hours", BACKUP_EXEC_TIMEOUT.as_secs() / 3600
+    )]
+    TimedOut { service: String, host: String },
 }
 
-/// Why [`run_pg_dumpall_sidecar`] produced no dump. Every variant names the
-/// sidecar container and the database host it dumped.
-#[derive(Debug, thiserror::Error)]
-pub(super) enum PgDumpallSidecarError {
-    #[error(
-        "Failed to create pg_dumpall backup container '{container}' from image '{image}' for \
-         database host '{host}': {reason}"
-    )]
-    Create {
-        container: String,
-        image: String,
-        host: String,
-        reason: String,
-    },
-
-    #[error("Failed to start pg_dumpall backup container '{container}' for database host '{host}': {reason}")]
-    Start {
-        container: String,
-        host: String,
-        reason: String,
-    },
-
-    #[error(
-        "pg_dumpall of database host '{host}' failed in backup container '{container}': \
-         {reason}{diagnostics}"
-    )]
-    Export {
-        container: String,
-        host: String,
-        reason: String,
-        /// The tail of pg_dumpall's stderr, prefixed for display, or empty.
-        diagnostics: String,
-    },
-
-    #[error(
-        "pg_dumpall exported database host '{host}', but copying '{container_path}' out of \
-         backup container '{container}' through the Docker API into '{host_path}' on the Temps \
-         host failed: {reason}. Check that the Docker daemon is reachable and that the Temps \
-         host has free space in its temporary directory, then retry"
-    )]
-    CopyOut {
-        container: String,
-        host: String,
-        container_path: String,
-        host_path: String,
-        reason: String,
-    },
-
-    #[error(
-        "pg_dumpall of database host '{host}' in backup container '{container}' produced an \
-         empty dump"
-    )]
-    EmptyDump { container: String, host: String },
-}
-
-/// Run `pg_dumpall | gzip` in a one-shot sidecar and leave the dump in
-/// `host_dir`, returning its path and size. The sidecar is removed on every
-/// path.
-///
-/// The dump is written into the sidecar's own filesystem and copied out
-/// through the Docker archive API, never through a bind mount: a bind source
-/// on the Temps host only reaches the container when the Docker daemon sees
-/// the host's filesystem, which it does not with Docker in a VM (Colima,
-/// Docker Desktop) or on a remote host. There the dump landed inside the VM
-/// and the backup failed with "Failed to stat backup file" (#1387). The copy
-/// streams through a bounded channel, so memory does not grow with the dump.
-pub(super) async fn run_pg_dumpall_sidecar(
-    docker: &Docker,
-    spec: &PgDumpallSidecar<'_>,
-    host_dir: &std::path::Path,
-) -> Result<(std::path::PathBuf, i64), PgDumpallSidecarError> {
-    use bollard::models::ContainerCreateBody as Config;
-    use bollard::query_parameters::RemoveContainerOptions;
-
-    let sidecar_name = format!("temps-pg-backup-{}", uuid::Uuid::new_v4());
-    let password_env = format!("PGPASSWORD={}", spec.password);
-    let backup_filename = format!("{}.sql.gz", uuid::Uuid::new_v4());
-    let stderr_filename = format!("{}.stderr", uuid::Uuid::new_v4());
-    let host_backup_path = host_dir.join(&backup_filename);
-    let host_stderr_path = host_dir.join(&stderr_filename);
-    let container_backup_path = format!("/backup/{}", backup_filename);
-    let container_stderr_path = format!("/backup/{}", stderr_filename);
-
-    let sidecar_config = Config {
+/// The sidecar that writes `pg_dumpall | gzip` to its standard output.
+fn pg_dumpall_container(spec: &PgDumpallSidecar<'_>) -> bollard::models::ContainerCreateBody {
+    // pg_dumpall dumps the entire cluster (all DBs, roles, tablespaces);
+    // `--database` is just the bootstrap connection target.
+    let script = temps_docker_util::dump_script::gzip_stdout_script(&format!(
+        "pg_dumpall --clean --if-exists --no-password --host={} --port={} --username={} --database={}",
+        shell_escape(spec.host),
+        shell_escape(spec.port),
+        shell_escape(spec.username),
+        shell_escape(spec.database),
+    ));
+    bollard::models::ContainerCreateBody {
         image: Some(spec.image.to_string()),
-        entrypoint: Some(vec!["/bin/sleep".to_string()]),
-        cmd: Some(vec!["86400".to_string()]),
-        env: Some(vec![password_env.clone()]),
+        entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
+        cmd: Some(vec![script]),
+        env: Some(vec![format!("PGPASSWORD={}", spec.password)]),
         user: Some("root".to_string()),
         host_config: Some(temps_docker_util::helper_limits::with_helper_memory_limit(
             bollard::models::HostConfig {
+                network_mode: Some(spec.network.to_string()),
                 oom_score_adj: Some(-500),
                 ..Default::default()
             },
         )),
-        networking_config: Some(bollard::models::NetworkingConfig {
-            endpoints_config: Some(std::collections::HashMap::from([(
-                spec.network.to_string(),
-                bollard::models::EndpointSettings {
-                    ..Default::default()
-                },
-            )])),
-        }),
         ..Default::default()
-    };
-
-    docker
-        .create_container(
-            Some(
-                bollard::query_parameters::CreateContainerOptionsBuilder::new()
-                    .name(&sidecar_name)
-                    .build(),
-            ),
-            sidecar_config,
-        )
-        .await
-        .map_err(|e| PgDumpallSidecarError::Create {
-            container: sidecar_name.clone(),
-            image: spec.image.to_string(),
-            host: spec.host.to_string(),
-            reason: e.to_string(),
-        })?;
-
-    let outcome = async {
-        docker
-            .start_container(
-                &sidecar_name,
-                Some(bollard::query_parameters::StartContainerOptionsBuilder::new().build()),
-            )
-            .await
-            .map_err(|e| PgDumpallSidecarError::Start {
-                container: sidecar_name.clone(),
-                host: spec.host.to_string(),
-                reason: e.to_string(),
-            })?;
-
-        // pg_dumpall dumps the entire cluster (all DBs, roles, tablespaces);
-        // `--database` is just the bootstrap connection target.
-        let dump = format!(
-            "pg_dumpall --clean --if-exists --no-password --host={} --port={} --username={} --database={} 2>{}",
-            shell_escape(spec.host),
-            shell_escape(spec.port),
-            shell_escape(spec.username),
-            shell_escape(spec.database),
-            container_stderr_path,
-        );
-        let pg_dump_shell_cmd = format!(
-            "mkdir -p /backup || exit 1\n{}",
-            temps_docker_util::dump_script::gzip_output_script(
-                &dump,
-                &container_backup_path,
-                "/tmp/temps-dump.status",
-            )
-        );
-
-        let exec_result = crate::externalsvc::exec_util::run_exec(
-            docker,
-            &sidecar_name,
-            vec!["sh".into(), "-c".into(), pg_dump_shell_cmd],
-            Some(vec![password_env.clone()]),
-            BACKUP_EXEC_TIMEOUT,
-        )
-        .await;
-
-        // pg_dumpall's stderr, for diagnostics. Best-effort; missing is fine.
-        // Only its tail is read: a failing dump can write a lot of it.
-        let stderr_from_file = match crate::externalsvc::container_download::copy_file_out_of_container(
-            docker,
-            &sidecar_name,
-            &container_stderr_path,
-            &host_stderr_path,
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        {
-            Ok(_) => crate::externalsvc::container_download::read_file_tail(&host_stderr_path, 4_000)
-                .await
-                .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
-                .unwrap_or_default(),
-            Err(_) => String::new(),
-        };
-
-        if let Err(e) = exec_result {
-            return Err(PgDumpallSidecarError::Export {
-                container: sidecar_name.clone(),
-                host: spec.host.to_string(),
-                reason: e.to_string(),
-                diagnostics: if stderr_from_file.is_empty() {
-                    String::new()
-                } else {
-                    format!("\npg_dumpall stderr:\n{}", stderr_from_file)
-                },
-            });
-        }
-        if !stderr_from_file.is_empty() {
-            debug!("pg_dumpall stderr for host '{}': {}", spec.host, stderr_from_file);
-        }
-
-        let size_bytes = crate::externalsvc::container_download::copy_file_out_of_container(
-            docker,
-            &sidecar_name,
-            &container_backup_path,
-            &host_backup_path,
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .map_err(|failure| {
-            let reason = match failure {
-                crate::externalsvc::container_download::CopyOutFailure::Cancelled => "cancelled".to_string(),
-                crate::externalsvc::container_download::CopyOutFailure::Failed(reason) => reason,
-            };
-            PgDumpallSidecarError::CopyOut {
-                container: sidecar_name.clone(),
-                host: spec.host.to_string(),
-                container_path: container_backup_path.clone(),
-                host_path: host_backup_path.display().to_string(),
-                reason,
-            }
-        })? as i64;
-        if size_bytes == 0 {
-            return Err(PgDumpallSidecarError::EmptyDump {
-                container: sidecar_name.clone(),
-                host: spec.host.to_string(),
-            });
-        }
-        Ok((host_backup_path.clone(), size_bytes))
     }
-    .await;
-
-    let _ = docker
-        .remove_container(
-            &sidecar_name,
-            Some(RemoveContainerOptions {
-                force: true,
-                ..Default::default()
-            }),
-        )
-        .await;
-    outcome
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::externalsvc::container_dump::stream_container_dump;
     use bollard::query_parameters::InspectContainerOptions;
     use bollard::Docker;
     use std::time::Duration;
 
-    /// Every pg_dumpall sidecar failure names the sidecar container and the
-    /// database host, so the log line is enough to find what failed.
     #[test]
-    fn pg_dumpall_sidecar_errors_name_the_container_and_host() {
-        let container = || "temps-pg-backup-7".to_string();
-        let host = || "postgres-orders".to_string();
-        for error in [
-            PgDumpallSidecarError::Create {
-                container: container(),
-                image: "postgres:16".to_string(),
-                host: host(),
-                reason: "no such image".to_string(),
-            },
-            PgDumpallSidecarError::Start {
-                container: container(),
-                host: host(),
-                reason: "port in use".to_string(),
-            },
-            PgDumpallSidecarError::Export {
-                container: container(),
-                host: host(),
-                reason: "exit code 1".to_string(),
-                diagnostics: "\npg_dumpall stderr:\nconnection refused".to_string(),
-            },
-            PgDumpallSidecarError::CopyOut {
-                container: container(),
-                host: host(),
-                container_path: "/backup/x.sql.gz".to_string(),
-                host_path: "/tmp/x.sql.gz".to_string(),
-                reason: "the Docker archive download failed".to_string(),
-            },
-            PgDumpallSidecarError::EmptyDump {
-                container: container(),
-                host: host(),
-            },
+    fn pg_dumpall_errors_name_the_service_host_and_container() {
+        let error = PgDumpallBackupError::Dump {
+            service: "orders".to_string(),
+            host: "postgres-orders".to_string(),
+            source: Box::new(ContainerDumpError::Failed {
+                container: "temps-pg-backup-7".to_string(),
+                exit_code: 1,
+                stderr: "connection refused".to_string(),
+            }),
+        };
+        let message = error.to_string();
+        for detail in [
+            "service 'orders'",
+            "'postgres-orders'",
+            "temps-pg-backup-7",
+            "connection refused",
         ] {
-            let message = error.to_string();
-            assert!(message.contains("temps-pg-backup-7"), "{message}");
-            assert!(message.contains("postgres-orders"), "{message}");
-            // The service-level error keeps the sidecar error as its source
-            // and names the service.
-            let backup = PgDumpallBackupError::Sidecar {
-                service: "orders".to_string(),
-                source: Box::new(error),
-            };
-            let message = backup.to_string();
-            assert!(message.contains("service 'orders'"), "{message}");
-            assert!(message.contains("temps-pg-backup-7"), "{message}");
-            assert!(std::error::Error::source(&backup).is_some());
+            assert!(message.contains(detail), "{message}");
         }
-        for error in [
-            PgDumpallBackupError::PullImage {
-                service: "orders".to_string(),
-                image: "postgres:16".to_string(),
-                reason: "denied".to_string(),
-            },
-            PgDumpallBackupError::WorkDir {
-                service: "orders".to_string(),
-                parent: "/tmp".to_string(),
-                reason: "read-only".to_string(),
-            },
-            PgDumpallBackupError::OpenDump {
-                service: "orders".to_string(),
-                path: "/tmp/x.sql.gz".to_string(),
-                reason: "gone".to_string(),
-            },
-            PgDumpallBackupError::Upload {
-                service: "orders".to_string(),
-                bucket: "backups".to_string(),
-                key: "orders/x.sql.gz".to_string(),
-                reason: "denied".to_string(),
-            },
-        ] {
-            let message = error.to_string();
-            assert!(message.contains("service 'orders'"), "{message}");
-        }
+        assert!(std::error::Error::source(&error).is_some());
     }
 
-    /// #1387: the pg_dumpall sidecar must deliver its dump to the Temps host
-    /// even when the Docker daemon does not share the host's temporary
-    /// directory (Docker in a VM such as Colima or Docker Desktop, or a
-    /// remote daemon). The host directory here is a fresh `tempfile`
-    /// directory, which such a daemon cannot see. Skips without Docker.
+    /// #1387: the dump must reach Temps even when the Docker daemon does not
+    /// share the host's temporary directory (Docker in a VM such as Colima or
+    /// Docker Desktop, or a remote daemon). Skips without Docker.
     #[tokio::test]
-    async fn pg_dumpall_sidecar_delivers_the_dump_without_a_shared_temp_dir() {
+    async fn pg_dumpall_sidecar_streams_the_whole_dump_or_fails() {
         use bollard::query_parameters::{
             CreateContainerOptionsBuilder, RemoveContainerOptions, StartContainerOptionsBuilder,
         };
-        const IMAGE: &str = "postgres:16-bookworm";
+        const IMAGE: &str = "gotempsh/postgres-walg:18-bookworm";
         let Ok(docker) = Docker::connect_with_local_defaults() else {
             println!("Docker not available, skipping");
             return;
@@ -879,45 +566,40 @@ mod tests {
                 .filter(|ip| !ip.is_empty())
                 .ok_or_else(|| "database has no address on the default bridge".to_string())?;
 
-            let host_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-            let (dump, size) = run_pg_dumpall_sidecar(
-                &docker,
-                &PgDumpallSidecar {
+            let dump = |password: &'static str| {
+                let docker = docker.clone();
+                let body = pg_dumpall_container(&PgDumpallSidecar {
                     image: IMAGE,
                     network,
                     host: &address,
                     port: POSTGRES_INTERNAL_PORT,
                     username: "postgres",
-                    password: "test-password",
+                    password,
                     database: "postgres",
-                },
-                host_dir.path(),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+                });
+                let name = format!("temps-test-pgdumpall-{}", uuid::Uuid::new_v4().simple());
+                async move {
+                    let (chunks, mut received) = tokio::sync::mpsc::channel(4);
+                    let stream = stream_container_dump(&docker, &name, body, chunks);
+                    let collect = async {
+                        let mut dump = Vec::new();
+                        while let Some(chunk) = received.recv().await {
+                            dump.extend_from_slice(&chunk);
+                        }
+                        dump
+                    };
+                    let (size, dump) = tokio::join!(stream, collect);
+                    size.map(|size| (size, dump))
+                }
+            };
 
             // A dump that fails is an error: gzip alone would still succeed.
-            let failed = run_pg_dumpall_sidecar(
-                &docker,
-                &PgDumpallSidecar {
-                    image: IMAGE,
-                    network,
-                    host: &address,
-                    port: POSTGRES_INTERNAL_PORT,
-                    username: "postgres",
-                    password: "wrong-password",
-                    database: "postgres",
-                },
-                host_dir.path(),
-            )
-            .await;
-            match failed {
-                Err(PgDumpallSidecarError::Export { diagnostics, .. })
-                    if diagnostics.contains("could not connect") => {}
+            match dump("wrong-password").await {
+                Err(ContainerDumpError::Failed { stderr, .. })
+                    if stderr.contains("could not connect") => {}
                 other => return Err(format!("a refused dump must fail: {other:?}")),
             }
-
-            let compressed = std::fs::read(&dump).map_err(|e| e.to_string())?;
+            let (size, compressed) = dump("test-password").await.map_err(|e| e.to_string())?;
             let mut sql = String::new();
             std::io::Read::read_to_string(
                 &mut flate2::read::GzDecoder::new(compressed.as_slice()),
