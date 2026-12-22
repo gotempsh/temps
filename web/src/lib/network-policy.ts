@@ -193,7 +193,7 @@ export async function getEffectivePolicy(
     path: { subject_kind: subjectKind, subject_id: subjectId },
     throwOnError: true,
   })
-  return data
+  return withEnforcementReport(data)
 }
 
 export async function setSubjectProfile(
@@ -221,7 +221,7 @@ export async function getEnvironmentNetworkPolicy(
     path: { project_id: projectId, environment_id: environmentId },
     throwOnError: true,
   })
-  return data
+  return withEnforcementReport(data)
 }
 
 export async function getNetworkPolicySettings(): Promise<NetworkPolicySettings> {
@@ -465,6 +465,10 @@ export function effectivePolicyEnforcementText(
   if (!enforcement.placed) {
     return 'Enforced: every node that can run this workload is in Enforce mode.'
   }
+  // The node names are withheld without instance settings access.
+  if (enforcement.nodes.length === 0) {
+    return 'Enforced on every node this workload runs on.'
+  }
   return `Enforced on ${enforcement.nodes.map((node) => node.name).join(', ')}.`
 }
 
@@ -472,15 +476,66 @@ export function effectivePolicyEnforcementText(
 export const ENFORCEMENT_NOT_CHECKED =
   'The change was saved, but whether it is enforced where the workload runs could not be checked. It is shown again once the policy reloads.'
 
+/** Why there is no report from a server older than this console. */
+export const ENFORCEMENT_NOT_REPORTED =
+  'This Temps server does not report whether the policy is enforced where the workload runs. Update the server to see it here.'
+
+/** How often to ask again while nodes are applying a change: one pass. */
+const APPLYING_REFETCH_MS = 15_000
+
 /**
- * Whether `enforcement` is the placeholder for a report the server could
- * not produce after a saved change, rather than a report.
+ * `refetchInterval` for a query that shows an enforcement report: while the
+ * nodes are only applying the latest change the answer changes by itself.
+ */
+export function applyingRefetchInterval(
+  enforcement: Enforcement | null | undefined
+): number | false {
+  return enforcement?.applying ? APPLYING_REFETCH_MS : false
+}
+
+/** Stands in for a report the server did not give: never "enforced". */
+function missingEnforcement(reason: string, placed: boolean): Enforcement {
+  return {
+    configured: false,
+    reason,
+    setup_path: null,
+    placed,
+    applying: false,
+    nodes: [],
+    nodes_withheld: false,
+  }
+}
+
+/**
+ * A policy as this console reads it. A server from before enforcement was
+ * reported leaves `enforcement` out, and its `enforced` meant "some node
+ * enforces", so the policy reads as not checked instead of breaking the page
+ * or claiming protection.
+ */
+export function withEnforcementReport(
+  policy: EffectivePolicy
+): EffectivePolicy {
+  const reported: Enforcement | undefined = policy.enforcement
+  if (reported) return policy
+  return {
+    ...policy,
+    enforced: false,
+    enforcement: missingEnforcement(ENFORCEMENT_NOT_REPORTED, false),
+  }
+}
+
+/**
+ * Whether `enforcement` is the placeholder for a report the server did not
+ * give (it could not read the nodes after a saved change, or is too old to
+ * have one), rather than a report.
  */
 export function enforcementNotChecked(
   enforcement: EffectivePolicy['enforcement']
 ): boolean {
   return (
-    !enforcement.configured && enforcement.reason === ENFORCEMENT_NOT_CHECKED
+    !enforcement.configured &&
+    (enforcement.reason === ENFORCEMENT_NOT_CHECKED ||
+      enforcement.reason === ENFORCEMENT_NOT_REPORTED)
   )
 }
 
@@ -489,7 +544,8 @@ export function enforcementNotChecked(
  * whether it is enforced where the workload runs.
  *
  * The server leaves `enforcement` out (`null`) when the profile was saved
- * but reading the nodes then failed. The report loaded earlier may be out of
+ * but reading the nodes then failed, and an older server never sends it. The
+ * report loaded earlier may be out of
  * date (a node can have changed mode since), so it is not reused: the policy
  * reads as not checked, never as enforced, until it is fetched again.
  */
@@ -497,13 +553,14 @@ export function applyProfileChange(
   policy: EffectivePolicy,
   change: ProfileChange
 ): EffectivePolicy {
-  const enforcement = change.enforcement ?? {
-    configured: false,
-    reason: ENFORCEMENT_NOT_CHECKED,
-    setup_path: null,
-    placed: policy.enforcement.placed,
-    nodes: [],
-  }
+  const enforcement =
+    change.enforcement ??
+    missingEnforcement(
+      change.enforcement === null
+        ? ENFORCEMENT_NOT_CHECKED
+        : ENFORCEMENT_NOT_REPORTED,
+      policy.enforcement.placed
+    )
   return {
     ...policy,
     profile: {
@@ -517,15 +574,23 @@ export function applyProfileChange(
   }
 }
 
-/** What an egress profile lets a workload reach, in one sentence. */
+/**
+ * What a node in Enforce mode does not filter yet. Shown wherever a
+ * restriction is chosen or reported, so "enforced" is not read as more than
+ * it is.
+ */
+export const ENFORCEMENT_LIMITS =
+  "Not covered yet: on a node that filters with nftables, a new container is unfiltered until the node's next pass, up to about 15 seconds after it starts, and connections it opens before that stay open. A port a workload publishes can also be reached by others on the same Docker network past its inbound rules."
+
+/** What an egress profile lets a workload reach once a node enforces it. */
 export function egressProfileSummary(profile: string): string {
   switch (profile) {
     case 'open':
       return 'Reaches any address, on any port.'
     case 'restricted':
-      return 'Reaches only its linked services and the destinations its rules allow. Every other outbound connection is blocked, the public internet included.'
+      return 'Reaches its linked services and the destinations its rules allow. On a node that enforces it, other new connections are refused, the public internet included.'
     case 'none':
-      return 'Reaches nothing: every outbound connection is blocked.'
+      return 'Reaches nothing: a node that enforces it refuses every new connection.'
     default:
       return `Unknown profile "${profile}".`
   }

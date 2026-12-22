@@ -16207,8 +16207,11 @@ export type EffectivePolicyResponse = {
      */
     enforcement: EnforcementResponse;
     /**
-     * Every node whose mode is `enforce`, wherever this workload runs.
-     * Use `enforcement` to know whether *this* workload is covered.
+     * Every node that enforces this kind of workload's policy, wherever
+     * this workload runs: its mode is `enforce`, its enforcer is running,
+     * and it confirmed the latest rules and profiles. The mode alone does
+     * not list a node here. Empty when `enforcement.nodes_withheld`. Use
+     * `enforcement` to know whether *this* workload is covered.
      */
     enforcing_nodes: Array<number>;
     /**
@@ -16795,8 +16798,18 @@ export type EndpointDto = {
  */
 export type EnforcementNodeResponse = {
     /**
-     * The mode is `enforce` and the node's enforcer is running. A node that
-     * is not enforcing filters nothing, whatever a profile says.
+     * The mode is `enforce` and the enforcer is running, but the node has
+     * not confirmed the latest rules and profiles. It normally does within
+     * about 30 seconds of a change; one that never does fails to apply the
+     * policy, or runs an agent older than this confirmation. Until then it
+     * may still filter by the policy it had before the change.
+     */
+    applying: boolean;
+    /**
+     * The mode is `enforce`, the node's enforcer is running, and the node
+     * confirmed putting the latest rules and profiles in force. A node that
+     * is neither enforcing nor `applying` filters nothing, whatever a
+     * profile says.
      */
     enforcing: boolean;
     /**
@@ -16814,15 +16827,36 @@ export type EnforcementNodeResponse = {
  * Whether network policy is in force where a workload runs. A profile and
  * its rules are stored whatever the answer; they filter traffic only on a
  * node that enforces.
+ *
+ * Two things are not filtered even then. On a node that filters with
+ * nftables, a new container is unfiltered until the node's next pass, up to
+ * about 15 seconds after it starts, and connections it opens before that
+ * stay open. And a port a workload publishes can be reached by others on the
+ * same Docker network past its ingress rules.
  */
 export type EnforcementResponse = {
     /**
-     * Every node in `nodes` enforces. When false, a `restricted` or `none`
-     * profile and every deny rule protect nothing on the nodes listed as
-     * not enforcing.
+     * Every node that does not enforce yet is only `applying` the latest
+     * change: nothing is misconfigured, and this normally becomes
+     * `configured` within about 30 seconds.
+     */
+    applying: boolean;
+    /**
+     * Every node in `nodes` enforces the latest rules and profiles. False
+     * means at least one does not, not that none does: `nodes` says which,
+     * and a `restricted` or `none` profile and every deny rule still apply
+     * on the ones listed as enforcing. Also false, with every node
+     * enforcing, when the workload runs a container on the host's network
+     * (`network_mode: host`), which no node can filter.
      */
     configured: boolean;
     nodes: Array<EnforcementNodeResponse>;
+    /**
+     * `nodes` is empty because the caller may not read instance settings
+     * (`settings:read`), not because there are none. `configured`,
+     * `applying` and `placed` are still about those nodes.
+     */
+    nodes_withheld: boolean;
     /**
      * True when `nodes` is where the workload runs; false when it runs
      * nowhere yet, a deployment in progress can start it on nodes that do
@@ -16831,12 +16865,13 @@ export type EnforcementResponse = {
      */
     placed: boolean;
     /**
-     * Why enforcement is not in force, naming the nodes; absent when
-     * `configured`.
+     * Why the policy is not enforced everywhere, naming the nodes (without
+     * their names when `nodes_withheld`); absent when `configured`.
      */
     reason?: string | null;
     /**
-     * The console path where node modes are set; absent when `configured`.
+     * The console path where node modes are set; absent when `configured`
+     * or `nodes_withheld`.
      */
     setup_path?: string | null;
 };
@@ -115741,7 +115776,7 @@ export type UpdateSettingsErrors = {
      */
     401: unknown;
     /**
-     * `expected_revision` is stale (the settings changed since they were read), or the public ingress hostname is in use; nothing was saved
+     * `expected_revision` is stale (the settings changed since they were read), the settings kept changing while a save without one was applied, or the public ingress hostname is in use; nothing was saved
      */
     409: unknown;
     /**

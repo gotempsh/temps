@@ -331,6 +331,16 @@ pub fn removal_ruleset(table: &TableName) -> String {
     format!("table inet {table}\ndelete table inet {table}\n")
 }
 
+/// The tables `ruleset` leaves in the kernel, as `<family> <name>`
+/// (`inet temps_netpol`), the way `nft list tables` names them.
+pub fn declared_tables(ruleset: &str) -> Vec<String> {
+    ruleset
+        .lines()
+        .filter_map(|line| line.strip_prefix("table ")?.strip_suffix('{'))
+        .map(|table| table.trim().to_string())
+        .collect()
+}
+
 /// A direction only needs a chain when something can be rejected in it.
 fn needs_chain(policy: &WorkloadPolicy, direction: Direction) -> bool {
     let profile = policy.profile(direction);

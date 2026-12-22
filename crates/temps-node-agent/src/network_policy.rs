@@ -68,6 +68,12 @@ pub struct AgentPolicySource {
     /// snapshot nor the mode is taken without copying or re-encoding the
     /// held snapshot.
     last_mode: Mutex<Option<NodeMode>>,
+    /// The revision of the policy the current pass applies, and the one the
+    /// previous pass put in force. The second is reported once and only when
+    /// that pass succeeded in `enforce`, so a pass that fails (or a node
+    /// that stops enforcing) takes the confirmation back.
+    fetched_revision: Mutex<Option<i64>>,
+    applied_revision: Mutex<Option<i64>>,
     /// Whether a policy in `last` records, worked out once when `last`
     /// changes, so an idle `off` pass checks a flag, not every policy.
     last_records: std::sync::atomic::AtomicBool,
@@ -76,6 +82,9 @@ pub struct AgentPolicySource {
     /// changed) until a write works.
     cache_current: std::sync::atomic::AtomicBool,
     observed: Mutex<IdentityMap>,
+    /// The workloads the last pass found on the host's network, which no
+    /// rule here filters.
+    unenforceable: Mutex<std::collections::BTreeSet<temps_workload::WorkloadRef>>,
     /// Where the last policy received is kept, so an agent that boots while
     /// the control plane is unreachable enforces it instead of nothing.
     cache: Option<PathBuf>,
@@ -124,9 +133,12 @@ impl AgentPolicySource {
             last: Mutex::new(None),
             last_digest: Mutex::new(None),
             last_mode: Mutex::new(None),
+            fetched_revision: Mutex::new(None),
+            applied_revision: Mutex::new(None),
             last_records: std::sync::atomic::AtomicBool::new(false),
             cache_current: std::sync::atomic::AtomicBool::new(true),
             observed: Mutex::new(IdentityMap::new()),
+            unenforceable: Mutex::default(),
             cache: None,
             cached: Mutex::new(None),
             guard: None,
@@ -229,16 +241,6 @@ impl AgentPolicySource {
 /// primary endpoints to close.
 const ENDPOINT_CLOSE_WAIT: Duration = Duration::from_secs(5);
 
-/// Whether the node enforces network policy after a pass with `outcome`
-/// succeeded: only then are its rules in force (or gone).
-fn enforces(outcome: &PassOutcome) -> bool {
-    match outcome {
-        PassOutcome::Applied(_) => true,
-        PassOutcome::Unchanged { mode, .. } => *mode == NodeMode::Enforce,
-        PassOutcome::Off | PassOutcome::Removed { .. } | PassOutcome::Shadowed(_) => false,
-    }
-}
-
 /// The policy endpoint of `node_id` on the control plane.
 pub fn policy_url(control_plane_url: &str, node_id: i32) -> String {
     format!(
@@ -266,8 +268,31 @@ impl AgentPolicySource {
             egress_recording: Some(self.egress_recording.clone()),
             protocol: POLICY_PROTOCOL,
             held_snapshot,
+            // Taken, not copied: if this pass fails, the next report has no
+            // confirmation until a pass succeeds again.
+            applied_revision: self
+                .applied_revision
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+            unenforceable: self
+                .unenforceable
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         };
-        let policy = match self.fetch(&report).await {
+        let mut answer = self.fetch(&report).await;
+        // Kept out of the held policy and its cache: it moves with changes
+        // that leave this node's policy as it was, and a policy enforced
+        // from the cache has no control plane to confirm it to.
+        *self
+            .fetched_revision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = answer
+            .as_mut()
+            .ok()
+            .and_then(|policy| policy.revision.take());
+        let policy = match answer {
             Ok(policy) if self.nothing_changed(&policy) => {
                 // The held snapshot, its digest, the mode and the cache are
                 // all current (a failed cache write is not: see
@@ -357,13 +382,25 @@ impl PolicySource for AgentPolicySource {
         *self.observed.lock().unwrap_or_else(|e| e.into_inner()) = local.clone();
     }
 
+    fn unenforceable(&self, workloads: &std::collections::BTreeSet<temps_workload::WorkloadRef>) {
+        *self.unenforceable.lock().unwrap_or_else(|e| e.into_inner()) = workloads.clone();
+    }
+
     async fn applied(&self, outcome: &PassOutcome) {
         if let Some(guard) = &self.guard {
             guard.after_pass(outcome).await;
         }
         if let Some(slot) = &self.node_endpoint {
-            slot.set_policy_enforced(enforces(outcome));
+            slot.set_policy_enforced(outcome.enforces());
         }
+        let fetched = *self
+            .fetched_revision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *self
+            .applied_revision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = fetched.filter(|_| outcome.enforces());
     }
 }
 
@@ -639,6 +676,7 @@ mod tests {
             snapshot_digest: Some("d1".into()),
             unchanged: true,
             protocol: temps_workload_netpol::POLICY_PROTOCOL,
+            revision: None,
         };
         assert!(source.nothing_changed(&unchanged(NodeMode::Off)));
         assert!(
@@ -672,6 +710,7 @@ mod tests {
             snapshot_digest: Some("d1".into()),
             unchanged: false,
             protocol: temps_workload_netpol::POLICY_PROTOCOL,
+            revision: None,
         };
         source.store_cache(&policy);
         assert!(!source
@@ -700,6 +739,7 @@ mod tests {
             snapshot_digest: Some("d1".into()),
             unchanged: false,
             protocol: temps_workload_netpol::POLICY_PROTOCOL,
+            revision: None,
         })
         .unwrap();
         let unchanged = r#"{"mode":"legacy","snapshot_digest":"d1","unchanged":true}"#.to_string();
@@ -744,11 +784,12 @@ mod tests {
             bindings: 0,
             warnings: Vec::new(),
         };
-        assert!(enforces(&PassOutcome::Applied(summary.clone())));
-        assert!(enforces(&PassOutcome::Unchanged {
+        assert!(PassOutcome::Applied(summary.clone()).enforces());
+        assert!(PassOutcome::Unchanged {
             mode: NodeMode::Enforce,
             digest: 1
-        }));
+        }
+        .enforces());
         for outcome in [
             PassOutcome::Off,
             PassOutcome::Removed {
@@ -760,8 +801,85 @@ mod tests {
                 digest: 1,
             },
         ] {
-            assert!(!enforces(&outcome), "{outcome:?}");
+            assert!(!outcome.enforces(), "{outcome:?}");
         }
+    }
+
+    /// The control plane learns that a revision is in force only from a
+    /// pass that succeeded in `enforce`, and only the pass right before the
+    /// report: a failed pass takes the confirmation back.
+    #[tokio::test]
+    async fn a_revision_is_confirmed_only_after_a_pass_put_it_in_force() {
+        let enforce = |revision: i64| format!(r#"{{"mode":"enforce","revision":{revision}}}"#);
+        let (addr, server) = scripted_control_plane(vec![
+            enforce(7),
+            enforce(8),
+            enforce(9),
+            r#"{"mode":"off"}"#.into(),
+            enforce(10),
+        ])
+        .await;
+        let source = source(addr);
+        let applied = PassOutcome::Unchanged {
+            mode: NodeMode::Enforce,
+            digest: 1,
+        };
+        // 7 is fetched and applied; 8 is fetched, but its pass fails and
+        // reports no outcome.
+        source.mode().await.unwrap();
+        source.applied(&applied).await;
+        source.mode().await.unwrap();
+        // 9 is applied; then the node goes `off`, which enforces nothing.
+        source.mode().await.unwrap();
+        source.applied(&applied).await;
+        source.mode().await.unwrap();
+        source.applied(&PassOutcome::Off).await;
+        source.mode().await.unwrap();
+
+        let confirmed: Vec<Option<i64>> = server
+            .await
+            .unwrap()
+            .iter()
+            .map(|body| {
+                serde_json::from_str::<NodePolicyReport>(body)
+                    .unwrap()
+                    .applied_revision
+            })
+            .collect();
+        assert_eq!(confirmed, vec![None, Some(7), None, Some(9), None]);
+    }
+
+    /// What a pass could not enforce for travels with its confirmation.
+    #[tokio::test]
+    async fn a_workload_on_the_hosts_network_is_reported_with_the_confirmation() {
+        let enforce = |revision: i64| format!(r#"{{"mode":"enforce","revision":{revision}}}"#);
+        let (addr, server) = scripted_control_plane(vec![enforce(7), enforce(7), enforce(7)]).await;
+        let source = source(addr);
+        let applied = PassOutcome::Unchanged {
+            mode: NodeMode::Enforce,
+            digest: 1,
+        };
+        let on_host = std::collections::BTreeSet::from([temps_workload::WorkloadRef::new(
+            temps_workload::WorkloadKind::Deployment,
+            7,
+        )]);
+        source.mode().await.unwrap();
+        source.unenforceable(&on_host);
+        source.applied(&applied).await;
+        source.mode().await.unwrap();
+        source.unenforceable(&Default::default());
+        source.applied(&applied).await;
+        source.mode().await.unwrap();
+
+        let reports: Vec<NodePolicyReport> = server
+            .await
+            .unwrap()
+            .iter()
+            .map(|body| serde_json::from_str(body).unwrap())
+            .collect();
+        assert_eq!(reports[1].applied_revision, Some(7));
+        assert_eq!(reports[1].unenforceable, on_host);
+        assert!(reports[2].unenforceable.is_empty(), "gone once it is");
     }
 
     /// A mode read of `enforce` closes the node's primary endpoints before

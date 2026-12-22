@@ -42,6 +42,7 @@ import {
   deleteNetworkPolicyRule,
   describePorts,
   describeSubject,
+  ENFORCEMENT_LIMITS,
   listNetworkPolicyRules,
   listNodeNetworkPolicyModes,
   networkPolicyKeys,
@@ -94,10 +95,10 @@ function NodeModesSummary() {
       </h2>
       <p className="text-sm text-muted-foreground">
         Rules take effect only on nodes in Enforce mode. Shadow computes and
-        logs the policy without applying it. Only the control plane can run
-        either today: no enforcer runs on worker nodes yet. Change a node&apos;s
-        mode on its page.
+        logs the policy without applying it. Change a node&apos;s mode on its
+        page.
       </p>
+      <p className="text-sm text-muted-foreground">{ENFORCEMENT_LIMITS}</p>
       {query.isPending ? (
         <Skeleton className="h-6 w-2/3" />
       ) : query.isError ? (
@@ -397,7 +398,7 @@ export function NetworkPolicyPage() {
       size="compact"
       icon={Network}
       title="No network policy rules yet"
-      description="Without rules, deployments, services, functions and jobs reach anything, and sandboxes reach only what a link allows."
+      description="Without rules, each workload follows its profile: open reaches anything, restricted reaches only what a link allows, and none reaches nothing. Sandboxes start restricted."
       action={canEdit ? addRuleButton : undefined}
     />
   )

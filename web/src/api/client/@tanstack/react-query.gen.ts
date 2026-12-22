@@ -24379,7 +24379,9 @@ export const getEnvironmentNetworkPolicyQueryKey = (options: Options<GetEnvironm
  * The same answer as the subject endpoint, readable with access to the
  * project instead of `settings:read`: the egress profile, the rules and
  * links that open it, and whether the nodes the environment runs on enforce
- * any of it. Changing the profile stays with instance administrators.
+ * it. Which nodes those are is instance configuration: without
+ * `settings:read` the answer leaves them out (`enforcement.nodes_withheld`).
+ * Changing the profile stays with instance administrators.
  */
 export const getEnvironmentNetworkPolicyOptions = (options: Options<GetEnvironmentNetworkPolicyData>) => queryOptions<GetEnvironmentNetworkPolicyResponse, GetEnvironmentNetworkPolicyError, GetEnvironmentNetworkPolicyResponse, ReturnType<typeof getEnvironmentNetworkPolicyQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {

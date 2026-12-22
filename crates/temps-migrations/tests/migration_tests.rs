@@ -15150,8 +15150,70 @@ async fn test_network_policy_settings_migration_keeps_existing_environments_open
     );
     assert_eq!(egress_of(open).await?, None);
 
+    // The revision a kind's rules and profiles last changed at follows them,
+    // is one the shared revision has reached, and moves with nothing else.
+    let kind_revision = |kind: &'static str| {
+        let db = &db;
+        async move {
+            anyhow::Ok(
+                match db
+                    .query_one(sea_orm::Statement::from_sql_and_values(
+                        sea_orm::DatabaseBackend::Postgres,
+                        "SELECT revision FROM network_policy_kind_revisions \
+                         WHERE subject_kind = $1",
+                        [kind.into()],
+                    ))
+                    .await?
+                {
+                    Some(row) => row.try_get::<i64>("", "revision")?,
+                    None => 0,
+                },
+            )
+        }
+    };
+    let after_profile = kind_revision("deployment").await?;
+    assert!(after_profile > 0, "the restricted profile written above");
+    assert!(after_profile <= network_policy_revision(&db).await?);
+    assert_eq!(kind_revision("sandbox").await?, 0);
+    db.execute_unprepared(
+        "INSERT INTO nodes (name, token_hash, address, private_address) \
+         VALUES ('worker-1', 'x', 'https://10.201.0.9:3100', '10.201.0.9')",
+    )
+    .await?;
+    db.execute_unprepared("UPDATE network_policy_rules SET action = 'deny' WHERE subject_id = -1")
+        .await?;
+    assert_eq!(
+        kind_revision("deployment").await?,
+        after_profile,
+        "neither a node nor a statement that touches no rule is a policy change"
+    );
+    db.execute_unprepared(&format!(
+        "INSERT INTO network_policy_rules \
+             (subject_kind, subject_id, direction, peer_kind, peer_ref, action, origin) \
+         VALUES ('deployment', {restricted}, 'egress', 'cidr', '192.0.2.0/24', 'allow', \
+             'operator')"
+    ))
+    .await?;
+    let after_rule = kind_revision("deployment").await?;
+    assert!(after_rule > after_profile, "a new rule");
+    db.execute_unprepared("DELETE FROM network_policy_rules")
+        .await?;
+    let after_delete = kind_revision("deployment").await?;
+    assert!(after_delete > after_rule, "a deleted rule");
+    assert!(after_delete <= network_policy_revision(&db).await?);
+    assert_eq!(kind_revision("sandbox").await?, 0);
+
     Migrator::down(&db, Some(1)).await?;
     assert_eq!(tables_named(&db, "network_policy_settings").await?, 0);
+    assert_eq!(tables_named(&db, "network_policy_kind_revisions").await?, 0);
+    // Rules can still be written once the triggers are gone.
+    db.execute_unprepared(&format!(
+        "INSERT INTO network_policy_rules \
+             (subject_kind, subject_id, direction, peer_kind, peer_ref, action, origin) \
+         VALUES ('deployment', {restricted}, 'egress', 'cidr', '192.0.2.0/24', 'allow', \
+             'operator')"
+    ))
+    .await?;
     assert_eq!(
         egress_of(restricted).await?,
         Some(Some("restricted".to_string())),

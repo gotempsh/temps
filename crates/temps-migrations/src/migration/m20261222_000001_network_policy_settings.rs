@@ -26,6 +26,16 @@
 //!
 //! Existing environments are never touched: no backfill. Changing the
 //! setting later changes what the *next* environment starts with.
+//!
+//! `network_policy_kind_revisions` holds, per kind of workload, the
+//! `network_policy_state.revision` at which its rules or profiles last
+//! changed. A node confirms the revision it put in force, and only a node
+//! that confirmed this one or a later one is reported as enforcing. The
+//! shared revision alone would not do: it also moves with every sandbox,
+//! service member and name record, so a busy instance would never catch up.
+//! The row trigger takes its number while holding the state row's lock, so
+//! revisions are ordered as they commit and a node that read an earlier one
+//! cannot pass for having seen the change.
 
 use sea_orm_migration::prelude::*;
 
@@ -56,14 +66,41 @@ pub fn up_sql() -> Vec<&'static str> {
         "CREATE TRIGGER environments_network_policy_default_profile \
              AFTER INSERT ON environments \
              FOR EACH ROW EXECUTE FUNCTION network_policy_environment_default_profile()",
+        "CREATE TABLE IF NOT EXISTS network_policy_kind_revisions ( \
+             subject_kind TEXT PRIMARY KEY, \
+             revision BIGINT NOT NULL)",
+        "CREATE OR REPLACE FUNCTION network_policy_bump_kind_revision() RETURNS trigger AS $$ \
+         DECLARE \
+             changed BIGINT; \
+         BEGIN \
+             INSERT INTO network_policy_state AS s (id, revision) VALUES (0, 1) \
+             ON CONFLICT (id) DO UPDATE SET revision = s.revision + 1, updated_at = now() \
+             RETURNING s.revision INTO changed; \
+             INSERT INTO network_policy_kind_revisions AS k (subject_kind, revision) \
+             VALUES (CASE WHEN TG_OP = 'DELETE' THEN OLD.subject_kind ELSE NEW.subject_kind END, changed) \
+             ON CONFLICT (subject_kind) DO UPDATE SET revision = EXCLUDED.revision; \
+             RETURN NULL; \
+         END $$ LANGUAGE plpgsql",
+        "DROP TRIGGER IF EXISTS network_policy_rules_kind_revision ON network_policy_rules",
+        "CREATE TRIGGER network_policy_rules_kind_revision \
+             AFTER INSERT OR UPDATE OR DELETE ON network_policy_rules \
+             FOR EACH ROW EXECUTE FUNCTION network_policy_bump_kind_revision()",
+        "DROP TRIGGER IF EXISTS network_policy_profiles_kind_revision ON network_policy_profiles",
+        "CREATE TRIGGER network_policy_profiles_kind_revision \
+             AFTER INSERT OR UPDATE OR DELETE ON network_policy_profiles \
+             FOR EACH ROW EXECUTE FUNCTION network_policy_bump_kind_revision()",
     ]
 }
 
-/// Removes the trigger, its function and the table. Profile rows the trigger
-/// wrote stay: they are ordinary per-environment profiles by then, and
+/// Removes the triggers, their functions and the tables. Profile rows the
+/// default's trigger wrote stay: they are ordinary per-environment profiles by then, and
 /// dropping them would silently widen what those environments reach.
 pub fn down_sql() -> Vec<&'static str> {
     vec![
+        "DROP TRIGGER IF EXISTS network_policy_profiles_kind_revision ON network_policy_profiles",
+        "DROP TRIGGER IF EXISTS network_policy_rules_kind_revision ON network_policy_rules",
+        "DROP FUNCTION IF EXISTS network_policy_bump_kind_revision()",
+        "DROP TABLE IF EXISTS network_policy_kind_revisions",
         "DROP TRIGGER IF EXISTS environments_network_policy_default_profile ON environments",
         "DROP FUNCTION IF EXISTS network_policy_environment_default_profile()",
         "DROP TABLE IF EXISTS network_policy_settings",
@@ -117,12 +154,17 @@ mod tests {
             "network_policy_settings",
             "network_policy_environment_default_profile",
             "environments_network_policy_default_profile",
+            "network_policy_kind_revisions",
+            "network_policy_bump_kind_revision",
+            "network_policy_rules_kind_revision",
+            "network_policy_profiles_kind_revision",
         ] {
             assert!(up.contains(object), "up creates {object}");
             assert!(down.contains(object), "down removes {object}");
         }
         assert!(
-            !down.contains("network_policy_profiles"),
+            !down.contains("DELETE")
+                && !down.contains("DROP TABLE IF EXISTS network_policy_profiles"),
             "down never widens an environment's profile"
         );
     }

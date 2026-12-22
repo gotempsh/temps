@@ -432,6 +432,51 @@ mod tests {
         );
     }
 
+    /// A change that waited for another one reports the value that one wrote,
+    /// not the value from before both: that is what the audit log records as
+    /// replaced.
+    #[tokio::test]
+    async fn a_change_reports_the_value_a_concurrent_one_left() {
+        let Some((db, service)) = test_service().await else {
+            return;
+        };
+        let conn = db.connection_arc();
+        let other = conn.begin().await.unwrap();
+        other
+            .execute_unprepared(
+                "UPDATE network_policy_settings SET default_environment_egress = 'restricted'",
+            )
+            .await
+            .unwrap();
+        let change = tokio::spawn(async move {
+            service
+                .set_default_environment_egress(Profile::Open, None)
+                .await
+        });
+        let waiting = async {
+            loop {
+                let count = exec(
+                    conn.as_ref(),
+                    "SELECT COUNT(*)::int FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                       AND query ILIKE '%network_policy_settings%FOR UPDATE%'",
+                )
+                .await;
+                if count > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), waiting)
+            .await
+            .expect("the change waits for the settings row");
+        other.commit().await.unwrap();
+        let (previous, settings) = change.await.unwrap().unwrap();
+        assert_eq!(previous, Profile::Restricted);
+        assert_eq!(settings.default_environment_egress, Profile::Open);
+    }
+
     #[tokio::test]
     async fn a_missing_settings_row_is_recreated_with_the_defaults() {
         let Some((db, service)) = test_service().await else {

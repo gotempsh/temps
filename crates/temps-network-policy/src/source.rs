@@ -4,15 +4,17 @@
 //! The database as a node enforcer's [`PolicySource`], and the node-0
 //! enforcer task.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use temps_workload::WorkloadRef;
 use temps_workload_netpol::{
     choose_executor, choose_port_resolver, spawn_container_wake, with_best_datapath, DnsPolicy,
     DockerInstanceSource, EgressTable, EnforcerError, IdentityMap, NodeEnforcer, NodeMode,
-    PolicySnapshot, PolicySource, TableName,
+    PassOutcome, PolicySnapshot, PolicySource, TableName,
 };
 use tracing::info;
 
@@ -37,6 +39,11 @@ pub struct DbPolicySource {
     /// The mode and policy revision the last `mode` call read, for
     /// `off_snapshot` and `observed` in the same pass.
     last: std::sync::Mutex<(NodeMode, i64)>,
+    /// Whether the previous pass succeeded: a pass that starts without it
+    /// takes back what an earlier one confirmed.
+    pass_succeeded: std::sync::atomic::AtomicBool,
+    /// The workloads the current pass found on the host's network.
+    unenforceable: std::sync::Mutex<BTreeSet<WorkloadRef>>,
 }
 
 impl DbPolicySource {
@@ -45,6 +52,8 @@ impl DbPolicySource {
             service,
             node_id,
             last: std::sync::Mutex::new((NodeMode::default(), 0)),
+            pass_succeeded: std::sync::atomic::AtomicBool::new(false),
+            unenforceable: std::sync::Mutex::default(),
         }
     }
 
@@ -61,6 +70,13 @@ impl DbPolicySource {
 impl PolicySource for DbPolicySource {
     /// One query: the mode and the policy revision.
     async fn mode(&self) -> Result<NodeMode, EnforcerError> {
+        if !self
+            .pass_succeeded
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.service
+                .record_applied(self.node_id, None, 0, BTreeSet::new());
+        }
         let (mode, revision) = self
             .service
             .mode_and_revision(self.node_id)
@@ -104,6 +120,27 @@ impl PolicySource for DbPolicySource {
         let (mode, _) = self.last();
         self.service
             .record_observed(self.node_id, local.clone(), mode);
+    }
+
+    fn unenforceable(&self, workloads: &BTreeSet<WorkloadRef>) {
+        *self.unenforceable.lock().unwrap_or_else(|e| e.into_inner()) = workloads.clone();
+    }
+
+    /// Node 0's confirmation: the same one a worker's next report makes. The
+    /// revision was read before the snapshot the pass applied.
+    async fn applied(&self, outcome: &PassOutcome) {
+        let (_, revision) = self.last();
+        self.service.record_applied(
+            self.node_id,
+            outcome.enforces().then_some(revision),
+            revision,
+            self.unenforceable
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        );
+        self.pass_succeeded
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

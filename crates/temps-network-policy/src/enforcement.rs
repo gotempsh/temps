@@ -4,14 +4,22 @@
 //! What is actually enforced for a workload.
 //!
 //! A profile and its rules are data: they filter traffic only on a node
-//! whose mode is `enforce` and whose enforcer is running. A node in `off` or
-//! `shadow` filters nothing, so a restricted environment placed on one is as
-//! open as before. This module answers, for one workload, "do the nodes it
+//! whose mode is `enforce`, whose enforcer is running, and which has said it
+//! put the latest rules and profiles in force. A node in `off` or `shadow`
+//! filters nothing, so a restricted environment placed on one is as open as
+//! before; one whose passes fail keeps the policy it had, so a restriction
+//! made since is not in force there. This module answers, for one workload, "do the nodes it
 //! runs on enforce?", so the place where a profile is set can say so instead
 //! of implying protection that is not there.
 //!
 //! The answer is about the nodes, not about the profile: it reads the same
 //! for an open workload, so an operator sees it *before* restricting one.
+//!
+//! A node filters a container from the first pass after it started; what a
+//! node confirmed covers the policy, not a container younger than that pass.
+//! One on the host's network (`network_mode: host`) is never filtered: a node
+//! that finds one says so with its confirmation, and the workload then never
+//! reads as enforced.
 
 use sea_orm::{ConnectionTrait, DatabaseBackend, FromQueryResult, Statement};
 use temps_workload::{WorkloadKind, WorkloadRef};
@@ -35,8 +43,13 @@ pub struct EnforcementNode {
     pub name: String,
     /// The stored mode.
     pub mode: NodeMode,
-    /// The mode is `enforce` and the node's enforcer is running.
+    /// The mode is `enforce`, the node's enforcer is running, and the node
+    /// confirmed putting the latest rules and profiles in force.
     pub enforcing: bool,
+    /// The mode is `enforce` and the enforcer is running, but the node has
+    /// not confirmed the latest rules and profiles: it is about to, or its
+    /// passes fail.
+    pub applying: bool,
 }
 
 /// Whether a workload's network policy is in force where it runs.
@@ -53,23 +66,144 @@ pub struct Enforcement {
     /// deployment in progress can start it on nodes that do not enforce
     /// (see [`assess_deploying`]).
     pub placed: bool,
+    /// Nothing is misconfigured: every node in `nodes` that does not enforce
+    /// yet is only [`EnforcementNode::applying`]. False when `configured`.
+    pub applying: bool,
     pub nodes: Vec<EnforcementNode>,
+    /// `reason` without a node's name or a node count, for a caller who may
+    /// not read the instance's nodes (see [`Self::without_nodes`]).
+    pub public_reason: Option<String>,
+    /// `nodes` was emptied by [`Self::without_nodes`].
+    pub nodes_withheld: bool,
+}
+
+/// How long after a change a node normally confirms it: a pass every 15 s
+/// applies it, and a worker says so on its next one.
+const CONFIRMS_WITHIN: &str = "about 30 seconds";
+
+/// What to tell when nothing but a confirmation is missing.
+fn applying_reason(who: &str) -> String {
+    format!(
+        "{who} not confirmed applying the latest rules and profiles yet. A node confirms a \
+         change within {CONFIRMS_WITHIN}. If this stays, the node's agent fails to apply the \
+         policy (its log says why) or is older than this confirmation: upgrade it."
+    )
+}
+
+impl Enforcement {
+    /// Every node enforces.
+    fn in_force(placed: bool, nodes: Vec<EnforcementNode>) -> Self {
+        Self {
+            configured: true,
+            reason: None,
+            setup_path: None,
+            placed,
+            applying: false,
+            nodes,
+            public_reason: None,
+            nodes_withheld: false,
+        }
+    }
+
+    /// Every node enforces, but part of the workload runs on the host's
+    /// network, where no rule can name its traffic. Changing a node's mode
+    /// does not help, so there is no link to where that is done.
+    fn on_host_network(noun: &str, placed: bool, nodes: Vec<EnforcementNode>) -> Self {
+        let reason = format!(
+            "This {noun} runs at least one container on the host's network (network_mode: \
+             host). It has no address of its own, so its network policy does not filter that \
+             container: it can open and accept any connection. Remove network_mode: host and \
+             deploy again."
+        );
+        Self {
+            configured: false,
+            reason: Some(reason.clone()),
+            setup_path: None,
+            placed,
+            applying: false,
+            nodes,
+            public_reason: Some(reason),
+            nodes_withheld: false,
+        }
+    }
+
+    /// Some of `nodes` do not enforce. `reason` and `public_reason` say what
+    /// to do about their modes; they are replaced when only a confirmation
+    /// is missing, which changing a mode would not fix.
+    fn gap(
+        placed: bool,
+        nodes: Vec<EnforcementNode>,
+        open: &[EnforcementNode],
+        reason: String,
+        public_reason: String,
+    ) -> Self {
+        let applying = !open.is_empty() && open.iter().all(|n| n.applying);
+        let (reason, public_reason) = if applying {
+            let names: Vec<&str> = open.iter().map(|n| n.name.as_str()).collect();
+            let verb = if names.len() == 1 { "has" } else { "have" };
+            (
+                applying_reason(&format!("{} {verb}", names.join(", "))),
+                applying_reason("At least one node has"),
+            )
+        } else {
+            (reason, public_reason)
+        };
+        Self {
+            configured: false,
+            reason: Some(reason),
+            setup_path: Some(NODE_MODE_SETUP_PATH.to_string()),
+            placed,
+            applying,
+            nodes,
+            public_reason: Some(public_reason),
+            nodes_withheld: false,
+        }
+    }
+
+    /// The same answer for a caller who may read the workload but not the
+    /// instance's settings: whether it is protected, without which nodes the
+    /// instance has, their names or their modes, and without a link to a
+    /// page that caller cannot open.
+    pub fn without_nodes(self) -> Self {
+        Self {
+            reason: self.public_reason.clone(),
+            setup_path: None,
+            nodes: Vec::new(),
+            nodes_withheld: true,
+            ..self
+        }
+    }
+}
+
+/// The nodes in `listed` that do not enforce, and how an operator reads them.
+fn open_nodes(listed: &[EnforcementNode]) -> (Vec<EnforcementNode>, String) {
+    let open: Vec<EnforcementNode> = listed.iter().filter(|n| !n.enforcing).cloned().collect();
+    let described = open
+        .iter()
+        .map(EnforcementNode::describe)
+        .collect::<Vec<_>>()
+        .join(", ");
+    (open, described)
 }
 
 impl EnforcementNode {
-    fn from_entry(entry: &NodeModeEntry) -> Self {
+    pub(crate) fn from_entry(entry: &NodeModeEntry) -> Self {
+        let running = entry.mode == NodeMode::Enforce && entry.supports_enforcement;
         Self {
             node_id: entry.node_id,
             name: entry.name.clone(),
             mode: entry.mode,
-            enforcing: entry.mode == NodeMode::Enforce && entry.supports_enforcement,
+            enforcing: running && entry.policy_confirmed,
+            applying: running && !entry.policy_confirmed,
         }
     }
 
-    /// `worker-2 (off)`, or `worker-2 (enforce, no enforcer running)` for a
-    /// stored `enforce` on a node whose agent reports none.
+    /// `worker-2 (off)`, or for a stored `enforce` that is not in force what
+    /// is missing: `worker-2 (enforce, no enforcer running)`.
     fn describe(&self) -> String {
-        if self.mode == NodeMode::Enforce && !self.enforcing {
+        if self.applying {
+            format!("{} (enforce, latest policy not confirmed)", self.name)
+        } else if self.mode == NodeMode::Enforce && !self.enforcing {
             format!("{} (enforce, no enforcer running)", self.name)
         } else {
             format!("{} ({})", self.name, self.mode.as_str())
@@ -116,6 +250,7 @@ pub fn assess(subject: WorkloadRef, placed_on: &[i32], nodes: &[NodeModeEntry]) 
                         name: format!("node {id}"),
                         mode: NodeMode::Off,
                         enforcing: false,
+                        applying: false,
                     })
             })
             .collect()
@@ -128,45 +263,47 @@ pub fn assess(subject: WorkloadRef, placed_on: &[i32], nodes: &[NodeModeEntry]) 
     };
     listed.sort_by_key(|n| n.node_id);
 
-    let open: Vec<String> = listed
-        .iter()
-        .filter(|n| !n.enforcing)
-        .map(EnforcementNode::describe)
-        .collect();
+    let (open, described) = open_nodes(&listed);
     if open.is_empty() && !listed.is_empty() {
-        return Enforcement {
-            configured: true,
-            reason: None,
-            setup_path: None,
-            placed,
-            nodes: listed,
+        return if nodes.iter().any(|n| n.unenforceable.contains(&subject)) {
+            Enforcement::on_host_network(noun, placed, listed)
+        } else {
+            Enforcement::in_force(placed, listed)
         };
     }
-    let reason = if listed.is_empty() {
-        format!("No node is available to enforce this {noun}'s network policy.")
+    let (reason, public_reason) = if listed.is_empty() {
+        let none = format!("No node is available to enforce this {noun}'s network policy.");
+        (none.clone(), none)
     } else if placed {
-        format!(
-            "This {noun} runs on {}, where network policy is not enforced: its profile and \
-             rules are stored but filter nothing there. Set the node's mode to Enforce.",
-            open.join(", ")
+        (
+            format!(
+                "This {noun} runs on {described}, where network policy is not enforced: its \
+                 profile and rules are stored but filter nothing there. Set the node's mode to \
+                 Enforce."
+            ),
+            format!(
+                "This {noun} runs on a node where network policy is not enforced: its profile \
+                 and rules are stored but filter nothing there. An instance administrator can \
+                 enforce it."
+            ),
         )
     } else {
-        format!(
-            "This {noun} is not running yet, and {} of {} nodes do not enforce network policy \
-             ({}). Placed on one of them, its profile and rules filter nothing. Set every node's \
-             mode to Enforce.",
-            open.len(),
-            listed.len(),
-            open.join(", ")
+        (
+            format!(
+                "This {noun} is not running yet, and {} of {} nodes do not enforce network \
+                 policy ({described}). Placed on one of them, its profile and rules filter \
+                 nothing. Set every node's mode to Enforce.",
+                open.len(),
+                listed.len(),
+            ),
+            format!(
+                "This {noun} is not running yet, and not every node it can run on enforces \
+                 network policy. Placed on one that does not, its profile and rules filter \
+                 nothing. An instance administrator can enforce it."
+            ),
         )
     };
-    Enforcement {
-        configured: false,
-        reason: Some(reason),
-        setup_path: Some(NODE_MODE_SETUP_PATH.to_string()),
-        placed,
-        nodes: listed,
-    }
+    Enforcement::gap(placed, listed, &open, reason, public_reason)
 }
 
 /// Assesses an environment that runs on nodes that all enforce (`here`,
@@ -191,11 +328,7 @@ pub fn assess_deploying(
         .filter(|n| !retired(n))
         .map(EnforcementNode::from_entry)
         .collect();
-    let open: Vec<String> = landing
-        .iter()
-        .filter(|n| !n.enforcing)
-        .map(EnforcementNode::describe)
-        .collect();
+    let (open, described) = open_nodes(&landing);
     if open.is_empty() {
         return here;
     }
@@ -206,19 +339,22 @@ pub fn assess_deploying(
         }
     }
     nodes.sort_by_key(|n| n.node_id);
-    Enforcement {
-        configured: false,
-        reason: Some(format!(
-            "A deployment of this {} is in progress and can start its new containers on {}, \
-             where network policy is not enforced: until it finishes, its profile and rules \
-             filter nothing there. Set every node's mode to Enforce.",
-            subject_noun(subject.kind),
-            open.join(", ")
-        )),
-        setup_path: Some(NODE_MODE_SETUP_PATH.to_string()),
-        placed: false,
+    let noun = subject_noun(subject.kind);
+    Enforcement::gap(
+        false,
         nodes,
-    }
+        &open,
+        format!(
+            "A deployment of this {noun} is in progress and can start its new containers on \
+             {described}, where network policy is not enforced: until it finishes, its profile \
+             and rules filter nothing there. Set every node's mode to Enforce."
+        ),
+        format!(
+            "A deployment of this {noun} is in progress and can start its new containers on a \
+             node where network policy is not enforced: until it finishes, its profile and \
+             rules filter nothing there. An instance administrator can enforce it."
+        ),
+    )
 }
 
 /// The nodes a new workload can be placed on: every node, or with `pinned`
@@ -288,34 +424,26 @@ pub fn assess_instance(nodes: &[NodeModeEntry]) -> Enforcement {
         .filter(|n| !retired(n))
         .map(EnforcementNode::from_entry)
         .collect();
-    let open: Vec<String> = listed
-        .iter()
-        .filter(|n| !n.enforcing)
-        .map(EnforcementNode::describe)
-        .collect();
+    let (open, described) = open_nodes(&listed);
     if open.is_empty() && !listed.is_empty() {
-        return Enforcement {
-            configured: true,
-            reason: None,
-            setup_path: None,
-            placed: false,
-            nodes: listed,
-        };
+        return Enforcement::in_force(false, listed);
     }
-    Enforcement {
-        configured: false,
-        reason: Some(format!(
-            "{} of {} nodes do not enforce network policy ({}). A restricted environment \
-             placed on one of them reaches everything an open one does. Set every node's mode \
-             to Enforce.",
-            open.len(),
-            listed.len(),
-            open.join(", ")
-        )),
-        setup_path: Some(NODE_MODE_SETUP_PATH.to_string()),
-        placed: false,
-        nodes: listed,
-    }
+    let reason = format!(
+        "{} of {} nodes do not enforce network policy ({described}). A restricted environment \
+         placed on one of them reaches everything an open one does. Set every node's mode to \
+         Enforce.",
+        open.len(),
+        listed.len(),
+    );
+    Enforcement::gap(
+        false,
+        listed,
+        &open,
+        reason,
+        "Not every node enforces network policy. A restricted environment placed on one that \
+         does not reaches everything an open one does."
+            .to_string(),
+    )
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -410,7 +538,7 @@ impl NetworkPolicyService {
         subject: WorkloadRef,
     ) -> Result<Enforcement, NetworkPolicyError> {
         let inputs = self.placement_inputs(subject).await?;
-        let nodes = self.node_modes().await?;
+        let nodes = self.node_modes_for(subject.kind).await?;
         Ok(self.assess_placement(subject, &inputs, &nodes))
     }
 
@@ -570,9 +698,10 @@ impl NetworkPolicyService {
     }
 
     /// Whether every node enforces: what a new workload gets wherever it is
-    /// placed.
+    /// placed. Judged by the policies of environments, the only kind an
+    /// instance-wide default applies to.
     pub async fn instance_enforcement(&self) -> Result<Enforcement, NetworkPolicyError> {
-        let nodes = self.node_modes().await?;
+        let nodes = self.node_modes_for(WorkloadKind::Deployment).await?;
         Ok(assess_instance(&placement_candidates(
             &nodes,
             self.control_plane_hosts_workloads,
@@ -592,6 +721,8 @@ mod tests {
             role: if node_id == 0 { "control" } else { "worker" }.to_string(),
             status: "active".to_string(),
             mode,
+            policy_confirmed: true,
+            unenforceable: Default::default(),
             supports_enforcement: supports,
             enforcement_unavailable_reason: None,
             backend: None,
@@ -600,6 +731,33 @@ mod tests {
 
     fn environment(id: i64) -> WorkloadRef {
         WorkloadRef::new(WorkloadKind::Deployment, id)
+    }
+
+    /// Every node enforces, but one runs a container of this environment on
+    /// the host's network: it is not protected there, and only it is told so.
+    #[test]
+    fn a_workload_on_the_hosts_network_never_reads_as_enforced() {
+        let mut nodes = [
+            node(0, "control-plane", NodeMode::Enforce, true),
+            node(3, "worker-a", NodeMode::Enforce, true),
+        ];
+        nodes[1].unenforceable.insert(environment(7));
+
+        let answer = assess(environment(7), &[3], &nodes);
+        assert!(!answer.configured);
+        assert!(!answer.applying, "waiting does not fix it");
+        let reason = answer.reason.clone().unwrap();
+        assert!(reason.contains("network_mode: host"), "{reason}");
+        assert_eq!(answer.setup_path, None, "no node mode fixes it");
+        let withheld = answer.without_nodes();
+        assert!(!withheld.configured);
+        assert_eq!(withheld.reason.as_deref(), Some(reason.as_str()));
+
+        assert!(assess(environment(8), &[3], &nodes).configured);
+        // A node that does not enforce is the first thing to fix.
+        nodes[1].mode = NodeMode::Off;
+        let reason = assess(environment(7), &[3], &nodes).reason.unwrap();
+        assert!(reason.contains("worker-a (off)"), "{reason}");
     }
 
     #[test]
@@ -658,6 +816,91 @@ mod tests {
             reason.contains("This sandbox runs on worker-1 (enforce, no enforcer running)"),
             "{reason}"
         );
+    }
+
+    /// A mode and a running enforcer do not say the latest policy is in
+    /// force: a node that has not confirmed it is not counted, and since
+    /// its mode is right the answer does not send anyone to change it.
+    #[test]
+    fn a_node_that_has_not_confirmed_the_latest_policy_is_not_enforcing() {
+        let mut behind = node(4, "worker-1", NodeMode::Enforce, true);
+        behind.policy_confirmed = false;
+        let ready = node(0, "control-plane", NodeMode::Enforce, true);
+        let nodes = [ready.clone(), behind.clone()];
+
+        let result = assess(environment(1), &[0, 4], &nodes);
+        assert!(!result.configured && result.applying, "{result:?}");
+        assert!(result.nodes[0].enforcing && !result.nodes[0].applying);
+        assert!(!result.nodes[1].enforcing && result.nodes[1].applying);
+        let reason = result.reason.unwrap_or_default();
+        assert!(
+            reason.starts_with("worker-1 has not confirmed applying"),
+            "{reason}"
+        );
+        assert!(!reason.contains("Set "), "{reason}");
+
+        for result in [
+            assess(environment(1), &[], &nodes),
+            assess_instance(&nodes),
+            assess_deploying(environment(1), assess(environment(1), &[0], &nodes), &nodes),
+        ] {
+            assert!(!result.configured && result.applying, "{result:?}");
+        }
+
+        // Next to a node whose mode is wrong, that is what needs fixing.
+        let mixed = [behind, node(5, "worker-2", NodeMode::Off, true)];
+        let result = assess(environment(1), &[4, 5], &mixed);
+        assert!(!result.configured && !result.applying);
+        let reason = result.reason.unwrap_or_default();
+        assert!(
+            reason.contains("worker-1 (enforce, latest policy not confirmed), worker-2 (off)"),
+            "{reason}"
+        );
+
+        // No enforcer, no confirmation: still "no enforcer running".
+        let mut dead = node(6, "worker-3", NodeMode::Enforce, false);
+        dead.policy_confirmed = false;
+        let result = assess(environment(1), &[6], &[dead]);
+        assert!(!result.applying);
+        assert!(result
+            .reason
+            .is_some_and(|r| r.contains("no enforcer running")));
+    }
+
+    /// What a caller without instance settings gets never names a node, a
+    /// mode or how many there are, whatever the gap.
+    #[test]
+    fn the_answer_without_nodes_names_none() {
+        let mut behind = node(0, "control-plane", NodeMode::Enforce, true);
+        behind.policy_confirmed = false;
+        let nodes = [
+            behind.clone(),
+            node(4, "worker-1", NodeMode::Enforce, true),
+            node(5, "worker-2", NodeMode::Shadow, true),
+        ];
+        let answers = [
+            assess(environment(1), &[4], &nodes),
+            assess(environment(1), &[5], &nodes),
+            assess(environment(1), &[0], &nodes),
+            assess(environment(1), &[9], &nodes),
+            assess(environment(1), &[], &nodes),
+            assess(environment(1), &[], &[]),
+            assess_deploying(environment(1), assess(environment(1), &[4], &nodes), &nodes),
+            assess_instance(&nodes),
+        ];
+        for full in answers {
+            let answer = full.clone().without_nodes();
+            assert_eq!(answer.configured, full.configured);
+            assert_eq!(answer.placed, full.placed);
+            assert_eq!(answer.applying, full.applying);
+            assert_eq!(answer.reason.is_some(), full.reason.is_some());
+            assert!(answer.nodes.is_empty() && answer.nodes_withheld);
+            assert_eq!(answer.setup_path, None);
+            let reason = answer.reason.unwrap_or_default();
+            for private in ["control-plane", "worker", "node 9", "shadow", " of 3"] {
+                assert!(!reason.contains(private), "{private} in: {reason}");
+            }
+        }
     }
 
     #[test]

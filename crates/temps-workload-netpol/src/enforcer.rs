@@ -60,7 +60,8 @@ use crate::egress::{EgressPolicy, EgressTable};
 use crate::executor::{NftError, NftExecutor};
 use crate::identity::IdentityMap;
 use crate::nft::{
-    compile, host_port_ruleset, host_port_table, removal_ruleset, CompileError, TableName,
+    compile, declared_tables, host_port_ruleset, host_port_table, removal_ruleset, CompileError,
+    TableName,
 };
 use crate::ports::{PortQuery, PortResolver};
 use crate::rule::{
@@ -212,6 +213,9 @@ pub struct ObservedContainer {
     pub name: String,
     pub labels: HashMap<String, String>,
     pub endpoints: Vec<Endpoint>,
+    /// It runs in the host's network namespace (`network_mode: host`): it
+    /// has no address of its own, so no rule can name its traffic.
+    pub host_network: bool,
 }
 
 #[async_trait]
@@ -315,6 +319,12 @@ pub struct NodePolicy {
     /// The snapshot the agent holds is current; `snapshot` is `None`.
     #[serde(default)]
     pub unchanged: bool,
+    /// The policy revision this answer was built from, read before the
+    /// snapshot so the snapshot holds at least every change up to it. The
+    /// agent sends it back as [`NodePolicyReport::applied_revision`] once a
+    /// pass put it in force. `None` from a control plane that predates it.
+    #[serde(default)]
+    pub revision: Option<i64>,
 }
 
 impl Serialize for NodePolicy {
@@ -334,12 +344,15 @@ impl Serialize for NodePolicy {
             snapshot_digest: &'a Option<String>,
             #[serde(skip_serializing_if = "not")]
             unchanged: bool,
+            #[serde(skip_serializing_if = "absent")]
+            revision: &'a Option<i64>,
         }
         Wire {
             mode: self.mode.wire_str(self.protocol),
             snapshot: &self.snapshot,
             snapshot_digest: &self.snapshot_digest,
             unchanged: self.unchanged,
+            revision: &self.revision,
         }
         .serialize(serializer)
     }
@@ -382,6 +395,17 @@ pub struct NodePolicyReport {
     /// recording.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_recording: Option<crate::egress::EgressRecordingCapability>,
+    /// The [`NodePolicy::revision`] the agent's previous pass put in force:
+    /// that pass succeeded in `enforce`. `None` when it failed, when the
+    /// node was not enforcing, and from an agent that predates it. Fetching
+    /// a policy says nothing about applying it, so this is what the control
+    /// plane counts a node as enforcing by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_revision: Option<i64>,
+    /// The workloads the previous pass found with an instance on the host's
+    /// network, which this node cannot filter whatever it applied.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unenforceable: BTreeSet<WorkloadRef>,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -413,40 +437,58 @@ pub trait PolicySource: Send + Sync {
     /// merged in: what other nodes need to know about this one. Called on
     /// every pass outside `off`.
     fn observed(&self, _local: &IdentityMap) {}
+    /// The local workloads a pass found with an instance no node can filter:
+    /// one on the host's network. Called next to [`Self::observed`].
+    fn unenforceable(&self, _workloads: &BTreeSet<WorkloadRef>) {}
     /// A pass succeeded with `outcome`: whatever it decided is in force.
     async fn applied(&self, _outcome: &PassOutcome) {}
 }
 
 /// The workload a container is an instance of.
+///
+/// Docker copies an image's labels to its containers, so a label only counts
+/// where Temps sets it itself. In order:
+///
+/// 1. the name of a sandbox, which Temps picks: its image is the user's;
+/// 2. the environment label, which Temps sets on every replica, Compose
+///    service and scheduled run, whosever image it is. The kind and owner
+///    labels cannot move such a container to another workload;
+/// 3. the name of a managed service or one of its members;
+/// 4. the kind and owner labels the workload plane sets.
+///
+/// Every container Temps creates sets all three labels (empty where it has
+/// no value, see [`labels::pin_identity`]), so an image adds none.
 pub fn identify(
     container: &ObservedContainer,
     container_names: &HashMap<String, WorkloadRef>,
 ) -> Option<WorkloadRef> {
     let label = |key: &str| container.labels.get(key).map(String::as_str);
-    let environment = || {
-        label(ENVIRONMENT_LABEL)
-            .and_then(|id| id.parse::<i64>().ok())
-            .map(|id| WorkloadRef::new(WorkloadKind::Deployment, id))
-    };
+    let named = container_names.get(&container.name).copied();
+    if let Some(sandbox) = named.filter(|workload| workload.kind == WorkloadKind::Sandbox) {
+        return Some(sandbox);
+    }
+    // Policy subjects `deployment/N` name environment N, while the plane
+    // stamps a replica's owner with its *deployment* id.
+    if let Some(id) = label(ENVIRONMENT_LABEL).and_then(|id| id.parse::<i64>().ok()) {
+        return Some(WorkloadRef::new(WorkloadKind::Deployment, id));
+    }
+    if named.is_some() {
+        return named;
+    }
     if let (Some(kind), Some(owner)) = (label(labels::KIND), label(labels::OWNER_ID)) {
         if let (Ok(kind), Ok(id)) = (kind.parse::<WorkloadKind>(), owner.parse::<i64>()) {
-            // Policy subjects `deployment/N` name environment N, while the
-            // plane stamps a replica's owner with its *deployment* id. The
-            // environment label decides; without one the owner id must not
-            // be read as an environment id (that would apply an unrelated
-            // environment's rules), so the replica stays unidentified.
+            // Without an environment label the owner id must not be read as
+            // an environment id (that would apply an unrelated environment's
+            // rules), so the replica stays unidentified.
             if kind == WorkloadKind::Deployment {
-                return environment();
+                return None;
             }
             return Some(WorkloadRef::new(kind, id));
         }
     }
-    if let Some(workload) = container_names.get(&container.name) {
-        return Some(*workload);
-    }
     // `sh.temps.kind` is also used by backup helpers with values that are
-    // not workload kinds; those carry no environment label.
-    environment()
+    // not workload kinds.
+    None
 }
 
 /// What one pass did.
@@ -462,6 +504,18 @@ pub enum PassOutcome {
     Shadowed(PassSummary),
     /// `enforce`: applied.
     Applied(PassSummary),
+}
+
+impl PassOutcome {
+    /// Whether the node filters traffic after a pass with this outcome
+    /// succeeded: only then are its rules in force (or gone).
+    pub fn enforces(&self) -> bool {
+        match self {
+            Self::Applied(_) => true,
+            Self::Unchanged { mode, .. } => *mode == NodeMode::Enforce,
+            Self::Off | Self::Removed { .. } | Self::Shadowed(_) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -511,9 +565,13 @@ pub struct NodeEnforcer {
     /// restarts, so a hit is always current.
     port_cache: HashMap<String, String>,
     installed: Installed,
-    /// Digest of the host-port ruleset in the kernel; `None` in a fresh
-    /// process, which may have inherited one.
-    host_ports: Option<u64>,
+    /// The tables of the applied policy ruleset, looked for on every pass
+    /// (see [`Self::forget_missing_tables`]).
+    tables: Vec<String>,
+    /// Digest of the host-port ruleset in the kernel, and its tables (none
+    /// when `nft` is missing and nothing could be applied); `None` in a
+    /// fresh process, which may have inherited one.
+    host_ports: Option<(u64, Vec<String>)>,
     datapath: Option<DatapathSlot>,
     wake: Option<Arc<tokio::sync::Notify>>,
 }
@@ -571,6 +629,7 @@ impl NodeEnforcer {
             egress,
             port_cache: HashMap::new(),
             installed: Installed::Unknown,
+            tables: Vec::new(),
             host_ports: None,
             datapath: None,
             wake: None,
@@ -691,6 +750,7 @@ impl NodeEnforcer {
                 Ok(PassOutcome::Shadowed(summary))
             }
             NodeMode::Enforce => {
+                self.forget_missing_tables().await?;
                 // Name and proxy rules are not part of the nft digest, so
                 // the snapshots are refreshed every pass; storing an Arc
                 // is all it costs.
@@ -726,6 +786,7 @@ impl NodeEnforcer {
                     warn!(node = %self.node, %warning, "network policy rule has no effect");
                 }
                 self.installed = Installed::Enforced(plan.digest);
+                self.tables = declared_tables(&plan.ruleset);
                 Ok(PassOutcome::Applied(summary))
             }
         }
@@ -803,6 +864,7 @@ impl NodeEnforcer {
         };
         let identities = observed.identities.clone();
         if mode == NodeMode::Enforce {
+            self.forget_missing_tables().await?;
             self.sync_host_ports(Some(host_port_ruleset(
                 &self.table,
                 &observed.local_addresses,
@@ -942,6 +1004,7 @@ impl NodeEnforcer {
     fn observe_nothing(&self) {
         self.egress.store(Arc::new(EgressTable::default()));
         self.policies.observed(&IdentityMap::new());
+        self.policies.unenforceable(&BTreeSet::new());
     }
 
     /// Publishes the egress-proxy table of this node's workloads.
@@ -1090,11 +1153,13 @@ impl NodeEnforcer {
         let mut hasher = DefaultHasher::new();
         ruleset.hash(&mut hasher);
         let digest = hasher.finish();
-        if self.host_ports == Some(digest) {
+        if self.host_ports.as_ref().map(|(held, _)| *held) == Some(digest) {
             return Ok(());
         }
+        let mut tables = Vec::new();
         match self.executor.apply(&ruleset).await {
             Ok(()) => {
+                tables = declared_tables(&ruleset);
                 debug!(node = %self.node, table = %host_port_table(&self.table), "network policy host-port rules applied");
             }
             // The eBPF datapath runs without nft. The policy still applies;
@@ -1120,7 +1185,46 @@ impl NodeEnforcer {
                 })
             }
         }
-        self.host_ports = (!removing).then_some(digest);
+        self.host_ports = (!removing).then_some((digest, tables));
+        Ok(())
+    }
+
+    /// Forgets what this process applied when a table of it is gone from the
+    /// kernel (a ruleset flush, a firewall reload, another tool), so the pass
+    /// applies it again. A pass that trusted its memory instead would report
+    /// a node as enforcing that filters nothing. When the kernel cannot be
+    /// asked the pass fails, and so confirms nothing.
+    async fn forget_missing_tables(&mut self) -> Result<(), EnforcerError> {
+        let mut expected = match self.installed {
+            Installed::Enforced(_) => self.tables.clone(),
+            Installed::Unknown | Installed::Nothing | Installed::Shadow(_) => Vec::new(),
+        };
+        if let Some((_, tables)) = &self.host_ports {
+            expected.extend(tables.iter().cloned());
+        }
+        if expected.is_empty() {
+            return Ok(());
+        }
+        let present = self
+            .executor
+            .tables_present(&expected)
+            .await
+            .map_err(|source| EnforcerError::Apply {
+                node: self.node.clone(),
+                source,
+            })?;
+        if !present {
+            warn!(
+                node = %self.node,
+                tables = ?expected,
+                "network policy tables were removed from the kernel by something else; \
+                 traffic was not filtered since, applying them again"
+            );
+            if matches!(self.installed, Installed::Enforced(_)) {
+                self.installed = Installed::Unknown;
+            }
+            self.host_ports = None;
+        }
         Ok(())
     }
 
@@ -1175,6 +1279,7 @@ impl NodeEnforcer {
         let mut identities = IdentityMap::new();
         let mut local = BTreeSet::new();
         let mut owned: Vec<(WorkloadRef, usize)> = Vec::new();
+        let mut unenforceable = BTreeSet::new();
         // Every address a container on this node holds, with the workload
         // it is an instance of (`None` when unidentified).
         let mut local_holders: HashMap<IpAddr, Option<WorkloadRef>> = HashMap::new();
@@ -1195,12 +1300,16 @@ impl NodeEnforcer {
                 continue;
             };
             local.insert(workload);
+            if container.host_network {
+                unenforceable.insert(workload);
+            }
             for addr in container_addresses(container) {
                 identities.insert(workload, addr);
             }
             owned.push((workload, index));
         }
         self.policies.observed(&identities);
+        self.policies.unenforceable(&unenforceable);
         let local_addresses: BTreeSet<IpAddr> = local
             .iter()
             .flat_map(|workload| identities.addresses(workload).collect::<Vec<_>>())
@@ -1556,6 +1665,10 @@ impl InstanceSource for DockerInstanceSource {
                     .and_then(|names| names.into_iter().next())
                     .map(|n| n.trim_start_matches('/').to_string())
                     .unwrap_or_default();
+                let host_network = summary
+                    .host_config
+                    .and_then(|host| host.network_mode)
+                    .is_some_and(|mode| mode == "host");
                 let endpoints = summary
                     .network_settings
                     .and_then(|s| s.networks)
@@ -1579,6 +1692,7 @@ impl InstanceSource for DockerInstanceSource {
                     name,
                     labels: summary.labels.unwrap_or_default(),
                     endpoints,
+                    host_network,
                 })
             })
             .collect())
@@ -1676,6 +1790,7 @@ pub struct StaticPolicySource {
     mode: ArcSwap<NodeMode>,
     snapshot: ArcSwap<PolicySnapshot>,
     observed: ArcSwap<IdentityMap>,
+    unenforceable: ArcSwap<BTreeSet<WorkloadRef>>,
 }
 
 impl StaticPolicySource {
@@ -1684,12 +1799,18 @@ impl StaticPolicySource {
             mode: ArcSwap::from_pointee(mode),
             snapshot: ArcSwap::from_pointee(snapshot),
             observed: ArcSwap::from_pointee(IdentityMap::new()),
+            unenforceable: ArcSwap::from_pointee(BTreeSet::new()),
         }
     }
 
     /// The local workloads the last pass observed.
     pub fn last_observed(&self) -> IdentityMap {
         (**self.observed.load()).clone()
+    }
+
+    /// The workloads the last pass could not enforce for.
+    pub fn last_unenforceable(&self) -> BTreeSet<WorkloadRef> {
+        (**self.unenforceable.load()).clone()
     }
 
     pub fn set_mode(&self, mode: NodeMode) {
@@ -1714,6 +1835,10 @@ impl PolicySource for StaticPolicySource {
     fn observed(&self, local: &IdentityMap) {
         self.observed.store(Arc::new(local.clone()));
     }
+
+    fn unenforceable(&self, workloads: &BTreeSet<WorkloadRef>) {
+        self.unenforceable.store(Arc::new(workloads.clone()));
+    }
 }
 
 #[cfg(test)]
@@ -1729,6 +1854,10 @@ mod tests {
         host_ports: Mutex<Vec<String>>,
         /// Makes the next apply fail once, as a missing helper would.
         fail_next: std::sync::atomic::AtomicBool,
+        /// The tables the applied rulesets leave in the kernel.
+        kernel: Mutex<BTreeSet<String>>,
+        /// Makes asking for the tables fail.
+        blind: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
@@ -1739,6 +1868,15 @@ mod tests {
                     location: self.location(),
                     timeout_secs: 1,
                 });
+            }
+            {
+                let mut kernel = self.kernel.lock().await;
+                for line in ruleset.lines() {
+                    if let Some(table) = line.strip_prefix("delete table ") {
+                        kernel.remove(table);
+                    }
+                }
+                kernel.extend(declared_tables(ruleset));
             }
             if ruleset.contains("inet temps_netpol_t_hp") {
                 self.host_ports.lock().await.push(ruleset.to_string());
@@ -1752,6 +1890,16 @@ mod tests {
         }
         async fn list(&self, _table: &TableName) -> Result<Option<String>, NftError> {
             Ok(None)
+        }
+        async fn tables_present(&self, tables: &[String]) -> Result<bool, NftError> {
+            if self.blind.load(Ordering::Relaxed) {
+                return Err(NftError::Timeout {
+                    location: self.location(),
+                    timeout_secs: 1,
+                });
+            }
+            let kernel = self.kernel.lock().await;
+            Ok(tables.iter().all(|table| kernel.contains(table)))
         }
         fn location(&self) -> String {
             "a test recorder".to_string()
@@ -1811,6 +1959,7 @@ mod tests {
                 ipv4: Some(ip.parse().unwrap()),
                 ipv6: None,
             }],
+            host_network: false,
         }
     }
 
@@ -2068,7 +2217,7 @@ mod tests {
     }
 
     #[test]
-    fn containers_are_identified_by_plane_labels_then_names_then_environment() {
+    fn containers_are_identified_by_environment_then_name_then_plane_labels() {
         let names = HashMap::from([("app-2".to_string(), service(5))]);
         let plane = container(
             1,
@@ -2096,6 +2245,54 @@ mod tests {
             None,
             "backup helpers are not workloads"
         );
+    }
+
+    /// Docker copies an image's labels to its containers. A replica started
+    /// before Temps set the kind and owner itself carries whatever its image
+    /// says there; the environment label, which Temps always set, decides.
+    #[test]
+    fn an_image_label_cannot_move_a_workload_to_another_identity() {
+        let environment = WorkloadRef::new(WorkloadKind::Deployment, 7);
+        for kind in ["service", "sandbox", "job", "function", "deployment"] {
+            let claimed = container(
+                1,
+                &[
+                    (labels::KIND, kind),
+                    (labels::OWNER_ID, "5"),
+                    (ENVIRONMENT_LABEL, "7"),
+                ],
+                "10.0.0.1",
+            );
+            assert_eq!(
+                identify(&claimed, &HashMap::new()),
+                Some(environment),
+                "{kind}"
+            );
+        }
+        // A sandbox runs its user's image: none of its labels count.
+        let names = HashMap::from([("app-2".to_string(), sandbox(3))]);
+        let claimed = container(
+            2,
+            &[
+                (labels::KIND, "service"),
+                (labels::OWNER_ID, "5"),
+                (ENVIRONMENT_LABEL, "7"),
+            ],
+            "10.0.0.2",
+        );
+        assert_eq!(identify(&claimed, &names), Some(sandbox(3)));
+        // A managed service's image does not make it another service.
+        let names = HashMap::from([("app-3".to_string(), service(9))]);
+        let claimed = container(
+            3,
+            &[
+                (labels::KIND, "service"),
+                (labels::OWNER_ID, "5"),
+                (ENVIRONMENT_LABEL, ""),
+            ],
+            "10.0.0.3",
+        );
+        assert_eq!(identify(&claimed, &names), Some(service(9)));
     }
 
     #[test]
@@ -2490,6 +2687,88 @@ mod tests {
         ));
         assert_eq!(h.executor.applied.lock().await.len(), 2);
         assert_eq!(h.ports.calls.load(Ordering::Relaxed), 2);
+    }
+
+    /// The rules can leave the kernel behind this process's back. The next
+    /// pass notices and applies them again instead of answering `Unchanged`,
+    /// which would confirm a policy that filters nothing.
+    #[tokio::test]
+    async fn tables_removed_by_something_else_are_applied_again() {
+        for gone in [
+            "inet temps_netpol_t",
+            "bridge temps_netpol_t",
+            "inet temps_netpol_t_hp",
+        ] {
+            let mut h = harness(NodeMode::Enforce);
+            h.policies.set_snapshot(PolicySnapshot {
+                node_hosts: vec!["10.20.1.4/32".parse().unwrap()],
+                ..harness_snapshot()
+            });
+            h.enforcer.reconcile().await.unwrap();
+            assert!(
+                h.executor.kernel.lock().await.remove(gone),
+                "{gone} was applied"
+            );
+            assert!(
+                matches!(
+                    h.enforcer.reconcile().await.unwrap(),
+                    PassOutcome::Applied(_)
+                ),
+                "{gone}"
+            );
+            assert!(h.executor.kernel.lock().await.contains(gone), "{gone}");
+            assert!(
+                matches!(
+                    h.enforcer.reconcile().await.unwrap(),
+                    PassOutcome::Unchanged { .. }
+                ),
+                "{gone}: applied once"
+            );
+        }
+    }
+
+    /// A pass that cannot ask the kernel fails, so it confirms nothing; a
+    /// re-apply that fails is tried again rather than taken as done.
+    #[tokio::test]
+    async fn a_pass_that_cannot_see_the_tables_confirms_nothing() {
+        let mut h = harness(NodeMode::Enforce);
+        h.enforcer.reconcile().await.unwrap();
+        h.executor.blind.store(true, Ordering::Relaxed);
+        assert!(h.enforcer.reconcile().await.is_err());
+        h.executor.blind.store(false, Ordering::Relaxed);
+
+        h.executor.kernel.lock().await.clear();
+        h.executor.fail_next.store(true, Ordering::Relaxed);
+        assert!(h.enforcer.reconcile().await.is_err());
+        assert!(matches!(
+            h.enforcer.reconcile().await.unwrap(),
+            PassOutcome::Applied(_)
+        ));
+    }
+
+    /// A container on the host's network has no address to filter by. It is
+    /// a local workload, and reported as one this node cannot enforce for.
+    #[tokio::test]
+    async fn a_host_network_instance_is_reported_as_unenforceable() {
+        let mut h = harness(NodeMode::Enforce);
+        h.enforcer.reconcile().await.unwrap();
+        assert!(h.policies.last_unenforceable().is_empty());
+        if let Ok(mut containers) = h.instances.containers.lock() {
+            let mut on_host = container(4, &[(ENVIRONMENT_LABEL, "9")], "10.237.1.9");
+            on_host.endpoints[0].ipv4 = None;
+            on_host.host_network = true;
+            containers.push(on_host);
+        }
+        h.enforcer.reconcile().await.unwrap();
+        assert_eq!(
+            h.policies.last_unenforceable(),
+            BTreeSet::from([WorkloadRef::new(WorkloadKind::Deployment, 9)])
+        );
+        if let Ok(mut containers) = h.instances.containers.lock() {
+            containers.pop();
+        }
+        h.enforcer.reconcile().await.unwrap();
+        assert!(h.policies.last_unenforceable().is_empty());
     }
 
     /// In `enforce`, this node's workloads are kept from other nodes'

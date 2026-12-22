@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, Loader2, Network } from 'lucide-react'
+import { AlertTriangle, Clock, Loader2, Network } from 'lucide-react'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -15,8 +15,10 @@ import { problemDetail } from '@/lib/api-problem'
 import {
   allowedEgressDestinations,
   applyProfileChange,
+  applyingRefetchInterval,
   egressDenyRules,
   egressProfileSummary,
+  ENFORCEMENT_LIMITS,
   enforcementNotChecked,
   getEnvironmentNetworkPolicy,
   networkPolicyKeys,
@@ -116,6 +118,8 @@ export function EnvironmentEgressCard({
   const policyQuery = useQuery({
     queryKey,
     queryFn: () => getEnvironmentNetworkPolicy(projectId, environmentId),
+    refetchInterval: (query) =>
+      applyingRefetchInterval(query.state.data?.enforcement),
     meta: { errorTitle: 'Could not load outbound access' },
   })
   const update = useMutation({
@@ -148,7 +152,12 @@ export function EnvironmentEgressCard({
             enforcement: change.enforcement,
           })
         : null
-      if (reason) {
+      if (reason && change.enforcement.applying) {
+        toast.success(`Outbound access set to ${change.egress}`, {
+          description:
+            'The nodes it runs on are applying it. This card shows when they have.',
+        })
+      } else if (reason) {
         toast.warning(`Outbound access set to ${change.egress}, not enforced`, {
           description: reason,
         })
@@ -222,7 +231,7 @@ export function EnvironmentEgressCard({
   const egress = policy.profile.egress
   const notEnforced = unenforcedRestrictionReason(policy)
   const notChecked = enforcementNotChecked(policy.enforcement)
-  const setupPath = policy.enforcement.setup_path ?? '/settings/network-policy'
+  const { applying, setup_path: setupPath } = policy.enforcement
 
   return (
     <SettingsSection
@@ -282,17 +291,29 @@ export function EnvironmentEgressCard({
           </p>
         ) : null}
 
-        {notEnforced ? (
+        {notEnforced && applying ? (
+          <Alert>
+            <Clock className="h-4 w-4" />
+            <AlertTitle>Being applied where this environment runs</AlertTitle>
+            <AlertDescription>
+              {notEnforced} Until then the policy from before the last change
+              may still apply.
+            </AlertDescription>
+          </Alert>
+        ) : notEnforced ? (
           <Alert variant="warning">
             <AlertTriangle className="h-4 w-4" />
             <AlertTitle>Not enforced where this environment runs</AlertTitle>
             <AlertDescription className="space-y-2">
               <p>{notEnforced}</p>
               <p>
-                Until then this environment still reaches any address.{' '}
-                <Link to={setupPath} className="font-medium underline">
-                  Node modes
-                </Link>
+                What is not filtered still reaches any address.{' '}
+                {/* Withheld from who cannot open the page that fixes it. */}
+                {setupPath ? (
+                  <Link to={setupPath} className="font-medium underline">
+                    Node modes
+                  </Link>
+                ) : null}
               </p>
             </AlertDescription>
           </Alert>
@@ -302,6 +323,9 @@ export function EnvironmentEgressCard({
           <div className="space-y-2">
             <h3 className="text-sm font-medium">Still reachable</h3>
             <AllowedDestinations policy={policy} />
+            <p className="text-sm text-muted-foreground">
+              {ENFORCEMENT_LIMITS}
+            </p>
           </div>
         ) : null}
 

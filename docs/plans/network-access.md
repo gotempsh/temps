@@ -211,6 +211,13 @@ Network access is part of the workload spec, so it is chosen when the workload i
 
 **Why rules survive address changes in steady state.** Rules never contain addresses. They name identities (`sandbox/7`, `deployment/12`, `service/3`), and each identity is an nftables set of its current addresses. The enforcer identifies containers from their plane labels on every pass and rewrites the sets. A container that comes back with a new IP is in the right set on the next pass, and its old IP leaves the set at the same moment, so an address reused by another workload is judged by the new owner's rules, never the old one's.
 
+**What ships today does less.** Two gaps are open, and the console and the CLI say so next to every restriction:
+
+- *A new container on the nftables backend.* The start-event wake below is attached only for eBPF. With nftables a container is unfiltered until the next pass, up to about 15 s after it starts, and connections it opens before that stay open, since established traffic is accepted.
+- *Published ports on one bridge.* A workload can reach another's published port from the same Docker network past the receiver's ingress rules.
+
+A container on the host's network (`network_mode: host`) has no address of its own and is never filtered. The node reports it, and its workload reads as not enforced.
+
 **Three gaps this design closes:**
 
 1. **The window before a pass.** Waiting up to 15 s for the next pass is too long for a container that just started.

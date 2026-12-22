@@ -34,14 +34,34 @@ const NOT_ENFORCING = {
   reason:
     'This environment runs on worker-1 (off), which is not in Enforce mode, so its network policy is stored but not applied there.',
   setup_path: '/settings/network-policy',
-  nodes: [{ node_id: 4, name: 'worker-1', mode: 'off', enforcing: false }],
+  applying: false,
+  nodes: [
+    {
+      node_id: 4,
+      name: 'worker-1',
+      mode: 'off',
+      enforcing: false,
+      applying: false,
+    },
+  ],
+  nodes_withheld: false,
 }
 const ENFORCING = {
   configured: true,
   placed: true,
   reason: null,
   setup_path: null,
-  nodes: [{ node_id: 4, name: 'worker-1', mode: 'enforce', enforcing: true }],
+  applying: false,
+  nodes: [
+    {
+      node_id: 4,
+      name: 'worker-1',
+      mode: 'enforce',
+      enforcing: true,
+      applying: false,
+    },
+  ],
+  nodes_withheld: false,
 }
 
 function policy(overrides: Partial<EffectivePolicy> = {}): EffectivePolicy {
@@ -263,6 +283,96 @@ test('a saved change whose enforcement could not be read says so, not that it is
   expect(
     view.queryByText('Not enforced where this environment runs')
   ).toBeNull()
+  api.restore()
+})
+
+test('an older server without an enforcement report still loads, as not checked', async () => {
+  const { enforcement: _absent, ...older } = policy({
+    profile: RESTRICTED,
+    enforced: true,
+  })
+  const api = mockApi({
+    [READ]: () => jsonResponse(older),
+    // Its answer to a change has no report either.
+    [WRITE]: () => jsonResponse({ ...RESTRICTED, egress: 'open' }),
+  })
+  const view = renderCard('admin')
+
+  expect(await view.findByText('Current profile: restricted.')).toBeTruthy()
+  expect(
+    view.getByText(/does not report whether the policy is enforced/)
+  ).toBeTruthy()
+  expect(
+    view.queryByText('Not enforced where this environment runs')
+  ).toBeNull()
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: /^Open/ }))
+  })
+  expect(await view.findByText('Outbound access set to open')).toBeTruthy()
+  api.restore()
+})
+
+test('a change the nodes are still applying says so, not that it is unenforced', async () => {
+  const applying = {
+    ...ENFORCING,
+    configured: false,
+    applying: true,
+    reason: 'worker-1 has not confirmed applying the latest rules yet.',
+    setup_path: '/settings/network-policy',
+  }
+  let stored = policy({ enforced: true, enforcement: ENFORCING })
+  const api = mockApi({
+    [READ]: () => jsonResponse(stored),
+    [WRITE]: () => {
+      stored = policy({ profile: RESTRICTED, enforcement: applying })
+      return jsonResponse({ ...RESTRICTED, enforcement: applying })
+    },
+  })
+  const view = renderCard('admin')
+  await view.findByText('Current profile: open (the default for environments).')
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: /^Restricted/ }))
+  })
+
+  expect(
+    await view.findByText('Being applied where this environment runs')
+  ).toBeTruthy()
+  expect(view.getByText(/worker-1 has not confirmed applying/)).toBeTruthy()
+  expect(
+    await view.findByText('Outbound access set to restricted')
+  ).toBeTruthy()
+  expect(
+    view.queryByText('Not enforced where this environment runs')
+  ).toBeNull()
+  api.restore()
+})
+
+test('a reader without instance settings gets the reason and no link they cannot open', async () => {
+  const api = mockApi({
+    [READ]: () =>
+      jsonResponse(
+        policy({
+          profile: RESTRICTED,
+          enforcement: {
+            ...NOT_ENFORCING,
+            reason:
+              'This environment runs on a node where network policy is not enforced. An instance administrator can enforce it.',
+            setup_path: null,
+            nodes: [],
+            nodes_withheld: true,
+          },
+        })
+      ),
+  })
+  const view = renderCard('user')
+
+  expect(
+    await view.findByText('Not enforced where this environment runs')
+  ).toBeTruthy()
+  expect(
+    view.getByText(/An instance administrator can enforce it/)
+  ).toBeTruthy()
+  expect(view.queryByRole('link', { name: 'Node modes' })).toBeNull()
   api.restore()
 })
 

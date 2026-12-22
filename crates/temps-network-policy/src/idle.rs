@@ -220,6 +220,7 @@ fn store(cache: &mut SnapshotEntries, node_id: i32, entry: CachedSnapshot) {
 mod tests {
     use super::*;
     use sea_orm::{ConnectionTrait, Database, DatabaseConnection};
+    use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use temps_test_utils::TestDatabase;
     use temps_workload::{WorkloadKind, WorkloadRef};
@@ -722,6 +723,130 @@ mod tests {
             service.mode_and_revision(worker).await.unwrap().0,
             NodeMode::Off
         );
+    }
+
+    /// A node counts as having the latest policy only once it confirmed the
+    /// revision of the last rule or profile change of that kind: not from
+    /// its mode, its reports, or an older confirmation. Changes that are not
+    /// that kind's policy leave it confirmed.
+    #[tokio::test]
+    async fn a_node_is_confirmed_by_the_revision_it_put_in_force() {
+        use temps_workload_netpol::{PassOutcome, PolicySource};
+        let Some((db, worker)) = fixture().await else {
+            return;
+        };
+        let (service, _) = counted(&db).await;
+        let service = Arc::new(service);
+        let confirmed = |node_id: i32, kind: WorkloadKind| {
+            let service = service.clone();
+            async move {
+                service
+                    .node_modes_for(kind)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|n| n.node_id == node_id)
+                    .unwrap()
+                    .policy_confirmed
+            }
+        };
+        let pass = |applied_revision: Option<i64>| {
+            let service = service.clone();
+            async move {
+                let report = NodePolicyReport {
+                    applied_revision,
+                    ..new_agent(None)
+                };
+                service.node_policy(worker, report).await.unwrap().revision
+            }
+        };
+        service
+            .set_node_mode(worker, NodeMode::Enforce)
+            .await
+            .unwrap_err();
+        // An agent reports an enforcer first; then its mode can be set.
+        assert_eq!(pass(None).await, None, "`off` puts no revision in force");
+        service
+            .set_node_mode(worker, NodeMode::Enforce)
+            .await
+            .unwrap();
+        let revision = pass(None).await.expect("the revision to confirm");
+        assert!(!confirmed(worker, WorkloadKind::Sandbox).await);
+        pass(Some(revision)).await;
+        assert!(confirmed(worker, WorkloadKind::Sandbox).await);
+
+        let sql = |sql: &'static str| async {
+            db.connection().execute_unprepared(sql).await.unwrap();
+        };
+        // The shared revision moves, the sandbox policy does not.
+        sql("UPDATE nodes SET private_address = '10.201.0.10'").await;
+        assert!(service.revision().await.unwrap() > revision);
+        assert!(confirmed(worker, WorkloadKind::Sandbox).await);
+        // A sandbox profile changes: only sandboxes wait for the node.
+        sql(
+            "INSERT INTO network_policy_profiles (subject_kind, subject_id, egress) \
+             VALUES ('sandbox', 8101, 'restricted')",
+        )
+        .await;
+        assert!(!confirmed(worker, WorkloadKind::Sandbox).await);
+        assert!(confirmed(worker, WorkloadKind::Deployment).await);
+        let newer = pass(Some(revision)).await.expect("a newer revision");
+        assert!(!confirmed(worker, WorkloadKind::Sandbox).await);
+        pass(Some(newer)).await;
+        assert!(confirmed(worker, WorkloadKind::Sandbox).await);
+        // A failed pass, or a revision this database never handed out.
+        pass(None).await;
+        assert!(!confirmed(worker, WorkloadKind::Sandbox).await);
+        pass(Some(i64::MAX)).await;
+        assert!(!confirmed(worker, WorkloadKind::Sandbox).await);
+
+        // What the node cannot filter comes with what it confirmed, for as
+        // long as it says so.
+        let on_host = WorkloadRef::new(WorkloadKind::Deployment, 7);
+        for (unenforceable, reported) in
+            [(BTreeSet::from([on_host]), true), (BTreeSet::new(), false)]
+        {
+            let report = NodePolicyReport {
+                applied_revision: Some(newer),
+                unenforceable,
+                ..new_agent(None)
+            };
+            service.node_policy(worker, report).await.unwrap();
+            let nodes = service
+                .node_modes_for(WorkloadKind::Deployment)
+                .await
+                .unwrap();
+            let node = nodes.iter().find(|n| n.node_id == worker).unwrap();
+            assert!(node.policy_confirmed);
+            assert_eq!(node.unenforceable.contains(&on_host), reported);
+        }
+
+        // Node 0 confirms through its own source, after the pass succeeded.
+        service
+            .set_node_mode(CONTROL_PLANE_NODE_ID, NodeMode::Enforce)
+            .await
+            .unwrap();
+        let source = crate::source::DbPolicySource::new(service.clone(), CONTROL_PLANE_NODE_ID);
+        let applied = PassOutcome::Unchanged {
+            mode: NodeMode::Enforce,
+            digest: 1,
+        };
+        source.mode().await.unwrap();
+        assert!(!confirmed(CONTROL_PLANE_NODE_ID, WorkloadKind::Sandbox).await);
+        source.applied(&applied).await;
+        assert!(confirmed(CONTROL_PLANE_NODE_ID, WorkloadKind::Sandbox).await);
+        source.mode().await.unwrap();
+        assert!(
+            confirmed(CONTROL_PLANE_NODE_ID, WorkloadKind::Sandbox).await,
+            "still in force while the next pass runs"
+        );
+        source.mode().await.unwrap();
+        assert!(
+            !confirmed(CONTROL_PLANE_NODE_ID, WorkloadKind::Sandbox).await,
+            "the pass before this one reported no outcome: it failed"
+        );
+        source.applied(&PassOutcome::Off).await;
+        assert!(!confirmed(CONTROL_PLANE_NODE_ID, WorkloadKind::Sandbox).await);
     }
 
     #[tokio::test]

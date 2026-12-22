@@ -142,13 +142,20 @@ export const DEFAULT_ENVIRONMENT_EGRESS = ['open', 'restricted'] as const
  * warning to print when it is not. A profile is stored either way; on a node
  * that does not enforce it filters nothing, and the output must not imply
  * otherwise. The answer to a change has no report (`null`) when the change
- * was saved but reading the nodes then failed; that is said, not guessed.
+ * was saved but reading the nodes then failed, and a server older than this
+ * CLI never sends one (`undefined`); that is said, not guessed.
  */
 export function describeEnforcement(enforcement: EnforcementResponse | null | undefined): {
   summary: string
   warning: string | null
 } {
-  if (!enforcement) {
+  if (enforcement === undefined) {
+    return {
+      summary: 'unknown',
+      warning: 'This server does not report whether the policy is enforced. Update the server to see it.',
+    }
+  }
+  if (enforcement === null) {
     return {
       summary: 'unknown',
       warning:
@@ -162,10 +169,32 @@ export function describeEnforcement(enforcement: EnforcementResponse | null | un
   }
   const counted =
     enforcement.nodes.length > 0 ? ` (${enforcing} of ${enforcement.nodes.length} nodes enforce)` : ''
+  if (enforcement.applying) {
+    // The modes are right; only the nodes' confirmation is missing.
+    return {
+      summary: `not yet, being applied ${where}${counted}`,
+      warning: enforcement.reason ?? 'The nodes have not confirmed applying the latest policy yet.',
+    }
+  }
   const fix = enforcement.setup_path ? ` Fix it in the console at ${enforcement.setup_path}.` : ''
   return {
     summary: `no, not ${where}${counted}`,
     warning: `${enforcement.reason ?? 'Network policy is not enforced here.'}${fix}`,
+  }
+}
+
+/** What a node in enforce mode does not filter yet, said next to every "yes". */
+export const ENFORCEMENT_LIMITS =
+  "Not covered yet: on a node that filters with nftables, a new container is unfiltered until the node's next pass, up to about 15 seconds after it starts, and connections it opens before that stay open. A port a workload publishes can also be reached by others on the same Docker network past its ingress rules."
+
+/** Prints whether a policy is enforced: the reason when not, the limits when so. */
+function printEnforcement(enforcement: EnforcementResponse | null | undefined): void {
+  const { summary, warning: problem } = describeEnforcement(enforcement)
+  keyValue('Enforced', summary)
+  if (problem) {
+    warning(problem)
+  } else {
+    info(ENFORCEMENT_LIMITS)
   }
 }
 
@@ -488,11 +517,7 @@ async function effectiveAction(kindArg: string, idArg: string, options: { json?:
 
 function printEffectiveBody(policy: EffectivePolicyResponse): void {
   printProfile(policy.profile)
-  const enforcement = describeEnforcement(policy.enforcement)
-  keyValue('Enforced', enforcement.summary)
-  if (enforcement.warning) {
-    warning(enforcement.warning)
-  }
+  printEnforcement(policy.enforcement)
 
   newline()
   header(`Rules (${policy.rules.length})`)
@@ -540,11 +565,7 @@ async function setProfileAction(
   }
   success(`Profile updated for ${colors.primary(`${kind}/${id}`)}`)
   printProfile(profile)
-  const enforcement = describeEnforcement(profile.enforcement)
-  keyValue('Enforced', enforcement.summary)
-  if (enforcement.warning) {
-    warning(enforcement.warning)
-  }
+  printEnforcement(profile.enforcement)
 }
 
 async function environmentAction(
@@ -586,10 +607,11 @@ async function environmentAction(
 function printSettings(settings: NetworkPolicySettingsResponse): void {
   keyValue('Default egress for new environments', settings.default_environment_egress)
   keyValue('Updated', formatRelativeTime(settings.updated_at))
-  const enforcement = describeEnforcement(settings.enforcement)
-  keyValue('Enforced', enforcement.summary)
-  if ((settings.default_environment_egress !== 'open' || !settings.enforcement) && enforcement.warning) {
-    warning(enforcement.warning)
+  if (settings.default_environment_egress !== 'open' || !settings.enforcement) {
+    printEnforcement(settings.enforcement)
+  } else {
+    // An open default restricts nothing, so a gap is not a warning.
+    keyValue('Enforced', describeEnforcement(settings.enforcement).summary)
   }
 }
 

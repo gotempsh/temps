@@ -163,7 +163,10 @@ describe('NetworkPolicyPage', () => {
     const html = render(client, 'admin')
 
     expect(html).toContain('No network policy rules yet')
-    expect(html).toContain('sandboxes reach only what a link allows')
+    expect(html).toContain('each workload follows its profile')
+    // A restricted environment exists without any rule, so the text must not
+    // say that everything but a sandbox is open.
+    expect(html).not.toContain('jobs reach anything')
     expect(html).toContain('Add rule')
     expect(html).not.toContain('Network policy rules pagination')
     client.clear()

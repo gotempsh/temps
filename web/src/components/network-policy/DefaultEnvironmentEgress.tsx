@@ -2,14 +2,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, Loader2 } from 'lucide-react'
+import { AlertTriangle, Clock, Loader2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { ReadFailure } from '@/components/ui/read-failure'
 import { Skeleton } from '@/components/ui/skeleton'
 import { problemDetail } from '@/lib/api-problem'
 import {
+  applyingRefetchInterval,
   egressProfileSummary,
+  ENFORCEMENT_LIMITS,
   getNetworkPolicySettings,
   networkPolicyKeys,
   updateNetworkPolicySettings,
@@ -53,6 +55,8 @@ export function DefaultEnvironmentEgress({ canEdit }: { canEdit: boolean }) {
   const query = useQuery({
     queryKey: networkPolicyKeys.settings,
     queryFn: getNetworkPolicySettings,
+    refetchInterval: (query) =>
+      applyingRefetchInterval(query.state.data?.enforcement),
     meta: { errorTitle: 'Could not load the network policy settings' },
   })
   const update = useMutation({
@@ -72,7 +76,7 @@ export function DefaultEnvironmentEgress({ canEdit }: { canEdit: boolean }) {
         return
       }
       const reason = restrictedDefaultNotEnforcedReason(settings)
-      if (reason) {
+      if (reason && !saved.enforcement.applying) {
         toast.warning(`${message}, not enforced everywhere`, {
           description: reason,
         })
@@ -181,13 +185,22 @@ function DefaultEgressOptions({
           </button>
         ))}
       </div>
+      {current === 'restricted' ? (
+        <p className="text-sm text-muted-foreground">{ENFORCEMENT_LIMITS}</p>
+      ) : null}
       {settings.enforcement ? null : (
         <p className="text-sm text-muted-foreground" role="status">
           Saved, but whether every node enforces it could not be checked. It is
           shown again once these settings reload.
         </p>
       )}
-      {notEnforced ? (
+      {notEnforced && settings.enforcement?.applying ? (
+        <Alert>
+          <Clock className="h-4 w-4" />
+          <AlertTitle>Nodes are applying the latest policy</AlertTitle>
+          <AlertDescription>{notEnforced}</AlertDescription>
+        </Alert>
+      ) : notEnforced ? (
         <Alert variant="warning">
           <AlertTriangle className="h-4 w-4" />
           <AlertTitle>Not enforced on every node</AlertTitle>

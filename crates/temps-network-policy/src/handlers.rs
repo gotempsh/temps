@@ -343,9 +343,17 @@ pub struct EnforcementNodeResponse {
     /// The node's stored mode: `off`, `shadow` or `enforce`.
     #[schema(example = "off")]
     pub mode: String,
-    /// The mode is `enforce` and the node's enforcer is running. A node that
-    /// is not enforcing filters nothing, whatever a profile says.
+    /// The mode is `enforce`, the node's enforcer is running, and the node
+    /// confirmed putting the latest rules and profiles in force. A node that
+    /// is neither enforcing nor `applying` filters nothing, whatever a
+    /// profile says.
     pub enforcing: bool,
+    /// The mode is `enforce` and the enforcer is running, but the node has
+    /// not confirmed the latest rules and profiles. It normally does within
+    /// about 30 seconds of a change; one that never does fails to apply the
+    /// policy, or runs an agent older than this confirmation. Until then it
+    /// may still filter by the policy it had before the change.
+    pub applying: bool,
 }
 
 impl From<EnforcementNode> for EnforcementNodeResponse {
@@ -355,6 +363,7 @@ impl From<EnforcementNode> for EnforcementNodeResponse {
             name: n.name,
             mode: n.mode.as_str().to_string(),
             enforcing: n.enforcing,
+            applying: n.applying,
         }
     }
 }
@@ -362,19 +371,29 @@ impl From<EnforcementNode> for EnforcementNodeResponse {
 /// Whether network policy is in force where a workload runs. A profile and
 /// its rules are stored whatever the answer; they filter traffic only on a
 /// node that enforces.
+///
+/// Two things are not filtered even then. On a node that filters with
+/// nftables, a new container is unfiltered until the node's next pass, up to
+/// about 15 seconds after it starts, and connections it opens before that
+/// stay open. And a port a workload publishes can be reached by others on the
+/// same Docker network past its ingress rules.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct EnforcementResponse {
-    /// Every node in `nodes` enforces. When false, a `restricted` or `none`
-    /// profile and every deny rule protect nothing on the nodes listed as
-    /// not enforcing.
+    /// Every node in `nodes` enforces the latest rules and profiles. False
+    /// means at least one does not, not that none does: `nodes` says which,
+    /// and a `restricted` or `none` profile and every deny rule still apply
+    /// on the ones listed as enforcing. Also false, with every node
+    /// enforcing, when the workload runs a container on the host's network
+    /// (`network_mode: host`), which no node can filter.
     pub configured: bool,
-    /// Why enforcement is not in force, naming the nodes; absent when
-    /// `configured`.
+    /// Why the policy is not enforced everywhere, naming the nodes (without
+    /// their names when `nodes_withheld`); absent when `configured`.
     #[schema(
         example = "This environment runs on worker-1 (off), where network policy is not enforced: its profile and rules are stored but filter nothing there. Set the node's mode to Enforce."
     )]
     pub reason: Option<String>,
-    /// The console path where node modes are set; absent when `configured`.
+    /// The console path where node modes are set; absent when `configured`
+    /// or `nodes_withheld`.
     #[schema(example = "/settings/network-policy")]
     pub setup_path: Option<String>,
     /// True when `nodes` is where the workload runs; false when it runs
@@ -382,7 +401,15 @@ pub struct EnforcementResponse {
     /// not enforce, or the answer is instance-wide, and `nodes` is every
     /// node it could be on.
     pub placed: bool,
+    /// Every node that does not enforce yet is only `applying` the latest
+    /// change: nothing is misconfigured, and this normally becomes
+    /// `configured` within about 30 seconds.
+    pub applying: bool,
     pub nodes: Vec<EnforcementNodeResponse>,
+    /// `nodes` is empty because the caller may not read instance settings
+    /// (`settings:read`), not because there are none. `configured`,
+    /// `applying` and `placed` are still about those nodes.
+    pub nodes_withheld: bool,
 }
 
 impl From<Enforcement> for EnforcementResponse {
@@ -392,7 +419,9 @@ impl From<Enforcement> for EnforcementResponse {
             reason: e.reason,
             setup_path: e.setup_path,
             placed: e.placed,
+            applying: e.applying,
             nodes: e.nodes.into_iter().map(Into::into).collect(),
+            nodes_withheld: e.nodes_withheld,
         }
     }
 }
@@ -407,8 +436,11 @@ pub struct EffectivePolicyResponse {
     /// Link rules of other workloads that name this one; they are accepted
     /// even when this workload's ingress is restricted.
     pub inbound_links: Vec<NetworkPolicyRuleResponse>,
-    /// Every node whose mode is `enforce`, wherever this workload runs.
-    /// Use `enforcement` to know whether *this* workload is covered.
+    /// Every node that enforces this kind of workload's policy, wherever
+    /// this workload runs: its mode is `enforce`, its enforcer is running,
+    /// and it confirmed the latest rules and profiles. The mode alone does
+    /// not list a node here. Empty when `enforcement.nodes_withheld`. Use
+    /// `enforcement` to know whether *this* workload is covered.
     pub enforcing_nodes: Vec<i32>,
     /// Whether the policy is in force where this workload runs: the same
     /// value as `enforcement.configured`. It was once true as soon as any
@@ -448,7 +480,9 @@ pub struct ProfileChangeResponse {
     #[serde(flatten)]
     pub profile: ProfileResponse,
     /// Whether the nodes this workload runs on enforce. A profile is stored
-    /// either way; when this is not `configured` it filters nothing yet.
+    /// either way; when this is not `configured` it is not enforced on every
+    /// listed node, and `nodes` has each one's status. Right after a change
+    /// it is usually `applying`.
     /// `null` when the profile was saved but reading where it is enforced
     /// failed: the change stands, and `GET` on the subject reports it.
     pub enforcement: Option<EnforcementResponse>,
@@ -468,7 +502,8 @@ pub struct NetworkPolicySettingsResponse {
     pub updated_by: Option<i32>,
     /// Whether every node enforces: what a new environment gets wherever it
     /// is placed. When not `configured`, a restricted default is stored on
-    /// new environments but filters nothing on the nodes named in `reason`.
+    /// new environments but is not enforced on every listed node; `nodes`
+    /// has each one's status.
     /// `null` only in the answer to a change that was saved when reading
     /// the nodes then failed: the change stands, and `GET` reports it.
     pub enforcement: Option<EnforcementResponse>,
@@ -841,7 +876,9 @@ async fn get_effective_policy(
 /// The same answer as the subject endpoint, readable with access to the
 /// project instead of `settings:read`: the egress profile, the rules and
 /// links that open it, and whether the nodes the environment runs on enforce
-/// any of it. Changing the profile stays with instance administrators.
+/// it. Which nodes those are is instance configuration: without
+/// `settings:read` the answer leaves them out (`enforcement.nodes_withheld`).
+/// Changing the profile stays with instance administrators.
 #[utoipa::path(
     tag = "Network Policy",
     get,
@@ -875,6 +912,11 @@ async fn get_environment_network_policy(
         .service
         .environment_policy(project_id, environment_id)
         .await?;
+    let policy = if require_reader(&auth).is_ok() {
+        policy
+    } else {
+        policy.without_nodes()
+    };
     Ok(Json(EffectivePolicyResponse::from(policy)))
 }
 
@@ -1205,6 +1247,8 @@ mod tests {
             role: "worker".into(),
             status: "active".into(),
             mode: NodeMode::Off,
+            policy_confirmed: false,
+            unenforceable: Default::default(),
             supports_enforcement: supports,
             enforcement_unavailable_reason: (!supports).then(|| "no enforcer".to_string()),
             backend: None,

@@ -3,7 +3,7 @@
 
 //! Rules, profiles and per-node modes (ADR-052 §4).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -71,11 +71,26 @@ pub struct EffectivePolicy {
     /// Link rules of other subjects that name this one as the peer. They
     /// become ingress allows when its ingress is restricted.
     pub inbound_links: Vec<network_policy_rules::Model>,
-    /// Nodes in `enforce`; empty means nothing is enforced anywhere.
+    /// Nodes that enforce this kind of workload's latest policy (mode
+    /// `enforce`, enforcer running, policy confirmed); empty means nothing
+    /// is enforced anywhere.
     pub enforcing_nodes: Vec<i32>,
     /// Whether the nodes this subject runs on enforce
     /// ([`crate::enforcement`]).
     pub enforcement: crate::enforcement::Enforcement,
+}
+
+impl EffectivePolicy {
+    /// The policy for a caller who may read the workload but not the
+    /// instance's settings: which nodes there are, their names and their
+    /// modes are left out ([`crate::enforcement::Enforcement::without_nodes`]).
+    pub fn without_nodes(self) -> Self {
+        Self {
+            enforcing_nodes: Vec::new(),
+            enforcement: self.enforcement.without_nodes(),
+            ..self
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +102,14 @@ pub struct NodeModeEntry {
     /// The stored mode. On a node without a live enforcer anything but
     /// `off` is stale and is never counted as enforcing.
     pub mode: NodeMode,
+    /// The node put the latest rules and profiles of a kind of workload in
+    /// force and said so ([`NetworkPolicyService::node_modes_for`]). Always
+    /// false from [`NetworkPolicyService::node_modes`], which asks about no
+    /// kind: a mode and a running enforcer do not say a policy was applied.
+    pub policy_confirmed: bool,
+    /// The workloads that pass found with an instance on the host's network,
+    /// which the node cannot filter. Empty while nothing is confirmed.
+    pub unenforceable: BTreeSet<WorkloadRef>,
     /// Whether the node runs an enforcer: always on node 0, on a worker
     /// when its agent reported one within [`ENFORCER_REPORT_TTL`].
     pub supports_enforcement: bool,
@@ -100,6 +123,14 @@ pub struct NodeModeEntry {
 /// How long a worker's enforcer report counts. Agents fetch their policy
 /// every pass (15 s), so a live one is never close to it.
 pub const ENFORCER_REPORT_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// What a node's last pass put in force, as the node said.
+#[derive(Debug, Clone)]
+struct AppliedPolicy {
+    revision: i64,
+    unenforceable: BTreeSet<WorkloadRef>,
+    seen: std::time::Instant,
+}
 
 /// What a worker's agent said about its enforcer on its last policy fetch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,6 +261,10 @@ pub struct NetworkPolicyService {
     /// report on every pass, so a restarted control plane relearns them
     /// within one.
     reports: std::sync::Mutex<HashMap<i32, EnforcerReport>>,
+    /// Node id (0 included) → the policy revision its last pass put in
+    /// force, and when it said so. In memory like `reports`: after a control
+    /// plane restart a node reads as not confirmed until its next pass.
+    applied: std::sync::Mutex<HashMap<i32, AppliedPolicy>>,
     /// Node id (0 included) → the workloads it observed, with their
     /// addresses. In memory for the same reason as `reports`; until a node
     /// reports again after a control plane restart, other nodes treat its
@@ -306,6 +341,7 @@ impl NetworkPolicyService {
         Self {
             db,
             reports: std::sync::Mutex::new(HashMap::new()),
+            applied: std::sync::Mutex::new(HashMap::new()),
             observed: std::sync::Mutex::new(HashMap::new()),
             recording: std::sync::Mutex::new(HashMap::new()),
             swept: SweepClocks::default(),
@@ -343,6 +379,93 @@ impl NetworkPolicyService {
                 seen: std::time::Instant::now(),
             },
         );
+    }
+
+    /// Records the policy revision `node_id`'s last pass put in force;
+    /// `None` when that pass failed or left the node not enforcing, which
+    /// takes back what an earlier one confirmed. A revision newer than
+    /// `current` was not handed out by this database (it was restored since)
+    /// and confirms nothing. `unenforceable` are the workloads the pass found
+    /// on the host's network; a report naming more than any node can hold
+    /// confirms nothing either.
+    pub fn record_applied(
+        &self,
+        node_id: i32,
+        revision: Option<i64>,
+        current: i64,
+        unenforceable: BTreeSet<WorkloadRef>,
+    ) {
+        let mut applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
+        // One small entry per node, swept when a node not yet held confirms.
+        if !applied.contains_key(&node_id) {
+            applied.retain(|_, held| held.seen.elapsed() <= ENFORCER_REPORT_TTL);
+        }
+        let credible =
+            |revision: &i64| *revision <= current && unenforceable.len() <= MAX_REPORTED_ADDRESSES;
+        match revision.filter(credible) {
+            Some(revision) => {
+                applied.insert(
+                    node_id,
+                    AppliedPolicy {
+                        revision,
+                        unenforceable,
+                        seen: std::time::Instant::now(),
+                    },
+                );
+            }
+            None => {
+                applied.remove(&node_id);
+            }
+        }
+    }
+
+    /// What `node_id` confirmed within [`ENFORCER_REPORT_TTL`].
+    fn applied_policy(&self, node_id: i32) -> Option<AppliedPolicy> {
+        let applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
+        applied
+            .get(&node_id)
+            .filter(|held| held.seen.elapsed() <= ENFORCER_REPORT_TTL)
+            .cloned()
+    }
+
+    /// The revision at which a rule or profile of a workload of `kind` last
+    /// changed; 0 when none has since the revisions are recorded.
+    async fn kind_revision(&self, kind: WorkloadKind) -> Result<i64, NetworkPolicyError> {
+        #[derive(FromQueryResult)]
+        struct KindRevision {
+            revision: i64,
+        }
+        Ok(
+            KindRevision::find_by_statement(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT revision FROM network_policy_kind_revisions WHERE subject_kind = $1",
+                [kind.as_str().into()],
+            ))
+            .one(self.db.as_ref())
+            .await
+            .map_err(NetworkPolicyError::db(
+                "read the revision a kind of workload's network policy last changed at",
+            ))?
+            .map_or(0, |row| row.revision),
+        )
+    }
+
+    /// [`Self::node_modes`], each entry saying whether the node confirmed
+    /// the latest rules and profiles of workloads of `kind`: what an
+    /// enforcement report is made from.
+    pub async fn node_modes_for(
+        &self,
+        kind: WorkloadKind,
+    ) -> Result<Vec<NodeModeEntry>, NetworkPolicyError> {
+        let changed_at = self.kind_revision(kind).await?;
+        let mut nodes = self.node_modes().await?;
+        for node in &mut nodes {
+            if let Some(applied) = self.applied_policy(node.node_id) {
+                node.policy_confirmed = applied.revision >= changed_at;
+                node.unenforceable = applied.unenforceable;
+            }
+        }
+        Ok(nodes)
     }
 
     /// Records the workloads `node_id` observed on its last pass, which
@@ -485,6 +608,8 @@ impl NetworkPolicyService {
             role,
             status,
             mode,
+            policy_confirmed: false,
+            unenforceable: BTreeSet::new(),
         }
     }
 
@@ -846,12 +971,14 @@ impl NetworkPolicyService {
         // mode rather than missed. The two reads are not one snapshot; the
         // report is informational, and the next read reflects any change.
         let inputs = self.placement_inputs(subject).await?;
-        let nodes = self.node_modes().await?;
+        let nodes = self.node_modes_for(subject.kind).await?;
         let enforcement = self.assess_placement(subject, &inputs, &nodes);
-        // A stored `enforce` on a node without a live enforcer is not real.
+        // A stored `enforce` on a node without a live enforcer, or that has
+        // not confirmed the latest policy, is not counted.
         let enforcing_nodes = nodes
-            .into_iter()
-            .filter(|n| n.mode == NodeMode::Enforce && n.supports_enforcement)
+            .iter()
+            .map(crate::enforcement::EnforcementNode::from_entry)
+            .filter(|n| n.enforcing)
             .map(|n| n.node_id)
             .collect();
         Ok(EffectivePolicy {
@@ -1026,6 +1153,12 @@ impl NetworkPolicyService {
     ) -> Result<NodePolicy, NetworkPolicyError> {
         let (mode, revision) = self.mode_and_revision(node_id).await?;
         self.record_enforcer_report(node_id, &report.backend);
+        self.record_applied(
+            node_id,
+            report.applied_revision,
+            revision,
+            report.unenforceable,
+        );
         self.record_egress_recording(node_id, report.egress_recording);
         self.record_observed(node_id, report.identities, mode);
         // The answer names the mode for the agent: `legacy` for `off` to an
@@ -1035,6 +1168,9 @@ impl NetworkPolicyService {
             NodeMode::Shadow | NodeMode::Enforce => Ok(NodePolicy {
                 mode,
                 snapshot: Some(self.node_snapshot(node_id).await?),
+                // Read before the snapshot, which therefore holds at least
+                // every change up to it.
+                revision: Some(revision),
                 protocol,
                 ..Default::default()
             }),
@@ -1073,6 +1209,7 @@ impl NetworkPolicyService {
                         snapshot_digest: Some(digest),
                         unchanged: true,
                         protocol,
+                        revision: None,
                     },
                     crate::idle::OffSnapshot::Fresh(snapshot, digest) => NodePolicy {
                         mode,
@@ -1080,6 +1217,7 @@ impl NetworkPolicyService {
                         snapshot_digest: Some(digest),
                         unchanged: false,
                         protocol,
+                        revision: None,
                     },
                 })
             }

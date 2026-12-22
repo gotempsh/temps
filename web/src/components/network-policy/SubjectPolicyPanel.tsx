@@ -17,6 +17,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { problemDetail } from '@/lib/api-problem'
 import {
   applyProfileChange,
+  applyingRefetchInterval,
   describePorts,
   describeSubject,
   effectivePolicyEnforcementText,
@@ -129,6 +130,8 @@ export function SubjectPolicyPanel({
   const query = useQuery({
     queryKey,
     queryFn: () => getEffectivePolicy(subjectKind, subjectId),
+    refetchInterval: (query) =>
+      applyingRefetchInterval(query.state.data?.enforcement),
     meta: { errorTitle: 'Could not load the effective policy' },
   })
   const update = useMutation({
@@ -200,7 +203,9 @@ export function SubjectPolicyPanel({
                 ? 'Enforced'
                 : enforcementNotChecked(query.data.enforcement)
                   ? 'Not checked'
-                  : 'Not enforced'}
+                  : query.data.enforcement.applying
+                    ? 'Applying'
+                    : 'Not enforced'}
             </Badge>
             <span className="text-muted-foreground">
               {effectivePolicyEnforcementText(query.data)}

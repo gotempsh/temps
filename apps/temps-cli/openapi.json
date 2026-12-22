@@ -33531,7 +33531,7 @@
             "description": "Whether the nodes this workload runs on enforce, with the reason and\nwhere to fix it when they do not."
           },
           "enforcing_nodes": {
-            "description": "Every node whose mode is `enforce`, wherever this workload runs.\nUse `enforcement` to know whether *this* workload is covered.",
+            "description": "Every node that enforces this kind of workload's policy, wherever\nthis workload runs: its mode is `enforce`, its enforcer is running,\nand it confirmed the latest rules and profiles. The mode alone does\nnot list a node here. Empty when `enforcement.nodes_withheld`. Use\n`enforcement` to know whether *this* workload is covered.",
             "items": {
               "format": "int32",
               "type": "integer"
@@ -34840,8 +34840,12 @@
       "EnforcementNodeResponse": {
         "description": "One node in an [`EnforcementResponse`].",
         "properties": {
+          "applying": {
+            "description": "The mode is `enforce` and the enforcer is running, but the node has\nnot confirmed the latest rules and profiles. It normally does within\nabout 30 seconds of a change; one that never does fails to apply the\npolicy, or runs an agent older than this confirmation. Until then it\nmay still filter by the policy it had before the change.",
+            "type": "boolean"
+          },
           "enforcing": {
-            "description": "The mode is `enforce` and the node's enforcer is running. A node that\nis not enforcing filters nothing, whatever a profile says.",
+            "description": "The mode is `enforce`, the node's enforcer is running, and the node\nconfirmed putting the latest rules and profiles in force. A node that\nis neither enforcing nor `applying` filters nothing, whatever a\nprofile says.",
             "type": "boolean"
           },
           "mode": {
@@ -34863,15 +34867,20 @@
           "node_id",
           "name",
           "mode",
-          "enforcing"
+          "enforcing",
+          "applying"
         ],
         "type": "object"
       },
       "EnforcementResponse": {
-        "description": "Whether network policy is in force where a workload runs. A profile and\nits rules are stored whatever the answer; they filter traffic only on a\nnode that enforces.",
+        "description": "Whether network policy is in force where a workload runs. A profile and\nits rules are stored whatever the answer; they filter traffic only on a\nnode that enforces.\n\nTwo things are not filtered even then. On a node that filters with\nnftables, a new container is unfiltered until the node's next pass, up to\nabout 15 seconds after it starts, and connections it opens before that\nstay open. And a port a workload publishes can be reached by others on the\nsame Docker network past its ingress rules.",
         "properties": {
+          "applying": {
+            "description": "Every node that does not enforce yet is only `applying` the latest\nchange: nothing is misconfigured, and this normally becomes\n`configured` within about 30 seconds.",
+            "type": "boolean"
+          },
           "configured": {
-            "description": "Every node in `nodes` enforces. When false, a `restricted` or `none`\nprofile and every deny rule protect nothing on the nodes listed as\nnot enforcing.",
+            "description": "Every node in `nodes` enforces the latest rules and profiles. False\nmeans at least one does not, not that none does: `nodes` says which,\nand a `restricted` or `none` profile and every deny rule still apply\non the ones listed as enforcing. Also false, with every node\nenforcing, when the workload runs a container on the host's network\n(`network_mode: host`), which no node can filter.",
             "type": "boolean"
           },
           "nodes": {
@@ -34880,12 +34889,16 @@
             },
             "type": "array"
           },
+          "nodes_withheld": {
+            "description": "`nodes` is empty because the caller may not read instance settings\n(`settings:read`), not because there are none. `configured`,\n`applying` and `placed` are still about those nodes.",
+            "type": "boolean"
+          },
           "placed": {
             "description": "True when `nodes` is where the workload runs; false when it runs\nnowhere yet, a deployment in progress can start it on nodes that do\nnot enforce, or the answer is instance-wide, and `nodes` is every\nnode it could be on.",
             "type": "boolean"
           },
           "reason": {
-            "description": "Why enforcement is not in force, naming the nodes; absent when\n`configured`.",
+            "description": "Why the policy is not enforced everywhere, naming the nodes (without\ntheir names when `nodes_withheld`); absent when `configured`.",
             "example": "This environment runs on worker-1 (off), where network policy is not enforced: its profile and rules are stored but filter nothing there. Set the node's mode to Enforce.",
             "type": [
               "string",
@@ -34893,7 +34906,7 @@
             ]
           },
           "setup_path": {
-            "description": "The console path where node modes are set; absent when `configured`.",
+            "description": "The console path where node modes are set; absent when `configured`\nor `nodes_withheld`.",
             "example": "/settings/network-policy",
             "type": [
               "string",
@@ -34904,7 +34917,9 @@
         "required": [
           "configured",
           "placed",
-          "nodes"
+          "applying",
+          "nodes",
+          "nodes_withheld"
         ],
         "type": "object"
       },
@@ -59450,7 +59465,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/EnforcementResponse",
-                "description": "Whether every node enforces: what a new environment gets wherever it\nis placed. When not `configured`, a restricted default is stored on\nnew environments but filters nothing on the nodes named in `reason`.\n`null` only in the answer to a change that was saved when reading\nthe nodes then failed: the change stands, and `GET` reports it."
+                "description": "Whether every node enforces: what a new environment gets wherever it\nis placed. When not `configured`, a restricted default is stored on\nnew environments but is not enforced on every listed node; `nodes`\nhas each one's status.\n`null` only in the answer to a change that was saved when reading\nthe nodes then failed: the change stands, and `GET` reports it."
               },
               {
                 "type": "null"
@@ -69357,7 +69372,7 @@
                 "oneOf": [
                   {
                     "$ref": "#/components/schemas/EnforcementResponse",
-                    "description": "Whether the nodes this workload runs on enforce. A profile is stored\neither way; when this is not `configured` it filters nothing yet.\n`null` when the profile was saved but reading where it is enforced\nfailed: the change stands, and `GET` on the subject reports it."
+                    "description": "Whether the nodes this workload runs on enforce. A profile is stored\neither way; when this is not `configured` it is not enforced on every\nlisted node, and `nodes` has each one's status. Right after a change\nit is usually `applying`.\n`null` when the profile was saved but reading where it is enforced\nfailed: the change stands, and `GET` on the subject reports it."
                   },
                   {
                     "type": "null"
@@ -187721,7 +187736,7 @@
     },
     "/projects/{project_id}/environments/{environment_id}/network-policy": {
       "get": {
-        "description": "The same answer as the subject endpoint, readable with access to the\nproject instead of `settings:read`: the egress profile, the rules and\nlinks that open it, and whether the nodes the environment runs on enforce\nany of it. Changing the profile stays with instance administrators.",
+        "description": "The same answer as the subject endpoint, readable with access to the\nproject instead of `settings:read`: the egress profile, the rules and\nlinks that open it, and whether the nodes the environment runs on enforce\nit. Which nodes those are is instance configuration: without\n`settings:read` the answer leaves them out (`enforcement.nodes_withheld`).\nChanging the profile stays with instance administrators.",
         "operationId": "get_environment_network_policy",
         "parameters": [
           {
@@ -214306,7 +214321,7 @@
             "description": "Unauthorized"
           },
           "409": {
-            "description": "`expected_revision` is stale (the settings changed since they were read), or the public ingress hostname is in use; nothing was saved"
+            "description": "`expected_revision` is stale (the settings changed since they were read), the settings kept changing while a save without one was applied, or the public ingress hostname is in use; nothing was saved"
           },
           "500": {
             "description": "Internal server error"

@@ -16,7 +16,7 @@
 //! silently does not apply is worse than one that fails.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bollard::models::{ContainerConfig, ContainerCreateBody, HostConfig};
@@ -77,6 +77,11 @@ pub trait NftExecutor: Send + Sync {
 
     /// `nft list table inet <table>`, or `None` when it does not exist.
     async fn list(&self, table: &TableName) -> Result<Option<String>, NftError>;
+
+    /// Whether every one of `tables` (`inet temps_netpol`, see
+    /// [`crate::nft::declared_tables`]) is in the kernel. An error when that
+    /// cannot be told: a caller must not read it as present.
+    async fn tables_present(&self, tables: &[String]) -> Result<bool, NftError>;
 
     /// Removes both node tables (`inet` and `bridge`) that a previous
     /// process may have left behind, e.g. one that enforced and was
@@ -203,6 +208,11 @@ impl NftExecutor for HostNft {
         listing(self.location(), status, output)
     }
 
+    async fn tables_present(&self, tables: &[String]) -> Result<bool, NftError> {
+        let (status, output) = self.run(&["list", "tables"], None).await?;
+        lists_every(self.location(), status, output, tables)
+    }
+
     async fn clear_leftover_tables(&self, table: &TableName) -> Result<(), NftError> {
         let result = self
             .run(&["-f", "-"], Some(&node_removal_ruleset(table)))
@@ -237,7 +247,14 @@ pub struct DockerVmNft {
     timeout: Duration,
     /// One helper at a time: applies are rare and must not interleave.
     serial: Mutex<()>,
+    /// When the tables were last seen in the VM, and which.
+    seen: Mutex<Option<(Instant, Vec<String>)>>,
 }
+
+/// How often [`DockerVmNft::tables_present`] looks: each look is a helper
+/// container, unlike the host's own `nft`, which is asked every pass. A
+/// flush inside the VM is noticed within this.
+const VM_TABLE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The helper image: Alpine with nftables, built once per VM.
 pub const HELPER_IMAGE: &str = "temps-netpol-nft:v1";
@@ -265,6 +282,7 @@ impl DockerVmNft {
             base_image: HELPER_BASE_IMAGE.to_string(),
             timeout: Duration::from_secs(120),
             serial: Mutex::new(()),
+            seen: Mutex::new(None),
         }
     }
 
@@ -536,6 +554,19 @@ impl NftExecutor for DockerVmNft {
         listing(self.location(), status, output)
     }
 
+    async fn tables_present(&self, tables: &[String]) -> Result<bool, NftError> {
+        let mut seen = self.seen.lock().await;
+        if let Some((at, held)) = seen.as_ref() {
+            if at.elapsed() < VM_TABLE_CHECK_INTERVAL && held == tables {
+                return Ok(true);
+            }
+        }
+        let (status, output) = self.run_nft("exec nft list tables", None).await?;
+        let present = lists_every(self.location(), status, output, tables)?;
+        *seen = present.then(|| (Instant::now(), tables.to_vec()));
+        Ok(present)
+    }
+
     async fn clear_leftover_tables(&self, table: &TableName) -> Result<(), NftError> {
         // Every ruleset reaches the VM through the helper image, so a VM
         // without it never received one: skip building it just to clear
@@ -568,6 +599,28 @@ fn rejected_unless_ok(location: String, status: i64, output: String) -> Result<(
             output: output.trim().to_string(),
         })
     }
+}
+
+/// Whether the output of `nft list tables` names every one of `tables`.
+fn lists_every(
+    location: String,
+    status: i64,
+    output: String,
+    tables: &[String],
+) -> Result<bool, NftError> {
+    if status != 0 {
+        return Err(NftError::Rejected {
+            location,
+            status,
+            output: output.trim().to_string(),
+        });
+    }
+    let listed: std::collections::HashSet<&str> = output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("table "))
+        .map(str::trim)
+        .collect();
+    Ok(tables.iter().all(|table| listed.contains(table.as_str())))
 }
 
 fn listing(location: String, status: i64, output: String) -> Result<Option<String>, NftError> {
@@ -625,6 +678,30 @@ mod tests {
             listing("x".into(), 0, "table".into()).unwrap(),
             Some("table".into())
         );
+    }
+
+    #[test]
+    fn a_table_counts_as_present_only_when_listed_by_family_and_name() {
+        let wanted = [
+            "inet temps_netpol".to_string(),
+            "bridge temps_netpol".to_string(),
+        ];
+        let list = |text: &str| lists_every("x".into(), 0, text.into(), &wanted).unwrap();
+        assert!(list(
+            "table ip nat\ntable inet temps_netpol\ntable bridge temps_netpol\n"
+        ));
+        assert!(
+            !list("table inet temps_netpol\n"),
+            "the bridge table is gone"
+        );
+        assert!(!list(
+            "table inet temps_netpol_hp\ntable bridge temps_netpol\n"
+        ));
+        assert!(!list(""), "a flushed ruleset lists nothing");
+        assert!(matches!(
+            lists_every("x".into(), 1, "Operation not permitted".into(), &wanted),
+            Err(NftError::Rejected { status: 1, .. })
+        ));
     }
 
     #[test]

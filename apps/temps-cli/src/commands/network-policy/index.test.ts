@@ -174,11 +174,14 @@ describe('describeEnforcement', () => {
     name: `node-${node_id}`,
     mode: enforcing ? 'enforce' : 'off',
     enforcing,
+    applying: false,
   })
+  const full = { applying: false, nodes_withheld: false }
 
   test('a workload on enforcing nodes reads as enforced, with no warning', () => {
     expect(
       describeEnforcement({
+        ...full,
         configured: true,
         reason: null,
         setup_path: null,
@@ -190,6 +193,7 @@ describe('describeEnforcement', () => {
 
   test('a workload on a node that does not enforce says so, with the reason and the fix', () => {
     const result = describeEnforcement({
+      ...full,
       configured: false,
       reason: 'This environment runs on node-4 (off), where network policy is not enforced.',
       setup_path: '/settings/network-policy',
@@ -204,6 +208,7 @@ describe('describeEnforcement', () => {
 
   test('a workload that runs nowhere is assessed against every node it could be placed on', () => {
     const result = describeEnforcement({
+      ...full,
       configured: false,
       reason: 'No node is available.',
       setup_path: null,
@@ -218,5 +223,40 @@ describe('describeEnforcement', () => {
     const result = describeEnforcement(null)
     expect(result.summary).toBe('unknown')
     expect(result.warning).toContain('could not be checked')
+  })
+
+  test('a server older than this CLI is named, and nothing is claimed to have been saved', () => {
+    const result = describeEnforcement(undefined)
+    expect(result.summary).toBe('unknown')
+    expect(result.warning).toContain('does not report whether the policy is enforced')
+    expect(result.warning).not.toContain('saved')
+  })
+
+  test('nodes still applying a change read as not yet, without sending anyone to the node modes', () => {
+    const result = describeEnforcement({
+      ...full,
+      applying: true,
+      configured: false,
+      reason: 'node-4 has not confirmed applying the latest rules and profiles yet.',
+      setup_path: '/settings/network-policy',
+      placed: true,
+      nodes: [node(0, true), { ...node(4, false), mode: 'enforce', applying: true }],
+    })
+    expect(result.summary).toBe('not yet, being applied where it runs (1 of 2 nodes enforce)')
+    expect(result.warning).toBe('node-4 has not confirmed applying the latest rules and profiles yet.')
+  })
+
+  test('a reader without instance settings gets the reason without node counts', () => {
+    const result = describeEnforcement({
+      ...full,
+      configured: false,
+      reason: 'This environment runs on a node where network policy is not enforced.',
+      setup_path: null,
+      placed: true,
+      nodes: [],
+      nodes_withheld: true,
+    })
+    expect(result.summary).toBe('no, not where it runs')
+    expect(result.warning).toBe('This environment runs on a node where network policy is not enforced.')
   })
 })
