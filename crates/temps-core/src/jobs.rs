@@ -142,6 +142,13 @@ pub struct DeployImageRequestedJob {
     /// See [`GitPushEventJob::recovery_of_deployment_id`].
     #[serde(default)]
     pub recovery_of_deployment_id: Option<i32>,
+    /// The deployment whose running workload this one moves to another node,
+    /// after a drain or the loss of its node. The consumer deploys the exact
+    /// image that deployment recorded, not what the tag names by now.
+    /// `None` for a request to deploy an image, and in a job queued before
+    /// this field existed.
+    #[serde(default)]
+    pub continues_deployment_id: Option<i32>,
     /// Whether the principal that asked for this deployment was allowed to
     /// deploy a project holding host Docker access (ADR 045).
     ///

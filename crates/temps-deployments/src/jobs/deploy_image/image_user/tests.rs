@@ -377,6 +377,7 @@ fn job(
     let mut builder = DeployImageJobBuilder::new(
         "my-app",
         temps_core::docker_socket_grant::DeployCaller::Platform,
+        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy".to_string())
     .build_job_id("build".to_string())

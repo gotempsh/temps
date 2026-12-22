@@ -7,7 +7,7 @@
 //!
 //! Every check runs [`ComposeExecutor::check_report`], which is the deploy
 //! job's own `check_configuration`, against the policy, variables and Compose
-//! settings the deployment would load. None of it touches running containers.
+//! settings the deployment would load, and then asks the image policy. None of it touches running containers.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
@@ -36,9 +36,12 @@ use temps_presets::compose_check::{
     ComposeConfigurationChecker, ComposeContextError, ComposeProjectContext,
     ComposeRepositorySource, COMPOSE_VALIDATION_REVISION,
 };
+use temps_workload_images::ImageAdmissionService;
 use thiserror::Error;
 use tracing::{info, warn};
 use utoipa::ToSchema;
+
+use super::image_check::check_stack_images;
 
 /// File names tried, in order, when a project has no configured Compose path
 /// (the same list and order the deploy job uses).
@@ -197,6 +200,8 @@ pub struct ComposeCheckService {
     encryption_service: Arc<EncryptionService>,
     git_provider_manager: Arc<GitProviderManager>,
     executor: Arc<ComposeExecutor>,
+    /// Decides about the images of a stack, as it does when it deploys.
+    image_policy: ImageAdmissionService,
     /// Written once by the startup probe; read by the status endpoint.
     host_status: RwLock<Option<(ComposeSupport, DateTime<Utc>)>>,
     /// Whether this process may run Compose workloads at all. Off for a
@@ -210,12 +215,14 @@ impl ComposeCheckService {
         encryption_service: Arc<EncryptionService>,
         git_provider_manager: Arc<GitProviderManager>,
         executor: Arc<ComposeExecutor>,
+        image_policy: ImageAdmissionService,
     ) -> Self {
         Self {
             db,
             encryption_service,
             git_provider_manager,
             executor,
+            image_policy,
             host_status: RwLock::new(None),
             local_workloads_enabled: true,
         }
@@ -547,6 +554,7 @@ impl ComposeCheckService {
         };
         let (mut report, complete) = self
             .check_with_references(ComposeCheckRequest {
+                environment_id: context.environment_id,
                 project_name: context.project_name,
                 compose_file,
                 content,
@@ -579,7 +587,22 @@ impl ComposeCheckService {
             }
         }
         let complete = fetched.inconclusive.is_empty();
-        let mut report = self.executor.check_report(request).await;
+        let environment_id = request.environment_id;
+        let (mut report, checked) = self.executor.check_report_with_configuration(request).await;
+        if let Some(checked) = checked {
+            if let Err(refusal) =
+                check_stack_images(&self.image_policy, environment_id, &checked).await
+            {
+                report.passed = false;
+                report.error_class = Some(ComposeCheckErrorClass::PolicyViolation);
+                report.error = Some(
+                    checked
+                        .resolution
+                        .substituted_values
+                        .redact(&refusal.to_string()),
+                );
+            }
+        }
         report.notes.extend(fetched.missing);
         report.notes.extend(fetched.inconclusive);
         (report, complete)
@@ -1355,7 +1378,13 @@ mod tests {
             )),
             std::env::temp_dir(),
         ));
-        ComposeCheckService::new(db, encryption, git, executor)
+        ComposeCheckService::new(
+            db,
+            encryption,
+            git,
+            executor,
+            ImageAdmissionService::without_rules(),
+        )
     }
 
     #[test]
@@ -1486,8 +1515,37 @@ mod tests {
         assert!(statements[0].starts_with("SELECT"));
     }
 
+    /// The check says no where the deployment would, and says it the same way.
+    #[tokio::test]
+    async fn an_image_the_policy_refuses_fails_the_check() {
+        let mut service = service(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let request = || {
+            reference_request(
+                "services:\n  web:\n    image: registry.example.com/team/app:${RELEASE}\n",
+                &[("RELEASE", "private-release")],
+            )
+        };
+        assert!(service.check(request()).await.passed);
+
+        service.image_policy =
+            ImageAdmissionService::new(Arc::new(temps_workload_images::ImageRules {
+                require_digest: Some(temps_workload_images::RuleOrigin::Server),
+            }));
+        let report = service.check(request()).await;
+
+        assert!(!report.passed);
+        assert_eq!(
+            report.error_class,
+            Some(ComposeCheckErrorClass::PolicyViolation)
+        );
+        let error = report.error.unwrap();
+        assert!(error.contains("Service 'web'"), "{error}");
+        assert!(!error.contains("private-release"), "{error}");
+    }
+
     fn reference_request(content: &str, environment: &[(&str, &str)]) -> ComposeCheckRequest {
         ComposeCheckRequest {
+            environment_id: None,
             project_name: "temps-reference-test".to_string(),
             compose_file: "compose.yaml".to_string(),
             content: content.to_string(),

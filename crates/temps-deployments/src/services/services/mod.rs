@@ -49,6 +49,7 @@ use temps_entities::{
     deployment_container_logs, deployment_containers, deployment_domains, deployments,
     environments, nodes, projects,
 };
+use temps_workload_images::ImageAdmissionService;
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
 
@@ -164,6 +165,9 @@ pub(crate) fn is_unique_violation(err: &sea_orm::DbErr) -> bool {
 
 #[derive(Clone)]
 pub struct DeploymentService {
+    /// Which images may run. Rollback, promotion and queued image deployments
+    /// ask it before they create anything.
+    image_policy: ImageAdmissionService,
     db: Arc<temps_database::DbConnection>,
     log_service: Arc<temps_deployment_logs::LogService>,
     config_service: Arc<temps_config::ConfigService>,
@@ -238,8 +242,10 @@ impl DeploymentService {
         deployer: Arc<dyn temps_deployer::ContainerDeployer>,
         image_builder: Arc<dyn temps_deployer::ImageBuilder>,
         encryption_service: Arc<temps_core::EncryptionService>,
+        image_policy: ImageAdmissionService,
     ) -> Self {
         DeploymentService {
+            image_policy,
             db,
             log_service,
             config_service,
@@ -368,5 +374,7 @@ impl DeploymentService {
     }
 }
 
+#[cfg(test)]
+mod image_policy_tests;
 #[cfg(test)]
 pub(crate) mod tests;

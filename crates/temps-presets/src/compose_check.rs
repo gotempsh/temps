@@ -148,6 +148,9 @@ impl ComposeCheckReport {
 /// deployment uses.
 #[derive(Debug, Clone, Default)]
 pub struct ComposeCheckRequest {
+    /// The environment the stack would deploy to, when the caller knows it:
+    /// its image policy is checked as well as the server's.
+    pub environment_id: Option<i32>,
     /// Compose project name used for the `-p` option.
     pub project_name: String,
     /// Compose file path relative to the project directory.

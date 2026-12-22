@@ -137,6 +137,17 @@ impl DeploymentService {
         Ok(())
     }
 
+    /// Whether `image_ref`, an image a request wants pulled from a registry,
+    /// may be deployed to `environment_id`. For a handler that creates the
+    /// deployment itself: the refusal then comes before anything exists.
+    pub async fn check_requested_image(
+        &self,
+        environment_id: i32,
+        image_ref: &str,
+    ) -> Result<(), DeploymentError> {
+        Ok(self.image_policy.check(environment_id, image_ref).await?)
+    }
+
     /// Trigger a real deployment of a pre-built Docker image, with no build
     /// step. This is the DockerImage-source counterpart to `trigger_pipeline`
     /// (which is Git-only and requires `repo_owner`/`repo_name`) — used to
@@ -191,6 +202,7 @@ impl DeploymentService {
             health_check_path,
             command,
             None,
+            None,
             caller,
         )
         .await
@@ -210,6 +222,7 @@ impl DeploymentService {
         health_check_path: Option<String>,
         command: Option<Vec<String>>,
         recovery_of_deployment_id: Option<i32>,
+        continues_deployment_id: Option<i32>,
         caller: temps_core::docker_socket_grant::DeployCaller,
     ) -> Result<(), DeploymentError> {
         let project = projects::Entity::find_by_id(project_id)
@@ -227,6 +240,15 @@ impl DeploymentService {
             ));
         }
 
+        // Refused here rather than by a deployment that fails later, while the
+        // caller can still be told. Moving a running workload is not a
+        // request for a new image.
+        if continues_deployment_id.is_none() {
+            self.image_policy
+                .check(target_environment_id, &image_ref)
+                .await?;
+        }
+
         info!(
             "Triggering image deployment for project_id: {} (image: {})",
             project_id, image_ref
@@ -241,6 +263,7 @@ impl DeploymentService {
                     health_check_path,
                     command,
                     recovery_of_deployment_id,
+                    continues_deployment_id,
                     // ADR 045: carried on the job because the consumer plans
                     // the deployment with no request to re-derive it from.
                     docker_socket_authorized: caller.may_deploy_granted_project(),

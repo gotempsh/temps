@@ -7,7 +7,7 @@
 //! Outputs container IDs, names, ports, and service names for
 //! MarkDeploymentCompleteJob to register in deployment_containers.
 
-use crate::services::image_check::explained_when_slow;
+use crate::services::image_check::{explained_when_slow, ImagePolicyCheck};
 use crate::workflow::JobResult;
 use crate::workflow::WorkflowCancellationProvider;
 use crate::workflow::WorkflowContext;
@@ -255,6 +255,8 @@ pub struct DeployComposeJob {
     retained_failed_stack: AtomicBool,
     /// The optional last check on images, asked before the stack is touched.
     image_admission: Option<Arc<dyn ImageAdmission>>,
+    /// The server's own image policy, asked about every image of the stack.
+    image_policy: ImagePolicyCheck,
     /// Unique to this in-memory job construction, including a replay of the
     /// same durable deployment/workflow identifiers.
     secret_generation: String,
@@ -291,6 +293,7 @@ pub struct DeployComposeJobBuilder {
     unsandboxed_services: Vec<String>,
     ready_timeout_secs: Option<u64>,
     image_admission: Option<Arc<dyn ImageAdmission>>,
+    image_policy: ImagePolicyCheck,
     public_ports: Vec<ComposePublicPort>,
     environment_vars: HashMap<String, String>,
     secrets: HashMap<String, String>,
@@ -306,14 +309,10 @@ pub struct DeployComposeJobBuilder {
     placement_drift: Option<String>,
 }
 
-impl Default for DeployComposeJobBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl DeployComposeJobBuilder {
-    pub fn new() -> Self {
+    /// `image_policy` is required: a stack that forgot it would start any
+    /// image on a server that allows only some.
+    pub fn new(image_policy: ImagePolicyCheck) -> Self {
         Self {
             job_id: None,
             deployment_id: None,
@@ -330,6 +329,7 @@ impl DeployComposeJobBuilder {
             unsandboxed_services: Vec::new(),
             ready_timeout_secs: None,
             image_admission: None,
+            image_policy,
             public_ports: Vec::new(),
             environment_vars: HashMap::new(),
             secrets: HashMap::new(),
@@ -505,6 +505,7 @@ impl DeployComposeJobBuilder {
             unsandboxed_services: self.unsandboxed_services,
             ready_timeout_secs: self.ready_timeout_secs,
             image_admission: self.image_admission,
+            image_policy: self.image_policy,
             public_ports: self.public_ports,
             environment_vars: self.environment_vars,
             secrets: self.secrets,
@@ -1481,6 +1482,38 @@ impl DeployComposeJob {
         Err(WorkflowError::JobExecutionFailed(reason))
     }
 
+    /// Refuse the stack when the image policy does not allow one of its
+    /// images. Nothing has been pulled or stopped yet.
+    async fn check_stack_images(
+        &self,
+        checked: &temps_deployer::compose::CheckedComposeConfiguration,
+    ) -> Result<(), WorkflowError> {
+        let Err(refusal) = self
+            .image_policy
+            .check_stack(self.environment_id, checked)
+            .await
+        else {
+            return Ok(());
+        };
+        let refusal = checked
+            .resolution
+            .substituted_values
+            .redact(&refusal.to_string());
+        if let Some(ref log_id) = self.log_id {
+            let _ = self
+                .log_service
+                .log_error(log_id, &format!("ERROR: {refusal}"))
+                .await;
+        }
+        self.record_compose_check(
+            false,
+            Some(temps_presets::compose_check::ComposeCheckErrorClass::PolicyViolation),
+            Some(refusal.clone()),
+        )
+        .await;
+        Err(WorkflowError::JobExecutionFailed(refusal))
+    }
+
     async fn execute_locked(
         &self,
         mut context: WorkflowContext,
@@ -1685,6 +1718,7 @@ impl DeployComposeJob {
             .await
         {
             Ok(checked) => {
+                self.check_stack_images(&checked).await?;
                 self.record_compose_check(true, None, None).await;
                 checked
             }

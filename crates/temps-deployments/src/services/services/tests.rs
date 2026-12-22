@@ -185,7 +185,7 @@ fn create_test_encryption_service() -> Arc<EncryptionService> {
     )
 }
 
-pub(super) async fn setup_test_data(
+pub(crate) async fn setup_test_data(
     db: &Arc<temps_database::DbConnection>,
 ) -> Result<(projects::Model, environments::Model, deployments::Model), Box<dyn std::error::Error>>
 {
@@ -296,6 +296,7 @@ async fn persist_docker_socket_mounted_is_visible_through_the_deployment_service
     let job = crate::jobs::DeployImageJobBuilder::new(
         project.slug.clone(),
         temps_core::docker_socket_grant::DeployCaller::Platform,
+        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy".to_string())
     .build_job_id("build".to_string())
@@ -914,6 +915,7 @@ pub(super) fn create_deployment_service_for_test_with(
         docker_handle,
         deployer,
         image_builder: Arc::new(NoopImageBuilder),
+        image_policy: temps_workload_images::ImageAdmissionService::without_rules(),
         encryption_service: create_test_encryption_service(),
         telemetry: std::sync::OnceLock::new(),
         environment_addresses: std::sync::OnceLock::new(),
@@ -928,7 +930,7 @@ pub(super) fn create_deployment_service_for_test_with(
     }
 }
 
-async fn configure_test_service_for_http_readiness(
+pub(super) async fn configure_test_service_for_http_readiness(
     service: &DeploymentService,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut settings = service.config_service.get_settings().await?;
@@ -1005,6 +1007,7 @@ pub(crate) fn create_cleanup_service_for_test(
         docker_handle,
         deployer,
         image_builder: Arc::new(NoopImageBuilder),
+        image_policy: temps_workload_images::ImageAdmissionService::without_rules(),
         encryption_service: create_test_encryption_service(),
         telemetry: std::sync::OnceLock::new(),
         environment_addresses: std::sync::OnceLock::new(),
@@ -4280,6 +4283,7 @@ fn create_deployment_service_for_rebuild(
         docker_handle,
         deployer,
         image_builder: Arc::new(NoopImageBuilder),
+        image_policy: temps_workload_images::ImageAdmissionService::without_rules(),
         encryption_service: create_test_encryption_service(),
         telemetry: std::sync::OnceLock::new(),
         environment_addresses: std::sync::OnceLock::new(),
@@ -4950,6 +4954,7 @@ async fn test_deployment_jobs_creation() -> Result<(), Box<dyn std::error::Error
         config_service,
         dsn_service,
         create_test_encryption_service(),
+        temps_workload_images::ImageAdmissionService::without_rules(),
     );
 
     // Create deployment jobs using workflow planner
@@ -5045,6 +5050,7 @@ async fn test_deployment_jobs_with_log_ids() -> Result<(), Box<dyn std::error::E
         config_service,
         dsn_service,
         create_test_encryption_service(),
+        temps_workload_images::ImageAdmissionService::without_rules(),
     );
 
     // Create deployment jobs
@@ -6026,6 +6032,7 @@ async fn a_job_beside_a_worker_container_gets_its_deployments_variables(
         Arc::new(temps_config::ConfigService::new(server_config, db.clone())),
         Arc::new(temps_error_tracking::DSNService::new(db.clone())),
         create_test_encryption_service(),
+        temps_workload_images::ImageAdmissionService::without_rules(),
     );
     service.set_workflow_planner(Arc::new(planner));
 
@@ -7280,6 +7287,7 @@ async fn a_reused_image_deploy_keeps_its_environments_recording() {
             let builder = crate::jobs::DeployImageJobBuilder::new(
                 project.slug.clone(),
                 temps_core::docker_socket_grant::DeployCaller::Platform,
+                crate::services::image_check::ImagePolicyCheck::without_rules(),
             )
             .job_id("deploy".to_string())
             .build_job_id("build".to_string())

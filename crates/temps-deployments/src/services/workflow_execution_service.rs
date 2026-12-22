@@ -511,6 +511,8 @@ fn places_replicas(db_jobs: &[deployment_jobs::Model]) -> bool {
 
 /// Service for executing deployment workflows
 pub struct WorkflowExecutionService {
+    /// Which images may run. Asked by every job that pulls or starts one.
+    image_policy: temps_workload_images::ImageAdmissionService,
     db: Arc<DbConnection>,
     queue: Arc<dyn JobQueue>,
     git_provider: Arc<dyn GitProviderManagerTrait>,
@@ -588,8 +590,10 @@ impl WorkflowExecutionService {
         capture_guard: Arc<crate::jobs::DeploymentCaptureGuard>,
         docker_handle: Arc<DockerHandle>,
         ci_dispatch: Arc<crate::services::ci_dispatch::CiDispatchService>,
+        image_policy: temps_workload_images::ImageAdmissionService,
     ) -> Self {
         Self {
+            image_policy,
             db,
             queue,
             git_provider,
@@ -667,6 +671,19 @@ impl WorkflowExecutionService {
         recorder: Arc<temps_workload_egress::local::LocalEgressRecorder>,
     ) {
         let _ = self.egress_recorder.set(recorder);
+    }
+
+    /// The image policy as `deployment` is held to it.
+    pub(crate) fn image_policy_for(
+        &self,
+        deployment: &temps_entities::deployments::Model,
+    ) -> crate::services::image_check::ImagePolicyCheck {
+        use crate::services::image_check::ImagePolicyCheck;
+        let service = self.image_policy.clone();
+        match crate::services::continued_deployment::continued_deployment(deployment) {
+            Some(_) => ImagePolicyCheck::for_running_workload(service),
+            None => ImagePolicyCheck::new(service),
+        }
     }
 
     /// Set the plugin asked before a container is created from an image.
@@ -3561,6 +3578,7 @@ pub(crate) mod tests {
             docker_socket_mounted: false,
             runs_as_root: false,
             image_user: None,
+            resolved_image: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }
@@ -4377,6 +4395,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         // Service should be created successfully - compilation itself is the test
@@ -4412,6 +4431,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker_handle,
             test_ci_dispatch(&db),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         ))
     }
 
@@ -5320,6 +5340,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         // Should fail with NoJobsFound error
@@ -5400,6 +5421,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         // Capture telemetry so we can assert the deploy funnel events fire at
@@ -5481,6 +5503,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
         let telemetry = Arc::new(CapturingTelemetryReporter::default());
         service.set_telemetry(telemetry.clone());
@@ -5932,6 +5955,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         let reread = |id: i32| {
@@ -6077,6 +6101,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         let pass = service.remove_superseded_containers(0).await;
@@ -6159,6 +6184,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         // Torn down with the newer deployment it read as serving.
@@ -6282,6 +6308,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         let removed = service
@@ -6401,6 +6428,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
         service.container_teardown_timeout = std::time::Duration::from_secs(2);
 
@@ -6794,6 +6822,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         // The sweep waits for a pause holding the lifecycle lock, and what it
@@ -7059,6 +7088,7 @@ pub(crate) mod tests {
             docker_socket_mounted: false,
             runs_as_root: false,
             image_user: None,
+            resolved_image: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         };

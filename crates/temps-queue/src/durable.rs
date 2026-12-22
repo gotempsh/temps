@@ -435,6 +435,7 @@ mod tests {
             health_check_path: None,
             command: None,
             recovery_of_deployment_id: None,
+            continues_deployment_id: None,
             docker_socket_authorized: false,
         });
         assert_eq!(
@@ -474,6 +475,7 @@ mod tests {
                 health_check_path: None,
                 command: None,
                 recovery_of_deployment_id: None,
+                continues_deployment_id: None,
                 docker_socket_authorized: false,
             }))
             .await
@@ -525,6 +527,7 @@ mod tests {
                 health_check_path: None,
                 command: None,
                 recovery_of_deployment_id: None,
+                continues_deployment_id: None,
                 docker_socket_authorized: false,
             }))
             .await
@@ -594,6 +597,7 @@ mod tests {
                 health_check_path: None,
                 command: None,
                 recovery_of_deployment_id: None,
+                continues_deployment_id: None,
                 docker_socket_authorized: false,
             }))
             .await
@@ -665,6 +669,7 @@ mod tests {
                 health_check_path: None,
                 command: None,
                 recovery_of_deployment_id: None,
+                continues_deployment_id: None,
                 docker_socket_authorized: false,
             }))
             .await

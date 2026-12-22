@@ -282,6 +282,7 @@ async fn test_container_cleanup_on_deployment_failure() {
     let deploy_job = DeployImageJobBuilder::new(
         "container-cleanup-test",
         temps_core::docker_socket_grant::DeployCaller::Platform,
+        temps_deployments::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy_failing".to_string())
     .build_job_id("build_failing".to_string())

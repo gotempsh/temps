@@ -165,6 +165,26 @@ impl DeploymentService {
         });
 
         let promotion_asset_origin = deployment_asset_origin(self.db.as_ref(), &source).await?;
+        if let Some(image) = source.image_name.as_deref().filter(|_| !is_static) {
+            // The target environment may accept fewer images than the source.
+            if self
+                .image_policy
+                .rules(target_environment_id)
+                .await?
+                .restricts()
+            {
+                let provenance = self
+                    .reuse_image_provenance(
+                        &project,
+                        &source,
+                        promotion_asset_origin.deployment_id,
+                        image,
+                    )
+                    .await?;
+                self.check_reused_image(target_environment_id, &source, &provenance, image)
+                    .await?;
+            }
+        }
         let new_deployment = deployments::ActiveModel {
             id: sea_orm::NotSet,
             project_id: Set(project_id),
@@ -199,6 +219,7 @@ impl DeploymentService {
             // Re-checked by this deployment's own deploy job.
             runs_as_root: Set(false),
             image_user: Set(None),
+            resolved_image: Set(source.resolved_image.clone()),
             created_at: Set(now),
             updated_at: Set(now),
         };
@@ -367,7 +388,11 @@ impl DeploymentService {
             // one. A rollback or promotion of a granted project that omitted
             // it would be placed anywhere and started without its socket.
             let mut deploy_builder =
-                crate::jobs::DeployImageJobBuilder::new(project.slug.clone(), caller)
+                crate::jobs::DeployImageJobBuilder::new(
+                    project.slug.clone(),
+                    caller,
+                    crate::services::image_check::ImagePolicyCheck::new(self.image_policy.clone()),
+                )
                     // The project's container security opt-in, as it is now:
                     // a rollback or promotion starts containers too.
                     .allowed_capabilities(project.container_capabilities())
@@ -481,7 +506,12 @@ impl DeploymentService {
                     .map_err(|e| {
                         DeploymentError::Other(format!("Failed to create deploy job: {}", e))
                     })?
-                    .with_external_image_tag(image_name.clone()),
+                    .with_external_image_tag(
+                        source
+                            .resolved_image
+                            .clone()
+                            .unwrap_or_else(|| image_name.clone()),
+                    ),
             );
 
             // Create workflow context for the promoted deployment

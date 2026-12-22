@@ -304,6 +304,7 @@ fn builder() -> DeployImageJobBuilder {
     DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
+        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy".to_string())
     .build_job_id("build".to_string())
@@ -348,6 +349,7 @@ async fn deploy(
         ReplicaTarget {
             assignment,
             docker_socket_required,
+            image_reference: "test:latest",
         },
     )
     .await

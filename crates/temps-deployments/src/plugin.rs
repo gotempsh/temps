@@ -344,6 +344,10 @@ impl TempsPlugin for DeploymentsPlugin {
             let image_builder = context.require_service::<dyn temps_deployer::ImageBuilder>();
             let git_provider_manager = context.require_service::<temps_git::GitProviderManager>();
             let encryption_service = context.require_service::<temps_core::EncryptionService>();
+            let image_policy = context
+                .require_service::<temps_workload_images::ImageAdmissionService>()
+                .as_ref()
+                .clone();
 
             // Anonymous telemetry reporter (optional). Defaults to a no-op when
             // the TelemetryPlugin isn't registered, so deploys never depend on it.
@@ -362,6 +366,7 @@ impl TempsPlugin for DeploymentsPlugin {
                 deployer.clone(),
                 image_builder.clone(),
                 encryption_service.clone(),
+                image_policy.clone(),
             ));
             // Wire telemetry for deploy-funnel events (rollback_triggered).
             deployment_service.set_telemetry(telemetry.clone());
@@ -737,6 +742,7 @@ impl TempsPlugin for DeploymentsPlugin {
                 capture_guard.clone(),
                 docker_handle,
                 context.require_service::<crate::services::ci_dispatch::CiDispatchService>(),
+                image_policy.clone(),
             ));
 
             // Wire SourceMapService for auto-capture during deployments (optional)
@@ -849,6 +855,7 @@ impl TempsPlugin for DeploymentsPlugin {
                 config_service.clone(),
                 dsn_service.clone(),
                 encryption_service.clone(),
+                image_policy.clone(),
             ));
             deployment_service.set_workflow_planner(workflow_planner.clone());
             let source_drop_planner = workflow_planner.clone();
@@ -974,6 +981,10 @@ impl TempsPlugin for DeploymentsPlugin {
                         context.require_service::<temps_core::DockerHandle>(),
                         config_service.data_dir(),
                     )),
+                    context
+                        .require_service::<temps_workload_images::ImageAdmissionService>()
+                        .as_ref()
+                        .clone(),
                 )
                 .with_local_workloads_enabled(
                     temps_core::policy_or_default(
@@ -1275,6 +1286,10 @@ impl TempsPlugin for DeploymentsPlugin {
         let encryption_service = context.require_service::<temps_core::EncryptionService>();
 
         // Create WorkflowPlanner for remote deployments
+        let image_policy = context
+            .require_service::<temps_workload_images::ImageAdmissionService>()
+            .as_ref()
+            .clone();
         let workflow_planner = Arc::new(WorkflowPlanner::new(
             db.clone(),
             log_service.clone(),
@@ -1282,6 +1297,7 @@ impl TempsPlugin for DeploymentsPlugin {
             config_service.clone(),
             dsn_service,
             encryption_service,
+            image_policy.clone(),
         ));
 
         // Wire the SecretsManagerResolver into this secondary WorkflowPlanner

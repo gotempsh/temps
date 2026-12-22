@@ -57,7 +57,7 @@ fn test_job_with_db(db: Arc<DbConnection>) -> DeployComposeJob {
         bollard::Docker::connect_with_local_defaults()
             .expect("constructing the Docker client should not contact the daemon"),
     );
-    DeployComposeJobBuilder::new()
+    DeployComposeJobBuilder::new(ImagePolicyCheck::without_rules())
         .job_id("deploy_compose".to_string())
         .deployment_id(7)
         .project_id(2)
@@ -75,6 +75,46 @@ fn test_job_with_db(db: Arc<DbConnection>) -> DeployComposeJob {
         .expect("complete builder should produce a deployment job")
 }
 
+/// Every image of the stack is held to the image policy, before the
+/// running stack is touched, and a value from the project's variables is
+/// not repeated in the refusal.
+#[tokio::test]
+async fn a_stack_with_an_image_that_has_no_digest_is_refused_under_the_rule() {
+    let pinned = format!("registry.example.com/team/db@sha256:{}", "a".repeat(64));
+    let content = format!(
+        "services:\n  db:\n    image: {pinned}\n  web:\n    image: \
+         registry.example.com/team/app:${{RELEASE}}\n"
+    );
+    let mut job = test_job_with_db(Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection(),
+    ));
+    job.compose_content = Some(content);
+    job.environment_vars =
+        HashMap::from([("RELEASE".to_string(), "private-release".to_string())]);
+    job.image_policy =
+        ImagePolicyCheck::new(temps_workload_images::ImageAdmissionService::new(Arc::new(
+            temps_workload_images::ImageRules {
+                require_digest: Some(temps_workload_images::RuleOrigin::Server),
+            },
+        )));
+    let context = crate::test_utils::create_test_context("run-7".to_string(), 7, 2, 3);
+
+    let error = job
+        .execute_locked(context)
+        .await
+        .expect_err("the stack must be refused")
+        .to_string();
+
+    assert!(error.contains("Service 'web'"), "{error}");
+    assert!(error.contains("has no digest"), "{error}");
+    assert!(!error.contains("private-release"), "{error}");
+}
+
 /// A job whose `ComposeExecutor` was built from a `DockerHandle::disabled`
 /// -- the control-plane serve profile, which never constructs a Docker
 /// client at all. Never touches a real socket or daemon, so unlike
@@ -85,7 +125,7 @@ fn test_job_with_disabled_docker(db: Arc<DbConnection>) -> DeployComposeJob {
         temps_core::PROFILE_CONTROL_PLANE,
         temps_core::CONTROL_PLANE_DOCKER_REASON,
     ));
-    DeployComposeJobBuilder::new()
+    DeployComposeJobBuilder::new(ImagePolicyCheck::without_rules())
         .job_id("deploy_compose".to_string())
         .deployment_id(7)
         .project_id(2)
@@ -414,7 +454,7 @@ fn builder_preserves_compose_runtime_and_route_configuration() {
         bollard::Docker::connect_with_local_defaults()
             .expect("constructing the Docker client should not contact the daemon"),
     );
-    let job = DeployComposeJobBuilder::new()
+    let job = DeployComposeJobBuilder::new(ImagePolicyCheck::without_rules())
         .job_id("deploy_compose".to_string())
         .deployment_id(1)
         .project_id(2)
@@ -438,7 +478,7 @@ fn builder_preserves_compose_runtime_and_route_configuration() {
     assert_eq!(job.public_ports[0].port, 8000);
     assert_eq!(job.public_ports[0].published, Some(18005));
 
-    let replay = DeployComposeJobBuilder::new()
+    let replay = DeployComposeJobBuilder::new(ImagePolicyCheck::without_rules())
         .job_id("deploy_compose".to_string())
         .deployment_id(1)
         .project_id(2)
@@ -708,7 +748,7 @@ async fn final_cancellation_compensates_stack_secrets_before_returning() {
         bollard::Docker::connect_with_local_defaults()
             .expect("constructing the Docker client should not contact the daemon"),
     );
-    let job = DeployComposeJobBuilder::new()
+    let job = DeployComposeJobBuilder::new(ImagePolicyCheck::without_rules())
         .job_id("deploy_compose".to_string())
         .deployment_id(1)
         .project_id(2)
@@ -1183,7 +1223,7 @@ fn job_on_worker(
         temps_core::PROFILE_CONTROL_PLANE,
         temps_core::CONTROL_PLANE_DOCKER_REASON,
     ));
-    DeployComposeJobBuilder::new()
+    DeployComposeJobBuilder::new(ImagePolicyCheck::without_rules())
         .job_id("deploy_compose".to_string())
         .deployment_id(7)
         .project_id(2)

@@ -175,6 +175,7 @@ impl FromJobRecord for DeployImageJob {
         let mut builder = DeployImageJobBuilder::new(
             project.slug.clone(),
             crate::services::workflow_planner::planned_deploy_caller(config),
+            service.image_policy_for(&deployment),
         )
         // The project's container security opt-in, read now so a change
         // applies to the next deploy and an "allow and redeploy" sees it.

@@ -221,6 +221,14 @@ pub struct Model {
     /// The `USER` the deployment's image declares, as written; `None` when
     /// it declares none (it then runs as root) or was never checked.
     pub image_user: Option<String>,
+    /// The registry image this deployment runs, by digest:
+    /// `registry/repository@sha256:…`. `image_name` keeps the reference that
+    /// was asked for. Restarts, replicas, other nodes, rollbacks and
+    /// promotions use this one, so a tag moved later changes nothing. `None`
+    /// for an image built or uploaded here and for a deployment made before
+    /// the column existed.
+    #[serde(default)]
+    pub resolved_image: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
