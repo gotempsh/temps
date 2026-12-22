@@ -140,6 +140,8 @@ temps_install_project_login_guard || {{
 /// project's databases on this service. Neither slug nor database name
 /// identifies the role.
 pub struct ProjectLoginAccess {
+    login_id: Uuid,
+    databases: Vec<String>,
     role: String,
     hba_rules: String,
 }
@@ -400,10 +402,11 @@ impl ProjectLoginAccess {
         for database in &databases {
             PostgresService::validate_database_name(database)?;
         }
+        let databases: Vec<String> = databases.into_iter().map(str::to_string).collect();
         let database_selector = if databases.is_empty() {
             "all".to_string()
         } else {
-            let alternatives = databases.into_iter().collect::<Vec<_>>().join("|");
+            let alternatives = databases.join("|");
             format!("\"/^(?!({alternatives})$)\"")
         };
         let hba_rules = format!(
@@ -412,7 +415,23 @@ impl ProjectLoginAccess {
              local replication {role} reject\n\
              host replication {role} all reject"
         );
-        Ok(Self { role, hba_rules })
+        Ok(Self {
+            login_id,
+            databases,
+            role,
+            hba_rules,
+        })
+    }
+
+    pub fn login_id(&self) -> Uuid {
+        self.login_id
+    }
+
+    /// The databases the login may reach, sorted. With
+    /// [`Self::login_id`], everything [`Self::new`] needs to make the same
+    /// access again on the node that applies it.
+    pub fn databases(&self) -> &[String] {
+        &self.databases
     }
 
     pub fn role(&self) -> &str {

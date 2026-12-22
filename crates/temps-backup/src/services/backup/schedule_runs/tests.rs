@@ -15,6 +15,45 @@ fn zero_target_schedule_run_is_skipped_not_completed() {
     assert_eq!(schedule_run_aggregate_state(1, 1, 0, 0), "failed");
 }
 
+/// A worker that turned down the tool check: its service stays in the run and
+/// the executor is told to fail the backup with the reason. Skipping it would
+/// leave a schedule that looks healthy and backs nothing up.
+#[test]
+fn a_refused_worker_check_becomes_a_failed_backup_not_a_skipped_one() {
+    let refused = ResolveEngineError::WorkerCheckRefused {
+        service_id: 7,
+        service_type: "postgres".to_string(),
+        node_id: 3,
+        engine: "postgres_walg",
+        source: Box::new(
+            temps_providers::ExternalServiceError::ServiceOperationUnsupported {
+                node: "worker-3".to_string(),
+                operation: "check_backup_tools",
+            },
+        ),
+    };
+    let (engine, reason) = scheduled_engine(Err(refused)).expect("stays in the run");
+    assert_eq!(engine, "postgres_walg");
+    let reason = reason.expect("the reason");
+    assert!(reason.contains("worker-3"), "{reason}");
+
+    let schedule = make_test_schedule(1, 1);
+    let params = service_params(7, &schedule, 9, Some(&reason));
+    assert_eq!(params[REFUSED_PARAM], reason);
+    assert_eq!(params["service_id"], 7);
+    assert_eq!(
+        service_params(7, &schedule, 9, None).get(REFUSED_PARAM),
+        None
+    );
+
+    let unsupported = ResolveEngineError::LocalDockerUnavailable {
+        service_id: 7,
+        service_type: "postgres".to_string(),
+        reason: "no daemon".to_string(),
+    };
+    assert!(scheduled_engine(Err(unsupported)).is_err());
+}
+
 /// Helper: build a minimal `ScheduleRunSummary` row value for MockDatabase.
 ///
 /// The new fan-out shape returns one row per scheduler tick with aggregate

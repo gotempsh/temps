@@ -147,6 +147,17 @@ pub enum BackupError {
         reason: String,
     },
 
+    /// The worker the service runs on turned down a check in its container:
+    /// its host policy denies it, or its agent is too old to have it. Nothing
+    /// was run.
+    #[error("Cannot check service {service_id} on its worker node: {source}")]
+    ServiceOperationRefused {
+        service_id: i32,
+        /// Boxed: this enum's `Err` is returned from nearly every method.
+        #[source]
+        source: Box<temps_providers::ExternalServiceError>,
+    },
+
     /// A command could not be started in a managed service's container: the
     /// container is missing, stopped or restarting, usually because the
     /// service is being stopped or deleted at the same time. `reason` is the

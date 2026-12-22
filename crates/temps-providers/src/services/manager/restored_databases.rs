@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
 use temps_entities::{environments, project_services, projects};
+use temps_service_protocol::ServiceOperation;
 
 /// The most databases, and separately the most login roles, an inventory
 /// keeps. A larger list is cut and marked truncated.
@@ -175,7 +176,7 @@ fn inventory_databases(configured_database: Option<&str>) -> Vec<&str> {
 
 /// The psql command that prints the inventory from `database`, over the
 /// local socket or, as a fallback, local TCP.
-fn inventory_command(user: &str, database: &str, over_tcp: bool) -> Vec<String> {
+pub(super) fn inventory_command(user: &str, database: &str, over_tcp: bool) -> Vec<String> {
     let mut command: Vec<String> = ["psql", "-X", "-A", "-t", "-q", "-w"]
         .iter()
         .map(|arg| arg.to_string())
@@ -378,9 +379,13 @@ impl ExternalServiceManager {
         let mut failures = Vec::new();
         for database in inventory_databases(configured_database) {
             for over_tcp in [false, true] {
-                let command = inventory_command(user, database, over_tcp);
-                let run =
-                    self.exec_for_inventory(node_id, container, command, password, service_id);
+                let operation = ServiceOperation::ListPostgresDatabases {
+                    username: user.to_string(),
+                    password: password.to_string(),
+                    database: database.to_string(),
+                    over_tcp,
+                };
+                let run = self.exec_for_inventory(node_id, container, &operation, service_id);
                 let (exit_code, stdout, stderr) =
                     match tokio::time::timeout(INVENTORY_TIMEOUT, run).await {
                         Ok(result) => result?,
@@ -421,44 +426,24 @@ impl ExternalServiceManager {
         &self,
         node_id: Option<i32>,
         container: &str,
-        command: Vec<String>,
-        password: &str,
+        operation: &ServiceOperation,
         service_id: i32,
     ) -> Result<(i64, String, String), InventoryError> {
-        let exec_failed = |reason: String| InventoryError::Exec {
-            service_id,
-            container: container.to_string(),
-            reason,
-        };
-        match node_id {
-            Some(node_id) => {
-                let client = self.get_remote_client(node_id).await?;
-                let mut environment = HashMap::new();
-                if !password.is_empty() {
-                    environment.insert("PGPASSWORD".to_string(), password.to_string());
+        self.run_service_operation(node_id, container, operation)
+            .await
+            .map_err(|error| {
+                if error.refused_service_operation() {
+                    return InventoryError::Service(error);
                 }
-                // The agent's exec body is sealed, so the password travels
-                // encrypted to the node.
-                let result = client
-                    .exec_in_service(crate::remote_service_client::RemoteExecParams {
-                        container_name: container.to_string(),
-                        command,
-                        environment,
-                        user: None,
-                        detach: false,
-                    })
-                    .await
-                    .map_err(|error| exec_failed(format!("on node {node_id}: {error}")))?;
-                Ok((result.exit_code, result.stdout, result.stderr))
-            }
-            None => {
-                let env = format!("PGPASSWORD={password}");
-                let env = (!password.is_empty()).then(|| vec![env.as_str()]);
-                self.exec_in_local_container_with_env(container, &command, None, env)
-                    .await
-                    .map_err(|error| exec_failed(error.to_string()))
-            }
-        }
+                InventoryError::Exec {
+                    service_id,
+                    container: container.to_string(),
+                    reason: match node_id {
+                        Some(node_id) => format!("on node {node_id}: {error}"),
+                        None => error.to_string(),
+                    },
+                }
+            })
     }
 
     /// The database each project linked to `service_id` reads: one per
@@ -909,7 +894,7 @@ mod tests {
             let mut ready = false;
             for _ in 0..90 {
                 let probe = manager
-                    .exec_in_local_container(&container, &sql("SELECT 1"), None)
+                    .exec_in_local_container_with_env(&container, &sql("SELECT 1"), None, None)
                     .await;
                 if matches!(probe, Ok((0, ref out, _)) if out.trim() == "1") {
                     ready = true;
@@ -928,7 +913,7 @@ mod tests {
                 "ALTER DATABASE template1 ALLOW_CONNECTIONS false",
             ] {
                 let (code, _, err) = manager
-                    .exec_in_local_container(&container, &sql(statement), None)
+                    .exec_in_local_container_with_env(&container, &sql(statement), None, None)
                     .await
                     .map_err(|error| error.to_string())?;
                 if code != 0 {

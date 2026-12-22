@@ -715,6 +715,9 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::InternalError { .. }
         | ExternalServiceError::AgentUnanswered { .. }
         | ExternalServiceError::NodeBusy { .. }
+        | ExternalServiceError::HostPolicyDenied { .. }
+        | ExternalServiceError::ServiceOperationUnsupported { .. }
+        | ExternalServiceError::InvalidServiceOperation { .. }
         | ExternalServiceError::ServiceNodeLost { .. }
         | ExternalServiceError::DockerUnavailable { .. }
         | ExternalServiceError::LocalWorkloadsDisabled { .. }

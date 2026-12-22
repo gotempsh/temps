@@ -8,9 +8,6 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use super::*;
-use crate::externalsvc::postgres_switchover::fence::{
-    is_fence_script, is_standby_lift_script, is_unfence_script,
-};
 
 /// A command that never reached the monitor or the member.
 fn not_started(reason: &str) -> CommandError {
@@ -151,18 +148,14 @@ impl SwitchoverHost for Scripted {
     async fn run_in_member(
         &self,
         nodename: &str,
-        script: &str,
+        operation: &ServiceOperation,
     ) -> Result<ScriptOutput, CommandError> {
-        let (kind, queue) = if is_fence_script(script) {
-            ("fence", &self.fence)
-        } else if is_unfence_script(script) {
-            ("unfence", &self.unfence)
-        } else if is_standby_lift_script(script) {
-            ("lift-standby", &self.standby_lift)
-        } else if script.contains("pg_stat_replication") {
-            ("catch-up", &self.catch_up)
-        } else {
-            panic!("unexpected script: {script}")
+        let (kind, queue) = match operation {
+            ServiceOperation::FencePrimary { .. } => ("fence", &self.fence),
+            ServiceOperation::LiftPrimaryFence { .. } => ("unfence", &self.unfence),
+            ServiceOperation::LiftStandbyFence { .. } => ("lift-standby", &self.standby_lift),
+            ServiceOperation::CheckStandbyCatchUp { .. } => ("catch-up", &self.catch_up),
+            other => panic!("unexpected operation: {other:?}"),
         };
         self.record(format!("{kind}:{nodename}"));
         next(queue)

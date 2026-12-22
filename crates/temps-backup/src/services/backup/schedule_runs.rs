@@ -5,6 +5,43 @@
 //! cancelling runs.
 
 use super::*;
+use crate::engines::dispatch::ResolveEngineError;
+use crate::execution::executor::REFUSED_PARAM;
+
+/// What a scheduled run does with a service: the engine to back it up with
+/// and, when its worker turned down the check that picks one, why the backup
+/// is recorded as failed instead. `Err`: the service is left out of the run.
+fn scheduled_engine(
+    resolved: Result<&'static str, ResolveEngineError>,
+) -> Result<(&'static str, Option<String>), ResolveEngineError> {
+    match resolved {
+        Ok(engine) => Ok((engine, None)),
+        Err(error @ ResolveEngineError::WorkerCheckRefused { engine, .. }) => {
+            Ok((engine, Some(error.to_string())))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The trigger parameters of one service's backup in a scheduled run.
+fn service_params(
+    service_id: i32,
+    schedule: &temps_entities::backup_schedules::Model,
+    run_id: i64,
+    refused: Option<&str>,
+) -> serde_json::Value {
+    let mut params = serde_json::json!({
+        "service_id": service_id,
+        "s3_source_id": schedule.s3_source_id,
+        "backup_type": schedule.backup_type,
+        "schedule_id": schedule.id,
+        "run_id": run_id,
+    });
+    if let Some(reason) = refused {
+        params[REFUSED_PARAM] = serde_json::Value::from(reason);
+    }
+    params
+}
 
 fn schedule_run_aggregate_state(
     total_jobs: i64,
@@ -662,13 +699,27 @@ UPDATE schedule_runs sr
         }
 
         // Resolve engine keys outside the transaction (async Docker probes).
-        let mut resolved_services: Vec<(temps_entities::external_services::Model, &'static str)> =
-            Vec::with_capacity(external_services.len());
+        // A service whose worker turned the check down keeps its place in the
+        // run with the reason, and fails there: skipping it would leave a
+        // schedule that looks healthy and backs nothing up.
+        let mut resolved_services: Vec<(
+            temps_entities::external_services::Model,
+            &'static str,
+            Option<String>,
+        )> = Vec::with_capacity(external_services.len());
 
         for svc in external_services {
-            match self.resolve_engine_key(&svc).await {
-                Ok(engine_key) => {
-                    resolved_services.push((svc, engine_key));
+            match scheduled_engine(self.resolve_engine_key(&svc).await) {
+                Ok((engine_key, refused)) => {
+                    if let Some(reason) = &refused {
+                        warn!(
+                            service_id = svc.id,
+                            service_type = %svc.service_type,
+                            reason = %reason,
+                            "enqueue_scheduled_run: recording a failed backup for a service that cannot be backed up",
+                        );
+                    }
+                    resolved_services.push((svc, engine_key, refused));
                 }
                 Err(e) => {
                     warn!(
@@ -682,7 +733,7 @@ UPDATE schedule_runs sr
         }
         let expected_service_ids = resolved_services
             .iter()
-            .map(|(service, _)| service.id)
+            .map(|(service, _, _)| service.id)
             .collect::<Vec<_>>();
 
         if !schedule.include_control_plane && resolved_services.is_empty() {
@@ -821,16 +872,10 @@ RETURNING id
 
         // ── Step 5: external service backups ──────────────────────────────────
 
-        for (svc, engine_key) in &resolved_services {
+        for (svc, engine_key, refused) in &resolved_services {
             let trigger = BackupTriggerParams {
                 engine: engine_key.to_string(),
-                params: serde_json::json!({
-                    "service_id": svc.id,
-                    "s3_source_id": schedule.s3_source_id,
-                    "backup_type": schedule.backup_type,
-                    "schedule_id": schedule.id,
-                    "run_id": run_id,
-                }),
+                params: service_params(svc.id, schedule, run_id, refused.as_deref()),
                 max_runtime_secs: schedule.max_runtime_secs,
             };
 

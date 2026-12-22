@@ -66,6 +66,7 @@ pub(crate) use manager::{
     members_to_drop, monitor_has_live_writer, monitor_report_from_rows, MONITOR_NODES_QUERY,
 };
 pub use manager::{routes_to, OverlayRestoreNetwork};
+pub use manager::{service_operation_command, MARIADB_PITR_TOOLS_PROBE};
 pub use manager::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,

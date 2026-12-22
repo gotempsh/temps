@@ -22,7 +22,8 @@ use sea_orm::{
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use temps_entities::{external_services, nodes, orphaned_service_containers, service_members};
-use temps_providers_postgres::cluster_membership::{drop_node_command, MonitorDrop};
+use temps_providers_postgres::cluster_membership::MonitorDrop;
+use temps_service_protocol::ServiceOperation;
 use tracing::{debug, error, info, warn};
 
 /// Validated, fully-resolved input for the background member-creation
@@ -2336,13 +2337,7 @@ impl ExternalServiceManager {
                 ),
             })?;
 
-        // The monitor container's pg_autoctl runs out of
-        // `/var/lib/postgresql/monitor` (see `monitor_command` in
-        // `postgres_cluster.rs`), NOT the `/var/lib/postgresql/pgdata`
-        // path the data nodes use.
-        let cmd = drop_node_command(node_name, mode);
-
-        let (exit_code, stdout, stderr) = if let Some(node_id) = monitor.node_id {
+        if let Some(node_id) = monitor.node_id {
             if let Some(lost) = self.lost_node(node_id).await? {
                 return Err(ExternalServiceError::InternalError {
                     reason: format!(
@@ -2352,27 +2347,24 @@ impl ExternalServiceManager {
                     ),
                 });
             }
-            let client = self.get_remote_client(node_id).await?;
-            let result = client
-                .exec_in_service(crate::remote_service_client::RemoteExecParams {
-                    container_name: monitor.container_name.clone(),
-                    command: cmd,
-                    environment: HashMap::new(),
-                    user: Some("postgres".to_string()),
-                    detach: false,
-                })
-                .await
-                .map_err(|e| ExternalServiceError::InternalError {
-                    reason: format!(
-                        "Failed to drop node {} via monitor on node {}: {}",
-                        node_name, node_id, e
-                    ),
-                })?;
-            (result.exit_code, result.stdout, result.stderr)
-        } else {
-            self.exec_in_local_container(&monitor.container_name, &cmd, Some("postgres"))
-                .await?
+        }
+        let operation = ServiceOperation::DropClusterNode {
+            node_name: node_name.to_string(),
+            force: mode == MonitorDrop::Force,
         };
+        let (exit_code, stdout, stderr) = self
+            .run_service_operation(monitor.node_id, &monitor.container_name, &operation)
+            .await
+            .map_err(|error| match monitor.node_id {
+                Some(node_id) if !error.refused_service_operation() => {
+                    ExternalServiceError::InternalError {
+                        reason: format!(
+                            "Failed to drop node {node_name} via monitor on node {node_id}: {error}"
+                        ),
+                    }
+                }
+                _ => error,
+            })?;
 
         if exit_code != 0 {
             // Common benign cases: node already dropped, name not found.

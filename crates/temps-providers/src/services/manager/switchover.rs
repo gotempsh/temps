@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::Arc;
+use temps_service_protocol::ServiceOperation;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -35,8 +36,7 @@ use crate::externalsvc::postgres_switchover::driver::{
     SwitchoverStage, SwitchoverStarted, SwitchoverTimings,
 };
 use crate::externalsvc::postgres_switchover::fence::{
-    fence_script, parse_fence, parse_restore, restore_if_fenced_script, FenceReport, FenceToken,
-    RestoreOutcome,
+    parse_fence, parse_restore, FenceReport, FenceToken, RestoreOutcome,
 };
 use crate::externalsvc::postgres_switchover::{
     format_lsn, perform_promotion_on_monitor, primary_may_resume_writes, stuck_demotions,
@@ -789,7 +789,13 @@ fn script_output(
 /// the command started.
 fn member_command_error(error: ExternalServiceError) -> CommandError {
     match error {
-        ExternalServiceError::NodeBusy { .. } => CommandError::NotStarted {
+        // Turned away before it ran: another operation holds the container,
+        // the worker's host policy refused it, its agent lacks it, or a
+        // parameter was refused.
+        ExternalServiceError::NodeBusy { .. }
+        | ExternalServiceError::HostPolicyDenied { .. }
+        | ExternalServiceError::ServiceOperationUnsupported { .. }
+        | ExternalServiceError::InvalidServiceOperation { .. } => CommandError::NotStarted {
             command: "the member command".to_string(),
             reason: error.to_string(),
         },
@@ -819,7 +825,7 @@ impl SwitchoverHost for ManagerHost<'_> {
     async fn run_in_member(
         &self,
         nodename: &str,
-        script: &str,
+        operation: &ServiceOperation,
     ) -> Result<ScriptOutput, CommandError> {
         let member = self
             .member(nodename)
@@ -827,7 +833,7 @@ impl SwitchoverHost for ManagerHost<'_> {
                 command: "the member command".to_string(),
                 reason: error.to_string(),
             })?;
-        self.manager.run_script_in_member(&member, script).await
+        self.manager.run_switchover_step(&member, operation).await
     }
 
     async fn perform_promotion(
@@ -988,57 +994,19 @@ where
 }
 
 impl ExternalServiceManager {
-    /// Run `script` with `sh -c` as `postgres` in `member`'s container,
-    /// through the node's agent for a member on a worker, saying what a
-    /// failure may have done.
-    pub(super) async fn run_script_in_member(
+    /// Run `operation` in `member`'s container, through the node's agent for
+    /// a member on a worker, saying what a failure may have done.
+    pub(super) async fn run_switchover_step(
         &self,
         member: &service_members::Model,
-        script: &str,
+        operation: &ServiceOperation,
     ) -> Result<ScriptOutput, CommandError> {
-        self.run_script_in_member_as(member, "postgres", script)
-            .await
-    }
-
-    /// [`Self::run_script_in_member`] as `user`.
-    pub(super) async fn run_script_in_member_as(
-        &self,
-        member: &service_members::Model,
-        user: &str,
-        script: &str,
-    ) -> Result<ScriptOutput, CommandError> {
-        let (exit_code, stdout, stderr) = self
-            .exec_script_in_member(member, user, script)
+        let run = || self.run_service_operation(member.node_id, &member.container_name, operation);
+        // Only a worker's agent answers `NodeBusy`.
+        let (exit_code, stdout, stderr) = retry_node_busy(&MEMBER_EXEC_BUSY_BACKOFF, run)
             .await
             .map_err(member_command_error)?;
         script_output(exit_code, stdout, stderr)
-    }
-
-    async fn exec_script_in_member(
-        &self,
-        member: &service_members::Model,
-        user: &str,
-        script: &str,
-    ) -> Result<(i64, String, String), ExternalServiceError> {
-        let cmd = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
-        Ok(if let Some(node_id) = member.node_id {
-            let client = self.get_remote_client(node_id).await?;
-            let params = crate::remote_service_client::RemoteExecParams {
-                container_name: member.container_name.clone(),
-                command: cmd,
-                environment: HashMap::new(),
-                user: Some(user.to_string()),
-                detach: false,
-            };
-            let result = retry_node_busy(&MEMBER_EXEC_BUSY_BACKOFF, || {
-                client.exec_in_service(params.clone())
-            })
-            .await?;
-            (result.exit_code, result.stdout, result.stderr)
-        } else {
-            self.exec_in_local_container(&member.container_name, &cmd, Some(user))
-                .await?
-        })
     }
 
     /// The switchover host of a cluster: its members and how to reach its
@@ -1427,17 +1395,17 @@ impl ExternalServiceManager {
     }
 }
 
-/// Run `script` in `member` for the write guard and read its result.
+/// Run `operation` in `member` for the write guard and read its result.
 async fn guard_script<T>(
     manager: &ExternalServiceManager,
     member: &service_members::Model,
     nodename: &str,
     what: &str,
-    script: &str,
+    operation: &ServiceOperation,
     parse: impl FnOnce(&str) -> Result<T, String>,
 ) -> Result<T, MemberScriptError> {
     let output = manager
-        .run_script_in_member(member, script)
+        .run_switchover_step(member, operation)
         .await
         .map_err(|source| MemberScriptError::Command {
             what: what.to_string(),
@@ -1489,7 +1457,9 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
             &member,
             &node.nodename,
             WHAT,
-            &fence_script(self.switchovers.issue_token()),
+            &ServiceOperation::FencePrimary {
+                token: self.switchovers.issue_token().into(),
+            },
             parse_fence,
         )
         .await?;
@@ -1554,7 +1524,9 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
                 &member,
                 &node.nodename,
                 WHAT,
-                &restore_if_fenced_script(self.switchovers.issue_token()),
+                &ServiceOperation::RestoreFencedPrimary {
+                    token: self.switchovers.issue_token().into(),
+                },
                 parse_restore,
             )
             .await
@@ -1570,18 +1542,14 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
         service_id: i32,
         node: &MonitorNode,
     ) -> Result<u64, MemberScriptError> {
-        use crate::externalsvc::postgres_cluster_walg_backup::CLUSTER_PGDATA;
-        use crate::externalsvc::postgres_walg_backup::{
-            ownership_repair_command, parse_ownership_repair,
-        };
+        use crate::externalsvc::postgres_walg_backup::parse_ownership_repair;
         const WHAT: &str = "the data directory's ownership repair";
         let member = self
             .member_by_monitor_name(service_id, &node.nodename)
             .await
             .map_err(|error| not_run(WHAT, &node.nodename, error))?;
-        // As root: only root can give back what root owns.
         let output = self
-            .run_script_in_member_as(&member, "root", &ownership_repair_command(CLUSTER_PGDATA))
+            .run_switchover_step(&member, &ServiceOperation::RepairDataOwnership {})
             .await
             .map_err(|source| MemberScriptError::Command {
                 what: WHAT.to_string(),
@@ -2420,6 +2388,36 @@ mod tests {
             .map(|f| f.member)
             .collect();
         assert_eq!(names, ["pg-2"]);
+    }
+
+    /// The driver undoes a step it may have run and moves on from one it did
+    /// not: a refusal is the second, any other failure may be the first.
+    #[test]
+    fn a_refused_member_operation_counts_as_not_started() {
+        for refused in [
+            ExternalServiceError::HostPolicyDenied {
+                source: temps_host_policy::HostPolicyDenied {
+                    capability: temps_host_policy::HostCapability::ContainerExec,
+                    node: "worker-1".into(),
+                },
+            },
+            ExternalServiceError::ServiceOperationUnsupported {
+                node: "worker-1".into(),
+                operation: "fence_primary",
+            },
+        ] {
+            let error = member_command_error(refused);
+            assert!(
+                matches!(&error, CommandError::NotStarted { reason, .. } if reason.contains("worker-1")),
+                "{error:?}"
+            );
+        }
+        assert!(matches!(
+            member_command_error(ExternalServiceError::InternalError {
+                reason: "connection reset".into()
+            }),
+            CommandError::OutcomeUnknown { .. }
+        ));
     }
 
     #[test]

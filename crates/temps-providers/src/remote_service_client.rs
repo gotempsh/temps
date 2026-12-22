@@ -9,7 +9,6 @@
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 use tracing::{error, info};
@@ -18,6 +17,7 @@ pub use temps_providers_core::remote_params::{RemotePortMapping, RemoteServiceCr
 
 use crate::services::ExternalServiceError;
 use crate::workload::ServiceWorkloadError;
+pub use temps_service_protocol::operation::BackupTools;
 pub use temps_service_protocol::{
     ContainerDnsConfig, ContainerResolver, MariadbBinlogArchiveRequest, MariadbBinlogArchiveResult,
     MariadbBinlogCoordinate, MariadbDumpBackupRequest, MariadbDumpBackupResult,
@@ -37,6 +37,8 @@ pub use temps_service_protocol::{
     WorkerRestoreResult, WorkerS3Destination,
 };
 
+use temps_service_protocol::{ServiceOperation, ServiceOperationRequest, SERVICE_OPERATION_PATH};
+
 /// Whether a node's agent has a route this release added. An agent that
 /// predates it is not failing: the caller says which agent to update rather
 /// than reporting an error.
@@ -52,6 +54,9 @@ struct AgentResponse<T> {
     success: bool,
     data: Option<T>,
     error: Option<String>,
+    /// Set when the worker's own host policy refused (ADR-135).
+    #[serde(default)]
+    host_policy_denied: Option<temps_host_policy::HostPolicyDenialBody>,
 }
 
 /// The agent path that starts or stops (`verb`) service container
@@ -155,21 +160,7 @@ pub struct RemoteServiceStatus {
     pub observed: Option<temps_service_protocol::ObservationStamp>,
 }
 
-/// Request body for `exec_in_service`. Mirrors `temps_node_agent::ServiceExecRequest`
-/// but kept local to avoid a cross-crate dep.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct RemoteExecParams {
-    pub container_name: String,
-    pub command: Vec<String>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub environment: HashMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user: Option<String>,
-    #[serde(default)]
-    pub detach: bool,
-}
-
-/// Response from a remote container exec.
+/// What an operation's command printed and exited with.
 #[derive(Debug, Deserialize)]
 pub struct RemoteExecResult {
     pub exit_code: i64,
@@ -456,25 +447,51 @@ impl RemoteServiceClient {
             .await
     }
 
-    /// Run a command inside a service container on the remote node.
-    /// Used for cluster admin operations (e.g. `pg_autoctl perform
-    /// promotion`) that have to run from the container's perspective.
-    /// Bounded admin commands only — never user input — see the
-    /// CLAUDE.md note on docker exec safety.
-    pub async fn exec_in_service(
+    /// Have the node's agent run `operation` in a service container. The
+    /// agent builds the command itself (ADR-135 §5); there is no way to send
+    /// it one, so an agent without the operation is a typed refusal and never
+    /// a reason to fall back to the free-form exec route it still has.
+    pub async fn run_service_operation(
         &self,
-        params: RemoteExecParams,
+        container_name: &str,
+        operation: &ServiceOperation,
     ) -> Result<RemoteExecResult, ExternalServiceError> {
-        // Never the command itself: its arguments can hold a credential.
+        // Only the name: the parameters can hold a credential.
         info!(
-            container = %params.container_name,
+            container = %container_name,
             node = %self.node_name,
-            command_argc = params.command.len(),
-            "Executing command in service container on remote node"
+            operation = operation.name(),
+            "Running a managed-service operation on its remote node"
         );
-        // Always sealed: the command can hold a credential as well.
-        self.agent_post_sealed("/agent/services/exec", &params)
-            .await
+        let request = ServiceOperationRequest {
+            container_name: container_name.to_string(),
+            operation: operation.clone(),
+        };
+        let (response, url) = self.send_sealed(SERVICE_OPERATION_PATH, &request).await?;
+        let status = response.status();
+        let unsupported = || ExternalServiceError::ServiceOperationUnsupported {
+            node: self.node_name.clone(),
+            operation: operation.name(),
+        };
+        // `405`: an agent without the route matches the path against
+        // `/agent/services/{name}`. `415`: one that predates sealed requests.
+        // `501`: one whose set of operations lacks this one.
+        if matches!(
+            status,
+            reqwest::StatusCode::METHOD_NOT_ALLOWED
+                | reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE
+                | reqwest::StatusCode::NOT_IMPLEMENTED
+        ) {
+            return Err(unsupported());
+        }
+        let decoded = self.decode_agent_response(response, &url).await;
+        // An agent with the route answers `404` for a missing container in its
+        // own envelope; any other `404` is a missing route.
+        if status == reqwest::StatusCode::NOT_FOUND && decoded.is_err() {
+            return Err(unsupported());
+        }
+        let (status, body) = decoded?;
+        self.agent_data(status, body, SERVICE_OPERATION_PATH, &url)
     }
 
     /// Initialize the provider and provision its per-project resource on the
@@ -1257,14 +1274,12 @@ impl RemoteServiceClient {
         }
     }
 
-    /// POST `body` encrypted to the node. Every route this client calls with a
-    /// body can carry a credential somewhere in it, so none of them decide by
-    /// looking at one field.
-    async fn agent_post_sealed<B: serde::Serialize, T: for<'de> Deserialize<'de>>(
+    /// Send `body` encrypted to the node and return the answer with its URL.
+    async fn send_sealed<B: serde::Serialize>(
         &self,
         path: &str,
         body: &B,
-    ) -> Result<T, ExternalServiceError> {
+    ) -> Result<(reqwest::Response, String), ExternalServiceError> {
         let url = format!("{}{}", self.agent_url, path);
         let request = self.client.post(&url).bearer_auth(&self.token);
         let request = self
@@ -1281,12 +1296,39 @@ impl RemoteServiceClient {
                     self.node_name, url, e
                 ),
             })?;
+        Ok((response, url))
+    }
+
+    /// POST `body` encrypted to the node. Every route this client calls with a
+    /// body can carry a credential somewhere in it, so none of them decide by
+    /// looking at one field.
+    async fn agent_post_sealed<B: serde::Serialize, T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ExternalServiceError> {
+        let (response, url) = self.send_sealed(path, body).await?;
         if response.status() == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
             return Err(self.older_agent_error());
         }
-
         let (status, body) = self.decode_agent_response(response, &url).await?;
+        self.agent_data(status, body, path, &url)
+    }
 
+    /// The data of the agent's answer, or its refusal, typed.
+    fn agent_data<T>(
+        &self,
+        status: reqwest::StatusCode,
+        body: AgentResponse<T>,
+        path: &str,
+        url: &str,
+    ) -> Result<T, ExternalServiceError> {
+        if let Some(source) = body
+            .host_policy_denied
+            .and_then(temps_host_policy::HostPolicyDenialBody::into_denied)
+        {
+            return Err(ExternalServiceError::HostPolicyDenied { source });
+        }
         if !body.success {
             let err_msg = body.error.unwrap_or_default();
             error!(
@@ -1516,6 +1558,7 @@ mod tests {
         routing::post,
         Router,
     };
+    use std::collections::HashMap;
     use temps_core::sealed_request::{open_request, NodeSealing, SEALED_REQUEST_CONTENT_TYPE};
 
     /// The fake worker's key. Handlers are plain `async fn`s, so it is shared.
@@ -1757,7 +1800,7 @@ mod tests {
     /// While exactly one dispatcher is registered, `tracing-core` computes the
     /// interest of a callsite that registers for the first time from the
     /// *registering thread's* default subscriber, and caches it for every
-    /// thread. Other tests here call `exec_in_service` on threads with no
+    /// thread. Other tests here call `run_service_operation` on threads with no
     /// subscriber: when one of them registers its `info!` while the capture
     /// below is the lone dispatcher, the cached answer is "never" and the
     /// capture records nothing. With a second dispatcher registered,
@@ -1770,8 +1813,107 @@ mod tests {
             .get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
     }
 
+    fn identity_operation() -> ServiceOperation {
+        ServiceOperation::ReadPostgresIdentity {
+            admin_user: "app".to_string(),
+            admin_password: "db-password".to_string(),
+            port: 5432,
+        }
+    }
+
+    /// A control plane newer than the worker's agent: the agent has no route
+    /// (an empty `405` or `404`), predates sealed requests (`415`) or lacks
+    /// the operation (`501`). Each is the typed refusal, and exactly one
+    /// request is sent: nothing falls back to the free-form exec route.
+    #[tokio::test]
+    async fn an_older_agent_refuses_an_operation_and_no_command_is_sent_instead() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for status in [404u16, 405, 415, 501] {
+            let requests = std::sync::Arc::new(AtomicUsize::new(0));
+            let (counted, exec_calls) = (requests.clone(), requests.clone());
+            let app = Router::new()
+                .route(
+                    "/agent/services/exec",
+                    post(move || {
+                        exec_calls.fetch_add(100, Ordering::SeqCst);
+                        async { reqwest::StatusCode::OK }
+                    }),
+                )
+                .fallback(move || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    async move { reqwest::StatusCode::from_u16(status).unwrap() }
+                });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let error = client_at(format!("http://{address}"), test_sealing())
+                .run_service_operation("postgres-1", &identity_operation())
+                .await
+                .expect_err("the agent is older");
+            server.abort();
+            assert!(
+                matches!(
+                    &error,
+                    ExternalServiceError::ServiceOperationUnsupported { node, operation }
+                        if node == "worker-1" && *operation == "read_postgres_identity"
+                ),
+                "{status}: {error:?}"
+            );
+            assert!(error.to_string().contains("Update the node's agent"));
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{status}");
+        }
+    }
+
+    /// The worker's own policy refused: the caller gets the typed denial,
+    /// naming the worker, not an internal error.
+    #[tokio::test]
+    async fn a_workers_host_policy_refusal_stays_typed() {
+        let (url, _) = recording_agent(
+            axum::http::StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "success": false,
+                "data": null,
+                "error": "refused",
+                "host_policy_denied": {"capability": "container_exec", "node": "worker-1"}
+            }),
+        )
+        .await;
+        let error = client_at(url, test_sealing())
+            .run_service_operation("postgres-1", &identity_operation())
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(
+                &error,
+                ExternalServiceError::HostPolicyDenied { source }
+                    if source.node == "worker-1"
+                        && source.capability == temps_host_policy::HostCapability::ContainerExec
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// A missing container is not a missing route.
+    #[tokio::test]
+    async fn a_missing_container_is_not_an_older_agent() {
+        let (url, _) = recording_agent(
+            axum::http::StatusCode::NOT_FOUND,
+            serde_json::json!({"success": false, "data": null, "error": "no such container"}),
+        )
+        .await;
+        let error = client_at(url, test_sealing())
+            .run_service_operation("postgres-1", &identity_operation())
+            .await
+            .expect_err("missing");
+        assert!(
+            matches!(&error, ExternalServiceError::InternalError { reason }
+                if reason.contains("no such container")),
+            "{error:?}"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
-    async fn a_credential_in_a_service_exec_command_is_not_logged() {
+    async fn a_credential_in_a_service_operation_is_not_logged() {
         let (url, _seen) = recording_agent(
             axum::http::StatusCode::OK,
             serde_json::json!({"success": false, "data": null, "error": "stop here"}),
@@ -1790,23 +1932,20 @@ mod tests {
         tracing::callsite::rebuild_interest_cache();
 
         let _ = client
-            .exec_in_service(RemoteExecParams {
-                container_name: "redis-1".to_string(),
-                command: vec!["redis-cli".into(), "-a".into(), "db-password".into()],
-                environment: HashMap::new(),
-                user: None,
-                detach: false,
-            })
+            .run_service_operation("postgres-1", &identity_operation())
             .await;
 
         let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        assert!(captured.contains("redis-1"), "logs: {captured}");
-        assert!(captured.contains("command_argc"), "logs: {captured}");
+        assert!(captured.contains("postgres-1"), "logs: {captured}");
+        assert!(
+            captured.contains("read_postgres_identity"),
+            "logs: {captured}"
+        );
         assert!(!captured.contains("db-password"), "logs: {captured}");
     }
 
     #[tokio::test]
-    async fn a_credential_in_a_service_exec_command_crosses_the_wire_encrypted() {
+    async fn a_credential_in_a_service_operation_crosses_the_wire_encrypted() {
         let (url, seen) = recording_agent(
             axum::http::StatusCode::OK,
             serde_json::json!({"success": false, "data": null, "error": "stop here"}),
@@ -1814,19 +1953,13 @@ mod tests {
         .await;
 
         let _ = client_at(url, test_sealing())
-            .exec_in_service(RemoteExecParams {
-                container_name: "redis-1".to_string(),
-                command: vec!["redis-cli".into(), "-a".into(), "db-password".into()],
-                environment: HashMap::new(),
-                user: None,
-                detach: false,
-            })
+            .run_service_operation("postgres-1", &identity_operation())
             .await;
 
         let (content_type, body) = seen.lock().unwrap().take().unwrap();
         assert_eq!(content_type, SEALED_REQUEST_CONTENT_TYPE);
         assert!(!String::from_utf8_lossy(&body).contains("db-password"));
-        assert!(open_request(&test_keys().0, "/agent/services/exec", &body).is_ok());
+        assert!(open_request(&test_keys().0, SERVICE_OPERATION_PATH, &body).is_ok());
     }
 
     #[tokio::test]
@@ -3168,20 +3301,13 @@ mod tests {
                 })),
             )
         }
-        let exec = |container: &str| RemoteExecParams {
-            container_name: container.to_string(),
-            command: vec!["pg_autoctl".to_string(), "perform".to_string()],
-            environment: HashMap::new(),
-            user: Some("postgres".to_string()),
-            detach: false,
-        };
         for (handler, busy) in [(post(owned), true), (post(failed), false)] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
                 axum::serve(
                     listener,
-                    Router::new().route("/agent/services/exec", handler),
+                    Router::new().route(SERVICE_OPERATION_PATH, handler),
                 )
                 .await
                 .unwrap();
@@ -3194,7 +3320,7 @@ mod tests {
             .unwrap()
             .with_sealing(test_sealing());
             let error = client
-                .exec_in_service(exec("postgres-orders-1"))
+                .run_service_operation("postgres-orders-1", &identity_operation())
                 .await
                 .expect_err("the agent refused the exec");
             server.abort();
@@ -3208,7 +3334,7 @@ mod tests {
                     },
                 ) => {
                     assert_eq!(node, "worker-1");
-                    assert_eq!(route, "/agent/services/exec");
+                    assert_eq!(route, SERVICE_OPERATION_PATH);
                     assert!(detail.contains("already owns that container"), "{detail}");
                 }
                 (false, ExternalServiceError::InternalError { reason }) => {

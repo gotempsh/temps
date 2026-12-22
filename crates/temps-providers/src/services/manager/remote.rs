@@ -628,33 +628,6 @@ impl ExternalServiceManager {
         Ok(status.running)
     }
 
-    /// Run `command` inside `container_name` on worker `node_id` through its
-    /// agent and return the exit code.
-    pub async fn exec_in_worker_service(
-        &self,
-        node_id: i32,
-        container_name: &str,
-        command: Vec<String>,
-    ) -> Result<i64, ExternalServiceError> {
-        let client = self.get_remote_client(node_id).await?;
-        let result = client
-            .exec_in_service(crate::remote_service_client::RemoteExecParams {
-                container_name: container_name.to_string(),
-                command,
-                environment: HashMap::new(),
-                user: None,
-                detach: false,
-            })
-            .await
-            .map_err(|e| ExternalServiceError::InternalError {
-                reason: format!(
-                    "Remote exec failed in '{}' on node {}: {}",
-                    container_name, node_id, e
-                ),
-            })?;
-        Ok(result.exit_code)
-    }
-
     /// The worker node service `service_id` runs on, refusing one on the
     /// control plane: its data operations take the local engines.
     async fn worker_service_target(

@@ -113,6 +113,20 @@ fn not_available(operation: &str) -> NodeServiceError {
 
 #[async_trait]
 impl NodeServiceRuntime for StubRuntime {
+    fn service_operation_command(
+        &self,
+        _operation: &temps_service_protocol::ServiceOperation,
+    ) -> Result<
+        temps_service_protocol::ServiceOperationCommand,
+        temps_service_protocol::ServiceOperationRefusal,
+    > {
+        Ok(temps_service_protocol::ServiceOperationCommand {
+            command: vec!["true".to_string()],
+            environment: Vec::new(),
+            user: None,
+        })
+    }
+
     fn admit_workload(
         &self,
         plan: serde_json::Value,

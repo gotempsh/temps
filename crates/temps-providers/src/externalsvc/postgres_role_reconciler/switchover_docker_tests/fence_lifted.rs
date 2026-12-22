@@ -42,7 +42,7 @@ use crate::externalsvc::postgres_switchover::driver::{
     SwitchoverError, SwitchoverHost, SwitchoverTimings,
 };
 use crate::externalsvc::postgres_switchover::fence::{
-    fence_script, parse_fence, parse_unfence, unfence_script, FenceReport, FenceToken,
+    fence_script, parse_fence, parse_unfence, FenceReport, FenceToken,
 };
 use crate::externalsvc::postgres_switchover::fence::{
     parse_restore, restore_if_fenced_script, RestoreOutcome,
@@ -51,6 +51,7 @@ use crate::externalsvc::postgres_switchover::{primary_may_resume_writes, stuck_d
 use crate::services::{
     ClusterProtectionState, LocalClusterHealth, PrimaryAppAccess, NOT_ACCEPTING_WRITES,
 };
+use temps_service_protocol::ServiceOperation;
 
 /// Writes taking longer than this to come back after a switch-back fail
 /// the test (F-ha-22's target).
@@ -74,15 +75,15 @@ async fn has_fence_block(docker: &Docker, member: &str) -> bool {
     out.stdout.trim().lines().last().unwrap_or("0") != "0"
 }
 
-/// `script` in `member` through `host`, its output parsed with `parse`.
+/// `operation` in `member` through `host`, its output parsed with `parse`.
 async fn run<T>(
     host: &RacingHost,
     member: &str,
-    script: &str,
+    operation: &ServiceOperation,
     parse: impl FnOnce(&str) -> Result<T, String>,
 ) -> T {
     let out = host
-        .run_in_member(member, script)
+        .run_in_member(member, operation)
         .await
         .unwrap_or_else(|e| panic!("run a script in {member}: {e}"));
     assert_eq!(out.exit_code, 0, "{member}: {}{}", out.stdout, out.stderr);
@@ -272,7 +273,9 @@ async fn a_switchover_leaves_no_fence_behind_and_a_switch_back_stops_writes_for_
         let report = run(
             &host,
             &n1,
-            &fence_script(FenceToken::default()),
+            &ServiceOperation::FencePrimary {
+                token: FenceToken::default().into(),
+            },
             parse_fence,
         )
         .await;
@@ -356,7 +359,9 @@ async fn a_switchover_leaves_no_fence_behind_and_a_switch_back_stops_writes_for_
         let report = run(
             &host,
             &n1,
-            &fence_script(FenceToken::default()),
+            &ServiceOperation::FencePrimary {
+                token: FenceToken::default().into(),
+            },
             parse_fence,
         )
         .await;
@@ -378,7 +383,9 @@ async fn a_switchover_leaves_no_fence_behind_and_a_switch_back_stops_writes_for_
         run(
             &host,
             &n1,
-            &unfence_script(FenceToken::default()),
+            &ServiceOperation::LiftPrimaryFence {
+                token: FenceToken::default().into(),
+            },
             parse_unfence,
         )
         .await;
@@ -623,7 +630,9 @@ async fn a_fenced_standby_promoted_while_the_old_primarys_keeper_is_frozen_takes
         let report = run(
             &host,
             &n2,
-            &fence_script(FenceToken::default()),
+            &ServiceOperation::FencePrimary {
+                token: FenceToken::default().into(),
+            },
             parse_fence,
         )
         .await;

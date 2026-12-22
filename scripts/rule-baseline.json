@@ -259,7 +259,7 @@
     },
     "temps-node-agent": {
       "lazy_error_variants": 25,
-      "functions_over_300_lines": 4,
+      "functions_over_300_lines": 3,
       "reqwest_client_own_tls": 5
     },
     "temps-node-dns": {

@@ -27,6 +27,11 @@ pub mod overlay_address;
 pub use overlay_address::OverlayAddressHint;
 pub mod observation;
 pub use observation::{ObservationOrder, ObservationStamp};
+pub mod operation;
+pub use operation::{
+    ServiceOperation, ServiceOperationCommand, ServiceOperationRefusal, ServiceOperationRequest,
+    SERVICE_OPERATION_PATH,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ServiceConfig {
@@ -503,7 +508,7 @@ pub struct RemoteWalHealthResponse {
 /// The S3 bucket a worker writes a backup to or reads one from, with
 /// decrypted credentials. Only ever sent inside a body sealed to the node;
 /// `Debug` prints neither the secret key nor the session token.
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerS3Destination {
     pub bucket: String,
@@ -1429,6 +1434,13 @@ pub trait AdmittedWorkload: Send + Sync {
 /// The engine operations a worker runs on the services it hosts.
 #[async_trait]
 pub trait NodeServiceRuntime: Send + Sync {
+    /// The command for `operation`, built on this node from parameters it
+    /// validated. Nothing runs here: the caller executes the result.
+    fn service_operation_command(
+        &self,
+        operation: &ServiceOperation,
+    ) -> Result<ServiceOperationCommand, ServiceOperationRefusal>;
+
     /// Parse `plan` and admit it. A request is never trusted to have been
     /// admitted by its sender, so every implementation must run admission.
     fn admit_workload(

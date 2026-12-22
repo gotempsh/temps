@@ -18,6 +18,7 @@ temps-config = { path = "../temps-config" }
 temps-core = { path = "../temps-core" }
 temps-service-protocol = { path = "../temps-service-protocol" }
 temps-entities = { path = "../temps-entities" }
+temps-host-policy = { path = "../temps-host-policy" }
 temps-deployment-logs = { path = "../temps-deployment-logs" }
 temps-providers-core = { path = "../temps-providers-core" }
 temps-providers-postgres = { path = "../temps-providers-postgres" }

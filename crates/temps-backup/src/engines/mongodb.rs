@@ -218,7 +218,8 @@ async fn backup_on_worker(
         node_id,
         &service_container_name(service),
     )
-    .await;
+    .await
+    .map_err(|error| super::dispatch::tool_check_refused(service, &error))?;
     let (mode, prefix) = worker_backup_plan(
         has_walg,
         bucket_path,

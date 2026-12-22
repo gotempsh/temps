@@ -24,7 +24,7 @@ use temps_core::{
     },
     problemdetails::Problem,
 };
-use temps_providers_core::service_errors::worker_node_required;
+use temps_providers_core::service_errors::{service_operation_refused, worker_node_required};
 use tracing::{error, info, warn};
 use utoipa::OpenApi;
 
@@ -69,6 +69,7 @@ pub(crate) fn external_service_problem(
 ) -> Problem {
     engine_problem(error)
         .or_else(|| worker_node_required(error))
+        .or_else(|| service_operation_refused(error))
         .or_else(|| missing_resource_problem(error))
         .or_else(|| data_safety_problem(error))
         .or_else(|| service_name_problem(error))
@@ -213,6 +214,9 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
         | E::NodeBusy { .. }
+        | E::HostPolicyDenied { .. }
+        | E::ServiceOperationUnsupported { .. }
+        | E::InvalidServiceOperation { .. }
         | E::ServiceNodeLost { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
@@ -290,6 +294,9 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
         | E::NodeBusy { .. }
+        | E::HostPolicyDenied { .. }
+        | E::ServiceOperationUnsupported { .. }
+        | E::InvalidServiceOperation { .. }
         | E::ServiceNodeLost { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
@@ -412,6 +419,10 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::DuplicateServiceType { .. }
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
+        // Classified by `service_operation_refused`.
+        | E::HostPolicyDenied { .. }
+        | E::ServiceOperationUnsupported { .. }
+        | E::InvalidServiceOperation { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
         | E::InvalidHealthcheck { .. }
@@ -5308,7 +5319,7 @@ mod tests {
     fn a_busy_member_node_is_a_retryable_conflict_not_a_500() {
         let error = crate::services::ExternalServiceError::NodeBusy {
             node: "worker-1".to_string(),
-            route: "/agent/services/exec".to_string(),
+            route: "/agent/services/operation".to_string(),
             detail: "Cannot execute command in 'postgres-orders-1': another operation already owns that container".to_string(),
         };
         let problem = cluster_operation_problem(&error, "promote cluster member");
@@ -5317,6 +5328,56 @@ mod tests {
         let detail = problem.body["detail"].as_str().unwrap_or_default();
         assert!(detail.contains("worker-1"), "{detail}");
         assert!(detail.contains("already owns that container"), "{detail}");
+    }
+
+    /// The three ways a managed-service operation is refused before anything
+    /// runs keep their own status on every endpoint that needs one.
+    #[test]
+    fn a_refused_service_operation_is_never_a_500() {
+        use crate::services::ExternalServiceError as E;
+        for (error, status, field, value) in [
+            (
+                E::HostPolicyDenied {
+                    source: temps_host_policy::HostPolicyDenied {
+                        capability: temps_host_policy::HostCapability::ContainerExec,
+                        node: "worker-1".to_string(),
+                    },
+                },
+                StatusCode::FORBIDDEN,
+                "capability",
+                "container_exec",
+            ),
+            (
+                E::ServiceOperationUnsupported {
+                    node: "worker-1".to_string(),
+                    operation: "drop_cluster_node",
+                },
+                StatusCode::CONFLICT,
+                "error_code",
+                "NODE_AGENT_UPDATE_REQUIRED",
+            ),
+            (
+                E::InvalidServiceOperation {
+                    container: "postgres-orders-1".to_string(),
+                    source: temps_service_protocol::ServiceOperationRefusal::InvalidParameter {
+                        operation: "drop_cluster_node",
+                        parameter: "node_name",
+                        rule: "must be a node name".to_string(),
+                    },
+                },
+                StatusCode::BAD_REQUEST,
+                "container",
+                "postgres-orders-1",
+            ),
+        ] {
+            for problem in [
+                cluster_operation_problem(&error, "promote cluster member"),
+                external_service_problem(&error, "fallback".to_string()),
+            ] {
+                assert_eq!(problem.status_code, status, "{error}");
+                assert_eq!(problem.body[field], value, "{error}");
+            }
+        }
     }
 
     #[test]

@@ -10,6 +10,9 @@ use sea_orm::{ActiveModelTrait, Set};
 use temps_entities::{external_service_backups, external_services};
 use tracing::{info, warn};
 
+use crate::remote_service_client::WorkerS3Destination;
+use temps_service_protocol::ServiceOperation;
+
 /// The repository a cluster seed fetches from and how it picks the backup: the
 /// exact snapshot a discovered stop-sentinel key names, else the user data, else
 /// the latest.
@@ -31,7 +34,7 @@ pub(super) fn cluster_fetch_target<'a>(
 /// and `wal-push`. Same shape used by the standalone postgres path —
 /// kept here so the cluster path produces an identical file (any
 /// post-failover archiver that sources it works the same way).
-fn build_walg_env(
+pub(super) fn build_walg_env(
     creds: &crate::S3Credentials,
     walg_s3_prefix: &str,
     resolved_endpoint: Option<&str>,
@@ -247,11 +250,24 @@ impl ExternalServiceManager {
             s3_credentials.endpoint.clone()
         };
 
-        let walg_env = build_walg_env(s3_credentials, &walg_prefix, resolved_endpoint.as_deref())
-            .map_err(|reason| ExternalServiceError::ParameterValidationFailed {
-            service_id: service.id,
-            reason: format!("Invalid WAL-G S3 configuration: {reason}"),
-        })?;
+        build_walg_env(s3_credentials, &walg_prefix, resolved_endpoint.as_deref()).map_err(
+            |reason| ExternalServiceError::ParameterValidationFailed {
+                service_id: service.id,
+                reason: format!("Invalid WAL-G S3 configuration: {reason}"),
+            },
+        )?;
+        let walg_settings = ServiceOperation::WriteWalgSettings {
+            destination: WorkerS3Destination {
+                bucket: s3_credentials.bucket_name.clone(),
+                region: s3_credentials.region.clone(),
+                force_path_style: s3_credentials.uses_path_style(),
+                endpoint: resolved_endpoint,
+                access_key_id: s3_credentials.access_key_id.clone(),
+                secret_access_key: s3_credentials.secret_key.clone(),
+                session_token: s3_credentials.session_token.clone(),
+            },
+            walg_prefix: walg_prefix.clone(),
+        };
 
         // Write walg.env to every running data member. Cheap (kilobytes
         // per file) and means failover doesn't lose archiving — the
@@ -262,7 +278,7 @@ impl ExternalServiceManager {
             .iter()
             .filter(|m| !is_role_monitor(&m.role) && m.status == "running")
         {
-            if let Err(e) = self.write_walg_env_file(m, &walg_env).await {
+            if let Err(e) = self.write_walg_env_file(m, &walg_settings).await {
                 // Don't fail the backup over an env file on a non-primary;
                 // the primary's the one that matters now. Failover would
                 // lose archiving on this node, but the next backup will
@@ -278,17 +294,6 @@ impl ExternalServiceManager {
         }
 
         // Run the basebackup against the primary.
-        let cmd = vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            // Source the env file so wal-g picks up the credentials.
-            // Same script the standalone enable_wal_archiving uses for
-            // archive_command — keeps backup and archive pointing at
-            // the same prefix.
-            ". /var/lib/postgresql/walg.env && wal-g backup-push /var/lib/postgresql/pgdata"
-                .to_string(),
-        ];
-
         info!(
             service_id = service.id,
             primary_container = %primary.container_name,
@@ -297,8 +302,29 @@ impl ExternalServiceManager {
             "Running wal-g backup-push on primary"
         );
 
-        let (exit_code, stdout, stderr) =
-            self.exec_in_member(primary, cmd, Some("postgres")).await?;
+        let (exit_code, stdout, stderr) = match self
+            .run_operation_in_member(primary, &ServiceOperation::PushClusterBaseBackup {})
+            .await
+        {
+            Ok(output) => output,
+            Err(error) => {
+                // A refusal (the node's host policy, an older agent) or an
+                // unreachable agent: the backup did not happen, and its row
+                // must say why instead of staying `running`.
+                let mut update: external_service_backups::ActiveModel = backup_record.into();
+                update.state = Set("failed".to_string());
+                update.error_message = Set(Some(error.to_string()));
+                update.finished_at = Set(Some(Utc::now()));
+                if let Err(update_error) = update.update(self.db.as_ref()).await {
+                    warn!(
+                        service_id = service.id,
+                        error = %update_error,
+                        "Failed to mark the cluster backup as failed"
+                    );
+                }
+                return Err(error);
+            }
+        };
 
         if exit_code != 0 {
             let detail = if !stderr.is_empty() { stderr } else { stdout };
@@ -386,25 +412,9 @@ impl ExternalServiceManager {
     async fn write_walg_env_file(
         &self,
         member: &ServiceMemberInfo,
-        env_lines: &[String],
+        settings: &ServiceOperation,
     ) -> Result<(), ExternalServiceError> {
-        // chmod 0600 — credentials. Owned by postgres because that's the
-        // user the archiver + backup commands run as.
-        let env_body = env_lines.join("\n");
-        let cmd = vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            format!(
-                "umask 077 && cat > /var/lib/postgresql/walg.env <<'WALG_ENV_EOF'\n{}\nWALG_ENV_EOF\n\
-                 chown postgres:postgres /var/lib/postgresql/walg.env && \
-                 chmod 0600 /var/lib/postgresql/walg.env",
-                env_body
-            ),
-        ];
-
-        // Run as root because the file may not exist yet and chown
-        // requires it. The file ends up owned by postgres regardless.
-        let (exit_code, _stdout, stderr) = self.exec_in_member(member, cmd, None).await?;
+        let (exit_code, _stdout, stderr) = self.run_operation_in_member(member, settings).await?;
         if exit_code != 0 {
             return Err(ExternalServiceError::InternalError {
                 reason: format!(
@@ -446,47 +456,15 @@ impl ExternalServiceManager {
             .unwrap_or("postgres")
             .to_string();
 
-        // Source the env file before running wal-g — same shape as the
-        // standalone path. Single-quote the archive_command string so
-        // the SQL parser sees the literal; the shell still expands $p
-        // because postgres treats %p as its own placeholder.
-        let archive_command = ". /var/lib/postgresql/walg.env && wal-g wal-push %p";
-        let alter_sql = format!(
-            "ALTER SYSTEM SET archive_command = '{}'",
-            archive_command.replace('\'', "''")
-        );
-        // Need archive_mode too — defaults to off. archive_mode is a
-        // POSTMASTER setting (requires restart). pg_auto_failover
-        // tolerates a server restart cleanly, so we set it and rely on
-        // the next pg_autoctl-driven restart to pick it up. Until
-        // restart, archive_command runs but archiver isn't enabled —
-        // which means WAL accumulates locally without being shipped.
-        // Acceptable for the first basebackup; operators can manually
-        // restart the primary to start streaming, or wait for the next
-        // pg_auto_failover-initiated restart.
-        let psql_cmd = vec![
-            "psql".to_string(),
-            "-U".to_string(),
-            username,
-            "-d".to_string(),
-            database,
-            "-c".to_string(),
-            alter_sql,
-            "-c".to_string(),
-            "ALTER SYSTEM SET archive_mode = 'on'".to_string(),
-            "-c".to_string(),
-            "ALTER SYSTEM SET wal_level = 'replica'".to_string(),
-            "-c".to_string(),
-            "SELECT pg_reload_conf()".to_string(),
-        ];
-
-        // psql needs PGPASSWORD; pass it through env, NOT the command
-        // line, so it doesn't show up in `ps`.
-        let mut envs = std::collections::HashMap::new();
-        envs.insert("PGPASSWORD".to_string(), password);
-
         let (exit_code, _stdout, stderr) = self
-            .exec_in_member_with_env(primary, psql_cmd, Some("postgres"), envs)
+            .run_operation_in_member(
+                primary,
+                &ServiceOperation::EnableClusterWalArchiving {
+                    username,
+                    password,
+                    database,
+                },
+            )
             .await?;
         if exit_code != 0 {
             return Err(ExternalServiceError::InternalError {
@@ -500,57 +478,27 @@ impl ExternalServiceManager {
         Ok(())
     }
 
-    /// Run a command inside a cluster member's container, regardless of
-    /// whether it's local (control-plane bollard) or remote (agent).
-    /// Returns `(exit_code, stdout, stderr)`. Same signature as the
-    /// existing `exec_in_local_container` so callers can reuse error
-    /// handling.
-    async fn exec_in_member(
+    /// Run `operation` in a cluster member's container, on this host or
+    /// through the agent of the worker it runs on. Returns the exit code,
+    /// stdout and stderr.
+    pub(super) async fn run_operation_in_member(
         &self,
         member: &ServiceMemberInfo,
-        cmd: Vec<String>,
-        user: Option<&str>,
+        operation: &ServiceOperation,
     ) -> Result<(i64, String, String), ExternalServiceError> {
-        self.exec_in_member_with_env(member, cmd, user, std::collections::HashMap::new())
+        self.run_service_operation(member.node_id, &member.container_name, operation)
             .await
-    }
-
-    pub(super) async fn exec_in_member_with_env(
-        &self,
-        member: &ServiceMemberInfo,
-        cmd: Vec<String>,
-        user: Option<&str>,
-        env: std::collections::HashMap<String, String>,
-    ) -> Result<(i64, String, String), ExternalServiceError> {
-        if let Some(node_id) = member.node_id {
-            let client = self.get_remote_client(node_id).await?;
-            let result = client
-                .exec_in_service(crate::remote_service_client::RemoteExecParams {
-                    container_name: member.container_name.clone(),
-                    command: cmd,
-                    environment: env,
-                    user: user.map(|s| s.to_string()),
-                    detach: false,
-                })
-                .await
-                .map_err(|e| ExternalServiceError::InternalError {
-                    reason: format!(
-                        "Remote exec failed on member '{}' (node {}): {}",
-                        member.container_name, node_id, e
-                    ),
-                })?;
-            Ok((result.exit_code, result.stdout, result.stderr))
-        } else {
-            let env_strings: Vec<String> =
-                env.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
-            let env_refs: Option<Vec<&str>> = if env_strings.is_empty() {
-                None
-            } else {
-                Some(env_strings.iter().map(|s| s.as_str()).collect())
-            };
-            self.exec_in_local_container_with_env(&member.container_name, &cmd, user, env_refs)
-                .await
-        }
+            .map_err(|error| match member.node_id {
+                Some(node_id) if !error.refused_service_operation() => {
+                    ExternalServiceError::InternalError {
+                        reason: format!(
+                            "Remote exec failed on member '{}' (node {}): {}",
+                            member.container_name, node_id, error
+                        ),
+                    }
+                }
+                _ => error,
+            })
     }
 
     /// Take a WAL-G base backup of PostgreSQL HA cluster `service_id` from
@@ -755,9 +703,8 @@ mod tests {
         );
     }
 
-    /// `exec_in_local_container` and the local path of `exec_in_member_with_env`
-    /// are one function: env reaches the command, the streams stay apart and
-    /// the output is not capped.
+    /// Env reaches the command, the streams stay apart and the output is not
+    /// capped.
     #[tokio::test]
     async fn local_cluster_exec_keeps_streams_apart_and_passes_env() {
         use bollard::query_parameters::{
@@ -821,12 +768,13 @@ mod tests {
 
         let sh = |script: &str| vec!["sh".to_string(), "-c".to_string(), script.to_string()];
         let plain = manager
-            .exec_in_local_container(
+            .exec_in_local_container_with_env(
                 &name,
                 &sh(
                     "i=0; while [ $i -lt 10000 ]; do echo 0123456789; i=$((i+1)); done; \
                      echo err >&2; exit 8",
                 ),
+                None,
                 None,
             )
             .await;
@@ -838,37 +786,11 @@ mod tests {
                 Some(vec!["CLUSTER_VALUE=from-env"]),
             )
             .await;
-        let member = ServiceMemberInfo {
-            id: 1,
-            role: "data".to_string(),
-            node_id: None,
-            container_name: name.clone(),
-            hostname: None,
-            port: None,
-            status: "running".to_string(),
-            ordinal: 0,
-            compute_ip: None,
-            provisioning_step: None,
-            provisioning_error: None,
-            monitor_dropped_at: None,
-            created_at: chrono::Utc::now(),
-            live_state: None,
-        };
-        let through_member = manager
-            .exec_in_member_with_env(
-                &member,
-                sh("echo \"$MEMBER_VALUE\""),
-                None,
-                std::collections::HashMap::from([(
-                    "MEMBER_VALUE".to_string(),
-                    "member-env".to_string(),
-                )]),
-            )
-            .await;
         let missing = manager
-            .exec_in_local_container(
+            .exec_in_local_container_with_env(
                 "temps-cluster-exec-test-no-such-container",
                 &sh("true"),
+                None,
                 None,
             )
             .await;
@@ -891,10 +813,6 @@ mod tests {
         let (exit_code, stdout, _) = with_env.expect("exec");
         assert_eq!(exit_code, 0);
         assert_eq!(stdout, "from-env\n65534\n");
-
-        let (exit_code, stdout, _) = through_member.expect("exec");
-        assert_eq!(exit_code, 0);
-        assert_eq!(stdout, "member-env\n");
 
         match missing {
             Err(ExternalServiceError::DockerError { reason, .. }) => assert!(

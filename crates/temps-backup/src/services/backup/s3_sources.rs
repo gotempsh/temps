@@ -1160,6 +1160,10 @@ fn service_lookup_error(
                 "Cannot check the connection from service {service_id}: {reason}"
             ))
         }
+        refused if refused.refused_service_operation() => BackupError::ServiceOperationRefused {
+            service_id,
+            source: Box::new(refused),
+        },
         other => BackupError::ExternalService(format!(
             "Could not check the connection from service {service_id}: {other}"
         )),

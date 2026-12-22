@@ -1229,7 +1229,7 @@ async fn test_promote_cluster_member_rejects_not_running() {
 fn busy(detail: &str) -> ExternalServiceError {
     ExternalServiceError::NodeBusy {
         node: "worker-1".to_string(),
-        route: "/agent/services/exec".to_string(),
+        route: "/agent/services/operation".to_string(),
         detail: detail.to_string(),
     }
 }

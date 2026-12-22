@@ -89,7 +89,9 @@ security settings show both. `deny.capabilities` refuses `container_exec`,
 `node_ssh_enrollment` and `self_update` with a `403` of code
 `host_policy_denied` naming the capability and the machine; a worker that
 denies `container_exec` also fails exec health checks, so deployments placed
-on it use an HTTP, TCP or process check. The catalog is in
+on it use an HTTP, TCP or process check. Managed-service maintenance keeps
+working there: the worker builds those commands itself, and refuses command
+lines a control plane from before that sends it. The catalog is in
 `crates/temps-host-policy/src/policy.rs`; `sandboxes` and `external_plugins`
 are in it but not enforced yet, so a file that names one refuses to start
 rather than load a line that would deny nothing. Settings → Nodes shows each

@@ -471,6 +471,37 @@ pub enum ExternalServiceError {
         detail: String,
     },
 
+    /// The host policy of the worker the service runs on refused what was
+    /// asked of its agent (ADR-135). Nothing ran.
+    #[error("{source}")]
+    HostPolicyDenied {
+        #[source]
+        source: temps_host_policy::HostPolicyDenied,
+    },
+
+    /// The node's agent has no such managed-service operation: it is older
+    /// than this control plane. Nothing ran, and the control plane has no
+    /// other way to ask: a command line of its own would bypass what the node
+    /// verifies.
+    #[error(
+        "Node '{node}' cannot run managed-service operation '{operation}': its agent is older \
+         than this control plane. Nothing was run. Update the node's agent to this version and \
+         try again"
+    )]
+    ServiceOperationUnsupported {
+        node: String,
+        operation: &'static str,
+    },
+
+    /// A stored value cannot be used in the command an operation runs in the
+    /// service's container. Nothing ran.
+    #[error("Container '{container}' was not touched: {source}")]
+    InvalidServiceOperation {
+        container: String,
+        #[source]
+        source: temps_service_protocol::ServiceOperationRefusal,
+    },
+
     /// The node a service (or one of its cluster members) runs on stopped
     /// sending heartbeats, so its data cannot be reached and nothing is sent
     /// to its agent. Raised instead of waiting for the agent to time out, so
@@ -602,6 +633,21 @@ pub enum ExternalServiceError {
     },
 }
 
+impl ExternalServiceError {
+    /// Whether a managed-service operation was turned down before anything
+    /// ran in the container, for a reason another attempt will not change:
+    /// the worker's host policy, an agent without the operation, or a stored
+    /// value it cannot use. [`service_operation_refused`] is its HTTP answer.
+    pub fn refused_service_operation(&self) -> bool {
+        matches!(
+            self,
+            Self::HostPolicyDenied { .. }
+                | Self::ServiceOperationUnsupported { .. }
+                | Self::InvalidServiceOperation { .. }
+        )
+    }
+}
+
 fn more_services(others: usize) -> String {
     match others {
         0 => String::new(),
@@ -699,6 +745,42 @@ impl From<sea_orm::TransactionError<ExternalServiceError>> for ExternalServiceEr
     }
 }
 
+/// The answer for a managed-service operation that was turned down before
+/// anything ran in the container (ADR-135 §5): the worker's host policy denies
+/// it (the same `403` a control plane denial gives), its agent is too old to
+/// have it, or a stored value cannot be used in it. Shared, so every endpoint
+/// that needs one of these operations answers alike.
+///
+/// Returns `None` for every other variant.
+pub fn service_operation_refused(error: &ExternalServiceError) -> Option<Problem> {
+    use temps_core::error_builder::{bad_request, conflict};
+    use ExternalServiceError as E;
+    if let E::HostPolicyDenied { source } = error {
+        return Some(Problem::from(source.clone()));
+    }
+    if let E::ServiceOperationUnsupported { node, operation } = error {
+        return Some(
+            conflict()
+                .title("Node Agent Update Required")
+                .detail(error.to_string())
+                .value("error_code", "NODE_AGENT_UPDATE_REQUIRED")
+                .value("node", node.as_str())
+                .value("operation", *operation)
+                .build(),
+        );
+    }
+    if let E::InvalidServiceOperation { container, .. } = error {
+        return Some(
+            bad_request()
+                .title("Invalid Service Parameter")
+                .detail(error.to_string())
+                .value("container", container.as_str())
+                .build(),
+        );
+    }
+    None
+}
+
 /// The shared, uniform mapping for the two `ExternalServiceError` variants
 /// that both mean "this process cannot run containers here".
 ///
@@ -766,6 +848,9 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
         | E::NodeBusy { .. }
+        | E::HostPolicyDenied { .. }
+        | E::ServiceOperationUnsupported { .. }
+        | E::InvalidServiceOperation { .. }
         | E::ServiceNodeLost { .. }
         | E::ControlPlaneAddressRequired { .. }
         | E::ControlPlaneMemberUnreachable { .. }

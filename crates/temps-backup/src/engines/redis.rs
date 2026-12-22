@@ -135,11 +135,11 @@ impl BackupEngine for RedisEngine {
         };
         let has_walg = match &node {
             Node::Here(docker) => container_has_walg(docker, &target_container).await,
-            Node::Worker(node_id) => {
-                deps.manager
-                    .worker_has_walg(*node_id, &target_container)
-                    .await
-            }
+            Node::Worker(node_id) => deps
+                .manager
+                .worker_has_walg(*node_id, &target_container)
+                .await
+                .map_err(|error| super::dispatch::tool_check_refused(&service, &error))?,
         };
 
         if has_walg {

@@ -192,8 +192,8 @@ agent's exec and terminal endpoints. The agent answers with the capability and
 its node name, and the control plane returns that as the same typed `403`, so
 the caller learns which machine refused.
 
-The worker refuses every agent route that runs a command in a container, not
-only the two a person opens: the deployment probe route runs whatever command
+The worker refuses every agent route that runs a command it is sent, not only
+the two a person opens: the deployment probe route runs whatever command
 it is sent, so it is behind the same check. A worker that denies
 `container_exec` therefore fails an exec health check with the same refusal; a
 deployment placed on it uses an HTTP, TCP or process check instead. The control
@@ -201,14 +201,55 @@ plane's own exec health checks are not governed by its `container_exec`: they
 run the command the deployment declared, in that deployment's own candidate
 container, never a command or a container a caller names.
 
-The agent's managed-service exec route is not behind this check yet.
-Managed-service maintenance runs through it (backup tool detection, cluster
-switchover and member operations, restored-database checks, storage
-reachability checks), and nothing the worker can check yet proves a container
-is a managed service: a Compose file or an image can carry the same labels.
-Refusing the route outright would silently move WAL-G and physical backups to
-logical dumps and fail cluster operations on such a worker. See "Not
-implemented".
+Managed-service maintenance needs commands in containers too: backup tool
+detection, cluster membership, switchover and TLS, WAL-G base backups, project
+logins, restored-database checks, storage reachability. It used to go through
+one agent route, `/agent/services/exec`, which runs the command line it is
+sent, and a worker cannot tell a legitimate one from any other. Two changes
+close that:
+
+- **The control plane names an operation; the worker builds the command.**
+  `/agent/services/operation` takes one variant of a closed set
+  (`ServiceOperation`) with typed parameters. The worker checks every
+  parameter against what the program that reads it would do with it, builds
+  the command from code it ships, and runs that. There is no variant that
+  carries a command, a script or SQL. An operation it does not know, a field
+  it does not expect or a parameter outside its rule is refused, and nothing
+  runs. This holds with and without a policy file.
+- **`/agent/services/exec` is behind the check** like every other route that
+  runs a command it is sent. It remains only for control planes older than the
+  operations, and only on workers that do not deny `container_exec`.
+
+While a worker denies `container_exec`, an operation also has to name a
+container its own Docker shows as a managed service: labelled as one under its
+own name, and with no mark of an application, a Compose stack or a sandbox.
+The check and the command use the same container ID. Labels can be copied, so
+they authorize nothing by themselves: they only narrow where the closed set
+may run. A service container without them (an imported one) is refused.
+
+The two sides may run different versions, and neither falls back to free-form
+commands:
+
+| Control plane | Worker | Result |
+|---|---|---|
+| new | old | The worker has no operation route. The operation fails with a typed `409` asking to update that node's agent |
+| new | older than the operation | The worker answers `501`; the same `409` |
+| old | new, `container_exec` allowed | Works as before, through `/agent/services/exec` |
+| old | new, `container_exec` denied | Typed `403` naming the worker |
+
+Update the workers together with the control plane: until a worker is updated,
+the operations above fail on it, with or without a policy. A scheduled backup
+whose tool check a worker refuses is recorded as failed; it does not switch to
+another kind of backup.
+
+What this does not cover: the control plane holds the credentials of the
+databases it manages, so it can still do through a database connection
+whatever those credentials allow, which for a PostgreSQL superuser includes
+running programs in the database's container. It also still chooses where
+backups are stored. `container_exec` limits commands started in containers,
+not what a credential holder can ask of the server inside one. The agent's
+backup, restore and upgrade routes were already typed requests that run the
+worker's own engines, and are not governed by this capability.
 
 ### 6. Per host, and placement only ever narrows
 
@@ -396,7 +437,7 @@ and step 5 (`GET /host-policy`, the console states and both audit events).
 | Capability | Enforced | Where |
 |---|---|---|
 | `compose_exceptions` | yes | Compose validation on the control plane and in each worker's agent; `PUT /projects/{id}/compose-security` |
-| `container_exec` | yes | `ContainerOperations` in `temps-deployments` (control plane), and the agent's `/agent/containers/{id}/exec`, `/health-exec` and `/terminal` (worker), see §5; not yet the managed-service exec route |
+| `container_exec` | yes | `ContainerOperations` in `temps-deployments` (control plane), and the agent's `/agent/containers/{id}/exec`, `/health-exec` and `/terminal`, and `/agent/services/exec` (worker); `/agent/services/operation` runs only the worker's own commands, and only in managed-service containers, see §5 |
 | `node_ssh_enrollment` | yes | `POST /nodes/ssh/host-key` and `POST /nodes/ssh/enrollments`, and `NodeSshEnrollmentService` (creation and the run) |
 | `self_update` | yes | `POST /settings/update` and `BinarySelfUpdater`, reported as the `disabled_by_host_policy` blocker |
 | `sandboxes` | no | |
@@ -421,9 +462,3 @@ Not implemented:
 - **The flag on a container still running under an exception that stopped
   applying (§7).** The project's Compose settings list such exceptions; the
   per-container flag on the project and node pages does not exist yet.
-- **The managed-service exec route on a worker that denies `container_exec`
-  (§5).** It stays outside the worker's check: gating it outright breaks
-  managed-service backups and cluster operations there, and exempting managed
-  services needs a mark only the worker can set on the service containers it
-  creates (labels can be copied). Until then a worker's `container_exec`
-  denial covers its container exec, probe and terminal routes, not this one.

@@ -14,9 +14,9 @@ use temps_entities::{
     service_member_postgres_login_guards as member_guards,
 };
 use temps_providers_postgres::postgres::project_login::{
-    cluster_start_guard_installer, project_login_identity_command, project_login_supported_by_tag,
-    ProjectLoginAccess, ProjectLoginServer,
+    project_login_supported_by_tag, ProjectLoginAccess, ProjectLoginServer,
 };
+use temps_service_protocol::ServiceOperation;
 use uuid::Uuid;
 
 pub(super) struct ProjectPostgresLogin {
@@ -186,9 +186,15 @@ impl ExternalServiceManager {
         }
         let writer_container = bind_member_container(&writer, &guards);
         let (host, port) = self.stored_member_endpoint(service.id, &writer).await?;
-        let (command, environment) = project_login_identity_command(user, password, port);
         let (exit, identity, stderr) = self
-            .exec_in_member_with_env(&writer_container, command, Some("postgres"), environment)
+            .run_operation_in_member(
+                &writer_container,
+                &ServiceOperation::ReadPostgresIdentity {
+                    admin_user: user.to_string(),
+                    admin_password: password.to_string(),
+                    port,
+                },
+            )
             .await?;
         if exit != 0 {
             return Err(failed(format!(
@@ -203,7 +209,6 @@ impl ExternalServiceManager {
                 writer.container_name
             ))
         })?;
-        let installer = cluster_start_guard_installer();
         let targets: Vec<_> = reachable
             .iter()
             .map(|&member| (member, bind_member_container(member, &guards)))
@@ -216,12 +221,7 @@ impl ExternalServiceManager {
                 continue;
             }
             let (exit, _, stderr) = self
-                .exec_in_member_with_env(
-                    target,
-                    vec!["sh".into(), "-c".into(), installer.clone()],
-                    Some("0"),
-                    HashMap::new(),
-                )
+                .run_operation_in_member(target, &ServiceOperation::InstallProjectLoginGuard {})
                 .await?;
             if exit != 0 {
                 return Err(failed(format!(
@@ -260,16 +260,21 @@ impl ExternalServiceManager {
                         member.container_name
                     ))
                 })?;
-            let (command, mut environment) = prepared.access.install_command(user, password, port);
-            environment.insert("TEMPS_KEEP_PROJECT_HBA".into(), "1".into());
             let expected = if member.id == writer.id {
                 identity
             } else {
                 system_identifier
             };
-            environment.insert("TEMPS_PROJECT_POSTGRES_IDENTITY".into(), expected.into());
+            let install = ServiceOperation::InstallProjectLoginAccess {
+                login_id: prepared.access.login_id().to_string(),
+                databases: prepared.access.databases().to_vec(),
+                admin_user: user.to_string(),
+                admin_password: password.to_string(),
+                port,
+                server_identity: expected.to_string(),
+            };
             self
-                .exec_in_member_with_env(&target, command, Some("postgres"), environment)
+                .run_operation_in_member(&target, &install)
                 .await
                 .and_then(|(exit, _, stderr)| {
                     if exit == 0 {

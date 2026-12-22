@@ -58,6 +58,21 @@ impl From<ResolveEngineError> for Problem {
                     .with_title("Docker Unavailable")
                     .with_detail(error.to_string())
             }
+            // The answer every endpoint gives for the refusal, with what it
+            // stopped here.
+            ResolveEngineError::WorkerCheckRefused {
+                service_id,
+                node_id,
+                ref source,
+                ..
+            } => temps_providers::service_operation_refused(source)
+                .unwrap_or_else(|| {
+                    problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                        .with_title("Engine Detection Failed")
+                })
+                .with_value("service_id", service_id)
+                .with_value("node_id", node_id)
+                .with_detail(error.to_string()),
         }
     }
 }
@@ -168,6 +183,18 @@ impl From<BackupError> for Problem {
                     .with_value("service_id", service_id)
                     .with_detail(error.to_string())
             }
+
+            // The same answer every endpoint gives for a refused operation.
+            BackupError::ServiceOperationRefused {
+                service_id,
+                ref source,
+            } => temps_providers::service_operation_refused(source)
+                .unwrap_or_else(|| {
+                    problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                        .with_title("Service Check Failed")
+                })
+                .with_value("service_id", service_id)
+                .with_detail(error.to_string()),
 
             // The runtime's message names containers and hosts: log it, and
             // tell the client which service was busy and when to retry.
@@ -313,6 +340,7 @@ fn internal_failure_summary(error: &BackupError) -> (&'static str, &'static str)
         | BackupError::TemporarilyUnavailable { .. }
         | BackupError::ServiceContainerUnavailable { .. }
         | BackupError::ServiceClusterDnsUnavailable { .. }
+        | BackupError::ServiceOperationRefused { .. }
         | BackupError::Forbidden { .. } => {
             ("internal", "The backup operation could not be completed")
         }
@@ -3869,6 +3897,45 @@ async fn list_backup_alerts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker that turned the tool check down answers a backup request with
+    /// the refusal itself, naming the service, never a 500.
+    #[test]
+    fn a_refused_worker_check_keeps_its_status() {
+        use temps_providers::ExternalServiceError as E;
+        let denied = || E::HostPolicyDenied {
+            source: temps_host_policy::HostPolicyDenied {
+                capability: temps_host_policy::HostCapability::ContainerExec,
+                node: "worker-3".to_string(),
+            },
+        };
+        let outdated = || E::ServiceOperationUnsupported {
+            node: "worker-3".to_string(),
+            operation: "check_backup_tools",
+        };
+        for (source, status) in [
+            (denied as fn() -> E, StatusCode::FORBIDDEN),
+            (outdated, StatusCode::CONFLICT),
+        ] {
+            let engine = Problem::from(ResolveEngineError::WorkerCheckRefused {
+                service_id: 7,
+                service_type: "postgres".to_string(),
+                node_id: 3,
+                engine: "postgres_walg",
+                source: Box::new(source()),
+            });
+            let check = Problem::from(BackupError::ServiceOperationRefused {
+                service_id: 7,
+                source: Box::new(source()),
+            });
+            for problem in [engine, check] {
+                assert_eq!(problem.status_code, status);
+                assert_eq!(problem.body["service_id"], 7);
+                let detail = problem.body["detail"].as_str().unwrap_or_default();
+                assert!(detail.contains("worker-3"), "{detail}");
+            }
+        }
+    }
 
     /// #2435: the per-service backup list reports the page it served.
     #[test]

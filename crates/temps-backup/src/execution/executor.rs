@@ -55,6 +55,10 @@ use crate::execution::engine_v2::{BackupContext, BackupEngine, BackupError, Back
 use crate::execution::notifier::{BackupFailureContext, BackupFailureNotifier};
 use crate::execution::queue::{fail_live_backup, mark_schedule_run_finished_if_done};
 
+/// Trigger parameter of a scheduled backup that cannot run: why. The executor
+/// fails the backup with it (notifying like any failure) and runs no engine.
+pub(crate) const REFUSED_PARAM: &str = "refused";
+
 /// Recorded on a backup that stopped as cancelled with no reason written yet.
 const CANCELLED_REASON: &str = "cancelled";
 
@@ -228,6 +232,9 @@ pub enum SpawnError {
         reason: String,
     },
 
+    #[error("Backup {backup_id} cannot run: {reason}")]
+    Refused { backup_id: i32, reason: String },
+
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
 }
@@ -274,6 +281,22 @@ impl BackupExecutor {
                 reason: reason.clone(),
             };
             self.try_finalize_failed(params.backup_id, &params.engine, &err.to_string())
+                .await?;
+            return Err(err);
+        }
+
+        // The trigger already knows this backup cannot run; recording it as a
+        // failed one is what makes that visible.
+        if let Some(reason) = params
+            .params
+            .get(REFUSED_PARAM)
+            .and_then(serde_json::Value::as_str)
+        {
+            let err = SpawnError::Refused {
+                backup_id: params.backup_id,
+                reason: reason.to_string(),
+            };
+            self.try_finalize_failed(params.backup_id, &params.engine, reason)
                 .await?;
             return Err(err);
         }
@@ -1457,6 +1480,57 @@ pub(super) mod tests {
             .mark_backup_failed(backup.id, "parent only")
             .await
             .expect("parent-only transition"));
+    }
+
+    /// A trigger that already knows the backup cannot run: the row fails with
+    /// that reason, the operator is told, and no engine is looked up.
+    #[tokio::test]
+    async fn a_refused_backup_fails_with_its_reason_and_runs_nothing() {
+        let written = |rows_affected| MockExecResult {
+            last_insert_id: 0,
+            rows_affected,
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[std::collections::BTreeMap::from([(
+                    "id",
+                    SValue::from(7),
+                )])]])
+                .append_exec_results([written(2), written(1)])
+                .into_connection(),
+        );
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let executor = BackupExecutorBuilder::new(db.clone())
+            .with_notifier(Arc::new(CapturingNotifier(sender)))
+            .build();
+        let error = executor
+            .spawn(SpawnParams {
+                backup_id: 7,
+                engine: "not_an_engine".to_string(),
+                params: serde_json::json!({ REFUSED_PARAM: "worker-3 denies `container_exec`" }),
+                max_runtime_secs: 3600,
+            })
+            .await
+            .expect_err("a refused backup does not run");
+        assert!(
+            matches!(&error, SpawnError::Refused { backup_id: 7, reason } if reason.contains("worker-3")),
+            "{error:?}"
+        );
+        assert!(executor.inner.in_flight.lock().await.is_empty());
+        let notification = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+            .await
+            .expect("failure notification arrives")
+            .expect("notification present");
+        assert_eq!(notification.backup_id, 7);
+        assert!(notification.error_message.contains("container_exec"));
+
+        drop(executor);
+        let log = Arc::try_unwrap(db)
+            .expect("database released")
+            .into_transaction_log();
+        let sql = &log[0].statements()[0].sql;
+        assert!(sql.contains("state         = 'failed'"), "{sql}");
+        assert!(log[1].statements()[0].sql.contains("UPDATE schedule_runs"));
     }
 
     /// The counterpart: a key nothing in the product answers to really is a
