@@ -3215,6 +3215,8 @@ volumes:
                     .as_object()
                     .into_iter()
                     .flatten()
+                    // Only `docker compose stop` and `down` need it.
+                    .filter(|(k, _)| *k != crate::compose::ON_STOP_LABEL)
                     .map(|(k, v)| (k.clone(), text(v).unwrap_or_default()))
                     .collect();
                 assert_eq!(legacy_labels, spec.labels, "{at}: labels");

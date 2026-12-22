@@ -1097,7 +1097,10 @@ impl ContainerDeployer for DockerRuntime {
         let host_config = container.host_config.clone();
         let state = container.state.unwrap_or_default();
         let config = container.config.unwrap_or_default();
-        let container_labels = config.labels.clone().unwrap_or_default();
+        let mut container_labels = config.labels.clone().unwrap_or_default();
+        // Like the environment it can hold credentials, but nobody expects them
+        // in a label.
+        container_labels.remove(crate::compose::ON_STOP_LABEL);
 
         // Parse environment variables
         let env_vars = config

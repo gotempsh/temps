@@ -868,6 +868,28 @@ services:
     assert_eq!(sandboxed_host.pids_limit, Some(512));
 }
 
+/// The user's file may use the label too, so it is always set.
+#[test]
+fn the_on_stop_label_is_set_on_every_service() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let executor = disabled_executor(data_dir.path().to_path_buf());
+    let value = r#"{"service":{"pre_stop":[{"command":["echo","$$HOME \"x\""]}]}}"#;
+    let on_stop = HashMap::from([("web".to_string(), value.to_string())]);
+    let rendered = executor.generate_labels_override(
+        "services: {web: {image: app}, worker: {image: app}}",
+        &HashMap::new(),
+        &on_stop,
+    );
+    let parsed: yaml_serde::Value = yaml_serde::from_str(&rendered).unwrap();
+    let label = |service: &str| {
+        let label = &parsed["services"][service]["labels"]["sh.temps.compose.on-stop"];
+        // As Compose reads it.
+        label.as_str().unwrap().replace("$$", "$")
+    };
+    assert_eq!(label("web"), value);
+    assert_eq!(label("worker"), "");
+}
+
 #[test]
 fn labels_override_supports_inline_service_mappings() {
     let Some(executor) = test_executor() else {
@@ -879,7 +901,7 @@ fn labels_override_supports_inline_service_mappings() {
         ("sh.temps.project_id".to_string(), "42".to_string()),
     ]);
 
-    let rendered = executor.generate_labels_override(compose, &labels);
+    let rendered = executor.generate_labels_override(compose, &labels, &HashMap::new());
     let parsed: yaml_serde::Value = yaml_serde::from_str(&rendered).unwrap();
     let services = parsed
         .get("services")

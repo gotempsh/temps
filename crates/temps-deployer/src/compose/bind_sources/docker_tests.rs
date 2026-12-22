@@ -2115,7 +2115,7 @@ const HOOKS_ALLOWED: [PolicyCheck; 1] = [PolicyCheck::LifecycleHooks];
 fn with_farewell(farewell: &str) -> String {
     format!(
         "services:\n  app:\n    image: {IMAGE}\n    command: [\"sleep\", \"300\"]\n    \
-         stop_grace_period: 1s\n    volumes:\n      - ./data:/data\n    pre_stop:\n      \
+         init: true\n    volumes:\n      - ./data:/data\n    pre_stop:\n      \
          - command: [\"sh\", \"-c\", \"echo {farewell} >> /data/farewell\"]\n"
     )
 }
@@ -2147,17 +2147,112 @@ async fn stopping_or_removing_a_stack_runs_its_pre_stop_hooks() {
 
     stack.deploy(&with_farewell("replaced"), &files).await;
     stack.deploy(&with_farewell("two"), &files).await;
-    let records = stack.data_dir.path().join("compose-files/.stop-hooks");
-    let record = records.join(format!("{}.json", stack.project));
-    assert!(!std::fs::read_to_string(record)
-        .unwrap()
-        .contains("replaced"));
+    // Hooks can hold credentials. They are on the container only, so they are
+    // gone with it, however it is removed, and nobody is shown them.
+    let on_disk = std::process::Command::new("grep")
+        .args(["-rlF", ">> /data/farewell"])
+        .arg(stack.data_dir.path())
+        .output()
+        .unwrap();
+    assert!(on_disk.stdout.is_empty(), "{on_disk:?}");
+    let runtime = crate::docker::DockerRuntime::new(
+        Arc::new(Docker::connect_with_defaults().unwrap()),
+        false,
+        "unused".to_string(),
+    );
+    let shown = crate::ContainerDeployer::get_container_info(&runtime, &stack.containers("app")[0])
+        .await
+        .unwrap();
+    assert!(shown.labels.contains_key("sh.temps.service"));
+    assert!(!shown.labels.contains_key("sh.temps.compose.on-stop"));
     executor
         .teardown_at(&stack.project, None, &HashMap::new(), true)
         .await
         .expect("tear down");
     assert!(stack.containers("app").is_empty());
     assert_eq!(farewells(), "one\ntwo\n");
+}
+
+/// A hook can need what its container mounts, and one that fails must not keep
+/// the stack running.
+#[tokio::test]
+async fn pre_stop_hooks_can_read_secrets_and_cannot_block_a_removal() {
+    let Some(mut stack) = Stack::new("pre-stop-secret").await else {
+        return;
+    };
+    stack.disabled_checks = HOOKS_ALLOWED.to_vec();
+    let executor = stack.executor();
+    let hook =
+        |command: &str| with_farewell("unused").replace("echo unused >> /data/farewell", command);
+    let start = async |compose: &str, generation: &str| {
+        let secrets = HashMap::from([("KEY".to_string(), "value".to_string())]);
+        let request = secrets_test_request(&stack.project, compose, secrets);
+        let prepared = executor
+            .prepare_and_pull_for_generation(&request, generation)
+            .await
+            .expect("prepare");
+        let started = executor.deploy_prepared(prepared, &request).await;
+        started.expect("start");
+    };
+
+    start(
+        &hook("cat /run/secrets/KEY > /data/farewell"),
+        "deployment-1-a",
+    )
+    .await;
+    executor
+        .teardown_at(&stack.project, None, &HashMap::new(), true)
+        .await
+        .expect("tear down");
+    assert!(stack.containers("app").is_empty());
+    let farewell = std::fs::read_to_string(stack.storage("data").join("farewell")).unwrap();
+    assert_eq!(farewell, "value");
+    assert!(!executor.secrets_dir(&stack.project).exists());
+
+    start(&hook("exit 1"), "deployment-2-b").await;
+    executor.stop(&stack.project).await.expect("stop");
+    assert!(!running(&stack.containers("app")[0]));
+    start(&hook("exit 1"), "deployment-3-c").await;
+    executor
+        .teardown_at(&stack.project, None, &HashMap::new(), true)
+        .await
+        .expect("tear down");
+    assert!(stack.containers("app").is_empty());
+}
+
+/// Versions before this one started the stack from the file in the project
+/// directory and recorded nothing.
+#[tokio::test]
+async fn a_stack_from_an_earlier_version_still_runs_its_pre_stop_hooks() {
+    for (writable, expected) in [(false, true), (true, false)] {
+        let Some(stack) = Stack::new("pre-stop-old").await else {
+            return;
+        };
+        let checkout = tempfile::tempdir().unwrap();
+        let mut compose = with_farewell("old");
+        if writable {
+            compose = compose.replace(
+                "      - ./data:/data\n",
+                "      - ./data:/data\n      - .:/all\n",
+            );
+        }
+        write_files(
+            checkout.path(),
+            &[("docker-compose.yml", compose.as_str()), ("data/.keep", "")],
+        );
+        stack.start_from_checkout(checkout.path());
+        stack
+            .executor()
+            .teardown_at(&stack.project, Some(checkout.path()), &HashMap::new(), true)
+            .await
+            .expect("tear down");
+        assert!(stack.containers("app").is_empty());
+        assert_eq!(
+            checkout.path().join("data/farewell").exists(),
+            expected,
+            "writable: {writable}"
+        );
+    }
 }
 
 /// The stack that runs decides which hooks run, not the one that failed.

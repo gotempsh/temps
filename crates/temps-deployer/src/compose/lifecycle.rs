@@ -13,7 +13,7 @@ use super::bind_sources::previous::StackState;
 use super::diagnostics::collect_redactable_values;
 use super::exec::isolated_docker_command;
 use super::resolve::ComposeCheckInput;
-use super::stop_hooks::StopModel;
+use super::stop_hooks::on_stop_labels;
 use super::{
     ComposeDeployFailure, ComposeDeployRequest, ComposeError, ComposeExecutor,
     ComposeServiceResult, PreparedComposeDeploy, COMPOSE_LIFECYCLE_LOCKS, COMPOSE_PROJECT_LABEL,
@@ -270,13 +270,14 @@ impl ComposeExecutor {
             .await?;
         self.write_security_override(&mut inputs, request, &image_owned_init_services)
             .await?;
+        self.write_labels_override(&mut inputs, request, &on_stop_labels(&resolved_model)?)
+            .await?;
 
         self.recheck_old_places(&project_name, generation, &StackState::Running)
             .await?;
 
         Ok(PreparedComposeDeploy {
             inputs,
-            stop_model: StopModel::from_resolved(&resolved_model)?,
             project_name,
             redact_values,
             secret_generation: generation.to_string(),
@@ -298,7 +299,6 @@ impl ComposeExecutor {
     ) -> Result<Vec<ComposeServiceResult>, Box<ComposeDeployFailure>> {
         let PreparedComposeDeploy {
             inputs,
-            stop_model,
             project_name,
             redact_values,
             secret_generation,
@@ -331,14 +331,6 @@ impl ComposeExecutor {
                 .await);
         }
         self.remove_outdated_networks(&project_name).await;
-        if let Err(error) = self
-            .record_stop_model(&project_name, &secret_generation, stop_model)
-            .await
-        {
-            return Err(self
-                .failed_before_starting(&project_name, &secret_generation, error)
-                .await);
-        }
 
         // 4. Run docker compose up. Images are already pulled (step 3) or built
         // (step 2), so `--pull never` would also work, but omitting `--pull`
@@ -373,8 +365,6 @@ impl ComposeExecutor {
         }
         // Nothing loads them again, and they hold the project's variables.
         drop(inputs);
-        self.settle_stop_model(&project_name, &secret_generation, false)
-            .await;
         self.remove_rest_of_previous_stack(&project_name, &secret_generation)
             .await;
 
@@ -583,6 +573,10 @@ impl ComposeExecutor {
         _environment_vars: &HashMap<String, String>,
         remove_secrets: bool,
     ) -> Result<(), ComposeError> {
+        // First, because a hook can need the secrets its container mounts.
+        if self.docker_available() {
+            self.run_stop_hooks(project_name, &DOWN).await;
+        }
         // Only delete the plaintext secret files when this teardown is the last
         // step — i.e. the deploy attempt is over and nothing downstream will
         // consume the files that were just materialized. When `remove_secrets`
@@ -606,10 +600,7 @@ impl ComposeExecutor {
         // with no daemon would otherwise see a raw CLI failure instead of this
         // typed, actionable error.
         self.require_docker()?;
-        // Only Compose can run what the stack wants run when it stops.
-        if !self.has_stop_model(project_name).await?
-            && (missing || self.require_compose_v2().await.is_err())
-        {
+        if missing || self.require_compose_v2().await.is_err() {
             // Git deployments run Compose from a per-deployment checkout that
             // is gone by the time a later deployment stops the stack (for
             // example when moving it to another node), so a missing directory
@@ -626,10 +617,7 @@ impl ComposeExecutor {
             return Ok(());
         }
 
-        self.run_stop_hooks(project_name, &DOWN, STOP_COMMAND_TIMEOUT)
-            .await?;
         Self::compose_down(project_name).await?;
-        self.forget_stop_model(project_name).await?;
 
         if remove_secrets {
             self.prune_file_generations_or_defer(project_name, None)
@@ -650,17 +638,13 @@ impl ComposeExecutor {
 
         let project_dir = self.project_dir(project_name);
 
+        let down = ["down", "--remove-orphans", "--volumes", "--timeout", "30"];
+        // First, because a hook can need the secrets its container mounts.
+        self.run_stop_hooks(project_name, &down).await;
+
         // Secrets live outside `project_dir` (see `secrets_root`), so removing
         // the work directory below does not cover them.
         self.remove_secrets_dir(project_name).await;
-
-        let down = ["down", "--remove-orphans", "--volumes", "--timeout", "30"];
-        if let Err(error) = self
-            .run_stop_hooks(project_name, &down, STOP_COMMAND_TIMEOUT)
-            .await
-        {
-            warn!(project = %project_name, %error, "Could not run the pre_stop hooks of a Compose stack that is being destroyed");
-        }
 
         // The label-based sweep below repeats this for networks and volumes,
         // so a failure here does not leave them behind.
@@ -690,7 +674,6 @@ impl ComposeExecutor {
 
         self.destroy_labeled_resources(project_name).await?;
         self.forget_stopped(project_name).await?;
-        self.forget_stop_model(project_name).await?;
         self.prune_file_generations_or_defer(project_name, None)
             .await;
 
@@ -841,8 +824,7 @@ impl ComposeExecutor {
         self.require_docker()?;
 
         let stop = ["stop", "--timeout", "30"];
-        self.run_stop_hooks(project_name, &stop, STOP_COMMAND_TIMEOUT)
-            .await?;
+        self.run_stop_hooks(project_name, &stop).await;
         let mut command = Self::compose_project_command(project_name);
         command.args(stop);
         let output = Self::bounded_command_output(

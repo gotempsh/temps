@@ -13,6 +13,7 @@ use tokio::io::AsyncReadExt;
 
 use super::diagnostics::sanitize_compose_diagnostic;
 use super::inputs::ComposeInputs;
+use super::stop_hooks::ON_STOP_LABEL;
 use super::{
     ComposeError, ComposeExecutor, COMPOSE_CONFIG_TIMEOUT, COMPOSE_SERVICE_MEMORY_LIMIT,
     DOCKER_IMAGE_INSPECT_TIMEOUT, MAX_COMPOSE_DIAGNOSTIC_BYTES, MAX_CONCURRENT_IMAGE_INSPECTIONS,
@@ -917,11 +918,12 @@ impl ComposeExecutor {
         &self,
         compose_content: &str,
         labels: &HashMap<String, String>,
+        on_stop: &HashMap<String, String>,
     ) -> String {
         // Reuse the same service parsing logic
         let services = self.parse_service_names_yaml(compose_content);
 
-        if services.is_empty() || labels.is_empty() {
+        if services.is_empty() {
             return String::new();
         }
 
@@ -934,6 +936,13 @@ impl ComposeExecutor {
             }
             // Per-service label: the compose service name
             override_yaml.push_str(&format!("      sh.temps.service: \"{}\"\n", service));
+            // Set even when it is empty, so the user's file cannot. A JSON
+            // string is a YAML one; Compose interpolates it.
+            let on_stop =
+                serde_json::Value::from(on_stop.get(service).cloned().unwrap_or_default())
+                    .to_string()
+                    .replace('$', "$$");
+            override_yaml.push_str(&format!("      {ON_STOP_LABEL}: {on_stop}\n"));
         }
 
         override_yaml

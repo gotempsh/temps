@@ -18,7 +18,7 @@
 //! - `secrets`: materialising per-service secret files and their override
 //! - `files`: writing the compose files and env files Temps generates
 //! - `inputs`: the files one preparation passes to `docker compose`
-//! - `stop_hooks`: recording and running what a stack wants run when it stops
+//! - `stop_hooks`: what a stack wants run when it stops
 //! - `resolve`: resolving and checking the effective configuration, and
 //!   snapshotting the files it includes or references
 //! - `normalize`: the narrowing rewrites applied before the policy judges a
@@ -57,7 +57,7 @@ pub use inputs::ComposeInputs;
 pub use normalize::ComposeRewrite;
 pub use previous_stack::PreviousStack;
 pub use resolve::{CheckedComposeConfiguration, ComposeCheckInput, ResolvedComposeConfiguration};
-pub use stop_hooks::StopModel;
+pub(crate) use stop_hooks::ON_STOP_LABEL;
 pub use support::{
     ComposeSupport, COMPOSE_CONFIG_FLAGS, COMPOSE_CONSISTENCY_FLAGS, MIN_COMPOSE_VERSION,
 };
@@ -521,8 +521,6 @@ pub struct PreparedComposeDeploy {
     /// What `docker compose up` is run with: the files the same preparation
     /// wrote and validated.
     pub inputs: ComposeInputs,
-    /// What stopping this stack has to run.
-    pub stop_model: Option<StopModel>,
     /// Compose project name (e.g., `"temps-{project_id}-{env_id}"`).
     pub project_name: String,
     /// Values to strip from diagnostic messages (secrets, env values, etc.).

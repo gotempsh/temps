@@ -48,7 +48,7 @@ impl ComposeExecutor {
     }
 
     /// What containers mount: `stopped` ones too, or only the others.
-    async fn mounts(&self, stopped: bool) -> Result<Vec<MountPoint>, ComposeError> {
+    pub(super) async fn mounts(&self, stopped: bool) -> Result<Vec<MountPoint>, ComposeError> {
         let docker = self.require_docker()?;
         let options = bollard::query_parameters::ListContainersOptions {
             all: stopped,

@@ -440,10 +440,7 @@ impl ComposeExecutor {
 
         // Write Temps labels override (injects sh.temps.* labels into every service for log collection)
         if !request.labels.is_empty() {
-            let labels_content =
-                self.generate_labels_override(&request.compose_content, &request.labels);
-            inputs
-                .set_override(LABELS_OVERRIDE, &labels_content)
+            self.write_labels_override(&mut inputs, request, &HashMap::new())
                 .await?;
         }
 
@@ -547,6 +544,18 @@ impl ComposeExecutor {
         }
         yaml_serde::to_string(&root)
             .map_err(|error| invalid(format!("failed to render env file paths: {error}")))
+    }
+
+    /// `on_stop` is what [`super::stop_hooks::on_stop_labels`] returns.
+    pub(super) async fn write_labels_override(
+        &self,
+        inputs: &mut ComposeInputs,
+        request: &ComposeDeployRequest,
+        on_stop: &HashMap<String, String>,
+    ) -> Result<(), ComposeError> {
+        let content =
+            self.generate_labels_override(&request.compose_content, &request.labels, on_stop);
+        inputs.set_override(LABELS_OVERRIDE, &content).await
     }
 
     pub(super) async fn write_security_override(

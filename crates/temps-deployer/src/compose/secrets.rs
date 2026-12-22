@@ -34,7 +34,7 @@ impl ComposeExecutor {
     /// checkout because git-backed deployments run Compose from an ephemeral
     /// checkout that is deleted as soon as the deploy job finishes — a mount
     /// source inside it would be gone by the first container restart.
-    fn secrets_dir(&self, project_name: &str) -> PathBuf {
+    pub(super) fn secrets_dir(&self, project_name: &str) -> PathBuf {
         self.secrets_root().join(project_name)
     }
 

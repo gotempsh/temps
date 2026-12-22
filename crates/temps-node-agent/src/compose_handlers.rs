@@ -1431,7 +1431,6 @@ mod tests {
         PreparedGeneration {
             executor: Arc::new(executor),
             prepared: PreparedComposeDeploy {
-                stop_model: None,
                 inputs: temps_deployer::compose::ComposeInputs::new(
                     &std::env::temp_dir(),
                     "docker-compose.yml",

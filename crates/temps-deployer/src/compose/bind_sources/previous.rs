@@ -496,6 +496,24 @@ impl ComposeExecutor {
             .collect())
     }
 
+    /// Whether any container on this host, running or not, mounts `file` or a
+    /// directory it is in writable.
+    pub(in crate::compose) async fn a_container_can_write(
+        &self,
+        file: &Path,
+    ) -> Result<bool, ComposeError> {
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mounts = self.mounts(true).await?;
+        let devices = self.volume_devices(&mounts).await?;
+        let file = real(file);
+        Ok(mounts
+            .iter()
+            // Unknown counts as writable.
+            .filter(|mount| mount.rw != Some(false))
+            .filter_map(|mount| host_source(mount, &devices))
+            .any(|source| file.starts_with(real(&source))))
+    }
+
     /// Mounts from a checkout in the project's current containers.
     pub(super) async fn previous_checkout_mounts(
         &self,

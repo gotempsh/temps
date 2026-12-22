@@ -558,7 +558,6 @@ services:
         .await
         .unwrap();
     let prepared = PreparedComposeDeploy {
-        stop_model: None,
         inputs,
         project_name: project_name.clone(),
         redact_values: Vec::new(),
@@ -685,7 +684,6 @@ services:
         .await
         .unwrap();
     let prepared = PreparedComposeDeploy {
-        stop_model: None,
         inputs,
         project_name: project_name.clone(),
         redact_values: Vec::new(),
@@ -795,7 +793,6 @@ services:
         .await
         .unwrap();
     let prepared = PreparedComposeDeploy {
-        stop_model: None,
         inputs,
         project_name: project_name.clone(),
         redact_values: Vec::new(),
