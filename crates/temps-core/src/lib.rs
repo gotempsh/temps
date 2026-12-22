@@ -136,7 +136,7 @@ pub use docker_handle::{
     WORKER_NODE_REQUIRED_TYPE, WORKER_NODE_SETUP_PATH,
 };
 pub use docker_socket_grant::{DockerSocketGrant, DOCKER_SOCKET_PROJECTS_ENV};
-pub use handoff::{HandoffGates, ReleaseHold, ReleaseSignal};
+pub use handoff::{HandoffGates, ReleaseHold, ReleaseSignal, SHUTDOWN_DRAIN_TIMEOUT};
 pub use pagination::PageQuery;
 pub use problemdetails::ProblemDetails;
 pub use self_update::{

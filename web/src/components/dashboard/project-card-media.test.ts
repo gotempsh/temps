@@ -57,6 +57,26 @@ describe('project card media fallbacks', () => {
     expect(new Set(favicons).size).toBe(favicons.length)
   })
 
+  test('a site that serves only /favicon.svg reaches it, with /favicon.ico first and the touch icon after', () => {
+    const favicons = projectCardMediaSources(
+      'https://app.example.com/some/page?q=1',
+      'screenshots/project.webp'
+    )
+      .filter((source) => source.kind === 'favicon')
+      .map((source) => source.src)
+    const ico = favicons.indexOf('https://app.example.com/favicon.ico')
+    const svg = favicons.indexOf('https://app.example.com/favicon.svg')
+    const touch = favicons.indexOf(
+      'https://app.example.com/apple-touch-icon.png'
+    )
+    expect(ico).toBe(0)
+    expect(svg).toBeGreaterThan(ico)
+    expect(touch).toBeGreaterThan(svg)
+    // Every candidate sits on the deployment's origin, never under its path.
+    for (const src of favicons)
+      expect(new URL(src).origin).toBe('https://app.example.com')
+  })
+
   test('keeps an absolute screenshot storage path valid', () => {
     expect(projectCardMediaSources(null, '/screenshots/project.webp')).toEqual([
       {
