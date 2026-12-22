@@ -1106,3 +1106,28 @@ fn geolite_is_looked_up_where_serve_opens_it() {
         CheckResult::Pass(path) if path == in_data_dir.display().to_string()
     ));
 }
+
+#[test]
+fn an_open_console_is_a_warning_and_a_limited_one_names_its_limits() {
+    let result = console_access_result(&serde_json::json!({}));
+    assert!(
+        matches!(&result, CheckResult::Warn(message) if message.contains("answers anyone")),
+        "{result:?}"
+    );
+    let result = console_access_result(&serde_json::json!({
+        "admin_gate": {"allowed_ips": [], "allowed_hosts": []}
+    }));
+    assert!(matches!(result, CheckResult::Warn(_)));
+
+    let result = console_access_result(&serde_json::json!({
+        "admin_gate": {"allowed_ips": ["203.0.113.0/24"], "allowed_hosts": ["console.example.com"]}
+    }));
+    assert!(
+        matches!(&result, CheckResult::Pass(message)
+            if message.contains("203.0.113.0/24") && message.contains("console.example.com")),
+        "{result:?}"
+    );
+
+    let result = console_access_result(&serde_json::json!({"admin_gate": {"allowed_ips": 3}}));
+    assert!(matches!(result, CheckResult::Fail(_)), "{result:?}");
+}

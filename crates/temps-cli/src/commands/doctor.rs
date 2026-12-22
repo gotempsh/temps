@@ -920,6 +920,7 @@ impl DoctorCommand {
                 use sea_orm::TryGetable;
                 match serde_json::Value::try_get_by(&row, "data") {
                     Ok(data) => {
+                        report.add("Console access", console_access_result(&data));
                         let settings = temps_config::AppSettings::from_json(data);
 
                         // External URL
@@ -1576,6 +1577,43 @@ fn ignored_probes(probes: &[ServiceProbe]) -> impl Iterator<Item = (&Path, &str)
         ServiceProbe::Ignored { path, reason } => Some((path.as_path(), reason.as_str())),
         ServiceProbe::Absent { .. } | ServiceProbe::Found(_) => None,
     })
+}
+
+/// Whether an allowlist restricts who may open the console. A list given to
+/// the server through its environment is not visible here, so an empty stored
+/// one says so instead of claiming the console is open.
+fn console_access_result(data: &serde_json::Value) -> CheckResult {
+    use super::serve::admin_gate_service::{AdminGateSettings, ADMIN_GATE_SETTINGS_HINT};
+
+    let stored = match data.get("admin_gate").filter(|value| !value.is_null()) {
+        None => AdminGateSettings::default(),
+        Some(value) => match serde_json::from_value::<AdminGateSettings>(value.clone()) {
+            Ok(stored) => stored,
+            Err(error) => {
+                return CheckResult::Fail(format!(
+                    "The stored console allowlist cannot be read ({error}); the server refuses to \
+                     start on it. Store a new one with `temps setup --console-allowed-ip`"
+                ))
+            }
+        },
+    }
+    .normalized();
+    let mut limits = Vec::new();
+    if !stored.allowed_ips.is_empty() {
+        limits.push(format!("addresses {}", stored.allowed_ips.join(", ")));
+    }
+    if !stored.allowed_hosts.is_empty() {
+        limits.push(format!("host names {}", stored.allowed_hosts.join(", ")));
+    }
+    if limits.is_empty() {
+        CheckResult::Warn(format!(
+            "No allowlist is stored, so the console answers anyone who reaches this server unless \
+             TEMPS_ADMIN_ALLOWED_IPS or TEMPS_ADMIN_ALLOWED_HOSTS is set on it. Limit it under \
+             {ADMIN_GATE_SETTINGS_HINT}"
+        ))
+    } else {
+        CheckResult::Pass(format!("Limited to {}", limits.join(" and ")))
+    }
 }
 
 /// The installed service doctor read, and anything it references that could

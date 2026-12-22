@@ -43,6 +43,12 @@ const SETTINGS_CHANGE_CHANNEL: &str = "settings_change";
 /// forever, with nothing to tell the operator.
 const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How often the log repeats that the console is open to everyone.
+const OPEN_REMINDER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Where the allowlist is edited, for messages that send the operator there.
+pub(crate) const ADMIN_GATE_SETTINGS_HINT: &str = "Settings → Security → Admin access gate";
+
 const RECONNECT_BACKOFF_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 const RECONNECT_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -261,6 +267,24 @@ impl AdminGateService {
     /// Snapshot the current config.
     pub fn snapshot(&self) -> Arc<AdminGateConfig> {
         self.handle.current()
+    }
+
+    /// Warn in the log while the console answers anyone who reaches the
+    /// server: at startup, then once a day, so the state shows up in recent
+    /// logs of a server that is rarely restarted. Reads the live handle, so
+    /// the reminder stops by itself once an allowlist is saved.
+    pub fn start_open_reminder(&self) {
+        let handle = self.handle.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(OPEN_REMINDER_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if let Some(warning) = open_console_warning(&handle.current()) {
+                    tracing::warn!(target: "temps_cli::admin_gate", "{warning}");
+                }
+            }
+        });
     }
 
     /// Persist a new config and swap the live handle.
@@ -532,6 +556,27 @@ impl AdminGateService {
     }
 }
 
+/// What to tell the operator while no allowlist restricts the console, `None`
+/// once one does.
+pub(crate) fn open_console_warning(config: &AdminGateConfig) -> Option<String> {
+    config.is_noop().then(|| {
+        format!(
+            "The console is open to everyone: any address that reaches this server gets its \
+             sign-in page. Limit it to your networks or host names under \
+             {ADMIN_GATE_SETTINGS_HINT}, or with `temps setup --console-allowed-ip` / \
+             `--console-allowed-host`"
+        )
+    })
+}
+
+/// The stored allowlist, for host commands that run without a server.
+/// `Ok(None)` when none was ever saved.
+pub(crate) async fn load_stored(
+    db: &DatabaseConnection,
+) -> Result<Option<AdminGateSettings>, AdminGateServiceError> {
+    load_from_db(db).await
+}
+
 /// Reload the gate, logging (never propagating) a failure. A failed reload
 /// retains the currently active config — see `reload_from_db`.
 async fn reload_logging_failure(service: &AdminGateService) {
@@ -608,7 +653,7 @@ fn unknown_admin_gate_keys(value: &serde_json::Value) -> Vec<String> {
 ///
 /// Returns the `admin_gate` document the write replaced, read under the same
 /// lock, so the caller can record exactly what this write changed.
-async fn persist_to_db(
+pub(crate) async fn persist_to_db(
     db: &DatabaseConnection,
     new_settings: &AdminGateSettings,
 ) -> Result<PreviousAdminGate, AdminGateServiceError> {
@@ -702,6 +747,19 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }
+    }
+
+    #[test]
+    fn the_open_console_warning_stops_once_a_list_is_saved() {
+        let config = |ips: &[&str], hosts: &[&str]| {
+            let owned = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            AdminGateConfig::from_parts(&owned(ips), &owned(hosts), false, AdminGateSource::Db)
+                .unwrap()
+        };
+        let warning = open_console_warning(&config(&[], &[])).expect("an open console warns");
+        assert!(warning.contains(ADMIN_GATE_SETTINGS_HINT), "{warning}");
+        assert!(open_console_warning(&config(&["10.0.0.0/8"], &[])).is_none());
+        assert!(open_console_warning(&config(&[], &["console.example.com"])).is_none());
     }
 
     #[tokio::test]

@@ -17,6 +17,7 @@ use rand::RngExt;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use std::fs;
 use std::io::{self, Write};
+mod console_access;
 mod eager_dns;
 mod generated_hostname;
 use eager_dns::issuance_contact;
@@ -279,6 +280,9 @@ pub struct SetupCommand {
     /// pools, which run out after about 31 networks
     #[arg(long)]
     pub skip_docker_address_pools: bool,
+
+    #[command(flatten)]
+    pub console_access: console_access::ConsoleAccessArgs,
 }
 
 fn generate_secure_password() -> String {
@@ -1647,6 +1651,16 @@ impl SetupCommand {
     }
 
     pub fn execute(self) -> anyhow::Result<()> {
+        self.console_access.validate()?;
+        let console_access = console_access::ConsoleAccessStep {
+            args: self.console_access.clone(),
+            database_url: self.database_url.clone(),
+            interactive: !self.non_interactive
+                && !self.auto
+                && !matches!(self.output_format, OutputFormat::Json)
+                && super::docker_pools::stdin_is_terminal(),
+            json_output: matches!(self.output_format, OutputFormat::Json),
+        };
         let pools = DockerPoolsStep {
             skip: self.skip_docker_address_pools,
             restart_requested: self.restart_docker,
@@ -1657,7 +1671,7 @@ impl SetupCommand {
         };
         self.provision()?;
         pools.run();
-        Ok(())
+        console_access.run()
     }
 
     fn provision(mut self) -> anyhow::Result<()> {
@@ -3449,6 +3463,27 @@ mod tests {
             panic!("expected setup command");
         };
         command
+    }
+
+    #[test]
+    fn console_access_flags_repeat_or_take_commas() {
+        let command = parse_setup(&[
+            "--console-allowed-ip",
+            "203.0.113.0/24,10.0.0.0/8",
+            "--console-allowed-ip",
+            "192.0.2.1",
+            "--console-allowed-host",
+            "console.example.com",
+        ]);
+        assert_eq!(
+            command.console_access.console_allowed_ip,
+            ["203.0.113.0/24", "10.0.0.0/8", "192.0.2.1"]
+        );
+        assert!(command.console_access.validate().is_ok());
+        assert!(parse_setup(&["--console-allowed-host", "https://console.example.com"])
+            .console_access
+            .validate()
+            .is_err());
     }
 
     #[test]

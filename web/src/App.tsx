@@ -73,6 +73,7 @@ import {
   PageSkeleton,
 } from './components/layout/AppLoadingScreen'
 import { AcmeContactEmailBanner } from './components/alerts/AcmeContactEmailBanner'
+import { ConsoleOpenBanner } from './components/alerts/ConsoleOpenBanner'
 import { ControlPlaneReachBanner } from './components/alerts/ControlPlaneReachBanner'
 import { ProtectedLayout } from './components/layout/ProtectedLayout'
 import SandboxPreviewAccess from './pages/SandboxPreviewAccess'
@@ -712,6 +713,8 @@ const FullAppRoutes = () => {
               {/* HTTPS for environment URLs needs a Let's Encrypt contact; asks
               for it inline while on-demand TLS is on and nothing else blocks. */}
               <AcmeContactEmailBanner />
+              {/* No allowlist limits who can open the console. */}
+              <ConsoleOpenBanner />
               {/* Deployed containers cannot reach this instance: their API
               calls, telemetry and error reports are being lost. */}
               <ControlPlaneReachBanner />

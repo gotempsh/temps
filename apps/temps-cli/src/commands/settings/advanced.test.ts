@@ -246,6 +246,16 @@ describe('temps settings (advanced)', () => {
     expect(save.bodies[0]?.body).toEqual({ allowed_hosts: [], allowed_ips: ['10.0.0.0/8', '192.0.2.1'], trust_forwarded_for: false })
   })
 
+  test('admin-gate warns while nothing limits the console', async () => {
+    const gate = { allowed_hosts: [], allowed_ips: [], trust_forwarded_for: false, editable: true, source: 'default' }
+    const show = async (body: object) => {
+      const run = await runWithApi(registerSettingsCommands, ['settings', 'admin-gate'], { 'GET /admin/gate-settings': body })
+      return `${run.stdout}${run.stderr}`
+    }
+    expect(await show(gate)).toContain('open to everyone')
+    expect(await show({ ...gate, allowed_ips: ['10.0.0.0/8'] })).not.toContain('open to everyone')
+  })
+
   test('admin-gate refuses to edit a gate set by the environment', async () => {
     const run = await runWithApi(registerSettingsCommands, ['settings', 'admin-gate', '--clear-ips', '--yes'], {
       'GET /admin/gate-settings': { allowed_hosts: [], allowed_ips: ['10.0.0.1'], trust_forwarded_for: false, editable: false, source: 'env' },
