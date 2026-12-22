@@ -43,11 +43,15 @@ sometimes wrong, and later commits may have fixed it already.
 | It needs a product or design decision | **Follow-up** with the decision written out. Ship the safest behaviour that can be changed later. Hold the PR only if no safe behaviour exists without the decision |
 | It is wrong or already fixed | **Answer it** with the code line, test or commit that shows so |
 
+- **A security flaw that is already on `main` or in a release, and not yet public,
+  goes the private way in step 3 whichever row it matches.** A flaw that exists only
+  in this PR is fixed here like any other bug.
 - Never call a bug the PR introduces a follow-up to get it merged sooner.
 - Never fix an unrelated bug here because it is quick. It makes the PR harder to
   review and delays the fix, which could merge on its own.
 - Reply to every finding: the commit that fixes it, the follow-up, or the reason it
-  does not apply. One PR comment can answer everything that has no thread.
+  does not apply. One PR comment can answer everything that has no thread. The
+  exception is a flaw that goes the private way: answer it in the private report.
 
 ## 3. Move the follow-ups out
 
@@ -55,10 +59,14 @@ sometimes wrong, and later commits may have fixed it already.
   why it is not in this PR. Link it from the PR under "Not in this PR".
 - **A decision:** open an issue labelled `needs-decision` with the options, a
   recommendation, and what the PR does until someone decides.
-- **A security issue that is already on `main`:** do not describe it in a public
-  issue, PR or comment ([`SECURITY.md`](../../../SECURITY.md)). Tell the maintainer
-  privately, or go straight to a small fix PR off `main` that states the defect
-  without the steps to exploit it. Do not make it wait for this PR.
+- **A security flaw that is already on `main` or in a release, and not yet public:**
+  report it privately as [`SECURITY.md`](../../../SECURITY.md) says, and fix it in
+  the private fork of the maintainer's security advisory. Until the maintainer
+  releases the fix, do not describe it in anything public: no PR, issue, comment,
+  branch name or commit, and no entry under "Not in this PR". Leaving out the steps to
+  exploit it does not make it private. Do not make the report wait for this PR. If
+  this PR makes the flaw worse or reachable, say so in the report and hold the PR
+  until the maintainer answers.
 - **Work that needs this PR's code:** stack a branch on it, and retarget it to
   `main` once this PR has merged.
 
