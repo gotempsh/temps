@@ -2481,8 +2481,10 @@ async fn require_environment_deletion_authorization(
     responses(
         (status = 201, description = "Environment created successfully", body = EnvironmentResponse),
         (status = 400, description = "Invalid input"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or `APPROVAL_REQUIRED`: a deleted environment with this name would come back, with its variables and secrets, on another branch, and that now waits for a second person's approval"),
         (status = 404, description = "Project not found"),
-        (status = 409, description = "An environment with this name already exists in the project", body = temps_core::problemdetails::ProblemDetails),
+        (status = 409, description = "An environment with this name already exists in the project, or `APPROVED_CHANGE_STALE` / `ENVIRONMENT_RESTORE_NOT_CHECKED`: the deleted environment it would restore changed meanwhile", body = temps_core::problemdetails::ProblemDetails),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -2494,7 +2496,12 @@ pub async fn create_environment(
     State(state): State<Arc<AppState>>,
     Path(project_id): Path<i32>,
     RequireAuth(auth): RequireAuth,
-    Json(request): Json<CreateEnvironmentRequest>,
+    Extension(metadata): Extension<RequestMetadata>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
+    temps_auth::HeldJson {
+        value: request,
+        request: held,
+    }: temps_auth::HeldJson<CreateEnvironmentRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, EnvironmentsCreate);
     project_scope_guard!(auth, project_id);
@@ -2513,9 +2520,27 @@ pub async fn create_environment(
     )
     .await?;
 
+    // ADR-136: the name of a deleted environment brings that one back, with
+    // its variables and secrets. On another branch than it had, that is a
+    // change of what code receives them.
+    let restore = super::approval_gates::environment_restore(
+        &state.environment_service,
+        super::approval_gates::RestoreCall {
+            gate: &state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held,
+        },
+        project_id,
+        &request.name,
+        &request.branch,
+    )
+    .await?;
+
     let environment = state
         .environment_service
-        .create_new_environment(project_id, request.name, request.branch, None)
+        .create_new_environment_checked(project_id, request.name, request.branch, None, restore)
         .await?;
 
     let main_url = state

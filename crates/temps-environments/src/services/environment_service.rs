@@ -136,8 +136,35 @@ pub enum EnvironmentError {
         environment_id: i32,
     },
 
+    #[error(
+        "Creating environment '{name}' in project {project_id} would restore the deleted \
+         environment {environment_id}, with its variables and secrets, on branch '{branch}', \
+         and that was not checked: it was deleted or changed while this request was. Nothing \
+         was created; send the request again"
+    )]
+    RestoreNotChecked {
+        project_id: i32,
+        environment_id: i32,
+        name: String,
+        branch: String,
+    },
+
     #[error("Other error: {0}")]
     Other(String),
+}
+
+/// Which deleted environment a creation may bring back on another branch.
+///
+/// Creating an environment under the name of a deleted one restores that
+/// one, with its variables and secrets. On the branch it had, that is what
+/// was there before; on another, it hands those secrets to other code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreOnBranch {
+    /// Any: nobody has to agree to it (approvals are off).
+    Allowed,
+    /// Only the one in this [`settings_fingerprint`], which was put before a
+    /// second person; `None` when there was none to ask about.
+    Checked(Option<String>),
 }
 
 /// What a settings save overwrites, as it is now: the columns
@@ -155,6 +182,32 @@ pub fn settings_fingerprint(environment: &environments::Model) -> String {
         &environment.shield_exempt_paths,
         environment.force_https,
     ))
+}
+
+/// The deleted environment of `project_id` that a creation under `submitted`
+/// restores, with the name it is stored under: the exact submitted name
+/// first, then `name`, the name as it would be stored.
+async fn deleted_environment<C: ConnectionTrait>(
+    conn: &C,
+    project_id: i32,
+    submitted: &str,
+    name: Option<String>,
+) -> Result<Option<(String, environments::Model)>, EnvironmentError> {
+    let names = std::iter::once(submitted.to_string())
+        .chain(name.filter(|name| name.as_str() != submitted));
+    for name in names {
+        let deleted = environments::Entity::find()
+            .filter(environments::Column::ProjectId.eq(project_id))
+            .filter(environments::Column::Name.eq(name.as_str()))
+            .filter(environments::Column::DeletedAt.is_not_null())
+            .one(conn)
+            .await
+            .map_err(|e| EnvironmentError::Other(e.to_string()))?;
+        if let Some(deleted) = deleted {
+            return Ok(Some((name, deleted)));
+        }
+    }
+    Ok(None)
 }
 
 impl From<DbErr> for EnvironmentError {
@@ -217,6 +270,11 @@ impl From<EnvironmentError> for Problem {
                     .value("error_code", "ENVIRONMENT_SETTINGS_CHANGED")
                     .build()
             }
+            EnvironmentError::RestoreNotChecked { .. } => temps_core::error_builder::conflict()
+                .title("Environment Changed While Creating")
+                .detail(error.to_string())
+                .value("error_code", "ENVIRONMENT_RESTORE_NOT_CHECKED")
+                .build(),
             EnvironmentError::NameAlreadyExists { .. } => temps_core::error_builder::conflict()
                 .title("Environment Already Exists")
                 .detail(error.to_string())
@@ -887,6 +945,43 @@ impl EnvironmentService {
         branch: String,
         replicas: Option<i32>,
     ) -> Result<environments::Model, EnvironmentError> {
+        self.create_new_environment_checked(
+            project_id,
+            name,
+            branch,
+            replicas,
+            RestoreOnBranch::Allowed,
+        )
+        .await
+    }
+
+    /// The deleted environment that creating one called `name` would bring
+    /// back on another branch than it had, if any.
+    pub async fn restored_on_another_branch(
+        &self,
+        project_id: i32,
+        name: &str,
+        branch: &str,
+    ) -> Result<Option<environments::Model>, EnvironmentError> {
+        let name_as_stored =
+            temps_core::names::display_name("name", name, MAX_ENVIRONMENT_NAME_LEN).ok();
+        let deleted = deleted_environment(self.db.as_ref(), project_id, name, name_as_stored)
+            .await?
+            .map(|(_, deleted)| deleted);
+        Ok(deleted.filter(|deleted| deleted.branch.as_deref() != Some(branch)))
+    }
+
+    /// [`Self::create_new_environment`], refusing under the project's lock to
+    /// restore a deleted environment on another branch unless `restore`
+    /// covers it.
+    pub async fn create_new_environment_checked(
+        &self,
+        project_id: i32,
+        name: String,
+        branch: String,
+        replicas: Option<i32>,
+        restore: RestoreOnBranch,
+    ) -> Result<environments::Model, EnvironmentError> {
         let submitted = name;
         // The rules for a new environment name. They are applied only once no
         // deleted environment stored under exactly the submitted name is found
@@ -950,30 +1045,28 @@ impl EnvironmentService {
         // A soft-deleted environment with this name is restored rather than
         // recreated. The exact submitted name is tried first, so one stored
         // before names were trimmed and checked is still found.
-        let deleted_named = |name: String| {
-            environments::Entity::find()
-                .filter(environments::Column::ProjectId.eq(project_id))
-                .filter(environments::Column::Name.eq(name))
-                .filter(environments::Column::DeletedAt.is_not_null())
-                .one(&txn)
-        };
-        let exact = deleted_named(submitted.clone())
-            .await
-            .map_err(|e| EnvironmentError::Other(e.to_string()))?;
-        let (name, deleted) = match (checked, exact) {
-            (_, Some(deleted_env)) => (submitted, Some(deleted_env)),
-            (Ok(name), None) if name != submitted => {
-                let deleted = deleted_named(name.clone())
-                    .await
-                    .map_err(|e| EnvironmentError::Other(e.to_string()))?;
-                (name, deleted)
-            }
-            (Ok(name), None) => (name, None),
-            (Err(error), None) => return Err(error),
+        let deleted =
+            deleted_environment(&txn, project_id, &submitted, checked.as_ref().ok().cloned())
+                .await?;
+        let (name, deleted) = match (deleted, checked) {
+            (Some((name, deleted_env)), _) => (name, Some(deleted_env)),
+            (None, Ok(name)) => (name, None),
+            (None, Err(error)) => return Err(error),
         };
 
         // Restore the soft-deleted environment found above, if any.
         if let Some(deleted_env) = deleted {
+            if let RestoreOnBranch::Checked(state) = &restore {
+                let same_branch = deleted_env.branch.as_deref() == Some(branch.as_str());
+                if !same_branch && state.as_deref() != Some(&settings_fingerprint(&deleted_env)) {
+                    return Err(EnvironmentError::RestoreNotChecked {
+                        project_id,
+                        environment_id: deleted_env.id,
+                        name,
+                        branch,
+                    });
+                }
+            }
             info!(
                 "Restoring soft-deleted environment {} ({:?}) in project {}",
                 deleted_env.id, name, project_id
@@ -2155,7 +2248,7 @@ fn anti_affinity_shortfall(replicas: i32, eligible_nodes: u64) -> Option<String>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     #[test]
     fn more_replicas_than_eligible_nodes_warns_with_both_numbers() {
@@ -2460,7 +2553,7 @@ mod tests {
         );
     }
 
-    fn make_service(db: sea_orm::DatabaseConnection) -> EnvironmentService {
+    pub(crate) fn make_service(db: sea_orm::DatabaseConnection) -> EnvironmentService {
         let server_config = temps_config::ServerConfig::new(
             "127.0.0.1:3000".to_string(),
             "postgres://localhost/test".to_string(),
@@ -3707,7 +3800,7 @@ mod tests {
         assert!(result.is_ok(), "got: {:?}", result.err());
     }
 
-    fn make_env_model(on_demand: bool, sleeping: bool) -> environments::Model {
+    pub(crate) fn make_env_model(on_demand: bool, sleeping: bool) -> environments::Model {
         environments::Model {
             id: 1,
             name: "staging".to_string(),
@@ -3918,7 +4011,9 @@ mod tests {
         assert_eq!(result.unwrap().subdomain, target);
     }
 
-    fn hosting_project(source_type: temps_entities::source_type::SourceType) -> projects::Model {
+    pub(crate) fn hosting_project(
+        source_type: temps_entities::source_type::SourceType,
+    ) -> projects::Model {
         serde_json::from_value(serde_json::json!({
             "id": 10, "name": "My project", "slug": "my-project",
             "repo_name": "", "repo_owner": "", "directory": "/",
@@ -4077,6 +4172,75 @@ mod tests {
             !log.contains("INSERT INTO"),
             "External rename must not recreate domain: {log}"
         );
+    }
+
+    /// ADR-136: restoring a deleted environment on another branch hands its
+    /// secrets to other code. What the gate asked about is checked again
+    /// under the project's lock: one deleted, or changed, after that read is
+    /// refused instead of being restored unasked.
+    #[tokio::test]
+    async fn an_environment_deleted_after_the_check_is_not_restored_on_another_branch() {
+        let deleted = environments::Model {
+            branch: Some("main".into()),
+            deleted_at: Some(chrono::Utc::now()),
+            ..make_env_model(false, false)
+        };
+        let earlier = environments::Model {
+            protected: !deleted.protected,
+            ..deleted.clone()
+        };
+        for restore in [
+            RestoreOnBranch::Checked(None),
+            RestoreOnBranch::Checked(Some(settings_fingerprint(&earlier))),
+        ] {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![hosting_project(
+                        temps_entities::source_type::SourceType::Git,
+                    )]])
+                    .append_query_results([Vec::<environments::Model>::new()])
+                    .append_query_results([vec![deleted.clone()]])
+                    .into_connection(),
+            );
+            let mut service =
+                make_service(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+            service.db = db.clone();
+            let error = service
+                .create_new_environment_checked(
+                    10,
+                    "staging".into(),
+                    "attacker".into(),
+                    None,
+                    restore,
+                )
+                .await
+                .expect_err("nobody was asked about this environment");
+            assert!(
+                matches!(
+                    &error,
+                    EnvironmentError::RestoreNotChecked { project_id: 10, environment_id: 1, branch, .. }
+                        if branch == "attacker"
+                ),
+                "{error:?}"
+            );
+            let problem = temps_core::problemdetails::Problem::from(error);
+            assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+            assert_eq!(
+                problem.body["error_code"],
+                "ENVIRONMENT_RESTORE_NOT_CHECKED"
+            );
+            drop(service);
+            let log = format!(
+                "{:?}",
+                Arc::try_unwrap(db)
+                    .expect("only the test owns the database")
+                    .into_transaction_log()
+            );
+            assert!(
+                !log.contains("UPDATE ") && !log.contains("INSERT "),
+                "nothing is written: {log}"
+            );
+        }
     }
 
     #[tokio::test]

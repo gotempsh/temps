@@ -30,6 +30,7 @@ pub(super) struct BranchChange<'a> {
 }
 
 pub(super) use crate::services::environment_service::settings_fingerprint;
+use crate::services::environment_service::{EnvironmentService, RestoreOnBranch};
 
 fn describe(branch: &Option<String>) -> String {
     branch
@@ -89,6 +90,80 @@ pub(super) async fn environment_branch(
             },
         )
         .await
+}
+
+/// Who asks to create an environment, and on which request.
+pub(super) struct RestoreCall<'a> {
+    pub gate: &'a ApprovalGate,
+    pub auth: &'a AuthContext,
+    pub metadata: &'a RequestMetadata,
+    pub approved: Option<&'a ApprovedChange>,
+    pub held: ReplayableRequest,
+}
+
+/// Creating an environment under the name of a deleted one, which restores
+/// it: its variables and secrets come back with it. When the request names
+/// another branch than it had, that is a change of the code that receives
+/// them, and waits like [`environment_branch`].
+///
+/// Returns what the creation may restore; it checks that again under the
+/// project's lock, so an environment deleted after this read is refused, not
+/// restored unasked. With approvals off nothing is read here.
+pub(super) async fn environment_restore(
+    environments: &EnvironmentService,
+    call: RestoreCall<'_>,
+    project_id: i32,
+    name: &str,
+    branch: &str,
+) -> Result<RestoreOnBranch, Problem> {
+    let action = SensitiveAction::ChangeProjectSource { project_id };
+    if call.approved.is_none() && call.gate.allows(call.auth, &action).await {
+        return Ok(RestoreOnBranch::Allowed);
+    }
+    let restored = environments
+        .restored_on_another_branch(project_id, name, branch)
+        .await?;
+    let state = restored.as_ref().map(settings_fingerprint);
+    if restored.is_none() && call.approved.is_none() {
+        return Ok(RestoreOnBranch::Checked(None));
+    }
+    let project = environments.get_project(project_id).await?;
+    call.gate
+        .require(call.auth, call.metadata, call.approved, action, || {
+            ApprovalSubmission {
+                project_id: Some(project_id),
+                environment_id: restored.as_ref().map(|restored| restored.id),
+                required_permission: Permission::EnvironmentsCreate,
+                summary: format!(
+                    "Restoring the deleted environment '{name}' of project '{}' on another branch",
+                    project.name
+                ),
+                details: restored.as_ref().map_or_else(Vec::new, |restored| {
+                    vec![
+                        ApprovalDetail::new(
+                            "Restored",
+                            format!(
+                                "Environment {} comes back with the variables, secrets and \
+                                 settings it was deleted with",
+                                restored.id
+                            ),
+                        ),
+                        ApprovalDetail::new(
+                            "Branch",
+                            format!("{branch} (was {})", describe(&restored.branch)),
+                        ),
+                        ApprovalDetail::new(
+                            "Protected",
+                            if restored.protected { "Yes" } else { "No" },
+                        ),
+                    ]
+                }),
+                request: call.held,
+                precondition: state.clone(),
+            }
+        })
+        .await?;
+    Ok(RestoreOnBranch::Checked(state))
 }
 
 /// Turning an environment's protection off (ADR-136 D8). While approvals
@@ -687,5 +762,128 @@ mod tests {
             .expect_err("mismatch");
         assert_eq!(problem.status_code, StatusCode::CONFLICT);
         assert_eq!(problem.body["error_code"], "APPROVED_CHANGE_MISMATCH");
+    }
+    // -- creating under the name of a deleted environment ---------------------
+
+    use crate::services::environment_service::tests::{
+        hosting_project, make_env_model, make_service,
+    };
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    use temps_entities::environments;
+
+    fn deleted_environment(branch: &str) -> environments::Model {
+        environments::Model {
+            branch: Some(branch.to_string()),
+            deleted_at: Some(chrono::Utc::now()),
+            ..make_env_model(false, false)
+        }
+    }
+
+    /// Ask to create `staging` on `release` while the deleted environments of
+    /// that name are `deleted`.
+    async fn ask_restore(
+        decision: SensitiveActionDecision,
+        deleted: Vec<environments::Model>,
+        approved: Option<&ApprovedChange>,
+    ) -> (Result<RestoreOnBranch, Problem>, Vec<NewChangeRequest>) {
+        let (gate, recorded) = gate(decision);
+        let service = make_service(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([deleted])
+                .append_query_results([vec![hosting_project(
+                    temps_entities::source_type::SourceType::Git,
+                )]])
+                .into_connection(),
+        );
+        let result = environment_restore(
+            &service,
+            RestoreCall {
+                gate: &gate,
+                auth: &auth(),
+                metadata: &metadata(),
+                approved,
+                held: held(),
+            },
+            10,
+            "staging",
+            "release",
+        )
+        .await;
+        let recorded = recorded.0.lock().unwrap().clone();
+        (result, recorded)
+    }
+
+    #[tokio::test]
+    async fn restoring_a_deleted_environment_on_another_branch_waits_for_a_second_person() {
+        let deleted = deleted_environment("main");
+        let (result, recorded) = ask_restore(
+            SensitiveActionDecision::RequireApproval,
+            vec![deleted.clone()],
+            None,
+        )
+        .await;
+        let problem = result.expect_err("its secrets would reach other code");
+        assert_eq!(problem.body["error_code"], "APPROVAL_REQUIRED");
+        assert_eq!(problem.body["action"], "change_project_source");
+        assert_eq!(recorded[0].environment_id, Some(1));
+        assert_eq!(recorded[0].required_permission, "environments:create");
+        assert!(recorded[0]
+            .details
+            .iter()
+            .any(|detail| detail.label == "Branch" && detail.value == "release (was main)"));
+
+        // Approved, it restores that environment as it was asked about.
+        let precondition = recorded[0].precondition.clone();
+        assert_eq!(precondition, Some(settings_fingerprint(&deleted)));
+        let approved =
+            ApprovedChange::new(1, "change_project_source").with_precondition(precondition.clone());
+        let (result, _) = ask_restore(
+            SensitiveActionDecision::RequireApproval,
+            vec![deleted],
+            Some(&approved),
+        )
+        .await;
+        assert_eq!(
+            result.expect("approved"),
+            RestoreOnBranch::Checked(precondition.clone())
+        );
+
+        // Not one that was deleted on yet another branch meanwhile.
+        let approved =
+            ApprovedChange::new(1, "change_project_source").with_precondition(precondition);
+        let (result, _) = ask_restore(
+            SensitiveActionDecision::RequireApproval,
+            vec![deleted_environment("develop")],
+            Some(&approved),
+        )
+        .await;
+        assert_eq!(
+            result.expect_err("stale").body["error_code"],
+            "APPROVED_CHANGE_STALE"
+        );
+    }
+
+    #[tokio::test]
+    async fn restoring_on_the_same_branch_is_not_held_and_approvals_off_changes_nothing() {
+        let (result, recorded) = ask_restore(
+            SensitiveActionDecision::RequireApproval,
+            vec![deleted_environment("release")],
+            None,
+        )
+        .await;
+        assert_eq!(
+            result.expect("what was there before"),
+            RestoreOnBranch::Checked(None)
+        );
+        assert!(recorded.is_empty());
+
+        let (result, recorded) = ask_restore(
+            SensitiveActionDecision::Allow,
+            vec![deleted_environment("main")],
+            None,
+        )
+        .await;
+        assert_eq!(result.expect("approvals are off"), RestoreOnBranch::Allowed);
+        assert!(recorded.is_empty());
     }
 }
