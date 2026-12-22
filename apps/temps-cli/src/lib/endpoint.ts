@@ -39,7 +39,7 @@ import WebSocket from 'ws'
 import { credentials } from '../config/store.js'
 import { readRejectionBody, runSession, terminalSize } from '../commands/sandbox/shell.js'
 import { isQuietMode, setQuietMode } from '../ui/spinner.js'
-import { success } from '../ui/output.js'
+import { failure, success } from '../ui/output.js'
 
 /** How a field is read from the command line. */
 export type Scalar = 'string' | 'secret' | 'int' | 'number' | 'bool' | 'json' | 'strings' | 'ints' | 'file'
@@ -97,6 +97,9 @@ type Part<O, K extends 'path' | 'query' | 'body'> = O extends { [P in K]?: infer
 
 type OptionsOf<F> = F extends (options: infer O) => unknown ? Present<O> : never
 
+/** What an operation answers when it succeeds. */
+type ReplyOf<F> = F extends (options: never) => Promise<infer R> ? (R extends { data: infer D } ? Present<D> : never) : never
+
 type LooseFields = Record<string, string | { kind: string; help?: string; values?: readonly (string | number)[] }>
 
 /** Non-distributive: a union body (`oneOf`) is one table naming every variant's fields. */
@@ -133,6 +136,18 @@ interface BaseSpec {
    * JSON and invites the reader to treat one page as the total.
    */
   render?: (reply: unknown) => void
+}
+
+/** What a command that changes something can check in the reply. */
+interface ReplyCheck<O, R> {
+  /**
+   * What the reply shows was not done, or `undefined`. The reply is still
+   * printed; the message follows on stderr and the command exits non-zero.
+   *
+   * For a field an older server ignores: it answers 200 without having saved
+   * it. `body` is the request as sent, from flags, `--set` and `--from-file`.
+   */
+  unsaved?: (reply: R, body: Partial<Part<O, 'body'>>) => string | undefined
 }
 
 /** A table is required exactly when the operation has that part, so none can be forgotten. */
@@ -458,7 +473,7 @@ async function printEvents(stream: AsyncGenerator<unknown>, events: { event?: st
 export function endpoint<F extends (options: never) => unknown>(
   parent: Command,
   fn: F,
-  spec: EndpointSpec<OptionsOf<F>>,
+  spec: EndpointSpec<OptionsOf<F>> & ReplyCheck<OptionsOf<F>, ReplyOf<F>>,
 ): Command {
   const words = spec.name.trim().split(/\s+/)
   const leaf = words.pop() as string
@@ -614,16 +629,12 @@ export function endpoint<F extends (options: never) => unknown>(
     }
 
     const data = await call(what, () => invoke(request) as Promise<{ data?: unknown; error?: unknown; response?: Response }>)
-    if (!options.json && spec.render) {
-      spec.render(data)
-      return
-    }
     const items = listItems(data)
-    if (!options.json && items) {
-      printList(items, spec.description, 'Nothing to show')
-      return
-    }
-    output(data, { json: Boolean(options.json) }, spec.description, data === undefined ? 'Done' : undefined)
+    if (!options.json && spec.render) spec.render(data)
+    else if (!options.json && items) printList(items, spec.description, 'Nothing to show')
+    else output(data, { json: Boolean(options.json) }, spec.description, data === undefined ? 'Done' : undefined)
+    const unsaved = spec.unsaved?.(data as ReplyOf<F>, (requestBody ?? {}) as Partial<Part<OptionsOf<F>, 'body'>>)
+    if (unsaved) failure(unsaved)
   })
   return cmd
 }

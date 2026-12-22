@@ -32,6 +32,7 @@ import {
   updateMonitor,
 } from '../../api/sdk.gen.js'
 import { endpoint, topGroup } from '../../lib/endpoint.js'
+import { unsavedFailureThreshold } from './targets.js'
 
 export function registerMonitorsEndpoints(program: Command): void {
   const group = topGroup(program, 'monitors', "monitors")
@@ -56,6 +57,8 @@ export function registerMonitorsEndpoints(program: Command): void {
       failure_threshold: { kind: 'int', help: "Failed checks in a row that open an outage, 1 to 10; 1 goes back to the default" },
       name: { kind: 'string', help: "Display name; 1 to 255 characters after trimming" },
     },
+    unsaved: (monitor, { failure_threshold }) =>
+      unsavedFailureThreshold(monitor.id, failure_threshold ?? undefined, monitor.failure_threshold),
   })
 
   endpoint(group, getBucketedStatus, {
