@@ -1,13 +1,17 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! A local plaintext SMTP server that goes silent where a test tells it to.
+//! A local SMTP server that goes silent where a test tells it to.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tokio_rustls::TlsAcceptor;
+
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 /// What one connection does. A silent connection stays open and is read until
 /// the client closes it.
@@ -25,6 +29,11 @@ pub(crate) enum Behaviour {
     StallAfterMessage,
     /// Accept one message, then close the connection.
     CloseAfterMessage,
+    /// Accept everything once STARTTLS has encrypted the connection, with a
+    /// self-signed certificate, and no message before that.
+    StartTls,
+    /// Accept everything over TLS from the first byte (SMTPS).
+    ImplicitTls,
 }
 
 pub(crate) struct SmtpStub {
@@ -63,7 +72,7 @@ impl SmtpStub {
                 let behaviour = behaviours[index.min(behaviours.len() - 1)];
                 let (received, closed) = (received.clone(), closed.clone());
                 tokio::spawn(async move {
-                    serve(stream, behaviour, &received).await;
+                    serve(Box::new(stream), behaviour, &received).await;
                     closed.add_permits(1);
                 });
             }
@@ -89,10 +98,30 @@ impl SmtpStub {
     }
 }
 
-async fn serve(stream: TcpStream, behaviour: Behaviour, received: &Mutex<Vec<String>>) {
-    let (read, mut write) = stream.into_split();
-    let mut read = BufReader::new(read);
-    if behaviour != Behaviour::Silent && write.write_all(b"220 stub ESMTP\r\n").await.is_err() {
+fn self_signed() -> TlsAcceptor {
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der());
+    let config =
+        rustls::ServerConfig::builder_with_provider(temps_core::tls_provider::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certified.cert.der().clone()], key.unwrap())
+            .unwrap();
+    TlsAcceptor::from(Arc::new(config))
+}
+
+async fn serve(stream: Box<dyn Stream>, behaviour: Behaviour, received: &Mutex<Vec<String>>) {
+    let mut stream = BufReader::new(stream);
+    let mut encrypted = false;
+    if behaviour == Behaviour::ImplicitTls {
+        let Ok(tls) = self_signed().accept(stream.into_inner()).await else {
+            return;
+        };
+        stream = BufReader::new(Box::new(tls));
+        encrypted = true;
+    }
+    if behaviour != Behaviour::Silent && stream.write_all(b"220 stub ESMTP\r\n").await.is_err() {
         return;
     }
     let mut recipient = String::new();
@@ -100,7 +129,7 @@ async fn serve(stream: TcpStream, behaviour: Behaviour, received: &Mutex<Vec<Str
     let mut silent = behaviour == Behaviour::Silent;
     while !silent {
         let mut line = String::new();
-        if matches!(read.read_line(&mut line).await, Ok(0) | Err(_)) {
+        if matches!(stream.read_line(&mut line).await, Ok(0) | Err(_)) {
             return;
         }
         let line = line.trim_end();
@@ -116,7 +145,7 @@ async fn serve(stream: TcpStream, behaviour: Behaviour, received: &Mutex<Vec<Str
                     continue;
                 }
                 Behaviour::CloseAfterMessage => {
-                    let _ = write.write_all(b"250 queued\r\n").await;
+                    let _ = stream.write_all(b"250 queued\r\n").await;
                     return;
                 }
                 _ => "250 queued\r\n",
@@ -127,8 +156,19 @@ async fn serve(stream: TcpStream, behaviour: Behaviour, received: &Mutex<Vec<Str
         } else if line.starts_with("EHLO") {
             "250-stub\r\n250-STARTTLS\r\n250 AUTH PLAIN\r\n"
         } else if line == "STARTTLS" {
+            if behaviour == Behaviour::StartTls {
+                let _ = stream.write_all(b"220 go ahead\r\n").await;
+                let Ok(tls) = self_signed().accept(stream.into_inner()).await else {
+                    return;
+                };
+                stream = BufReader::new(Box::new(tls));
+                encrypted = true;
+                continue;
+            }
             silent = behaviour == Behaviour::StallInTls;
             "220 go ahead\r\n"
+        } else if behaviour == Behaviour::StartTls && !encrypted {
+            "530 encrypt the connection first\r\n"
         } else if line.starts_with("AUTH") {
             "235 welcome\r\n"
         } else if line.starts_with("RCPT TO:<reject") {
@@ -140,15 +180,15 @@ async fn serve(stream: TcpStream, behaviour: Behaviour, received: &Mutex<Vec<Str
             in_message = true;
             "354 go ahead\r\n"
         } else if line == "QUIT" {
-            let _ = write.write_all(b"221 bye\r\n").await;
+            let _ = stream.write_all(b"221 bye\r\n").await;
             return;
         } else {
             "250 ok\r\n"
         };
-        if write.write_all(reply.as_bytes()).await.is_err() {
+        if stream.write_all(reply.as_bytes()).await.is_err() || stream.flush().await.is_err() {
             return;
         }
     }
     let mut ignored = Vec::new();
-    let _ = read.read_to_end(&mut ignored).await;
+    let _ = stream.read_to_end(&mut ignored).await;
 }

@@ -34,6 +34,7 @@ fn mailer(stub: &SmtpStub, limits: SmtpLimits) -> SmtpMailer {
 fn tls_parameters() -> lettre::transport::smtp::client::TlsParameters {
     TlsParametersBuilder::new("127.0.0.1".to_string())
         .dangerous_accept_invalid_certs(true)
+        .dangerous_accept_invalid_hostnames(true)
         .build()
         .unwrap()
 }
@@ -319,4 +320,55 @@ fn address_families_take_turns_so_a_blocked_one_does_not_use_up_the_limit() {
     // The second family is reached with time left to finish connecting.
     let limits = SmtpLimits::default();
     assert!(limits.address * 2 < limits.open);
+}
+
+#[tokio::test]
+async fn messages_are_sent_over_an_encrypted_connection() {
+    for (behaviour, tls) in [
+        (Behaviour::StartTls, Tls::Required(tls_parameters())),
+        (Behaviour::StartTls, Tls::Opportunistic(tls_parameters())),
+        (Behaviour::ImplicitTls, Tls::Wrapper(tls_parameters())),
+    ] {
+        let stub = SmtpStub::start(&[behaviour]).await;
+        let mailer = SmtpMailer {
+            tls,
+            credentials: Some(Credentials::new("mailer".into(), "hunter2".into())),
+            ..mailer(&stub, patient())
+        };
+        let mut session = mailer.session();
+        for recipient in ["a@example.com", "b@example.com"] {
+            within_test_limit(session.send(&message_to(recipient)))
+                .await
+                .unwrap_or_else(|error| panic!("{behaviour:?}: {error}"));
+        }
+        within_test_limit(session.finish()).await;
+        assert_eq!(stub.received(), ["a@example.com", "b@example.com"]);
+        assert_eq!(stub.connections(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_certificate_nobody_vouches_for_is_refused() {
+    let strict = || {
+        TlsParametersBuilder::new("localhost".to_string())
+            .build()
+            .unwrap()
+    };
+    for (behaviour, tls) in [
+        (Behaviour::StartTls, Tls::Required(strict())),
+        (Behaviour::StartTls, Tls::Opportunistic(strict())),
+        (Behaviour::ImplicitTls, Tls::Wrapper(strict())),
+    ] {
+        let stub = SmtpStub::start(&[behaviour]).await;
+        let mailer = SmtpMailer {
+            tls,
+            ..mailer(&stub, patient())
+        };
+        let refused = within_test_limit(mailer.session().send(&message_to("a@example.com"))).await;
+        assert!(
+            matches!(refused, Err(SmtpSendError::Refused(_))),
+            "{behaviour:?}: {refused:?}"
+        );
+        assert!(stub.received().is_empty(), "{behaviour:?}");
+    }
 }

@@ -3,7 +3,7 @@
 
 use crate::delivery::{
     BoundedProvider, Deadline, DeliveryTimeout, HttpLimits, CLOUD_DELIVERY_TIMEOUT,
-    DELIVERY_TIMEOUT, RECIPIENTS_TIMEOUT, RESOLVE_TIMEOUT,
+    DELIVERY_TIMEOUT, MAX_CONCURRENT_DELIVERIES, RECIPIENTS_TIMEOUT, RESOLVE_TIMEOUT,
 };
 use crate::error::{config_parse_reason, webhook_url_display, NotificationError, Result};
 use crate::smtp::{SmtpLimits, SmtpMailer, SmtpSendError};
@@ -15,7 +15,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use futures::future::join_all;
+use futures::{stream, StreamExt};
 use lettre::{
     message::{header::ContentType, Mailbox, MultiPart, SinglePart},
     transport::smtp::{
@@ -2447,6 +2447,31 @@ impl NotificationProvider for WebhookProvider {
     }
 }
 
+/// Send `notification` through every provider and count those that accepted it.
+///
+/// They run at the same time, so one that stalls until its timeout does not
+/// hold back the others, up to [`MAX_CONCURRENT_DELIVERIES`] of them.
+async fn send_to_all(
+    providers: &[&dyn NotificationProvider],
+    notification: &Notification,
+) -> usize {
+    let sends: Vec<_> = providers
+        .iter()
+        .map(|provider| provider.send(notification))
+        .collect();
+    // Unordered, so that a finished send makes room at once. In order, it would
+    // keep its place until every stalled one before it ended.
+    let mut results = stream::iter(sends).buffer_unordered(MAX_CONCURRENT_DELIVERIES);
+    let mut accepted = 0;
+    while let Some(result) = results.next().await {
+        match result {
+            Ok(()) => accepted += 1,
+            Err(e) => error!("Failed to send notification via provider: {}", e),
+        }
+    }
+    accepted
+}
+
 pub struct NotificationService {
     db: Arc<DatabaseConnection>,
     encryption_service: Arc<temps_core::EncryptionService>,
@@ -2838,26 +2863,14 @@ impl NotificationService {
             }
         }
 
-        // Resolve routes and deliver once to each matching provider, all at
-        // the same time: one that stalls until its timeout must not hold back
-        // the others.
+        // Resolve routes and deliver once to each matching provider.
         let providers = self
             .get_enabled_providers(&notification)
             .await
             .map_err(|source| NotificationError::ProviderResolution { source })?;
-        let results = join_all(
-            providers
-                .iter()
-                .map(|provider| provider.send(&notification)),
-        )
-        .await;
-        let mut accepted = 0;
-        for result in results {
-            match result {
-                Ok(()) => accepted += 1,
-                Err(e) => error!("Failed to send notification via provider: {}", e),
-            }
-        }
+        let providers: Vec<&dyn NotificationProvider> =
+            providers.iter().map(|provider| provider.as_ref()).collect();
+        let accepted = send_to_all(&providers, &notification).await;
 
         Ok(Delivery::Sent {
             row: Box::new(inserted),
@@ -3718,7 +3731,7 @@ impl NotificationService {
         // Together, so the operator waits for the slowest provider and not for
         // the sum of every one that stalls.
         let notification = &notification;
-        let deliveries = join_all(providers.into_iter().map(|provider| async move {
+        let sends = providers.into_iter().map(|provider| async move {
             let (status, message) = if !provider.enabled {
                 (
                     RouteTestDeliveryStatus::SkippedDisabled,
@@ -3764,8 +3777,13 @@ impl NotificationService {
                 status,
                 message,
             }
-        }))
-        .await;
+        });
+        let mut deliveries: Vec<_> = stream::iter(sends)
+            .buffer_unordered(MAX_CONCURRENT_DELIVERIES)
+            .collect()
+            .await;
+        // Report them in the order the route lists them.
+        deliveries.sort_by_key(|delivery| delivery.provider_id);
 
         Ok(NotificationRouteTestResult {
             route_id: route.id,

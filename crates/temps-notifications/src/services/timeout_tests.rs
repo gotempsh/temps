@@ -471,6 +471,7 @@ async fn a_route_test_waits_for_its_slowest_provider_only() {
         "{:?}",
         started.elapsed()
     );
+    assert_eq!(stub.connections(), 2);
     let ids: Vec<i32> = result.deliveries.iter().map(|d| d.provider_id).collect();
     assert_eq!(ids, [7, 8], "the results keep the route's order");
     for delivery in result.deliveries {
@@ -478,5 +479,46 @@ async fn a_route_test_waits_for_its_slowest_provider_only() {
         let message = delivery.message.unwrap();
         let named = format!("email notification provider {}", delivery.provider_id);
         assert!(message.contains(&named), "{message}");
+    }
+}
+
+/// More providers than may be sent to at once: the connections open together
+/// stay under the limit, and every provider still gets its turn.
+#[tokio::test(start_paused = true)]
+async fn a_notification_opens_a_bounded_number_of_connections() {
+    let server = CountingProvider::default();
+    let count = MAX_CONCURRENT_DELIVERIES * 2 + 1;
+    let sends: Vec<_> = (0..count).map(|_| server.clone()).collect();
+    let accepted = send_to_all(&sends.iter().map(|p| p as _).collect::<Vec<_>>(), &alert()).await;
+    assert_eq!(accepted, count);
+    assert_eq!(
+        server.most.load(Ordering::SeqCst),
+        MAX_CONCURRENT_DELIVERIES
+    );
+}
+
+/// Counts how many sends are under way at the same time.
+#[derive(Clone, Default)]
+struct CountingProvider {
+    now: Arc<AtomicUsize>,
+    most: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl NotificationProvider for CountingProvider {
+    async fn initialize(&mut self, _db: Arc<DatabaseConnection>) -> Result<()> {
+        Ok(())
+    }
+
+    async fn send(&self, _notification: &Notification) -> Result<()> {
+        let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        tokio::time::sleep(SHORT).await;
+        self.now.fetch_sub(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn health_check(&self) -> Result<bool> {
+        Ok(true)
     }
 }

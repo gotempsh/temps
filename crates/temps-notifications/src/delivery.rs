@@ -42,6 +42,12 @@ pub(crate) const RECIPIENTS_TIMEOUT: Duration = Duration::from_secs(150);
 /// three attempts of 10 seconds each, under one id Cloud accepts only once.
 pub(crate) const CLOUD_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Most providers one notification is sent through at the same time. Each one
+/// can hold a connection and a database query, so the number an operator
+/// configures must not decide how many are open at once. Any others start as
+/// soon as one of these ends, so they wait only when this many stall together.
+pub(crate) const MAX_CONCURRENT_DELIVERIES: usize = 16;
+
 /// Longest a destination's host name may take to resolve.
 pub(crate) const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 
