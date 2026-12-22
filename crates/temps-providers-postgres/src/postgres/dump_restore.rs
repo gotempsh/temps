@@ -1,0 +1,743 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Restoring managed PostgreSQL from a `pg_dumpall` or `pg_dump` backup.
+//!
+//! The backup is requested from S3 once and streamed into the container's
+//! `psql` or `pg_restore`, which decompresses it on the way: nothing the size
+//! of the dump is stored in the host's temporary directory (often in memory),
+//! on a disk or in Docker's logs. Only the start of it ([`HEAD_LIMIT`]) is
+//! held and checked before the target is written to, so damage further in is
+//! found once the restore reaches it, and fails it.
+
+use super::*;
+use crate::dump_filter::{is_cluster_dump, PG_DUMPALL_RESTORE_FILTER_AWK};
+use crate::externalsvc::exec_util::{keep_tail, restore_tool_outcome, RESTORE_ERROR_TAIL};
+use crate::externalsvc::{ExternalService, RestoreCancelled, RestoreGate, ServiceConfig};
+use aws_sdk_s3::error::DisplayErrorContext;
+use aws_sdk_s3::operation::get_object::GetObjectOutput;
+use aws_sdk_s3::primitives::ByteStream;
+use axum::body::Bytes;
+use bollard::container::LogOutput;
+use bollard::exec::{CreateExecOptions, StartExecResults};
+use flate2::write::MultiGzDecoder;
+use futures::StreamExt;
+use std::io::Write;
+use std::time::Duration;
+use temps_core::retry::RetryConfig;
+use tokio::io::AsyncWriteExt;
+use tracing::{debug, info, warn};
+
+/// How much of the compressed backup is held in memory and checked before the
+/// target is written to. `pg_dumpall` writes every role before the first
+/// database, and this holds tens of thousands of them.
+const HEAD_LIMIT: usize = 4 * 1024 * 1024;
+/// How much of a dump's text tells what kind it is.
+const HEADER_BYTES: usize = 512;
+/// Enough of a line to recognise [`names_project_login`]'s statements.
+const LINE_PREFIX_BYTES: usize = 64;
+/// How long S3 may send nothing while the restore waits for it.
+const S3_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the replay may go on once its connection to Temps ended. It can
+/// still be working on what it received, such as a large index.
+const REPLAY_END_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// How long Docker may fail to say whether the replay ended.
+const REPLAY_UNKNOWN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Why a backup could not be read from S3.
+#[derive(Debug, thiserror::Error)]
+enum DumpReadError {
+    #[error("requesting s3://{bucket}/{key} from byte {offset} failed: {reason}")]
+    Request {
+        bucket: String,
+        key: String,
+        offset: u64,
+        reason: String,
+        retryable: bool,
+    },
+    #[error("reading s3://{bucket}/{key} failed after {read} of {size} bytes: {reason}")]
+    Read {
+        bucket: String,
+        key: String,
+        read: u64,
+        size: u64,
+        reason: String,
+    },
+    #[error("s3://{bucket}/{key} could not be continued from byte {offset}: {reason}")]
+    Changed {
+        bucket: String,
+        key: String,
+        offset: u64,
+        reason: String,
+    },
+    #[error("the store did not report the size of s3://{bucket}/{key}")]
+    UnknownSize { bucket: String, key: String },
+    #[error(
+        "s3://{bucket}/{key} has {actual} bytes, but the backup was recorded with {recorded}: \
+         the stored file is incomplete or was replaced"
+    )]
+    SizeMismatch {
+        bucket: String,
+        key: String,
+        actual: u64,
+        recorded: i64,
+    },
+    #[error("s3://{bucket}/{key} is not a complete gzip file: {reason}")]
+    Damaged {
+        bucket: String,
+        key: String,
+        reason: String,
+    },
+}
+
+impl DumpReadError {
+    fn is_retryable(&self) -> bool {
+        match self {
+            Self::Request { retryable, .. } => *retryable,
+            Self::Read { .. } => true,
+            Self::Changed { .. }
+            | Self::UnknownSize { .. }
+            | Self::SizeMismatch { .. }
+            | Self::Damaged { .. } => false,
+        }
+    }
+}
+
+/// A backup being read from S3, once. A connection that drops (a store closes
+/// one that is idle while PostgreSQL builds an index) is continued from the
+/// next byte, only if the object is still the same.
+struct DumpObject {
+    client: aws_sdk_s3::Client,
+    bucket: String,
+    key: String,
+    etag: Option<String>,
+    size: u64,
+    read: u64,
+    body: ByteStream,
+}
+
+impl DumpObject {
+    async fn open(
+        client: &aws_sdk_s3::Client,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Self, DumpReadError> {
+        let response = get_from(client, bucket, key, 0, None).await?;
+        let size = response
+            .content_length()
+            .and_then(|size| u64::try_from(size).ok())
+            .ok_or_else(|| DumpReadError::UnknownSize {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+            })?;
+        Ok(Self {
+            client: client.clone(),
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            etag: response.e_tag().map(str::to_string),
+            size,
+            read: 0,
+            body: response.body,
+        })
+    }
+
+    /// The next bytes, or `None` once all [`Self::size`] bytes were returned.
+    async fn next(&mut self) -> Result<Option<Bytes>, DumpReadError> {
+        if self.read == self.size {
+            return Ok(None);
+        }
+        let chunk = match read_chunk(&mut self.body).await {
+            Ok(chunk) => chunk,
+            Err(reason) => {
+                warn!(
+                    bucket = %self.bucket, key = %self.key, read = self.read, size = self.size,
+                    %reason, "the backup's download was interrupted; continuing it"
+                );
+                let (body, chunk) = RetryConfig::new(8)
+                    .with_max_delay(Duration::from_secs(60))
+                    .retry_if(|| self.resume(), DumpReadError::is_retryable)
+                    .await?;
+                self.body = body;
+                chunk
+            }
+        };
+        let read = self.read + chunk.len() as u64;
+        if read > self.size {
+            return Err(self.changed("the store sent more than the object's size".to_string()));
+        }
+        self.read = read;
+        Ok(Some(chunk))
+    }
+
+    /// Request the rest of the object, and its first bytes: a connection that
+    /// delivers nothing counts as a failed attempt.
+    async fn resume(&self) -> Result<(ByteStream, Bytes), DumpReadError> {
+        let etag = self.etag.as_deref();
+        let response = get_from(&self.client, &self.bucket, &self.key, self.read, etag).await?;
+        if response.e_tag() != etag {
+            return Err(self.changed("the object was replaced meanwhile".to_string()));
+        }
+        let range = response.content_range().unwrap_or_default();
+        if self.read > 0 && !range.starts_with(&format!("bytes {}-", self.read)) {
+            return Err(self.changed(format!("the store answered with the range '{range}'")));
+        }
+        let mut body = response.body;
+        let chunk = read_chunk(&mut body)
+            .await
+            .map_err(|reason| DumpReadError::Read {
+                bucket: self.bucket.clone(),
+                key: self.key.clone(),
+                read: self.read,
+                size: self.size,
+                reason,
+            })?;
+        Ok((body, chunk))
+    }
+
+    fn changed(&self, reason: String) -> DumpReadError {
+        DumpReadError::Changed {
+            bucket: self.bucket.clone(),
+            key: self.key.clone(),
+            offset: self.read,
+            reason,
+        }
+    }
+}
+
+async fn get_from(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    key: &str,
+    offset: u64,
+    etag: Option<&str>,
+) -> Result<GetObjectOutput, DumpReadError> {
+    let request = client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .set_if_match(etag.map(str::to_string))
+        .set_range((offset > 0).then(|| format!("bytes={offset}-")));
+    let failed = |reason: String, retryable: bool| DumpReadError::Request {
+        bucket: bucket.to_string(),
+        key: key.to_string(),
+        offset,
+        reason,
+        retryable,
+    };
+    match tokio::time::timeout(S3_READ_TIMEOUT, request.send()).await {
+        Ok(Ok(response)) => Ok(response),
+        Ok(Err(error)) => match error.raw_response().map(|raw| raw.status().as_u16()) {
+            Some(412) => Err(DumpReadError::Changed {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                offset,
+                reason: "the object was replaced meanwhile".to_string(),
+            }),
+            status => Err(failed(
+                DisplayErrorContext(&error).to_string(),
+                !matches!(status, Some(400..=407 | 409..=428 | 430..=499)),
+            )),
+        },
+        Err(_) => Err(failed(
+            format!("no answer within {}s", S3_READ_TIMEOUT.as_secs()),
+            true,
+        )),
+    }
+}
+
+async fn read_chunk(body: &mut ByteStream) -> Result<Bytes, String> {
+    match tokio::time::timeout(S3_READ_TIMEOUT, body.try_next()).await {
+        Ok(Ok(Some(chunk))) => Ok(chunk),
+        Ok(Ok(None)) => Err("the connection ended early".to_string()),
+        Ok(Err(error)) => Err(DisplayErrorContext(&error).to_string()),
+        Err(_) => Err(format!("no data for {}s", S3_READ_TIMEOUT.as_secs())),
+    }
+}
+
+/// The start of a backup: what it says about the whole, and its compressed
+/// bytes, which are sent on rather than requested again.
+struct DumpHead {
+    chunks: Vec<Bytes>,
+    /// Whether it is a `pg_dumpall` dump.
+    cluster: bool,
+    /// Whether it creates project logins, or has too many roles to tell.
+    project_logins: bool,
+}
+
+/// Open the backup and check what can be checked before the target is
+/// touched: its size, and that it starts as (or, when it fits in
+/// [`HEAD_LIMIT`], is) a gzip file.
+async fn open_dump(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    key: &str,
+    recorded_size: Option<i64>,
+) -> Result<(DumpObject, DumpHead), DumpReadError> {
+    let mut object = DumpObject::open(client, bucket, key).await?;
+    // Some backups are recorded with 0 for an unknown size.
+    if let Some(recorded) = recorded_size.filter(|size| *size > 0) {
+        if u64::try_from(recorded) != Ok(object.size) {
+            return Err(DumpReadError::SizeMismatch {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                actual: object.size,
+                recorded,
+            });
+        }
+    }
+
+    let damaged = |error: std::io::Error| DumpReadError::Damaged {
+        bucket: bucket.to_string(),
+        key: key.to_string(),
+        reason: error.to_string(),
+    };
+    let mut decoder = MultiGzDecoder::new(HeadScan::default());
+    let mut chunks = Vec::new();
+    let mut held = 0;
+    while held < HEAD_LIMIT {
+        let Some(chunk) = object.next().await? else {
+            decoder.try_finish().map_err(damaged)?;
+            decoder.get_mut().end_globals();
+            break;
+        };
+        decoder.write_all(&chunk).map_err(damaged)?;
+        held += chunk.len();
+        chunks.push(chunk);
+    }
+    let scan = decoder.get_ref();
+    let head = DumpHead {
+        chunks,
+        cluster: is_cluster_dump(&String::from_utf8_lossy(&scan.header)),
+        project_logins: scan.project_logins || !scan.globals_ended,
+    };
+    Ok((object, head))
+}
+
+/// Reads the text of a dump up to its first database, keeping none of it.
+#[derive(Default)]
+struct HeadScan {
+    header: Vec<u8>,
+    /// The start of the current line.
+    line: Vec<u8>,
+    globals_ended: bool,
+    project_logins: bool,
+}
+
+impl HeadScan {
+    fn end_line(&mut self) {
+        self.project_logins |= names_project_login(&self.line);
+        self.globals_ended |= self.line.starts_with(b"\\connect ");
+        self.line.clear();
+    }
+
+    fn end_globals(&mut self) {
+        if !self.globals_ended {
+            self.end_line();
+            self.globals_ended = true;
+        }
+    }
+}
+
+impl Write for HeadScan {
+    fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+        let header = HEADER_BYTES - self.header.len();
+        self.header.extend(text.iter().take(header));
+        for (index, part) in text.split(|byte| *byte == b'\n').enumerate() {
+            if self.globals_ended {
+                break;
+            }
+            if index > 0 {
+                self.end_line();
+            }
+            let room = LINE_PREFIX_BYTES - self.line.len();
+            self.line.extend(part.iter().take(room));
+        }
+        Ok(text.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Whether `line` (or its first [`LINE_PREFIX_BYTES`]) is one of the
+/// statements `pg_dumpall` recreates a project login with.
+fn names_project_login(line: &[u8]) -> bool {
+    let Some(name) = [&b"CREATE ROLE "[..], b"ALTER ROLE "]
+        .iter()
+        .find_map(|statement| line.strip_prefix(*statement))
+    else {
+        return false;
+    };
+    let name = name.strip_prefix(b"\"").unwrap_or(name);
+    let Some((id, rest)) = name
+        .strip_prefix(super::project_login::ROLE_PREFIX.as_bytes())
+        .and_then(|id| id.split_at_checked(32))
+    else {
+        return false;
+    };
+    let rest = rest.strip_prefix(b"\"").unwrap_or(rest);
+    id.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        && matches!(rest.first(), None | Some(b' ' | b';'))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DumpFormat {
+    /// `pg_dumpall`: goes through the filter that lets the statements a live
+    /// server refuses by design succeed (see [`crate::dump_filter`]), from the
+    /// `postgres` database the dump expects to start in.
+    Cluster,
+    /// `pg_dump` as SQL.
+    Plain,
+    /// `pg_dump -Fc`, from before backups were written as SQL.
+    Custom,
+}
+
+impl DumpFormat {
+    fn tool(self) -> &'static str {
+        match self {
+            Self::Cluster | Self::Plain => "psql",
+            Self::Custom => "pg_restore",
+        }
+    }
+
+    /// A POSIX `sh` script that applies the compressed dump on its standard
+    /// input as `$TEMPS_RESTORE_USER`, storing none of it.
+    ///
+    /// `psql` exits 0 for a dump that was cut short, so the script succeeds
+    /// only when every stage did; `sh` has no `pipefail`, so each stage writes
+    /// its status to a descriptor the script captures. It exits with the
+    /// tool's own failure, or 70 when only another stage failed.
+    ///
+    /// SQL that was cut short is followed by a line that is not SQL: `psql`
+    /// runs an unfinished last statement, and half of
+    /// `DROP DATABASE orders_old;` names another database.
+    fn replay_script(self) -> String {
+        const CUT_SHORT: &str =
+            "[ $r = 0 ] || printf '\\ntemps: the backup ended before its end\\n'";
+        let psql = "psql -X -v ON_ERROR_STOP=1 --no-password -U \"$TEMPS_RESTORE_USER\"";
+        let filter = "{ awk \"$TEMPS_RESTORE_FILTER\"; echo \"awk=$?\" >&4; } | ";
+        let (cut_short, filter, tool, complete) = match self {
+            Self::Cluster => (
+                CUT_SHORT,
+                filter,
+                format!("{psql} -d postgres -f - >&3; r=$?"),
+                "gzip=0 awk=0 tool=0",
+            ),
+            Self::Plain => (
+                CUT_SHORT,
+                "",
+                format!("{psql} -f - >&3; r=$?"),
+                "gzip=0 tool=0",
+            ),
+            // It stops at the last entry it needs: read the rest, so gzip can
+            // finish and check it.
+            Self::Custom => (
+                ":",
+                "",
+                "pg_restore --verbose --clean --if-exists --no-password \
+                 -U \"$TEMPS_RESTORE_USER\" -d \"$TEMPS_RESTORE_USER\" >&3; r=$?; \
+                 [ $r != 0 ] || cat >/dev/null"
+                    .to_string(),
+                "gzip=0 tool=0",
+            ),
+        };
+        format!(
+            "exec 3>&1\n\
+             s=$({{ {{ gzip -dc; r=$?; echo \"gzip=$r\" >&4; {cut_short}; }} | {filter}\
+             {{ {tool}; echo \"tool=$r\" >&4; }}; }} 4>&1)\n\
+             s=$(echo $s)\n\
+             [ \"$s\" = '{complete}' ] && exit 0\n\
+             case \"$s\" in *gzip=0*|*gzip=141*) ;; \
+             *) echo 'temps: the backup is damaged or did not arrive whole' >&2 ;; esac\n\
+             echo \"temps: the restore did not complete: $s\" >&2\n\
+             r=${{s##*tool=}}; r=${{r%%[!0-9]*}}\n\
+             [ \"${{r:-0}}\" = 0 ] && exit 70\n\
+             exit \"$r\""
+        )
+    }
+}
+
+/// Where a dump is restored to, and as whom.
+struct DumpTarget<'a> {
+    container: &'a str,
+    username: &'a str,
+    password: &'a str,
+}
+
+/// Returns once `gate` reports a cancellation.
+async fn cancelled(gate: &dyn RestoreGate) {
+    while !gate.is_cancelled() {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+impl PostgresService {
+    /// Restore a logical backup (a `.sql.gz` or `.pgdump.gz` object).
+    /// `recorded_size` is the size Temps stored for it, when known.
+    pub(super) async fn restore_from_legacy(
+        &self,
+        s3_client: &aws_sdk_s3::Client,
+        backup_location: &str,
+        recorded_size: Option<i64>,
+        s3_source: &temps_entities::s3_sources::Model,
+        service_config: ServiceConfig,
+        gate: &dyn RestoreGate,
+    ) -> Result<()> {
+        info!("Restoring from legacy backup format: {}", backup_location);
+
+        // Ensure container is running before attempting restore
+        self.start().await?;
+
+        let postgres_config = self.get_postgres_config(service_config)?;
+        self.restore_dump(
+            s3_client,
+            &s3_source.bucket_name,
+            backup_location,
+            recorded_size,
+            &DumpTarget {
+                container: &self.get_live_container_name(&postgres_config),
+                username: &postgres_config.username,
+                password: &postgres_config.password,
+            },
+            gate,
+        )
+        .await?;
+
+        info!("Legacy PostgreSQL restore completed successfully");
+        Ok(())
+    }
+
+    async fn restore_dump(
+        &self,
+        s3_client: &aws_sdk_s3::Client,
+        bucket: &str,
+        key: &str,
+        recorded_size: Option<i64>,
+        target: &DumpTarget<'_>,
+        gate: &dyn RestoreGate,
+    ) -> Result<()> {
+        let (object, head) = tokio::select! {
+            biased;
+            () = cancelled(gate) => {
+                return Err(RestoreCancelled { target: self.name.clone() }.into());
+            }
+            opened = open_dump(s3_client, bucket, key, recorded_size) => {
+                opened.map_err(|error| {
+                    EngineError::failed(
+                        &self.name,
+                        format!("Cannot restore the backup: {error}. No data was changed"),
+                    )
+                })?
+            }
+        };
+
+        // Last safe point: nothing has been written to the target yet.
+        gate.begin_target_writes().await?;
+
+        let format = match (key.ends_with(".sql.gz"), head.cluster) {
+            (true, true) => DumpFormat::Cluster,
+            (true, false) => DumpFormat::Plain,
+            (false, _) => DumpFormat::Custom,
+        };
+        self.replay_dump(object, head, format, target).await
+    }
+
+    /// Stream the dump into one exec that applies it, and wait for its end.
+    async fn replay_dump(
+        &self,
+        mut object: DumpObject,
+        head: DumpHead,
+        format: DumpFormat,
+        target: &DumpTarget<'_>,
+    ) -> Result<()> {
+        let container = target.container;
+        let cluster = format == DumpFormat::Cluster;
+        let mut script = format.replay_script();
+        let mut env = vec![
+            format!("PGPASSWORD={}", target.password),
+            format!("TEMPS_RESTORE_USER={}", target.username),
+        ];
+        if cluster {
+            script =
+                super::project_login::ProjectLoginAccess::guarded_cluster_dump_command(&script);
+            env.extend([
+                format!("PGUSER={}", target.username),
+                "PGHOST=".to_string(),
+                "PGHOSTADDR=".to_string(),
+                format!("TEMPS_RESTORE_FILTER={PG_DUMPALL_RESTORE_FILTER_AWK}"),
+                format!(
+                    "TEMPS_RESTORE_HAS_PROJECT_LOGINS={}",
+                    i32::from(head.project_logins)
+                ),
+            ]);
+        }
+        let exec = self
+            .docker
+            .create_exec(
+                container,
+                CreateExecOptions {
+                    cmd: Some(vec!["sh".to_string(), "-c".to_string(), script]),
+                    env: Some(env),
+                    user: cluster.then(|| "postgres".to_string()),
+                    attach_stdin: Some(true),
+                    attach_stdout: Some(true),
+                    attach_stderr: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| {
+                EngineError::failed(&self.name, format!("Failed to create exec: {}", e))
+            })?;
+        let StartExecResults::Attached {
+            mut output,
+            mut input,
+        } = self.docker.start_exec(&exec.id, None).await?
+        else {
+            return Err(EngineError::failed(
+                &self.name,
+                format!("The restore in container '{container}' started detached"),
+            ));
+        };
+
+        let mut sent = 0_u64;
+        let mut stderr_tail = String::new();
+        let mut read_error = None;
+        {
+            let feed = async {
+                let mut held = head.chunks.into_iter();
+                loop {
+                    let chunk = match held.next() {
+                        Some(chunk) => chunk,
+                        None => match object.next().await {
+                            Ok(Some(chunk)) => chunk,
+                            Ok(None) => break,
+                            Err(error) => {
+                                read_error = Some(error);
+                                break;
+                            }
+                        },
+                    };
+                    if let Err(error) = input.write_all(&chunk).await {
+                        // The tool stopped, or Docker did: the exit says which.
+                        debug!(%container, %error, "the restore stopped reading the dump");
+                        break;
+                    }
+                    sent += chunk.len() as u64;
+                }
+                // Also after a failure: the tool only stops at the end of its
+                // input, and gzip then finds the dump incomplete.
+                let _ = input.shutdown().await;
+            };
+            let drain = async {
+                while let Some(Ok(frame)) = output.next().await {
+                    match frame {
+                        LogOutput::StdErr { message } => {
+                            let stderr = String::from_utf8_lossy(&message);
+                            debug!("{} stderr: {}", format.tool(), stderr);
+                            keep_tail(&mut stderr_tail, &stderr, RESTORE_ERROR_TAIL);
+                        }
+                        LogOutput::StdOut { message } => {
+                            info!(
+                                "{} stdout: {}",
+                                format.tool(),
+                                String::from_utf8_lossy(&message)
+                            );
+                        }
+                        LogOutput::StdIn { .. } | LogOutput::Console { .. } => {}
+                    }
+                }
+            };
+            tokio::pin!(feed, drain);
+            tokio::select! {
+                () = &mut feed => drain.await,
+                () = &mut drain => {}
+            }
+        }
+
+        let exit_code = self.replay_exit_code(&exec.id).await;
+        let replay = match (read_error, exit_code) {
+            (Some(error), _) => Err(EngineError::failed(
+                &self.name,
+                format!(
+                    "The restore into container '{container}' had started when its backup could \
+                     no longer be read: {error}. The database is only partly restored; restore it \
+                     again before using it"
+                ),
+            )),
+            (None, None) => Err(EngineError::failed(
+                &self.name,
+                format!(
+                    "Could not confirm the end of the PostgreSQL dump replay in '{container}'; it \
+                     may still be running"
+                ),
+            )),
+            (None, exit_code) => restore_tool_outcome(
+                &self.name,
+                format.tool(),
+                container,
+                exit_code,
+                &stderr_tail,
+            )
+            .and_then(|()| {
+                if sent == object.size {
+                    return Ok(());
+                }
+                Err(EngineError::failed(
+                    &self.name,
+                    format!(
+                        "Only {sent} of the backup's {} bytes reached container '{container}'; the \
+                         backup was not fully restored",
+                        object.size
+                    ),
+                ))
+            }),
+        };
+        if cluster && exit_code.is_some() {
+            let rules = super::project_login::ProjectLoginAccess::restore_database_rules(
+                &self.docker,
+                container,
+                target.username,
+                target.password,
+                "postgres",
+            )
+            .await;
+            if let (Err(replay_error), Err(rules_error)) = (&replay, &rules) {
+                return Err(EngineError::failed(
+                    &self.name,
+                    format!("Cluster dump replay failed: {replay_error}. Could not restore project login rules: {rules_error}"),
+                ));
+            }
+            return replay.and(rules);
+        }
+        replay
+    }
+
+    /// Wait for the replay to end and return its exit code: a broken
+    /// connection to Docker looks like the end of its output. `None` when the
+    /// end could not be confirmed in time.
+    async fn replay_exit_code(&self, exec_id: &str) -> Option<i64> {
+        let started = tokio::time::Instant::now();
+        let mut last_known = started;
+        loop {
+            match self.docker.inspect_exec(exec_id).await {
+                Ok(exec) if exec.running == Some(true) => {
+                    last_known = tokio::time::Instant::now();
+                }
+                Ok(exec) if exec.exit_code.is_some() => return exec.exit_code,
+                Ok(_) => {}
+                Err(error) => debug!(%exec_id, %error, "could not inspect the restore's exec"),
+            }
+            if started.elapsed() > REPLAY_END_TIMEOUT
+                || last_known.elapsed() > REPLAY_UNKNOWN_TIMEOUT
+            {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

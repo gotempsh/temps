@@ -24,6 +24,7 @@ axum = { workspace = true }
 base64 = { workspace = true }
 bollard = { workspace = true }
 chrono = { workspace = true }
+flate2 = { workspace = true }
 futures = { workspace = true }
 futures-util = { workspace = true }
 hmac = { workspace = true }
@@ -36,7 +37,6 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 sqlx = { workspace = true }
 stringprep = { workspace = true }
-tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-postgres = { workspace = true, features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
@@ -57,8 +57,7 @@ temps-test-containers = { path = "../temps-test-containers" }
 temps-providers-core = { path = "../temps-providers-core", features = ["test-support"] }
 temps-test-utils = { path = "../temps-test-utils" }
 anyhow = { workspace = true }
-flate2 = { workspace = true }
-tar = { workspace = true }
+tempfile = { workspace = true }
 testcontainers = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 

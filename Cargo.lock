@@ -15848,7 +15848,6 @@ dependencies = [
  "sha2 0.11.3",
  "sqlx 0.8.6",
  "stringprep",
- "tar",
  "tempfile",
  "temps-core",
  "temps-database",

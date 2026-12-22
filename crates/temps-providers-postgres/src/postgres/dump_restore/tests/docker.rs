@@ -1,0 +1,536 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Restores into real PostgreSQL containers. Each test skips without Docker.
+
+use super::*;
+use crate::externalsvc::exec_util::run_exec;
+use temps_test_containers::TestContainerExt;
+use testcontainers::core::Mount;
+use testcontainers::runners::AsyncRunner;
+use testcontainers::{ContainerAsync, GenericImage, Image, ImageExt};
+
+const IMAGE: &str = "gotempsh/postgres-walg:18-bookworm";
+const PASSWORD: &str = "restore-test-pw";
+const TIMEOUT: Duration = Duration::from_secs(120);
+
+struct Database {
+    docker: Docker,
+    container: ContainerAsync<GenericImage>,
+}
+
+impl Database {
+    /// A server whose container can write to its data volume and 1 MiB of
+    /// `/tmp`, and nowhere else. `None` without Docker.
+    async fn start(image: &str) -> Option<Self> {
+        let docker = match Docker::connect_with_local_defaults() {
+            Ok(docker) if docker.ping().await.is_ok() => docker,
+            _ => {
+                println!("Docker not available, skipping");
+                return None;
+            }
+        };
+        crate::utils::pull_image_with_retry(&docker, image, None)
+            .await
+            .expect("pull");
+        let (name, tag) = image.rsplit_once(':').expect("a tag");
+        let container = GenericImage::new(name, tag)
+            .with_env_var("POSTGRES_PASSWORD", PASSWORD)
+            .with_readonly_rootfs(true)
+            .with_mount(Mount::tmpfs_mount("/tmp").with_size("1m"))
+            .with_mount(Mount::tmpfs_mount("/var/run/postgresql"))
+            .with_test_labels()
+            .start()
+            .await
+            .expect("start PostgreSQL");
+        let database = Self { docker, container };
+        // Over TCP: the server that initialises the data has no port.
+        for _ in 0..120 {
+            let ready = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"];
+            if database.exec(&ready).await.is_ok() {
+                return Some(database);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        panic!("{image} never became ready");
+    }
+
+    async fn exec(&self, command: &[&str]) -> Result<String> {
+        let command = command.iter().map(|part| String::from(*part)).collect();
+        run_exec(&self.docker, self.container.id(), command, None, TIMEOUT)
+            .await
+            .map(|result| result.output.trim().to_string())
+    }
+
+    async fn sql(&self, database: &str, sql: &str) -> String {
+        self.exec(&[
+            "psql",
+            "-X",
+            "-U",
+            "postgres",
+            "-d",
+            database,
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-tAc",
+            sql,
+        ])
+        .await
+        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    }
+
+    /// The standard output of `command`, byte for byte.
+    async fn output(&self, command: &[&str]) -> Vec<u8> {
+        let exec = self
+            .docker
+            .create_exec(
+                self.container.id(),
+                CreateExecOptions {
+                    cmd: Some(command.to_vec()),
+                    attach_stdout: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create exec");
+        let StartExecResults::Attached { mut output, .. } =
+            self.docker.start_exec(&exec.id, None).await.expect("exec")
+        else {
+            panic!("detached");
+        };
+        let mut bytes = Vec::new();
+        while let Some(frame) = output.next().await {
+            if let LogOutput::StdOut { message } = frame.expect("output") {
+                bytes.extend_from_slice(&message);
+            }
+        }
+        bytes
+    }
+
+    /// A whole-cluster backup, made by the code that makes them.
+    async fn backup(&self) -> Vec<u8> {
+        let (chunks, mut received) = tokio::sync::mpsc::channel(16);
+        let network = format!("container:{}", self.container.id());
+        let name = format!("temps-pg-backup-{}", uuid::Uuid::new_v4());
+        let image = self.container.image();
+        let body = crate::postgres::backup::pg_dumpall_container(
+            &crate::postgres::backup::PgDumpallSidecar {
+                image: &format!("{}:{}", image.name(), image.tag()),
+                network: &network,
+                host: "127.0.0.1",
+                port: "5432",
+                username: "postgres",
+                password: PASSWORD,
+                database: "postgres",
+            },
+        );
+        let mut dump = Vec::new();
+        let (size, ()) = tokio::join!(
+            crate::externalsvc::container_dump::stream_container_dump(
+                &self.docker,
+                &name,
+                body,
+                chunks
+            ),
+            async {
+                while let Some(chunk) = received.recv().await {
+                    dump.extend_from_slice(&chunk);
+                }
+            }
+        );
+        assert_eq!(size.expect("backup"), dump.len() as u64);
+        dump
+    }
+
+    /// Restore the object `key`, holding `object`, from a store changed by
+    /// `setup`, through `docker`.
+    async fn restore_through(
+        &self,
+        docker: &Docker,
+        key: &str,
+        object: &[u8],
+        setup: impl FnOnce(&mut Store),
+    ) -> (Result<()>, SharedStore) {
+        let (client, store) = store_with(object, setup).await;
+        let gate = Gate::default();
+        let result = PostgresService::new("orders".to_string(), Arc::new(docker.clone()))
+            .restore_dump(
+                &client,
+                "backups",
+                key,
+                i64::try_from(object.len()).ok(),
+                &DumpTarget {
+                    container: self.container.id(),
+                    username: "postgres",
+                    password: PASSWORD,
+                },
+                &gate,
+            )
+            .await;
+        assert_eq!(gate.entered.load(Ordering::SeqCst), 1, "{result:?}");
+        (result, store)
+    }
+
+    async fn restore(&self, key: &str, object: &[u8]) -> Result<()> {
+        self.restore_through(&self.docker, key, object, |_| {})
+            .await
+            .0
+    }
+
+    /// Rows that hardly compress, so that a backup of them is much larger
+    /// than what is checked before a restore starts, and the 1 MiB `/tmp`.
+    async fn fill_orders(&self) -> String {
+        self.sql("postgres", "CREATE DATABASE orders").await;
+        self.sql(
+            "orders",
+            "CREATE TABLE items (n int PRIMARY KEY, v text);
+             INSERT INTO items SELECT n, md5(random()::text) || md5(random()::text)
+             FROM generate_series(1, 200000) n;
+             CREATE INDEX ON items (v);",
+        )
+        .await;
+        self.orders().await
+    }
+
+    async fn orders(&self) -> String {
+        self.sql(
+            "orders",
+            "SELECT count(*) || ':' || md5(string_agg(v, ',' ORDER BY n)) FROM items",
+        )
+        .await
+    }
+}
+
+/// A backup far larger than the disk its container may write to outside the
+/// database is restored whole, although its download breaks twice; one that
+/// is damaged or cut where nothing was checked before never succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_is_restored_without_being_stored_and_never_partly() {
+    let Some(database) = Database::start(IMAGE).await else {
+        return;
+    };
+    let orders = database.fill_orders().await;
+    assert!(orders.starts_with("200000:"), "{orders}");
+    let backup = database.backup().await;
+    assert!(backup.len() > HEAD_LIMIT + 1024 * 1024, "{}", backup.len());
+
+    database.sql("orders", "UPDATE items SET v = 'lost'").await;
+    let (restored, store) = database
+        .restore_through(&database.docker, "db.sql.gz", &backup, |store| {
+            store.breaks = VecDeque::from([1_000_000, 4_000_000]);
+        })
+        .await;
+    restored.expect("restored");
+    assert_eq!(database.orders().await, orders);
+    assert_eq!(requests(&store).len(), 3);
+
+    let mut damaged = backup.clone();
+    let near_end = damaged.len() - 100_000;
+    damaged[near_end..near_end + 64].fill(0xff);
+    let cut = &backup[..backup.len() - 100_000];
+    for (what, object) in [("damaged", damaged.as_slice()), ("cut", cut)] {
+        let error = database
+            .restore("db.sql.gz", object)
+            .await
+            .expect_err(what)
+            .to_string();
+        assert!(error.contains("not fully restored"), "{what}: {error}");
+        assert!(
+            error.contains("damaged or did not arrive whole"),
+            "{what}: {error}"
+        );
+    }
+
+    // The store lost the backup half-way.
+    let (failed, _) = database
+        .restore_through(&database.docker, "db.sql.gz", &backup, |store| {
+            store.breaks = VecDeque::from([5_000_000]);
+            store.replaced_by = Some("\"v2\"".to_string());
+        })
+        .await;
+    let error = failed.expect_err("replaced").to_string();
+    assert!(error.contains("only partly restored"), "{error}");
+    assert!(error.contains("replaced meanwhile"), "{error}");
+
+    // The tool was stopped, so the next restore works.
+    database.restore("db.sql.gz", &backup).await.expect("again");
+    assert_eq!(database.orders().await, orders);
+
+    let archive = database
+        .output(&["sh", "-c", "pg_dump -U postgres -Fc orders | gzip -c"])
+        .await;
+    assert!(
+        archive.len() > HEAD_LIMIT + 1024 * 1024,
+        "{}",
+        archive.len()
+    );
+    // `pg_restore` loads into the database named after the user.
+    database
+        .restore("db.pgdump.gz", &archive)
+        .await
+        .expect("archive");
+    let copied = database
+        .sql(
+            "postgres",
+            "SELECT count(*) || ':' || md5(string_agg(v, ',' ORDER BY n)) FROM items",
+        )
+        .await;
+    assert_eq!(copied, orders);
+    let cut = &archive[..archive.len() - 100_000];
+    database
+        .restore("db.pgdump.gz", cut)
+        .await
+        .expect_err("a cut archive");
+}
+
+/// Before PostgreSQL 16 the logins' restrictions cannot be enforced, so the
+/// restore is refused while the databases are still there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_server_refuses_project_logins_before_anything_is_dropped() {
+    let Some(database) = Database::start("pgvector/pgvector:pg15").await else {
+        return;
+    };
+    let orders = database.fill_orders().await;
+    let login = format!("CREATE ROLE {PROJECT_ROLE} LOGIN");
+    database.sql("postgres", &login).await;
+    let backup = database.backup().await;
+
+    let error = database
+        .restore("db.sql.gz", &backup)
+        .await
+        .expect_err("project logins")
+        .to_string();
+    assert!(error.contains("requires PostgreSQL 16 or newer"), "{error}");
+    assert_eq!(database.orders().await, orders);
+
+    database
+        .sql("postgres", &format!("DROP ROLE {PROJECT_ROLE}"))
+        .await;
+    let backup = database.backup().await;
+    database.sql("orders", "TRUNCATE items").await;
+    database
+        .restore("db.sql.gz", &backup)
+        .await
+        .expect("no project logins");
+    assert_eq!(database.orders().await, orders);
+}
+
+/// Forwards connections to the Docker daemon, and cuts one that starts an
+/// exec once it carried `limit` bytes to it. `None` when the daemon has no
+/// Unix socket.
+async fn docker_cut_after(limit: usize) -> Option<Docker> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test: the daemon the Docker client itself connects to"
+    )]
+    let host = std::env::var("DOCKER_HOST").unwrap_or_default();
+    let socket = match host.strip_prefix("unix://") {
+        Some(path) => path.to_string(),
+        None if host.is_empty() => "/var/run/docker.sock".to_string(),
+        None => return None,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let mut daemon = tokio::net::UnixStream::connect(&socket)
+                .await
+                .expect("the daemon");
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut request = vec![0; 16 * 1024];
+                let read = client.read(&mut request).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&request[..read.min(200)]).into_owned();
+                if daemon.write_all(&request[..read]).await.is_err() {
+                    return;
+                }
+                if !(line.contains("/exec/") && line.contains("/start ")) {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut daemon).await;
+                    return;
+                }
+                let (from_client, mut to_client) = client.split();
+                let (mut from_daemon, mut to_daemon) = daemon.split();
+                let mut limited = from_client.take(limit as u64);
+                tokio::select! {
+                    _ = tokio::io::copy(&mut limited, &mut to_daemon) => {}
+                    _ = tokio::io::copy(&mut from_daemon, &mut to_client) => {}
+                }
+            });
+        }
+    });
+    let url = format!("http://{address}");
+    Some(Docker::connect_with_http(&url, 120, bollard::API_DEFAULT_VERSION).expect("a client"))
+}
+
+/// The end of a broken connection looks like the end of the dump: the restore
+/// must fail, only once the replay really ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_whose_connection_to_docker_breaks_fails() {
+    let Some(database) = Database::start(IMAGE).await else {
+        return;
+    };
+    let Some(docker) = docker_cut_after(5_000_000).await else {
+        println!("The Docker daemon has no Unix socket, skipping");
+        return;
+    };
+    let orders = database.fill_orders().await;
+    let backup = database.backup().await;
+
+    let restore = database.restore_through(&docker, "db.sql.gz", &backup, |_| {});
+    let (result, _) = tokio::time::timeout(TIMEOUT, restore)
+        .await
+        .expect("the replay ends with its connection");
+    let error = result.expect_err("cut").to_string();
+    assert!(error.contains("not fully restored"), "{error}");
+    let running = database
+        .sql(
+            "postgres",
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+        )
+        .await;
+    assert_eq!(running, "0", "the replay is still running");
+
+    database.restore("db.sql.gz", &backup).await.expect("again");
+    assert_eq!(database.orders().await, orders);
+}
+
+/// What a logical restore promises on a live server: SQL and archives load,
+/// a failing statement fails the restore, and a cluster dump replaces a
+/// database an application holds open without weakening the project logins'
+/// restrictions, also when it fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pg_dump_restores_stream_into_the_container() {
+    let Some(database) = Database::start("postgres:17-alpine").await else {
+        return;
+    };
+
+    let plain =
+        "CREATE TABLE plain_items (n int);\nINSERT INTO plain_items VALUES (1), (2), (3);\n";
+    database
+        .restore("plain.sql.gz", &gzip(plain.as_bytes()))
+        .await
+        .expect("a plain dump");
+    let count = "SELECT count(*) FROM plain_items";
+    assert_eq!(database.sql("postgres", count).await, "3");
+
+    let create = "CREATE TABLE custom_items AS SELECT generate_series(1, 5) AS n";
+    database.sql("postgres", create).await;
+    let custom = database
+        .output(&["pg_dump", "-U", "postgres", "-Fc", "-t", "custom_items"])
+        .await;
+    database.sql("postgres", "DROP TABLE custom_items").await;
+    database
+        .restore("custom.pgdump.gz", &gzip(&custom))
+        .await
+        .expect("an archive");
+    let count = "SELECT count(*) FROM custom_items";
+    assert_eq!(database.sql("postgres", count).await, "5");
+
+    // ON_ERROR_STOP: a dump whose statement fails fails the restore, and
+    // nothing after that statement is applied.
+    let failing =
+        "CREATE TABLE before_failure (n int);\nSELECT 1/0;\nCREATE TABLE after_failure (n int);\n";
+    let error = database
+        .restore("failing.sql.gz", &gzip(failing.as_bytes()))
+        .await
+        .expect_err("a dump with a failing statement restored successfully")
+        .to_string();
+    assert!(error.contains("psql exited with code 3"), "{error}");
+    assert!(error.contains("division by zero"), "{error}");
+    let after = "SELECT to_regclass('after_failure') IS NULL";
+    assert_eq!(database.sql("postgres", after).await, "t");
+
+    // A whole-cluster dump restores over the live server while an
+    // application holds the database open.
+    database.sql("postgres", "CREATE DATABASE orders").await;
+    let roles = format!(
+        "CREATE ROLE temps_project_login_guard NOLOGIN;
+         CREATE ROLE {PROJECT_ROLE} LOGIN;
+         GRANT temps_project_login_guard TO {PROJECT_ROLE};
+         ALTER DATABASE orders OWNER TO {PROJECT_ROLE};"
+    );
+    database.sql("postgres", &roles).await;
+    let create = "CREATE TABLE t AS SELECT generate_series(1, 4) AS n";
+    database.sql("orders", create).await;
+    let backup = database.backup().await;
+    database.sql("orders", "INSERT INTO t VALUES (99)").await;
+    let session = database
+        .docker
+        .create_exec(
+            database.container.id(),
+            CreateExecOptions {
+                cmd: Some(vec![
+                    "psql",
+                    "-U",
+                    "postgres",
+                    "-d",
+                    "orders",
+                    "-c",
+                    "SELECT pg_sleep(120)",
+                ]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create the session");
+    let detached = bollard::exec::StartExecOptions {
+        detach: true,
+        ..Default::default()
+    };
+    database
+        .docker
+        .start_exec(&session.id, Some(detached))
+        .await
+        .expect("open the session");
+    let open = "SELECT count(*) FROM pg_stat_activity WHERE datname = 'orders'";
+    for _ in 0..50 {
+        if database.sql("postgres", open).await == "1" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(database.sql("postgres", open).await, "1");
+    database
+        .restore("db.sql.gz", &backup)
+        .await
+        .expect("a cluster dump");
+    let rows = "SELECT string_agg(n::text, ',' ORDER BY n) FROM t";
+    assert_eq!(database.sql("orders", rows).await, "1,2,3,4");
+    let allowed = "SELECT bool_and(datallowconn) FROM pg_database WHERE datname <> 'template0'";
+    assert_eq!(database.sql("postgres", allowed).await, "t");
+
+    let assert_restricted = || async {
+        for (name, allowed) in [("orders", true), ("postgres", false)] {
+            let login = database
+                .exec(&[
+                    "psql",
+                    "-Xw",
+                    "-U",
+                    PROJECT_ROLE,
+                    "-d",
+                    name,
+                    "-tAc",
+                    "SELECT 1",
+                ])
+                .await;
+            match login {
+                Ok(_) => assert!(allowed, "the project login reached '{name}'"),
+                Err(error) => {
+                    let error = error.to_string();
+                    assert!(!allowed, "{name}: {error}");
+                    assert!(error.contains("pg_hba.conf rejects connection"), "{error}");
+                }
+            }
+        }
+    };
+    assert_restricted().await;
+    let failing = format!("{}\nSELECT 1 / 0;\n", crate::dump_filter::PG_DUMPALL_HEADER);
+    database
+        .restore("db.sql.gz", &gzip(failing.as_bytes()))
+        .await
+        .expect_err("an invalid cluster dump restored successfully");
+    assert_restricted().await;
+}
