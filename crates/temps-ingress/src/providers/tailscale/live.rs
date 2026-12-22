@@ -17,7 +17,7 @@ use crate::providers::tailscale;
 use crate::reachability::model::RunResource;
 use crate::reachability::run::{
     unrecorded_hosts, ServeClaim, ServeEntryStatus, ServeRelease, ServeWish, ServiceDeletion,
-    ServiceEntryHost, WriteError,
+    ServiceEntryHost, ServingEntry, WriteError,
 };
 use crate::reachability::serve_entries;
 use crate::reachability::service::{record_of, LiveOps};
@@ -28,7 +28,11 @@ fn text(error: impl std::fmt::Display) -> String {
 
 #[async_trait]
 impl TailscaleOps for LiveOps {
-    async fn find_credential(&self, name: &str) -> Result<Option<RunResource>, String> {
+    async fn find_credential(
+        &self,
+        run_id: i32,
+        name: &str,
+    ) -> Result<Option<RunResource>, String> {
         let db = self.deps.db.as_ref();
         Ok(ingress_connectors::Entity::find()
             .filter(ingress_connectors::Column::Name.eq(name))
@@ -36,6 +40,7 @@ impl TailscaleOps for LiveOps {
             .one(db)
             .await
             .map_err(text)?
+            .filter(|c| crate::service::created_by_run(c, run_id))
             .map(|c| RunResource::TailscaleCredential {
                 id: c.id,
                 name: c.name,
@@ -74,10 +79,17 @@ impl TailscaleOps for LiveOps {
         run_id: i32,
         node_id: i32,
         address_id: &str,
+        changed_at: temps_core::DBDateTime,
     ) -> Result<ServeRelease, String> {
-        serve_entries::release(self.deps.db.as_ref(), run_id, node_id, address_id)
-            .await
-            .map_err(text)
+        serve_entries::release(
+            self.deps.db.as_ref(),
+            run_id,
+            node_id,
+            address_id,
+            changed_at,
+        )
+        .await
+        .map_err(text)
     }
 
     async fn forget_serve_entry(&self, entry_id: i32) -> Result<(), String> {
@@ -88,6 +100,7 @@ impl TailscaleOps for LiveOps {
 
     async fn save_tailscale_credential(
         &self,
+        run_id: i32,
         name: &str,
         credential: &TailscaleCredential,
     ) -> Result<i32, String> {
@@ -101,7 +114,7 @@ impl TailscaleOps for LiveOps {
         .collect();
         self.deps
             .connectors
-            .save_credential(tailscale::KIND, name, &values)
+            .save_credential(tailscale::KIND, name, &values, Some(run_id))
             .await
             .map_err(text)
     }
@@ -159,6 +172,66 @@ impl TailscaleOps for LiveOps {
 
     async fn service_entries(&self, name: &str) -> Result<Vec<ServiceEntryHost>, String> {
         serve_entries::for_service(self.deps.db.as_ref(), name)
+            .await
+            .map_err(text)
+    }
+
+    async fn only_serve_reference(
+        &self,
+        run_id: i32,
+        node_id: i32,
+        address_id: &str,
+    ) -> Result<bool, String> {
+        serve_entries::only_reference(self.deps.db.as_ref(), run_id, node_id, address_id)
+            .await
+            .map_err(text)
+    }
+
+    async fn address_on(
+        &self,
+        node_id: i32,
+        address_id: &str,
+        hostname: &str,
+    ) -> Result<bool, String> {
+        serve_entries::address_on(self.deps.db.as_ref(), node_id, address_id, hostname)
+            .await
+            .map_err(text)
+    }
+
+    async fn serving_entry(
+        &self,
+        node_id: i32,
+        hostname: &str,
+    ) -> Result<Option<ServingEntry>, String> {
+        let db = self.deps.db.as_ref();
+        Ok(
+            serve_entries::serving_entry(db, node_id, hostname, chrono::Utc::now())
+                .await
+                .map_err(text)?
+                .map(|entry| ServingEntry {
+                    address_id: entry.address_id,
+                    service: entry.service_name,
+                }),
+        )
+    }
+
+    async fn nodes_serving(
+        &self,
+        run_id: i32,
+        hostname: &str,
+        changed_at: temps_core::DBDateTime,
+        address_ids: &[String],
+    ) -> Result<Vec<String>, String> {
+        // The run's own addresses: those its journal names that are still
+        // its own, and the one attached to its own environment now. Never
+        // another project's, which may have taken the hostname since, or
+        // been given the very address the journal names (a reassigned
+        // domain keeps its id): undo then finds it moved.
+        let mut ids = self.still_own_address_ids(address_ids).await?;
+        if let Some(own) = self.own_address(hostname).await? {
+            ids.push(temps_core::worker_ingress::private_address_id(true, own.id));
+        }
+        serve_entries::nodes_serving(self.deps.db.as_ref(), run_id, hostname, changed_at, &ids)
             .await
             .map_err(text)
     }
