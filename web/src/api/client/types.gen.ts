@@ -1069,6 +1069,11 @@ export type AdminGateResponse = {
      */
     editable: boolean;
     /**
+     * True when neither list restricts anything: anyone who reaches this
+     * server gets the console's sign-in page.
+     */
+    open: boolean;
+    /**
      * Where the active config came from.
      */
     source: AdminGateSource;
