@@ -11,7 +11,7 @@ use anyhow::Context;
 use chrono::{DateTime, Utc};
 use clap::{ArgGroup, Args, Subcommand, ValueEnum};
 use colored::Colorize;
-use sea_orm::{ActiveModelTrait, Set};
+use sea_orm::{ActiveModelTrait, Set, TransactionTrait};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -1988,7 +1988,11 @@ async fn execute_import(mut cmd: ImportCertificateCommand) -> anyhow::Result<()>
         domain_update.verification_method = Set("manual".to_string());
         domain_update.updated_at = Set(Utc::now());
 
-        domain_update.update(db.as_ref()).await?;
+        // An order placed before this import is never finalized over it.
+        let txn = db.begin().await?;
+        let updated = domain_update.update(&txn).await?;
+        temps_entities::acme_orders::supersede_pending(&txn, updated.id).await?;
+        txn.commit().await?;
     } else {
         println!(
             "{} Creating new domain with certificate...",

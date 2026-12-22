@@ -1013,6 +1013,7 @@ mod tests {
             .append_query_results([Vec::<certs::Model>::new()])
             .append_query_results([vec![count_row(0)]])
             .append_query_results([vec![count_row(0)]])
+            .append_query_results([Vec::<temps_entities::status_page_domains::Model>::new()])
             .append_query_results([Vec::<temps_entities::domains::Model>::new()])
             .append_query_results([vec![claim]])
             .into_connection();

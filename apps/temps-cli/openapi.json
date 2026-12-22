@@ -187925,7 +187925,7 @@
     },
     "/projects/{project_id}/environments/{environment_id}/reachability/runs/{run_id}/undo": {
       "post": {
-        "description": "What the run found already there stays, and a hostname choice it changed\nis put back as it was. Refused while Temps is still recovering an\ninterrupted run. Removing a certificate needs a recent password or\npasskey confirmation.",
+        "description": "What the run found already there stays, and a hostname choice it changed\nis put back as it was. The DNS provider account and zones it added stay\ntoo, for you to remove under DNS providers. Refused while Temps is still\nrecovering an interrupted run. Removing a certificate needs a recent\npassword or passkey confirmation.",
         "operationId": "undo_reachability_run",
         "parameters": [
           {
@@ -187984,7 +187984,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Remove exactly what a run created, newest first.",
+        "summary": "Remove what a run created, newest first; its DNS account and zones stay.",
         "tags": [
           "Reachability"
         ]

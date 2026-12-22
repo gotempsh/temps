@@ -87,9 +87,9 @@ use super::plan::{
 };
 use super::run::{
     created, decide, execute, reconcile_journal, resume, undo, undo_conflict_message, AccessRun,
-    CertificateState, CertificateUndo, DomainDetach, NewTunnel, NotOurs, ProviderRun, RunAddress,
-    RunInput, RunOps, RunRecord, RunSink, ServeTarget, ServicePlan, Stop, Timing, TunnelStatus,
-    UndoOutcome, WriteError, ZoneState,
+    CertificateState, CertificateUndo, DomainDetach, KeptPolicy, NewTunnel, NotOurs, ProviderRun,
+    RunAddress, RunInput, RunOps, RunRecord, RunSink, ServeTarget, ServicePlan, Stop, Timing,
+    TunnelStatus, UndoOutcome, WriteError, ZoneState,
 };
 use super::token_check::{
     check_token, check_token_matching, TokenCheckRequest, TokenCheckResult, ZoneMatch,
@@ -2210,6 +2210,7 @@ impl ReachabilityService {
                 .filter(|e| !e.trim().is_empty())
                 .or(user_email),
             http_policy: None,
+            planned_http_policy: None,
         };
         // ADR 070 D1: the rules the chosen policy wants, and nothing when
         // the user chose to also answer plain HTTP.
@@ -2515,15 +2516,19 @@ impl ReachabilityService {
         let claim = self.claim(environment_id, &scope.environment.name).await?;
         // Read under the claim, so undo can tell this address from another
         // one attached under the name later.
-        input.existing_address_id = project_custom_domains::Entity::find()
+        let existing_address = project_custom_domains::Entity::find()
             .filter(
                 project_custom_domains::Column::Domain
                     .eq(temps_domains::normalize_domain_name(&address)),
             )
             .filter(project_custom_domains::Column::EnvironmentId.eq(environment_id))
             .one(db)
-            .await?
-            .map(|row| row.id);
+            .await?;
+        input.existing_address_id = existing_address.as_ref().map(|row| row.id);
+        input.planned_http_policy = Some(KeptPolicy {
+            policy: existing_address
+                .and_then(|row| row.http_policy.as_deref().and_then(HttpPolicy::parse)),
+        });
         // The plan is used once: a second apply of it gets a new plan.
         let used = reachability_plans::Entity::update_many()
             .col_expr(

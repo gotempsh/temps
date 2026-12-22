@@ -24513,12 +24513,13 @@ export const resumeReachabilityRunMutation = (options?: Partial<Options<ResumeRe
 };
 
 /**
- * Remove exactly what a run created, newest first.
+ * Remove what a run created, newest first; its DNS account and zones stay.
  *
  * What the run found already there stays, and a hostname choice it changed
- * is put back as it was. Refused while Temps is still recovering an
- * interrupted run. Removing a certificate needs a recent password or
- * passkey confirmation.
+ * is put back as it was. The DNS provider account and zones it added stay
+ * too, for you to remove under DNS providers. Refused while Temps is still
+ * recovering an interrupted run. Removing a certificate needs a recent
+ * password or passkey confirmation.
  */
 export const undoReachabilityRunMutation = (options?: Partial<Options<UndoReachabilityRunData>>): UseMutationOptions<UndoReachabilityRunResponse, DefaultError, Options<UndoReachabilityRunData>> => {
     const mutationOptions: UseMutationOptions<UndoReachabilityRunResponse, DefaultError, Options<UndoReachabilityRunData>> = {

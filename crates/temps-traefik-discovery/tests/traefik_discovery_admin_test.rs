@@ -749,3 +749,73 @@ async fn a_hostname_a_project_is_attaching_is_not_taken_over() {
     }
     assert_eq!(certs::Entity::find().count(db.as_ref()).await.unwrap(), 0);
 }
+
+/// A hostname attached to a status page is the page's from then on, though a
+/// draft has no certificate row of it before it is published: a route of the
+/// same host never gets a certificate that would stop the page from getting
+/// its own. A hostname removed from its page is free again.
+#[tokio::test]
+async fn a_hostname_attached_to_a_draft_status_page_is_not_taken_over() {
+    let Some(test_db) = boot_database().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    temps_core::tls_provider::install_default();
+    let user = seed_user(db.as_ref()).await;
+    let service = TraefikDiscoveryAdminService::new(
+        db.clone(),
+        disabled_handle(),
+        Arc::new(RowProvisioner { order: Ok(()) }),
+    );
+    let host = "status.example.com";
+    seed_route(db.as_ref(), host, "whoami", true).await;
+    db.execute_unprepared(&format!(
+        "INSERT INTO status_pages (slug, title, is_published) VALUES ('draft', 'Status', FALSE);
+         INSERT INTO status_page_domains (status_page_id, hostname) \
+         SELECT id, '{host}' FROM status_pages WHERE slug = 'draft';"
+    ))
+    .await
+    .expect("attached");
+    let import = ImportTraefikAcmeJsonRequest {
+        acme_json: acme_json(host),
+        hosts: vec![host.to_string()],
+        dry_run: false,
+        renewal_method: "http-01".to_string(),
+        acknowledge_manual_dns_renewal: false,
+    };
+    let order = RequestDiscoveredRouteCertRequest {
+        challenge_type: "http-01".to_string(),
+        acknowledge_manual_dns_renewal: false,
+    };
+
+    let answer = service
+        .import_acme_json(&import, user)
+        .await
+        .expect("import");
+    let refusal = answer.verdicts[0].error.clone().expect("the page's");
+    assert!(refusal.contains("a status page"), "{refusal}");
+    let refusal = service
+        .authorize_acme_cert(host, &order, user)
+        .await
+        .expect_err("the page's");
+    assert!(
+        matches!(&refusal, TraefikDiscoveryAdminError::HostOwned { owner, .. }
+            if owner == "a status page"),
+        "{refusal:?}"
+    );
+    assert!(domains::find_live(db.as_ref(), host)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(certs::Entity::find().count(db.as_ref()).await.unwrap(), 0);
+
+    db.execute_unprepared(
+        "UPDATE status_page_domains SET status_page_id = NULL, detached_at = now()",
+    )
+    .await
+    .expect("detached");
+    service
+        .authorize_acme_cert(host, &order, user)
+        .await
+        .expect("free again");
+}

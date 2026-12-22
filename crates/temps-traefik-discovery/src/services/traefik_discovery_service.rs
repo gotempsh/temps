@@ -692,7 +692,9 @@ impl TraefikDiscoveryAdminService {
     /// 1. `environment_domains` — auto-generated `<env>.<project>.temps.local` and
     ///    custom environment subdomains.
     /// 2. `project_custom_domains` — operator-added custom domains.
-    /// 3. `domains` — if a live row exists for this host and this route's claim
+    /// 3. `status_page_domains` — a hostname attached to a status page, published
+    ///    or not: a draft's has no `domains` row until the page is published.
+    /// 4. `domains` — if a live row exists for this host and this route's claim
     ///    (its `traefik_route_certificates` row) does not own it ([`claim_owns`]),
     ///    a different Temps feature (e.g. the wildcard setup domain, or a generic
     ///    custom TLS domain) does.
@@ -743,7 +745,20 @@ impl TraefikDiscoveryAdminService {
             });
         }
 
-        // 3. domains — a row for this host owned by a different certificate.
+        // 3. status_page_domains
+        if temps_entities::status_page_domains::attached_hostname_conflict(conn, host)
+            .await
+            .map_err(|e| {
+                TraefikDiscoveryAdminError::database("checking status pages for host ownership", e)
+            })?
+        {
+            return Err(TraefikDiscoveryAdminError::HostOwned {
+                host: host.to_string(),
+                owner: "a status page".to_string(),
+            });
+        }
+
+        // 4. domains — a row for this host owned by a different certificate.
         let domain_row = domains::Entity::find()
             .filter(domains::live_named([host]))
             .one(conn)
@@ -2041,6 +2056,11 @@ mod tests {
         }
     }
 
+    /// No status page holds the hostname.
+    fn no_status_page() -> Vec<temps_entities::status_page_domains::Model> {
+        Vec::new()
+    }
+
     fn cert_model(host: &str) -> certs::Model {
         let now = Utc::now();
         certs::Model {
@@ -2104,9 +2124,10 @@ mod tests {
                 .append_exec_results([hostname_locked()])
                 // existing cert row lookup
                 .append_query_results([before.clone().into_iter().collect::<Vec<_>>()])
-                // ownership checks (env_domains, project_custom_domains, domains)
+                // ownership checks (env_domains, project_custom_domains, status pages, domains)
                 .append_query_results([vec![count_row(0)]])
                 .append_query_results([vec![count_row(0)]])
+                .append_query_results([no_status_page()])
                 .append_query_results([Vec::<temps_entities::domains::Model>::new()]);
             // The claim, new or not, linked to the new row before the order.
             mock = mock.append_query_results([vec![linked(Some(42))]]);
@@ -2156,6 +2177,7 @@ mod tests {
             .append_query_results([Vec::<certs::Model>::new()])
             .append_query_results([vec![count_row(0)]])
             .append_query_results([vec![count_row(0)]])
+            .append_query_results([no_status_page()])
             .append_query_results([Vec::<temps_entities::domains::Model>::new()])
             .into_connection();
         // Finds row 42 there already.
@@ -2220,9 +2242,10 @@ mod tests {
             .append_exec_results([hostname_locked()])
             // existing cert row lookup — the leftover unauthorized claim
             .append_query_results([vec![existing_claim.clone()]])
-            // ownership checks (env_domains, project_custom_domains, domains)
+            // ownership checks (env_domains, project_custom_domains, status pages, domains)
             .append_query_results([vec![count_row(0)]])
             .append_query_results([vec![count_row(0)]])
+            .append_query_results([no_status_page()])
             .append_query_results([vec![domain_row]])
             // Step 5 reuses the existing claim row — no insert.
             // provisioner succeeds (noop_provisioner issues no DB calls).
@@ -2298,9 +2321,10 @@ mod tests {
             .append_exec_results([hostname_locked()])
             // existing cert row lookup — no traefik_route_certificates row
             .append_query_results([Vec::<certs::Model>::new()])
-            // ownership checks (env_domains, project_custom_domains, domains)
+            // ownership checks (env_domains, project_custom_domains, status pages, domains)
             .append_query_results([vec![count_row(0)]])
             .append_query_results([vec![count_row(0)]])
+            .append_query_results([no_status_page()])
             .append_query_results([vec![foreign_domain]])
             .into_connection();
         let service =
@@ -2386,6 +2410,7 @@ mod tests {
             let db = MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![count_row(0)]])
                 .append_query_results([vec![count_row(0)]])
+                .append_query_results([no_status_page()])
                 .append_query_results([vec![live]])
                 .into_connection();
             let service = TraefikDiscoveryAdminService::new(

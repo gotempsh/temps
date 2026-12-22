@@ -880,6 +880,11 @@ pub struct RunInput {
     /// (ADR 070 D1); `None` when the option offered no choice.
     #[serde(default)]
     pub http_policy: Option<HttpPolicy>,
+    /// What the address kept when the run started: a choice made since is
+    /// newer than this run's, and stays. `None` for a run stored before this
+    /// was recorded.
+    #[serde(default)]
+    pub planned_http_policy: Option<KeptPolicy>,
     /// A pasted Tailscale OAuth client, in memory for the run only; never
     /// stored.
     #[serde(skip)]
@@ -913,6 +918,12 @@ impl RunInput {
             Listener::ControlPlane
         }
     }
+}
+
+/// The HTTPS-only choice an address keeps, none included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptPolicy {
+    pub policy: Option<HttpPolicy>,
 }
 
 /// A Tailscale OAuth client, decrypted for the length of a call.
@@ -1689,6 +1700,20 @@ impl Runner<'_> {
                         after.describe()
                     ))
                 }
+                // Chosen since this run started, by a later setup or in the
+                // domain's settings: a resumed run never takes that back.
+                Ok(Some(current))
+                    if self
+                        .input
+                        .planned_http_policy
+                        .is_some_and(|planned| planned.policy != current) =>
+                {
+                    return Outcome::Skipped(format!(
+                        "What {address} answers was chosen again after this run started ({}), \
+                         so that choice stays.",
+                        policy_text(current)
+                    ))
+                }
                 Ok(Some(current)) => current,
                 Ok(None) => {
                     return Outcome::Failed(format!(
@@ -1714,7 +1739,11 @@ impl Runner<'_> {
         match self.begin(&intent).await {
             Err(hold) => hold.into(),
             Ok(Begin::Have(_)) => Outcome::Done(Some(done)),
-            Ok(Begin::Go) => match self.ops.set_http_policy(address, Some(after), None).await {
+            Ok(Begin::Go) => match self
+                .ops
+                .set_http_policy(address, Some(after), Some(before))
+                .await
+            {
                 Ok(()) => {
                     self.finish(
                         &intent.key(self.input.run_id),
@@ -2037,6 +2066,26 @@ impl Runner<'_> {
                 Ok(Some(initial))
             }
             _ => Ok(None),
+        }
+    }
+
+    /// Who `address` is for until this run says otherwise: as it attached
+    /// it, or as it was when the run started. Anything else was chosen
+    /// since, and is not this run's to replace.
+    fn audience_to_change(
+        &self,
+        before: &AddressAudience,
+        address: &str,
+    ) -> Result<AddressAudience, String> {
+        let attached = self.record.journal.iter().any(|e| {
+            e.state == JournalState::Done
+                && matches!(&e.resource, Some(RunResource::CustomDomain { domain, .. })
+                    if domain == address)
+        });
+        if attached {
+            Ok(self.restricted_on_attach(address)?.unwrap_or_default())
+        } else {
+            Ok(before.clone())
         }
     }
 
@@ -2650,6 +2699,10 @@ impl Runner<'_> {
                     Ok(after) => after,
                     Err(error) => return Outcome::Failed(error),
                 };
+                let held = match self.audience_to_change(&before, &address) {
+                    Ok(held) => held,
+                    Err(error) => return Outcome::Failed(error),
+                };
                 let intent = Intent::AddressAudience {
                     hostname: address.clone(),
                     before,
@@ -2663,6 +2716,13 @@ impl Runner<'_> {
                                 after.describe()
                             ))
                         }
+                        Ok(Some(current)) if current != held => {
+                            return Outcome::Failed(format!(
+                                "Who {address} is for was changed after this run started (it is \
+                                 {} now), so Temps left it as it is. Plan again to change it.",
+                                current.describe()
+                            ))
+                        }
                         Ok(_) => {}
                         Err(error) => return Outcome::Failed(error),
                     }
@@ -2673,7 +2733,13 @@ impl Runner<'_> {
                         Outcome::Done(Some(format!("{address} is {}.", after.describe())))
                     }
                     Ok(Begin::Go) => {
-                        match self.ops.set_address_audience(&address, &after, None).await {
+                        // Compared again with the address locked: a choice
+                        // made since the read above stays too.
+                        match self
+                            .ops
+                            .set_address_audience(&address, &after, Some(&held))
+                            .await
+                        {
                             Ok(()) => {
                                 let Intent::AddressAudience { before, .. } = intent.clone() else {
                                     return Outcome::Failed(
@@ -4902,7 +4968,7 @@ mod tests {
             held: Option<&AddressAudience>,
         ) -> Result<(), String> {
             let mut current = self.audience.lock().expect("lock");
-            if held.is_some() && held != current.as_ref() {
+            if held.is_some_and(|held| *held != current.clone().unwrap_or_default()) {
                 return Err("just changed".into());
             }
             self.log(format!("set_address_audience {}", audience.describe()));
@@ -6068,6 +6134,7 @@ mod tests {
             tailscale_service: None,
             tailscale_credential: None,
             http_policy: None,
+            planned_http_policy: None,
         }
     }
 
@@ -6457,6 +6524,102 @@ mod tests {
             "no audience is recorded with a made-up earlier state: {:?}",
             resumed.journal
         );
+    }
+
+    /// Two runs on one address: the first is interrupted before it opens the
+    /// address to everyone in the project, the second then lets in one team
+    /// and keeps plain HTTP off. Resuming the first never takes either back.
+    #[tokio::test]
+    async fn a_resumed_run_never_replaces_a_choice_made_since() {
+        use super::super::model::GateAllowList;
+        use temps_core::gate::GateKind;
+        let everyone = AddressAudience::signed_in(GateKind::Temps, None);
+        let one_team = AddressAudience::signed_in(
+            GateKind::Temps,
+            Some(GateAllowList {
+                teams: vec![3],
+                ..GateAllowList::default()
+            }),
+        );
+        let input = RunInput {
+            steps: steps(&[
+                StepKind::AttachDomain,
+                StepKind::SetAudience,
+                StepKind::CheckReachability,
+            ]),
+            audience: Some((everyone.clone(), AddressAudience::public())),
+            existing_address_id: Some(50),
+            ..token_input()
+        };
+        let interrupted = |input: &RunInput| {
+            let mut record = RunRecord::new(&input.steps);
+            record.state = RunState::Interrupted;
+            record
+        };
+        for (now, replaced) in [(AddressAudience::public(), true), (one_team, false)] {
+            let ops = Fake {
+                existing_domain: Some((50, input.environment_id)),
+                audience: Mutex::new(Some(now.clone())),
+                reachable: true,
+                ..Default::default()
+            };
+            let resumed = resume(
+                &input,
+                interrupted(&input),
+                &ops,
+                &Saved::default(),
+                timing(),
+            )
+            .await;
+            let audience = ops.audience.lock().expect("lock").clone();
+            if replaced {
+                assert_eq!(resumed.state, RunState::Succeeded, "{:?}", resumed.error);
+                assert_eq!(audience, Some(everyone.clone()));
+                continue;
+            }
+            assert_eq!(resumed.state, RunState::Failed);
+            assert!(
+                resumed
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("changed after this run started")),
+                "{:?}",
+                resumed.error
+            );
+            assert_eq!(audience, Some(now));
+            assert!(resumed.created().is_empty(), "{:?}", resumed.journal);
+        }
+
+        let input = RunInput {
+            steps: steps(&[StepKind::SetHttpPolicy, StepKind::CheckReachability]),
+            http_policy: Some(HttpPolicy::AllowAll),
+            planned_http_policy: Some(KeptPolicy { policy: None }),
+            ..token_input()
+        };
+        for (now, kept) in [
+            (None, HttpPolicy::AllowAll),
+            (Some(HttpPolicy::HttpsOnly), HttpPolicy::HttpsOnly),
+        ] {
+            let ops = Fake {
+                http_policy: Mutex::new(now),
+                reachable: true,
+                ..Default::default()
+            };
+            let resumed = resume(
+                &input,
+                interrupted(&input),
+                &ops,
+                &Saved::default(),
+                timing(),
+            )
+            .await;
+            assert_eq!(resumed.state, RunState::Succeeded, "{:?}", resumed.error);
+            assert_eq!(*ops.http_policy.lock().expect("lock"), Some(kept));
+        }
+        // What the address kept survives being stored with the run.
+        let stored = serde_json::to_value(&input).expect("json");
+        let read: RunInput = serde_json::from_value(stored).expect("input");
+        assert_eq!(read.planned_http_policy, input.planned_http_policy);
     }
 
     /// A move between workers: `homelab.example.com` was bound to worker 1

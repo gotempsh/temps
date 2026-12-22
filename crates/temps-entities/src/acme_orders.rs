@@ -29,6 +29,30 @@ pub struct Model {
     pub expires_at: Option<DBDateTime>,
 }
 
+/// `status` of an order that can never be finalized any more.
+pub const STATUS_INVALID: &str = "invalid";
+
+/// Ends the orders of domain `domain_id` still waiting to be finalized: a
+/// certificate was imported for it, and finalizing one of them would put an
+/// older one over it. Called in the transaction that stores the import, after
+/// the write to the domain's row. The orders stay, invalid, with the receipt
+/// of the DNS records published for them.
+pub async fn supersede_pending<C: ConnectionTrait>(conn: &C, domain_id: i32) -> Result<u64, DbErr> {
+    use sea_orm::sea_query::Expr;
+    Ok(Entity::update_many()
+        .col_expr(Column::Status, Expr::value(STATUS_INVALID))
+        .col_expr(
+            Column::Error,
+            Expr::value("a certificate was imported for this domain after the order was placed"),
+        )
+        .col_expr(Column::UpdatedAt, Expr::value(chrono::Utc::now()))
+        .filter(Column::DomainId.eq(domain_id))
+        .filter(Column::Status.is_in(["pending", "ready"]))
+        .exec(conn)
+        .await?
+        .rows_affected)
+}
+
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
     #[sea_orm(

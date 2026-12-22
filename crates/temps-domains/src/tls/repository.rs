@@ -100,6 +100,13 @@ pub trait CertificateRepository: Send + Sync {
 
     // ACME order operations
     async fn save_acme_order(&self, order: AcmeOrder) -> Result<AcmeOrder, RepositoryError>;
+    /// [`Self::save_acme_order`] in the caller's transaction, so an order is
+    /// there only together with what the caller decided it from.
+    async fn save_acme_order_on(
+        &self,
+        conn: &DatabaseTransaction,
+        order: AcmeOrder,
+    ) -> Result<AcmeOrder, RepositoryError>;
     async fn find_acme_order_by_domain(
         &self,
         domain_id: i32,
@@ -298,6 +305,68 @@ impl DefaultCertificateRepository {
 
         Ok((active_model, update_columns))
     }
+
+    async fn write_acme_order<C: ConnectionTrait>(
+        conn: &C,
+        order: AcmeOrder,
+    ) -> Result<AcmeOrder, RepositoryError> {
+        use temps_entities::acme_orders;
+
+        let new_order = acme_orders::ActiveModel {
+            order_url: Set(order.order_url),
+            domain_id: Set(order.domain_id),
+            email: Set(order.email),
+            status: Set(order.status),
+            identifiers: Set(order.identifiers),
+            authorizations: Set(order.authorizations),
+            finalize_url: Set(order.finalize_url),
+            certificate_url: Set(order.certificate_url),
+            error: Set(order.error),
+            error_type: Set(order.error_type),
+            token: Set(order.token),
+            key_authorization: Set(order.key_authorization),
+            expires_at: Set(order.expires_at),
+            ..Default::default()
+        };
+
+        let result = acme_orders::Entity::insert(new_order)
+            .on_conflict(
+                OnConflict::column(acme_orders::Column::OrderUrl)
+                    .update_columns([
+                        acme_orders::Column::Status,
+                        acme_orders::Column::Authorizations,
+                        acme_orders::Column::FinalizeUrl,
+                        acme_orders::Column::CertificateUrl,
+                        acme_orders::Column::Error,
+                        acme_orders::Column::ErrorType,
+                        acme_orders::Column::Token,
+                        acme_orders::Column::KeyAuthorization,
+                        acme_orders::Column::UpdatedAt,
+                    ])
+                    .to_owned(),
+            )
+            .exec_with_returning(conn)
+            .await?;
+
+        Ok(AcmeOrder {
+            id: result.id,
+            order_url: result.order_url,
+            domain_id: result.domain_id,
+            email: result.email,
+            status: result.status,
+            identifiers: result.identifiers,
+            authorizations: result.authorizations,
+            finalize_url: result.finalize_url,
+            certificate_url: result.certificate_url,
+            error: result.error,
+            error_type: result.error_type,
+            token: result.token,
+            key_authorization: result.key_authorization,
+            created_at: result.created_at,
+            updated_at: result.updated_at,
+            expires_at: result.expires_at,
+        })
+    }
 }
 
 #[async_trait]
@@ -306,14 +375,19 @@ impl CertificateRepository for DefaultCertificateRepository {
         use temps_entities::domains;
 
         let (active_model, update_columns) = self.certificate_row(&cert)?;
+        let txn = self.db.begin().await?;
         let result = domains::Entity::insert(active_model)
             .on_conflict(
                 domains::live_name_conflict()
                     .update_columns(update_columns)
                     .to_owned(),
             )
-            .exec_with_returning(self.db.as_ref())
+            .exec_with_returning(&txn)
             .await?;
+        if matches!(cert.status, CertificateStatus::Active) {
+            temps_entities::acme_orders::supersede_pending(&txn, result.id).await?;
+        }
+        txn.commit().await?;
 
         // Return the original certificate with unencrypted key (for immediate use)
         let mut returned_cert: Certificate = result.into();
@@ -368,6 +442,9 @@ impl CertificateRepository for DefaultCertificateRepository {
                     })?
             }
         };
+        if matches!(cert.status, CertificateStatus::Active) {
+            temps_entities::acme_orders::supersede_pending(conn, saved.id).await?;
+        }
         let mut returned_cert: Certificate = saved.into();
         returned_cert.private_key_pem = cert.private_key_pem;
         Ok(returned_cert)
@@ -826,62 +903,15 @@ impl CertificateRepository for DefaultCertificateRepository {
     }
 
     async fn save_acme_order(&self, order: AcmeOrder) -> Result<AcmeOrder, RepositoryError> {
-        use temps_entities::acme_orders;
+        Self::write_acme_order(self.db.as_ref(), order).await
+    }
 
-        let new_order = acme_orders::ActiveModel {
-            order_url: Set(order.order_url),
-            domain_id: Set(order.domain_id),
-            email: Set(order.email),
-            status: Set(order.status),
-            identifiers: Set(order.identifiers),
-            authorizations: Set(order.authorizations),
-            finalize_url: Set(order.finalize_url),
-            certificate_url: Set(order.certificate_url),
-            error: Set(order.error),
-            error_type: Set(order.error_type),
-            token: Set(order.token),
-            key_authorization: Set(order.key_authorization),
-            expires_at: Set(order.expires_at),
-            ..Default::default()
-        };
-
-        let result = acme_orders::Entity::insert(new_order)
-            .on_conflict(
-                OnConflict::column(acme_orders::Column::OrderUrl)
-                    .update_columns([
-                        acme_orders::Column::Status,
-                        acme_orders::Column::Authorizations,
-                        acme_orders::Column::FinalizeUrl,
-                        acme_orders::Column::CertificateUrl,
-                        acme_orders::Column::Error,
-                        acme_orders::Column::ErrorType,
-                        acme_orders::Column::Token,
-                        acme_orders::Column::KeyAuthorization,
-                        acme_orders::Column::UpdatedAt,
-                    ])
-                    .to_owned(),
-            )
-            .exec_with_returning(self.db.as_ref())
-            .await?;
-
-        Ok(AcmeOrder {
-            id: result.id,
-            order_url: result.order_url,
-            domain_id: result.domain_id,
-            email: result.email,
-            status: result.status,
-            identifiers: result.identifiers,
-            authorizations: result.authorizations,
-            finalize_url: result.finalize_url,
-            certificate_url: result.certificate_url,
-            error: result.error,
-            error_type: result.error_type,
-            token: result.token,
-            key_authorization: result.key_authorization,
-            created_at: result.created_at,
-            updated_at: result.updated_at,
-            expires_at: result.expires_at,
-        })
+    async fn save_acme_order_on(
+        &self,
+        conn: &DatabaseTransaction,
+        order: AcmeOrder,
+    ) -> Result<AcmeOrder, RepositoryError> {
+        Self::write_acme_order(conn, order).await
     }
 
     async fn find_acme_order_by_domain(
@@ -1330,6 +1360,14 @@ pub mod test_utils {
             let accounts = self.accounts.read().await;
             let key = format!("{}:{}", email, environment);
             Ok(accounts.get(&key).cloned())
+        }
+
+        async fn save_acme_order_on(
+            &self,
+            _conn: &DatabaseTransaction,
+            order: AcmeOrder,
+        ) -> Result<AcmeOrder, RepositoryError> {
+            Ok(order)
         }
 
         async fn save_acme_order(&self, order: AcmeOrder) -> Result<AcmeOrder, RepositoryError> {

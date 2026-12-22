@@ -2975,6 +2975,36 @@ async fn wait_until_blocked_on(db: &DatabaseConnection, table: &str) {
     panic!("undo never waited for the address to finish moving");
 }
 
+/// An address removed after the setup that found it started is not attached
+/// again by that setup, nor is one it never found refused.
+#[tokio::test]
+async fn an_address_removed_during_its_setup_is_not_attached_again() {
+    let Some((test_db, service)) = reachability_service("address_removed_during_setup").await
+    else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let (project_id, environment_id) = seed_environment(&db, "removed").await;
+    let host = "removed.example.com";
+    let row = seed_custom_domain(&db, project_id, environment_id, host).await;
+    let mut ops = service.ops(Some(project_id), Some(environment_id));
+    ops.existing_address = Some((host.to_string(), row.id));
+    project_custom_domains::Entity::delete_by_id(row.id)
+        .exec(db.as_ref())
+        .await
+        .expect("removed");
+
+    let error = ops
+        .attach_domain(project_id, environment_id, host, None)
+        .await
+        .expect_err("removed since");
+    assert!(error.contains("removed since"), "{error}");
+    assert_eq!(ops.find_custom_domain(host).await, Ok(None));
+    ops.attach_domain(project_id, environment_id, "new.example.com", None)
+        .await
+        .expect("never found, so attached");
+}
+
 /// The address moves to another project while undo is putting back who it is
 /// for or what it answers: undo waits for the move, sees it, and leaves the
 /// address as it is there. A choice made after undo read the address stays

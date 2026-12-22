@@ -193,7 +193,7 @@ export function registerEnvironmentsEndpoints(program: Command): void {
 
   endpoint(group, undoReachabilityRun, {
     name: "reachability undo-run",
-    description: "Remove exactly what a run created, newest first",
+    description: "Remove what a run created, newest first; its DNS account and zones stay",
     path: { project_id: 'project', environment_id: 'int', run_id: 'int' },
   })
 

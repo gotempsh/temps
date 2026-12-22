@@ -420,9 +420,17 @@ pub(crate) fn verification_method_label(raw: &str) -> &'static str {
     }
 }
 
+/// The answer to an order overtaken by a certificate installed (imported, or
+/// issued by another request) after it was placed.
+fn newer_certificate_kept(domain: &str) -> DomainServiceError {
+    DomainServiceError::Challenge(format!(
+        "{domain} got another certificate while this one was being ordered, so that one was kept"
+    ))
+}
+
 /// Stored `acme_orders.status` for an order the ACME server permanently
 /// invalidated. Terminal: the order cannot be finalized or re-submitted.
-pub(crate) const ORDER_STATUS_INVALID: &str = "invalid";
+pub(crate) const ORDER_STATUS_INVALID: &str = temps_entities::acme_orders::STATUS_INVALID;
 
 /// Prefix of the `error_chain` written by the DNS preflight, so the failure
 /// path can tell "never reached the CA" apart from a real ACME failure.
@@ -534,6 +542,65 @@ impl DomainService {
                     "Domain {domain_id} was deleted while its certificate was being ordered"
                 ))
             })
+    }
+
+    /// Whether a certificate that can be served was stored on the domain since
+    /// it was `read`. An import counts even when it stored the same one, for
+    /// how it is to be renewed may differ.
+    fn installed_since(read: &domains::Model, now: &domains::Model) -> bool {
+        (now.certificate != read.certificate || now.last_renewed != read.last_renewed)
+            && Self::has_usable_certificate(now)
+    }
+
+    /// Store why an ACME step for the domain, as it was `read` before the
+    /// step, failed. Nothing is stored over a certificate installed
+    /// meanwhile: the failure is not that one's. With `ends_order` the status
+    /// says so too, serving on while a usable certificate remains.
+    async fn store_acme_failure(
+        &self,
+        read: &domains::Model,
+        error: &str,
+        error_type: &str,
+        challenge_type: &ChallengeType,
+        ends_order: bool,
+    ) -> Result<(), DomainServiceError> {
+        let txn = self.db.begin().await?;
+        let current = Self::locked_domain(&txn, read.id).await?;
+        if Self::installed_since(read, &current) {
+            txn.rollback().await?;
+            return Ok(());
+        }
+        let usable = Self::has_usable_certificate(&current);
+        let mut failed: domains::ActiveModel = current.into();
+        if ends_order {
+            // A failed renewal must not take down a domain that is still
+            // serving a valid certificate: STATUS_ACTIVE_RENEWAL_FAILED is
+            // still served by the proxy (it is in CERT_SERVING_STATUSES), but
+            // a distinct state so operators are alerted and can fix the
+            // renewal before the certificate expires. With no usable one it
+            // is "failed" (HTTPS is genuinely down).
+            failed.status = Set(if usable {
+                warn!(
+                    "Renewal failed for domain {} but its existing certificate is still valid; \
+                     keeping it served as '{}'. Operator action needed before expiry.",
+                    read.domain,
+                    domains::STATUS_ACTIVE_RENEWAL_FAILED
+                );
+                domains::STATUS_ACTIVE_RENEWAL_FAILED.to_string()
+            } else {
+                "failed".to_string()
+            });
+        }
+        failed.last_error = Set(Some(error.to_string()));
+        failed.last_error_type = Set(Some(error_type.to_string()));
+        failed.failure_cause = Set(Some(
+            crate::failure_cause::classify_for(error, challenge_type)
+                .as_str()
+                .to_string(),
+        ));
+        failed.update(&txn).await?;
+        txn.commit().await?;
+        Ok(())
     }
 
     /// Whether a domain still holds a certificate that can safely keep being served:
@@ -895,13 +962,18 @@ impl DomainService {
         }
 
         // Find the domain, then wait for any other challenge request for it
-        // and read it again: that request may have replaced its order.
-        let domain_id = self.find_domain(target).await?.id;
+        // and read it again: that request may have replaced its order. A
+        // certificate installed during the wait is newer than this request.
+        let asked = self.find_domain(target).await?;
+        let domain_id = asked.id;
         let challenge_lock = self.challenge_locks.for_domain(domain_id);
         let _one_request_at_a_time = challenge_lock.lock().await;
         let domain = self.find_domain(DomainLookup::Id(domain_id)).await?;
         let domain_name_owned = domain.domain.clone();
         let domain_name = domain_name_owned.as_str();
+        if Self::installed_since(&asked, &domain) {
+            return Err(newer_certificate_kept(domain_name));
+        }
 
         // The order this request replaces (important for renewals: always start
         // fresh with a new challenge). It is deleted only once its replacement
@@ -965,15 +1037,16 @@ impl DomainService {
                     domain_name, e
                 );
 
-                let mut domain_active: domains::ActiveModel = domain.clone().into();
-                domain_active.last_error = Set(Some(e.to_string()));
-                domain_active.last_error_type = Set(Some("challenge_request".to_string()));
-                domain_active.failure_cause = Set(Some(
-                    crate::failure_cause::classify_for(&e.to_string(), &challenge_type)
-                        .as_str()
-                        .to_string(),
-                ));
-                if let Err(update_err) = domain_active.update(self.db.as_ref()).await {
+                if let Err(update_err) = self
+                    .store_acme_failure(
+                        &domain,
+                        &e.to_string(),
+                        "challenge_request",
+                        &challenge_type,
+                        false,
+                    )
+                    .await
+                {
                     error!(
                         "Failed to persist challenge-request failure for domain {}: {}",
                         domain_name, update_err
@@ -1054,25 +1127,20 @@ impl DomainService {
                 }
                 let new_order_url = order.order_url.clone();
 
-                self.repository.save_acme_order(order).await?;
-
-                if let Some(old_order) = &existing_order {
-                    if old_order.order_url != new_order_url {
-                        info!(
-                            "Deleting replaced ACME order for domain: {} (order_url: {})",
-                            domain_name, old_order.order_url
-                        );
-                        self.repository
-                            .delete_acme_order(&old_order.order_url)
-                            .await?;
-                    }
-                }
-
-                // Update domain status based on challenge type, and on the
-                // certificate it has now: an import may have stored one while
-                // the order was going out.
+                // The order is stored together with the check that no
+                // certificate was installed while it was going out: an import
+                // before that is seen here, and one after it finds the order
+                // and ends it. Never is an order older than the certificate
+                // left to be finalized over it.
                 let txn = self.db.begin().await?;
                 let current = Self::locked_domain(&txn, domain_id).await?;
+                if Self::installed_since(&domain, &current) {
+                    txn.rollback().await?;
+                    return Err(newer_certificate_kept(domain_name));
+                }
+                self.repository.save_acme_order_on(&txn, order).await?;
+
+                // Update domain status based on challenge type
                 let status = if Self::has_usable_certificate(&current) {
                     domains::STATUS_ACTIVE
                 } else {
@@ -1121,6 +1189,18 @@ impl DomainService {
 
                 let domain = domain_active.update(&txn).await?;
                 txn.commit().await?;
+
+                if let Some(old_order) = &existing_order {
+                    if old_order.order_url != new_order_url {
+                        info!(
+                            "Deleting replaced ACME order for domain: {} (order_url: {})",
+                            domain_name, old_order.order_url
+                        );
+                        self.repository
+                            .delete_acme_order(&old_order.order_url)
+                            .await?;
+                    }
+                }
 
                 self.record_renewal_attempt(
                     domain_id,
@@ -1174,22 +1254,16 @@ impl DomainService {
 
                 let txn = self.db.begin().await?;
                 let current = Self::locked_domain(&txn, domain_id).await?;
-                if current.certificate != domain.certificate
-                    && Self::has_usable_certificate(&current)
-                {
-                    // Someone stored a certificate while the order was going
-                    // out: it is newer than this request, and stays.
+                if Self::installed_since(&domain, &current) {
                     txn.rollback().await?;
-                    return Err(DomainServiceError::Challenge(format!(
-                        "{domain_name} got another certificate while this one was being \
-                         ordered, so that one was kept"
-                    )));
+                    return Err(newer_certificate_kept(domain_name));
                 }
                 let mut domain_active: domains::ActiveModel = current.into();
                 domain_active.status = Set("active".to_string());
                 domain_active.certificate = Set(Some(cert_data.certificate_pem.clone()));
                 domain_active.private_key = Set(Some(encrypted_private_key));
                 domain_active.expiration_time = Set(Some(cert_data.expiration_time));
+                domain_active.last_renewed = Set(Some(Utc::now()));
                 domain_active.clear_certificate_failure();
                 // As in `complete_challenge`: the certificate came from an ACME
                 // order for this challenge type, so the renewal job can renew
@@ -1508,7 +1582,23 @@ impl DomainService {
                     ..Default::default()
                 };
 
-                let mut domain_active: domains::ActiveModel = domain.into();
+                let txn = self.db.begin().await?;
+                let current = Self::locked_domain(&txn, domain_id).await?;
+                if Self::installed_since(&domain, &current) {
+                    // Installed while the CA was answering: this one is the
+                    // older, and its order is used up.
+                    txn.rollback().await?;
+                    let kept = newer_certificate_kept(domain_name);
+                    self.repository
+                        .update_acme_order_status(
+                            &order.order_url,
+                            ORDER_STATUS_INVALID,
+                            Some(kept.to_string()),
+                        )
+                        .await?;
+                    return Err(kept);
+                }
+                let mut domain_active: domains::ActiveModel = current.into();
                 domain_active.status = Set("active".to_string());
                 domain_active.certificate = Set(Some(certificate.certificate_pem));
                 domain_active.private_key = Set(Some(encrypted_private_key));
@@ -1524,7 +1614,6 @@ impl DomainService {
                     ChallengeType::Dns01 => "dns-01".to_string(),
                 });
 
-                let txn = self.db.begin().await?;
                 let saved = async {
                     acme_cert.insert(&txn).await?;
                     if retain_order_for_dns_cleanup {
@@ -1596,26 +1685,6 @@ impl DomainService {
                     domain_name, e
                 );
 
-                // A failed renewal must not take down a domain that is still serving a
-                // valid certificate. When usable cert material remains we move to
-                // STATUS_ACTIVE_RENEWAL_FAILED — still served by the proxy (it's in
-                // CERT_SERVING_STATUSES), but a distinct state so operators are alerted
-                // and can fix the renewal before the existing cert actually expires.
-                // With no usable cert we mark it "failed" (HTTPS is genuinely down).
-                let fallback_status = if Self::has_usable_certificate(&domain) {
-                    domains::STATUS_ACTIVE_RENEWAL_FAILED
-                } else {
-                    "failed"
-                };
-
-                if fallback_status == domains::STATUS_ACTIVE_RENEWAL_FAILED {
-                    warn!(
-                        "Renewal failed for domain {} but its existing certificate is still \
-                         valid; keeping it served as '{}'. Operator action needed before expiry.",
-                        domain_name, fallback_status
-                    );
-                }
-
                 // When the ACME server itself invalidated the order, remember that on
                 // the stored order so the next retry starts a new one instead of
                 // re-submitting a dead challenge, and so the order endpoint reports a
@@ -1653,17 +1722,10 @@ impl DomainService {
                 // update(), silently dropping the status/error change. The full error is
                 // already logged above; store the top-level display string only so
                 // provider/ACME internals aren't surfaced verbatim in API responses.
-                let mut domain_active: domains::ActiveModel = domain.into();
-                domain_active.status = Set(fallback_status.to_string());
-                domain_active.last_error = Set(Some(e.to_string()));
-                domain_active.last_error_type = Set(Some(error_type.to_string()));
-                domain_active.failure_cause = Set(Some(
-                    crate::failure_cause::classify_for(&e.to_string(), &challenge_type)
-                        .as_str()
-                        .to_string(),
-                ));
-
-                if let Err(update_err) = domain_active.update(self.db.as_ref()).await {
+                if let Err(update_err) = self
+                    .store_acme_failure(&domain, &e.to_string(), error_type, &challenge_type, true)
+                    .await
+                {
                     error!(
                         "Failed to persist challenge-failure status for domain {}: {}",
                         domain_name, update_err
@@ -2246,7 +2308,7 @@ impl DomainService {
                     .mark_on_demand_failed(hostname, &error_chain, &category, retry_after)
                     .await
                 {
-                    Ok(until) => Some(until),
+                    Ok(until) => until,
                     Err(persist_err) => {
                         error!(
                             hostname = %hostname,
@@ -2627,7 +2689,9 @@ impl DomainService {
     /// `on_demand_failed`, the full error chain, an `on_demand` error type, and
     /// an exponential `on_demand_backoff_until` (ADR §4 Layer 2). For a rate
     /// limit, `retry_after` (when present) overrides the exponential delay.
-    /// Returns the deadline as stored.
+    /// Returns the deadline as stored, or `None` when nothing was written: a
+    /// certificate was installed while the attempt ran, and it is served
+    /// whatever became of the attempt.
     ///
     /// The rung comes from the failure streak on the same row, and this one
     /// update writes the deadline and the grown streak together, so nothing
@@ -2642,7 +2706,7 @@ impl DomainService {
         error_chain: &str,
         category: &str,
         retry_after: Option<DateTime<Utc>>,
-    ) -> Result<DateTime<Utc>, DomainServiceError> {
+    ) -> Result<Option<DateTime<Utc>>, DomainServiceError> {
         use sea_orm::QuerySelect;
         let txn = self.db.begin().await?;
         let domain = domains::Entity::find()
@@ -2651,6 +2715,10 @@ impl DomainService {
             .one(&txn)
             .await?
             .ok_or_else(|| DomainServiceError::NotFound(hostname.to_string()))?;
+        if domain.status == domains::STATUS_ACTIVE && Self::has_usable_certificate(&domain) {
+            txn.rollback().await?;
+            return Ok(None);
+        }
 
         // PostgreSQL keeps timestamps to the microsecond; truncate first so the
         // deadline handed to the proxy is exactly the one stored.
@@ -2676,7 +2744,9 @@ impl DomainService {
         active.on_demand_last_failure_at = Set(Some(now));
         let updated = active.update(&txn).await?;
         txn.commit().await?;
-        Ok(updated.on_demand_backoff_until.unwrap_or(backoff_until))
+        Ok(Some(
+            updated.on_demand_backoff_until.unwrap_or(backoff_until),
+        ))
     }
 
     /// How many failures in a row `hostname` had before this one, from the
@@ -7423,14 +7493,8 @@ mod tests {
         immediate: bool,
     }
 
-    #[async_trait::async_trait]
-    impl CertificateProvider for ImportedDuringOrderProvider {
-        async fn provision(
-            &self,
-            domain: &str,
-            challenge: ChallengeType,
-            _email: &str,
-        ) -> Result<ProvisioningResult, crate::tls::ProviderError> {
+    impl ImportedDuringOrderProvider {
+        async fn import(&self, domain: &str) {
             let row = domains::find_live(self.db.as_ref(), domain)
                 .await
                 .expect("lookup")
@@ -7441,20 +7505,36 @@ mod tests {
             row.private_key = Set(Some("imported key".to_string()));
             row.expiration_time = Set(Some(Utc::now() + chrono::Duration::days(60)));
             row.update(self.db.as_ref()).await.expect("import");
+        }
+    }
+
+    fn pending_http01(domain: &str, challenge: ChallengeType) -> crate::tls::models::ChallengeData {
+        crate::tls::models::ChallengeData {
+            challenge_type: challenge,
+            domain: domain.to_string(),
+            token: format!("token-{domain}"),
+            key_authorization: "token.key".to_string(),
+            validation_url: Some("https://ca.example.test/chall/1".to_string()),
+            dns_txt_records: vec![],
+            order_url: Some(format!("https://ca.example.test/order/{domain}")),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CertificateProvider for ImportedDuringOrderProvider {
+        async fn provision(
+            &self,
+            domain: &str,
+            challenge: ChallengeType,
+            _email: &str,
+        ) -> Result<ProvisioningResult, crate::tls::ProviderError> {
+            self.import(domain).await;
             if self.immediate {
                 return Ok(ProvisioningResult::Certificate(mock_certificate(domain)));
             }
-            Ok(ProvisioningResult::Challenge(
-                crate::tls::models::ChallengeData {
-                    challenge_type: challenge,
-                    domain: domain.to_string(),
-                    token: "token".to_string(),
-                    key_authorization: "token.key".to_string(),
-                    validation_url: Some("https://ca.example.test/chall/1".to_string()),
-                    dns_txt_records: vec![],
-                    order_url: Some("https://ca.example.test/order/1".to_string()),
-                },
-            ))
+            Ok(ProvisioningResult::Challenge(pending_http01(
+                domain, challenge,
+            )))
         }
 
         async fn complete_challenge(
@@ -7526,7 +7606,7 @@ mod tests {
             let answer = service
                 .request_challenge_for_id(row.id, "ops@example.com")
                 .await;
-            assert_eq!(answer.is_err(), immediate, "{answer:?}");
+            assert!(answer.is_err(), "{answer:?}");
             let now = domains::Entity::find_by_id(row.id)
                 .one(db.as_ref())
                 .await
@@ -7535,6 +7615,227 @@ mod tests {
             assert_eq!(now.status, domains::STATUS_ACTIVE, "immediate: {immediate}");
             assert_eq!(now.certificate.as_deref(), Some("imported certificate"));
             assert_eq!(now.private_key.as_deref(), Some("imported key"));
+            // No order is left that could still be finalized over it.
+            let finalized = service
+                .complete_challenge_for_id(row.id, "ops@example.com")
+                .await;
+            assert!(finalized.is_err(), "{finalized:?}");
+            assert_eq!(reread(db.as_ref(), row.id).await, Some(now));
+        }
+    }
+
+    /// An imported certificate ends the orders placed before it: the
+    /// scheduler, or a person, finalizing one later never puts the older
+    /// certificate and its challenge back over the import. Another domain's
+    /// order is left alone.
+    #[tokio::test]
+    async fn an_import_ends_the_orders_placed_before_it() {
+        let provider = ScriptedProvider::new(CompletionMode::Succeed);
+        let Some((service, repository, db, _guard)) = scripted_service(provider.clone()).await
+        else {
+            return;
+        };
+        let ops = "ops@example.com";
+        let other = service
+            .create_domain("other.example.org", "http-01")
+            .await
+            .unwrap();
+        service
+            .request_challenge_for_id(other.id, ops)
+            .await
+            .unwrap();
+        for owned in [true, false] {
+            let name = format!("ordered-{owned}.example.org");
+            let row = service.create_domain(&name, "http-01").await.unwrap();
+            service.request_challenge_for_id(row.id, ops).await.unwrap();
+            let import = crate::tls::models::Certificate {
+                id: 0,
+                domain: name.clone(),
+                certificate_pem: "imported certificate".to_string(),
+                private_key_pem: "imported key".to_string(),
+                expiration_time: Utc::now() + chrono::Duration::days(60),
+                last_renewed: Some(Utc::now()),
+                is_wildcard: false,
+                verification_method: "dns-01".to_string(),
+                status: crate::tls::models::CertificateStatus::Active,
+            };
+            if owned {
+                let txn = db.begin().await.unwrap();
+                repository
+                    .save_certificate_owned(&txn, import, Some(row.id))
+                    .await
+                    .unwrap();
+                txn.commit().await.unwrap();
+            } else {
+                repository.save_certificate(import).await.unwrap();
+            }
+            let imported = reread(db.as_ref(), row.id).await.expect("the domain");
+
+            let before = provider.completions();
+            let finalized = service.complete_challenge_for_id(row.id, ops).await;
+            assert!(
+                matches!(
+                    finalized,
+                    Err(DomainServiceError::ChallengeInvalidated { .. })
+                ),
+                "{finalized:?}"
+            );
+            assert_eq!(provider.completions(), before, "the CA is not asked");
+            assert_eq!(imported.verification_method, "dns-01");
+            assert_eq!(reread(db.as_ref(), row.id).await, Some(imported));
+
+            // Asking for a new one is a new decision, and goes through.
+            service.request_challenge_for_id(row.id, ops).await.unwrap();
+            let renewed = service
+                .complete_challenge_for_id(row.id, ops)
+                .await
+                .unwrap();
+            assert_eq!(renewed.status, domains::STATUS_ACTIVE);
+            assert_ne!(renewed.certificate.as_deref(), Some("imported certificate"));
+        }
+        service
+            .complete_challenge_for_id(other.id, ops)
+            .await
+            .expect("another domain's order is still there");
+    }
+
+    /// A request that waited for another one of the same domain, while a
+    /// certificate was imported, is older than the import and orders nothing.
+    #[tokio::test]
+    async fn a_request_that_waited_through_an_import_orders_nothing() {
+        let provider = ScriptedProvider::new(CompletionMode::Succeed);
+        let Some((service, _repository, db, _guard)) = scripted_service(provider.clone()).await
+        else {
+            return;
+        };
+        let name = "waited.example.org";
+        let row = service.create_domain(name, "http-01").await.unwrap();
+        let lock = service.challenge_locks.for_domain(row.id);
+        let other_request = lock.lock().await;
+        let (answer, ()) = tokio::join!(
+            service.request_challenge_for_id(row.id, "ops@example.com"),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                ImportedDuringOrderProvider {
+                    db: db.clone(),
+                    immediate: false,
+                }
+                .import(name)
+                .await;
+                drop(other_request);
+            }
+        );
+        assert!(answer.is_err(), "{answer:?}");
+        assert_eq!(provider.challenges.lock().unwrap().len(), 0);
+        let now = reread(db.as_ref(), row.id).await.expect("the domain");
+        assert_eq!(now.certificate.as_deref(), Some("imported certificate"));
+    }
+
+    /// Imports a certificate for the domain while the CA is asked to finalize
+    /// the order, then answers with a certificate or a failure.
+    struct ImportedWhileFinalizingProvider {
+        import: ImportedDuringOrderProvider,
+        issues: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl CertificateProvider for ImportedWhileFinalizingProvider {
+        async fn provision(
+            &self,
+            domain: &str,
+            challenge: ChallengeType,
+            _email: &str,
+        ) -> Result<ProvisioningResult, crate::tls::ProviderError> {
+            Ok(ProvisioningResult::Challenge(pending_http01(
+                domain, challenge,
+            )))
+        }
+
+        async fn complete_challenge(
+            &self,
+            domain: &str,
+            _challenge_data: &crate::tls::models::ChallengeData,
+            _email: &str,
+        ) -> Result<crate::tls::models::Certificate, crate::tls::ProviderError> {
+            self.import.import(domain).await;
+            if self.issues {
+                Ok(mock_certificate(domain))
+            } else {
+                Err(crate::tls::ProviderError::Network("reset".to_string()))
+            }
+        }
+
+        fn supported_challenges(&self) -> Vec<ChallengeType> {
+            vec![ChallengeType::Http01]
+        }
+
+        async fn validate_prerequisites(
+            &self,
+            domain: &str,
+            email: &str,
+        ) -> Result<crate::tls::models::ValidationResult, crate::tls::ProviderError> {
+            self.import.validate_prerequisites(domain, email).await
+        }
+
+        async fn cancel_order(&self, _domain: &str) -> Result<(), crate::tls::ProviderError> {
+            Ok(())
+        }
+    }
+
+    /// A certificate stored while the authority finalizes an order stays, and
+    /// stays served, whether the order then succeeds or fails, also when a
+    /// visitor's connection asked for it.
+    #[tokio::test]
+    async fn a_certificate_imported_while_an_order_is_finalized_stays() {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping: {e}");
+                return;
+            }
+        };
+        let db = test_db.db.clone();
+        let encryption_service = Arc::new(
+            EncryptionService::new(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            )
+            .expect("encryption service"),
+        );
+        for issues in [true, false] {
+            let service = DomainService::new(
+                db.clone(),
+                Arc::new(ImportedWhileFinalizingProvider {
+                    import: ImportedDuringOrderProvider {
+                        db: db.clone(),
+                        immediate: false,
+                    },
+                    issues,
+                }),
+                Arc::new(crate::tls::repository::DefaultCertificateRepository::new(
+                    db.clone(),
+                    encryption_service.clone(),
+                )),
+                encryption_service.clone(),
+            );
+            for on_demand in [false, true] {
+                let name = format!("final-{issues}-{on_demand}.example.org");
+                let answer = if on_demand {
+                    service
+                        .provision_on_demand(&name, "ops@example.com", &TestBudget::unlimited())
+                        .await
+                } else {
+                    service.create_domain(&name, "http-01").await.unwrap();
+                    service.issue_over_http01(&name, "ops@example.com").await
+                };
+                assert!(answer.is_err(), "{answer:?}");
+                let now = domains::find_live(db.as_ref(), &name)
+                    .await
+                    .unwrap()
+                    .expect("the domain");
+                assert_eq!(now.status, domains::STATUS_ACTIVE, "{name}");
+                assert_eq!(now.certificate.as_deref(), Some("imported certificate"));
+                assert_eq!(now.last_error, None, "{name}");
+            }
         }
     }
 

@@ -47,6 +47,7 @@ new_tunnel.zone: string
 new_tunnel: null
 option: string
 planned_choice: null
+planned_http_policy: null
 project_id: number
 route_confirmed: bool
 run_id: number

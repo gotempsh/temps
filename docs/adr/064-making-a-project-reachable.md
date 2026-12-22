@@ -513,7 +513,11 @@ Where the build differs from the text above, and why.
   off (D4, ADR 058 D9).
 - **Resume** continues a waiting or interrupted run from its journal. It
   does not recompute the fingerprint: the steps already done are recorded,
-  and each remaining step re-checks its own preconditions.
+  and each remaining step re-checks its own preconditions. Who the address
+  is for, and its HTTPS choice, are compared with what they were when the
+  run started, under a lock on the address: one chosen since, by a later
+  setup or in the domain's settings, is never replaced. The run stops on a
+  changed audience, and leaves a changed HTTPS choice as it is.
 - **Plans are rows.** `plan` stores a row under the project read permission
   so `apply` can bind to it; rows expire after 15 minutes and the
   reconciler purges them every minute.
