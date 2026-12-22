@@ -3,8 +3,12 @@
 
 //! Running a project save so that a client disconnect cannot cut it short.
 
+use super::audit::{AuditContext, ProjectUpdatedAudit, ProjectUpdatedFields};
+use crate::services::types::ProjectError;
 use axum::http::StatusCode;
+use std::sync::Arc;
 use temps_core::problemdetails::{self, Problem};
+use temps_core::AuditLogger;
 use tracing::{error, warn, Instrument};
 
 /// Run a project save on its own task, and wait for it.
@@ -54,11 +58,111 @@ where
     }
 }
 
+/// Reinstall a project's repository webhook and record it, as one
+/// [`run_save`]: the webhook it replaces is deleted at the provider after the
+/// new one is saved, which can outlast the client.
+pub(super) async fn run_webhook_reinstall<T, F>(
+    project_id: i32,
+    audit_service: Arc<dyn AuditLogger>,
+    context: AuditContext,
+    reinstall: F,
+) -> Result<T, Problem>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T, ProjectError>> + Send + 'static,
+{
+    run_save(project_id, async move {
+        let hook_id = reinstall.await.map_err(Problem::from)?;
+        let audit = ProjectUpdatedAudit {
+            context,
+            project_id,
+            project_name: format!("project-{project_id}"),
+            project_slug: String::new(),
+            updated_fields: ProjectUpdatedFields {
+                name: None,
+                repo_name: None,
+                repo_owner: None,
+                directory: None,
+                main_branch: None,
+                preset: None,
+                automatic_deploy: None,
+                compose_configuration_updated: None,
+                hosting: None,
+            },
+        };
+        if let Err(error) = audit_service.create_audit_log(&audit).await {
+            error!(project_id, %error, "Failed to audit a webhook reinstall");
+        }
+        Ok(hook_id)
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use temps_core::audit::{AuditOperation, AuditResult};
+
+    #[derive(Default)]
+    struct CountingAudit(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl AuditLogger for CountingAudit {
+        async fn create_audit_log(&self, operation: &dyn AuditOperation) -> AuditResult<()> {
+            assert_eq!(operation.user_id(), Some(42));
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn audit_context() -> AuditContext {
+        AuditContext {
+            user_id: 42,
+            ip_address: None,
+            user_agent: "test".to_string(),
+        }
+    }
+
+    /// The client disconnects while the provider deletes the old webhook.
+    #[tokio::test]
+    async fn a_reinstall_is_audited_after_its_client_is_gone() {
+        let audit = Arc::new(CountingAudit::default());
+        let (deleted, old_webhook_deleted) = tokio::sync::oneshot::channel::<()>();
+        let request = run_webhook_reinstall(7, audit.clone(), audit_context(), async move {
+            let _ = old_webhook_deleted.await;
+            Ok(21)
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), request)
+                .await
+                .is_err(),
+            "the reinstall is still waiting"
+        );
+        deleted.send(()).expect("the reinstall is still waiting");
+        for _ in 0..100 {
+            if audit.0.load(Ordering::SeqCst) == 1 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the reinstall was not audited");
+    }
+
+    #[tokio::test]
+    async fn a_failed_reinstall_is_not_audited() {
+        let audit = Arc::new(CountingAudit::default());
+        let refused: Result<i64, _> =
+            run_webhook_reinstall(7, audit.clone(), audit_context(), async {
+                Err(ProjectError::SourceChangedWhileSaving { project_id: 7 })
+            })
+            .await;
+        assert_eq!(
+            refused.expect_err("nothing was reinstalled").status_code,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(audit.0.load(Ordering::SeqCst), 0);
+    }
 
     /// The client disconnects while the save waits for the Git provider.
     #[tokio::test]

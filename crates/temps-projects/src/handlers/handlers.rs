@@ -2716,43 +2716,18 @@ pub async fn reinstall_gitlab_webhook(
 
     info!("Reinstalling GitLab webhook for project: {}", project_id);
 
-    let hook_id = state
-        .project_service
-        .reinstall_gitlab_webhook(project_id)
-        .await
-        .map_err(|e| {
-            error!("Error reinstalling GitLab webhook: {:?}", e);
-            Problem::from(e)
-        })?;
-
-    // Audit log the reinstall.
-    let audit_context = AuditContext {
-        user_id: auth.user_id(),
-        ip_address: Some(metadata.ip_address.to_string()),
-        user_agent: metadata.user_agent,
-    };
-
-    let audit_event = ProjectUpdatedAudit {
-        context: audit_context,
+    let service = state.project_service.clone();
+    let hook_id = super::save_task::run_webhook_reinstall(
         project_id,
-        project_name: format!("project-{}", project_id),
-        project_slug: String::new(),
-        updated_fields: ProjectUpdatedFields {
-            name: None,
-            repo_name: None,
-            repo_owner: None,
-            directory: None,
-            main_branch: None,
-            preset: None,
-            automatic_deploy: None,
-            compose_configuration_updated: None,
-            hosting: None,
+        state.audit_service.clone(),
+        AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.to_string()),
+            user_agent: metadata.user_agent,
         },
-    };
-
-    if let Err(e) = state.audit_service.create_audit_log(&audit_event).await {
-        error!("Failed to create audit log: {:?}", e);
-    }
+        async move { service.reinstall_gitlab_webhook(project_id).await },
+    )
+    .await?;
 
     Ok(Json(ReinstallWebhookResponse {
         hook_id,
@@ -2798,46 +2773,18 @@ pub async fn reinstall_github_webhook(
 
     info!("Reinstalling GitHub webhook for project: {}", project_id);
 
-    let hook_id = state
-        .project_service
-        .reinstall_github_webhook(project_id)
-        .await
-        .map_err(|e| {
-            error!(
-                "Error reinstalling GitHub webhook for project {}: {:?}",
-                project_id, e
-            );
-            Problem::from(e)
-        })?;
-
-    let audit_event = ProjectUpdatedAudit {
-        context: AuditContext {
+    let service = state.project_service.clone();
+    let hook_id = super::save_task::run_webhook_reinstall(
+        project_id,
+        state.audit_service.clone(),
+        AuditContext {
             user_id: auth.user_id(),
             ip_address: Some(metadata.ip_address.to_string()),
             user_agent: metadata.user_agent,
         },
-        project_id,
-        project_name: format!("project-{}", project_id),
-        project_slug: String::new(),
-        updated_fields: ProjectUpdatedFields {
-            name: None,
-            repo_name: None,
-            repo_owner: None,
-            directory: None,
-            main_branch: None,
-            preset: None,
-            automatic_deploy: None,
-            compose_configuration_updated: None,
-            hosting: None,
-        },
-    };
-
-    if let Err(e) = state.audit_service.create_audit_log(&audit_event).await {
-        error!(
-            "Failed to create audit log for GitHub webhook reinstall on project {}: {:?}",
-            project_id, e
-        );
-    }
+        async move { service.reinstall_github_webhook(project_id).await },
+    )
+    .await?;
 
     Ok(Json(ReinstallGithubWebhookResponse {
         hook_id,
