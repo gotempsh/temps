@@ -146,6 +146,41 @@ async fn disabling_a_provider_withdraws_its_role_requests() {
     );
 }
 
+/// Someone linked at two providers may hold a grant from either session, so
+/// turning one provider off or removing it ends the grant wherever the last
+/// sign-in was.
+#[tokio::test]
+async fn ending_a_provider_ends_the_grants_of_everyone_linked_there() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let db = fx.db.db.clone();
+    let other = fx.confirming_provider("other-directory").await;
+    let neighbour = fx
+        .member(&other, "subject-n", "neighbour@example.test")
+        .await;
+    let neighbour_grant = live_grant(&db, neighbour).await;
+
+    for (name, delete) in [("disabled", false), ("deleted", true)] {
+        let provider = fx.confirming_provider(name).await;
+        let email = format!("{name}@example.test");
+        let both = fx.member(&provider, "subject-b", &email).await;
+        let last_sign_in = fx.member(&other, &format!("subject-{name}"), &email).await;
+        assert_eq!(both, last_sign_in);
+        assert_eq!(fx.reload(both).await.oidc_provider_id, Some(other.id));
+        let grant = live_grant(&db, both).await;
+
+        if delete {
+            fx.service.delete_provider(provider.id).await.unwrap();
+        } else {
+            fx.edit(provider.id, enabled(false)).await;
+        }
+
+        assert!(is_revoked(&db, grant).await, "provider {name}");
+        assert!(!is_revoked(&db, neighbour_grant).await, "provider {name}");
+    }
+}
+
 /// A request recorded while the provider is disabled is not confirmable, and
 /// a confirmation that starts while the provider is being disabled waits for
 /// it and is then refused.
@@ -305,6 +340,7 @@ async fn another_issuer_unlinks_the_providers_users() {
     fx.session(neighbour, Some(&elsewhere)).await;
     let db = fx.db.db.clone();
     let person_grant = live_grant(&db, person).await;
+    let both_grant = live_grant(&db, both).await;
     let neighbour_grant = live_grant(&db, neighbour).await;
     fx.login_state(provider.id, "state-here").await;
     fx.login_state(other.id, "state-elsewhere").await;
@@ -350,6 +386,10 @@ async fn another_issuer_unlinks_the_providers_users() {
     assert_eq!(fx.session_count(person).await, 0);
     assert!(open_elevation(&fx, person).await.is_none());
     assert!(is_revoked(&db, person_grant).await);
+    assert!(
+        is_revoked(&db, both_grant).await,
+        "it may come from the session that ended here"
+    );
     assert_eq!(fx.login_states(provider.id).await, 0);
 
     // Only what came from this provider.

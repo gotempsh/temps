@@ -191,14 +191,14 @@ pub(super) async fn lock_verified_provider<C: ConnectionTrait>(
         })
 }
 
-/// Lock every user the provider signs in, in id order. Everything that ends
-/// one user's access locks that user and then deletes their sessions and
-/// role request; doing the same here first means the two queue instead of
-/// each holding a row the other needs.
+/// Lock every user the provider signs in, in id order, and return their ids.
+/// Everything that ends one user's access locks that user and then deletes
+/// their sessions and role request; doing the same here first means the two
+/// queue instead of each holding a row the other needs.
 async fn lock_provider_users<C: ConnectionTrait>(
     txn: &C,
     provider_id: i32,
-) -> Result<(), sea_orm::DbErr> {
+) -> Result<Vec<i32>, sea_orm::DbErr> {
     users::Entity::find()
         .select_only()
         .column(users::Column::Id)
@@ -207,8 +207,7 @@ async fn lock_provider_users<C: ConnectionTrait>(
         .lock_exclusive()
         .into_tuple::<i32>()
         .all(txn)
-        .await?;
-    Ok(())
+        .await
 }
 
 /// The users `provider_id` signs in: those with an identity bound there, and
@@ -229,15 +228,20 @@ fn linked_user_ids(provider_id: i32) -> sea_orm::sea_query::SelectStatement {
 }
 
 /// End everything `provider_id` is responsible for: sign-ins in progress,
-/// sessions and challenges, and role requests waiting for an administrator.
-/// Bound identities stay. The caller holds the provider row exclusively.
+/// sessions and challenges, ingress login grants, and role requests waiting
+/// for an administrator. Bound identities stay. The caller holds the provider
+/// row exclusively.
 pub(super) async fn end_provider_access<C: ConnectionTrait>(
     txn: &C,
     provider_id: i32,
 ) -> Result<ProviderAccessEnded, OidcError> {
-    lock_provider_users(txn, provider_id).await?;
+    let users = lock_provider_users(txn, provider_id).await?;
     OidcService::purge_provider_login_states(txn, provider_id).await?;
     let sessions_revoked = OidcService::revoke_sessions_for_provider(txn, provider_id).await?;
+    // A grant does not record which provider's session it came from, so
+    // everyone linked here loses theirs, also when their last sign-in was at
+    // another provider. Whoever still has access signs in again.
+    crate::ingress_grants::revoke_for_users(txn, &users).await?;
     let role_requests_withdrawn = sso_role_elevations::Entity::delete_many()
         .filter(sso_role_elevations::Column::ProviderId.eq(provider_id))
         .exec(txn)
