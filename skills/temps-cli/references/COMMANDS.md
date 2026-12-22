@@ -8558,6 +8558,8 @@ Update cron monitor
 | `--config <json>` | Body field config (JSON) | - | No |
 | `--enabled` | Body field enabled | - | No |
 | `--no-enabled` | Set enabled to false | - | No |
+| `--expect-unconfigured` | Body field expect_unconfigured | - | No |
+| `--no-expect-unconfigured` | Set expect_unconfigured to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
