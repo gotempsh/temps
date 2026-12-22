@@ -483,6 +483,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["set_egress_recording", "set_environment_egress_recording"],
     ),
     (
+        "decides which images may run; it exists to refuse what a deployment asks for, so a prompt injection must not be able to lift it",
+        &["update_environment_image_policy", "update_server_image_policy"],
+    ),
+    (
         "answers whether an email or name belongs to an account; an exact-match lookup for a person sharing a project, which a prompt injection could turn into account enumeration",
         &["lookup_project_user"],
     ),

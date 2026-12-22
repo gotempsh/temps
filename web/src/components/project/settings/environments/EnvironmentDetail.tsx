@@ -27,6 +27,7 @@ import { useParams } from 'react-router'
 import { toast } from 'sonner'
 import { EnvironmentConfigurationCard } from './EnvironmentConfigurationCard'
 import { EnvironmentContainerExecCard } from './EnvironmentContainerExecCard'
+import { EnvironmentImagePolicyCard } from './EnvironmentImagePolicyCard'
 import { EnvironmentIngressCard } from './EnvironmentIngressCard'
 import { EnvironmentVolumesCard } from './EnvironmentVolumesCard'
 import { PurgeAssetCacheCard } from './PurgeAssetCacheCard'
@@ -344,6 +345,12 @@ export function EnvironmentDetail({
         projectId={project.id}
         environment={environment}
         onUpdate={storeSavedEnvironment}
+      />
+
+      <EnvironmentImagePolicyCard
+        key={`image-policy:${environment.id}`}
+        projectId={project.id}
+        environmentId={environment.id}
       />
 
       <EnvironmentVolumesCard

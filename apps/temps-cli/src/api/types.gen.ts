@@ -13807,6 +13807,10 @@ export type DeploymentResponse = {
     finished_at?: string | null;
     id: number;
     /**
+     * The digest part of `resolved_image` (`sha256:…`).
+     */
+    image_digest?: string | null;
+    /**
      * The `USER` the image declares, as written (`nodejs`, `10001:10001`).
      * `null` when it declares none (it then runs as root) or the deployment
      * was not checked.
@@ -13816,6 +13820,14 @@ export type DeploymentResponse = {
     metadata?: DeploymentMetadata | null;
     project_id: number;
     reachability_warning?: ReachabilityWarning | null;
+    /**
+     * The registry image this deployment runs, by digest
+     * (`registry.example.com/team/app@sha256:…`). A tag it was deployed by
+     * was looked up once; restarts, replicas, other nodes, rollbacks and
+     * promotions all use this. `null` for an image built or uploaded here,
+     * until the image is pulled, and for deployments older than the field.
+     */
+    resolved_image?: string | null;
     /**
      * Whether this deployment's image runs its process as root (uid 0).
      * Resolved once by the deploy pipeline, before any replica started,
@@ -17050,6 +17062,35 @@ export type EnvironmentHostsResponse = {
     preview_domain_usable: boolean;
     refused: Array<EnvironmentHostRefusal>;
     warning: string;
+};
+
+/**
+ * Which images one environment accepts.
+ */
+export type EnvironmentImagePolicyResponse = {
+    /**
+     * What applies to a deployment: either of the two.
+     */
+    effective_require_digest: boolean;
+    /**
+     * This environment's own setting.
+     */
+    require_digest: boolean;
+    /**
+     * Send it back as `expected_revision` to change the policy. `0` while
+     * nobody has set one for this environment.
+     */
+    revision: number;
+    /**
+     * The server's setting. While it is `true`, this environment cannot
+     * lift the rule.
+     */
+    server_require_digest: boolean;
+    /**
+     * When this environment's policy was last changed (ISO 8601); absent
+     * while nobody has.
+     */
+    updated_at?: string | null;
 };
 
 export type EnvironmentInfo = {
@@ -22627,6 +22668,12 @@ export type ImageInfo = {
      * Full platform string (e.g., "linux/amd64")
      */
     platform: string;
+    /**
+     * Registry digests of this image (`repository@sha256:...`). Empty for an
+     * image that never touched a registry, and when the agent that answered
+     * predates this field.
+     */
+    repo_digests?: Array<string>;
     /**
      * Image size in bytes
      */
@@ -39759,6 +39806,26 @@ export type SeriesStateEntry = {
 };
 
 /**
+ * Which images the whole server accepts.
+ */
+export type ServerImagePolicyResponse = {
+    /**
+     * Refuse to deploy an image that is not pinned by `sha256` digest, in
+     * every environment. Off until an administrator turns it on.
+     */
+    require_digest: boolean;
+    /**
+     * Send it back as `expected_revision` to change the policy. `0` while
+     * nobody has set one.
+     */
+    revision: number;
+    /**
+     * When the policy was last changed (ISO 8601); absent while nobody has.
+     */
+    updated_at?: string | null;
+};
+
+/**
  * Server-side TLS mode of one managed service.
  */
 export type ServerTlsMode = 'off' | 'available' | 'required';
@@ -46982,6 +47049,21 @@ export type UpdateIdenticalBuildsRequest = {
      * Defaults to `source` (same repository and path).
      */
     scope?: IdenticalBuildScope;
+};
+
+/**
+ * A new image policy for the server or for one environment.
+ */
+export type UpdateImagePolicyRequest = {
+    /**
+     * The `revision` last read. A change based on an older one is refused
+     * with 409.
+     */
+    expected_revision: number;
+    /**
+     * Refuse to deploy an image that is not pinned by `sha256` digest.
+     */
+    require_digest: boolean;
 };
 
 export type UpdateInboundAddressRequest = {
@@ -74482,6 +74564,72 @@ export type DetectPublicPresetsResponses = {
 
 export type DetectPublicPresetsResponse = DetectPublicPresetsResponses[keyof DetectPublicPresetsResponses];
 
+export type GetServerImagePolicyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/image-policy';
+};
+
+export type GetServerImagePolicyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetServerImagePolicyResponses = {
+    /**
+     * The policy that applies to every environment
+     */
+    200: ServerImagePolicyResponse;
+};
+
+export type GetServerImagePolicyResponse = GetServerImagePolicyResponses[keyof GetServerImagePolicyResponses];
+
+export type UpdateServerImagePolicyData = {
+    body: UpdateImagePolicyRequest;
+    path?: never;
+    query?: never;
+    url: '/image-policy';
+};
+
+export type UpdateServerImagePolicyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an instance administrator
+     */
+    403: unknown;
+    /**
+     * The policy changed since it was read
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateServerImagePolicyResponses = {
+    /**
+     * Policy changed
+     */
+    200: ServerImagePolicyResponse;
+};
+
+export type UpdateServerImagePolicyResponse = UpdateServerImagePolicyResponses[keyof UpdateServerImagePolicyResponses];
+
 export type DiscoverWorkloadsData = {
     body: DiscoverRequest;
     path?: never;
@@ -94700,6 +94848,10 @@ export type PromoteDeploymentErrors = {
      */
     404: unknown;
     /**
+     * The image policy does not allow this image
+     */
+    422: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -94791,6 +94943,10 @@ export type RollbackToDeploymentErrors = {
      * The deployment's image is no longer on this server and it records no commit to rebuild it from
      */
     409: unknown;
+    /**
+     * The image policy does not allow this image
+     */
+    422: unknown;
     /**
      * Internal server error
      */
@@ -97728,6 +97884,10 @@ export type DeployFromImageErrors = {
      */
     409: unknown;
     /**
+     * The image policy does not allow this image
+     */
+    422: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -98172,6 +98332,98 @@ export type ListEnvironmentEgressRecordsResponses = {
 };
 
 export type ListEnvironmentEgressRecordsResponse = ListEnvironmentEgressRecordsResponses[keyof ListEnvironmentEgressRecordsResponses];
+
+export type GetEnvironmentImagePolicyData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/image-policy';
+};
+
+export type GetEnvironmentImagePolicyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Environment not found in this project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetEnvironmentImagePolicyResponses = {
+    /**
+     * The environment's own policy and what applies with the server's
+     */
+    200: EnvironmentImagePolicyResponse;
+};
+
+export type GetEnvironmentImagePolicyResponse = GetEnvironmentImagePolicyResponses[keyof GetEnvironmentImagePolicyResponses];
+
+export type UpdateEnvironmentImagePolicyData = {
+    body: UpdateImagePolicyRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/image-policy';
+};
+
+export type UpdateEnvironmentImagePolicyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Environment not found in this project
+     */
+    404: unknown;
+    /**
+     * The policy changed since it was read
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateEnvironmentImagePolicyResponses = {
+    /**
+     * Policy changed
+     */
+    200: EnvironmentImagePolicyResponse;
+};
+
+export type UpdateEnvironmentImagePolicyResponse = UpdateEnvironmentImagePolicyResponses[keyof UpdateEnvironmentImagePolicyResponses];
 
 export type DeleteEnvironmentIpAccessData = {
     body?: never;

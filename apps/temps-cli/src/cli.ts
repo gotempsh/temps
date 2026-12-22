@@ -63,6 +63,7 @@ import { registerCustomDomainsCommands } from './commands/custom-domains/index.j
 import { registerDnsProvidersCommands } from './commands/dns-providers/index.js'
 import { registerDeliveryProfilesCommands } from './commands/delivery-profiles/index.js'
 import { registerDeliveryCommands } from './commands/delivery/index.js'
+import { registerImagePolicyCommands } from './commands/image-policy/index.js'
 import { registerIpAccessCommands } from './commands/ip-access/index.js'
 import { registerPreviewGatewayCommands } from './commands/preview-gateway/index.js'
 import { registerEdgeRulesCommands } from './commands/edge-rules/index.js'
@@ -235,6 +236,7 @@ export function createProgram(): Command {
   registerDeliveryProfilesCommands(program)
   registerDeliveryCommands(program)
   registerIpAccessCommands(program)
+  registerImagePolicyCommands(program)
   registerPreviewGatewayCommands(program)
   registerEdgeRulesCommands(program)
   registerNetworkPolicyCommands(program)

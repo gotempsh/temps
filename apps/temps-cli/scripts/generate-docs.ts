@@ -26,6 +26,7 @@ import { registerBackupsCommands } from '../src/commands/backups/index.js'
 import { registerRuntimeLogsCommand } from '../src/commands/runtime-logs.js'
 import { registerNotificationsCommands } from '../src/commands/notifications/index.js'
 import { registerDnsCommands } from '../src/commands/dns/index.js'
+import { registerImagePolicyCommands } from '../src/commands/image-policy/index.js'
 import { registerServicesCommands } from '../src/commands/services/index.js'
 import { registerSettingsCommands } from '../src/commands/settings/index.js'
 import { registerPlatformCommands } from '../src/commands/platform/index.js'
@@ -370,6 +371,7 @@ registerProjectsCommands(program)
   registerRuntimeLogsCommand(program)
   registerNotificationsCommands(program)
   registerDnsCommands(program)
+  registerImagePolicyCommands(program)
   registerServicesCommands(program)
   registerSettingsCommands(program)
   registerPlatformCommands(program)

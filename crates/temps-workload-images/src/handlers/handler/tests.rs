@@ -3,11 +3,13 @@
 
 use std::sync::Mutex;
 
-use axum::http::HeaderMap;
+use axum::body::Body;
+use axum::http::{HeaderMap, Request};
 use sea_orm::{DatabaseBackend, MockDatabase};
 use temps_authz::Role;
 use temps_docker_util::image_reference::ImageReference;
 use temps_entities::{image_policies, users};
+use tower::ServiceExt;
 
 use super::*;
 use crate::services::{ImagePolicyService, RuleOrigin, StoredImagePolicy};
@@ -121,6 +123,36 @@ async fn change_server(
     .map(|problem| problem.status_code);
     let recorded = audit.0.lock().expect("audit lock").clone();
     (status, recorded)
+}
+
+#[tokio::test]
+async fn every_route_needs_a_sign_in() {
+    for path in ["/image-policy", "/projects/1/environments/2/image-policy"] {
+        for (method, body) in [
+            ("GET", ""),
+            ("PUT", r#"{"require_digest":false,"expected_revision":0}"#),
+        ] {
+            let (state, audit) = state(vec![]);
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let response = configure_routes()
+                .layer(Extension(metadata()))
+                .with_state(state)
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {path}"
+            );
+            assert!(audit.0.lock().expect("audit lock").is_empty());
+        }
+    }
 }
 
 #[tokio::test]
