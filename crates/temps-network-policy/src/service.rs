@@ -2396,7 +2396,7 @@ mod tests {
             "switching a worker off forgets what it observed"
         );
         // A worker `enforce` stored before the refusal is never reported
-        // as enforcing; the control plane is.
+        // as enforcing; the control plane can be.
         c.execute_unprepared(&format!(
             "UPDATE nodes SET network_policy_mode = 'enforce' WHERE id = {worker}"
         ))
@@ -2409,6 +2409,16 @@ mod tests {
             .enforcing_nodes
             .is_empty());
         service.set_node_mode(0, NodeMode::Enforce).await.unwrap();
+        // The mode alone does not count either, only once a pass confirmed
+        // the latest policy.
+        assert!(service
+            .effective(sandbox_ref)
+            .await
+            .unwrap()
+            .enforcing_nodes
+            .is_empty());
+        let (_, revision) = service.mode_and_revision(0).await.unwrap();
+        service.record_applied(0, Some(revision), revision, BTreeSet::new());
         assert_eq!(
             service
                 .effective(sandbox_ref)
