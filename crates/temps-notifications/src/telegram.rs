@@ -11,6 +11,7 @@
 //! surfaced verbatim, with a short hint for the common setup mistakes, so a
 //! provider test tells the operator exactly what to fix.
 
+use crate::delivery::{DeliveryTimeout, HttpLimits};
 use crate::error::Result;
 use crate::services::{
     html_escape, is_slack_visible_metadata_key, metadata_label, NotificationProvider,
@@ -28,8 +29,6 @@ pub const TELEGRAM_PROVIDER_TYPE: &str = "telegram";
 
 /// Telegram Bot API base. Fixed: the bot token is only ever sent here.
 const TELEGRAM_API_BASE: &str = "https://api.telegram.org";
-
-const TELEGRAM_TIMEOUT_SECS: u64 = 30;
 
 /// Stands in for the bot token wherever response text would have shown it.
 const REDACTED_TOKEN: &str = "<redacted>";
@@ -124,6 +123,9 @@ pub enum TelegramError {
         status: u16,
         reason: String,
     },
+
+    #[error(transparent)]
+    TimedOut(DeliveryTimeout),
 }
 
 /// The subset of a Bot API response Temps reads.
@@ -370,9 +372,13 @@ impl TelegramProvider {
         text
     }
 
-    fn http_client(&self) -> std::result::Result<reqwest::Client, TelegramError> {
+    fn http_client(
+        &self,
+        limits: HttpLimits,
+    ) -> std::result::Result<reqwest::Client, TelegramError> {
         temps_core::http_client::client_builder()
-            .timeout(std::time::Duration::from_secs(TELEGRAM_TIMEOUT_SECS))
+            .connect_timeout(limits.connect)
+            .timeout(limits.request)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| TelegramError::ClientBuild {
@@ -386,16 +392,17 @@ impl TelegramProvider {
     /// Retried: connection failures, 5xx answers and rate limits whose
     /// `retry_after` fits under `retry.max_delay`. Not retried: rejected
     /// settings (bad token, unknown chat), which fail the same way again, and
-    /// timeouts, because Telegram may already have posted the message and a
-    /// retry would post it twice. Providers are delivered one after another,
-    /// so the bound also caps how long this can hold up the next one.
+    /// timeouts after connecting, because Telegram may already have posted the
+    /// message and a retry would post it twice. With the default limits every
+    /// attempt and wait together stay under the limit on a whole delivery.
     pub(crate) async fn send_message(
         &self,
         notification: &Notification,
         retry: &RetryConfig,
+        limits: HttpLimits,
     ) -> std::result::Result<(), TelegramError> {
         self.validate()?;
-        let client = self.http_client()?;
+        let client = self.http_client(limits)?;
 
         let mut payload = serde_json::json!({
             "chat_id": self.chat_id_value(),
@@ -410,7 +417,7 @@ impl TelegramProvider {
         let max_attempts = retry.max_attempts.max(1);
         let mut attempt: u32 = 0;
         loop {
-            let (error, next) = match self.post_message(&client, &payload).await {
+            let (error, next) = match self.post_message(&client, &payload, limits).await {
                 Ok(()) => return Ok(()),
                 Err(failure) => failure,
             };
@@ -441,8 +448,18 @@ impl TelegramProvider {
         &self,
         client: &reqwest::Client,
         payload: &serde_json::Value,
+        limits: HttpLimits,
     ) -> std::result::Result<(), (TelegramError, RetryAdvice)> {
         let chat_id = self.chat().to_string();
+        let timed_out = |error: &reqwest::Error| {
+            DeliveryTimeout::from_request(
+                TELEGRAM_PROVIDER_TYPE,
+                format!("the Telegram Bot API for chat {}", self.chat()),
+                limits,
+                error,
+            )
+            .map(TelegramError::TimedOut)
+        };
         let response = client
             .post(self.method_url("sendMessage"))
             .json(payload)
@@ -456,20 +473,20 @@ impl TelegramProvider {
                     RetryAdvice::Never
                 };
                 // The URL carries the bot token: never let it into the error.
-                let error = TelegramError::Request {
+                let error = timed_out(&e).unwrap_or_else(|| TelegramError::Request {
                     chat_id: chat_id.clone(),
                     reason: e.without_url().to_string(),
-                };
+                });
                 (error, advice)
             })?;
 
         let status = response.status().as_u16();
         let server_error = (500..600).contains(&status);
         let body = response.text().await.map_err(|e| {
-            let error = TelegramError::Request {
+            let error = timed_out(&e).unwrap_or_else(|| TelegramError::Request {
                 chat_id: chat_id.clone(),
                 reason: format!("failed to read the response body: {}", e.without_url()),
-            };
+            });
             (error, RetryAdvice::Never)
         })?;
         // Before parsing, so neither the excerpt nor `description` can carry it.
@@ -542,12 +559,14 @@ impl NotificationProvider for TelegramProvider {
     }
 
     async fn send(&self, notification: &Notification) -> Result<()> {
-        Ok(self.send_message(notification, &delivery_retry()).await?)
+        Ok(self
+            .send_message(notification, &delivery_retry(), HttpLimits::default())
+            .await?)
     }
 
     async fn send_test(&self, notification: &Notification) -> Result<String> {
         // One attempt: the operator is waiting and should see the real error.
-        self.send_message(notification, &RetryConfig::new(1))
+        self.send_message(notification, &RetryConfig::new(1), HttpLimits::default())
             .await?;
         Ok(format!(
             "Test message delivered to Telegram chat {}",
@@ -560,7 +579,7 @@ impl NotificationProvider for TelegramProvider {
             error!("Telegram provider health check failed: {}", e);
             return Ok(false);
         }
-        let client = match self.http_client() {
+        let client = match self.http_client(HttpLimits::default()) {
             Ok(client) => client,
             Err(e) => {
                 error!("Telegram provider health check failed: {}", e);
@@ -953,7 +972,11 @@ mod tests {
             .mount(&server)
             .await;
         let error = mock_provider(&server, "123")
-            .send_message(&Notification::new("t", "m"), &fast_retry())
+            .send_message(
+                &Notification::new("t", "m"),
+                &fast_retry(),
+                HttpLimits::default(),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -972,7 +995,11 @@ mod tests {
             ..provider("123")
         };
         let message = p
-            .send_message(&Notification::new("t", "m"), &fast_retry())
+            .send_message(
+                &Notification::new("t", "m"),
+                &fast_retry(),
+                HttpLimits::default(),
+            )
             .await
             .unwrap_err()
             .to_string();
@@ -1002,6 +1029,69 @@ mod tests {
         ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true}))
     }
 
+    /// Accepts connections, answers none, and counts them.
+    async fn silent_server() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                open.push(stream);
+            }
+        });
+        (port, accepted)
+    }
+
+    async fn send_to_silent_server(scheme: &str, limits: HttpLimits) -> (DeliveryTimeout, usize) {
+        let (port, accepted) = silent_server().await;
+        let provider = TelegramProvider {
+            api_base: Some(format!("{scheme}://127.0.0.1:{port}")),
+            ..provider("123")
+        };
+        let error = provider
+            .send_message(&Notification::new("t", "m"), &fast_retry(), limits)
+            .await
+            .unwrap_err();
+        assert!(
+            !error.to_string().contains("AAExampleSecretToken"),
+            "{error}"
+        );
+        match error {
+            TelegramError::TimedOut(timeout) => {
+                (timeout, accepted.load(std::sync::atomic::Ordering::SeqCst))
+            }
+            other => panic!("expected a timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_message_is_not_sent_twice() {
+        let limits = HttpLimits {
+            connect: std::time::Duration::from_secs(20),
+            request: std::time::Duration::from_millis(300),
+        };
+        let (timeout, attempts) = send_to_silent_server("http", limits).await;
+        assert!(timeout.may_have_been_delivered);
+        assert_eq!(timeout.limit, limits.request);
+        assert_eq!(attempts, 1, "Telegram may already have posted it");
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_never_opens_is_tried_again() {
+        // The TLS handshake is never answered, so no request was sent.
+        let limits = HttpLimits {
+            connect: std::time::Duration::from_millis(300),
+            request: std::time::Duration::from_secs(20),
+        };
+        let (timeout, attempts) = send_to_silent_server("https", limits).await;
+        assert!(!timeout.may_have_been_delivered);
+        assert_eq!(timeout.limit, limits.connect);
+        assert_eq!(attempts, 3, "every attempt is used");
+    }
+
     #[tokio::test]
     async fn a_server_error_is_retried_until_delivered() {
         let server = MockServer::start().await;
@@ -1016,7 +1106,11 @@ mod tests {
             .await;
 
         mock_provider(&server, "123")
-            .send_message(&Notification::new("t", "m"), &fast_retry())
+            .send_message(
+                &Notification::new("t", "m"),
+                &fast_retry(),
+                HttpLimits::default(),
+            )
             .await
             .expect("the third attempt is delivered");
         assert_eq!(server.received_requests().await.unwrap().len(), 3);
@@ -1041,7 +1135,11 @@ mod tests {
             .await;
 
         mock_provider(&server, "123")
-            .send_message(&Notification::new("t", "m"), &fast_retry())
+            .send_message(
+                &Notification::new("t", "m"),
+                &fast_retry(),
+                HttpLimits::default(),
+            )
             .await
             .expect("delivered after the requested wait");
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
@@ -1061,7 +1159,11 @@ mod tests {
             .await;
 
         let message = mock_provider(&server, "123")
-            .send_message(&Notification::new("t", "m"), &fast_retry())
+            .send_message(
+                &Notification::new("t", "m"),
+                &fast_retry(),
+                HttpLimits::default(),
+            )
             .await
             .unwrap_err()
             .to_string();
@@ -1078,7 +1180,11 @@ mod tests {
             .await;
 
         mock_provider(&server, "123")
-            .send_message(&Notification::new("t", "m"), &fast_retry())
+            .send_message(
+                &Notification::new("t", "m"),
+                &fast_retry(),
+                HttpLimits::default(),
+            )
             .await
             .unwrap_err();
         assert_eq!(server.received_requests().await.unwrap().len(), 1);

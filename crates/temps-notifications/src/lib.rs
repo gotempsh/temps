@@ -3,13 +3,16 @@
 
 //! notifications services and utilities
 
+mod delivery;
 pub mod digest;
 pub mod error;
 pub mod plugin;
 pub mod routing;
 pub mod services;
+mod smtp;
 pub mod telegram;
 pub mod vulnerability_notifications;
+pub use delivery::DeliveryTimeout;
 pub use digest::{DigestSections, DigestService, WeeklyDigestData};
 pub use error::NotificationError;
 pub use handlers::{configure_routes, NotificationProvidersApiDoc};

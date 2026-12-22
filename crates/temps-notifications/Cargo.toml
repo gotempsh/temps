@@ -18,6 +18,7 @@ temps-entities = { path = "../temps-entities" }
 temps-cloud = { path = "../temps-cloud" }
 temps-cloud-protocol = { path = "../temps-cloud-protocol" }
 tokio = { workspace = true }
+futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sea-orm = { workspace = true }
@@ -35,6 +36,8 @@ thiserror = { workspace = true }
 temps-test-containers = { path = "../temps-test-containers" }
 temps-test-utils = { path = "../temps-test-utils" }
 testcontainers = { workspace = true }
+# Paused-clock tests (`start_paused`).
+tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true }
 wiremock = { workspace = true }
 sea-orm-migration = { workspace = true }

@@ -8,6 +8,7 @@
 //! webhook URLs appear in their scheme-and-host form, and a stored config that
 //! fails to parse is described without quoting its values.
 
+use crate::delivery::DeliveryTimeout;
 use crate::routing::NotificationRouteError;
 use crate::services::{
     CloudNotificationError, EmailDeliveryError, NotificationProviderConfigError,
@@ -181,8 +182,14 @@ pub enum NotificationError {
     #[error("Webhook request failed with status {status}: {body}")]
     WebhookRejected { status: u16, body: String },
 
+    /// A provider did not answer in time. A failed delivery like any other,
+    /// except that the message may have arrived: see
+    /// [`DeliveryTimeout::may_have_been_delivered`].
     #[error(transparent)]
-    Webhook(#[from] WebhookDeliveryError),
+    DeliveryTimeout(#[from] DeliveryTimeout),
+
+    #[error(transparent)]
+    Webhook(WebhookDeliveryError),
 
     #[error(transparent)]
     Cloud(#[from] CloudNotificationError),
@@ -190,7 +197,7 @@ pub enum NotificationError {
     /// Telegram Bot API delivery failures. Never contain the bot token: it is
     /// part of the request URL, which is stripped from every transport error.
     #[error(transparent)]
-    Telegram(#[from] TelegramError),
+    Telegram(TelegramError),
 
     #[error("Email provider not initialized")]
     EmailProviderNotInitialized,
@@ -237,7 +244,48 @@ pub enum NotificationError {
     },
 }
 
+/// Timeouts surface as [`NotificationError::DeliveryTimeout`] whichever
+/// provider they come from.
+impl From<WebhookDeliveryError> for NotificationError {
+    fn from(error: WebhookDeliveryError) -> Self {
+        match error {
+            WebhookDeliveryError::TimedOut(timeout) => Self::DeliveryTimeout(timeout),
+            other => Self::Webhook(other),
+        }
+    }
+}
+
+impl From<TelegramError> for NotificationError {
+    fn from(error: TelegramError) -> Self {
+        match error {
+            TelegramError::TimedOut(timeout) => Self::DeliveryTimeout(timeout),
+            other => Self::Telegram(other),
+        }
+    }
+}
+
 impl NotificationError {
+    /// Name the provider in a timeout. The providers do not know their id:
+    /// whoever loaded them from their row does.
+    pub(crate) fn for_provider(mut self, provider_id: i32) -> Self {
+        if let Self::DeliveryTimeout(timeout) = &mut self {
+            timeout.provider_id = Some(provider_id);
+        }
+        self
+    }
+
+    /// Which failure to report for a message sent to several recipients: this
+    /// one, unless an earlier recipient may have received the message. That
+    /// must not be hidden behind a later "the message was not sent".
+    pub(crate) fn unless_unconfirmed(self, earlier: Option<Self>) -> Self {
+        match earlier {
+            Some(Self::DeliveryTimeout(timeout)) if timeout.may_have_been_delivered => {
+                Self::DeliveryTimeout(timeout)
+            }
+            _ => self,
+        }
+    }
+
     /// Build the `map_err` argument for a query with no single provider to name.
     pub(crate) fn database(operation: &'static str) -> impl FnOnce(sea_orm::DbErr) -> Self {
         move |source| Self::Database { operation, source }
