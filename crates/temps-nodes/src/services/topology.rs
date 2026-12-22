@@ -33,6 +33,7 @@ use temps_entities::nodes::{self, PLACEMENT_HEARTBEAT_THRESHOLD_SECS};
 use utoipa::ToSchema;
 
 use super::node_scheduler::{BUILDER_NODE_ROLE, NODE_ROLE_LABEL};
+use temps_core::node_labels::DEDICATED_NODE_ROLE;
 
 /// Where the documented layouts and what each protects are described.
 pub const TOPOLOGY_DOCS_URL: &str = "https://temps.sh/docs/multi-node#trust-boundaries";
@@ -189,10 +190,13 @@ pub struct WorkerRoles {
     pub applications: u32,
     /// Joined build-only nodes (`temps.sh/role=builder`), whatever their state.
     pub builders: u32,
-    /// Workers a deployment can be placed on now, by the scheduler's rules:
-    /// active, a recent heartbeat, and nothing blocking placement. Includes
-    /// dedicated nodes, which take only environments that select them.
+    /// Workers any deployment can be placed on now, by the scheduler's rules:
+    /// active, a recent heartbeat, not dedicated, and nothing blocking
+    /// placement.
     pub accepting_applications: u32,
+    /// Dedicated nodes (`temps.sh/role=dedicated`) that can take work now, by
+    /// the same rules, but only from environments that select them.
+    pub accepting_dedicated: u32,
     /// Build-only nodes a build can be placed on now, by the same rules.
     pub accepting_builds: u32,
     /// Dedicated edges (`temps.sh/role=edge`): public traffic, no workloads.
@@ -377,21 +381,25 @@ fn add_to_counts(workers: &mut WorkerRoles, rows: &[NodeRoleRow], heartbeat_cuto
         if row.status == "active" {
             workers.active += 1;
         }
-        let builder = row
+        let label = row
             .labels
             .get(NODE_ROLE_LABEL)
-            .and_then(serde_json::Value::as_str)
-            == Some(BUILDER_NODE_ROLE);
+            .and_then(serde_json::Value::as_str);
         let edge = temps_core::node_labels::is_edge_node(&row.role, &row.labels);
         let live = row.is_live(heartbeat_cutoff);
         if edge {
             workers.edges += 1;
-        } else if builder {
+        } else if label == Some(BUILDER_NODE_ROLE) {
             workers.builders += 1;
             workers.accepting_builds += u32::from(live && row.can_build());
         } else {
             workers.applications += 1;
-            workers.accepting_applications += u32::from(live && row.can_host_deployments());
+            let accepts = u32::from(live && row.can_host_deployments());
+            if label == Some(DEDICATED_NODE_ROLE) {
+                workers.accepting_dedicated += accepts;
+            } else {
+                workers.accepting_applications += accepts;
+            }
         }
         if row.public_ingress_enabled {
             workers.public_ingress += 1;
@@ -488,45 +496,70 @@ fn nodes(count: u32, kind: &str) -> String {
 
 /// Where applications and builds are placed, naming only the workers that can
 /// take them now: a joined worker that is offline or blocked takes nothing.
-/// Edges take neither, and build-only nodes take builds and never applications.
+/// Edges take neither, build-only nodes take builds and never applications,
+/// and a dedicated node takes only the environments that select it.
+///
+/// Where the control plane takes workloads, builds run on it whatever has
+/// joined, unless a project or environment sets another build location
+/// (`choose_image_builder` in `temps-deployments`).
 fn summary(layout: TopologyLayout, workers: &WorkerRoles) -> String {
     const HOLDS: &str = "the database credentials and the installation key";
     let apps = nodes(workers.accepting_applications, "worker");
     let builds = nodes(workers.accepting_builds, "build");
-    let accepting = (workers.accepting_applications, workers.accepting_builds);
+    let dedicated = nodes(workers.accepting_dedicated, "dedicated");
+    let selected = if workers.accepting_dedicated == 1 {
+        "it"
+    } else {
+        "them"
+    };
+    let accepting = (
+        workers.accepting_applications,
+        workers.accepting_dedicated,
+        workers.accepting_builds,
+    );
     match layout {
         TopologyLayout::SingleHost => format!(
             "Applications and builds are placed on the same machine as the console, {HOLDS}."
         ),
-        TopologyLayout::WorkersAndControlPlane => match accepting {
-            (0, 0) => format!(
-                "Applications and builds are placed on the control plane, the machine that holds \
-                 {HOLDS}; no joined worker node can take them right now."
-            ),
-            (0, _) => format!(
-                "Applications are placed on the control plane, the machine that holds {HOLDS}; \
-                 builds can be placed on {builds} and also there."
-            ),
-            (_, 0) => format!(
-                "Applications and builds can be placed on {apps} and also on the control plane, \
-                 the machine that holds {HOLDS}."
-            ),
-            (_, _) => format!(
-                "Applications can be placed on {apps}, builds on {builds} or those workers, and \
-                 both also on the control plane, the machine that holds {HOLDS}."
-            ),
-        },
+        TopologyLayout::WorkersAndControlPlane => {
+            let applications = match accepting {
+                (0, 0, _) => "and no joined worker node can take any right now".to_string(),
+                (_, 0, _) => format!("and also on {apps}"),
+                (0, _, _) => {
+                    format!("and environments that select {selected} can also go to {dedicated}")
+                }
+                (_, _, _) => format!(
+                    "and also on {apps}; environments that select {selected} can also go to {dedicated}"
+                ),
+            };
+            format!(
+                "Applications can be placed on the control plane, the machine that holds \
+                 {HOLDS}, {applications}. Builds run on the control plane unless a project or \
+                 environment sets another build location."
+            )
+        }
         TopologyLayout::WorkersOnly => {
-            let takers = match accepting {
-                (0, 0) if workers.applications + workers.builders == 0 => {
-                    "no worker node that can take them has joined yet".to_string()
-                }
-                (0, 0) => "no joined worker node can take them right now".to_string(),
-                (0, _) => {
-                    format!("{builds} can take builds, and none can take applications right now")
-                }
-                (_, 0) => format!("{apps} can take them"),
-                (_, _) => format!("{apps} can take both, and {builds} can take builds"),
+            let mut takers = Vec::new();
+            if workers.accepting_applications > 0 {
+                takers.push(format!("{apps} can take them"));
+            }
+            if workers.accepting_dedicated > 0 {
+                takers.push(format!(
+                    "{dedicated} can take only environments that select {selected}"
+                ));
+            }
+            if workers.accepting_builds > 0 {
+                takers.push(format!("{builds} can take builds"));
+            }
+            if accepting.0 + accepting.1 == 0 && accepting.2 > 0 {
+                takers.push("no worker node can take applications right now".to_string());
+            }
+            let takers = if !takers.is_empty() {
+                takers.join(", ")
+            } else if workers.applications + workers.builders == 0 {
+                "no worker node that can take them has joined yet".to_string()
+            } else {
+                "no joined worker node can take them right now".to_string()
             };
             // The profile stops new placements. Nothing here looks at what
             // already runs on this machine, so say so.
@@ -663,8 +696,9 @@ mod tests {
             .contains(&TopologyRole::Workloads));
         assert_eq!(
             status.summary,
-            "Applications and builds can be placed on 2 worker nodes and also on the control \
-             plane, the machine that holds the database credentials and the installation key."
+            "Applications can be placed on the control plane, the machine that holds the \
+             database credentials and the installation key, and also on 2 worker nodes. Builds run on \
+             the control plane unless a project or environment sets another build location."
         );
     }
 
@@ -766,7 +800,7 @@ mod tests {
             separate.summary,
             "New applications and builds are not placed on the control plane, which holds the \
              database credentials and the installation key: 1 build node can take \
-             builds, and none can take applications right now. Containers already \
+             builds, no worker node can take applications right now. Containers already \
              running there are not checked."
         );
 
@@ -779,9 +813,10 @@ mod tests {
         assert_eq!(full.layout, TopologyLayout::WorkersAndControlPlane);
         assert_eq!(
             full.summary,
-            "Applications are placed on the control plane, the machine that holds the database \
-             credentials and the installation key; builds can be placed on 1 build node and \
-             also there."
+            "Applications can be placed on the control plane, the machine that holds the \
+             database credentials and the installation key, and no joined worker node \
+             can take any right now. Builds run on \
+             the control plane unless a project or environment sets another build location."
         );
     }
 
@@ -797,7 +832,7 @@ mod tests {
             separate.summary,
             "New applications and builds are not placed on the control plane, which holds the \
              database credentials and the installation key: 2 worker nodes can take \
-             both, and 1 build node can take builds. Containers already \
+             them, 1 build node can take builds. Containers already \
              running there are not checked."
         );
 
@@ -809,9 +844,9 @@ mod tests {
         );
         assert_eq!(
             full.summary,
-            "Applications can be placed on 1 worker node, builds on 2 build nodes or those \
-             workers, and both also on the control plane, the machine that holds the database \
-             credentials and the installation key."
+            "Applications can be placed on the control plane, the machine that holds the \
+             database credentials and the installation key, and also on 1 worker node. Builds run on \
+             the control plane unless a project or environment sets another build location."
         );
     }
 
@@ -874,12 +909,88 @@ mod tests {
             assert_eq!(full.layout, TopologyLayout::WorkersAndControlPlane);
             assert_eq!(
                 full.summary,
-                "Applications and builds are placed on the control plane, the machine that holds \
-                 the database credentials and the installation key; no joined worker node can \
-                 take them right now.",
+                "Applications can be placed on the control plane, the machine that holds the \
+                 database credentials and the installation key, and no joined \
+                 worker node can take any right now. Builds run on \
+                 the control plane unless a project or environment sets another build location.",
                 "{described}"
             );
         }
+    }
+
+    /// The scheduler places on a dedicated node only what selects it, so it
+    /// is never a target for "applications" in general.
+    #[test]
+    fn a_dedicated_node_takes_only_environments_that_select_it() {
+        let dedicated = || NodeRoleRow {
+            labels: serde_json::json!({ "temps.sh/role": "dedicated" }),
+            ..worker()
+        };
+        let workers = count_workers(&[dedicated()]);
+        assert_eq!(workers.applications, 1);
+        assert_eq!(workers.accepting_applications, 0);
+        assert_eq!(workers.accepting_dedicated, 1);
+        let status = describe(
+            &LocalWorkloadPolicy::control_plane(false),
+            Some(&process(true)),
+            workers,
+            Vec::new(),
+        );
+        assert_eq!(
+            status.summary,
+            "New applications and builds are not placed on the control plane, which holds the \
+             database credentials and the installation key: 1 dedicated node can take only \
+             environments that select it. Containers already running there are not checked."
+        );
+
+        let status = describe(
+            &LocalWorkloadPolicy::full(true),
+            Some(&process(true)),
+            count_workers(&[dedicated(), worker()]),
+            Vec::new(),
+        );
+        assert!(
+            status.summary.contains(
+                "and also on 1 worker node; environments that select it can also go to 1 \
+                 dedicated node."
+            ),
+            "{}",
+            status.summary
+        );
+
+        // Out of disk, it takes nothing either.
+        let blocked = count_workers(&[NodeRoleRow {
+            capacity: serde_json::json!({
+                "disk_total_bytes": 100_000_000_000_u64,
+                "disk_used_bytes": 99_999_999_000_u64,
+            }),
+            ..dedicated()
+        }]);
+        assert_eq!(blocked.accepting_dedicated, 0);
+    }
+
+    /// The API example in the multi-node guide is what this code returns for
+    /// the layout the guide describes.
+    #[test]
+    fn the_documented_api_example_is_a_status_this_code_produces() {
+        let page = include_str!("../../../../docs/features/multi-node/page.mdx");
+        let example = page
+            .split_once("/api/platform/topology")
+            .and_then(|(_, rest)| rest.split_once("```json\n"))
+            .and_then(|(_, rest)| rest.split_once("```"))
+            .map(|(example, _)| example)
+            .expect("the guide shows the topology response");
+        let documented: serde_json::Value = serde_json::from_str(example).expect("valid JSON");
+        let status = describe(
+            &LocalWorkloadPolicy::control_plane(false),
+            Some(&process(true)),
+            count_workers(&[worker(), builder()]),
+            Vec::new(),
+        );
+        assert_eq!(
+            documented,
+            serde_json::to_value(status).expect("serializes")
+        );
     }
 
     #[test]
@@ -957,6 +1068,7 @@ mod tests {
                 applications: 3,
                 builders: 1,
                 accepting_applications: 1,
+                accepting_dedicated: 0,
                 accepting_builds: 1,
                 edges: 2,
                 public_ingress: 2,

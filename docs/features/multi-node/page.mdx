@@ -687,6 +687,15 @@ background tasks:
 | Workload importers | Every importer adopts containers from the local daemon | A `full`-profile host |
 | Image builds from source | Builds run against a local daemon; there is none | A worker node — see [Building from source](#control-plane-builds) below |
 | On-demand wake/sleep, workspace preview gateway, Traefik label discovery | All operate on local containers | The node that owns the containers |
+| Local screenshots | They open the application's page, scripts included, in a browser on this machine | The *remote* provider, in **Settings > Screenshots**. With *local* selected, each capture is refused with that message |
+
+A separate `temps proxy` follows the profile too. `temps serve` records its
+profile in the database when it starts, and the proxy reads it before it wakes
+or sleeps an application container on this machine: under `control-plane`, or
+when the record cannot be read, it does neither. Until a `temps serve` of this
+version has started once there is no record and no topology status, and the
+proxy wakes and sleeps applications as it did before.
+After switching back to `full`, restart the proxy as well.
 
 <Note>
 Vulnerability scanning is **off** in this profile and honestly reported as
@@ -764,12 +773,18 @@ replicas — and otherwise on a worker eligible to run the deployment. A
 [dedicated node](#dedicated-nodes) is only eligible for an environment that
 pins it in its target nodes.
 
-A builder node is a preference, not a pin. To keep builds on builders, keep
-one online for every architecture you deploy to: while one is active and has
-reported its architecture, it is chosen ahead of every application worker.
-When none is, the build runs on the worker that will run the image instead of
-failing, and on a `full`-profile control plane a build whose location is
-*Control plane* (the default) runs there. A setting that refuses to build
+**On a `full`-profile control plane, joining a builder node changes nothing by
+itself.** The build location is *Control plane* by default, and those builds
+run on the control plane whatever nodes have joined. To use a builder, set
+**Build location** to *Worker node* in the project's deployment settings, or on
+one environment.
+
+A builder node is a preference, not a pin. Where builds go to workers (the
+`control-plane` profile, or build location *Worker node*), a builder that is
+active and has reported its architecture is chosen ahead of every application
+worker, so keep one online for every architecture you deploy to. When none is,
+the build runs on a worker that can run the image instead of failing, and under
+`full` it can fall back to the control plane. A setting that refuses to build
 anywhere else is planned and not available yet.
 
 **Static sites** (Vite, Create React App, Astro, ...) build the same way. The
@@ -885,7 +900,7 @@ curl -H "Authorization: Bearer $TEMPS_API_KEY" https://your-temps/api/platform/t
 ```json
 {
   "layout": "workers_only",
-  "summary": "New applications and builds are not placed on the control plane, which holds the database credentials and the installation key: 1 worker node can take both, and 1 build node can take builds. Containers already running there are not checked.",
+  "summary": "New applications and builds are not placed on the control plane, which holds the database credentials and the installation key: 1 worker node can take them, 1 build node can take builds. Containers already running there are not checked.",
   "control_plane_workloads": "not_placed_existing_unchecked",
   "profile": "control-plane",
   "control_plane": {
@@ -895,7 +910,7 @@ curl -H "Authorization: Bearer $TEMPS_API_KEY" https://your-temps/api/platform/t
     "public_proxy": "in_process"
   },
   "proxies": [],
-  "workers": { "total": 2, "active": 2, "applications": 1, "builders": 1, "accepting_applications": 1, "accepting_builds": 1, "edges": 0, "public_ingress": 0 },
+  "workers": { "total": 2, "active": 2, "applications": 1, "builders": 1, "accepting_applications": 1, "accepting_dedicated": 0, "accepting_builds": 1, "edges": 0, "public_ingress": 0 },
   "docs_url": "https://temps.sh/docs/multi-node#trust-boundaries"
 }
 ```
@@ -912,8 +927,9 @@ reported as `unknown`.
 workloads can go to the control plane. `not_placed_existing_unchecked` means
 none do, and that Temps has not looked for containers started there earlier:
 check with `docker ps` on that machine before relying on the separation. The
-`accepting_` counts are the workers that can take work now. A worker that is
-offline, draining or out of disk still counts in `total`.
+`accepting_` counts are the workers that can take work now; a dedicated node
+takes only the environments that select it. A worker that is offline, draining
+or out of disk still counts in `total`.
 
 ---
 

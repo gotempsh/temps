@@ -39,6 +39,7 @@ const singleHost = {
     applications: 0,
     builders: 0,
     accepting_applications: 0,
+    accepting_dedicated: 0,
     accepting_builds: 0,
     edges: 0,
     public_ingress: 0,

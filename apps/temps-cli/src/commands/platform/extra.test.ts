@@ -37,7 +37,7 @@ describe('platform extras', () => {
       public_proxy: 'separate_process' as const,
     },
     proxies: [{ hostname: 'plane-1', shares_control_plane_host_name: true, holds_key_material: true }],
-    workers: { total: 3, active: 2, applications: 2, builders: 1, accepting_applications: 1, accepting_builds: 1, edges: 0, public_ingress: 1 },
+    workers: { total: 3, active: 2, applications: 2, builders: 1, accepting_applications: 1, accepting_dedicated: 0, accepting_builds: 1, edges: 0, public_ingress: 1 },
     docs_url: 'https://temps.sh/docs/multi-node#trust-boundaries',
   }
 
@@ -52,7 +52,7 @@ describe('platform extras', () => {
       ['Public proxy', 'separate process'],
       ['Proxy plane-1', 'same host name as the control plane, holds the installation key'],
       ['Worker nodes', '3 (2 active): 2 for applications, 1 builders, 0 edges, 1 with public ingress'],
-      ['Taking work now', '1 for applications, 1 builders'],
+      ['Taking work now', '1 for applications, 0 dedicated (only environments that select them), 1 builders'],
       ['Documented layouts', 'https://temps.sh/docs/multi-node#trust-boundaries'],
     ])
   })

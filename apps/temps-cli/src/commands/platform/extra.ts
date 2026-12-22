@@ -90,7 +90,7 @@ export function topologyRows(status: TopologyStatus): [string, string][] {
   ])
   rows.push([
     'Taking work now',
-    `${workers.accepting_applications} for applications, ${workers.accepting_builds} builders`,
+    `${workers.accepting_applications} for applications, ${workers.accepting_dedicated} dedicated (only environments that select them), ${workers.accepting_builds} builders`,
   ])
   rows.push(['Documented layouts', status.docs_url])
   return rows
