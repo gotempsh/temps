@@ -7,10 +7,12 @@
  * files cannot be used here (a Docker Compose environment), the card stays
  * visible, shows what a credential would look like, and says why.
  */
+import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { KeyRound, Loader2 } from 'lucide-react'
-import { useState } from 'react'
+import { Controller, useForm, useWatch } from 'react-hook-form'
 import { toast } from 'sonner'
+import { z } from 'zod'
 
 import {
   getEnvironmentCredentialDelivery,
@@ -38,6 +40,9 @@ import {
   fileExample,
   savedToast,
 } from './credential-delivery'
+
+const schema = z.object({ mode: z.enum(['env', 'file']) })
+type Values = z.infer<typeof schema>
 
 export function CredentialDeliveryCard({
   projectId,
@@ -149,20 +154,32 @@ function DeliveryBody({
   onEdit: () => void
   onSave: (mode: EnvironmentCredentialDelivery) => void
 }) {
-  const [selected, setSelected] = useState(status.mode)
-  const changed = selected !== status.mode
+  const form = useForm<Values>({
+    resolver: zodResolver(schema),
+    defaultValues: { mode: status.mode },
+  })
+  // Not `formState.isDirty`: once a save was tried, that waits for the next
+  // validation, and Save would lag behind the choice.
+  const changed =
+    useWatch({ control: form.control, name: 'mode' }) !== status.mode
   return (
-    <>
+    <form onSubmit={form.handleSubmit(({ mode }) => onSave(mode))}>
       <CardContent className="space-y-3">
-        <ChoiceList
-          label="Credential delivery"
-          value={selected}
-          onValueChange={(mode) => {
-            setSelected(mode)
-            onEdit()
-          }}
-          choices={deliveryChoices(status.secrets_dir)}
-          disabled={saving || !canChangeDelivery(status)}
+        <Controller
+          control={form.control}
+          name="mode"
+          render={({ field }) => (
+            <ChoiceList
+              label="Credential delivery"
+              value={field.value}
+              onValueChange={(mode) => {
+                field.onChange(mode)
+                onEdit()
+              }}
+              choices={deliveryChoices(status.secrets_dir)}
+              disabled={saving || !canChangeDelivery(status)}
+            />
+          )}
         />
 
         {!status.file_supported && (
@@ -205,15 +222,11 @@ function DeliveryBody({
             {changed ? 'Applies to the next deployment.' : null}
           </p>
         )}
-        <Button
-          size="sm"
-          onClick={() => onSave(selected)}
-          disabled={!changed || saving}
-        >
+        <Button type="submit" size="sm" disabled={!changed || saving}>
           {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
           Save
         </Button>
       </CardFooter>
-    </>
+    </form>
   )
 }
