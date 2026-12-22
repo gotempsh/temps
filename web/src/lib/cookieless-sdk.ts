@@ -13,7 +13,8 @@
  *
  * Stopgap until a release with cookieless support is tagged `latest`: then
  * this is the one line to change (or the pin to drop). Persistent snippets
- * keep the unpinned package.
+ * keep the unpinned package, except the ones that call `identify`: it sends
+ * nothing in the `latest` release, so they name this one too.
  */
 export const COOKIELESS_SDK_VERSION = '0.1.0-beta.68'
 

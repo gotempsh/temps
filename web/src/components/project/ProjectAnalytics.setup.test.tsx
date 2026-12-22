@@ -37,7 +37,7 @@ type IdentityAnswer = 'pending' | 'failed' | 'persistent' | 'cookieless'
  * The analytics setup wizard on its install step, with the project's
  * identity read answering `identity`.
  */
-async function installStep(identity: IdentityAnswer) {
+async function installStep(identity: IdentityAnswer, framework?: RegExp) {
   const api = mockApi({
     'GET /projects/17/has-events': () => jsonResponse({ has_events: false }),
     'GET /projects/17/analytics/identity': () => {
@@ -64,6 +64,11 @@ async function installStep(identity: IdentityAnswer) {
       </MemoryRouter>
     </QueryClientProvider>
   )
+  if (framework) {
+    await act(async () => {
+      fireEvent.click(view.getByRole('button', { name: framework }))
+    })
+  }
   await act(async () => {
     fireEvent.click(view.getByRole('button', { name: /Continue/ }))
   })
@@ -154,6 +159,28 @@ test(
       )
     } finally {
       persistent.api.restore()
+    }
+  },
+  TEST_TIMEOUT
+)
+
+test(
+  'the Remix setup of a cookieless project installs a release that takes the prop',
+  async () => {
+    const { view, api } = await installStep('cookieless', /Remix/)
+    try {
+      await waitFor(
+        () => expect(view.container.textContent).toContain('app/root.tsx'),
+        WAIT
+      )
+      const text = view.container.textContent ?? ''
+      expect(text).toContain('1. Install the SDK')
+      expect(text).toContain(
+        `npm install @temps-sdk/react-analytics@${COOKIELESS_SDK_VERSION}`
+      )
+      expect(text).toContain('2. Wrap your app with the provider')
+    } finally {
+      api.restore()
     }
   },
   TEST_TIMEOUT

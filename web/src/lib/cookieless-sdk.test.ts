@@ -56,7 +56,7 @@ function cookielessTexts(): [string, string][] {
   texts.push(['identity card react', identity.react])
   texts.push(['identity card script', identity.script])
   for (const framework of sdkFrameworkSetups('demo')) {
-    const pkg = framework.packageName ?? '@temps-sdk/react-analytics'
+    const pkg = framework.packageName
     for (const pm of PACKAGE_MANAGERS) {
       texts.push([
         `wizard ${framework.id} ${pm}`,

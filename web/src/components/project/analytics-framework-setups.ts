@@ -17,7 +17,8 @@ export type SdkFrameworkSetup = {
   name: string
   category: string
   description: string
-  packageName?: string
+  /** The package the setup imports; every wizard step 1 installs it. */
+  packageName: string
   setupCode: string
   envExample?: string
 }
@@ -131,6 +132,7 @@ root.render(
       name: 'Remix',
       category: 'React',
       description: 'Remix Framework',
+      packageName: '@temps-sdk/react-analytics',
       setupCode: `// app/root.tsx
 import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
 import {

@@ -3,6 +3,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
+import { COOKIELESS_SDK_VERSION } from '@/lib/cookieless-sdk'
 import { analyticsAiPrompt } from './analytics-ai-prompt'
 import { withCookielessTracker } from './analytics-tracker-snippets'
 
@@ -177,5 +178,18 @@ describe('identifying users and identity mode', () => {
     const section = identifySection(prompt(false))
     expect(section).toContain('identify(user.id, {')
     expect(section).not.toContain('cookieless')
+  })
+
+  // The release npm tags `latest` accepts `identify` and sends nothing, so
+  // a prompt that shows the call installs one that implements it.
+  test('a persistent project installs the release whose identify works', () => {
+    const text = prompt(false)
+    expect(text).toContain(
+      `npm install @temps-sdk/react-analytics@${COOKIELESS_SDK_VERSION}\n`
+    )
+    expect(text).not.toMatch(/install @temps-sdk\/react-analytics(?!@)/)
+    expect(identifySection(text)).toContain(
+      `needs \`@temps-sdk/react-analytics@${COOKIELESS_SDK_VERSION}\``
+    )
   })
 })

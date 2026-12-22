@@ -81,6 +81,9 @@ export function identifySnippets(): {
 } {
   return {
     react: [
+      // The release npm tags `latest` has no `reset` and its `identify`
+      // sends nothing.
+      pinCookielessSdk('// npm install @temps-sdk/react-analytics'),
       'const { identify, reset } = useTempsAnalytics()',
       '',
       '// After signup or sign-in:',

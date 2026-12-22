@@ -1440,8 +1440,10 @@ function MarkExternalNotice({ project }: ProjectAnalyticsProps) {
 const PLAIN_HTTP_OPTION = 'plain-http'
 
 /** A card of the analytics wizard's framework step. */
-type FrameworkOption = Omit<SdkFrameworkSetup, 'id'> & {
+type FrameworkOption = Omit<SdkFrameworkSetup, 'id' | 'packageName'> & {
   id: string
+  /** Not set by the options that install no React SDK. */
+  packageName?: string
   icon: () => React.JSX.Element
 }
 

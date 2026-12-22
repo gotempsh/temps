@@ -7,6 +7,7 @@
  * the project's identity mode, so an agent never installs a tracker that
  * stores ids on a cookieless project (ADR 109 D3).
  */
+import { COOKIELESS_SDK_VERSION, pinCookielessSdk } from '@/lib/cookieless-sdk'
 import { withCookielessTracker } from './analytics-tracker-snippets'
 
 export type AnalyticsPromptFramework = {
@@ -85,7 +86,9 @@ function identifySection(cookieless: boolean): string {
   if (cookieless) {
     return "This project is cookieless, so do not call `identify`: no visitor id is stored on the device, so there is nothing to attach a user to, and the SDK skips the call. To identify users, the project owner first switches visitor identity to persistent in the project's analytics settings."
   }
-  return `\`\`\`tsx
+  return `\`identify\` needs \`@temps-sdk/react-analytics@${COOKIELESS_SDK_VERSION}\`, the release installed above. The release npm tags \`latest\` accepts the call and sends nothing.
+
+\`\`\`tsx
 'use client';
 import { useTempsAnalytics } from '@temps-sdk/react-analytics';
 import { useEffect } from 'react';
@@ -108,6 +111,11 @@ function UserProfile({ user }) {
 \`\`\``
 }
 
+/**
+ * The prompt. Its install command always names the release that has what the
+ * prompt describes, whatever the identity mode: the one npm tags `latest`
+ * has no `cookieless` prop, and its `identify` does nothing.
+ */
 export function analyticsAiPrompt({
   framework: fw,
   installCommand,
@@ -128,7 +136,7 @@ ${skillSection(cookieless)}
 ## Installation
 
 \`\`\`bash
-${installCommand}
+${pinCookielessSdk(installCommand)}
 \`\`\`
 
 ## Setup
