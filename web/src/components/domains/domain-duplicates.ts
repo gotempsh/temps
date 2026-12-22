@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { DomainResponse } from '@/api/client/types.gen'
+import { isServingCert } from '@/lib/domain-status'
 
 type DuplicateFields = Pick<DomainResponse, 'duplicate_of'>
 
@@ -29,17 +30,20 @@ export function deleteConsequences(
   domain: Pick<DomainResponse, 'id' | 'duplicate_of'>
 ): string {
   return domain.duplicate_of != null
-    ? `This is the duplicate with ID ${domain.id}. Only this row and its own certificates are removed; the domain in use is not touched.`
+    ? `This is the duplicate with ID ${domain.id}. Only this row, its own certificates and its certificate order are removed; the domain in use is not touched. If that order left TXT records in your DNS provider, open this duplicate first: its page lists the ones to remove.`
     : `This is the domain in use (ID ${domain.id}). All TLS certificates issued for it are removed with it.`
 }
 
-/** Whether the row is a wildcard whose certificate is served. */
+/**
+ * Whether the row is a wildcard whose certificate is served, also while its
+ * last renewal failed.
+ */
 export function isServedWildcard(
   domain: Pick<DomainResponse, 'duplicate_of' | 'is_wildcard' | 'status'>
 ): boolean {
   return (
     domain.is_wildcard &&
-    domain.status === 'active' &&
+    isServingCert(domain.status) &&
     !isDuplicateDomain(domain)
   )
 }

@@ -69,8 +69,10 @@ export function DomainSelector({
     enabled: open,
   })
 
-  // A duplicate keeps its old status but is never served.
+  // A duplicate keeps its old status but is never served. The server counts
+  // it, so whether there is more to find is told by the rows it sent.
   const domains = (data?.domains ?? []).filter((d) => !isDuplicateDomain(d))
+  const hasMore = !!data && data.total > data.domains.length
   const { data: platformSettings } = useSettings()
 
   // Names a tunnel carries need no certificate (ADR 058 D10): each tunnel's
@@ -218,9 +220,9 @@ export function DomainSelector({
                 })}
               </CommandGroup>
             )}
-            {data && data.total > domains.length && (
+            {hasMore && (
               <div className="px-2 py-1.5 text-center text-xs text-muted-foreground border-t">
-                Showing {domains.length} of {data.total} — type to search
+                Showing the first {domains.length} — type to search for more
               </div>
             )}
           </CommandList>

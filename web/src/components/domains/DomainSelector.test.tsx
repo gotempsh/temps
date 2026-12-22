@@ -21,23 +21,18 @@ const domain = {
   updated_at: '2026-01-01T00:00:00Z',
 }
 
-/** A duplicate keeps the status it had, though its certificate is not served. */
-test('a duplicate is not offered as a domain to pick', async () => {
+const duplicate = {
+  ...domain,
+  id: 2,
+  domain: '*.old.example.test',
+  duplicate_of: '*.old.example.test',
+  superseded_at: '2026-12-01T00:00:00Z',
+}
+
+/** Opens the selector on one page of `total` domains, a duplicate among them. */
+async function openSelector(total: number) {
   const api = mockApi({
-    'GET /domains': () =>
-      jsonResponse({
-        domains: [
-          domain,
-          {
-            ...domain,
-            id: 2,
-            domain: '*.old.example.test',
-            duplicate_of: '*.old.example.test',
-            superseded_at: '2026-12-01T00:00:00Z',
-          },
-        ],
-        total: 2,
-      }),
+    'GET /domains': () => jsonResponse({ domains: [domain, duplicate], total }),
     'GET /settings': () => jsonResponse({}),
     'GET /ingress/connectors': () => jsonResponse({ connectors: [], total: 0 }),
     'GET /ingress/hostnames': () => jsonResponse([]),
@@ -50,13 +45,35 @@ test('a duplicate is not offered as a domain to pick', async () => {
       <DomainSelector value="" onValueChange={() => {}} />
     </QueryClientProvider>
   )
+  fireEvent.click(view.getByRole('combobox'))
+  await view.findByText('*.apps.example.test')
+  return {
+    view,
+    close: () => {
+      view.unmount()
+      client.clear()
+      api.restore()
+    },
+  }
+}
+
+/** A duplicate keeps the status it had, though its certificate is not served. */
+test('a duplicate is not offered as a domain to pick', async () => {
+  const { view, close } = await openSelector(2)
   try {
-    fireEvent.click(view.getByRole('combobox'))
-    await view.findByText('*.apps.example.test')
     expect(view.queryByText('*.old.example.test')).toBeNull()
+    // Nothing else can be found by searching for it either.
+    expect(view.queryByText(/type to search/)).toBeNull()
   } finally {
-    view.unmount()
-    client.clear()
-    api.restore()
+    close()
+  }
+})
+
+test('a longer list says that searching finds more', async () => {
+  const { view, close } = await openSelector(60)
+  try {
+    expect(view.getByText(/Showing the first 1 .*search for more/)).toBeTruthy()
+  } finally {
+    close()
   }
 })

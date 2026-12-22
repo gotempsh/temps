@@ -115,6 +115,46 @@ for (const status of ['valid', 'pending', 'invalid']) {
   })
 }
 
+/** Older builds stored a receipt even when setup had published nothing. */
+for (const status of ['valid', 'pending']) {
+  test(`a duplicate whose ${status} order published nothing asks for no cleanup`, async () => {
+    const api = mockApi({
+      'GET /domains/1': () =>
+        jsonResponse({
+          ...domain,
+          superseded_at: '2026-12-01T00:00:00Z',
+          duplicate_of: 'app.example.test',
+          duplicate_of_id: 7,
+        }),
+      'GET /domains/1/order': () =>
+        jsonResponse({
+          order: {
+            ...retainedOrder,
+            status,
+            authorizations: {
+              challenge_type: 'dns-01',
+              temps_dns_cleanup: {
+                provider_id: 3,
+                zone: 'example.test',
+                records: [],
+              },
+            },
+          },
+        }),
+    })
+    const { client, view } = renderDetail()
+    try {
+      await view.findAllByText(/Duplicate of/)
+      await waitFor(() => expect(client.isFetching()).toBe(0))
+      expect(view.queryByText('DNS cleanup pending')).toBeNull()
+    } finally {
+      view.unmount()
+      client.clear()
+      api.restore()
+    }
+  })
+}
+
 for (const action of ['retry', 'manual'] as const) {
   test(`retained cleanup order supports ${action} recovery without issuing a new certificate`, async () => {
     let retained = true
