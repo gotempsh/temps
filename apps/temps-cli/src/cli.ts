@@ -50,6 +50,7 @@ import { registerTracesCommands } from './commands/traces/index.js'
 import { registerFacetsCommands } from './commands/facets/index.js'
 import { registerIngressCommands } from './commands/ingress/index.js'
 import { registerOtelForwardCommands } from './commands/otel-forward/index.js'
+import { registerVaultRunCommand } from './commands/vault/run.js'
 import { registerOtelCommands } from './commands/otel/index.js'
 import { registerKvCommands } from './commands/kv/index.js'
 import { registerFlagsCommands } from './commands/flags/index.js'
@@ -221,6 +222,7 @@ export function createProgram(): Command {
   registerFacetsCommands(program)
   registerIngressCommands(program)
   registerOtelForwardCommands(program)
+  registerVaultRunCommand(program)
   registerOtelCommands(program)
   registerKvCommands(program)
   registerFlagsCommands(program)

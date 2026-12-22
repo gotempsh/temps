@@ -12,11 +12,17 @@ use std::time::Duration;
 use temps_core::{ServiceError, ServiceResult};
 use tracing::debug;
 
+mod access_consumer_backfill;
 mod access_foundation_backfill;
 mod access_vault_indexes;
 mod audit_scope_indexes;
 mod vault_audit_backfill;
 
+pub use access_consumer_backfill::{
+    run_access_consumer_backfill, run_access_consumer_backfill_until,
+    run_access_data_model_backfill_until, AccessConsumerBackfillSummary,
+    AccessDataModelBackfillSummary,
+};
 pub use access_foundation_backfill::{
     run_access_foundation_backfill_until, AccessFoundationBackfillSummary,
 };

@@ -138,3 +138,51 @@ test('an accepted delete is announced', async () => {
   expect(await view.findByText('API key deleted successfully')).toBeTruthy()
   api.restore()
 })
+
+test('a deletion saved before the agent proxy confirmed its cut refreshes the list', async () => {
+  const SAVED = {
+    type: 'https://temps.sh/probs/agent-key-sessions-not-cut',
+    title: 'Agent key change saved, sessions not yet cut',
+    status: 503,
+    detail:
+      'API key 9 was deleted, and that change is saved. The agent proxy has not confirmed that the sessions it ended are cut.',
+    api_key_id: 9,
+    change_saved: true,
+  }
+  let deleted = false
+  const api = mockApi({
+    'GET /api-keys': () =>
+      jsonResponse({
+        api_keys: deleted ? [] : [KEY],
+        total: deleted ? 0 : 1,
+        summary: {
+          active: deleted ? 0 : 1,
+          expired: 0,
+          inactive: 0,
+          expiring_soon: 0,
+          expiring_soon_days: 30,
+        },
+      }),
+    'DELETE /api-keys/9': () => {
+      deleted = true
+      return jsonResponse(SAVED, 503)
+    },
+  })
+  const view = renderPage()
+  await openRowMenu(view)
+  await act(async () => {
+    fireEvent.click(await view.findByText('Delete'))
+  })
+  await act(async () => {
+    fireEvent.click(await view.findByRole('button', { name: 'Delete' }))
+  })
+
+  // The server's reason is shown, the confirmation closes, and the list
+  // no longer shows the deleted key.
+  expect(await view.findByText(SAVED.detail)).toBeTruthy()
+  await waitFor(() =>
+    expect(view.queryByText('Delete API key ci-deploy-key?')).toBeNull()
+  )
+  await waitFor(() => expect(view.queryByText('ci-deploy-key')).toBeNull())
+  api.restore()
+})

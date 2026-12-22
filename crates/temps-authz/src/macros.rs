@@ -90,7 +90,7 @@ where
             .get::<axum::extract::OriginalUri>()
             .map(|original| original.0.path())
             .unwrap_or_else(|| parts.uri.path());
-        crate::enforce_api_key_path(&auth_context, path)?;
+        crate::enforce_api_key_request(&auth_context, &parts.method, path)?;
         Ok(RequireAuth(auth_context))
     }
 }

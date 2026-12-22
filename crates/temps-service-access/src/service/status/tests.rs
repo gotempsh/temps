@@ -16,6 +16,7 @@ fn grant() -> ServiceGrantResponse {
             methods: vec![AccessMethod::Get],
             github_repository: None,
             delivery: None,
+            log_path: false,
         },
         status: ServiceGrantStatus::PendingApproval,
         reason: String::new(),

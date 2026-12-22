@@ -72,7 +72,10 @@ const UP_RELATIONS: &str = "'sandboxes','sandbox_access_services','access_bundle
 /// upgrade back. Taking them here, with the rest, keeps the upgrade's locks
 /// all at once or none. A binary with no later migration of the series takes
 /// only this one's.
-const LATER_IN_SERIES: &[&str] = &[];
+const LATER_IN_SERIES: &[&str] = &[
+    super::m20261221_000002_access_data_model_references::UP_RELATIONS,
+    super::m20261221_000003_vault_agent_keys::UP_RELATIONS,
+];
 
 /// The upgrade's locks, taken before any of its steps. The upgrade runs while
 /// the previous binary still serves. `CREATE TRIGGER` and a new foreign key
@@ -130,7 +133,69 @@ END $$;
     )
 }
 
-const UP: &str = r#"
+/// Phase 1's revision-recording trigger functions, exactly as the foundation
+/// upgrade creates them. Phase 2 replaces them with stricter ones, and its
+/// downgrade restores these, so both share this one text.
+macro_rules! record_revision_functions {
+    () => {
+        r#"-- A revision is dated by its row's `updated_at`, which the backfill also
+-- uses, so a downgrade and upgrade rebuild the same date. The first version
+-- change of a row the backfill has not reached yet records the version it
+-- replaces, as the backfill would have.
+CREATE OR REPLACE FUNCTION access_service_record_revision() RETURNS trigger
+LANGUAGE plpgsql AS $$ BEGIN
+ IF TG_OP = 'UPDATE' AND OLD.version IS DISTINCT FROM NEW.version THEN
+  INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds, recorded_at)
+   VALUES (OLD.id, OLD.version, OLD.policy, OLD.max_ttl_seconds, OLD.updated_at)
+   ON CONFLICT (service_id, revision) DO NOTHING;
+ END IF;
+ INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds, recorded_at)
+  VALUES (NEW.id, NEW.version, NEW.policy, NEW.max_ttl_seconds, NEW.updated_at)
+  ON CONFLICT (service_id, revision) DO UPDATE
+   SET policy = EXCLUDED.policy, max_ttl_seconds = EXCLUDED.max_ttl_seconds, recovered = false,
+       recorded_at = EXCLUDED.recorded_at
+   WHERE access_service_revisions.policy IS DISTINCT FROM EXCLUDED.policy
+      OR access_service_revisions.max_ttl_seconds IS DISTINCT FROM EXCLUDED.max_ttl_seconds;
+ RETURN NULL;
+END $$;
+
+-- `service_ids` arrays have no rule against NULL elements; every use below
+-- drops them, since a NULL member is no member and would
+-- fail the NOT NULL columns.
+CREATE OR REPLACE FUNCTION access_bundle_record_revision() RETURNS trigger
+LANGUAGE plpgsql AS $$ BEGIN
+ IF TG_OP = 'UPDATE' AND OLD.version IS DISTINCT FROM NEW.version THEN
+  INSERT INTO access_bundle_revisions(bundle_id, revision, vault_id, name, ttl_seconds, recorded_at)
+   VALUES (OLD.id, OLD.version, OLD.vault_id, OLD.name, OLD.ttl_seconds, OLD.updated_at)
+   ON CONFLICT (bundle_id, revision) DO NOTHING;
+  IF FOUND THEN
+   INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
+    SELECT OLD.id, OLD.version, service_id FROM unnest(ARRAY(SELECT m FROM unnest(OLD.service_ids) AS m WHERE m IS NOT NULL)) AS service_id
+    ON CONFLICT DO NOTHING;
+  END IF;
+ END IF;
+ INSERT INTO access_bundle_revisions(bundle_id, revision, vault_id, name, ttl_seconds, recorded_at)
+  VALUES (NEW.id, NEW.version, NEW.vault_id, NEW.name, NEW.ttl_seconds, NEW.updated_at)
+  ON CONFLICT (bundle_id, revision) DO UPDATE
+   SET vault_id = EXCLUDED.vault_id, name = EXCLUDED.name, ttl_seconds = EXCLUDED.ttl_seconds,
+       recovered = false, services_known = true, recorded_at = EXCLUDED.recorded_at;
+ DELETE FROM access_bundle_revision_services
+  WHERE bundle_id = NEW.id AND revision = NEW.version AND service_id <> ALL (ARRAY(SELECT m FROM unnest(NEW.service_ids) AS m WHERE m IS NOT NULL));
+ INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
+  SELECT NEW.id, NEW.version, service_id FROM unnest(ARRAY(SELECT m FROM unnest(NEW.service_ids) AS m WHERE m IS NOT NULL)) AS service_id
+  ON CONFLICT DO NOTHING;
+ RETURN NULL;
+END $$;
+
+"#
+    };
+}
+
+/// [`record_revision_functions`], for phase 2's downgrade.
+pub(super) const RECORD_REVISION_FUNCTIONS: &str = record_revision_functions!();
+
+const UP: &str = concat!(
+    r#"
 CREATE TABLE IF NOT EXISTS access_consumers (
  id text PRIMARY KEY,
  kind text NOT NULL,
@@ -199,56 +264,9 @@ LANGUAGE plpgsql AS $$ BEGIN
  RETURN NULL;
 END $$;
 
--- A revision is dated by its row's `updated_at`, which the backfill also
--- uses, so a downgrade and upgrade rebuild the same date. The first version
--- change of a row the backfill has not reached yet records the version it
--- replaces, as the backfill would have.
-CREATE OR REPLACE FUNCTION access_service_record_revision() RETURNS trigger
-LANGUAGE plpgsql AS $$ BEGIN
- IF TG_OP = 'UPDATE' AND OLD.version IS DISTINCT FROM NEW.version THEN
-  INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds, recorded_at)
-   VALUES (OLD.id, OLD.version, OLD.policy, OLD.max_ttl_seconds, OLD.updated_at)
-   ON CONFLICT (service_id, revision) DO NOTHING;
- END IF;
- INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds, recorded_at)
-  VALUES (NEW.id, NEW.version, NEW.policy, NEW.max_ttl_seconds, NEW.updated_at)
-  ON CONFLICT (service_id, revision) DO UPDATE
-   SET policy = EXCLUDED.policy, max_ttl_seconds = EXCLUDED.max_ttl_seconds, recovered = false,
-       recorded_at = EXCLUDED.recorded_at
-   WHERE access_service_revisions.policy IS DISTINCT FROM EXCLUDED.policy
-      OR access_service_revisions.max_ttl_seconds IS DISTINCT FROM EXCLUDED.max_ttl_seconds;
- RETURN NULL;
-END $$;
-
--- `service_ids` arrays have no rule against NULL elements; every use below
--- drops them, since a NULL member is no member and would
--- fail the NOT NULL columns.
-CREATE OR REPLACE FUNCTION access_bundle_record_revision() RETURNS trigger
-LANGUAGE plpgsql AS $$ BEGIN
- IF TG_OP = 'UPDATE' AND OLD.version IS DISTINCT FROM NEW.version THEN
-  INSERT INTO access_bundle_revisions(bundle_id, revision, vault_id, name, ttl_seconds, recorded_at)
-   VALUES (OLD.id, OLD.version, OLD.vault_id, OLD.name, OLD.ttl_seconds, OLD.updated_at)
-   ON CONFLICT (bundle_id, revision) DO NOTHING;
-  IF FOUND THEN
-   INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
-    SELECT OLD.id, OLD.version, service_id FROM unnest(ARRAY(SELECT m FROM unnest(OLD.service_ids) AS m WHERE m IS NOT NULL)) AS service_id
-    ON CONFLICT DO NOTHING;
-  END IF;
- END IF;
- INSERT INTO access_bundle_revisions(bundle_id, revision, vault_id, name, ttl_seconds, recorded_at)
-  VALUES (NEW.id, NEW.version, NEW.vault_id, NEW.name, NEW.ttl_seconds, NEW.updated_at)
-  ON CONFLICT (bundle_id, revision) DO UPDATE
-   SET vault_id = EXCLUDED.vault_id, name = EXCLUDED.name, ttl_seconds = EXCLUDED.ttl_seconds,
-       recovered = false, services_known = true, recorded_at = EXCLUDED.recorded_at;
- DELETE FROM access_bundle_revision_services
-  WHERE bundle_id = NEW.id AND revision = NEW.version AND service_id <> ALL (ARRAY(SELECT m FROM unnest(NEW.service_ids) AS m WHERE m IS NOT NULL));
- INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
-  SELECT NEW.id, NEW.version, service_id FROM unnest(ARRAY(SELECT m FROM unnest(NEW.service_ids) AS m WHERE m IS NOT NULL)) AS service_id
-  ON CONFLICT DO NOTHING;
- RETURN NULL;
-END $$;
-
--- A member the vault already had joined at an unknown time, whether or not
+"#,
+    record_revision_functions!(),
+    r#"-- A member the vault already had joined at an unknown time, whether or not
 -- the backfill has reached the vault yet; only the ones this edit adds are
 -- dated.
 CREATE OR REPLACE FUNCTION access_vault_sync_services() RETURNS trigger
@@ -294,7 +312,8 @@ DO $$ BEGIN
    FOR EACH ROW EXECUTE FUNCTION access_vault_sync_services();
  END IF;
 END $$;
-"#;
+"#
+);
 
 /// The grant each recovered service revision is rebuilt from: per service
 /// version older than its service's current one, the earliest grant of it.
@@ -456,7 +475,9 @@ BEGIN
      ON source.service_id = r.service_id AND source.service_version = r.revision
    WHERE r.recovered AND (
     source.policy_snapshot IS DISTINCT FROM r.policy
-    OR source.created_at IS DISTINCT FROM r.recorded_at);
+    OR source.created_at IS DISTINCT FROM r.recorded_at
+    -- `up` never knows a recovered revision's lifetime.
+    OR r.max_ttl_seconds IS NOT NULL);
  END IF;
  IF to_regclass('access_bundle_revisions') IS NOT NULL THEN
   SELECT count(*) INTO bundles_recorded FROM access_bundle_revisions r
@@ -479,6 +500,7 @@ BEGIN
      ON source.bundle_id = r.bundle_id AND source.bundle_version = r.revision
    WHERE r.recovered AND (
     source.bundle_id IS NULL
+    OR r.ttl_seconds IS NOT NULL
     OR source.bundle_name IS DISTINCT FROM r.name
     OR source.vault_id IS DISTINCT FROM r.vault_id
     OR source.created_at IS DISTINCT FROM r.recorded_at
@@ -545,7 +567,17 @@ END $$;
 /// a writer that holds the first and wants the second, and Postgres would
 /// fail one of the two. A failed attempt rolls back to the savepoint, which
 /// releases what it took, and is retried.
-const DOWN_LOCKS: &str = r#"
+fn down_locks() -> String {
+    lock_down_relations(300)
+}
+
+/// [`down_locks`] with a given number of attempts, 100 ms apart. When none
+/// succeeds the error names every relation it tried to take, since any one
+/// of them, held by a running Temps process, fails the whole attempt.
+fn lock_down_relations(attempts_allowed: u32) -> String {
+    let seconds = f64::from(attempts_allowed) / 10.0;
+    format!(
+        r#"
 DO $$
 DECLARE
  attempts integer := 0;
@@ -564,14 +596,16 @@ BEGIN
    RETURN;
   EXCEPTION WHEN lock_not_available THEN
    attempts := attempts + 1;
-   IF attempts >= 300 THEN
-    RAISE EXCEPTION 'cannot downgrade the access data model: sandboxes, access services, grants, vaults, bundles or sessions were still being written after 30 seconds; stop every Temps process using this database and run the downgrade again';
+   IF attempts >= {attempts_allowed} THEN
+    RAISE EXCEPTION 'cannot downgrade the access data model foundation: one of the tables % was still in use after {seconds} seconds; stop every Temps process using this database and run the downgrade again', relations;
    END IF;
    PERFORM pg_sleep(0.1);
   END;
  END LOOP;
 END $$;
-"#;
+"#
+    )
+}
 
 const DOWN_DROP: &str = r#"
 DROP TRIGGER IF EXISTS access_foundation_keep_deleted_sessions ON access_sessions;
@@ -605,7 +639,7 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let sql = format!("{DOWN_LOCKS}{}{DOWN_DROP}", down_checks());
+        let sql = format!("{}{}{DOWN_DROP}", down_locks(), down_checks());
         manager.get_connection().execute_unprepared(&sql).await?;
         Ok(())
     }
@@ -690,6 +724,16 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         let manager = SchemaManager::new(db.as_ref());
 
         // Start from the schema before this migration, with existing data.
+        // Agent keys and phase 2 reference these tables, so they come off first.
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
+        super::super::m20261221_000002_access_data_model_references::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
 
@@ -833,6 +877,15 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
+        super::super::m20261221_000002_access_data_model_references::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
         upgrade(db.as_ref()).await;
@@ -875,6 +928,62 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         test.cleanup().await;
     }
 
+    /// A recovered revision never has a known lifetime after an upgrade, so
+    /// one a restore filled in would come back without it: refused.
+    #[tokio::test]
+    async fn a_recovered_revision_with_a_known_lifetime_is_refused() {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model recovered lifetimes: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let manager = SchemaManager::new(db.as_ref());
+        // Agent keys and phase 2 reference these tables, so they come off first.
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager)
+            .await
+            .unwrap();
+        super::super::m20261221_000002_access_data_model_references::Migration
+            .down(&manager)
+            .await
+            .unwrap();
+        Migration.down(&manager).await.unwrap();
+        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+        upgrade(db.as_ref()).await;
+
+        db.execute_unprepared(
+            "UPDATE access_service_revisions SET max_ttl_seconds = 60 \
+              WHERE recovered AND service_id = 'svc_one' AND revision = 1; \
+             UPDATE access_bundle_revisions SET ttl_seconds = 60 \
+              WHERE recovered AND bundle_id = 'bundle_a' AND revision = 1",
+        )
+        .await
+        .unwrap();
+        let refused = Migration.down(&manager).await.unwrap_err().to_string();
+        assert!(
+            refused.contains("1 service and 1 bundle revisions recovered at the upgrade"),
+            "{refused}"
+        );
+
+        // Unknown again, they are rebuilt exactly, and the downgrade goes through.
+        db.execute_unprepared(
+            "UPDATE access_service_revisions SET max_ttl_seconds = NULL WHERE recovered; \
+             UPDATE access_bundle_revisions SET ttl_seconds = NULL WHERE recovered",
+        )
+        .await
+        .unwrap();
+        Migration.down(&manager).await.unwrap();
+        test.cleanup().await;
+    }
+
     /// A vault member added after the upgrade carries when it joined, which
     /// a downgrade and a new upgrade would replace with "unknown".
     #[tokio::test]
@@ -890,6 +999,15 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
+        super::super::m20261221_000002_access_data_model_references::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
         upgrade(db.as_ref()).await;
@@ -935,6 +1053,15 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
+        super::super::m20261221_000002_access_data_model_references::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
         upgrade(db.as_ref()).await;
@@ -982,6 +1109,15 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
+        super::super::m20261221_000002_access_data_model_references::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
         upgrade(db.as_ref()).await;
@@ -1020,6 +1156,15 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
+        super::super::m20261221_000002_access_data_model_references::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
         upgrade(db.as_ref()).await;
@@ -1068,6 +1213,9 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        // Phase 2 references these tables, so it comes off first.
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
+        super::super::m20261221_000002_access_data_model_references::Migration.down(&manager).await.unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
         // An earlier session of bundle_a revision 1, one of whose grants is gone.
@@ -1142,6 +1290,9 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        // Phase 2 references these tables, so it comes off first.
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
+        super::super::m20261221_000002_access_data_model_references::Migration.down(&manager).await.unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
         upgrade(db.as_ref()).await;
@@ -1179,6 +1330,9 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        // Phase 2 references these tables, so it comes off first.
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
+        super::super::m20261221_000002_access_data_model_references::Migration.down(&manager).await.unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
         upgrade(db.as_ref()).await;
@@ -1246,6 +1400,9 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        // Phase 2 references these tables, so it comes off first.
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
+        super::super::m20261221_000002_access_data_model_references::Migration.down(&manager).await.unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
         Migration.up(&manager).await.unwrap();
@@ -1310,6 +1467,9 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        // Phase 2 references these tables, so it comes off first.
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
+        super::super::m20261221_000002_access_data_model_references::Migration.down(&manager).await.unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
         // Rows from before the vault history trigger, which refuses any edit
@@ -1395,6 +1555,15 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .await
             .unwrap();
         let db = test.connection_arc();
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&SchemaManager::new(db.as_ref()))
+            .await
+            .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&SchemaManager::new(db.as_ref())).await.unwrap();
+        super::super::m20261221_000002_access_data_model_references::Migration
+            .down(&SchemaManager::new(db.as_ref()))
+            .await
+            .unwrap();
         Migration.down(&SchemaManager::new(db.as_ref())).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
 
@@ -1428,7 +1597,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
 
     /// The upgrade runs while the previous binary serves: it holds writes to
     /// the tables it puts triggers on for as long as its DDL takes, and never
-    /// holds reads.
+    /// holds reads of those a later migration of the series leaves alone.
     #[tokio::test]
     async fn the_upgrade_lets_reads_through() {
         use sea_orm::TransactionTrait;
@@ -1443,13 +1612,16 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .await
             .unwrap();
         let db = test.connection_arc();
+        // Phase 2 references these tables, so it comes off first.
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&SchemaManager::new(db.as_ref())).await.unwrap();
+        super::super::m20261221_000002_access_data_model_references::Migration.down(&SchemaManager::new(db.as_ref())).await.unwrap();
         Migration.down(&SchemaManager::new(db.as_ref())).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
 
         // The upgrade has run every statement and not committed yet.
         let upgrade = db.begin().await.unwrap();
         upgrade
-            .execute_unprepared(&format!("{}{UP}", up_locks()))
+            .execute_unprepared(&format!("{}{UP}{KEEP_DELETED_SOURCES}", up_locks()))
             .await
             .unwrap();
         for table in [
@@ -1460,6 +1632,14 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             "sandbox_service_grants",
             "access_sessions",
         ] {
+            // A later migration of the series that renames or alters a table
+            // holds its reads too, by design (see `LATER_IN_SERIES`).
+            if LATER_IN_SERIES
+                .iter()
+                .any(|later| later.contains(&format!("'{table}'")))
+            {
+                continue;
+            }
             tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 db.execute_unprepared(&format!("SELECT count(*) FROM {table}")),
@@ -1567,6 +1747,15 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             "API keys are locked only for a later migration of the series in this binary: {rerun:?}"
         );
 
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&SchemaManager::new(db.as_ref()))
+            .await
+            .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&SchemaManager::new(db.as_ref())).await.unwrap();
+        super::super::m20261221_000002_access_data_model_references::Migration
+            .down(&SchemaManager::new(db.as_ref()))
+            .await
+            .unwrap();
         Migration.down(&SchemaManager::new(db.as_ref())).await.unwrap();
         let (first, _) = held(db.begin().await.unwrap()).await;
         let missing: Vec<&str> = existing
@@ -1616,6 +1805,44 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         test.cleanup().await;
     }
 
+    /// A table held past the retries fails the downgrade with an error that
+    /// says it is still in use and names every table it tried to take.
+    #[tokio::test]
+    async fn the_downgrade_names_the_tables_it_could_not_lock() {
+        use sea_orm::TransactionTrait;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model downgrade lock error: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let holder = db.begin().await.unwrap();
+        holder
+            .execute_unprepared("SELECT count(*) FROM access_vaults")
+            .await
+            .unwrap();
+
+        let downgrade = db.begin().await.unwrap();
+        let error = downgrade
+            .execute_unprepared(&lock_down_relations(1))
+            .await
+            .expect_err("access_vaults is read, so it cannot be locked exclusively")
+            .to_string();
+        downgrade.rollback().await.unwrap();
+        holder.rollback().await.unwrap();
+
+        assert!(error.contains("still in use after 0.1 seconds"), "{error}");
+        for table in ["access_vaults", "access_consumers", "sandboxes"] {
+            assert!(error.contains(table), "{table} missing from: {error}");
+        }
+        test.cleanup().await;
+    }
+
     #[tokio::test]
     async fn the_downgrade_never_deadlocks_with_a_writer_holding_one_of_its_tables() {
         use sea_orm::TransactionTrait;
@@ -1631,6 +1858,15 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
+        super::super::m20261221_000002_access_data_model_references::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
         upgrade(db.as_ref()).await;
@@ -1679,6 +1915,15 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
+        super::super::m20261221_000003_vault_agent_keys::roll_back_if_applied(&manager).await.unwrap();
+        super::super::m20261221_000002_access_data_model_references::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
         upgrade(db.as_ref()).await;
