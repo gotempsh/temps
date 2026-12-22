@@ -216,6 +216,8 @@ Network access is part of the workload spec, so it is chosen when the workload i
 1. **The window before a pass.** Waiting up to 15 s for the next pass is too long for a container that just started.
    - The enforcer subscribes to Docker events (container `start` and `die`, network `connect` and `disconnect`) and runs a pass immediately, aiming for under a second.
    - The 15 s loop stays as the safety net for missed events.
+   - With nftables, an address no pass has seen is held until one does (`hold.rs`): on an enforcing node a new container, managed by Temps or not, has no network for the length of that pass, except answering what the host dials. If passes stop, a container with a new address stays held; a workload that restarts while the control plane is away is let go under the policy already in force.
+   - The first container on a network Docker has just created can still start before the pass that sees the network. Its connections are forgotten when its rules apply (`conntrack.rs`), so none outlives the gap.
 2. **The window at boot.** Persisting the last full ruleset and reloading it at boot is **wrong**: its sets hold the old addresses and its bindings name veths that no longer exist, so it could judge a workload by another one's rules. Instead:
    - A **base table with no addresses or interface names** is loaded at boot by a systemd oneshot ordered `Before=docker.service` (`temps-netpol-base.service`, installed by `temps join` on nodes in `enforce`).
    - It holds one rule: traffic entering a Temps-managed bridge from a container port is dropped unless its source is in `@identified`, which starts empty. DNS to the node resolver is allowed.

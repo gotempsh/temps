@@ -138,12 +138,11 @@ pub fn spawn_control_plane_enforcer(
         dns,
         Arc::new(ArcSwap::from_pointee(EgressTable::default())),
     );
-    let enforcer = with_best_datapath(enforcer, daemon_is_local);
-    let enforcer = if enforcer.uses_datapath() {
-        enforcer.with_wake(spawn_container_wake(node.clone(), docker))
-    } else {
-        enforcer
-    };
+    // Whatever the backend, a container start is a pass: with nftables a new
+    // container is held until one identifies it.
+    let enforcer = with_best_datapath(enforcer, daemon_is_local)
+        .with_workload_network(temps_core::NETWORK_NAME.as_str())
+        .with_wake(spawn_container_wake(node.clone(), docker));
     info!(
         node = %node,
         interval_secs = PASS_INTERVAL.as_secs(),

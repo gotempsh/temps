@@ -3,7 +3,8 @@
 
 name: Network Kernel Tests
 
-# Privileged kernel + DinD tests for crates/temps-network. Runs only when
+# Privileged kernel + DinD tests for crates/temps-network, and the network
+# policy rules of crates/temps-workload-netpol. Runs only when
 # explicitly requested (manual trigger, PR label, or change to the crate)
 # because the job needs a privileged runner-on-runner Docker setup that
 # costs more time than the regular unit suite.
@@ -13,6 +14,7 @@ on:
   pull_request:
     paths:
       - "crates/temps-network/**"
+      - "crates/temps-workload-netpol/**"
       - "scripts/network-poc/**"
       - ".github/workflows/network-kernel-tests.yml"
   # The unit job's cache saves from `main` only, so without a push trigger
@@ -22,6 +24,7 @@ on:
     branches: [main]
     paths:
       - "crates/temps-network/**"
+      - "crates/temps-workload-netpol/**"
       - "scripts/network-poc/**"
       - ".github/workflows/network-kernel-tests.yml"
 
@@ -55,6 +58,21 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run unit tests
         run: cargo test -p temps-network --lib
+      # The policy rules, loaded into a network namespace of their own: the
+      # runner's firewall is never touched.
+      - name: Build the network policy kernel test
+        run: |
+          set -euo pipefail
+          cargo test -p temps-workload-netpol --test kernel_rules --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "kernel_rules") | .executable' \
+            > "$RUNNER_TEMP/kernel-rules-test"
+          test -s "$RUNNER_TEMP/kernel-rules-test"
+      - name: Run the network policy kernel test
+        run: |
+          set -euo pipefail
+          command -v nft >/dev/null || { sudo apt-get update && sudo apt-get install -y nftables; }
+          sudo modprobe br_netfilter
+          sudo unshare --net --mount "$(cat "$RUNNER_TEMP/kernel-rules-test")" --ignored --nocapture
 
   single-node-kernel:
     name: Single-node kernel integration

@@ -15,8 +15,10 @@
 //! no program loaded. The digest of the snapshot it holds rides along, so
 //! a pass in which nothing changed brings back no snapshot.
 //!
-//! A failed fetch fails the pass, and the kernel keeps what the last pass
-//! applied: a control plane outage never opens or closes anything.
+//! A failed fetch never opens or closes anything: the kernel keeps what the
+//! last pass applied. With nftables the pass goes on over that same policy,
+//! so a workload that restarts meanwhile keeps its network and its rules; a
+//! container the policy says nothing about waits for the control plane.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -485,11 +487,13 @@ pub fn spawn_worker_enforcer(
         }),
         dns,
         Arc::new(ArcSwap::from_pointee(EgressTable::default())),
-    );
+    )
+    // Whatever the backend, a container start is a pass: with nftables a new
+    // container is held until one identifies it.
+    .with_workload_network(temps_core::NETWORK_NAME.as_str())
+    .with_wake(spawn_container_wake(node.clone(), docker));
     let enforcer = match datapath {
-        Ok(opener) => enforcer
-            .with_datapath(opener, &config)
-            .with_wake(spawn_container_wake(node.clone(), docker)),
+        Ok(opener) => enforcer.with_datapath(opener, &config),
         Err(reason) => {
             info!(node = %node, %reason, "network policy backend: nftables");
             enforcer

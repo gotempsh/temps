@@ -1,0 +1,220 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! What the enforcer remembers between passes to leave a starting container
+//! no gap: who holds each address it lets through, which addresses it
+//! restricts for the first time, and the policy to go on with while no newer
+//! one can be read.
+
+use std::collections::{BTreeSet, HashMap};
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use temps_workload::WorkloadRef;
+use tracing::{debug, warn};
+
+use super::{
+    container_addresses, EnforcerError, Installed, NodeEnforcer, NodePlan, Observed, PolicySnapshot,
+};
+use crate::hold::{known_in_listing, ObservedNetwork};
+use crate::nft::{restricts_ingress, PublishedPort, PublishedPorts};
+use crate::rule::{Cidr, WorkloadPolicy};
+
+/// The container holding an address, and the workload it was taken for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Holder {
+    container: String,
+    workload: Option<WorkloadRef>,
+}
+
+/// What the last pass that enforced left behind, for the next one.
+#[derive(Default)]
+pub(super) struct Enforced {
+    /// The policy it applied, for passes that cannot read a newer one.
+    snapshot: Option<Arc<PolicySnapshot>>,
+    /// The workloads running here when that policy was read.
+    local: BTreeSet<WorkloadRef>,
+    holders: HashMap<IpAddr, Holder>,
+    /// Addresses a previous process had already let through.
+    inherited: BTreeSet<IpAddr>,
+    /// Newly restricted addresses whose connections are still tracked.
+    to_forget: BTreeSet<IpAddr>,
+    /// A failure to forget them was reported; it is retried quietly.
+    forget_failed: bool,
+}
+
+impl NodeEnforcer {
+    /// The networks whose addresses belong to workloads: named to this
+    /// enforcer, labelled by Temps, or holding an identified workload.
+    pub(super) async fn workload_networks(
+        &self,
+        observed: &Observed,
+    ) -> Result<Vec<ObservedNetwork>, EnforcerError> {
+        let used: BTreeSet<&str> = observed
+            .owned
+            .iter()
+            .flat_map(|(_, index)| &observed.containers[*index].endpoints)
+            .map(|endpoint| endpoint.network.as_str())
+            .collect();
+        let mut networks = self.instances.networks().await?;
+        networks.retain(|network| {
+            network.temps_owned
+                || self.workload_networks.contains(&network.name)
+                || used.contains(network.name.as_str())
+        });
+        Ok(networks)
+    }
+
+    /// Every address to let through, with its container. All of them under a
+    /// `current` policy. Under an older one only what it can judge: workloads
+    /// that ran here when it was read or that it restricts, and containers
+    /// already let through.
+    pub(super) fn holders(
+        &self,
+        observed: &Observed,
+        snapshot: &PolicySnapshot,
+        current: bool,
+    ) -> HashMap<IpAddr, Holder> {
+        let workloads: HashMap<usize, WorkloadRef> = observed
+            .owned
+            .iter()
+            .map(|(w, index)| (*index, *w))
+            .collect();
+        let judged = |workload: &WorkloadRef| {
+            self.enforced.local.contains(workload)
+                || snapshot.policies.iter().any(|p| p.subject == *workload)
+        };
+        let mut holders = HashMap::new();
+        for (index, container) in observed.containers.iter().enumerate() {
+            let workload = workloads.get(&index).copied();
+            for addr in container_addresses(container) {
+                let holder = Holder {
+                    container: container.id.clone(),
+                    workload,
+                };
+                if current
+                    || workload.as_ref().is_some_and(judged)
+                    || self.enforced.holders.get(&addr) == Some(&holder)
+                {
+                    holders.insert(addr, holder);
+                }
+            }
+        }
+        holders
+    }
+
+    /// The policy in force here, when passes may follow it unread.
+    pub(super) fn held_snapshot(&self) -> Option<Arc<PolicySnapshot>> {
+        if self.datapath.is_some() || !matches!(self.installed, Installed::Enforced(_)) {
+            return None;
+        }
+        self.enforced.snapshot.clone()
+    }
+
+    /// Reads which addresses the rules a previous process left already let
+    /// through, so a restart of this one cuts no connection of theirs.
+    pub(super) async fn inherit_known(&mut self) {
+        match self.executor.list(&self.table).await {
+            Ok(listing) => {
+                self.enforced.inherited =
+                    listing.as_deref().map(known_in_listing).unwrap_or_default();
+            }
+            Err(error) => {
+                debug!(node = %self.node, table = %self.table, %error, "could not read the network policy a previous process left");
+            }
+        }
+    }
+
+    /// Records what the rules now in force let through, and forgets the
+    /// connections of every address they restrict for the first time.
+    pub(super) async fn settle(
+        &mut self,
+        plan: &NodePlan,
+        snapshot: &Arc<PolicySnapshot>,
+        current: bool,
+    ) {
+        let restricted: BTreeSet<WorkloadRef> = plan
+            .policies
+            .iter()
+            .filter(|p| !p.is_noop())
+            .map(|p| p.subject)
+            .collect();
+        let state = &mut self.enforced;
+        for (addr, holder) in &plan.holders {
+            let same = |before: &Holder| before.workload == holder.workload;
+            let settled =
+                state.holders.get(addr).is_some_and(same) || state.inherited.contains(addr);
+            if !settled && holder.workload.is_some_and(|w| restricted.contains(&w)) {
+                state.to_forget.insert(*addr);
+            }
+        }
+        state
+            .to_forget
+            .retain(|addr| plan.holders.contains_key(addr));
+        state.inherited.clear();
+        state.holders = plan.holders.clone();
+        if current {
+            state.snapshot = Some(snapshot.clone());
+            state.local = plan.local.clone();
+        }
+        if state.to_forget.is_empty() {
+            return;
+        }
+        // The host's proxy and health checks are let in whatever the policy.
+        let keep: Vec<Cidr> = crate::ebpf::host_addresses()
+            .into_iter()
+            .map(Cidr::host)
+            .chain(snapshot.system_ingress.iter().copied())
+            .collect();
+        match self
+            .executor
+            .forget_connections(&state.to_forget, &keep)
+            .await
+        {
+            Ok(connections) => {
+                debug!(node = %self.node, addresses = ?state.to_forget, connections, "connections opened before the network policy applied were forgotten");
+                state.to_forget.clear();
+                state.forget_failed = false;
+            }
+            Err(error) => {
+                if !std::mem::replace(&mut state.forget_failed, true) {
+                    warn!(
+                        node = %self.node,
+                        addresses = ?state.to_forget,
+                        %error,
+                        "connections these workloads opened before their network policy applied \
+                         may keep running until they close; retried every pass"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The ports published here by local workloads whose ingress is restricted,
+/// closed to every address of `networks` and of this node's workloads.
+pub(super) fn published_ports(
+    observed: &Observed,
+    policies: &[WorkloadPolicy],
+    networks: &[ObservedNetwork],
+) -> PublishedPorts {
+    let restricted: BTreeSet<WorkloadRef> = policies
+        .iter()
+        .filter(|p| restricts_ingress(p))
+        .map(|p| p.subject)
+        .collect();
+    let ports: BTreeSet<PublishedPort> = observed
+        .owned
+        .iter()
+        .filter(|(workload, _)| restricted.contains(workload))
+        .flat_map(|(_, index)| observed.containers[*index].published.iter().copied())
+        .collect();
+    PublishedPorts {
+        sources: networks
+            .iter()
+            .flat_map(|network| network.subnets.iter().copied())
+            .chain(observed.local_addresses.iter().copied().map(Cidr::host))
+            .collect(),
+        ports,
+    }
+}

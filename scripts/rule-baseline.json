@@ -395,6 +395,9 @@
     "temps-workflows-sdk": {
       "reqwest_client_own_tls": 1
     },
+    "temps-workload-netpol": {
+      "ignore_with_reason": 1
+    },
     "temps-workload-plane": {
       "functions_over_300_lines": 2
     }

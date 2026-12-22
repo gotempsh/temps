@@ -14,6 +14,10 @@
 //! - [`executor`]: applies a ruleset where the Docker bridges are: on the
 //!   host (`HostNft`, Linux) or inside the Docker VM (`DockerVmNft`,
 //!   macOS). The same ruleset everywhere.
+//! - [`hold`]: keeps a container no pass has identified yet from using the
+//!   network, so a policy has no gap at container start.
+//! - [`conntrack`]: forgets the connections a workload opened before its
+//!   rules applied.
 //! - [`microsandbox`]: the same policy as a microsandbox SDK network
 //!   policy, for the microVM driver.
 //!
@@ -27,16 +31,27 @@
     )
 )]
 pub mod binding;
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "the wire format is tested everywhere; only Linux has the socket"
+    )
+)]
+pub mod conntrack;
 pub mod dns;
 pub mod ebpf;
 pub mod egress;
 pub mod enforcer;
 pub mod executor;
+pub mod hold;
 pub mod identity;
+mod instances;
 pub mod microsandbox;
 pub mod nft;
 pub mod ports;
 pub mod rule;
+mod wake;
 
 pub use binding::{
     compile_bindings, node_removal_ruleset, BindingError, PortBinding, BINDING_PRIORITY,
@@ -53,13 +68,14 @@ pub use egress::{
     RecordingUnavailable, RelayKind, RelayUpstream, UnknownSource,
 };
 pub use enforcer::{
-    identify, snapshot_digest, spawn_container_wake, with_best_datapath, DockerInstanceSource,
-    EnforcerError, InstanceSource, NodeEnforcer, NodeMode, NodePolicy, NodePolicyReport,
-    PassOutcome, PassSummary, PolicySnapshot, PolicySource, StaticPolicySource, SystemContainer,
-    SystemPeer, POLICY_PROTOCOL, PROTOCOL_SNAPSHOT_IN_EVERY_MODE,
+    identify, snapshot_digest, with_best_datapath, EnforcerError, InstanceSource, NodeEnforcer,
+    NodeMode, NodePolicy, NodePolicyReport, PassOutcome, PassSummary, PolicySnapshot, PolicySource,
+    StaticPolicySource, SystemContainer, SystemPeer, POLICY_PROTOCOL,
+    PROTOCOL_SNAPSHOT_IN_EVERY_MODE,
 };
 pub use executor::{choose_executor, DockerVmNft, HostNft, NftError, NftExecutor};
 pub use identity::{IdentityEntry, IdentityMap};
+pub use instances::DockerInstanceSource;
 pub use microsandbox::{to_sdk_policy, SdkNetworkPolicy, Translated};
 pub use nft::{compile, removal_ruleset, CompileError, Compiled, TableName, HOOK_PRIORITY};
 pub use ports::{choose_port_resolver, PortQuery, PortResolver};
@@ -67,3 +83,4 @@ pub use rule::{
     Action, Cidr, Direction, InvalidCidr, L4Protocol, Origin, Peer, PortRange, Profile, Rule,
     WorkloadPolicy,
 };
+pub use wake::spawn_container_wake;
