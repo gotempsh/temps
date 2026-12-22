@@ -17,6 +17,8 @@ name: Upgrade Tests
 #   a code change to the test itself. A manual run can name the release to
 #   upgrade to instead (`candidate-version`), which is how a release
 #   candidate is checked before it is promoted.
+# - Linux ARM64: called from linux-arm64-nightly.yml with `arch: arm64` and
+#   the nightly just published. Pull requests and `main` stay on amd64.
 #
 # Which release it starts from (`previous-channel`, chosen by version, never
 # by publication date -- see .github/scripts/release_select.py):
@@ -25,9 +27,9 @@ name: Upgrade Tests
 #   the highest beta/RC, so the test still runs.
 # - beta: the highest `-beta.N`/`-rc.N` prerelease, for testing the path beta
 #   testers take (manual runs).
-# Only published, non-draft releases that ship `temps-linux-amd64.tar.gz`
-# are candidates, so `test-v*` smoke-test releases and asset-less releases
-# are never picked. Releases below v0.1.0 are not chosen automatically: the
+# Only published, non-draft releases that ship the tarball for the tested
+# architecture are candidates, so `test-v*` smoke-test releases and asset-less
+# releases are never picked. Releases below v0.1.0 are not chosen automatically: the
 # stable default uses the beta fallback until v0.1.0 ships, so the daily run
 # keeps testing the path beta testers take rather than a v0.0.x stable tag.
 # `previous-version` overrides the choice with a tag, v0.0.8 included: the
@@ -40,6 +42,19 @@ on:
         required: false
         default: temps-binary-musl-fast
         type: string
+      arch:
+        description: "Linux architecture to test: amd64 or arm64 (arm64 needs candidate-version)"
+        required: false
+        default: amd64
+        type: string
+      candidate-version:
+        description: "Release tag to upgrade to, instead of binary-artifact"
+        required: false
+        type: string
+      source-ref:
+        description: "Ref whose test scripts run (default: the commit of this run)"
+        required: false
+        type: string
       previous-channel:
         description: "Channel of the release to upgrade from: stable (falls back to beta before the first stable release) or beta"
         required: false
@@ -50,6 +65,14 @@ on:
     - cron: "30 6 * * *"
   workflow_dispatch:
     inputs:
+      arch:
+        description: "Linux architecture to test"
+        required: false
+        default: amd64
+        type: choice
+        options:
+          - amd64
+          - arm64
       previous-version:
         description: "Release tag to upgrade from (overrides previous-channel)"
         required: false
@@ -73,7 +96,7 @@ permissions:
 jobs:
   upgrade-from-release:
     name: Upgrade from previous release
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 40
 
     services:
@@ -96,24 +119,27 @@ jobs:
       TEMPS_TELEMETRY: "0"
       GH_TOKEN: ${{ github.token }}
       PREVIOUS_VERSION: ${{ github.event.inputs.previous-version }}
-      CANDIDATE_VERSION: ${{ github.event.inputs.candidate-version }}
       # `inputs` covers workflow_call and workflow_dispatch; a scheduled run
-      # has neither and takes the stable default.
+      # has neither and takes the newest nightly, amd64 and stable defaults.
+      CANDIDATE_VERSION: ${{ inputs.candidate-version }}
+      ASSET: temps-linux-${{ inputs.arch || 'amd64' }}.tar.gz
       PREVIOUS_CHANNEL: ${{ inputs.previous-channel || 'stable' }}
 
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.source-ref }}
 
       - name: Download candidate binary (build artifact)
-        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' && !inputs.candidate-version
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           name: ${{ inputs.binary-artifact }}
           path: candidate
 
       - name: Download candidate binary (published release)
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || inputs.candidate-version
         run: |
           set -euo pipefail
           tag="${CANDIDATE_VERSION:-}"
@@ -121,18 +147,18 @@ jobs:
             # Published, non-draft releases that ship the tarball, highest
             # nightly by version.
             tag=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-              --jq '.[] | select(.draft | not) | select(any(.assets[]; .name == "temps-linux-amd64.tar.gz")) | .tag_name' |
+              --jq '.[] | select(.draft | not) | select(any(.assets[]; .name == env.ASSET)) | .tag_name' |
               python3 .github/scripts/release_select.py --channel nightly)
           fi
           test -n "$tag"
           echo "Candidate: $tag"
           mkdir -p candidate
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
-            --pattern 'temps-linux-amd64.tar.gz' --dir candidate
+            --pattern "$ASSET" --dir candidate
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
-            --pattern 'temps-linux-amd64.tar.gz.sha256' --dir candidate
-          (cd candidate && sha256sum --strict --check temps-linux-amd64.tar.gz.sha256)
-          tar -xzf candidate/temps-linux-amd64.tar.gz -C candidate
+            --pattern "$ASSET.sha256" --dir candidate
+          (cd candidate && sha256sum --strict --check "$ASSET.sha256")
+          tar -xzf "candidate/$ASSET" -C candidate
 
       - name: Download previous release
         run: |
@@ -148,7 +174,7 @@ jobs:
                 ;;
             esac
             tag=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-              --jq '.[] | select(.draft | not) | select(any(.assets[]; .name == "temps-linux-amd64.tar.gz")) | .tag_name' |
+              --jq '.[] | select(.draft | not) | select(any(.assets[]; .name == env.ASSET)) | .tag_name' |
               python3 .github/scripts/release_select.py --channel "$PREVIOUS_CHANNEL" \
                 "${fallback[@]}" --min-core v0.1.0)
           fi
@@ -156,15 +182,17 @@ jobs:
           echo "Previous release: $tag"
           mkdir -p previous
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
-            --pattern 'temps-linux-amd64.tar.gz' --dir previous
+            --pattern "$ASSET" --dir previous
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
-            --pattern 'temps-linux-amd64.tar.gz.sha256' --dir previous
-          (cd previous && sha256sum --strict --check temps-linux-amd64.tar.gz.sha256)
-          tar -xzf previous/temps-linux-amd64.tar.gz -C previous
+            --pattern "$ASSET.sha256" --dir previous
+          (cd previous && sha256sum --strict --check "$ASSET.sha256")
+          tar -xzf "previous/$ASSET" -C previous
 
       - name: Verify binaries run
         run: |
           chmod +x candidate/temps previous/temps
+          uname -m
+          file candidate/temps previous/temps
           previous/temps --version
           candidate/temps --version
 
