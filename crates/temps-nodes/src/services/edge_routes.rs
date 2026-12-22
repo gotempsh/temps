@@ -285,8 +285,10 @@ impl EdgeRouteService {
         };
 
         // Include "active_renewal_failed": those domains still hold a valid cert that
-        // edge nodes must keep serving until it actually expires.
+        // edge nodes must keep serving until it actually expires. A
+        // superseded duplicate is never exported.
         let active_domains = domains::Entity::find()
+            .filter(domains::live())
             .filter(domains::Column::Status.is_in(domains::CERT_SERVING_STATUSES))
             .all(self.db.as_ref())
             .await

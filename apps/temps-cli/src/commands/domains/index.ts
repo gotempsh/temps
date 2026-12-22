@@ -9,6 +9,7 @@ import {
   getDomainByHost,
   createDomain,
   deleteDomain,
+  deleteDomainById,
   provisionDomain,
   renewDomain,
   checkDomainStatus,
@@ -74,6 +75,97 @@ export function pendingProvisionHint(domain: string, txtRecordCount: number): st
   return `The HTTP-01 challenge is started. Once port 80 of ${domain} reaches your server, run "temps domains orders finalize --domain-id <id>"`
 }
 
+/**
+ * The name the server stored for a domain just created: it lowercases the
+ * submitted name and drops a trailing dot, and every follow-up (`verify
+ * --domain`, the challenge record name, provider lookups) matches the stored
+ * name exactly. Falls back to the submitted name when the response has none.
+ */
+export function storedDomainName(submitted: string, created?: { domain?: string } | null): string {
+  return created?.domain || submitted
+}
+
+/** Which domain `domains remove` deletes: by ID, or the live domain of a name. */
+export type RemoveTarget = { kind: 'id'; id: number } | { kind: 'name'; domain: string }
+
+export function removeTarget(options: { domain?: string; id?: string }): RemoveTarget {
+  const domain = options.domain?.trim()
+  const id = options.id?.trim()
+  if (domain && id) {
+    throw new Error('Pass either --domain or --id, not both')
+  }
+  if (id) {
+    if (!/^[1-9][0-9]*$/.test(id) || !Number.isSafeInteger(Number(id))) {
+      throw new Error(`--id must be a positive whole number, got "${options.id}"`)
+    }
+    return { kind: 'id', id: Number(id) }
+  }
+  if (domain) return { kind: 'name', domain }
+  throw new Error('Pass --domain <name> or --id <id>')
+}
+
+/** The "Duplicate of" cell of `domains list`: the live domain a duplicate was set aside for. */
+export function duplicateOfLabel(domain: DomainResponse): string {
+  if (!domain.superseded_at && !domain.duplicate_of) return '-'
+  if (domain.duplicate_of) {
+    return domain.duplicate_of_id != null
+      ? `${domain.duplicate_of} (ID ${domain.duplicate_of_id})`
+      : domain.duplicate_of
+  }
+  return 'deleted domain'
+}
+
+/** The columns of `domains list`; the ID is what `domains remove --id` takes. */
+export function domainListColumns(): TableColumn<DomainResponse>[] {
+  return [
+    // No fixed width: a cut ID could not be passed to `domains remove --id`.
+    { header: 'ID', key: 'id' },
+    { header: 'Domain', key: 'domain', color: (v) => colors.bold(v) },
+    { header: 'Status', accessor: (d) => d.status, color: (v) => statusBadge(v) },
+    { header: 'Duplicate of', accessor: duplicateOfLabel, color: (v) => (v === '-' ? colors.muted(v) : v) },
+    { header: 'Wildcard', accessor: (d) => d.is_wildcard ? 'Yes' : 'No' },
+    { header: 'Method', accessor: (d) => d.verification_method },
+    {
+      header: 'Expires',
+      accessor: (d) => d.expiration_time ? formatDate(domainTimestamp(d.expiration_time).toISOString()) : '-',
+      color: (v) => colors.muted(v)
+    },
+  ]
+}
+
+/** One row a name matches, as a refused `DELETE /domains/{domain}` lists it. */
+type NamedDomainRow = { id: number; domain: string; status: string; live: boolean }
+
+function namedRows(error: unknown): NamedDomainRow[] | null {
+  if (typeof error !== 'object' || error === null || !('rows' in error)) return null
+  const rows = (error as { rows: unknown }).rows
+  if (!Array.isArray(rows)) return null
+  return rows.filter(
+    (row): row is NamedDomainRow =>
+      typeof row === 'object' && row !== null &&
+      typeof row.id === 'number' && typeof row.domain === 'string' &&
+      typeof row.status === 'string' && typeof row.live === 'boolean'
+  )
+}
+
+/**
+ * Why `domains remove --domain` failed. When duplicates share the name the
+ * server deletes nothing and lists every row: show them with their IDs and
+ * the `--id` command that removes one.
+ */
+export function removeByNameErrorMessage(domain: string, error: unknown): string {
+  const rows = namedRows(error)
+  if (!rows || rows.length === 0) return getErrorMessage(error)
+  const lines = rows.map(
+    (row) => `  ID ${row.id}  ${row.domain}  ${row.status}  ${row.live ? 'live' : 'duplicate'}`
+  )
+  return [
+    `${domain} matches ${rows.length} domains, so nothing was removed:`,
+    ...lines,
+    'Remove the one you mean by ID: temps domains remove --id <id>',
+  ].join('\n')
+}
+
 export function isProvisionedStatus(status: string): boolean {
   return status === 'active' || status === 'provisioned'
 }
@@ -95,7 +187,8 @@ interface VerifyOptions {
 }
 
 interface RemoveOptions {
-  domain: string
+  domain?: string
+  id?: string
   force?: boolean
   yes?: boolean
 }
@@ -181,7 +274,11 @@ export function registerDomainsCommands(program: Command): void {
     .command('remove')
     .alias('rm')
     .description('Remove a domain')
-    .requiredOption('-d, --domain <domain>', 'Domain name')
+    .option('-d, --domain <domain>', 'Domain name')
+    .option(
+      '--id <id>',
+      'Domain ID: removes that domain only, including a duplicate of another domain with the same name'
+    )
     .option('-f, --force', 'Skip confirmation')
     .option('-y, --yes', 'Skip confirmation prompts (alias for --force)')
     .action(removeDomain)
@@ -322,19 +419,7 @@ async function listDomains(options: { json?: boolean }): Promise<void> {
   newline()
   header(`${icons.globe} Domains (${domains.length})`)
 
-  const columns: TableColumn<DomainResponse>[] = [
-    { header: 'Domain', key: 'domain', color: (v) => colors.bold(v) },
-    { header: 'Status', accessor: (d) => d.status, color: (v) => statusBadge(v) },
-    { header: 'Wildcard', accessor: (d) => d.is_wildcard ? 'Yes' : 'No' },
-    { header: 'Method', accessor: (d) => d.verification_method },
-    {
-      header: 'Expires',
-      accessor: (d) => d.expiration_time ? formatDate(domainTimestamp(d.expiration_time).toISOString()) : '-',
-      color: (v) => colors.muted(v)
-    },
-  ]
-
-  printTable(domains, columns, { style: 'minimal' })
+  printTable(domains, domainListColumns(), { style: 'minimal' })
   newline()
 }
 
@@ -342,22 +427,23 @@ async function addDomain(options: AddOptions): Promise<void> {
   await requireAuth()
   await setupClient()
 
-  const domain = options.domain
-
   newline()
-  info(`Adding domain ${colors.bold(domain)}`)
+  info(`Adding domain ${colors.bold(options.domain)}`)
 
   const result = await withSpinner('Adding domain...', async () => {
     const { data, error } = await createDomain({
       client,
       body: {
-        domain,
+        domain: options.domain,
         challenge_type: options.challenge || 'http-01',
       },
     })
     if (error) throw new Error(getErrorMessage(error))
     return data
   })
+
+  // Everything after this refers to the row the server stored.
+  const domain = storedDomainName(options.domain, result)
 
   newline()
   success(`Domain ${domain} added`)
@@ -511,12 +597,13 @@ async function verifyDomain(options: VerifyOptions): Promise<void> {
 async function removeDomain(options: RemoveOptions): Promise<void> {
   await requireAuth()
 
-  const domain = options.domain
+  const target = removeTarget(options)
+  const label = target.kind === 'id' ? `domain ID ${target.id}` : `domain ${target.domain}`
   const skipConfirmation = options.force || options.yes
 
   if (!skipConfirmation) {
     const confirmed = await promptConfirm({
-      message: `Remove domain ${domain}?`,
+      message: `Remove ${label}?`,
       default: false,
     })
     if (!confirmed) {
@@ -527,15 +614,19 @@ async function removeDomain(options: RemoveOptions): Promise<void> {
 
   await setupClient()
 
-  await withSpinner(`Removing ${domain}...`, async () => {
-    const { error } = await deleteDomain({
-      client,
-      path: { domain },
-    })
-    if (error) throw new Error(getErrorMessage(error))
+  await withSpinner(`Removing ${label}...`, async () => {
+    const { error } =
+      target.kind === 'id'
+        ? await deleteDomainById({ client, path: { domain_id: target.id } })
+        : await deleteDomain({ client, path: { domain: target.domain } })
+    if (error) {
+      throw new Error(
+        target.kind === 'name' ? removeByNameErrorMessage(target.domain, error) : getErrorMessage(error)
+      )
+    }
   })
 
-  success(`Domain ${domain} removed`)
+  success(`Removed ${label}`)
 }
 
 async function manageSsl(options: SslOptions): Promise<void> {

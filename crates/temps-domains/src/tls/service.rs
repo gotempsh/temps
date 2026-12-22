@@ -724,6 +724,30 @@ impl TlsService {
         }
     }
 
+    /// Whether renewing `cert` ended with `error` only because someone else
+    /// got there first since the scheduler read it: another certificate is
+    /// installed, or a newer order replaced the renewal's. Nothing failed
+    /// then, and nobody needs to act.
+    async fn renewal_overtaken(
+        domain_service: &Arc<crate::DomainService>,
+        cert: &Certificate,
+        error: &crate::DomainServiceError,
+    ) -> bool {
+        let overtaken = matches!(
+            error,
+            crate::DomainServiceError::NewerCertificateKept { .. }
+                | crate::DomainServiceError::NewerOrderKept { .. }
+                | crate::DomainServiceError::OrderReplaced { .. }
+        ) || domain_service.replaced_since(cert).await;
+        if overtaken {
+            info!(
+                "Renewal of {} (domain ID {}) left as it is: {}",
+                cert.domain, cert.id, error
+            );
+        }
+        overtaken
+    }
+
     /// Order-based HTTP-01 auto-renewal. Mirrors the manual `renew_domain` handler:
     /// `request_challenge` creates and persists a fresh ACME order (so the UI can act on
     /// it), then `complete_challenge` accepts the challenge and finalizes. The proxy
@@ -738,10 +762,11 @@ impl TlsService {
     ) {
         // Step 1: Persist a new ACME order while keeping any usable certificate active.
         let challenge = match domain_service
-            .request_challenge_unreported(&cert.domain, email, ChallengeType::Http01)
+            .request_renewal(cert, email, ChallengeType::Http01)
             .await
         {
             Ok(challenge) => challenge,
+            Err(e) if Self::renewal_overtaken(domain_service, cert, &e).await => return,
             Err(e) => {
                 error!("❌ Failed to initiate renewal for {}: {}", cert.domain, e);
                 report.renewal_failed.push(RenewalFailure {
@@ -778,9 +803,10 @@ impl TlsService {
 
         // Step 3: Accept the challenge and finalize the persisted order.
         match domain_service
-            .complete_challenge_unreported(&cert.domain, email)
+            .complete_renewal(cert, &challenge, email)
             .await
         {
+            Err(e) if Self::renewal_overtaken(domain_service, cert, &e).await => {}
             Ok(_renewed) => {
                 info!("✅ Successfully renewed certificate for {}", cert.domain);
                 report.auto_renewed.push(cert.domain.clone());
@@ -885,9 +911,10 @@ impl TlsService {
             report_telemetry: false,
         };
         match domain_service
-            .renew_dns01_through_provider(&cert.domain, &email, &automation)
+            .renew_dns01_through_provider(cert, &email, &automation)
             .await
         {
+            Err(e) if Self::renewal_overtaken(domain_service, cert, &e).await => true,
             Ok(crate::Dns01Outcome::Issued) => {
                 info!("✅ Successfully renewed certificate for {}", cert.domain);
                 report.auto_renewed.push(cert.domain.clone());
@@ -2673,6 +2700,98 @@ mod tests {
         assert!(!operations[0].1.contains("secret-acme-proof"));
 
         let _ = std::fs::remove_dir_all(config_dir);
+    }
+
+    /// Places another order for the domain while its records propagate.
+    struct ReplacedWhilePropagating {
+        repository: Arc<DefaultCertificateRepository>,
+        domain_id: i32,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::Dns01PropagationCheck for ReplacedWhilePropagating {
+        async fn wait_visible(&self, _name: &str, _values: &[String]) -> bool {
+            let mut order = self
+                .repository
+                .find_acme_order_by_domain(self.domain_id)
+                .await
+                .expect("read the order")
+                .expect("the renewal's order");
+            order.order_url = "https://acme.test/order/an-operators".to_string();
+            order.created_at = chrono::Utc::now() + chrono::Duration::seconds(1);
+            self.repository
+                .save_acme_order(order)
+                .await
+                .expect("the operator's order");
+            true
+        }
+    }
+
+    /// An operator orders the certificate anew while its scheduled renewal
+    /// waits for DNS. The renewal leaves that order alone and is not a
+    /// failure: nobody has to be alerted.
+    #[tokio::test]
+    #[serial_test::serial(dns_renewal_db)]
+    async fn a_dns_renewal_replaced_while_it_waits_is_no_failure() {
+        let Some(fixture) = DnsAutomationFixture::new("dns01-replaced-renewal").await else {
+            return;
+        };
+        let dns_server = pebble_dns_server().await;
+        fixture.add_zone("example.com", dns_server.uri()).await;
+        let name = "replaced.example.com";
+        let domain_id = fixture
+            .domain_service()
+            .create_domain(name, "dns-01")
+            .await
+            .expect("create domain")
+            .id;
+        fixture.expiring_certificate(domain_id, name).await;
+        let domain_service =
+            fixture
+                .domain_service()
+                .with_dns01_propagation(Arc::new(ReplacedWhilePropagating {
+                    repository: fixture.repository.clone(),
+                    domain_id,
+                }));
+        let service = TlsService::new(
+            fixture.repository.clone(),
+            fixture.certificate_provider.clone(),
+        )
+        .unwrap()
+        .with_config_service(fixture.config_service.clone())
+        .with_domain_service(Arc::new(domain_service))
+        .with_dns_provider_service(fixture.dns_provider_service.clone())
+        .with_dns_automation_gate(default_policy_slot());
+
+        std::env::set_var("TEMPS_ALLOW_PEBBLE_PROVIDER", "1");
+        let report = service.check_and_renew_certificates(30).await;
+        std::env::remove_var("TEMPS_ALLOW_PEBBLE_PROVIDER");
+        let report = report.expect("run scheduled certificate renewal");
+
+        assert_eq!(report.total_checked, 1);
+        assert!(report.renewal_failed.is_empty(), "{report:?}");
+        assert!(report.auto_renewed.is_empty(), "{report:?}");
+        assert!(report.manual_action_needed.is_empty(), "{report:?}");
+        assert_eq!(
+            fixture
+                .certificate_provider
+                .completion_calls
+                .load(AtomicOrdering::SeqCst),
+            0,
+            "the operator's order is not submitted"
+        );
+        assert!(
+            !pebble_calls(&dns_server).await.is_empty(),
+            "the renewal had published its records"
+        );
+        let order = fixture
+            .repository
+            .find_acme_order_by_domain(domain_id)
+            .await
+            .expect("read the order")
+            .expect("the operator's order");
+        assert_eq!(order.order_url, "https://acme.test/order/an-operators");
+        assert_eq!(order.status, "pending");
     }
 
     /// Regression: a wildcard DNS-01 certificate whose zone a DNS provider

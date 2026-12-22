@@ -15,6 +15,11 @@ name: First Run and Quiet Logs
 #               alert rule and one uptime monitor, left idle; fails on any
 #               ERROR line or a module over its WARN-per-hour budget.
 #
+# Linux ARM64: linux-arm64-nightly.yml calls this workflow with `arch: arm64`
+# and the nightly just published as `release-tag`. With a release tag the
+# first-run job tests that release's published binary, using the suite from
+# the same tag, and nothing is compiled; the other jobs are skipped.
+#
 # How to run either locally (including on macOS with Colima) and the 24 h
 # soak: scripts/first-run/README.md.
 on:
@@ -22,8 +27,31 @@ on:
     # After the 03:00 UTC nightly release cut, so a regression it shipped
     # shows up the same morning.
     - cron: "15 4 * * *"
+  workflow_call:
+    inputs:
+      arch:
+        description: "Linux architecture to test: amd64 or arm64 (arm64 needs release-tag)"
+        required: false
+        default: amd64
+        type: string
+      release-tag:
+        description: "Test this release's published binary instead of building one"
+        required: false
+        type: string
   workflow_dispatch:
     inputs:
+      arch:
+        description: Linux architecture to test (arm64 needs release-tag)
+        required: false
+        default: amd64
+        type: choice
+        options:
+          - amd64
+          - arm64
+      release-tag:
+        description: Test this release's published binary instead of building one (first-run suite only)
+        required: false
+        type: string
       soak_minutes:
         description: Quiet-logs idle period in minutes (1440 = 24 h; jobs are capped at 6 h on hosted runners)
         required: false
@@ -48,7 +76,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A run against a published release never queues behind, or replaces, a run
+  # that builds from the branch.
+  group: ${{ github.workflow }}-${{ github.ref }}${{ inputs.release-tag && format('-{0}-{1}', inputs.arch, inputs.release-tag) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -65,6 +95,7 @@ env:
 jobs:
   checks:
     name: Suite self-checks
+    if: ${{ !inputs.release-tag }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -88,6 +119,8 @@ jobs:
   # build-binary, restoring main's cache read-only so it adds no entries.
   build-binary:
     name: Build temps Binary (musl)
+    # amd64 only; arm64 always tests a published binary.
+    if: ${{ !inputs.release-tag && inputs.arch != 'arm64' }}
     runs-on: ubuntu-latest
     timeout-minutes: 100
     permissions:
@@ -213,7 +246,9 @@ jobs:
   first-run:
     name: First-run suite
     needs: build-binary
-    runs-on: ubuntu-latest
+    # The build is skipped only when a published binary is tested instead.
+    if: ${{ !cancelled() && (needs.build-binary.result == 'success' || needs.build-binary.result == 'skipped') }}
+    runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 75
     services:
       timescaledb:
@@ -237,8 +272,34 @@ jobs:
 
       - name: Checkout code
         uses: actions/checkout@v7.0.1
+        with:
+          # The suite a release was built with is the one that matches it.
+          # Empty (no release tag) is the default: the commit of this run.
+          ref: ${{ inputs.release-tag && format('refs/tags/{0}', inputs.release-tag) || '' }}
+
+      - name: Download the published temps binary
+        if: needs.build-binary.result == 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          ASSET: temps-linux-${{ inputs.arch }}.tar.gz
+        run: |
+          set -euo pipefail
+          if [ -z "$RELEASE_TAG" ]; then
+            echo "::error::Set release-tag: $ASSET is only tested from a published release, never built here."
+            exit 1
+          fi
+          mkdir -p ci-prebuilt
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$ASSET" --pattern "$ASSET.sha256" --dir ci-prebuilt
+          (cd ci-prebuilt && sha256sum --strict --check "$ASSET.sha256")
+          tar -xzf "ci-prebuilt/$ASSET" -C ci-prebuilt
+          echo "Runner: $(uname -m); release: $RELEASE_TAG; suite: $(git rev-parse HEAD)"
+          file ci-prebuilt/temps
+          ci-prebuilt/temps --version
 
       - name: Download temps binary
+        if: needs.build-binary.result == 'success'
         uses: actions/download-artifact@v8
         with:
           name: first-run-temps-binary
@@ -278,9 +339,10 @@ jobs:
           E2E_EMAIL: ${{ env.ADMIN_EMAIL }}
           E2E_BASE_URL: http://127.0.0.1:8761
           # The git step clones the Dockerfile sample app from this very
-          # commit's branch (the fork's, for a fork PR).
-          FIRST_RUN_GIT_URL: https://github.com/${{ github.event.pull_request.head.repo.full_name || github.repository }}.git
-          FIRST_RUN_GIT_BRANCH: ${{ github.head_ref || github.ref_name }}
+          # commit's branch (the fork's, for a fork PR), or a release's tag,
+          # which only this repository is sure to have.
+          FIRST_RUN_GIT_URL: https://github.com/${{ !inputs.release-tag && github.event.pull_request.head.repo.full_name || github.repository }}.git
+          FIRST_RUN_GIT_BRANCH: ${{ inputs.release-tag || github.head_ref || github.ref_name }}
         run: scripts/first-run/run-first-run.sh
 
       - name: Publish timings
