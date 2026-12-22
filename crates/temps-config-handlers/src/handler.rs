@@ -8753,6 +8753,16 @@ mod tests {
         let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .expect("test database");
+        // A changed security setting is saved only with its audit record, which
+        // names an account that exists.
+        sea_orm::ActiveModelTrait::insert(
+            sea_orm::IntoActiveModel::<temps_entities::users::ActiveModel>::into_active_model(
+                rotation_test_user(false),
+            ),
+            test_db.connection_arc().as_ref(),
+        )
+        .await
+        .expect("the administrator who saves");
         let state = settings_test_state(test_db.connection_arc(), Arc::new(NoopAuditLogger));
         let call = |method: &str, body: Option<serde_json::Value>| {
             let state = state.clone();
