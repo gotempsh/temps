@@ -692,10 +692,11 @@ background tasks:
 A separate `temps proxy` follows the profile too. `temps serve` records its
 profile in the database when it starts, and the proxy reads it before it wakes
 or sleeps an application container on this machine: under `control-plane`, or
-when the record cannot be read, it does neither. Until a `temps serve` of this
+when the record cannot be read, it does neither. A static site has no container,
+so it still sleeps and wakes. Until a `temps serve` of this
 version has started once there is no record and no topology status, and the
 proxy wakes and sleeps applications as it did before.
-After switching back to `full`, restart the proxy as well.
+Switching back to `full` takes effect once `temps serve` has restarted with it.
 
 <Note>
 Vulnerability scanning is **off** in this profile and honestly reported as

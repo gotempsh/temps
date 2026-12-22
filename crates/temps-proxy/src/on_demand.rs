@@ -562,12 +562,38 @@ impl OnDemandManager {
         Ok(slept)
     }
 
+    /// Refuses a wake or a sleep on a host that may not run containers, when
+    /// the environment has any. One without containers (a static site, served
+    /// from its files) is only a flag on its row, and nothing else would clear
+    /// that flag, so it goes on.
+    async fn ensure_containers_may_change(&self, environment_id: i32) -> Result<(), OnDemandError> {
+        let Err(refusal) = self.container_lifecycle.ensure_local_workloads().await else {
+            return Ok(());
+        };
+        let environment = environments::Entity::find_by_id(environment_id)
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(OnDemandError::NotFound { environment_id })?;
+        let Some(deployment_id) = environment.current_deployment_id else {
+            return Ok(());
+        };
+        let container = deployment_containers::Entity::find()
+            .filter(deployment_containers::Column::DeploymentId.eq(deployment_id))
+            .filter(deployment_containers::Column::DeletedAt.is_null())
+            .one(self.db.as_ref())
+            .await?;
+        match container {
+            Some(_) => Err(refusal),
+            None => Ok(()),
+        }
+    }
+
     /// Stop the environment's local containers and mark it sleeping (the
     /// container path, shared by the legacy sweep and the activator).
     async fn sleep_containers(&self, environment_id: i32) -> Result<bool, OnDemandError> {
         // Before the row changes: a container stopped where it may not be
         // started again would stay down.
-        self.container_lifecycle.ensure_local_workloads().await?;
+        self.ensure_containers_may_change(environment_id).await?;
 
         // Atomic CAS via UPDATE WHERE — only one proxy wins
         let result = self
@@ -841,7 +867,7 @@ impl OnDemandManager {
         wake_timeout_seconds: i32,
     ) -> Result<(), OnDemandError> {
         // Before the row changes, so a refused wake leaves it sleeping.
-        self.container_lifecycle.ensure_local_workloads().await?;
+        self.ensure_containers_may_change(environment_id).await?;
 
         // Atomic CAS — only one proxy instance wins
         let result = self
@@ -1503,11 +1529,18 @@ mod tests {
     // ── Tests ──
 
     /// A host that may not run workloads neither wakes nor sleeps an
-    /// environment, and refuses before touching its row: the mock database
-    /// has nothing queued, so any statement would fail with another error.
+    /// environment with containers, and refuses before touching its row: no
+    /// UPDATE is queued, so one would fail with another error.
     #[tokio::test]
     async fn a_host_that_refuses_workloads_neither_wakes_nor_sleeps() {
-        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![make_env_model(1, 10, Some(100), true)]])
+                .append_query_results(vec![vec![make_container(1, 100, "app", None)]])
+                .append_query_results(vec![vec![make_env_model(1, 10, Some(100), false)]])
+                .append_query_results(vec![vec![make_container(1, 100, "app", None)]])
+                .into_connection(),
+        );
         let lifecycle = Arc::new(MockLifecycle::new());
         lifecycle.state.lock().unwrap().refuse_local = true;
         let manager = OnDemandManager::new_test(db.clone(), lifecycle.clone());
@@ -1526,7 +1559,57 @@ mod tests {
         let log = Arc::try_unwrap(db)
             .expect("manager dropped, leaving one DB reference")
             .into_transaction_log();
-        assert!(log.is_empty(), "{log:?}");
+        assert!(!format!("{log:?}").contains("UPDATE"), "{log:?}");
+    }
+
+    /// A static site has no container to start or stop, so a host that runs
+    /// no workloads still wakes it and puts it to sleep.
+    #[tokio::test]
+    async fn a_host_that_refuses_workloads_still_wakes_and_sleeps_a_static_site() {
+        let none = Vec::<deployment_containers::Model>::new;
+        let flagged = MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        };
+        // The row and its containers are read twice per operation: to see
+        // whether the refusal applies, then by the operation itself.
+        let site = |sleeping| vec![make_env_model(1, 10, Some(100), sleeping)];
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![site(true)])
+                .append_query_results(vec![none()])
+                .append_query_results(vec![site(false)])
+                .append_query_results(vec![none()])
+                .append_query_results(vec![site(false)])
+                .append_query_results(vec![none()])
+                .append_query_results(vec![site(true)])
+                .append_query_results(vec![none()])
+                // Wake: the flag, then the route notification. Sleep: same.
+                .append_exec_results(vec![flagged.clone(), flagged.clone()])
+                .append_exec_results(vec![flagged.clone(), flagged])
+                .into_connection(),
+        );
+        let lifecycle = Arc::new(MockLifecycle::new());
+        lifecycle.state.lock().unwrap().refuse_local = true;
+        let manager = OnDemandManager::new_test(db.clone(), lifecycle.clone());
+
+        manager
+            .wake_environment(1, 1)
+            .await
+            .expect("only the flag changes");
+        assert!(manager
+            .sleep_environment(1)
+            .await
+            .expect("only the flag changes"));
+        assert!(lifecycle.started_containers().is_empty());
+        assert!(lifecycle.stopped_containers().is_empty());
+        drop(manager);
+        let log = Arc::try_unwrap(db)
+            .expect("manager dropped, leaving one DB reference")
+            .into_transaction_log();
+        let log = format!("{log:?}");
+        assert!(log.contains("SET sleeping = false"), "{log}");
+        assert!(log.contains("SET sleeping = true"), "{log}");
     }
 
     #[test]

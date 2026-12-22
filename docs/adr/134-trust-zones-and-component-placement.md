@@ -349,7 +349,8 @@ machine that holds the installation key.
   scheduler would accept now, by the scheduler's own rules.
 - The policy holds in every process. `temps serve` records its profile in the
   settings row at startup, and a standalone `temps proxy` starts and stops no
-  local container while that record says `control-plane` or cannot be read.
+  local container while that record says `control-plane` or cannot be read. A
+  static site has no container, so it still sleeps and wakes there.
   Before a console of this version has started there is no record, and the
   proxy behaves as it did before. The local screenshot provider, which opens application pages
   in a browser, is refused under `--profile control-plane`.

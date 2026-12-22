@@ -594,68 +594,65 @@ impl ProxyCommand {
         // wake caller's `wait_for_route_reload` then unblocks — and the bounded
         // re-resolve loop is the correctness guarantee if the signal is missed.
         //
-        // The console's profile decides whether this machine takes workloads
-        // at all (ADR-134). Under `control-plane` there is nothing here to
-        // wake, so no manager is built. Otherwise the profile is asked again
-        // before every wake and sleep (`ProfileGatedLifecycle`): the console
-        // may restart with another one while this process keeps running.
-        let stored_profile = settings
-            .as_ref()
-            .and_then(|settings| settings.serve_profile.clone());
-        if settings.is_some() && stored_profile.is_none() {
-            warn!(
-                "The console has not recorded its serve profile, so this proxy wakes and sleeps \
-                 application containers on this machine as before. Restart `temps serve` on this \
-                 version to record it"
-            );
+        // The console's profile decides whether this machine runs application
+        // containers at all (ADR-134). It is asked before every wake and
+        // sleep (`ProfileGatedLifecycle`): the console may restart with
+        // another one while this process keeps running. The manager is built
+        // under `control-plane` too, because a static site has no container
+        // and still has to wake.
+        if let Some(settings) = settings.as_ref() {
+            match settings.serve_profile.as_deref() {
+                None => warn!(
+                    "The console has not recorded its serve profile, so this proxy wakes and \
+                     sleeps application containers on this machine as before. Restart `temps \
+                     serve` on this version to record it"
+                ),
+                Some(temps_core::PROFILE_CONTROL_PLANE) => info!(
+                    "The console runs with --profile control-plane: this proxy starts and stops \
+                     no application container here"
+                ),
+                Some(_) => {}
+            }
         }
+        let docker = rt.block_on(async {
+            let docker = bollard::Docker::connect_with_defaults()
+                .map_err(|e| anyhow::anyhow!("Docker connect failed: {}", e))?;
+            docker
+                .ping()
+                .await
+                .map_err(|e| anyhow::anyhow!("Docker ping failed: {}", e))?;
+            Ok::<_, anyhow::Error>(docker)
+        });
         let on_demand_manager: Option<Arc<OnDemandManager>> =
-            if stored_profile.as_deref() == Some(temps_core::PROFILE_CONTROL_PLANE) {
-                info!(
-                "The console runs with --profile control-plane: this proxy starts and stops no \
-                 application container here. Restart it if the console returns to --profile full"
-            );
-                None
-            } else {
-                let docker = rt.block_on(async {
-                    let docker = bollard::Docker::connect_with_defaults()
-                        .map_err(|e| anyhow::anyhow!("Docker connect failed: {}", e))?;
-                    docker
-                        .ping()
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Docker ping failed: {}", e))?;
-                    Ok::<_, anyhow::Error>(docker)
-                });
-                match crate::commands::serve::proxy::optional_docker_feature(
-                    docker,
-                    "on-demand scale-to-zero wake for this proxy",
-                ) {
-                    Some(docker) => {
-                        let docker_runtime = temps_deployer::docker::DockerRuntime::new(
-                            Arc::new(docker),
-                            true,
-                            "temps".to_string(),
-                        );
-                        let adapter = crate::commands::serve::proxy::ContainerLifecycleAdapter::new(
-                            Arc::new(docker_runtime) as Arc<dyn temps_deployer::ContainerDeployer>,
-                            runtime_context.clone(),
-                        );
-                        Some(Arc::new(OnDemandManager::new(
-                            db.clone(),
-                            Arc::new(ProfileGatedLifecycle {
-                                inner: Arc::new(adapter) as Arc<dyn ContainerLifecycle>,
-                                config_service: config_service.clone(),
-                            }) as Arc<dyn ContainerLifecycle>,
-                            queue.clone(),
-                            // Standalone proxy on the control-plane host: locally
-                            // deployed containers carry node_id=NULL (treated as
-                            // local); remote-worker containers are skipped. Same
-                            // semantics as `temps serve`. See issue #126.
-                            None,
-                        )))
-                    }
-                    None => None,
+            match crate::commands::serve::proxy::optional_docker_feature(
+                docker,
+                "on-demand scale-to-zero wake for this proxy",
+            ) {
+                Some(docker) => {
+                    let docker_runtime = temps_deployer::docker::DockerRuntime::new(
+                        Arc::new(docker),
+                        true,
+                        "temps".to_string(),
+                    );
+                    let adapter = crate::commands::serve::proxy::ContainerLifecycleAdapter::new(
+                        Arc::new(docker_runtime) as Arc<dyn temps_deployer::ContainerDeployer>,
+                        runtime_context.clone(),
+                    );
+                    Some(Arc::new(OnDemandManager::new(
+                        db.clone(),
+                        Arc::new(ProfileGatedLifecycle {
+                            inner: Arc::new(adapter) as Arc<dyn ContainerLifecycle>,
+                            config_service: config_service.clone(),
+                        }) as Arc<dyn ContainerLifecycle>,
+                        queue.clone(),
+                        // Standalone proxy on the control-plane host: locally
+                        // deployed containers carry node_id=NULL (treated as
+                        // local); remote-worker containers are skipped. Same
+                        // semantics as `temps serve`. See issue #126.
+                        None,
+                    )))
                 }
+                None => None,
             };
 
         // Register the sleeping-domain callback on the route table BEFORE the
