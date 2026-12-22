@@ -25,9 +25,10 @@ const SECURITY_SEND_CONCURRENCY: usize = 8;
 
 /// Longest one destination may take to accept a security notification once
 /// its turn comes. It holds whatever limits the provider has of its own. An
-/// email provider sends one message per recipient, and each has this long;
-/// all of them together have twice as long, so that three attempts stay
-/// within the time the dispatcher gives one event.
+/// email provider sends one message per recipient, and each has this long, or
+/// less while many wait (`message_limit`); all of them together have twice as
+/// long, so that three attempts stay within the time the dispatcher gives one
+/// event.
 const SECURITY_DESTINATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Longest the last notice through Temps Cloud holds up the change that
@@ -192,12 +193,11 @@ impl NotificationService {
     ) -> Result<Sent> {
         let config = self.readable_config(provider)?;
         let email = self.email_from_config(provider.id, &config).await?;
-        let mut mailboxes = email.to_addresses.clone();
-        mailboxes.extend(
-            administrator_addresses(self.db.as_ref())
-                .await
-                .map_err(NotificationError::database("get administrators"))?,
-        );
+        // The administrators first: no other recipient takes their time.
+        let mut mailboxes = administrator_addresses(self.db.as_ref())
+            .await
+            .map_err(NotificationError::database("get administrators"))?;
+        mailboxes.extend(email.to_addresses.iter().cloned());
         // Each sender has a connection pool of its own, so that one given up
         // on takes its connection with it.
         let open = || {
@@ -329,8 +329,26 @@ async fn send_through_cloudflare(
     .await
 }
 
-/// Send one message to each of `mailboxes` with `send`, each in `within`: one
-/// the server never answers for does not keep the others from theirs.
+/// How long the next message may take with `left` until the deadline and
+/// `unfinished` messages, itself and those being sent included, sent
+/// `at_once` at a time: an equal share, so that recipients the server never
+/// answers for leave time for the ones behind them. At most `within`, and at
+/// least a third of it, which a slow server may need.
+fn message_limit(
+    left: std::time::Duration,
+    unfinished: usize,
+    at_once: usize,
+    within: std::time::Duration,
+) -> std::time::Duration {
+    let rounds = u32::try_from(unfinished.div_ceil(at_once.max(1)))
+        .unwrap_or(u32::MAX)
+        .max(1);
+    (left / rounds).clamp(within / 3, within)
+}
+
+/// Send one message to each of `mailboxes` with `send`, in their order, each
+/// in `within` or its share of the time ([`message_limit`]): one the server
+/// never answers for does not keep the others from theirs.
 /// Accepted when anyone was reached, since sending again would repeat it to
 /// them; that is why a refused message is tried once more here.
 ///
@@ -348,12 +366,12 @@ where
     S: Clone,
     F: std::future::Future<Output = Result<()>>,
 {
-    mailboxes.sort();
-    mailboxes.dedup();
+    let mut listed = HashSet::new();
+    mailboxes.retain(|mailbox| listed.insert(mailbox.clone()));
     let total = mailboxes.len();
     let deadline = tokio::time::Instant::now() + within * 2;
     let (open, send) = (&open, &send);
-    let attempt = |known: Option<S>, mailbox: String, again: bool| async move {
+    let attempt = |known: Option<S>, mailbox: String, again: bool, limit| async move {
         let accepted_before = known.is_some();
         let sender = match known.map_or_else(open, Ok) {
             Ok(sender) => sender,
@@ -362,7 +380,7 @@ where
         if again {
             tokio::time::sleep(SECOND_TRY_PAUSE).await;
         }
-        let sent = tokio::time::timeout(within, send(sender.clone(), mailbox.clone())).await;
+        let sent = tokio::time::timeout(limit, send(sender.clone(), mailbox.clone())).await;
         // Only a sender the server has accepted a message from is kept.
         let keep = accepted_before || matches!(sent, Ok(Ok(())));
         (keep.then_some(sender), mailbox, again, sent)
@@ -378,13 +396,19 @@ where
     let mut last_error = None;
     loop {
         while sending.len() < at_once {
+            let limit = message_limit(
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                sending.len() + waiting.len(),
+                at_once,
+                within,
+            );
             // Second tries come after every first one, and one at a time.
             let Some((mailbox, again)) =
                 waiting.pop_front_if(|(_, again)| !*again || sending.is_empty())
             else {
                 break;
             };
-            sending.push(attempt(idle.pop(), mailbox, again));
+            sending.push(attempt(idle.pop(), mailbox, again, limit));
         }
         let Ok(Some((sender, mailbox, again, sent))) =
             tokio::time::timeout_at(deadline, sending.next()).await
@@ -673,16 +697,29 @@ mod tests {
     /// Send through one email provider to `recipients`, and return what the
     /// provider counts as with the recipients the server accepted.
     async fn told_through_one_provider(
-        (port, delivered): (u16, Arc<Mutex<Vec<String>>>),
+        server: (u16, Arc<Mutex<Vec<String>>>),
         recipients: &[&str],
         within: std::time::Duration,
     ) -> (SecurityDeliveryAttempt, Vec<String>) {
+        told_with_administrators(server, recipients, &[], within).await
+    }
+
+    async fn told_with_administrators(
+        (port, delivered): (u16, Arc<Mutex<Vec<String>>>),
+        recipients: &[&str],
+        administrators: &[&str],
+        within: std::time::Duration,
+    ) -> (SecurityDeliveryAttempt, Vec<String>) {
+        let administrators: Vec<users::Model> = administrators
+            .iter()
+            .map(|email| crate::services::tests::user_with_email(email))
+            .collect();
         let encryption = encryption();
         let provider = email_provider_to(&encryption, 1, port, recipients);
         let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
             .append_query_results([vec![approval(1, Some(1))]])
             .append_query_results([vec![provider]])
-            .append_query_results([Vec::<users::Model>::new()]);
+            .append_query_results([administrators]);
         let service = NotificationService::new(Arc::new(db.into_connection()), encryption);
         let attempt = service
             .deliver_security_event(&notice(), &HashSet::new(), within)
@@ -781,6 +818,62 @@ mod tests {
         .await;
         assert_eq!(attempt.accepted, vec![SecurityDestinationId::Provider(1)]);
         assert_eq!(told, ["zoe@example.test"]);
+    }
+
+    /// Three times as many recipients the server never answers for as
+    /// messages sent at once, all before one it does answer for: they share
+    /// the time, so that one is still told.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn many_recipients_never_answered_for_leave_time_for_the_last_one() {
+        let mut recipients: Vec<String> =
+            (1..=9).map(|n| format!("stall{n}@example.test")).collect();
+        recipients.push("zoe@example.test".to_string());
+        let recipients: Vec<&str> = recipients.iter().map(String::as_str).collect();
+        let (attempt, told) = told_through_one_provider(
+            start_recording_smtp_server().await,
+            &recipients,
+            std::time::Duration::from_secs(4),
+        )
+        .await;
+        assert_eq!(attempt.accepted, vec![SecurityDestinationId::Provider(1)]);
+        assert_eq!(told, ["zoe@example.test"]);
+    }
+
+    /// More listed recipients the server never answers for than there is
+    /// time for: the administrators are written to before them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn administrators_are_told_before_the_listed_recipients() {
+        let stalled: Vec<String> = (1..=30).map(|n| format!("stall{n}@example.test")).collect();
+        let stalled: Vec<&str> = stalled.iter().map(String::as_str).collect();
+        let (attempt, told) = told_with_administrators(
+            start_recording_smtp_server().await,
+            &stalled,
+            &["zoe@example.test"],
+            std::time::Duration::from_secs(3),
+        )
+        .await;
+        assert_eq!(attempt.accepted, vec![SecurityDestinationId::Provider(1)]);
+        assert_eq!(told, ["zoe@example.test"]);
+    }
+
+    #[test]
+    fn a_message_has_its_share_of_the_time_left() {
+        let seconds = std::time::Duration::from_secs;
+        // (seconds left, unfinished messages, limit): three at once, 30 s each.
+        for (left, unfinished, limit) in [
+            (60, 1, 30),
+            (60, 6, 30),
+            (60, 7, 20),
+            (60, 100, 10),
+            (20, 3, 20),
+            (0, 1, 10),
+        ] {
+            assert_eq!(
+                message_limit(seconds(left), unfinished, 3, seconds(30)),
+                seconds(limit),
+                "{unfinished} messages in {left} s"
+            );
+        }
     }
 
     /// The same for Cloudflare, which also sends one message per recipient.
