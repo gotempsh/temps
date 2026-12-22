@@ -167,6 +167,8 @@ struct Fixture {
     solo: i32,
     /// Lone row with a trailing dot: canonicalized, stays live.
     trailing_dot: i32,
+    /// Other whitespace than spaces around the name.
+    leading_tab: i32,
     /// Pair: the lowercase row is active and current, the mixed-case row
     /// expired. The lowercase one stays live.
     pair_current: i32,
@@ -200,6 +202,16 @@ async fn seed(db: &DatabaseConnection) -> anyhow::Result<Fixture> {
         .await?,
         trailing_dot: insert_row(db, "dot.example.test.", "pending", "http-01", None, None, 3)
             .await?,
+        leading_tab: insert_row(
+            db,
+            "\t Tab.Example.test\n",
+            "pending",
+            "http-01",
+            None,
+            None,
+            3,
+        )
+        .await?,
         pair_current: insert_row(
             db,
             "pair.example.test",
@@ -289,6 +301,9 @@ struct References {
     /// Status page binding for `tri` on a superseded row: keeps the row it
     /// owns.
     status_binding: i32,
+    /// A Traefik route's claim on the superseded `keys` row: keeps the row it
+    /// owns, and gains no right over the live one.
+    traefik_claim: i32,
     /// An ACME order of a superseded row: stays with it.
     order: i32,
 }
@@ -345,10 +360,22 @@ async fn seed_references(conn: &DatabaseConnection, f: &Fixture) -> anyhow::Resu
         vec![f.pair_expired.into()],
     )
     .await?;
+    let traefik_claim = insert_returning(
+        db,
+        "INSERT INTO traefik_route_certificates
+             (host, cert_authorized, authorized_network, authorized_container_id,
+              authorized_container_name, renewal_method, source, certificate_id,
+              created_at, updated_at)
+         VALUES ('keys.example.test', true, 'temps', 'abc123', 'whoami', 'http-01', 'imported',
+                 $1, now(), now()) RETURNING id",
+        vec![f.keys_empty.into()],
+    )
+    .await?;
     let refs = References {
         custom_same_host,
         custom_other_host,
         status_binding,
+        traefik_claim,
         order,
     };
     txn.commit().await?;
@@ -378,6 +405,10 @@ async fn assert_canonical(
         (
             f.trailing_dot,
             live("dot.example.test", Some("dot.example.test.")),
+        ),
+        (
+            f.leading_tab,
+            live("tab.example.test", Some("\t Tab.Example.test\n")),
         ),
         (f.pair_current, live("pair.example.test", None)),
         (
@@ -534,6 +565,16 @@ async fn upgrading_keeps_one_live_row_per_name_and_loses_nothing() -> anyhow::Re
     assert_eq!(
         scalar_i32(
             &db,
+            "SELECT certificate_id FROM traefik_route_certificates WHERE id = $1",
+            refs.traefik_claim
+        )
+        .await?,
+        Some(f.keys_empty),
+        "a Traefik claim never becomes the right to overwrite someone else's row"
+    );
+    assert_eq!(
+        scalar_i32(
+            &db,
             "SELECT domain_id FROM acme_orders WHERE id = $1",
             refs.order
         )
@@ -612,6 +653,7 @@ async fn upgrading_keeps_one_live_row_per_name_and_loses_nothing() -> anyhow::Re
     for (id, spelling) in [
         (f.solo, "Solo.Example.test"),
         (f.trailing_dot, "dot.example.test."),
+        (f.leading_tab, "\t Tab.Example.test\n"),
         (f.keys_holder, "Keys.Example.test"),
         (f.tri_latest, "TRI.EXAMPLE.TEST"),
         (f.shop_imported, "Shop.Example.test"),

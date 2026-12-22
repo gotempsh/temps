@@ -15,6 +15,7 @@ import {
   removeByNameErrorMessage,
 } from './index.js'
 import type { AddressRecordPlan, DomainResponse } from '../../api/types.gen.js'
+import { createTable } from '../../ui/table.js'
 
 describe('wildcardBaseDomain', () => {
   test('strips the wildcard prefix', () => {
@@ -171,6 +172,11 @@ describe('domains list', () => {
       Domain: 'App.example.test',
       'Duplicate of': 'app.example.test (ID 7)',
     })
+  })
+
+  test('prints a long ID in full, since `domains remove --id` takes it', () => {
+    const table = createTable([domain({ id: 1234567 })], domainListColumns(), { style: 'minimal' })
+    expect(table).toContain('1234567')
   })
 
   test('a duplicate whose live domain was deleted still reads as a duplicate', () => {

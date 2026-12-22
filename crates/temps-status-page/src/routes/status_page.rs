@@ -1604,6 +1604,12 @@ pub(crate) fn map_error(error: StatusPageError) -> Problem {
                 .detail(error.to_string())
                 .build()
         }
+        error @ StatusPageError::HostnameCertificateDuplicate { .. } => {
+            temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
+                .title("Certificate Not In Use")
+                .detail(error.to_string())
+                .build()
+        }
         error @ StatusPageError::DomainNotRenewable { .. } => {
             temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
                 .title("No Certificate To Renew")

@@ -2370,6 +2370,25 @@ async fn undo_counts_only_a_worker_that_really_serves_the_address() {
     worker_says(db, seeded.a.id, &able_to_serve(), 0).await;
     assert!(serves().await);
 
+    // Applied, but the agent refuses its requests: Funnel is on for the name.
+    let funnel_on = |entry_id: i32| temps_core::tailnet::TailscaleReport {
+        entries: vec![temps_core::tailnet::ServeEntryReport {
+            entry_id,
+            address_id: seeded.address_id.clone(),
+            outcome: temps_core::tailnet::ServeOutcome::Applied,
+            etag: None,
+            detail: None,
+            funnel: true,
+        }],
+        ..able_to_serve()
+    };
+    worker_says(db, seeded.a.id, &funnel_on(on_a.id), 0).await;
+    assert!(!serves().await, "Funnel is on for this name");
+    undo_leaves_the_entry(db, &service, run, entry.id, seeded.domain.id, seeded.b.id).await;
+    worker_says(db, seeded.a.id, &funnel_on(on_a.id + 1_000), 0).await;
+    assert!(serves().await, "Funnel is on for another entry's name");
+    worker_says(db, seeded.a.id, &able_to_serve(), 0).await;
+
     // Offline at once, long before its last report is too old.
     let with_status = |status: &str| {
         let mut row: nodes::ActiveModel = seeded.a.clone().into();
@@ -2919,14 +2938,24 @@ async fn recovering_a_paused_undo_carries_it_on_as_an_undo() {
     let db = test_db.db.as_ref();
     let (project_id, environment_id) = seed_environment(db, "undo-recovery").await;
 
-    // The agent took it off: the row is gone.
+    // The agent took it off: the row is gone. The attempt before had
+    // reported a failure, which is settled now.
     let removed = seed_run_in(
         db,
         project_id,
         environment_id,
         RunState::Recovering,
         &[serve_being_removed(70)],
-        Some(Vec::new()),
+        Some(vec![
+            undo_result(false, None),
+            UndoResult::done(
+                RunResource::DnsProvider {
+                    id: 3,
+                    name: "Cloudflare".into(),
+                },
+                "Removed the provider",
+            ),
+        ]),
     )
     .await;
     service.recover(removed.clone()).await;
@@ -2938,6 +2967,9 @@ async fn recovering_a_paused_undo_carries_it_on_as_an_undo() {
     assert_eq!(after.state, RunState::Undone.as_str(), "{:?}", after.error);
     assert_eq!(after.error, None);
     assert_eq!(after.live_url, None);
+    let results = run_view(&after).undo;
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(results[0].ok, "nothing failed of an undone run");
 
     // Something older is still to undo: left to undo again, never to
     // resume.
@@ -2998,7 +3030,7 @@ async fn recovering_a_paused_undo_carries_it_on_as_an_undo() {
         environment_id,
         RunState::Recovering,
         &[serve_being_removed(entry.id)],
-        Some(Vec::new()),
+        Some(vec![undo_result(false, None)]),
     )
     .await;
     service.recover(stuck.clone()).await;
@@ -3006,6 +3038,11 @@ async fn recovering_a_paused_undo_carries_it_on_as_an_undo() {
         .find_run(project_id, environment_id, stuck.id)
         .await
         .expect("run");
+    let results = run_view(&paused).undo;
+    assert!(
+        results.iter().any(|r| !r.ok),
+        "a failure still stands while undo waits on a decision: {results:?}"
+    );
     assert_eq!(
         paused.state,
         RunState::UndoPaused.as_str(),

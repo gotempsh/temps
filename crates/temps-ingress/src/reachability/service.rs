@@ -497,6 +497,17 @@ impl ReachabilityService {
                 "could not recover a reachability run yet"
             );
         } else if undoing {
+            // What undo waited on may have been a removal reported as failed.
+            if let Some(Ok(mut results)) = row
+                .undo
+                .clone()
+                .map(serde_json::from_value::<Vec<UndoResult>>)
+            {
+                let undone = created(&journal).is_empty()
+                    && !journal.iter().any(|e| e.state == JournalState::Conflict);
+                forget_settled_failures(&mut results, &journal, undone);
+                active.undo = Set(Some(serde_json::to_value(&results).unwrap_or(Value::Null)));
+            }
             match journal.iter().find(|e| e.state == JournalState::Conflict) {
                 Some(entry) => {
                     active.state = Set(RunState::UndoPaused.as_str().to_string());

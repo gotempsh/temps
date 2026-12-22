@@ -3845,6 +3845,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_duplicate_certificate_is_reported_as_not_in_use() {
+        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+        let Some(fx) = fixture(|_| None).await else {
+            return;
+        };
+        let db = fx._db.connection_arc();
+        let page = create_page(&fx, api_selection(&fx)).await;
+        publish(&fx, page.id).await;
+        let host = "duplicate.example.org";
+        let binding = attach(&fx, page.id, host)
+            .await
+            .map_err(|p| format!("{:?}", p.body))
+            .expect("attach");
+        let verified = verify(&fx, page.id, binding.id)
+            .await
+            .map_err(|p| format!("{:?}", p.body))
+            .expect("verify");
+        assert!(verified.serving);
+
+        // The upgrade kept another row of the name and set this one aside.
+        let row_id = binding_order(&fx, binding.id).await.expect("a row");
+        let mut row = temps_entities::domains::Entity::find_by_id(row_id)
+            .one(db.as_ref())
+            .await
+            .expect("query")
+            .expect("the binding's row")
+            .into_active_model();
+        row.superseded_at = Set(Some(chrono::Utc::now()));
+        row.update(db.as_ref()).await.expect("set aside");
+
+        let listed = domain_listing(&fx, page.id, binding.id).await;
+        assert_eq!(listed.status, StatusPageDomainStatus::Failed);
+        assert!(!listed.serving, "nothing serves a duplicate");
+        assert!(listed.certificate_expires_at.is_none());
+        assert!(listed
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("remove 'duplicate.example.org' from this page")));
+
+        let orders = || fx.certs.orders.load(std::sync::atomic::Ordering::Relaxed);
+        let before = orders();
+        for refused in [
+            verify(&fx, page.id, binding.id).await,
+            renew(&fx, page.id, binding.id).await,
+        ] {
+            let error = refused.expect_err("a duplicate gets no certificate");
+            assert_eq!(error.status_code, StatusCode::CONFLICT);
+            assert!(format!("{:?}", error.body).contains("is not used"));
+        }
+        assert_eq!(orders(), before, "no order was started");
+    }
+
+    #[tokio::test]
     async fn a_failed_renewal_is_reported_and_keeps_serving() {
         let Some(fx) = fixture(|_| None).await else {
             return;

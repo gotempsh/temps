@@ -7630,6 +7630,49 @@ mod tests {
         );
     }
 
+    /// Rows older builds stored: a non-ASCII name, left as it was, and a
+    /// duplicate with other whitespace than spaces around its name. Both are
+    /// found by the name they are listed under.
+    #[tokio::test]
+    async fn deleting_by_name_finds_rows_stored_before_names_were_normalized() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::ImmediateCert).await
+        else {
+            return;
+        };
+        let insert = |name: &str| domains::ActiveModel {
+            domain: Set(name.to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        };
+        let old = insert("B\u{dc}CHER.example.test")
+            .insert(db.as_ref())
+            .await
+            .expect("a non-ASCII row");
+        let neighbour = insert("m\u{fc}ller.example.test")
+            .insert(db.as_ref())
+            .await
+            .expect("another non-ASCII row");
+        service
+            .delete_domain("B\u{dc}CHER.example.test")
+            .await
+            .expect("found by its own name");
+        assert_eq!(reread(db.as_ref(), old.id).await, None);
+        assert!(reread(db.as_ref(), neighbour.id).await.is_some());
+
+        let duplicate = superseded_row(db.as_ref(), "\tTab.example.test\n").await;
+        let error = service
+            .delete_domain("tab.example.test")
+            .await
+            .expect_err("a duplicate is deleted by id");
+        assert!(
+            matches!(&error, DomainServiceError::NameHasDuplicates { rows, .. }
+                if rows.len() == 1 && rows[0].id == duplicate.id),
+            "{error:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_create_in_another_spelling_or_beyond_ascii_is_refused() {
         let Some((service, _db, _guard)) = on_demand_service(OnDemandMockMode::ImmediateCert).await

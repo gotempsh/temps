@@ -730,9 +730,9 @@ export function DomainDetail() {
                 <AlertTitle>DNS cleanup pending</AlertTitle>
                 <AlertDescription className="space-y-3">
                   <p>
-                    Your certificate was issued. Temporary ACME TXT records
-                    still need cleanup. Retry automatic cleanup, or remove the
-                    records below in your DNS provider and clear the receipt.
+                    {isDuplicate
+                      ? 'The certificate order of this duplicate left temporary ACME TXT records. Remove the records below in your DNS provider before you delete this duplicate.'
+                      : 'Your certificate was issued. Temporary ACME TXT records still need cleanup. Retry automatic cleanup, or remove the records below in your DNS provider and clear the receipt.'}
                   </p>
                   {Array.isArray(cleanupReceipt.records) && (
                     <ul className="space-y-1 text-xs">
@@ -743,48 +743,50 @@ export function DomainDetail() {
                       ))}
                     </ul>
                   )}
-                  <div className="flex flex-wrap gap-2">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      aria-disabled={
-                        !canManageCertificates ||
-                        finalizeOrder.isPending ||
-                        cancelOrder.isPending
-                      }
-                      onClick={() => {
-                        if (
-                          canManageCertificates &&
-                          !finalizeOrder.isPending &&
-                          !cancelOrder.isPending
-                        )
-                          handleCompleteDns()
-                      }}
-                    >
-                      {finalizeOrder.isPending
-                        ? 'Cleaning up…'
-                        : 'Retry DNS cleanup'}
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      aria-disabled={
-                        !canManageCertificates ||
-                        finalizeOrder.isPending ||
-                        cancelOrder.isPending
-                      }
-                      onClick={() => {
-                        if (
-                          canManageCertificates &&
-                          !finalizeOrder.isPending &&
-                          !cancelOrder.isPending
-                        )
-                          setIsClearCleanupOpen(true)
-                      }}
-                    >
-                      Clear cleanup receipt
-                    </Button>
-                  </div>
+                  {!isDuplicate && (
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        aria-disabled={
+                          !canManageCertificates ||
+                          finalizeOrder.isPending ||
+                          cancelOrder.isPending
+                        }
+                        onClick={() => {
+                          if (
+                            canManageCertificates &&
+                            !finalizeOrder.isPending &&
+                            !cancelOrder.isPending
+                          )
+                            handleCompleteDns()
+                        }}
+                      >
+                        {finalizeOrder.isPending
+                          ? 'Cleaning up…'
+                          : 'Retry DNS cleanup'}
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        aria-disabled={
+                          !canManageCertificates ||
+                          finalizeOrder.isPending ||
+                          cancelOrder.isPending
+                        }
+                        onClick={() => {
+                          if (
+                            canManageCertificates &&
+                            !finalizeOrder.isPending &&
+                            !cancelOrder.isPending
+                          )
+                            setIsClearCleanupOpen(true)
+                        }}
+                      >
+                        Clear cleanup receipt
+                      </Button>
+                    </div>
+                  )}
                 </AlertDescription>
               </Alert>
             )}

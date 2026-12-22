@@ -970,6 +970,39 @@ impl RunRecord {
     }
 }
 
+/// What became of what a failed run had made: removed, not removed
+/// (`failed`, by label), or left in place on purpose, with why.
+fn rolled_back(results: &[UndoResult], failed: &[String]) -> String {
+    let kept: Vec<String> = results
+        .iter()
+        .filter_map(|result| {
+            let why = result.kept.as_deref()?.trim_end_matches('.');
+            Some(if result.label.contains(why) {
+                result.label.trim_end_matches('.').to_string()
+            } else {
+                format!("{}: {why}", result.label)
+            })
+        })
+        .collect();
+    let removed = if !failed.is_empty() {
+        format!(
+            "Could not remove everything this run created: {}.",
+            failed.join("; ")
+        )
+    } else if kept.is_empty() {
+        "What this run had created was removed.".to_string()
+    } else if kept.len() == results.len() {
+        "Nothing this run had created was removed.".to_string()
+    } else {
+        "The rest of what this run had created was removed.".to_string()
+    };
+    if kept.is_empty() {
+        removed
+    } else {
+        format!("{}. {removed}", kept.join("; "))
+    }
+}
+
 /// The `done` entries' resources, oldest first.
 pub fn created(journal: &[JournalEntry]) -> Vec<RunResource> {
     journal
@@ -2726,13 +2759,7 @@ impl Runner<'_> {
                         }
                         Some(Stop::Failed(why)) => format!("{error} Undoing it stopped: {why}"),
                         None if !had => error,
-                        None if failed.is_empty() => {
-                            format!("{error} What this run had created was removed.")
-                        }
-                        None => format!(
-                            "{error} Could not remove everything this run created: {}.",
-                            failed.join("; ")
-                        ),
+                        None => format!("{error} {}", rolled_back(&self.record.undo, &failed)),
                     });
                     self.save().await;
                     return self.record;
@@ -10444,6 +10471,40 @@ mod tests {
                 .all(|r| r.kept.as_deref() == Some(why)),
             "{:?}",
             outcome.results
+        );
+    }
+
+    /// A failed run says what it left in place and why, never that it was
+    /// removed.
+    #[test]
+    fn a_rolled_back_run_says_what_it_kept() {
+        let resource = |id| RunResource::CustomDomain {
+            id,
+            domain: "myapp.example.com".into(),
+        };
+        let removed = UndoResult::done(resource(1), "Removed myapp.example.com");
+        let kept = UndoResult::kept(
+            resource(2),
+            "Kept the certificate record for myapp.example.com",
+            "another project uses it.",
+        );
+        let said = "Kept the certificate record for myapp.example.com: another project uses it.";
+        assert_eq!(
+            rolled_back(std::slice::from_ref(&removed), &[]),
+            "What this run had created was removed."
+        );
+        assert_eq!(
+            rolled_back(std::slice::from_ref(&kept), &[]),
+            format!("{said} Nothing this run had created was removed.")
+        );
+        let both = [removed, kept];
+        assert_eq!(
+            rolled_back(&both, &[]),
+            format!("{said} The rest of what this run had created was removed.")
+        );
+        assert_eq!(
+            rolled_back(&both, &["Removed the record".into()]),
+            format!("{said} Could not remove everything this run created: Removed the record.")
         );
     }
 

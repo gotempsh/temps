@@ -14,49 +14,111 @@ import { DomainDetail } from './DomainDetail'
 installBrowserWindow()
 afterEach(cleanup)
 
+const domain = {
+  id: 1,
+  domain: 'app.example.test',
+  status: 'active',
+  verification_method: 'dns-01',
+  is_wildcard: false,
+  created_at: Date.now(),
+  updated_at: Date.now(),
+}
+
+/** An issued order whose ACME TXT record was not cleaned up. */
+const retainedOrder = {
+  id: 2,
+  domain_id: 1,
+  status: 'valid',
+  identifiers: [],
+  order_url: 'https://acme.example.test/order/2',
+  email: 'operator@example.test',
+  created_at: domain.created_at,
+  updated_at: domain.updated_at,
+  authorizations: {
+    challenge_type: 'dns-01',
+    temps_dns_cleanup: {
+      provider_id: 3,
+      zone: 'example.test',
+      records: [
+        {
+          name: '_acme-challenge.app.example.test',
+          value: 'old-txt-value',
+          record_id: 'record-1',
+        },
+      ],
+    },
+  },
+}
+
+function renderDetail() {
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, staleTime: Infinity },
+      mutations: { retry: false },
+    },
+  })
+  const view = render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={['/domains/1']}>
+        <PlatformAccessContext.Provider
+          value={{
+            accessInfo: undefined,
+            isLoading: false,
+            error: null,
+            refetch: () => {},
+            isLocal: false,
+            isNat: false,
+            isCloudflare: false,
+            isDirect: true,
+          }}
+        >
+          <BreadcrumbProvider>
+            <Routes>
+              <Route path="/domains/:id" element={<DomainDetail />} />
+            </Routes>
+          </BreadcrumbProvider>
+        </PlatformAccessContext.Provider>
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+  return { client, view }
+}
+
+test('a duplicate shows the records left behind without actions the server refuses', async () => {
+  const api = mockApi({
+    'GET /domains/1': () =>
+      jsonResponse({
+        ...domain,
+        superseded_at: '2026-12-01T00:00:00Z',
+        duplicate_of: 'app.example.test',
+        duplicate_of_id: 7,
+      }),
+    'GET /domains/1/order': () => jsonResponse({ order: retainedOrder }),
+  })
+  const { client, view } = renderDetail()
+  try {
+    await view.findByText('DNS cleanup pending')
+    expect(view.getByText(/old-txt-value/)).toBeTruthy()
+    expect(view.queryByRole('button', { name: 'Retry DNS cleanup' })).toBeNull()
+    expect(
+      view.queryByRole('button', { name: 'Clear cleanup receipt' })
+    ).toBeNull()
+  } finally {
+    view.unmount()
+    client.clear()
+    api.restore()
+  }
+})
+
 for (const action of ['retry', 'manual'] as const) {
   test(`retained cleanup order supports ${action} recovery without issuing a new certificate`, async () => {
-    const domain = {
-      id: 1,
-      domain: 'app.example.test',
-      status: 'active',
-      verification_method: 'dns-01',
-      is_wildcard: false,
-      created_at: Date.now(),
-      updated_at: Date.now(),
-    }
     let retained = true
     let failCleanup = true
     const api = mockApi({
       'GET /domains/1': () => jsonResponse(domain),
       'GET /domains/1/order': () =>
         jsonResponse({
-          order: retained
-            ? {
-                id: 2,
-                domain_id: 1,
-                status: 'valid',
-                identifiers: [],
-                order_url: 'https://acme.example.test/order/2',
-                email: 'operator@example.test',
-                created_at: domain.created_at,
-                updated_at: domain.updated_at,
-                authorizations: {
-                  challenge_type: 'dns-01',
-                  temps_dns_cleanup: {
-                    provider_id: 3,
-                    zone: 'example.test',
-                    records: [
-                      {
-                        name: '_acme-challenge.app.example.test',
-                        value: 'old-txt-value',
-                        record_id: 'record-1',
-                      },
-                    ],
-                  },
-                },
-              }
-            : null,
+          order: retained ? retainedOrder : null,
         }),
       'POST /domains/1/order/finalize': () => {
         if (failCleanup)
@@ -69,36 +131,7 @@ for (const action of ['retry', 'manual'] as const) {
         return jsonResponse(domain)
       },
     })
-    const client = new QueryClient({
-      defaultOptions: {
-        queries: { retry: false, staleTime: Infinity },
-        mutations: { retry: false },
-      },
-    })
-    const view = render(
-      <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={['/domains/1']}>
-          <PlatformAccessContext.Provider
-            value={{
-              accessInfo: undefined,
-              isLoading: false,
-              error: null,
-              refetch: () => {},
-              isLocal: false,
-              isNat: false,
-              isCloudflare: false,
-              isDirect: true,
-            }}
-          >
-            <BreadcrumbProvider>
-              <Routes>
-                <Route path="/domains/:id" element={<DomainDetail />} />
-              </Routes>
-            </BreadcrumbProvider>
-          </PlatformAccessContext.Provider>
-        </MemoryRouter>
-      </QueryClientProvider>
-    )
+    const { client, view } = renderDetail()
     try {
       await view.findByText('DNS cleanup pending')
       expect(view.getByText(/old-txt-value/)).toBeTruthy()

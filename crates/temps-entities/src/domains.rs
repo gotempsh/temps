@@ -112,12 +112,14 @@ where
 /// Every row stored under `name`, live or a duplicate set aside for it,
 /// whatever its spelling: a duplicate keeps the spelling it had, trailing
 /// dots and surrounding whitespace included, so it is matched the way the
-/// migration that set it aside grouped the rows.
+/// migration that set it aside grouped the rows. PostgreSQL normalizes both
+/// sides, so a row left as it was for not being ASCII is found too: its
+/// `lower()` lowercases more than [`normalize_name`] does.
 pub fn any_named(name: &str) -> sea_orm::sea_query::SimpleExpr {
     use sea_orm::sea_query::Expr;
     Expr::cust_with_values(
-        r#"lower(regexp_replace(btrim("domains"."domain"), '[.[:space:]]+$', '')) = $1"#,
-        [normalize_name(name)],
+        r#"lower(regexp_replace("domains"."domain", '^[[:space:]]+|[.[:space:]]+$', '', 'g')) = lower(regexp_replace($1, '^[[:space:]]+|[.[:space:]]+$', '', 'g'))"#,
+        [name.to_string()],
     )
 }
 

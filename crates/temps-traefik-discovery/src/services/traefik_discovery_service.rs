@@ -591,6 +591,27 @@ pub struct TraefikDiscoveryAdminService {
     provisioner: Arc<dyn DiscoveredHostTlsProvisioner>,
 }
 
+/// Whether a route's `claim` on a host owns the live `domains` row of that
+/// name, so importing or ordering a certificate may overwrite it.
+///
+/// A linked claim owns the row it links, and no other: when the host's own
+/// row was set aside as a duplicate, the live one is someone else's.
+///
+/// An unlinked claim owns the row a failed first attempt left behind:
+/// `authorize_acme_cert` writes the claim *before* calling the provisioner and
+/// links it only on success, so a retry must pass whatever `cert_authorized`
+/// says. It never owns a row first stored under another spelling
+/// (`original_domain`), which this service does not write.
+fn claim_owns(claim: Option<&certs::Model>, live: &domains::Model) -> bool {
+    match claim {
+        None => false,
+        Some(claim) => match claim.certificate_id {
+            Some(id) => id == live.id,
+            None => live.original_domain.is_none(),
+        },
+    }
+}
+
 impl TraefikDiscoveryAdminService {
     pub fn new(
         db: Arc<DatabaseConnection>,
@@ -611,15 +632,10 @@ impl TraefikDiscoveryAdminService {
     /// 1. `environment_domains` — auto-generated `<env>.<project>.temps.local` and
     ///    custom environment subdomains.
     /// 2. `project_custom_domains` — operator-added custom domains.
-    /// 3. `domains` — if a row exists for this host and no `traefik_route_certificates`
-    ///    row exists for it, a different Temps feature (e.g. the wildcard setup
-    ///    domain, or a generic custom TLS domain) owns it. Only this service ever
-    ///    writes `traefik_route_certificates`, so the mere existence of a row for
-    ///    the host — regardless of `cert_authorized` or whether `certificate_id`
-    ///    has been linked yet — is sufficient proof of ownership. `authorize_acme_cert`
-    ///    relies on this: it writes an unauthorized claim row *before* calling the
-    ///    provisioner, precisely so a failed first attempt still leaves this check
-    ///    passable on retry instead of a permanently unreachable orphan.
+    /// 3. `domains` — if a live row exists for this host and this route's claim
+    ///    (its `traefik_route_certificates` row) does not own it ([`claim_owns`]),
+    ///    a different Temps feature (e.g. the wildcard setup domain, or a generic
+    ///    custom TLS domain) does.
     ///
     /// The check is always evaluated fresh from the database — never from a
     /// stale in-memory set — so a domain added or removed between reconcile
@@ -675,10 +691,14 @@ impl TraefikDiscoveryAdminService {
             })?;
 
         if let Some(domain) = domain_row {
-            if existing_cert_row.is_none() {
+            if !claim_owns(existing_cert_row, &domain) {
                 return Err(TraefikDiscoveryAdminError::HostOwned {
                     host: host.to_string(),
-                    owner: format!("a domains row (id={}, status={})", domain.id, domain.status),
+                    owner: format!(
+                        "a domains row (id={}, status={}) this route did not create; delete that \
+                         domain first to give the name to this route",
+                        domain.id, domain.status
+                    ),
                 });
             }
         }
@@ -2068,6 +2088,87 @@ mod tests {
             matches!(&err, TraefikDiscoveryAdminError::HostOwned { .. }),
             "expected HostOwned, got {err:?}"
         );
+    }
+
+    /// A claim lets a route overwrite the row it made, never a live row of
+    /// the same name that someone else added.
+    #[tokio::test]
+    async fn a_claim_owns_only_the_row_its_route_made() {
+        let now = Utc::now();
+        let live = |original_domain: Option<&str>| temps_entities::domains::Model {
+            id: 42,
+            domain: "app.example.com".to_string(),
+            certificate: Some("pem".to_string()),
+            private_key: Some("key".to_string()),
+            expiration_time: None,
+            last_renewed: None,
+            status: "active".to_string(),
+            dns_challenge_token: None,
+            dns_challenge_value: None,
+            http_challenge_token: None,
+            http_challenge_key_authorization: None,
+            last_error: None,
+            last_error_type: None,
+            is_wildcard: false,
+            verification_method: "manual".to_string(),
+            on_demand_backoff_until: None,
+            on_demand_failure_streak: 0,
+            on_demand_last_failure_at: None,
+            failure_cause: None,
+            superseded_at: None,
+            superseded_by_id: None,
+            original_domain: original_domain.map(str::to_string),
+            created_at: now,
+            updated_at: now,
+        };
+        let claim = |certificate_id: Option<i32>| certs::Model {
+            certificate_id,
+            ..cert_model("app.example.com")
+        };
+        let renamed = Some("App.Example.com");
+        for (claim, live, owned, why) in [
+            (None, live(None), false, "no claim"),
+            (Some(claim(Some(42))), live(None), true, "its own row"),
+            (
+                Some(claim(None)),
+                live(None),
+                true,
+                "a failed first attempt",
+            ),
+            (
+                Some(claim(Some(7))),
+                live(renamed),
+                false,
+                "its own row was set aside as a duplicate",
+            ),
+            (
+                Some(claim(None)),
+                live(renamed),
+                false,
+                "that duplicate was deleted since",
+            ),
+        ] {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![count_row(0)]])
+                .append_query_results([vec![count_row(0)]])
+                .append_query_results([vec![live]])
+                .into_connection();
+            let service = TraefikDiscoveryAdminService::new(
+                Arc::new(db),
+                disabled_handle(),
+                noop_provisioner(),
+            );
+            let checked = service
+                .check_host_ownership("app.example.com", claim.as_ref())
+                .await;
+            match (owned, checked) {
+                (true, Ok(())) => {}
+                (false, Err(TraefikDiscoveryAdminError::HostOwned { owner, .. })) => {
+                    assert!(owner.contains("id=42"), "{why}: {owner}")
+                }
+                (_, other) => panic!("{why}: {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

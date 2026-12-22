@@ -389,7 +389,8 @@ pub async fn only_reference<C: ConnectionTrait>(
 /// left the cluster, so it counts once the worker's agent reported it applied,
 /// and while the reachability page would say the same of the worker
 /// ([`tailnet_worker_problem`]): not offline, and with a recent report that
-/// says it can serve.
+/// says it can serve. Nor while the agent refuses the entry's requests because
+/// Funnel is on for its name, though it reported the entry applied.
 ///
 /// An entry for a Service answers only once the tailnet's admin approved the
 /// worker, which only the tailnet knows: the caller asks.
@@ -429,6 +430,7 @@ pub async fn serving_entry<C: ConnectionTrait>(
         .and_then(|row| tailscale_report_of(&row, now))
         .is_some_and(|(report, minutes_ago)| {
             tailnet_worker_problem(&node.name, &report, minutes_ago).is_none()
+                && !status_of(&entry, true, Some(&report)).funnel
         });
     Ok(works.then_some(entry))
 }

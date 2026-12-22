@@ -70,8 +70,7 @@
 //!   unlinked (`domain_id` NULL), counted in a log line, and never read for
 //!   serving. Copies keep their names.
 //! - References by row id that say which certificate serves a hostname
-//!   (`project_custom_domains.certificate_id`,
-//!   `traefik_route_certificates.certificate_id`, `custom_routes.domain_id`):
+//!   (`project_custom_domains.certificate_id`, `custom_routes.domain_id`):
 //!   moved from a superseded row to the live one only when the referencing
 //!   hostname, canonicalized, is that row's name, so it now names the row
 //!   that serves it. Any other reference (a wildcard row, another name)
@@ -81,6 +80,11 @@
 //!   would hand it a row someone else created, to delete on detach, so it
 //!   stays on its own row. A binding whose row was superseded is logged by
 //!   id; its owner deletes the duplicate or the binding.
+//! - A Traefik route's claim (`traefik_route_certificates.certificate_id`)
+//!   names the row that route may overwrite with an imported or newly
+//!   ordered certificate. Moving it to the live row would let the route
+//!   replace a certificate someone else added, so it stays on its own row,
+//!   and the route is refused the name while another row holds it.
 //! - `release_status_page_certificate` deleted certificate copies by
 //!   lowercase name, which now also matches the live row's copies. It now
 //!   deletes the binding's row only, and the row's copies go with it
@@ -106,7 +110,9 @@ use sea_orm_migration::prelude::*;
 
 /// The canonical form of `domain` in SQL, as
 /// `temps_entities::domains::normalize_name` computes it for an ASCII name.
-const CANONICAL: &str = "lower(regexp_replace(btrim(domain), '[.[:space:]]+$', ''))";
+/// (`btrim` alone strips only spaces, not a leading tab or newline.)
+const CANONICAL: &str =
+    "lower(regexp_replace(domain, '^[[:space:]]+|[.[:space:]]+$', '', 'g'))";
 
 /// Whether the row's name is ASCII (one byte per character in UTF-8).
 const ASCII: &str = "octet_length(domain) = length(domain)";
@@ -254,7 +260,6 @@ impl MigrationTrait for Migration {
         // row only when the hostname is that row's name.
         for (table, column, host) in [
             ("project_custom_domains", "certificate_id", "domain"),
-            ("traefik_route_certificates", "certificate_id", "host"),
             ("custom_routes", "domain_id", "domain"),
         ] {
             db.execute_unprepared(&format!(
@@ -262,7 +267,8 @@ impl MigrationTrait for Migration {
                    FROM domains AS old, domains AS live
                   WHERE r.{column} = old.id AND old.superseded_at IS NOT NULL
                     AND live.id = old.superseded_by_id AND live.superseded_at IS NULL
-                    AND lower(regexp_replace(btrim(r.{host}), '[.[:space:]]+$', '')) = live.domain"
+                    AND lower(regexp_replace(r.{host}, '^[[:space:]]+|[.[:space:]]+$', '', 'g'))
+                        = live.domain"
             ))
             .await?;
         }

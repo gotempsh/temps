@@ -118,7 +118,8 @@ export function duplicateOfLabel(domain: DomainResponse): string {
 /** The columns of `domains list`; the ID is what `domains remove --id` takes. */
 export function domainListColumns(): TableColumn<DomainResponse>[] {
   return [
-    { header: 'ID', key: 'id', width: 6 },
+    // No fixed width: a cut ID could not be passed to `domains remove --id`.
+    { header: 'ID', key: 'id' },
     { header: 'Domain', key: 'domain', color: (v) => colors.bold(v) },
     { header: 'Status', accessor: (d) => d.status, color: (v) => statusBadge(v) },
     { header: 'Duplicate of', accessor: duplicateOfLabel, color: (v) => (v === '-' ? colors.muted(v) : v) },
