@@ -255,6 +255,106 @@ pub fn check_scope_change(
     }
 }
 
+/// [`GitProviderManager::authorize`] again, inside the transaction `txn` that
+/// is about to store connection `connection_id` on a project or group.
+///
+/// The check a request makes first is over before its write: meanwhile the
+/// owner may have taken the connection back to personal, or its App may have
+/// been replaced by someone's token. The connection row stays locked until
+/// `txn` ends, so neither can happen between this check and the commit. Lock
+/// the row being written first; changing a connection's scope or token locks
+/// nothing but the connection.
+pub async fn recheck_connection_access(
+    txn: &sea_orm::DatabaseTransaction,
+    caller: &ConnectionCaller,
+    connection_id: i32,
+    access: ConnectionAccess,
+) -> Result<AuthorizedConnection, ConnectionAccessError> {
+    authorize_on(txn, caller, connection_id, access, true).await
+}
+
+async fn authorize_on<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    caller: &ConnectionCaller,
+    connection_id: i32,
+    access: ConnectionAccess,
+    lock: bool,
+) -> Result<AuthorizedConnection, ConnectionAccessError> {
+    let database = |source| ConnectionAccessError::Database {
+        connection_id,
+        source,
+    };
+    // Checked first: a caller without the permission learns nothing about
+    // the connection.
+    if !caller.may(access) {
+        return Err(ConnectionAccessError::MissingPermission {
+            connection_id,
+            permission: access.permission().to_string(),
+        });
+    }
+    let mut query = git_provider_connections::Entity::find_by_id(connection_id);
+    if lock {
+        query = query.lock_shared();
+    }
+    let connection = query
+        .one(db)
+        .await
+        .map_err(database)?
+        .ok_or(ConnectionAccessError::NotFound { connection_id })?;
+    match decide_connection_access(&connection, caller, access) {
+        Ok(grant) => Ok(AuthorizedConnection { connection, grant }),
+        Err(ConnectionRefusal::MissingPermission(permission)) => {
+            Err(ConnectionAccessError::MissingPermission {
+                connection_id,
+                permission: permission.to_string(),
+            })
+        }
+        Err(ConnectionRefusal::Inactive) => Err(ConnectionAccessError::Inactive {
+            connection_id,
+            account_name: connection.account_name,
+        }),
+        Err(ConnectionRefusal::NotShared) => {
+            let owner = match connection.owner_id() {
+                Some(user_id) => user_names_on(db, &[user_id])
+                    .await
+                    .map_err(database)?
+                    .remove(&user_id)
+                    .or_else(|| Some(format!("user {user_id}"))),
+                None => None,
+            };
+            Err(ConnectionAccessError::NotShared {
+                connection_id,
+                account_name: connection.account_name,
+                owner,
+            })
+        }
+    }
+}
+
+async fn user_names_on<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    user_ids: &[i32],
+) -> Result<HashMap<i32, String>, sea_orm::DbErr> {
+    if user_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = users::Entity::find()
+        .filter(users::Column::Id.is_in(user_ids.iter().copied()))
+        .all(db)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|user| {
+            let name = if user.name.trim().is_empty() {
+                user.email
+            } else {
+                user.name
+            };
+            (user.id, name)
+        })
+        .collect())
+}
+
 impl GitProviderManager {
     /// Let `caller` use connection `connection_id` for `access`, or say why
     /// not. Every path that acts through a connection on a caller's behalf
@@ -265,54 +365,7 @@ impl GitProviderManager {
         connection_id: i32,
         access: ConnectionAccess,
     ) -> Result<AuthorizedConnection, ConnectionAccessError> {
-        // Checked first: a caller without the permission learns nothing about
-        // the connection.
-        if !caller.may(access) {
-            return Err(ConnectionAccessError::MissingPermission {
-                connection_id,
-                permission: access.permission().to_string(),
-            });
-        }
-        let connection = git_provider_connections::Entity::find_by_id(connection_id)
-            .one(self.db.as_ref())
-            .await
-            .map_err(|source| ConnectionAccessError::Database {
-                connection_id,
-                source,
-            })?
-            .ok_or(ConnectionAccessError::NotFound { connection_id })?;
-        match decide_connection_access(&connection, caller, access) {
-            Ok(grant) => Ok(AuthorizedConnection { connection, grant }),
-            Err(ConnectionRefusal::MissingPermission(permission)) => {
-                Err(ConnectionAccessError::MissingPermission {
-                    connection_id,
-                    permission: permission.to_string(),
-                })
-            }
-            Err(ConnectionRefusal::Inactive) => Err(ConnectionAccessError::Inactive {
-                connection_id,
-                account_name: connection.account_name,
-            }),
-            Err(ConnectionRefusal::NotShared) => {
-                let owner = match connection.owner_id() {
-                    Some(user_id) => self
-                        .user_names(&[user_id])
-                        .await
-                        .map_err(|source| ConnectionAccessError::Database {
-                            connection_id,
-                            source,
-                        })?
-                        .remove(&user_id)
-                        .or_else(|| Some(format!("user {user_id}"))),
-                    None => None,
-                };
-                Err(ConnectionAccessError::NotShared {
-                    connection_id,
-                    account_name: connection.account_name,
-                    owner,
-                })
-            }
-        }
+        authorize_on(self.db.as_ref(), caller, connection_id, access, false).await
     }
 
     /// Display names of `user_ids`, in one query. A user that no longer
@@ -321,24 +374,7 @@ impl GitProviderManager {
         &self,
         user_ids: &[i32],
     ) -> Result<HashMap<i32, String>, sea_orm::DbErr> {
-        if user_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let rows = users::Entity::find()
-            .filter(users::Column::Id.is_in(user_ids.iter().copied()))
-            .all(self.db.as_ref())
-            .await?;
-        Ok(rows
-            .into_iter()
-            .map(|user| {
-                let name = if user.name.trim().is_empty() {
-                    user.email
-                } else {
-                    user.name
-                };
-                (user.id, name)
-            })
-            .collect())
+        user_names_on(self.db.as_ref(), user_ids).await
     }
 
     /// Set who may use connection `connection_id`, under

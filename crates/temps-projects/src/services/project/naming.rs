@@ -141,22 +141,35 @@ impl ProjectService {
                 ProjectError::NotFound("Project disappeared during update".to_string())
             })?;
             // Dropping the transaction on a refusal rolls it back.
-            git_source.check(
-                &current,
-                *active
-                    .git_provider_connection_id
-                    .try_as_ref()
-                    .filter(|_| active.git_provider_connection_id.is_set())
-                    .unwrap_or(&current.git_provider_connection_id),
-                active
-                    .repo_owner
-                    .try_as_ref()
-                    .unwrap_or(&current.repo_owner),
-                active.repo_name.try_as_ref().unwrap_or(&current.repo_name),
-            )?;
+            git_source
+                .check(
+                    &txn,
+                    &current,
+                    *active
+                        .git_provider_connection_id
+                        .try_as_ref()
+                        .filter(|_| active.git_provider_connection_id.is_set())
+                        .unwrap_or(&current.git_provider_connection_id),
+                    active
+                        .repo_owner
+                        .try_as_ref()
+                        .unwrap_or(&current.repo_owner),
+                    active.repo_name.try_as_ref().unwrap_or(&current.repo_name),
+                )
+                .await?;
             previous_branch = Some(current.main_branch.clone());
             current.name.to_lowercase() != name.to_lowercase()
         } else {
+            git_source
+                .check_new(
+                    &txn,
+                    active
+                        .git_provider_connection_id
+                        .try_as_ref()
+                        .copied()
+                        .flatten(),
+                )
+                .await?;
             true
         };
         // Legacy duplicate display names must not block unrelated edits or

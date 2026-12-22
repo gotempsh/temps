@@ -599,12 +599,15 @@ impl ProjectService {
                 )
                 .await?;
 
-            git_source.check(
-                &project,
-                Some(connection_id),
-                &project.repo_owner,
-                &project.repo_name,
-            )?;
+            git_source
+                .check(
+                    &txn,
+                    &project,
+                    Some(connection_id),
+                    &project.repo_owner,
+                    &project.repo_name,
+                )
+                .await?;
 
             // Verify connection exists and is active if non-zero
             if connection_id > 0 {
@@ -805,12 +808,15 @@ impl ProjectService {
                     DeployCaller::from_instance_admin(caller.authority.may_claim_reserved_slug()),
                 )
                 .await?;
-            git_source.check(
-                &project,
-                project.git_provider_connection_id,
-                repo_owner.as_deref().unwrap_or(&project.repo_owner),
-                repo_name.as_deref().unwrap_or(&project.repo_name),
-            )?;
+            git_source
+                .check(
+                    &txn,
+                    &project,
+                    project.git_provider_connection_id,
+                    repo_owner.as_deref().unwrap_or(&project.repo_owner),
+                    repo_name.as_deref().unwrap_or(&project.repo_name),
+                )
+                .await?;
             let initial_public_ports = compose_public_ports(project.preset_config.as_ref());
 
             // `repo_owner`/`repo_name` and `git_url` are read by different

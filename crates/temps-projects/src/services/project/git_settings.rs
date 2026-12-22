@@ -120,6 +120,24 @@ impl ProjectService {
             ));
         }
 
+        // A save that is refused below must be refused before the webhooks are
+        // moved at the provider, which nothing undoes: a request that was only
+        // allowed to keep a source the project has since left would otherwise
+        // delete the webhook of the repository the project keeps.
+        {
+            let txn = self.db.begin().await?;
+            git_source
+                .check(
+                    &txn,
+                    &project,
+                    git_provider_connection_id.or(project.git_provider_connection_id),
+                    &repo_owner,
+                    &repo_name,
+                )
+                .await?;
+            txn.rollback().await?;
+        }
+
         // Snapshot fields we need to reason about the old/new repo transition.
         let old_connection_id = project.git_provider_connection_id;
         let old_repo_owner = project.repo_owner.clone();
@@ -551,12 +569,15 @@ impl ProjectService {
         self.guard_granted_project_write(&locked_project.slug, "the source repository", caller)?;
         // An omitted connection is not written, so the one the row holds now is
         // what the repository would be read with.
-        git_source.check(
-            &locked_project,
-            git_provider_connection_id.or(locked_project.git_provider_connection_id),
-            &repo_owner,
-            &repo_name,
-        )?;
+        git_source
+            .check(
+                &txn,
+                &locked_project,
+                git_provider_connection_id.or(locked_project.git_provider_connection_id),
+                &repo_owner,
+                &repo_name,
+            )
+            .await?;
         let previous_public_ports = compose_public_ports(locked_project.preset_config.as_ref());
         if locked_project.project_type == ProjectType::Service {
             return Err(ProjectError::InvalidInput(

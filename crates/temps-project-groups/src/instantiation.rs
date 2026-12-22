@@ -2251,6 +2251,9 @@ impl InstantiationEngine {
                             temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
                                 auth.is_instance_admin(),
                             ),
+                            // This run created the repository through its
+                            // connection, or it needs none.
+                            None,
                         )
                         .await?;
                     plan.follow_repository = true;

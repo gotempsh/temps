@@ -1003,7 +1003,11 @@ async fn an_imported_project_is_deployed_only_when_it_is_started() {
         let queue = Arc::new(MockJobQueue::new());
         let service = create_test_services(db.clone(), queue.clone()).await;
         let project = service
-            .create_imported_project(imported_project_request(&format!("Import {start}")), start)
+            .create_imported_project(
+                imported_project_request(&format!("Import {start}")),
+                start,
+                1,
+            )
             .await
             .unwrap();
 
@@ -1037,7 +1041,7 @@ async fn deferred_git_deployment_preserves_admin_authority_without_granting_it_b
     let queue = Arc::new(MockJobQueue::new());
     let mut service = create_test_services(test_db.db.clone(), queue.clone()).await;
     let project = service
-        .create_imported_project(imported_project_request("Deferred service"), false)
+        .create_imported_project(imported_project_request("Deferred service"), false, 1)
         .await
         .unwrap();
     service.docker_socket_grant = DockerSocketGrant::parse(Some(&project.slug));
@@ -9415,6 +9419,7 @@ async fn one_call_creates_the_project_its_managed_service_link_and_variables() {
                 &[("REDIS_URL", "CACHE_URL")],
             )]),
             &SlugClaimCaller::project_writer(),
+            GitSourceGrant::trusted(),
         )
         .await;
 
@@ -9527,6 +9532,7 @@ async fn a_service_that_fails_to_start_leaves_nothing_the_call_created() {
                 ),
             ]),
             &SlugClaimCaller::project_writer(),
+            GitSourceGrant::trusted(),
         )
         .await
         .map(|(project, _)| project.id)
@@ -9620,6 +9626,7 @@ async fn invalid_managed_services_are_refused_before_anything_is_created() {
                     request,
                     managed_services(services),
                     &SlugClaimCaller::project_writer(),
+                    GitSourceGrant::trusted(),
                 )
                 .await
                 .map(|(project, _)| project.id)

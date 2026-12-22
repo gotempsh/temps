@@ -879,6 +879,38 @@ pub(crate) async fn connection_responses(
         .collect())
 }
 
+/// Run `work` on connection `connection_id` in a task of its own and wait for
+/// it: a client that disconnects must not stop it between changing who may use
+/// the connection and recording that in the audit log.
+async fn run_to_completion<T: Send + 'static>(
+    operation: &'static str,
+    connection_id: i32,
+    work: impl std::future::Future<Output = Result<T, Problem>> + Send + 'static,
+) -> Result<T, Problem> {
+    tokio::spawn(async move {
+        let result = work.await;
+        // Logged here: once the client is gone nobody else sees it.
+        if let Err(problem) = &result {
+            tracing::warn!(
+                connection_id,
+                operation,
+                status = problem.status_code.as_u16(),
+                "A git connection change failed"
+            );
+        }
+        result
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(connection_id, operation, error = %error, "A git connection change stopped unexpectedly");
+        problem_new(StatusCode::INTERNAL_SERVER_ERROR)
+            .with_title("Operation Did Not Complete")
+            .with_detail(format!(
+                "The request to {operation} git connection {connection_id} stopped unexpectedly: {error}"
+            ))
+    })?
+}
+
 /// Record that `auth` changed who may use a connection. Nothing is recorded
 /// when the scope stayed the same.
 async fn audit_scope_change(
@@ -1393,21 +1425,25 @@ pub async fn update_connection(
                 user_id: auth.user_id(),
                 is_admin: auth.is_instance_admin(),
             };
-            let (updated, previous_scope) = state
-                .git_provider_manager
-                .set_connection_scope(changer, connection_id, scope)
-                .await?;
-            audit_scope_change(
-                &state,
-                &auth,
-                &metadata,
-                connection_id,
-                &updated.account_name,
-                previous_scope,
-                updated.scope,
-            )
-            .await;
-            updated
+            let (state, auth) = (state.clone(), auth.clone());
+            run_to_completion("change who may use", connection_id, async move {
+                let (updated, previous_scope) = state
+                    .git_provider_manager
+                    .set_connection_scope(changer, connection_id, scope)
+                    .await?;
+                audit_scope_change(
+                    &state,
+                    &auth,
+                    &metadata,
+                    connection_id,
+                    &updated.account_name,
+                    previous_scope,
+                    updated.scope,
+                )
+                .await;
+                Ok(updated)
+            })
+            .await?
         }
         None => {
             state
@@ -1514,10 +1550,10 @@ pub struct CreatedRepositoryResponse {
 /// Create an empty repository through a git connection
 ///
 /// Uses a connection you connected, or one shared with the team, and needs
-/// `git_repositories:write`. The repository is created with exactly the access
-/// that connection's credential has. Someone else's personal connection
-/// answers 403 with `code: connection_not_shared`. Pushing code into the new
-/// repository is a separate step.
+/// both `git_repositories:create` and `git_repositories:write`. The repository
+/// is created with exactly the access that connection's credential has. Someone
+/// else's personal connection answers 403 with `code: connection_not_shared`.
+/// Pushing code into the new repository is a separate step.
 #[utoipa::path(
     post,
     path = "/git-connections/{connection_id}/repositories",
@@ -1527,11 +1563,11 @@ pub struct CreatedRepositoryResponse {
     request_body = CreateRepositoryRequest,
     responses(
         (status = 201, description = "Repository created", body = CreatedRepositoryResponse),
-        (status = 400, description = "Invalid name, owner or description, or the connection is inactive"),
+        (status = 400, description = "Invalid name, owner or description, or the connection is expired or its provider inactive"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions, or the connection is someone else's and not shared"),
         (status = 404, description = "Connection not found"),
-        (status = 409, description = "A repository with that name already exists"),
+        (status = 409, description = "A repository with that name already exists, or the connection is deactivated"),
         (status = 502, description = "The git provider rejected or failed the request")
     ),
     tag = "Git Provider Connections",
@@ -1665,11 +1701,11 @@ pub struct CommitFilesResponse {
     request_body = CommitFilesRequest,
     responses(
         (status = 201, description = "Files committed", body = CommitFilesResponse),
-        (status = 400, description = "Invalid path (including one through a symlink tracked in the repository), branch, message or file content, or the connection is inactive"),
+        (status = 400, description = "Invalid path (including one through a symlink tracked in the repository), branch, message or file content, or the connection is expired or its provider inactive"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions, or the connection is someone else's and not shared"),
         (status = 404, description = "Connection not found"),
-        (status = 409, description = "Nothing to commit (the files already match the branch), or the remote rejected the push (protected branch, hook, non-fast-forward)"),
+        (status = 409, description = "Nothing to commit (the files already match the branch), or the remote rejected the push (protected branch, hook, non-fast-forward), or the connection is deactivated"),
         (status = 502, description = "The git provider failed the request"),
         (status = 504, description = "The commit timed out; `push_may_have_completed` says whether the branch must be checked before retrying")
     ),
@@ -1798,10 +1834,11 @@ pub struct PullRequestResponse {
     request_body = OpenPullRequestRequest,
     responses(
         (status = 201, description = "Pull request opened", body = PullRequestResponse),
-        (status = 400, description = "Invalid title, branch or body, or the connection is inactive"),
+        (status = 400, description = "Invalid title, branch or body, or the connection is expired or its provider inactive"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions, or the connection is someone else's and not shared"),
         (status = 404, description = "Connection not found"),
+        (status = 409, description = "The connection is deactivated"),
         (status = 502, description = "The git provider rejected or failed the request")
     ),
     tag = "Git Provider Connections",
@@ -4760,25 +4797,29 @@ pub async fn update_connection_token(
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, Permission::GitConnectionsWrite);
 
-    let replacement = state
-        .git_provider_manager
-        .update_connection_token(
-            auth.user_id(),
+    run_to_completion("replace the token of", connection_id, async move {
+        let replacement = state
+            .git_provider_manager
+            .update_connection_token(
+                auth.user_id(),
+                connection_id,
+                request.access_token.into_exposed(),
+                request.refresh_token.map(SecretString::into_exposed),
+            )
+            .await?;
+        audit_scope_change(
+            &state,
+            &auth,
+            &metadata,
             connection_id,
-            request.access_token.into_exposed(),
-            request.refresh_token.map(SecretString::into_exposed),
+            &replacement.account_name,
+            replacement.previous_scope,
+            replacement.scope,
         )
-        .await?;
-    audit_scope_change(
-        &state,
-        &auth,
-        &metadata,
-        connection_id,
-        &replacement.account_name,
-        replacement.previous_scope,
-        replacement.scope,
-    )
-    .await;
+        .await;
+        Ok(())
+    })
+    .await?;
     Ok(Json(UpdateTokenResponse {
         connection_id,
         message: "Token updated successfully".to_string(),

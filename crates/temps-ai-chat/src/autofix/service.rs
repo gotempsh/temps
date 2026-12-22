@@ -3092,8 +3092,26 @@ impl AutofixService {
                 &branch,
                 Some(target.main_branch),
             )
-            .await
-            .map_err(|error| AutofixError::step(id, "open the pull request", error))?;
+            .await;
+        let pull_request = match pull_request {
+            Ok(pull_request) => pull_request,
+            // The connection can stop being usable between the push and this
+            // step. The branch is already there, so the incident keeps it.
+            Err(error) => match pull_request_refusal(&error, target.main_branch) {
+                Some(reason) => {
+                    let (pushed_branch, pushed_sha) = (branch.clone(), sha.clone());
+                    self.update_working(incident, |active| {
+                        active.branch = Set(Some(pushed_branch));
+                        active.head_revision = Set(Some(pushed_sha));
+                    })
+                    .await?;
+                    return self
+                        .fall_back_to_patch(incident, &collected.patch, &reason)
+                        .await;
+                }
+                None => return Err(AutofixError::step(id, "open the pull request", error)),
+            },
+        };
         let url = pull_request.url.clone();
         let number = Some(pull_request.number);
         let branch_stored = branch.clone();

@@ -54,9 +54,10 @@ mod validation;
 pub use tokens::TokenReplacement;
 
 pub use access::{
-    check_scope_change, decide_connection_access, summarize_connection_access,
-    AuthorizedConnection, ConnectionAccess, ConnectionAccessError, ConnectionAccessSummary,
-    ConnectionCaller, ConnectionGrant, ConnectionRefusal, ScopeChangeError, ScopeChanger,
+    check_scope_change, decide_connection_access, recheck_connection_access,
+    summarize_connection_access, AuthorizedConnection, ConnectionAccess, ConnectionAccessError,
+    ConnectionAccessSummary, ConnectionCaller, ConnectionGrant, ConnectionRefusal,
+    ScopeChangeError, ScopeChanger,
 };
 pub use branch_lookup::{BranchLookupError, BranchLookupOutcome, BranchLookupStep};
 pub use credentials::{CredentialsUpdated, ProviderCredentialsUpdate};

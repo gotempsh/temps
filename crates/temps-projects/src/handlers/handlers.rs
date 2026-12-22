@@ -1199,8 +1199,8 @@ pub async fn create_project(
 
     // A project deploys through its connection's credential: attaching one
     // needs read access through it (the caller's own, or one shared with the
-    // team), checked before anything is created.
-    state
+    // team), checked before anything is created and again as it is written.
+    let git_source = state
         .project_service
         .authorize_git_source_change(
             &temps_git::ConnectionCaller::from_auth(&auth),
@@ -1301,6 +1301,7 @@ pub async fn create_project(
                         &auth,
                         authorizer.as_ref(),
                     ),
+                    git_source,
                 )
                 .await;
             if let Ok((new_project, created_services)) = &created {

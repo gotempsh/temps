@@ -12,7 +12,7 @@
 //! the project, for the one repository it was set up with.
 
 use super::*;
-use temps_git::{ConnectionAccess, ConnectionCaller};
+use temps_git::{recheck_connection_access, ConnectionAccess, ConnectionCaller};
 
 /// The git source a request asks a project to use. A `None` field keeps what
 /// the project has.
@@ -25,15 +25,17 @@ pub struct RequestedGitSource<'a> {
 }
 
 /// What [`ProjectService::authorize_git_source_change`] allowed, checked again
-/// by the write against the project row it has locked: another request may have
-/// changed the project's connection or repository since.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// by the write against the rows it has locked: since then another request may
+/// have changed the project's connection or repository, and the connection's
+/// owner may have taken it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitSourceGrant(Grant);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Grant {
-    /// The caller may read through this connection, so with any repository.
-    Connection(i32),
+    /// The caller may attach a connection they can read through, with any
+    /// repository.
+    Reader(ConnectionCaller),
     /// The caller may only leave the connection and repository as they are, or
     /// leave the project without a connection.
     KeepSource,
@@ -48,10 +50,41 @@ impl GitSourceGrant {
         Self(Grant::Trusted)
     }
 
-    /// Refuse writing `connection_id` and the repository to `locked`, the
-    /// project row as locked by the write, unless this grant covers it.
-    pub(super) fn check(
+    /// Attach only what `caller` may still read through when it is written.
+    pub fn reader(caller: ConnectionCaller) -> Self {
+        Self(Grant::Reader(caller))
+    }
+
+    /// Refuse creating a project on `connection_id` unless this grant covers
+    /// it. The connection stays locked until `txn`, which inserts the
+    /// project, ends.
+    pub(super) async fn check_new(
         &self,
+        txn: &DatabaseTransaction,
+        connection_id: Option<i32>,
+    ) -> Result<(), ProjectError> {
+        let Some(connection_id) = connection_id.filter(|id| *id > 0) else {
+            return Ok(());
+        };
+        match &self.0 {
+            Grant::Trusted => Ok(()),
+            Grant::Reader(caller) => {
+                recheck_connection_access(txn, caller, connection_id, ConnectionAccess::Read)
+                    .await?;
+                Ok(())
+            }
+            Grant::KeepSource => Err(ProjectError::InvalidInput(format!(
+                "The new project's git connection {connection_id} was not checked"
+            ))),
+        }
+    }
+
+    /// Refuse writing `connection_id` and the repository to `locked`, the
+    /// project row as locked by `txn`, unless this grant covers it. A
+    /// connection being attached stays locked until `txn` ends.
+    pub(super) async fn check(
+        &self,
+        txn: &DatabaseTransaction,
         locked: &projects::Model,
         connection_id: Option<i32>,
         repo_owner: &str,
@@ -63,18 +96,20 @@ impl GitSourceGrant {
         let keeps_source = locked.git_provider_connection_id == Some(connection_id)
             && locked.repo_owner == repo_owner
             && locked.repo_name == repo_name;
-        let allowed = match self.0 {
-            Grant::Trusted => true,
-            Grant::Connection(authorized) => authorized == connection_id || keeps_source,
-            Grant::KeepSource => keeps_source,
-        };
-        if allowed {
-            Ok(())
-        } else {
-            Err(ProjectError::GitSourceChangedMeanwhile {
+        if keeps_source {
+            return Ok(());
+        }
+        match &self.0 {
+            Grant::Trusted => Ok(()),
+            Grant::Reader(caller) => {
+                recheck_connection_access(txn, caller, connection_id, ConnectionAccess::Read)
+                    .await?;
+                Ok(())
+            }
+            Grant::KeepSource => Err(ProjectError::GitSourceChangedMeanwhile {
                 project_id: locked.id,
                 connection_id,
-            })
+            }),
         }
     }
 }
@@ -123,7 +158,7 @@ impl ProjectService {
         self.git_provider_manager
             .authorize(caller, connection_id, ConnectionAccess::Read)
             .await?;
-        Ok(GitSourceGrant(Grant::Connection(connection_id)))
+        Ok(GitSourceGrant::reader(caller.clone()))
     }
 }
 
@@ -470,6 +505,172 @@ mod tests {
             .expect("project exists");
         assert_eq!(row.git_provider_connection_id, None);
         assert_eq!(row.repo_name, "private-repository");
+    }
+
+    async fn set_scope(
+        db: &impl sea_orm::ConnectionTrait,
+        connection_id: i32,
+        scope: GitConnectionScope,
+    ) {
+        temps_entities::git_provider_connections::ActiveModel {
+            id: Set(connection_id),
+            scope: Set(scope),
+            ..Default::default()
+        }
+        .update(db)
+        .await
+        .expect("scope changes");
+    }
+
+    fn not_shared<T>(result: Result<T, ProjectError>) -> bool {
+        matches!(
+            result,
+            Err(ProjectError::GitConnectionAccess(
+                ConnectionAccessError::NotShared { .. }
+            ))
+        )
+    }
+
+    /// The owner takes a shared connection back after a teammate's request
+    /// was allowed and before it is written. The write waits for the owner's
+    /// change and then sees it.
+    #[tokio::test]
+    async fn a_connection_taken_back_before_the_write_is_not_attached() {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(test_db) => test_db,
+            Err(error) => {
+                eprintln!("skipping: no test database available: {error}");
+                return;
+            }
+        };
+        let db = test_db.db.clone();
+        let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+        let owner = insert_user(db.as_ref(), OWNER).await;
+        let teammate = insert_user(db.as_ref(), TEAMMATE).await;
+        let own = insert_connection(db.as_ref(), teammate, GitConnectionScope::Personal).await;
+        let shared = insert_connection(db.as_ref(), owner, GitConnectionScope::Team).await;
+        let project = insert_project(db.as_ref(), "on-their-own-token", own).await;
+        let grant = service
+            .authorize_git_source_change(&reader(teammate), Some(project), attach(shared))
+            .await
+            .expect("shared when the request starts");
+
+        let owners_change = db.begin().await.expect("transaction");
+        set_scope(&owners_change, shared, GitConnectionScope::Personal).await;
+        let caller = SlugClaimCaller::project_writer();
+        let (refused, ()) = tokio::join!(
+            service.update_project_settings_as(
+                project,
+                UpdateProjectSettingsParams {
+                    git_provider_connection_id: Some(shared),
+                    ..Default::default()
+                },
+                &caller,
+                grant.clone(),
+            ),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                owners_change.commit().await.expect("the owner's change");
+            }
+        );
+        assert!(not_shared(refused), "the settings save must be refused");
+
+        let new_project = projects::ActiveModel {
+            name: Set("Brand new".to_string()),
+            slug: Set("brand-new".to_string()),
+            repo_name: Set("example-repository".to_string()),
+            repo_owner: Set("example-owner".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            main_branch: Set("main".to_string()),
+            directory: Set("/".to_string()),
+            git_provider_connection_id: Set(Some(shared)),
+            ..Default::default()
+        };
+        let refused = service
+            .persist_named_project(new_project.clone(), true, grant.clone())
+            .await;
+        assert!(not_shared(refused), "the creation must be refused");
+        assert_eq!(
+            projects::Entity::find_by_id(project)
+                .one(db.as_ref())
+                .await
+                .expect("project reads")
+                .expect("project exists")
+                .git_provider_connection_id,
+            Some(own)
+        );
+
+        set_scope(db.as_ref(), shared, GitConnectionScope::Team).await;
+        service
+            .persist_named_project(new_project, true, grant)
+            .await
+            .expect("shared again, it is attached");
+    }
+
+    /// The project moved to another repository after the request to keep its
+    /// source was let through. The save is refused before it touches the
+    /// webhook of the repository the project has now.
+    #[tokio::test]
+    async fn a_stale_git_save_is_refused_before_moving_webhooks() {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(test_db) => test_db,
+            Err(error) => {
+                eprintln!("skipping: no test database available: {error}");
+                return;
+            }
+        };
+        let db = test_db.db.clone();
+        let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+        let owner = insert_user(db.as_ref(), OWNER).await;
+        let teammate = insert_user(db.as_ref(), TEAMMATE).await;
+        let personal = insert_connection(db.as_ref(), owner, GitConnectionScope::Personal).await;
+        let project = insert_project(db.as_ref(), "on-a-personal-token", personal).await;
+        let stale = service
+            .authorize_git_source_change(&reader(teammate), Some(project), attach(personal))
+            .await
+            .expect("keeping the source is not checked");
+        projects::ActiveModel {
+            id: Set(project),
+            repo_name: Set("another-repository".to_string()),
+            ..Default::default()
+        }
+        .update(db.as_ref())
+        .await
+        .expect("another request moves the project");
+
+        // The project row is locked, so a save that got as far as its write,
+        // which is after the webhooks, would wait instead of answering.
+        let holder = db.begin().await.expect("transaction");
+        projects::Entity::find_by_id(project)
+            .lock_exclusive()
+            .one(&holder)
+            .await
+            .expect("project locks");
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            service.update_git_settings_as(
+                project,
+                Some(personal),
+                "main".to_string(),
+                "example-owner".to_string(),
+                "example-repository".to_string(),
+                None,
+                "/".to_string(),
+                None,
+                None,
+                None,
+                None,
+                DeployCaller::from_instance_admin(false),
+                stale,
+            ),
+        )
+        .await
+        .expect("refused without waiting for the project row");
+        assert!(
+            matches!(refused, Err(ProjectError::GitSourceChangedMeanwhile { .. })),
+            "the stale save must be refused"
+        );
+        holder.rollback().await.expect("unlocks");
     }
 
     #[tokio::test]

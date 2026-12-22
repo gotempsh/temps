@@ -145,6 +145,20 @@ fn lease_capacity_of(db: &DatabaseConnection) -> usize {
     }
 }
 
+/// Whether `group` already reads `repo_owner`/`repo_name` through
+/// `connection_id`. The names may come straight from a request, so they are
+/// compared as they would be stored: trimmed.
+fn keeps_repository(
+    group: &project_groups::Model,
+    connection_id: i32,
+    repo_owner: &str,
+    repo_name: &str,
+) -> bool {
+    group.git_provider_connection_id == Some(connection_id)
+        && group.repo_owner.as_deref() == Some(repo_owner.trim())
+        && group.repo_name.as_deref() == Some(repo_name.trim())
+}
+
 /// Whether `project` already points at the group's repository and branch.
 pub fn follows(group: &project_groups::Model, project: &projects::Model) -> bool {
     points_at(
@@ -477,7 +491,8 @@ impl GroupRepositoryService {
     /// Refuse reading `repo_owner`/`repo_name` for `group` through connection
     /// `connection_id` unless `caller` may read through it: every follower
     /// then deploys with it. Keeping the group's current connection and
-    /// repository is not a change and is not checked.
+    /// repository is not a change and is not checked. Decided again by
+    /// [`Self::set_repository`] on the locked rows.
     pub async fn authorize_repository_change(
         &self,
         caller: &temps_git::ConnectionCaller,
@@ -486,10 +501,7 @@ impl GroupRepositoryService {
         repo_owner: &str,
         repo_name: &str,
     ) -> Result<(), ProjectGroupError> {
-        let keeps_repository = group.git_provider_connection_id == Some(connection_id)
-            && group.repo_owner.as_deref() == Some(repo_owner)
-            && group.repo_name.as_deref() == Some(repo_name);
-        if keeps_repository {
+        if keeps_repository(group, connection_id, repo_owner, repo_name) {
             return Ok(());
         }
         self.git
@@ -678,17 +690,25 @@ impl GroupRepositoryService {
     /// is not in the set nothing is changed and
     /// [`ProjectGroupError::RepositoryFollowersChanged`] is returned.
     /// Followers that left in the meantime are simply skipped.
+    ///
+    /// `reader` is who must be able to read through the connection when the
+    /// group row is written, unless the group already uses that connection
+    /// and repository: its repository may have been changed, or the
+    /// connection taken back, since [`Self::authorize_repository_change`].
+    /// `None` when the source needs no check, such as a repository the same
+    /// request just created through its connection.
     pub async fn set_repository(
         &self,
         group_id: i32,
         input: GroupRepositoryInput,
         authorized_follower_ids: &HashSet<i32>,
         caller: DeployCaller,
+        reader: Option<&temps_git::ConnectionCaller>,
     ) -> Result<(project_groups::Model, Vec<MemberSyncResult>), ProjectGroupError> {
         // A missing group fails before the provider round trip.
         self.find_group(group_id).await?;
         let repo = self.validate(input).await?;
-        self.apply_repository(group_id, &repo, authorized_follower_ids, caller)
+        self.apply_repository(group_id, &repo, authorized_follower_ids, caller, reader)
             .await
     }
 
@@ -723,6 +743,7 @@ impl GroupRepositoryService {
         repo: &GroupRepository,
         authorized_follower_ids: &HashSet<i32>,
         caller: DeployCaller,
+        reader: Option<&temps_git::ConnectionCaller>,
     ) -> Result<(project_groups::Model, Vec<MemberSyncResult>), ProjectGroupError> {
         // Never wait for a permit: waiting would pin a request (and, once it
         // holds a connection, the pool) behind other groups' provider round
@@ -745,7 +766,7 @@ impl GroupRepositoryService {
                 })?;
         let lease = self.lease_repository_writes(group_id).await?;
         let outcome = self
-            .apply_repository_leased(group_id, repo, authorized_follower_ids, caller)
+            .apply_repository_leased(group_id, repo, authorized_follower_ids, caller, reader)
             .await;
         // Nothing was written through the lease's transaction, so ending it
         // is only about releasing the advisory lock.
@@ -803,6 +824,7 @@ impl GroupRepositoryService {
         repo: &GroupRepository,
         authorized_follower_ids: &HashSet<i32>,
         caller: DeployCaller,
+        reader: Option<&temps_git::ConnectionCaller>,
     ) -> Result<(project_groups::Model, Vec<MemberSyncResult>), ProjectGroupError> {
         let txn = self
             .db
@@ -818,6 +840,22 @@ impl GroupRepositoryService {
                 authorized_follower_ids,
             )
             .await?;
+            if let (Some(reader), Some(connection_id)) = (reader, repo.git_provider_connection_id) {
+                if !keeps_repository(
+                    &locked.group,
+                    connection_id,
+                    &repo.repo_owner,
+                    &repo.repo_name,
+                ) {
+                    temps_git::recheck_connection_access(
+                        &txn,
+                        reader,
+                        connection_id,
+                        temps_git::ConnectionAccess::Read,
+                    )
+                    .await?;
+                }
+            }
             let mut active: project_groups::ActiveModel = locked.group.into();
             active.git_provider_connection_id = Set(repo.git_provider_connection_id);
             active.public_provider = Set(repo.public_provider.clone());
@@ -1896,6 +1934,7 @@ pub(crate) mod tests {
                         &main_branch_repository(),
                         &authorized,
                         DeployCaller::from_instance_admin(false),
+                        None,
                     )
                     .await
             })
@@ -1963,6 +2002,10 @@ pub(crate) mod tests {
             .authorize_repository_change(&reader(9802), &group, 9801, "acme", "shop")
             .await
             .expect("keeping the repository is not checked");
+        repos
+            .authorize_repository_change(&reader(9802), &group, 9801, " acme", "shop ")
+            .await
+            .expect("spaces that are not stored are not a change");
         let refused = repos
             .authorize_repository_change(&reader(9802), &group, 9801, "acme", "private")
             .await;
@@ -1982,6 +2025,52 @@ pub(crate) mod tests {
             .authorize_repository_change(&reader(9801), &group, 9801, "acme", "private")
             .await
             .expect("the owner may use their token for any repository");
+
+        // The teammate's request to keep acme/shop was let through; by the
+        // time it is written the group has moved to another repository, so
+        // writing it would put the owner's token back on one.
+        let mut moved: project_groups::ActiveModel = group.clone().into();
+        moved.repo_name = Set(Some("elsewhere".into()));
+        moved.update(conn.as_ref()).await.expect("another request");
+        let stale = GroupRepository {
+            git_provider_connection_id: Some(9801),
+            ..main_branch_repository()
+        };
+        let followers: HashSet<i32> = [9811, 9812].into_iter().collect();
+        let refused = repos
+            .apply_repository(
+                group.id,
+                &stale,
+                &followers,
+                DeployCaller::from_instance_admin(false),
+                Some(&reader(9802)),
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(ProjectGroupError::ConnectionAccess(
+                    temps_git::ConnectionAccessError::NotShared { .. }
+                ))
+            ),
+            "{refused:?}"
+        );
+        let stored = project_groups::Entity::find_by_id(group.id)
+            .one(conn.as_ref())
+            .await
+            .expect("group reads")
+            .expect("group exists");
+        assert_eq!(stored.repo_name.as_deref(), Some("elsewhere"));
+        repos
+            .apply_repository(
+                group.id,
+                &stale,
+                &followers,
+                DeployCaller::from_instance_admin(false),
+                Some(&reader(9801)),
+            )
+            .await
+            .expect("the owner may point the group at it");
     }
 
     #[tokio::test]
@@ -2004,6 +2093,7 @@ pub(crate) mod tests {
                 &main_branch_repository(),
                 &authorized,
                 DeployCaller::from_instance_admin(false),
+                None,
             )
             .await
             .expect("every follower was authorized");
@@ -2042,6 +2132,7 @@ pub(crate) mod tests {
                         &main_branch_repository(),
                         &authorized,
                         DeployCaller::from_instance_admin(false),
+                        None,
                     )
                     .await
             })
@@ -2311,7 +2402,13 @@ pub(crate) mod tests {
             let group_id = group.id;
             tokio::spawn(async move {
                 repos
-                    .apply_repository(group_id, &public_branch("release-a"), &authorized, caller)
+                    .apply_repository(
+                        group_id,
+                        &public_branch("release-a"),
+                        &authorized,
+                        caller,
+                        None,
+                    )
                     .await
             })
         };
@@ -2334,7 +2431,13 @@ pub(crate) mod tests {
         // B (newer) and a clear both arrive in that window: refused, nothing
         // changed, group still on A's repository.
         let b = repos
-            .apply_repository(group.id, &public_branch("release-b"), &authorized, caller)
+            .apply_repository(
+                group.id,
+                &public_branch("release-b"),
+                &authorized,
+                caller,
+                None,
+            )
             .await
             .unwrap_err();
         assert!(
@@ -2370,7 +2473,13 @@ pub(crate) mod tests {
         // The lease was released with A: B, retried, wins and the member
         // follows it.
         let (updated, results) = repos
-            .apply_repository(group.id, &public_branch("release-b"), &authorized, caller)
+            .apply_repository(
+                group.id,
+                &public_branch("release-b"),
+                &authorized,
+                caller,
+                None,
+            )
             .await
             .expect("B succeeds once A has finished");
         assert_eq!(updated.main_branch.as_deref(), Some("release-b"));
@@ -2404,6 +2513,7 @@ pub(crate) mod tests {
                 &public_branch("release-a"),
                 &HashSet::new(),
                 caller,
+                None,
             )
             .await
             .unwrap_err();
@@ -2413,7 +2523,13 @@ pub(crate) mod tests {
         );
         let authorized: HashSet<i32> = [9471].into_iter().collect();
         repos
-            .apply_repository(group.id, &public_branch("release-a"), &authorized, caller)
+            .apply_repository(
+                group.id,
+                &public_branch("release-a"),
+                &authorized,
+                caller,
+                None,
+            )
             .await
             .expect("the lease was released by the refused change");
         repos
@@ -2468,7 +2584,13 @@ pub(crate) mod tests {
             let authorized: HashSet<i32> = [follower].into_iter().collect();
             tokio::spawn(async move {
                 repos
-                    .apply_repository(group_id, &public_branch("release-a"), &authorized, caller)
+                    .apply_repository(
+                        group_id,
+                        &public_branch("release-a"),
+                        &authorized,
+                        caller,
+                        None,
+                    )
                     .await
             })
         };
@@ -2490,7 +2612,13 @@ pub(crate) mod tests {
         let authorized: HashSet<i32> = [9483].into_iter().collect();
         let refused = tokio::time::timeout(
             Duration::from_secs(5),
-            repos.apply_repository(third.id, &public_branch("release-a"), &authorized, caller),
+            repos.apply_repository(
+                third.id,
+                &public_branch("release-a"),
+                &authorized,
+                caller,
+                None,
+            ),
         )
         .await
         .expect("a change past the cap must be refused at once, not wait")
@@ -2527,6 +2655,7 @@ pub(crate) mod tests {
                 &public_branch("release-a"),
                 &HashSet::new(),
                 caller,
+                None,
             )
             .await
             .unwrap_err();
@@ -2536,7 +2665,13 @@ pub(crate) mod tests {
         );
         assert_eq!(repos.lease_permits.available_permits(), 2);
         repos
-            .apply_repository(third.id, &public_branch("release-a"), &authorized, caller)
+            .apply_repository(
+                third.id,
+                &public_branch("release-a"),
+                &authorized,
+                caller,
+                None,
+            )
             .await
             .expect("the retried change goes through");
         assert_eq!(repos.lease_permits.available_permits(), 2);

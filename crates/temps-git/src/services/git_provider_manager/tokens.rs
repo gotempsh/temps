@@ -921,18 +921,14 @@ impl GitProviderManager {
                         );
                         // Continue to save the token
                         // Keeps installation_id, so also the scope and owner
-                        self.save_updated_connection_token(
-                            new_access_token,
-                            new_refresh_token,
-                            connection_id,
-                            None,
-                        )
-                        .await?;
-                        return Ok(TokenReplacement {
-                            previous_scope: connection.scope,
-                            scope: connection.scope,
-                            account_name: connection.account_name,
-                        });
+                        return self
+                            .save_updated_connection_token(
+                                new_access_token,
+                                new_refresh_token,
+                                connection_id,
+                                None,
+                            )
+                            .await;
                     }
                     Ok(false) => {
                         return Err(GitProviderManagerError::InvalidConfiguration(
@@ -1032,26 +1028,18 @@ impl GitProviderManager {
             connection_id,
             clear_installation_id.then_some(replaced_by),
         )
-        .await?;
-        Ok(TokenReplacement {
-            previous_scope: connection.scope,
-            scope: if clear_installation_id {
-                git_provider_connections::GitConnectionScope::Personal
-            } else {
-                connection.scope
-            },
-            account_name: connection.account_name,
-        })
+        .await
     }
 
-    /// Helper method to save updated connection token
+    /// Store a validated token on connection `connection_id`, and say what
+    /// that did to who may use it.
     async fn save_updated_connection_token(
         &self,
         new_access_token: String,
         new_refresh_token: Option<String>,
         connection_id: i32,
         app_replaced_by: Option<i32>,
-    ) -> Result<(), GitProviderManagerError> {
+    ) -> Result<TokenReplacement, GitProviderManagerError> {
         // Encrypt the new tokens
         let encrypted_access = self.encrypt_string(&new_access_token).await?;
         let encrypted_refresh = if let Some(token) = new_refresh_token {
@@ -1082,6 +1070,21 @@ impl GitProviderManager {
             update.scope = Set(git_provider_connections::GitConnectionScope::Personal);
         }
 
+        // The caller's read is older than the validation request. The scope
+        // the connection had is read from the row as locked by this write, so
+        // a change made meanwhile is not misreported in the audit log.
+        let txn = self.db.begin().await?;
+        let not_found = || {
+            GitProviderManagerError::ConnectionNotFound(format!(
+                "no git connection with id {connection_id} to store its new token on"
+            ))
+        };
+        let locked = git_provider_connections::Entity::find_by_id(connection_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or_else(not_found)?;
+
         // A token entered by the user replaces the grant, so a refresh still in
         // flight must not overwrite it. The increment happens in the write: the
         // caller's read is older than the validation request made since, and a
@@ -1094,19 +1097,26 @@ impl GitProviderManager {
                 Expr::col(git_provider_connections::Column::CredentialGeneration).add(1),
             )
             .filter(git_provider_connections::Column::Id.eq(connection_id))
-            .exec(self.db.as_ref())
+            .exec(&txn)
             .await?;
         if result.rows_affected == 0 {
-            return Err(GitProviderManagerError::ConnectionNotFound(format!(
-                "no git connection with id {connection_id} to store its new token on"
-            )));
+            return Err(not_found());
         }
+        txn.commit().await?;
 
         tracing::info!(
             "Successfully updated and validated access token for connection {}",
             connection_id
         );
-        Ok(())
+        Ok(TokenReplacement {
+            previous_scope: locked.scope,
+            scope: if app_replaced_by.is_some() {
+                git_provider_connections::GitConnectionScope::Personal
+            } else {
+                locked.scope
+            },
+            account_name: locked.account_name,
+        })
     }
 
     /// Mark a connection as expired or not expired

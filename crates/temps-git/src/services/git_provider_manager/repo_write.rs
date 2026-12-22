@@ -75,6 +75,15 @@ impl GitProviderManager {
         let access_token = self
             .validate_and_refresh_connection_token(connection_id)
             .await?;
+        // The token is read by connection id, after the check above: an App
+        // replaced by someone's own token in between would hand this caller
+        // that person's token. Checked again with the token in hand, a
+        // connection the caller may no longer use is refused before the
+        // token is sent anywhere.
+        let connection = self
+            .authorize(caller, connection.id, super::ConnectionAccess::Write)
+            .await?
+            .connection;
         Ok((connection, provider_service, access_token))
     }
 
@@ -930,15 +939,47 @@ mod tests {
 
     #[tokio::test]
     async fn create_repository_for_user_uses_owned_connection_and_refreshed_token_path() {
-        create_repository_through_connection(5, GitConnectionScope::Personal).await;
+        create_repository_through_connection(5, GitConnectionScope::Personal, |_| {})
+            .await
+            .expect("a connection the caller may use creates the repository");
     }
 
     #[tokio::test]
     async fn a_teammate_writes_through_a_shared_connection() {
-        create_repository_through_connection(8, GitConnectionScope::Team).await;
+        create_repository_through_connection(8, GitConnectionScope::Team, |_| {})
+            .await
+            .expect("a connection the caller may use creates the repository");
     }
 
-    async fn create_repository_through_connection(caller_id: i32, scope: GitConnectionScope) {
+    /// The shared App is given someone's own token between the check and the
+    /// moment the token is read. The caller must not write with that token.
+    #[tokio::test]
+    async fn a_token_that_became_someone_elses_is_not_used() {
+        let refused =
+            create_repository_through_connection(8, GitConnectionScope::Team, |connection| {
+                connection.scope = GitConnectionScope::Personal;
+                connection.credential_generation += 1;
+            })
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(GitProviderManagerError::ConnectionAccess(
+                    crate::services::git_provider_manager::ConnectionAccessError::NotShared { .. }
+                ))
+            ),
+            "{refused:?}"
+        );
+    }
+
+    /// Create a repository as `caller_id` through user 5's connection, which
+    /// `meanwhile` changes after the caller was authorized. The provider must
+    /// be reached only when the creation succeeds.
+    async fn create_repository_through_connection(
+        caller_id: i32,
+        scope: GitConnectionScope,
+        meanwhile: impl FnOnce(&mut git_provider_connections::Model),
+    ) -> Result<crate::services::git_provider::Repository, GitProviderManagerError> {
         use crate::services::git_provider::{AuthMethod, GitProviderService};
         use crate::services::github_provider::GitHubProvider;
         use sea_orm::{DatabaseBackend, MockDatabase};
@@ -996,12 +1037,17 @@ mod tests {
             token: "unused-provider-token".to_string(),
         })
         .unwrap();
+        let mut after = connection.clone();
+        meanwhile(&mut after);
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([[connection.clone()]])
-                .append_query_results([[provider_model.clone()]])
                 .append_query_results([[connection]])
+                .append_query_results([[provider_model.clone()]])
+                .append_query_results([[after.clone()]])
                 .append_query_results([[provider_model]])
+                .append_query_results([[after]])
+                // The owner's name, for the refusal.
+                .append_query_results([Vec::<temps_entities::users::Model>::new()])
                 .into_connection(),
         );
         let manager = GitProviderManager::new(
@@ -1030,12 +1076,16 @@ mod tests {
                 Some("created by Temps"),
                 true,
             )
-            .await
-            .expect("a connection the caller may use creates the repository");
-
-        assert_eq!(repository.full_name, "owner/new-repo");
-        assert_eq!(repository.default_branch, "main");
-        create.assert_async().await;
+            .await;
+        match &repository {
+            Ok(repository) => {
+                assert_eq!(repository.full_name, "owner/new-repo");
+                assert_eq!(repository.default_branch, "main");
+                create.assert_async().await;
+            }
+            Err(_) => assert!(!create.matched_async().await, "the provider was reached"),
+        }
+        repository
     }
 
     #[test]

@@ -1200,6 +1200,41 @@ async fn an_app_given_a_token_belongs_to_whoever_entered_it() {
     assert_eq!(row.owner_id(), Some(replacer), "a rotation keeps the owner");
 }
 
+/// The connection is shared while a new token for it is being validated. The
+/// scope reported as the one before, which the audit log records, is the one
+/// the write found and not the one read before the validation.
+#[tokio::test]
+async fn replacing_a_token_reports_the_scope_it_found_when_writing() {
+    let Some(h) = Harness::start().await else {
+        return;
+    };
+    let owner = h.row().await.user_id.expect("the fixture has an owner");
+    assert_eq!(h.row().await.scope, GitConnectionScope::Personal);
+    let gate = h.gate_user_route();
+    let changer = ScopeChanger {
+        user_id: owner,
+        is_admin: false,
+    };
+
+    let (replaced, ()) = tokio::join!(
+        h.manager
+            .update_connection_token(owner, CONNECTION_ID, "rotated".to_string(), None),
+        async {
+            h.wait_for_user_calls(1).await;
+            h.manager
+                .set_connection_scope(changer, CONNECTION_ID, GitConnectionScope::Team)
+                .await
+                .unwrap();
+            gate.add_permits(1);
+        }
+    );
+
+    let replaced = replaced.unwrap();
+    assert_eq!(replaced.previous_scope, GitConnectionScope::Team);
+    assert_eq!(replaced.scope, GitConnectionScope::Team);
+    assert_eq!(h.row().await.scope, GitConnectionScope::Team);
+}
+
 /// The owner shares the connection while someone else's token is replacing its
 /// credential. The share waits for the row and then sees the new owner, so it
 /// cannot share a token that is no longer theirs.

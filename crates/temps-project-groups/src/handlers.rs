@@ -1830,11 +1830,12 @@ pub async fn set_group_repository(
     require_access_to_all_members(&group, &hidden)?;
     let authorized_followers = require_write_on_followers(&state, &auth, &group).await?;
 
+    let reader = temps_git::ConnectionCaller::from_auth(&auth);
     if let Some(connection_id) = req.git_provider_connection_id {
         state
             .repository
             .authorize_repository_change(
-                &temps_git::ConnectionCaller::from_auth(&auth),
+                &reader,
                 &group.group,
                 connection_id,
                 &req.repo_owner,
@@ -1866,6 +1867,7 @@ pub async fn set_group_repository(
             temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
                 auth.is_instance_admin(),
             ),
+            Some(&reader),
         )
         .await?;
     let group = state.service.get_group(group_id).await?;

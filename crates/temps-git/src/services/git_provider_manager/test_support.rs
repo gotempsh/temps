@@ -187,8 +187,9 @@ pub(super) async fn manager_with_clone_url(
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([[connection.clone()]])
             .append_query_results([[provider.clone()]])
-            .append_query_results([[connection]])
+            .append_query_results([[connection.clone()]])
             .append_query_results([[provider.clone()]])
+            .append_query_results([[connection]])
             .append_query_results([[provider]])
             .into_connection(),
     );

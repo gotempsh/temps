@@ -80,9 +80,14 @@ impl ProjectService {
         request: CreateProjectRequest,
         caller: &SlugClaimCaller<'_>,
     ) -> Result<Project, ProjectError> {
-        self.create_project_with_services_as(request, NewManagedServices::default(), caller)
-            .await
-            .map(|(project, _)| project)
+        self.create_project_with_services_as(
+            request,
+            NewManagedServices::default(),
+            caller,
+            GitSourceGrant::trusted(),
+        )
+        .await
+        .map(|(project, _)| project)
     }
 
     /// [`Self::create_project_as`] that also creates managed services and
@@ -105,9 +110,18 @@ impl ProjectService {
         request: CreateProjectRequest,
         managed_services: NewManagedServices,
         caller: &SlugClaimCaller<'_>,
+        git_source: GitSourceGrant,
     ) -> Result<(Project, Vec<temps_providers::ExternalServiceInfo>), ProjectError> {
-        self.create_project_with_identity(request, None, caller, false, None, managed_services)
-            .await
+        self.create_project_with_identity(
+            request,
+            None,
+            caller,
+            false,
+            None,
+            managed_services,
+            git_source,
+        )
+        .await
     }
 
     /// Create the project of a platform import.
@@ -116,10 +130,15 @@ impl ProjectService {
     /// deployed: the initial deployment is not queued, and automatic deploys
     /// are off, so a later Git push does not start the application either
     /// until someone turns them on or deploys it by hand.
+    ///
+    /// `user_id` is who runs the import, whose permission to read
+    /// repositories the import has checked: a connection they can no longer
+    /// use when the project is written is refused.
     pub async fn create_imported_project(
         &self,
         mut request: CreateProjectRequest,
         start: bool,
+        user_id: i32,
     ) -> Result<Project, ProjectError> {
         if !start {
             request.automatic_deploy = false;
@@ -131,6 +150,10 @@ impl ProjectService {
             !start,
             None,
             NewManagedServices::default(),
+            GitSourceGrant::reader(temps_git::ConnectionCaller::with_checked_permission(
+                user_id,
+                temps_git::ConnectionAccess::Read,
+            )),
         )
         .await
         .map(|(project, _)| project)
@@ -168,6 +191,7 @@ impl ProjectService {
             false,
             None,
             NewManagedServices::default(),
+            GitSourceGrant::trusted(),
         )
         .await
         .map(|(project, _)| project)
@@ -207,6 +231,9 @@ impl ProjectService {
             defer_initial_deployment,
             instantiation_token,
             NewManagedServices::default(),
+            // The repository was created through its connection by this same
+            // request, or is the one the project group already uses.
+            GitSourceGrant::trusted(),
         )
         .await
         .map(|(project, _)| project)
@@ -261,6 +288,7 @@ impl ProjectService {
         defer_initial_deployment: bool,
         instantiation_token: Option<String>,
         managed_services: NewManagedServices,
+        git_source: GitSourceGrant,
     ) -> Result<(Project, Vec<temps_providers::ExternalServiceInfo>), ProjectError> {
         validate_storage_aliases(&request)?;
         let mut request = request;
@@ -554,10 +582,7 @@ impl ProjectService {
         // Insert the project. The slug column has a UNIQUE index — if a
         // concurrent request raced us to the same slug, surface a typed
         // SlugConflict (HTTP 409) instead of a generic 500.
-        let project_found_db = match self
-            .persist_named_project(project, true, GitSourceGrant::trusted())
-            .await
-        {
+        let project_found_db = match self.persist_named_project(project, true, git_source).await {
             Ok(model) => model,
             Err(ProjectError::SlugConflict { slug }) => {
                 // The token has its own unique index: say so when it is the
