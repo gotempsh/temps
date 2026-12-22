@@ -744,25 +744,20 @@ impl DeploymentTokenService {
         project_id: i32,
         token_id: i32,
     ) -> Result<DeploymentTokenResponse, DeploymentTokenServiceError> {
-        let token = DeploymentTokenEntity::find_by_id(token_id)
+        // Returned by the delete itself, so it is the token as it was removed.
+        // Of two requests for the same token, one finds nothing.
+        DeploymentTokenEntity::delete_by_id(token_id)
             .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
-            .one(self.db.as_ref())
+            .exec_with_returning(self.db.as_ref())
             .await?
+            .into_iter()
+            .next()
+            .map(DeploymentTokenResponse::from)
             .ok_or_else(|| {
-                DeploymentTokenServiceError::NotFound("Deployment token not found".to_string())
-            })?;
-
-        let deleted = DeploymentTokenEntity::delete_by_id(token.id)
-            .exec(self.db.as_ref())
-            .await?;
-        // Another request deleted it first: that one reports the deletion.
-        if deleted.rows_affected == 0 {
-            return Err(DeploymentTokenServiceError::NotFound(format!(
-                "Deployment token {token_id} not found in project {project_id}"
-            )));
-        }
-
-        Ok(DeploymentTokenResponse::from(token))
+                DeploymentTokenServiceError::NotFound(format!(
+                    "Deployment token {token_id} not found in project {project_id}"
+                ))
+            })
     }
 
     /// Rotate a deployment token's secret in place.

@@ -166,8 +166,8 @@ pub struct NodeUndrainAudit {
     pub node_id: i32,
     pub node_name: String,
     /// The node's status after the change: `active`, or `offline` for a node
-    /// that cannot be reached. `None` when it could not be read back.
-    pub status: Option<String>,
+    /// that cannot be reached.
+    pub status: String,
 }
 
 /// An operator turned on the cluster's WireGuard mesh from the API.

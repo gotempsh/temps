@@ -49,10 +49,11 @@ struct Fixture {
 async fn fixture() -> Option<Fixture> {
     let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(test_db) => test_db,
-        Err(error) => {
-            println!("TestDatabase unavailable, skipping: {error}");
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker not available, skipping test: {error}");
             return None;
         }
+        Err(error) => panic!("test database setup failed: {error}"),
     };
     let db = test_db.connection_arc();
     let user = temps_entities::users::ActiveModel {
@@ -333,6 +334,38 @@ async fn cancelling_a_schedule_run_records_how_many_backups_it_stopped() {
     assert_eq!(json["cancelled_backups"], 2);
 }
 
+/// A run cancelled before it started a backup: it is closed, which is a change.
+#[tokio::test]
+async fn cancelling_a_run_that_started_no_backup_is_recorded_once() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let source = fx.source("empty-run-target").await;
+    let (status, schedule) = fx
+        .send("POST", "/backups/schedules", &schedule_body(source.id))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{schedule}");
+    fx.audit.operations.lock().unwrap().clear();
+    let run = temps_entities::schedule_runs::ActiveModel {
+        schedule_id: Set(schedule["id"].as_i64().expect("the schedule's ID") as i32),
+        started_at: Set(chrono::Utc::now()),
+        triggered_by: Set("manual".to_string()),
+        ..Default::default()
+    }
+    .insert(fx.db.as_ref())
+    .await
+    .expect("the run is stored");
+    let uri = format!("/backups/schedule-runs/{}/cancel", run.id);
+    for _ in 0..2 {
+        let (status, body) = fx.send("POST", &uri, "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["cancelled"], 0);
+        let json = fx.only("BACKUP_SCHEDULE_RUN_CANCELLED");
+        assert_eq!(json["schedule_run_id"], run.id);
+        assert_eq!(json["cancelled_backups"], 0);
+    }
+}
+
 /// Runs without a database server: the delete succeeds although the record
 /// cannot be written.
 #[tokio::test]
@@ -358,11 +391,12 @@ async fn a_failed_record_does_not_fail_the_deletion() {
         generated_kind: None,
     };
     let db = MockDatabase::new(DatabaseBackend::Postgres)
-        .append_query_results([vec![schedule.clone()], vec![schedule]])
-        .append_exec_results([sea_orm::MockExecResult {
-            last_insert_id: 0,
-            rows_affected: 1,
-        }])
+        // Read to authorize the request, read by the delete, and deleted.
+        .append_query_results([
+            vec![schedule.clone()],
+            vec![schedule.clone()],
+            vec![schedule],
+        ])
         .into_connection();
     let user = temps_entities::users::Model {
         id: 1,

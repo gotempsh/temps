@@ -64,9 +64,19 @@ impl GitProviderManager {
         }
 
         // Re-fetch so callers see the updated health_status/last_health_check_at
-        // instead of the pre-probe defaults.
-        let connection = self.get_connection(connection.id).await?;
-        Ok(connection)
+        // instead of the pre-probe defaults. The connection exists by now, so
+        // a failed read must not report that it was not created.
+        match self.get_connection(connection.id).await {
+            Ok(connection) => Ok(connection),
+            Err(e) => {
+                tracing::warn!(
+                    connection_id = connection.id,
+                    error = %e,
+                    "Could not read the connection back after its health probe"
+                );
+                Ok(connection)
+            }
+        }
     }
 
     /// Get connections for a user
@@ -234,10 +244,7 @@ impl GitProviderManager {
         }
 
         // Deactivate the connection
-        let mut active_model: git_provider_connections::ActiveModel = connection.into();
-        active_model.is_active = Set(false);
-        active_model.updated_at = Set(chrono::Utc::now());
-        Ok(Some(active_model.update(self.db.as_ref()).await?))
+        self.set_connection_active(connection_id, false).await
     }
 
     /// Activate a git provider connection
@@ -265,10 +272,28 @@ impl GitProviderManager {
         }
 
         // Activate the connection
-        let mut active_model: git_provider_connections::ActiveModel = connection.into();
-        active_model.is_active = Set(true);
-        active_model.updated_at = Set(chrono::Utc::now());
-        Ok(Some(active_model.update(self.db.as_ref()).await?))
+        self.set_connection_active(connection_id, true).await
+    }
+
+    /// Switch a connection on or off. Decided by the write itself: of two
+    /// requests asking for the same, only the one that switched it gets the
+    /// connection back.
+    async fn set_connection_active(
+        &self,
+        connection_id: i32,
+        active: bool,
+    ) -> Result<Option<git_provider_connections::Model>, GitProviderManagerError> {
+        let changed = git_provider_connections::Entity::update_many()
+            .set(git_provider_connections::ActiveModel {
+                is_active: Set(active),
+                updated_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            })
+            .filter(git_provider_connections::Column::Id.eq(connection_id))
+            .filter(git_provider_connections::Column::IsActive.eq(!active))
+            .exec_with_returning(self.db.as_ref())
+            .await?;
+        Ok(changed.into_iter().next())
     }
 
     /// Permanently delete a git provider connection (hard delete) and return
@@ -278,7 +303,7 @@ impl GitProviderManager {
         connection_id: i32,
     ) -> Result<git_provider_connections::Model, GitProviderManagerError> {
         // Check if connection exists
-        let connection = self.get_connection(connection_id).await?;
+        self.get_connection(connection_id).await?;
 
         // Check if connection is in use by any projects. Name them — "used by 2
         // project(s)" leaves the user hunting through every project to work out
@@ -319,16 +344,16 @@ impl GitProviderManager {
             .await?;
 
         // Delete the connection
-        let deleted = git_provider_connections::Entity::delete_by_id(connection_id)
-            .exec(self.db.as_ref())
-            .await?;
-        // Another request deleted it first: that one reports the deletion.
-        if deleted.rows_affected == 0 {
-            return Err(GitProviderManagerError::ConnectionNotFound(format!(
-                "git connection {connection_id} was already deleted"
-            )));
-        }
-
-        Ok(connection)
+        // Another request can have deleted it first: that one reports it.
+        git_provider_connections::Entity::delete_by_id(connection_id)
+            .exec_with_returning(self.db.as_ref())
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                GitProviderManagerError::ConnectionNotFound(format!(
+                    "git connection {connection_id} was already deleted"
+                ))
+            })
     }
 }

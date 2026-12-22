@@ -8,7 +8,7 @@ use super::audit::{
 use super::compose_preview_problem::ComposePreviewProblemResponse;
 use super::connection_audit::{
     audit_context, callback_context, credential_fields, record_connection_change,
-    record_provider_change,
+    record_provider_change, stored_tokens,
 };
 use super::repositories::{
     check_commit_exists, get_branches_by_repository_id, get_repository_branch,
@@ -2636,7 +2636,7 @@ pub async fn handle_git_provider_oauth_callback(
             context,
             "GIT_CONNECTION_CREATED",
             &connection,
-            vec!["access_token"],
+            stored_tokens(&connection),
         )
         .await;
         Ok(connection)

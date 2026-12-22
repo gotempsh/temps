@@ -620,7 +620,7 @@ async fn admin_drain_node(
         // "active" here — the operator undrains it explicitly.
         let reactivated = node.status == "active"
             && match app_state.node_service.mark_active(node_id).await {
-                Ok(()) => true,
+                Ok(_) => true,
                 Err(e) => {
                     error!(
                         node_id,

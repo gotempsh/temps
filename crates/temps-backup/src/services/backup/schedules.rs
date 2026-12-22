@@ -403,12 +403,18 @@ impl BackupService {
             "delete",
         )?;
 
-        let result = temps_entities::backup_schedules::Entity::delete_by_id(id)
-            .exec(self.db.as_ref())
-            .await?;
-        info!("Deleted backup schedule: {}", schedule.name);
+        // Returned by the delete itself, so it is the schedule as it was
+        // removed, whatever changed since it was read above.
+        let deleted = temps_entities::backup_schedules::Entity::delete_by_id(id)
+            .exec_with_returning(self.db.as_ref())
+            .await?
+            .into_iter()
+            .next();
+        if let Some(schedule) = &deleted {
+            info!("Deleted backup schedule: {}", schedule.name);
+        }
         self.fire_lifecycle_reconcile(schedule.s3_source_id);
-        Ok((result.rows_affected > 0).then_some(schedule))
+        Ok(deleted)
     }
 
     /// Attach external services to a backup schedule.

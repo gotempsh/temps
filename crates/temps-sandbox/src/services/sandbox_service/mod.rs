@@ -84,7 +84,7 @@ use create::{backend_unavailable_message, API_SANDBOX_SOURCE};
 pub use destroy::node_cleanup_command;
 use destroy::{container_label_for, ContainerOutcome, DestroyMode, EvictionGate};
 pub use egress::EGRESS_POLICY_REAPPLY_FAILED;
-pub use links::{LinkedService, ScopedRuntime};
+pub use links::{IssuedRuntimeEnvironment, LinkedService, ScopedRuntime};
 pub(crate) use node_placement::bounded_reason;
 pub use node_placement::{
     NodeEviction, NodeSandbox, NodeSandboxes, NODE_SANDBOXES_DEFAULT_PAGE_SIZE,

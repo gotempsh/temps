@@ -77,10 +77,13 @@ impl Harness {
     async fn with_audit(audit: RecordingAudit) -> Option<Self> {
         let database = match TestDatabase::with_migrations().await {
             Ok(database) => database,
-            Err(error) => {
-                eprintln!("Skipping git connection audit test: no test database: {error}");
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker not available, skipping test: {error}");
                 return None;
             }
+            Err(error) => panic!("test database setup failed: {error}"),
         };
         let db = database.connection_arc();
 
@@ -440,6 +443,10 @@ async fn completing_an_oauth_flow_records_the_connection_for_who_started_it() {
         assert_eq!(record["provider_id"], PROVIDER);
         assert_eq!(record["account_name"], "example-account");
         assert_ne!(record["connection_id"], CONNECTION);
+        assert_eq!(
+            record["credentials_set"],
+            serde_json::json!(["access_token", "refresh_token"])
+        );
         assert!(!record.to_string().contains(&state), "{record}");
     }
 }

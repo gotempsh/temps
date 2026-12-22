@@ -109,10 +109,11 @@ fn revoke_db() -> Arc<sea_orm::DatabaseConnection> {
 async fn minting_an_enrollment_token_is_recorded_without_the_token() {
     let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(test_db) => test_db,
-        Err(error) => {
-            println!("TestDatabase unavailable, skipping: {error}");
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker not available, skipping test: {error}");
             return;
         }
+        Err(error) => panic!("test database setup failed: {error}"),
     };
     let db = test_db.connection_arc();
     let user = temps_entities::users::ActiveModel {
@@ -178,6 +179,31 @@ async fn revoking_an_enrollment_token_is_recorded_without_its_hash() {
     assert_eq!(json["max_uses"], 5);
     assert_eq!(json["bound_node_name"], "worker-7");
     assert!(!payload.contains("stored-token-hash"), "{payload}");
+}
+
+/// The token was revoked before: asking again succeeds, and does not name
+/// whoever asked as the one who revoked it.
+#[tokio::test]
+async fn revoking_a_revoked_enrollment_token_records_nothing() {
+    let revoked = TokenRow {
+        revoked_at: Some(chrono::Utc::now()),
+        ..token_row()
+    };
+    let audit = Arc::new(IdentityAudit::default());
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![revoked], vec![]])
+        .into_connection();
+    let (status, body) = send(
+        Arc::new(db),
+        audit.clone(),
+        guard_principal(temps_auth::Role::Admin),
+        "DELETE",
+        "/settings/enrollment-tokens/7",
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(audit.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

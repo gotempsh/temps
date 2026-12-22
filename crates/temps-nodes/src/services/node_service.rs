@@ -2966,7 +2966,7 @@ impl NodeService {
     /// Only nodes in "draining" or "drained" status can be undrained, or one that
     /// went offline while draining: that one just stops being drained, and stays
     /// offline until it sends a heartbeat.
-    pub async fn mark_active(&self, node_id: i32) -> Result<(), NodeError> {
+    pub async fn mark_active(&self, node_id: i32) -> Result<nodes::Model, NodeError> {
         // One statement, deciding from the row as it is at this write: a heartbeat can
         // bring an offline node back into its drain at any moment, and a decision from
         // an earlier read would then cancel the drain but leave the node "draining".
@@ -2974,9 +2974,9 @@ impl NodeService {
             .exec_with_returning(self.db.as_ref())
             .await?;
 
-        if let Some(node) = undrained.first() {
+        if let Some(node) = undrained.into_iter().next() {
             tracing::info!(node_id, status = %node.status, "Node undrained");
-            return Ok(());
+            return Ok(node);
         }
 
         let node = nodes::Entity::find_by_id(node_id)

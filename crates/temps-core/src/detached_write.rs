@@ -34,17 +34,18 @@ where
     let task = tokio::spawn(
         async move {
             let result = work.await;
-            // Logged here: once the client is gone, nobody else sees it.
+            // Logged here: once the client is gone, nobody else sees it. Not
+            // its detail, which can quote a URL that carries a credential.
             if let Err(problem) = &result {
-                let detail = problem
+                let title = problem
                     .body
-                    .get("detail")
-                    .and_then(|detail| detail.as_str())
+                    .get("title")
+                    .and_then(|title| title.as_str())
                     .unwrap_or_default();
                 warn!(
                     operation = task_operation,
                     status = problem.status_code.as_u16(),
-                    detail,
+                    title,
                     "Audited write failed"
                 );
             }

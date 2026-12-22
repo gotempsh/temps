@@ -17,14 +17,14 @@ pub(crate) mod s3_lifecycle;
 pub(crate) mod s3_probe;
 pub use alerts::{sweep_backup_alerts, SweepStats, OVERDUE_GRACE};
 pub use backup::{
-    BackupAccessScope, BackupAlertEntry, BackupCollectionAccessScope, BackupError,
-    BackupScheduleAccessScope, BackupService, BackupTriggerParams, BackupWithAccessScope,
-    ChildBackupEntry, DefaultS3SourceChange, EnqueuedJob, InternalArchiveReconcile,
-    PromotedDefaultSource, RecoverySetPublication, RetentionCleanupFailure, RetentionCleanupReport,
-    S3SourceDeletion, ScheduleRunEntry, ScheduleRunJobEntry, ScheduleRunListResponse,
-    ScheduleRunOutcome, ScheduleRunResponse, ScheduleRunSummary, ScheduleRunSummaryList,
-    ServiceBackupEntry, ServiceProjectScope, TriggerSource, NO_ARCHIVE_DESTINATION_COMMAND,
-    SCHEDULE_BACKUP_TYPE,
+    BackupAccessScope, BackupAlertEntry, BackupCancellation, BackupCollectionAccessScope,
+    BackupError, BackupScheduleAccessScope, BackupService, BackupTriggerParams,
+    BackupWithAccessScope, ChildBackupEntry, DefaultS3SourceChange, EnqueuedJob,
+    InternalArchiveReconcile, PromotedDefaultSource, RecoverySetPublication,
+    RetentionCleanupFailure, RetentionCleanupReport, S3SourceDeletion, ScheduleRunEntry,
+    ScheduleRunJobEntry, ScheduleRunListResponse, ScheduleRunOutcome, ScheduleRunResponse,
+    ScheduleRunSummary, ScheduleRunSummaryList, ServiceBackupEntry, ServiceProjectScope,
+    TriggerSource, NO_ARCHIVE_DESTINATION_COMMAND, SCHEDULE_BACKUP_TYPE,
 };
 pub use backup_alarms::{close_recovered_backup_alarms, BackupAlarmError};
 pub use capability::{BackupCapabilityError, ExternalServiceBackupCapability};

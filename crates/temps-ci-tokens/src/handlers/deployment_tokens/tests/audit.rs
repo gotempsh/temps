@@ -7,9 +7,7 @@
 use super::*;
 use axum::body::Body;
 use axum::http::Request;
-use sea_orm::{
-    ActiveModelTrait, DatabaseBackend, DatabaseConnection, MockDatabase, MockExecResult, Set,
-};
+use sea_orm::{ActiveModelTrait, DatabaseBackend, DatabaseConnection, MockDatabase, Set};
 use std::sync::Mutex;
 use temps_entities::deployment_tokens::Model as TokenRow;
 use tower::ServiceExt;
@@ -170,10 +168,11 @@ fn assert_no_stored_secret(payload: &str) {
 async fn creating_a_token_is_recorded_without_the_token() {
     let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(test_db) => test_db,
-        Err(error) => {
-            println!("TestDatabase unavailable, skipping: {error}");
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker not available, skipping test: {error}");
             return;
         }
+        Err(error) => panic!("test database setup failed: {error}"),
     };
     let db = test_db.connection_arc();
     let user = users::ActiveModel {
@@ -290,10 +289,6 @@ async fn deleting_a_token_records_what_it_gave_access_to() {
     let audit = Arc::new(RecordingAudit::default());
     let db = MockDatabase::new(DatabaseBackend::Postgres)
         .append_query_results([vec![row()]])
-        .append_exec_results([MockExecResult {
-            last_insert_id: 0,
-            rows_affected: 1,
-        }])
         .into_connection();
     let (status, _) = send(
         db,
@@ -323,11 +318,7 @@ async fn deleting_a_token_records_what_it_gave_access_to() {
 async fn a_deletion_that_removed_nothing_is_not_recorded() {
     let audit = Arc::new(RecordingAudit::default());
     let db = MockDatabase::new(DatabaseBackend::Postgres)
-        .append_query_results([vec![row()]])
-        .append_exec_results([MockExecResult {
-            last_insert_id: 0,
-            rows_affected: 0,
-        }])
+        .append_query_results([Vec::<TokenRow>::new()])
         .into_connection();
     let (status, _) = send(
         db,

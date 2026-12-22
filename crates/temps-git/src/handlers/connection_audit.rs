@@ -51,6 +51,17 @@ pub(super) fn credential_fields(auth: &AuthMethod, has_webhook_secret: bool) -> 
     fields
 }
 
+/// The tokens a connection holds, by field name.
+pub(super) fn stored_tokens(connection: &git_provider_connections::Model) -> Vec<&'static str> {
+    [
+        ("access_token", connection.access_token.is_some()),
+        ("refresh_token", connection.refresh_token.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(field, stored)| stored.then_some(field))
+    .collect()
+}
+
 pub(super) async fn record_provider_change(
     state: &GitAppState,
     context: AuditContext,

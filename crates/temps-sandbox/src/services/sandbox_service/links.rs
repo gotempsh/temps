@@ -6,6 +6,14 @@
 
 use super::*;
 
+/// The environment variables issued to a sandbox, and the project whose linked
+/// services they open.
+pub struct IssuedRuntimeEnvironment {
+    pub project_id: i32,
+    /// Secret values: never log or persist them.
+    pub variables: HashMap<String, String>,
+}
+
 impl SandboxService {
     /// Resolve the runtime variables available to this sandbox's attached
     /// project. This is a sandbox primitive: application workspaces and
@@ -19,7 +27,7 @@ impl SandboxService {
         &self,
         user_id: i32,
         sandbox_public_id: &str,
-    ) -> Result<HashMap<String, String>, SandboxError> {
+    ) -> Result<IssuedRuntimeEnvironment, SandboxError> {
         let row = self.find_by_public_id(sandbox_public_id, user_id).await?;
         let project_id = row.project_id.ok_or_else(|| SandboxError::Validation {
             message: format!(
@@ -105,7 +113,10 @@ impl SandboxService {
             })),
         )
         .await;
-        Ok(variables)
+        Ok(IssuedRuntimeEnvironment {
+            project_id,
+            variables,
+        })
     }
 
     /// The services `sandbox_public_id` is linked to (ADR-051), oldest first.

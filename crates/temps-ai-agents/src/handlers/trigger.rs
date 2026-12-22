@@ -1109,37 +1109,37 @@ pub async fn save_agent_token(
     run_to_completion("save the Claude CLI agent token", async move {
         store_agent_token(
             &AgentTokenService::new(app_state.db.clone(), app_state.encryption_service.clone()),
+            app_state.platform_config_service.as_ref(),
+            app_state.ai_service.as_ref(),
             app_state.audit_service.as_ref(),
             &auth,
             &metadata,
             &request.token,
         )
-        .await?;
-
-        // Legacy settings still feed `provider_config("claude_cli")`. Make this
-        // writer the same hard freshness boundary as the provider-specific route
-        // so the next turn cannot reuse the old decrypted token or model catalog.
-        invalidate_legacy_agent_token_caches(
-            app_state.platform_config_service.as_ref(),
-            app_state.ai_service.as_ref(),
-        )
-        .await;
-        Ok(())
+        .await
     })
     .await?;
 
     Ok(Json(SaveAgentTokenResponse { saved: true }))
 }
 
-/// Store the Claude CLI token, and record who replaced it.
+/// Store the Claude CLI token, stop using the old one, and record who
+/// replaced it.
 async fn store_agent_token(
     agent_tokens: &AgentTokenService,
+    platform_config_service: &temps_config::ConfigService,
+    ai_service: Option<&Arc<dyn temps_ai::AiService>>,
     audit_service: &dyn temps_core::AuditLogger,
     auth: &temps_authz::AuthContext,
     metadata: &RequestMetadata,
     token: &str,
 ) -> Result<(), Problem> {
     agent_tokens.save(token).await?;
+    // Legacy settings still feed `provider_config("claude_cli")`. Make this
+    // writer the same hard freshness boundary as the provider-specific route
+    // so the next turn cannot reuse the old decrypted token or model catalog.
+    // Before the record: a slow audit store must not keep the old token in use.
+    invalidate_legacy_agent_token_caches(platform_config_service, ai_service).await;
     super::ai_providers::write_provider_credential_audit(
         audit_service,
         auth,
@@ -1245,9 +1245,10 @@ mod tests {
         assert_eq!(refreshed.agent_sandbox.default_provider, "new-provider");
     }
 
-    /// Keeps what was audited, then fails when `broken`.
-    #[derive(Default)]
+    /// Keeps what was audited, then fails when `broken`. A record must find
+    /// the old token already `invalidated`.
     struct RecordingAudit {
+        invalidated: Arc<AtomicBool>,
         records: std::sync::Mutex<Vec<(String, String)>>,
         broken: bool,
     }
@@ -1258,6 +1259,7 @@ mod tests {
             &self,
             operation: &dyn temps_core::AuditOperation,
         ) -> temps_core::AuditResult<()> {
+            assert!(self.invalidated.load(Ordering::SeqCst));
             self.records
                 .lock()
                 .unwrap()
@@ -1313,17 +1315,25 @@ mod tests {
             let db = MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([[settings_row("claude_cli")], [settings_row("claude_cli")]])
                 .into_connection();
+            let invalidated = Arc::new(AtomicBool::new(false));
+            let ai_service: Arc<dyn AiService> = Arc::new(InvalidationTrackingAiService {
+                invalidated: invalidated.clone(),
+            });
             let audit = RecordingAudit {
+                invalidated,
+                records: Default::default(),
                 broken,
-                ..Default::default()
             };
+            let db = Arc::new(db);
             super::store_agent_token(
                 &AgentTokenService::new(
-                    Arc::new(db),
+                    db.clone(),
                     Arc::new(temps_core::EncryptionService::new_from_password(
                         "agent-token-test",
                     )),
                 ),
+                &temps_config::ConfigService::new(test_server_config(), db),
+                Some(&ai_service),
                 &audit,
                 &auth,
                 &metadata,

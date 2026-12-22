@@ -691,12 +691,6 @@ pub async fn cli_device_deny(
     }
 
     let session_id = session.id;
-    let update = temps_entities::cli_login_sessions::ActiveModel {
-        id: Set(session_id),
-        status: Set(status::DENIED.to_string()),
-        denied_at: Set(Some(now)),
-        ..Default::default()
-    };
     let audit = CliDeviceLoginDeniedAudit {
         context: AuditContext {
             user_id: user.id,
@@ -710,10 +704,28 @@ pub async fn cli_device_deny(
     temps_core::detached_write::run_to_completion(
         format!("deny device login {session_id}"),
         async move {
-            update
-                .update(state.db.as_ref())
+            // Decided by the write itself: a login another request has just
+            // approved or denied is neither changed nor recorded here.
+            let denied = temps_entities::cli_login_sessions::Entity::update_many()
+                .set(temps_entities::cli_login_sessions::ActiveModel {
+                    status: Set(status::DENIED.to_string()),
+                    denied_at: Set(Some(now)),
+                    ..Default::default()
+                })
+                .filter(temps_entities::cli_login_sessions::Column::Id.eq(session_id))
+                .filter(temps_entities::cli_login_sessions::Column::Status.eq(status::PENDING))
+                .exec(state.db.as_ref())
                 .await
                 .map_err(CliDeviceFlowError::Database)?;
+            if denied.rows_affected == 0 {
+                let current = load_by_user_code(&state.db, &request.user_code).await?;
+                return Err(CliDeviceFlowError::AlreadyResolved {
+                    user_code: current.user_code,
+                    status: current.status,
+                    action: "deny".to_string(),
+                }
+                .into());
+            }
             if let Err(e) = state.audit_service.create_audit_log(&audit).await {
                 error!(login_session_id = session_id, error = %e, "Failed to create audit log for a denied device login");
             }

@@ -154,8 +154,8 @@ use crate::services::exec::{ExecOptions, ExecResult};
 use crate::services::fs::StatInfo;
 use crate::services::job_tracker::{JobState, JobStatus};
 use crate::services::sandbox_service::{
-    AccessibleSandbox, CreateSandboxRequest, SandboxAccess, SandboxAction, SandboxCaller,
-    SandboxLifecycle, SandboxSource, SandboxSummary,
+    AccessibleSandbox, CreateSandboxRequest, IssuedRuntimeEnvironment, SandboxAccess,
+    SandboxAction, SandboxCaller, SandboxLifecycle, SandboxSource, SandboxSummary,
 };
 
 // ── Error → Problem conversion ──────────────────────────────────────────────
@@ -3417,10 +3417,14 @@ pub async fn issue_runtime_environment(
     }
     let user_id = auth.user_id();
     let context = super::preview_access::audit_context(user_id, &metadata);
-    let project_id = sandbox.project_id;
     let operation = format!("issue the runtime credentials of sandbox {id}");
     let variables = run_to_completion(operation, async move {
-        let variables = state
+        // The project the credentials were issued for, which can have changed
+        // since the sandbox was read above.
+        let IssuedRuntimeEnvironment {
+            project_id,
+            variables,
+        } = state
             .sandbox_service
             .runtime_environment(user_id, &id)
             .await?;
@@ -3499,12 +3503,6 @@ pub async fn create_preview_link(
             context,
             sandbox_id: id.clone(),
             port: body.port,
-            // The path the link opens, without the query it may carry.
-            path: temps_core::sanitize_preview_next(path)
-                .split(['?', '#'])
-                .next()
-                .unwrap_or("/")
-                .to_string(),
             expires_at,
         };
         super::preview_access::write_audit(&state, &event, &id).await;

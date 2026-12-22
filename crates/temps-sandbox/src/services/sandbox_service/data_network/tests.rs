@@ -544,7 +544,8 @@ async fn runtime_environment_joins_the_s3_container_and_lets_clients_bypass_the_
     let variables = service
         .runtime_environment(1, SANDBOX)
         .await
-        .expect("the S3 service's variables are issued");
+        .expect("the S3 service's variables are issued")
+        .variables;
 
     assert_eq!(
         *networks.lock().expect("network log"),

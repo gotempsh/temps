@@ -2078,6 +2078,10 @@ async fn revoke_enrollment_token(
             .revoke(id)
             .await
             .map_err(enrollment_error_to_problem)?;
+        // Whoever revoked it first is on record; asking again changes nothing.
+        let Some(revoked) = revoked else {
+            return Ok(());
+        };
         info!(
             user_id = context.user_id,
             token_id = id,

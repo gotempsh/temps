@@ -18,7 +18,7 @@ use temps_core::RequestMetadata;
 use tracing::{error, info, warn};
 use utoipa::ToSchema;
 
-use super::connection_audit::{callback_context, record_connection_change};
+use super::connection_audit::{callback_context, record_connection_change, stored_tokens};
 use super::types::GitAppState as AppState;
 
 pub fn configure_routes() -> Router<Arc<AppState>> {
@@ -455,7 +455,7 @@ async fn gitlab_oauth_callback(
             context,
             "GIT_CONNECTION_CREATED",
             &connection,
-            vec!["access_token"],
+            stored_tokens(&connection),
         )
         .await;
         Ok(connection)

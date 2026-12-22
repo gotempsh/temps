@@ -4006,26 +4006,23 @@ async fn admin_undrain_node(
     };
 
     let status = run_to_completion(format!("undrain node {node_id}"), async move {
-        app_state
+        // As the undrain left it: a node that went offline while draining
+        // stops draining, but stays offline.
+        let undrained = app_state
             .node_service
             .mark_active(node_id)
             .await
             .map_err(Problem::from)?;
+        info!(node_id, node_name = %undrained.name, "Node undrained");
 
-        info!(node_id, node_name = %node.name, "Node undrained");
-
-        // A node that went offline while draining stops draining, but stays
-        // offline. The drain has already ended, so it is recorded even when
-        // the status cannot be read back.
-        let current = app_state.node_service.get_by_id(node_id).await;
         let audit = NodeUndrainAudit {
             context,
             node_id,
-            node_name: node.name,
-            status: current.as_ref().ok().map(|node| node.status.clone()),
+            node_name: undrained.name,
+            status: undrained.status.clone(),
         };
         record_audit(&app_state, &audit, node_id).await;
-        Ok(current.map_err(Problem::from)?.status)
+        Ok(undrained.status)
     })
     .await?;
     let message = if status == "active" {
@@ -9111,11 +9108,7 @@ mod undrain_audit_tests {
     #[tokio::test]
     async fn ending_a_drain_records_the_node_and_its_status() {
         let active = node(1, "worker-1", "fixture-node-token");
-        let db = mock_db().append_query_results([
-            vec![draining()],
-            vec![active.clone()],
-            vec![active.clone()],
-        ]);
+        let db = mock_db().append_query_results([vec![draining()], vec![active.clone()]]);
         let (router, audit) = app(db);
         let (status, _, body) = send(router, "DELETE", URI, None, Some(admin())).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -9131,21 +9124,20 @@ mod undrain_audit_tests {
         assert!(!record.body.contains(&active.token_hash), "{}", record.body);
     }
 
-    /// The drain has ended by then, whatever the request answers.
+    /// A node that went offline while draining ends its drain offline.
     #[tokio::test]
-    async fn ending_a_drain_is_recorded_when_the_status_cannot_be_read_back() {
-        let db = mock_db()
-            .append_query_results([
-                vec![draining()],
-                vec![node(1, "worker-1", "fixture-node-token")],
-            ])
-            .append_query_errors([sea_orm::DbErr::Custom("connection lost".to_string())]);
+    async fn ending_the_drain_of_an_unreachable_node_records_it_offline() {
+        let mut offline = node(1, "worker-1", "fixture-node-token");
+        offline.status = "offline".to_string();
+        let db = mock_db().append_query_results([vec![draining()], vec![offline]]);
         let (router, audit) = app(db);
-        let (status, _, _) = send(router, "DELETE", URI, None, Some(admin())).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let (status, _, body) = send(router, "DELETE", URI, None, Some(admin())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "offline");
         let [record] = audit.records().try_into().expect("one record");
         assert_eq!(record.operation, "NODE_UNDRAIN");
-        assert!(record.body.contains("\"status\":null"), "{}", record.body);
+        let recorded: serde_json::Value = serde_json::from_str(&record.body).expect("json");
+        assert_eq!(recorded["status"], "offline");
     }
 
     #[tokio::test]

@@ -21,9 +21,10 @@ use crate::handlers::authz::{
 use crate::handlers::types::BackupAppState;
 use crate::services::BackupTriggerParams;
 use crate::services::{
-    BackupAccessScope, BackupCapabilityError, BackupError, ChildBackupEntry, EnqueuedJob,
-    ExternalServiceBackupCapability, RetentionCleanupReport, ScheduleRunEntry, ScheduleRunJobEntry,
-    ScheduleRunListResponse, ScheduleRunResponse, ScheduleRunSummary, ScheduleRunSummaryList,
+    BackupAccessScope, BackupCancellation, BackupCapabilityError, BackupError, ChildBackupEntry,
+    EnqueuedJob, ExternalServiceBackupCapability, RetentionCleanupReport, ScheduleRunEntry,
+    ScheduleRunJobEntry, ScheduleRunListResponse, ScheduleRunResponse, ScheduleRunSummary,
+    ScheduleRunSummaryList,
 };
 use axum::{
     extract::{Extension, Path, Query, State},
@@ -2805,7 +2806,11 @@ async fn cancel_backup(
     let context = audit_context(&auth, &metadata);
     let cancelled = run_to_completion(format!("cancel backup {id}"), async move {
         let user_id = context.user_id;
-        let cancelled = app_state
+        let BackupCancellation {
+            cancelled,
+            failure,
+            ..
+        } = app_state
             .backup_service
             .cancel_backup(id, Some(user_id))
             .await
@@ -2827,7 +2832,11 @@ async fn cancel_backup(
                 error!(backup_id = id, error = %e, "Failed to create audit log for a cancelled backup");
             }
         }
-        Ok(cancelled)
+        // Recorded first: what was cancelled stays cancelled.
+        match failure {
+            Some(error) => Err(Problem::from(error)),
+            None => Ok(cancelled),
+        }
     })
     .await?;
 
@@ -2887,7 +2896,11 @@ async fn cancel_schedule_run(
     let context = audit_context(&auth, &metadata);
     let cancelled = run_to_completion(format!("cancel backup schedule run {id}"), async move {
         let user_id = context.user_id;
-        let cancelled = app_state
+        let BackupCancellation {
+            cancelled,
+            run_closed,
+            failure,
+        } = app_state
             .backup_service
             .cancel_schedule_run(id, Some(user_id))
             .await
@@ -2899,8 +2912,9 @@ async fn cancel_schedule_run(
             user_id,
             "cancel_schedule_run: completed",
         );
-        // Cancelling a run that had already ended changes nothing.
-        if cancelled > 0 {
+        // Cancelling a run that had already ended changes nothing. One that
+        // had not started a backup yet is closed with none to cancel.
+        if cancelled > 0 || run_closed {
             let audit = BackupScheduleRunCancelledAudit {
                 context,
                 schedule_id,
@@ -2911,7 +2925,11 @@ async fn cancel_schedule_run(
                 error!(schedule_run_id = id, error = %e, "Failed to create audit log for a cancelled backup schedule run");
             }
         }
-        Ok(cancelled)
+        // Recorded first: what was cancelled stays cancelled.
+        match failure {
+            Some(error) => Err(Problem::from(error)),
+            None => Ok(cancelled),
+        }
     })
     .await?;
 

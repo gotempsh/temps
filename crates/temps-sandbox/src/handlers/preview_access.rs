@@ -161,19 +161,19 @@ impl AuditOperation for SandboxPreviewPasswordAudit {
 pub(crate) struct SandboxRuntimeCredentialsIssuedAudit {
     pub(crate) context: AuditContext,
     pub(crate) sandbox_id: String,
-    pub(crate) project_id: Option<i32>,
+    pub(crate) project_id: i32,
     pub(crate) variable_names: Vec<String>,
 }
 
 /// A link that opens a sandbox's preview without its password was created.
-/// Never the link itself: whoever holds it can open the preview.
+/// Never the link itself: whoever holds it can open the preview. Nor the path
+/// it opens, which can carry a secret of the previewed app (an invitation, a
+/// password reset).
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct SandboxPreviewLinkCreatedAudit {
     pub(crate) context: AuditContext,
     pub(crate) sandbox_id: String,
     pub(crate) port: u16,
-    /// Without its query, which can carry a secret of the previewed app.
-    pub(crate) path: String,
     pub(crate) expires_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -482,7 +482,7 @@ mod tests {
             .uri(format!("/v1/sandboxes/{SANDBOX}/preview-link"))
             .header("content-type", "application/json")
             .body(axum::body::Body::from(
-                r#"{"port":3000,"path":"/reports?token=fixture-app-token","ttl_seconds":600}"#,
+                r#"{"port":3000,"path":"/invite/fixture-invitation?token=fixture-app-token","ttl_seconds":600}"#,
             ))
             .expect("request");
         let response = app(Some(Role::User), vec![vec![sandbox]], audit.clone())
@@ -510,7 +510,6 @@ mod tests {
         assert_eq!(recorded["context"]["ip_address"], "198.51.100.4");
         assert_eq!(recorded["sandbox_id"], SANDBOX);
         assert_eq!(recorded["port"], 3000);
-        assert_eq!(recorded["path"], "/reports");
         assert_eq!(recorded["expires_at"], link["expires_at"]);
     }
 
