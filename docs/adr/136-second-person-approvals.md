@@ -45,18 +45,18 @@ Every caller of an authorizer handles it explicitly; there is no wildcard
 arm. A handler that cannot hold its request answers it by refusing (D7).
 
 The principal an authorizer is asked about gains `Unattended`, for a caller
-with no credential of its own kind. The default policy denies it the actions
+with no credential of its own kind, with the account it acts for and the API
+key it was called with when there are such. The default policy denies it the actions
 that need step-up, as before, and treats it like any other caller for the
 ones that need approval.
 
 ### D2. Off by default, and unchanged while off
 
-The default policy sorts every action into one of two classes, in an
-exhaustive `match`:
+The default policy gives every action one answer, in an exhaustive `match`:
 
-- **step-up**: every action that existed before this ADR. Nothing about them
-  changes.
-- **second person**: updating a project's Compose security policy
+- **step-up**: the actions that existed before this ADR, except those below.
+  Nothing about them changes.
+- **a second person, for what decides what runs**: updating a project's Compose security policy
   (`update_compose_security_policy`), creating a project (`create_project`),
   changing a project's source (`change_project_source`), changing the
   approval settings (`change_approval_settings`), and, for an environment
@@ -65,13 +65,21 @@ exhaustive `match`:
   (`promote_to_protected_environment`), rolling it back
   (`rollback_protected_environment`) and removing its protection
   (`unprotect_environment`).
+- **a second person, for what decides who the second person is**: a change
+  that gives an administrator another account, or control of one (D8, "Who the
+  second person can be"). Creating and restoring a user, changing another
+  user's email address, letting the linked Temps Cloud organization sign in,
+  and changing the mail server or the address that password reset links use
+  were never challenged. Granting a role, resetting another user's password or
+  second factor, and changing an identity provider or its role mappings
+  already asked for step-up, and still do while approvals are off.
 
 A second-person action is decided by one instance setting. Off, which is the
-default and the state of every existing installation, the answer is `Allow`
-for every caller, with no challenge: these actions were never challenged and
-still are not. On, the answer is `RequireApproval` for every caller, a
-browser session as much as an API key. No install changes behaviour by
-upgrading.
+default and the state of every existing installation, every action is answered
+as before this ADR: `Allow` with no challenge, or step-up where it asked for
+step-up. On, the answer is `RequireApproval` for every caller, a browser
+session as much as an API key, which step-up lets through. No install changes
+behaviour by upgrading.
 
 The cost while off is one primary-key read of the settings row per gated
 request.
@@ -83,16 +91,28 @@ request.
 to 720). It is a table and not an environment variable so that it is changed
 at runtime through the API and the console, and audited like any other write.
 
-Turning approvals on is refused unless another administrator with a
-Temps-local second factor exists; otherwise the first held request could
-never be approved.
+A save that leaves approvals on is refused unless another administrator could
+approve under the settings being saved: their Temps-local second factor and
+their administrator role are both at least as old as the minimum age in that
+save (D6). Otherwise the first held request, turning approvals off included,
+could not be approved.
 
 While approvals are on, any change to the settings is itself a held change.
 Turning them off, or shortening the minimum age of an approver's second
 factor to nothing, would otherwise be the way round them.
 
-If every approver is lost, the row is changed in the database. A break-glass
-procedure is out of scope (D10).
+An administrator left alone can no longer turn approvals off, or make a
+second administrator, from the console: that is the point of D8. The way out
+is on the host, for whoever already holds the database credentials:
+
+- `temps approvals disable` turns approvals off and leaves the other settings.
+- `temps restore-admin --email <address>` (or `--user-id <id>`) brings a
+  deleted account back if it was deleted, and gives it the administrator role.
+- `temps reset-admin-password` sets a new password for an administrator who
+  has not been deleted.
+
+The first two write an audit event with no actor and the command as its
+source. None of them is reachable over the API.
 
 ### D4. The pending change is its own table
 
@@ -103,19 +123,42 @@ short list of details for the person deciding, the request itself (method,
 path and query, body), its status, the person who decided, an optional note,
 and the expiry.
 
-The body is encrypted at rest with `EncryptionService`. The details are not:
-they are stored and listed as written, to approvers and to the assistant's
-read tools. So they never carry values that are secret in the request; they
-name what changes and count the rest. A Git URL is shown with its userinfo
-and query masked. A command shows none of its elements, only how many there
-are: nothing tells a flag name from a value, or a program from an argument to
-the image's own entrypoint, without knowing the image.
+The body is encrypted at rest with `EncryptionService`. The summary and the
+details are not: they are stored and listed as written, to approvers and to
+the assistant's read tools. So they never carry values that are secret in the
+request; they name what changes and count the rest. A Git URL is shown with
+its userinfo and query masked. A deployment from an image or a static bundle
+shows the health check that decides whether it goes live, resolved as the
+deployment resolves it, with any query left out. A detail longer than 400
+characters is cut, and says so.
 
-Lifecycle: `pending` to `executing` to `executed` or `failed`; `pending` to
-`rejected`, `cancelled` or `expired`. The move from `pending` to `executing`
-is a conditional update, so two approvals of one request run it once. Overdue
-requests are settled when the list is read or a decision is attempted; no
-background task runs for them.
+An approver has to see what will run, and that can hold a secret: a command, a
+build setting, a Compose file. Two things carry it, and both are answered only
+when a person who can decide the request opens it, never in the list, a log or
+an audit event:
+
+- A **sealed detail** is encrypted beside the body. It holds what the request
+  does not say itself: the project's saved command, the build settings a
+  pipeline or a rollback uses. Everybody else sees its name and that it is not
+  shown.
+- **Every field the request sets**, read from the held body at that moment and
+  stored nowhere. Nothing is left out and nothing is cut. The value of a field
+  named like a credential, every value in a set of variables, and the
+  credentials in a URL are replaced by `***`; the name stays, so the approver
+  knows that it is there. A command is shown whole, whatever it looks like:
+  hiding part of it would hide what runs. Characters that are invisible or
+  reorder the text around them are written out.
+
+Lifecycle: `pending` to `executing` to `executed`, `failed` or
+`interrupted`; `pending` to `rejected`, `cancelled` or `expired`. The move
+from `pending` to `executing` is a conditional update, so two approvals of
+one request run it once. `failed` means the change answered with an error.
+`interrupted` means nobody knows: the server stopped while the change ran, or
+it did not answer within 30 minutes, so it may have taken effect. It is not
+run again, since running it twice may be worse than not at all, and the
+approver and requester are told to check the target first. Overdue requests
+are settled when the list is read, and every five minutes by a background
+sweep, three indexed statements when there is nothing to do.
 
 Bounds: a held body is at most 256 KiB, a path 2,048 bytes, a requester has
 at most 20 pending requests, and an identical pending request from the same
@@ -155,11 +198,24 @@ deployment time is left out). The replayed request carries the fingerprint
 in its `ApprovedChange` marker, and the gate compares it with the record as
 it is now. A mismatch answers `409 APPROVED_CHANGE_STALE`, the marker is not
 claimed and nothing is written; the requester asks again against the current
-state. Requests that create something, or that carry their whole subject
-(a Compose policy, a deployment), store no precondition. An image deploy
-that leaves its image, command or health check to the project's saved
-runtime does not carry its whole subject: it is shown that runtime, and its
-precondition is the runtime's fingerprint.
+state. A request that creates something, or that carries its whole subject
+(a Compose policy, an image deploy that names its image, command and health
+check), stores no precondition.
+
+A deployment that takes what it runs from somewhere else does not carry its
+whole subject, and its precondition is a fingerprint of that:
+
+- An image deploy that leaves its image, command or health check to the
+  project's saved runtime: that runtime.
+- A pipeline: the project's repository, branch and Git connection, its root
+  directory, preset and preset settings, and the environment's branch.
+- A promotion or a rollback: the deployment that runs again, and the same
+  source and build settings, since one whose image is gone is built again.
+
+A change to an account stores who the account belongs to (its name, email
+address and identity), and a change to an identity provider the provider as it
+was: "make this account an administrator" is approved for the person it named
+then.
 
 The gate decides from the record as the handler read it, and the write takes
 its lock later. The writes therefore compare again under their own lock, in
@@ -167,7 +223,8 @@ the transaction that saves: the approval settings against the snapshot the
 handler checked (`409 APPROVAL_SETTINGS_CHANGED`), an environment's settings
 against the fingerprint (`409 ENVIRONMENT_SETTINGS_CHANGED`), and each write
 of a project's source against the source the gate read (`409
-PROJECT_SOURCE_CHANGED`). This covers a save that needed no approval against
+PROJECT_SOURCE_CHANGED`), with the build settings it read when the project has
+a protected environment. This covers a save that needed no approval against
 what it read as well as an approved one: neither can write over a change
 committed in between. A replayed approval of a project's source carries the
 whole project state it was held against, and a write made in one transaction
@@ -192,23 +249,42 @@ and not against the session's cached copy:
 
 1. The approver is signed in with a browser session. API keys and CLI tokens
    can request; they can never approve or reject.
-2. The approver is not the requester, and did not create the credential that
-   asked: an API key issued for another user records who issued it, and that
-   person stands behind the request as much as its owner does.
+2. The approver is not the requester, did not create the credential that
+   asked, is not the account the request changes, and was not shown the
+   requester's current temporary password by an earlier approval (D8). An API
+   key issued for another user records who issued it, and that person stands
+   behind the request as much as its owner does. A key made with a key records
+   the person behind the key that made it. Rotating a key keeps the person it
+   records, unless it is rotated with a key somebody else issued: then that
+   person has seen the new key, and is recorded. A plugin's call carries the
+   key it was made with, and is covered the same way.
 3. The approver holds `approvals:write` and the permission the action itself
    needs.
-4. The approver has a Temps-local second factor, enrolled longer ago than
-   `approver_mfa_min_age_hours`. `user_mfa_enrollments` records when, kept by
-   a trigger on `users` so that no code path can enrol a factor without it.
-   An account whose enrolment time is unknown cannot approve.
+4. The approver has a Temps-local second factor and the administrator role,
+   both for longer than `approver_mfa_min_age_hours`: an account promoted a
+   moment ago cannot approve. `user_mfa_enrollments` records when the factor
+   was enrolled, kept by a trigger on `users` so that no code path can enrol
+   one without it; `user_roles` records when the role was given. An account
+   whose enrolment time is unknown cannot approve. A role that was removed and
+   given again starts over.
 5. The approver's session passed step-up recently; otherwise the answer is
    the usual `428 STEP_UP_REQUIRED`.
-6. The requester's account still exists, and the credential that asked is
-   still active and unexpired. Revoking a credential withdraws what it asked
-   for.
+6. The requester's account still exists and still has the permission the
+   action needs, on its project, and the browser session or API key that asked
+   is still active and unexpired. This is checked at approval and again once
+   the request is claimed, just before it runs. Ending the credential
+   withdraws what it asked for, as signing out does. Ending every session of
+   an account withdraws everything the account asked for, with any credential:
+   an administrator ending someone's sessions, a password or second-factor
+   reset, deleting the account, or a change to its identity provider that ends
+   the sessions it opened. `temps login` creates an API key, so a CLI is
+   covered as one. Work the server runs for an account with no session behind
+   it (recorded as `cli_token`) has no token to revoke and stands as long as
+   the account does.
 
 A requester can cancel their own request. Rejecting needs the same session
-and separation as approving, without the second-factor age.
+and separation as approving, without the ages of rule 4. The account a request
+changes may reject it, although it may not approve it.
 
 `approvals:read` (every built-in role) lists requests; a caller without
 `approvals:write` sees only their own. `approvals:write` is the
@@ -258,7 +334,16 @@ Held and replayed:
 - A change to a project's repository, branch, Git connection or kind of
   source, through any of the project update endpoints. A request that leaves
   the source as it is passes without a request for approval.
+- For a project with a protected environment, a change to its root directory,
+  preset or preset settings (build and install commands, Dockerfile, Compose
+  file), as `change_project_source`: Temps builds a protected environment
+  again from these settings with nobody deploying, when a node is drained or
+  lost.
 - A change to the branch an environment deploys.
+- Creating an environment under the name of a deleted one, when it names
+  another branch: that restores the deleted environment, and its variables and
+  secrets would reach other code. The creation checks it again under the
+  project's lock (`409 ENVIRONMENT_RESTORE_NOT_CHECKED`).
 - A change to the approval settings.
 
 Refused, because the path cannot be held: importing a workload, creating a
@@ -266,10 +351,46 @@ multi-service project group from a template, importing services into one,
 retrying such an instantiation, and writing a group's repository through to
 its projects.
 
+A project whose containers get the host's Docker socket (ADR-045) is deployed
+and changed by administrators only. The replayed request has the approver's
+authority, so that rule is asked of the requester before the request is held,
+and the approver is told that what they approve is root on the server.
+
+#### Who the second person can be
+
+One administrator who can make a second account, or take one over, is both
+people. While approvals are on these wait for somebody else, whichever
+credential asks:
+
+- `POST /users`, restoring a deleted user, granting a role, resetting another
+  user's password or second factor, and changing another user's email address
+  (a password reset link goes there). An API key cannot change even its own
+  account's address: that is done from the console, with step-up.
+- Creating or changing an identity provider, and creating or deleting a role
+  mapping.
+- Letting the administrators of the linked Temps Cloud organization sign in
+  (`PATCH /cloud/features`). Linking the installation anew while they may is
+  refused: an enrollment code works once and expires.
+- Creating or changing a mail server that password reset links are sent
+  through. Changing the installation's external URL, which those links point
+  at, is refused: the settings document it is part of is too large to hold.
+
+Taking access away is not held, so that an account can be contained at once:
+deleting a user, removing a role, ending sessions, deleting an identity
+provider, turning Cloud sign-in off.
+
+No password is ever part of a held request. Creating a user with one is
+refused (`403 APPROVAL_NOT_AVAILABLE`); without one, the owner sets it from
+the reset email. An approved password reset makes the temporary password when
+it runs and answers it once, to the approver, with `Cache-Control: no-store`.
+It is not stored, logged or audited. The approver then knows a password of
+that account, so they cannot approve what it asks for until it has been
+changed.
+
 #### Protected environments
 
-`environments.protected` already stops a Git push from deploying to an
-environment. While approvals are on it also means that a person's own
+`environments.protected` already keeps a push to a branch from deploying to
+an environment. While approvals are on it also means that a person's own
 deployment there waits for a second person. The handler asks only when the
 environment is protected, so an unprotected environment, and every
 environment while approvals are off, behaves as before without a read of
@@ -281,6 +402,7 @@ Held and replayed, because each is a small JSON request or has no body:
   pipeline that names no commit builds the branch as it is when the approved
   request runs, and the approver is told so; to approve one commit, the
   requester pins it.
+  The approver sees the project's source and build settings.
 - `POST /projects/{id}/environments/{env}/deploy/image` and
   `.../deploy/static`. The image reference is shown as sent; a mutable tag
   resolves when the approved request runs.
@@ -304,9 +426,11 @@ source-drop service, which deploys an AI application workspace or a
 sandbox's files, refuses a protected environment itself while approvals are
 on, so a path written later cannot go round the gate either.
 
-Not gated: a deployment the server makes on its own (moving a running
-deployment off a drained node) changes where the current code runs, not
-what runs; Git pushes were already kept away by `protected`.
+Not gated: a deployment the server makes on its own, such as moving one off a
+drained node. It runs the commit that ran before, with the settings that
+decide how it is built, and those are gated above. The `protected` flag keeps
+a push to a branch away from the environment, as it did before this ADR; what
+a push does is decided there and not by an approval.
 
 Project creation also has a backstop in the service. `ProjectService`
 refuses to create a project while approvals are on unless the caller was
@@ -319,19 +443,23 @@ written later. The console says so where approvals are turned on.
 
 Requesting, approving, rejecting, cancelling and the outcome of the run are
 audit events, as are changes to the settings. An approval's event names both
-people. The change itself is audited by its own handler when it runs, under
-the approver's identity, with the request id in the approval's event tying
-the two together.
+people, with `executed`, `failed` or `interrupted` as its outcome. The request
+row owes that event (`audit_due_at`, set in the statement that records the
+outcome) until it is written: if the audit log is unavailable, or the server
+stops first, the background sweep writes it later, at least once, under the
+same request id. The change itself is audited by its own handler when it
+runs, under the approver's identity, with the request id in the approval's
+event tying the two together.
 
 ### D10. What the open-source build includes
 
 Included: the decision, the pending-change record, replay, the approver
-rules of D6, one on/off setting for a fixed set of actions, the API and the
-console view.
+rules of D6, one on/off setting for a fixed set of actions, the API, the
+console view and the host commands of D3.
 
 Left to a separate, stricter authorizer registered in place of the default
 one: a policy per action or per environment, groups of approvers, more than
-one approval for a request, and break-glass. `SensitiveActionAuthorizer` is
+one approval for a request, and break-glass from the console. `SensitiveActionAuthorizer` is
 the extension point: an authorizer may return `RequireApproval` for any
 action, and the mechanism here holds and replays it wherever the handler
 asks through `ApprovalGate::require`.
@@ -341,9 +469,11 @@ asks through `ApprovalGate::require`.
 - An installation with approvals off behaves as before, at the cost of one
   indexed read on the gated endpoints.
 - With approvals on, a single compromised or mistaken administrator account
-  cannot create a project, repoint one, loosen its Compose checks, or put
-  code into a protected environment alone.
-  Two colluding administrators can; that is the stated limit of the control.
+  cannot, through the gated requests of D8, create a project, repoint one,
+  loosen its Compose checks, put code into a protected environment, or obtain
+  the second account that would approve it. The limits of that are below.
+- An installation needs two administrators to turn approvals on, and keeps
+  needing two: with one left, the way out is on the host.
 - Automation that creates projects or changes their source with an API key
   receives `403 APPROVAL_REQUIRED` and waits for a person, as does a CI job
   that deploys to a protected environment; uploads to a protected
@@ -358,6 +488,19 @@ asks through `ApprovalGate::require`.
   cannot apply a stale read, and a request that writes a whole record is
   refused with `409 APPROVED_CHANGE_STALE` when that record changed while it
   waited.
+
+### Limits
+
+- Two administrators who agree with each other can do anything one could.
+- An account prepared before approvals were turned on counts as a person:
+  its password, second factor and role may be old enough by then. Look through
+  the administrators and the identity providers before turning them on.
+- An account an identity provider already lets in belongs to whoever controls
+  that provider.
+- Environment variables are not gated, and some of them change a build. The
+  approver of a request that sets variables sees their names, not their values.
+- An external plugin acts with the permissions it was granted, and whoever has
+  the database or a shell on the host is not held by any of this.
 
 ## Not decided here
 

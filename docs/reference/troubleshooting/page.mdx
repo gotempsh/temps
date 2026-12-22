@@ -158,7 +158,7 @@ Other messages: `TEMPS_ADMIN_EMAIL and TEMPS_ADMIN_PASSWORD_FILE must be configu
 TEMPS_DATABASE_URL=postgresql://... temps reset-admin-password
 ```
 
-This resets the password of the first user with the admin role, then prints a new generated password and asks you to confirm you saved it. Pass `--password` (or `TEMPS_ADMIN_PASSWORD`) to set a specific password non-interactively.
+This resets the password of the first user with the admin role who has not been deleted, then prints a new generated password and asks you to confirm you saved it. Pass `--password` (or `TEMPS_ADMIN_PASSWORD`) to set a specific password non-interactively.
 
 ### An admin lost their authenticator and recovery codes
 
@@ -171,6 +171,22 @@ TEMPS_DATABASE_URL=postgresql://... temps reset-admin-password --clear-mfa
 ```
 
 On top of the password reset, this removes the admin's TOTP secret and recovery codes and signs out all of their sessions. If `require_mfa_for_admins` is on, it is turned off, because an admin without MFA could not sign in with a password otherwise. Enroll MFA again from the **Account** page, then turn the setting back on.
+
+### No administrator is left who can approve a change
+
+While second-person approvals are on, one administrator cannot turn them off, create another administrator or reset a password alone. If you are the only one left, run this on the server:
+
+```bash
+TEMPS_DATABASE_URL=postgresql://... temps approvals disable
+```
+
+It turns approvals off and keeps their other settings. To bring back an administrator whose account was deleted or lost the admin role, and keep approvals on, run:
+
+```bash
+TEMPS_DATABASE_URL=postgresql://... temps restore-admin --email admin@example.com
+```
+
+A restored administrator can approve changes once their second factor and their admin role are both older than the minimum age in the approval settings (24 hours by default). Both commands write an event to the audit log.
 
 ### The GeoLite2 database is missing
 
