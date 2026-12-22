@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-22
+> Generated on: 2026-12-21
 
 ## Installation
 
@@ -942,7 +942,8 @@ Remove a domain
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-d, --domain <domain>` | Domain name | - | Yes |
+| `-d, --domain <domain>` | Domain name | - | No |
+| `--id <id>` | Domain ID: removes that domain only, including a duplicate of another domain with the same name | - | No |
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation prompts (alias for --force) | - | No |
 
@@ -3765,7 +3766,6 @@ Manage API keys for programmatic access
 - `activate` - Activate a deactivated API key
 - `deactivate` - Deactivate an API key
 - `permissions` - List available API key permissions
-- `policy` - How long API keys and project tokens may live on this server
 
 ### `apikeys list` (alias: `ls`)
 
@@ -3847,52 +3847,6 @@ List available API key permissions
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--json` | Output in JSON format | - | No |
-
-### `apikeys policy`
-
-How long API keys and project tokens may live on this server
-
-**Subcommands:**
-
-- `show` - Show the limits
-- `set` - Change the limits (instance admin). Existing keys keep working
-- `report` - List live keys and tokens outside the limits or unused (instance admin)
-
-#### `apikeys policy show`
-
-Show the limits
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--json` | Output in JSON format | - | No |
-
-#### `apikeys policy set`
-
-Change the limits (instance admin). Existing keys keep working
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--max-lifetime <days>` | Most days a new key or token may live, or "none" | - | No |
-| `--require-expiry` | Refuse a new key or token that never expires | - | No |
-| `--no-require-expiry` | Allow them again | - | No |
-| `--unused-after <days>` | Point out keys not used for this many days, or "none" | - | No |
-| `--json` | Output in JSON format | - | No |
-
-#### `apikeys policy report`
-
-List live keys and tokens outside the limits or unused (instance admin)
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--page <n>` | Page number | `1` | No |
-| `--page-size <n>` | Rows per page (max 100) | `20` | No |
 | `--json` | Output in JSON format | - | No |
 
 ## `monitors` (alias: `monitoring`)
