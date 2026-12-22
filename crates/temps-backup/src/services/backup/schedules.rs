@@ -384,17 +384,24 @@ impl BackupService {
     /// Delete a backup schedule. An instance-wide schedule may only be
     /// deleted with [`BackupScheduleAuthority::InstanceAdmin`].
     ///
-    /// Returns the schedule that was deleted, or `None` when another request
-    /// deleted it first.
+    /// Returns the schedule that was deleted. Of two requests for the same one,
+    /// the second gets `NotFound`.
     pub async fn delete_backup_schedule(
         &self,
         id: i32,
         authority: BackupScheduleAuthority,
-    ) -> Result<Option<BackupSchedule>, BackupError> {
-        use sea_orm::EntityTrait;
-
-        // Ensure it exists to preserve previous behavior/logging
-        let schedule = self.get_backup_schedule(id).await?;
+    ) -> Result<BackupSchedule, BackupError> {
+        // Locked until the delete commits: a schedule made instance-wide in
+        // the meantime would otherwise be deleted without the authority for it.
+        let txn = self.db.begin().await?;
+        let schedule = temps_entities::backup_schedules::Entity::find_by_id(id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or_else(|| BackupError::NotFound {
+                resource: "BackupSchedule".to_string(),
+                detail: format!("Backup schedule {id} not found"),
+            })?;
         ensure_schedule_authority(
             authority,
             &format!("backup schedule {id}"),
@@ -403,18 +410,13 @@ impl BackupService {
             "delete",
         )?;
 
-        // Returned by the delete itself, so it is the schedule as it was
-        // removed, whatever changed since it was read above.
-        let deleted = temps_entities::backup_schedules::Entity::delete_by_id(id)
-            .exec_with_returning(self.db.as_ref())
-            .await?
-            .into_iter()
-            .next();
-        if let Some(schedule) = &deleted {
-            info!("Deleted backup schedule: {}", schedule.name);
-        }
+        temps_entities::backup_schedules::Entity::delete_by_id(id)
+            .exec(&txn)
+            .await?;
+        txn.commit().await?;
+        info!("Deleted backup schedule: {}", schedule.name);
         self.fire_lifecycle_reconcile(schedule.s3_source_id);
-        Ok(deleted)
+        Ok(schedule)
     }
 
     /// Attach external services to a backup schedule.

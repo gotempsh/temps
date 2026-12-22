@@ -692,7 +692,42 @@ impl DeploymentTokenService {
             }
         }
 
+        let permissions = match &request.permissions {
+            Some(permissions) => {
+                if let Some(unknown) = permissions
+                    .iter()
+                    .find(|permission| DeploymentTokenPermission::from_str(permission).is_none())
+                {
+                    return Err(DeploymentTokenServiceError::ValidationError(format!(
+                        "Invalid permission: {unknown}"
+                    )));
+                }
+                Some(serde_json::to_value(permissions).map_err(|e| {
+                    DeploymentTokenServiceError::InternalServerError(format!(
+                        "Failed to serialize permissions: {e}"
+                    ))
+                })?)
+            }
+            None => None,
+        };
+
         let previous = DeploymentTokenResponse::from(token.clone());
+        // Everything sent is what is stored: nothing is written, not even
+        // `updated_at`.
+        if name.as_ref().is_none_or(|name| *name == token.name)
+            && request
+                .is_active
+                .is_none_or(|active| active == token.is_active)
+            && request
+                .expires_at
+                .is_none_or(|expiry| expiry == token.expires_at)
+            && (permissions.is_none() || permissions == token.permissions)
+        {
+            return Ok(DeploymentTokenUpdate {
+                current: DeploymentTokenResponse::from(token),
+                previous,
+            });
+        }
         let stored_expiry = token.expires_at;
         let mut token_active: DeploymentTokenActiveModel = token.into();
 
@@ -710,22 +745,8 @@ impl DeploymentTokenService {
                 token_active.expires_at = Set(expires_at);
             }
         }
-        if let Some(ref perms) = request.permissions {
-            // Validate permissions
-            for perm_str in perms {
-                if DeploymentTokenPermission::from_str(perm_str).is_none() {
-                    return Err(DeploymentTokenServiceError::ValidationError(format!(
-                        "Invalid permission: {}",
-                        perm_str
-                    )));
-                }
-            }
-            token_active.permissions = Set(Some(serde_json::to_value(perms).map_err(|e| {
-                DeploymentTokenServiceError::InternalServerError(format!(
-                    "Failed to serialize permissions: {}",
-                    e
-                ))
-            })?));
+        if permissions.is_some() {
+            token_active.permissions = Set(permissions);
         }
         token_active.updated_at = Set(Utc::now());
 

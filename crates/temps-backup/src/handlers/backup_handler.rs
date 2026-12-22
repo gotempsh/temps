@@ -2466,15 +2466,10 @@ async fn delete_backup_schedule(
     let context = audit_context(&auth, &metadata);
     let authority = schedule_authority(&auth);
     run_to_completion(format!("delete backup schedule {id}"), async move {
-        let Some(schedule) = app_state
+        let schedule = app_state
             .backup_service
             .delete_backup_schedule(id, authority)
-            .await?
-        else {
-            return Err(temps_core::error_builder::not_found()
-                .title("Backup schedule not found")
-                .build());
-        };
+            .await?;
         let audit = BackupScheduleDeletedAudit {
             context,
             schedule: BackupScheduleSummary::from(&schedule),
@@ -2807,7 +2802,14 @@ async fn cancel_backup(
     .await?;
 
     let context = audit_context(&auth, &metadata);
-    let schedule_run_id = scoped_backup.backup.schedule_run_id;
+    // Read before anything changes, for the record of a run that is closed.
+    let schedule_run = match scoped_backup.backup.schedule_run_id {
+        Some(run_id) => Some((
+            run_id,
+            app_state.backup_service.schedule_id_for_run(run_id).await?,
+        )),
+        None => None,
+    };
     let cancelled = run_to_completion(format!("cancel backup {id}"), async move {
         let user_id = context.user_id;
         let BackupCancellation {
@@ -2832,35 +2834,24 @@ async fn cancel_backup(
             let audit = BackupCancelledAudit {
                 context,
                 backup_id: id,
-                schedule_run_id,
+                schedule_run_id: schedule_run.map(|(run_id, _)| run_id),
                 run_closed,
             };
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!(backup_id = id, error = %e, "Failed to create audit log for a cancelled backup");
             }
-        } else if let Some(schedule_run_id) = schedule_run_id.filter(|_| run_closed) {
-            match app_state
-                .backup_service
-                .schedule_id_for_run(schedule_run_id)
-                .await
-            {
-                Ok(schedule_id) => {
-                    record_cancelled_schedule_run(
-                        &app_state,
-                        BackupScheduleRunCancelledAudit {
-                            context,
-                            schedule_id,
-                            schedule_run_id,
-                            cancelled_backups: 0,
-                            run_closed,
-                        },
-                    )
-                    .await;
-                }
-                Err(e) => {
-                    error!(schedule_run_id, error = %e, "Failed to read the schedule of a closed backup schedule run for its audit log");
-                }
-            }
+        } else if let Some((schedule_run_id, schedule_id)) = schedule_run.filter(|_| run_closed) {
+            record_cancelled_schedule_run(
+                &app_state,
+                BackupScheduleRunCancelledAudit {
+                    context,
+                    schedule_id,
+                    schedule_run_id,
+                    cancelled_backups: 0,
+                    run_closed,
+                },
+            )
+            .await;
         }
         // Recorded first: what was cancelled stays cancelled.
         match failure {

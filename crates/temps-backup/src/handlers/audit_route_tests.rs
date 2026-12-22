@@ -196,11 +196,13 @@ async fn changing_the_default_destination_records_the_old_and_the_new_one() {
     assert!(first.is_default, "the first source becomes the default");
 
     let uri = format!("/backups/s3-sources/{}/set-default", second.id);
+    let (status, chosen) = fx.send("POST", &uri, "").await;
+    assert_eq!(status, StatusCode::OK, "{chosen}");
     // The second time it already is the default, so nothing changes.
-    for _ in 0..2 {
-        let (status, body) = fx.send("POST", &uri, "").await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-    }
+    let (status, again) = fx.send("POST", &uri, "").await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert!(chosen["updated_at"] != serde_json::Value::Null, "{chosen}");
+    assert_eq!(again, chosen);
 
     let json = fx.only("S3_SOURCE_DEFAULT_CHANGED");
     assert_eq!(json["source_id"], second.id);
@@ -241,6 +243,11 @@ async fn creating_and_deleting_a_schedule_records_what_it_covers() {
         return;
     };
     let source = fx.source("nightly-target").await;
+    let (status, neighbour) = fx
+        .send("POST", "/backups/schedules", &schedule_body(source.id))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{neighbour}");
+    fx.audit.operations.lock().unwrap().clear();
     let (status, created) = fx
         .send("POST", "/backups/schedules", &schedule_body(source.id))
         .await;
@@ -270,6 +277,11 @@ async fn creating_and_deleting_a_schedule_records_what_it_covers() {
     let (status, _) = fx.send("DELETE", &uri, "").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(fx.records().len(), 1);
+
+    let uri = format!("/backups/schedules/{}", neighbour["id"]);
+    let (status, kept) = fx.send("GET", &uri, "").await;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    assert_eq!(kept["name"], neighbour["name"]);
 }
 
 #[tokio::test]
@@ -450,12 +462,12 @@ async fn a_failed_record_does_not_fail_the_deletion() {
         generated_kind: None,
     };
     let db = MockDatabase::new(DatabaseBackend::Postgres)
-        // Read to authorize the request, read by the delete, and deleted.
-        .append_query_results([
-            vec![schedule.clone()],
-            vec![schedule.clone()],
-            vec![schedule],
-        ])
+        // Read to authorize the request, then locked and deleted.
+        .append_query_results([vec![schedule.clone()], vec![schedule]])
+        .append_exec_results([sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }])
         .into_connection();
     let user = temps_entities::users::Model {
         id: 1,

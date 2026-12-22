@@ -89,19 +89,29 @@ impl CliDeviceService {
             })
             .filter(cli_login_sessions::Column::Id.eq(session.id))
             .filter(cli_login_sessions::Column::Status.eq(status::PENDING))
+            .filter(cli_login_sessions::Column::ExpiresAt.gte(now))
             .exec_with_returning(self.db.as_ref())
             .await?;
         match denied.into_iter().next() {
             Some(denied) => Ok(denied),
-            None => Err(already_resolved(
-                load_by_user_code(&self.db, user_code).await?,
-                "deny",
-            )),
+            None => Err(self.not_pending(user_code, "deny").await),
         }
     }
 
-    /// Approve a login that is still pending. One refused, or approved, since
-    /// `session` was read stays as it is: a refusal is final, and the caller
+    /// Why a login read as pending could not be changed: another request
+    /// resolved it, or it expired in between.
+    async fn not_pending(&self, user_code: &str, action: &str) -> CliDeviceFlowError {
+        match load_by_user_code(&self.db, user_code).await {
+            Ok(session) if session.status == status::PENDING => CliDeviceFlowError::Expired {
+                user_code: session.user_code,
+            },
+            Ok(session) => already_resolved(session, action),
+            Err(error) => error,
+        }
+    }
+
+    /// Approve a login that is still pending. One refused, approved or expired
+    /// since `session` was read stays as it is: a refusal is final, and the caller
     /// must withdraw the key it minted.
     pub(crate) async fn approve(
         &self,
@@ -121,11 +131,11 @@ impl CliDeviceService {
             })
             .filter(cli_login_sessions::Column::Id.eq(session.id))
             .filter(cli_login_sessions::Column::Status.eq(status::PENDING))
+            .filter(cli_login_sessions::Column::ExpiresAt.gte(now))
             .exec(self.db.as_ref())
             .await?;
         if approved.rows_affected == 0 {
-            let current = load_by_user_code(&self.db, &session.user_code).await?;
-            return Err(already_resolved(current, "approve"));
+            return Err(self.not_pending(&session.user_code, "approve").await);
         }
         Ok(())
     }

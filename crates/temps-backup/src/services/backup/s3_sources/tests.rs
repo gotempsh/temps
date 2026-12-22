@@ -1339,7 +1339,7 @@ async fn real_database_service() -> Option<(temps_test_utils::TestDatabase, Back
 }
 
 /// The backend pid serving `txn`.
-async fn backend_pid(txn: &sea_orm::DatabaseTransaction) -> i32 {
+pub(in crate::services::backup) async fn backend_pid(txn: &sea_orm::DatabaseTransaction) -> i32 {
     use sea_orm::{ConnectionTrait, Statement};
     txn.query_one(Statement::from_string(
         DatabaseBackend::Postgres,
@@ -1355,7 +1355,10 @@ async fn backend_pid(txn: &sea_orm::DatabaseTransaction) -> i32 {
 /// Wait until some other backend is blocked waiting on a lock `blocker`
 /// holds, so a race test commits the competing transaction only once the
 /// operation under test is provably waiting on it. Bounded: panics after 10s.
-async fn wait_until_blocked_by(db: &sea_orm::DatabaseConnection, blocker: i32) {
+pub(in crate::services::backup) async fn wait_until_blocked_by(
+    db: &sea_orm::DatabaseConnection,
+    blocker: i32,
+) {
     use sea_orm::{ConnectionTrait, Statement};
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {

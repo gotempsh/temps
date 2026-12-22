@@ -270,10 +270,13 @@ mod tests {
                 let svc = EnrollmentTokenService::new(db.connection_arc());
                 Some((db, svc))
             }
-            Err(_) => {
-                println!("Docker/DB not available, skipping test");
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker not available, skipping test: {error}");
                 None
             }
+            Err(error) => panic!("test database setup failed: {error}"),
         }
     }
 

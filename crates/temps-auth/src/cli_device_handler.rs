@@ -516,74 +516,85 @@ pub async fn cli_device_approve(
     );
     let expires_at = Some(now + Duration::days(CLI_KEY_TTL_DAYS));
 
-    let created = state
-        .api_key_service
-        .create_api_key(
-            user.id,
-            CreateApiKeyRequest {
-                project_id: None,
-                environment_id: None,
-                name: key_name,
-                role_type: role_name.clone(),
-                permissions: None,
-                expires_at,
-            },
-        )
-        .await
-        .map_err(
-            |e: ApiKeyServiceError| CliDeviceFlowError::ApiKeyMintFailed {
-                user_id: user.id,
-                reason: e.to_string(),
-            },
-        )?;
+    let user_id = user.id;
+    // On its own task: dropped between minting the key and resolving the login,
+    // the key would stay active with nobody to use it.
+    let user_code = temps_core::detached_write::run_to_completion(
+        format!("approve device login {}", session.id),
+        async move {
+            let created = state
+                .api_key_service
+                .create_api_key(
+                    user_id,
+                    CreateApiKeyRequest {
+                        project_id: None,
+                        environment_id: None,
+                        name: key_name,
+                        role_type: role_name.clone(),
+                        permissions: None,
+                        expires_at,
+                    },
+                )
+                .await
+                .map_err(
+                    |e: ApiKeyServiceError| CliDeviceFlowError::ApiKeyMintFailed {
+                        user_id,
+                        reason: e.to_string(),
+                    },
+                )?;
 
-    // Encrypt the minted API key before persisting it. The column name
-    // (`api_key_plaintext`) is historical — the value is now AES-256-GCM
-    // ciphertext via EncryptionService. A DB read alone (leaked backup,
-    // future SQLi, nosy DBA) no longer yields a usable token.
-    let encrypted_api_key = state
-        .encryption_service
-        .encrypt_string(&created.api_key)
-        .map_err(|e| CliDeviceFlowError::EncryptionFailed {
-            user_id: user.id,
-            reason: e.to_string(),
-        })?;
+            // Encrypt the minted API key before persisting it. The column name
+            // (`api_key_plaintext`) is historical — the value is now AES-256-GCM
+            // ciphertext via EncryptionService. A DB read alone (leaked backup,
+            // future SQLi, nosy DBA) no longer yields a usable token.
+            let encrypted_api_key = state
+                .encryption_service
+                .encrypt_string(&created.api_key)
+                .map_err(|e| CliDeviceFlowError::EncryptionFailed {
+                    user_id,
+                    reason: e.to_string(),
+                })?;
 
-    // Flip the row to approved and stash the (encrypted) key for the next poll.
-    let approval = DeviceApproval {
-        user_id: user.id,
-        api_key_id: created.id,
-        encrypted_api_key,
-    };
-    if let Err(error) = state.cli_device_service.approve(&session, approval).await {
-        // Refused or approved by another request since it was read: this key is
-        // for nobody.
-        if let Err(e) = state
-            .api_key_service
-            .delete_api_key(user.id, created.id)
-            .await
-        {
-            error!(api_key_id = created.id, login_session_id = session.id, error = %e, "Failed to delete the API key of a CLI login that was not approved");
-        }
-        return Err(error.into());
-    }
+            // Flip the row to approved and stash the (encrypted) key for the next poll.
+            let approval = DeviceApproval {
+                user_id,
+                api_key_id: created.id,
+                encrypted_api_key,
+            };
+            if let Err(error) = state.cli_device_service.approve(&session, approval).await {
+                // Refused, approved by another request or expired since it was read:
+                // this key is for nobody.
+                if let Err(e) = state
+                    .api_key_service
+                    .delete_api_key(user_id, created.id)
+                    .await
+                {
+                    error!(api_key_id = created.id, login_session_id = session.id, error = %e, "Failed to delete the API key of a CLI login that was not approved");
+                }
+                return Err(error.into());
+            }
 
-    // Audit the approval as a login event — same shape as cli_login does.
-    let audit = LoginAudit {
-        context: AuditContext {
-            user_id: user.id,
-            ip_address: Some(metadata.ip_address.to_string()),
-            user_agent: metadata.user_agent.as_str().to_string(),
+            // Audit the approval as a login event — same shape as cli_login does.
+            let audit = LoginAudit {
+                context: AuditContext {
+                    user_id,
+                    ip_address: Some(metadata.ip_address.to_string()),
+                    user_agent: metadata.user_agent.as_str().to_string(),
+                },
+                success: true,
+                login_method: CLI_DEVICE_LOGIN_METHOD.to_string(),
+            };
+            if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+                error!("Failed to create CLI device approve audit log: {}", e);
+            }
+
+            Ok::<_, Problem>(session.user_code)
         },
-        success: true,
-        login_method: CLI_DEVICE_LOGIN_METHOD.to_string(),
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create CLI device approve audit log: {}", e);
-    }
+    )
+    .await?;
 
     Ok(Json(CliDeviceApproveResponse {
-        user_code: session.user_code,
+        user_code,
         status: status::APPROVED.to_string(),
     }))
 }
@@ -1498,6 +1509,24 @@ mod tests {
         /// login stays refused and the key is withdrawn.
         #[tokio::test]
         async fn a_login_denied_during_its_approval_stays_denied_and_gets_no_key() {
+            approval_that_loses("status = 'denied'", StatusCode::CONFLICT, status::DENIED).await;
+        }
+
+        /// The CLI can no longer collect the key of a login that expired while
+        /// the key was being minted.
+        #[tokio::test]
+        async fn a_login_that_expires_during_its_approval_gets_no_key() {
+            approval_that_loses(
+                "expires_at = now() - interval '1 minute'",
+                StatusCode::GONE,
+                status::PENDING,
+            )
+            .await;
+        }
+
+        /// Approve a login that `change` (SQL) alters between the approval's read
+        /// and its write.
+        async fn approval_that_loses(change: &str, expected: StatusCode, left_as: &str) {
             use sea_orm::{ConnectionTrait, PaginatorTrait};
             let test_db = match TestDatabase::with_migrations().await {
                 Ok(db) => db,
@@ -1532,13 +1561,12 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::OK, "{started}");
-            // The refusal commits between the approval's read and its write.
-            db.execute_unprepared(
-                "CREATE FUNCTION deny_login() RETURNS trigger LANGUAGE plpgsql AS
-                    $$ BEGIN UPDATE cli_login_sessions SET status = 'denied'; RETURN NEW; END $$;
-                 CREATE TRIGGER deny_login AFTER INSERT ON api_keys
-                    FOR EACH ROW EXECUTE FUNCTION deny_login();",
-            )
+            db.execute_unprepared(&format!(
+                "CREATE FUNCTION change_login() RETURNS trigger LANGUAGE plpgsql AS
+                    $$ BEGIN UPDATE cli_login_sessions SET {change}; RETURN NEW; END $$;
+                 CREATE TRIGGER change_login AFTER INSERT ON api_keys
+                    FOR EACH ROW EXECUTE FUNCTION change_login();"
+            ))
             .await
             .unwrap();
             audit.records.lock().unwrap().clear();
@@ -1551,14 +1579,14 @@ mod tests {
                 Some(serde_json::json!({ "user_code": started["user_code"] })),
             )
             .await;
-            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(status, expected, "{body}");
 
             let login = temps_entities::cli_login_sessions::Entity::find()
                 .one(db.as_ref())
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(login.status, status::DENIED);
+            assert_eq!(login.status, left_as);
             assert!(login.api_key_plaintext.is_none());
             let keys = temps_entities::api_keys::Entity::find()
                 .count(db.as_ref())

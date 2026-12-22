@@ -352,6 +352,9 @@ impl From<SandboxError> for Problem {
                     .with_title("Only Dedicated Nodes Available For Sandboxes")
                     .with_detail(error.to_string())
             }
+            SandboxError::ProjectChanged { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Sandbox Project Changed")
+                .with_detail(error.to_string()),
             SandboxError::RuntimeEnvironmentNotFound { .. } => {
                 problemdetails::new(StatusCode::NOT_FOUND)
                     .with_title("Sandbox Runtime Environment Not Found")
@@ -3416,17 +3419,16 @@ pub async fn issue_runtime_environment(
         project_access_guard!(auth, project_id, state.project_access_checker);
     }
     let user_id = auth.user_id();
+    let authorized_project = sandbox.project_id;
     let context = super::preview_access::audit_context(user_id, &metadata);
     let operation = format!("issue the runtime credentials of sandbox {id}");
     let variables = run_to_completion(operation, async move {
-        // The project the credentials were issued for, which can have changed
-        // since the sandbox was read above.
         let IssuedRuntimeEnvironment {
             project_id,
             variables,
         } = state
             .sandbox_service
-            .runtime_environment(user_id, &id)
+            .runtime_environment(user_id, &id, authorized_project)
             .await?;
         let mut variable_names: Vec<String> = variables.keys().cloned().collect();
         variable_names.sort_unstable();

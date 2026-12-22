@@ -808,8 +808,14 @@ impl GitProviderManager {
             .filter(git_providers::Column::Id.eq(provider_id))
             .filter(git_providers::Column::IsActive.eq(!active))
             .exec_with_returning(self.db.as_ref())
-            .await?;
-        Ok(changed.into_iter().next())
+            .await?
+            .into_iter()
+            .next();
+        if changed.is_none() {
+            // Switched by another request, or deleted: that is not a success.
+            self.get_provider(provider_id).await?;
+        }
+        Ok(changed)
     }
 
     /// Permanently delete a git provider (hard delete).

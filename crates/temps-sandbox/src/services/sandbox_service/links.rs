@@ -22,13 +22,21 @@ impl SandboxService {
     /// The sandbox row is the authorization boundary. A caller cannot pass a
     /// different project ID and use sandbox ownership to reveal that project's
     /// credentials. Application workspaces keep `project_id` synchronized to
-    /// their primary project when they are prepared.
+    /// their primary project when they are prepared, so the attached project
+    /// can change: `authorized_project` is the one the caller was checked
+    /// against, and nothing is issued for any other.
     pub async fn runtime_environment(
         &self,
         user_id: i32,
         sandbox_public_id: &str,
+        authorized_project: Option<i32>,
     ) -> Result<IssuedRuntimeEnvironment, SandboxError> {
         let row = self.find_by_public_id(sandbox_public_id, user_id).await?;
+        if row.project_id != authorized_project {
+            return Err(SandboxError::ProjectChanged {
+                sandbox_id: sandbox_public_id.to_string(),
+            });
+        }
         let project_id = row.project_id.ok_or_else(|| SandboxError::Validation {
             message: format!(
                 "sandbox {sandbox_public_id} is not attached to a project; attach a project before requesting database runtime variables"

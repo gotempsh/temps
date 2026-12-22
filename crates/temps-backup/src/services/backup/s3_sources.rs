@@ -402,12 +402,16 @@ impl BackupService {
         lock_default_source_assignment(&txn).await?;
         // Checked under the lock: a source deleted in the meantime must not
         // leave the install with the old default cleared and no new one.
-        if temps_entities::s3_sources::Entity::find_by_id(id)
+        let source = temps_entities::s3_sources::Entity::find_by_id(id)
             .one(&txn)
             .await?
-            .is_none()
-        {
-            return Err(s3_source_not_found(id));
+            .ok_or_else(|| s3_source_not_found(id))?;
+        // Already the default: nothing is written, not even `updated_at`.
+        if source.is_default {
+            return Ok(DefaultS3SourceChange {
+                previous: Some(source.clone()),
+                source,
+            });
         }
         let previous = temps_entities::s3_sources::Entity::find()
             .filter(temps_entities::s3_sources::Column::IsDefault.eq(true))
@@ -1331,4 +1335,4 @@ pub(crate) fn explain_internal_endpoint(endpoint: Option<&str>, cause: String) -
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

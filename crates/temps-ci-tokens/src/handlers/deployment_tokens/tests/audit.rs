@@ -289,8 +289,9 @@ async fn updating_a_token_records_only_what_changed() {
 #[tokio::test]
 async fn an_update_that_changes_nothing_is_not_recorded() {
     let audit = Arc::new(RecordingAudit::default());
+    // Only the locked read is answered: a write would fail.
     let db = MockDatabase::new(DatabaseBackend::Postgres)
-        .append_query_results([vec![row()], vec![row()]])
+        .append_query_results([vec![row()]])
         .into_connection();
     let (status, body) = send(
         db,

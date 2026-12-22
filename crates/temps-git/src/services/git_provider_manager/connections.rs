@@ -292,8 +292,14 @@ impl GitProviderManager {
             .filter(git_provider_connections::Column::Id.eq(connection_id))
             .filter(git_provider_connections::Column::IsActive.eq(!active))
             .exec_with_returning(self.db.as_ref())
-            .await?;
-        Ok(changed.into_iter().next())
+            .await?
+            .into_iter()
+            .next();
+        if changed.is_none() {
+            // Switched by another request, or deleted: that is not a success.
+            self.get_connection(connection_id).await?;
+        }
+        Ok(changed)
     }
 
     /// Permanently delete a git provider connection (hard delete) and return
@@ -337,16 +343,19 @@ impl GitProviderManager {
             )));
         }
 
+        // Together, or a failed delete would leave the connection without its
+        // repositories.
+        let txn = self.db.begin().await?;
         // Delete repositories associated with this connection
         repositories::Entity::delete_many()
             .filter(repositories::Column::GitProviderConnectionId.eq(Some(connection_id)))
-            .exec(self.db.as_ref())
+            .exec(&txn)
             .await?;
 
         // Delete the connection
         // Another request can have deleted it first: that one reports it.
-        git_provider_connections::Entity::delete_by_id(connection_id)
-            .exec_with_returning(self.db.as_ref())
+        let deleted = git_provider_connections::Entity::delete_by_id(connection_id)
+            .exec_with_returning(&txn)
             .await?
             .into_iter()
             .next()
@@ -354,6 +363,8 @@ impl GitProviderManager {
                 GitProviderManagerError::ConnectionNotFound(format!(
                     "git connection {connection_id} was already deleted"
                 ))
-            })
+            })?;
+        txn.commit().await?;
+        Ok(deleted)
     }
 }
