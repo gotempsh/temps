@@ -3514,6 +3514,7 @@ mod tests {
             image_id: "sha256:built".into(),
             scanner: "trivy".into(),
             scanner_version: Some("0.58.1".into()),
+            database_updated_at: None,
             findings: Vec::new(),
         })
         .unwrap();

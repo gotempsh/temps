@@ -90,6 +90,11 @@ pub struct ImageScanReport {
     pub scanner: String,
     #[serde(default)]
     pub scanner_version: Option<String>,
+    /// When the vulnerability database the scan used was published. `None`
+    /// when the node could not tell, or runs an agent that does not report it.
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub database_updated_at: Option<chrono::DateTime<chrono::Utc>>,
     pub findings: Vec<ImageScanFinding>,
 }
 

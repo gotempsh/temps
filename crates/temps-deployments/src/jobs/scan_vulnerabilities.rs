@@ -741,6 +741,7 @@ mod tests {
             image_id: "sha256:built".to_string(),
             scanner: "trivy".to_string(),
             scanner_version: Some("0.58.1".to_string()),
+            database_updated_at: None,
             findings: (0..findings)
                 .map(|index| ImageScanFinding {
                     vulnerability_id: format!("CVE-2000-{index:04}"),
