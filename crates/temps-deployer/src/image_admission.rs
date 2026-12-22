@@ -9,6 +9,10 @@
 //! the host that will run it: ordinary deployments, rollbacks, promotions,
 //! extra replicas, replicas on worker nodes, and runs of `job` crons.
 //!
+//! A cron's run is asked about once, when it comes due. The answer holds for
+//! that run and its retries, which all use the image that was checked; the next
+//! run asks again.
+//!
 //! [`temps_core::DeploymentGate`] answers an earlier question. It runs before a
 //! deployment starts, when the image may not have been built or pulled yet, so
 //! it cannot say anything about the image's content.

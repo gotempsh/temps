@@ -284,18 +284,18 @@ impl DeploymentService {
         &self,
         image: &str,
         image_use: crate::services::image_check::ImageUse,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, crate::services::image_check::ImageCheckError> {
         let Some(admission) = self.image_admission.get() else {
             return Ok(None);
         };
-        let host: Result<Arc<dyn temps_deployer::ImageBuilder>, String> = match image_use.node_id {
+        let host = match image_use.node_id {
             None => Ok(self.image_builder.clone()),
             Some(node_id) => match self.container_operations_for_node(Some(node_id)).await {
                 Ok(operations) => match operations.runtime_health_remote() {
-                    Some(remote) => Ok(remote),
-                    None => Err(format!("node {node_id} has no agent")),
+                    Some(remote) => Ok(remote as Arc<dyn temps_deployer::ImageBuilder>),
+                    None => Err(format!("node {node_id} has no agent").into()),
                 },
-                Err(error) => Err(error.to_string()),
+                Err(error) => Err(error.into()),
             },
         };
         crate::services::image_check::check_image(

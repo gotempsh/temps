@@ -23,19 +23,67 @@ pub struct ImageUse {
     pub node_id: Option<i32>,
 }
 
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Why a container must not be created from an image. Shown to the project's
+/// members, in a deployment's log or with a cron's run.
+#[derive(Debug, thiserror::Error)]
+pub enum ImageCheckError {
+    /// The plugin's own words.
+    #[error("{reason}")]
+    Refused { reason: String },
+    #[error("Image '{image}' could not be read on {place}: {source}")]
+    Unreadable {
+        image: String,
+        place: String,
+        source: BoxError,
+    },
+    #[error("Image '{image}' could not be checked: {source}")]
+    CheckFailed { image: String, source: BoxError },
+    #[error("The check on image '{image}' did not finish within {minutes} minutes")]
+    TooSlow { image: String, minutes: u64 },
+}
+
 /// [`check_image`] for a caller that has a node id and no access to its image
 /// store.
 #[async_trait]
 pub trait ImageCheck: Send + Sync {
     /// `Ok(None)`: no rule applies, run the image by its name. `Ok(Some(id))`:
     /// run exactly this image ID. `Err`: do not run it, and why.
-    async fn check(&self, image: &str, image_use: ImageUse) -> Result<Option<String>, String>;
+    async fn check(
+        &self,
+        image: &str,
+        image_use: ImageUse,
+    ) -> Result<Option<String>, ImageCheckError>;
 }
 
 #[async_trait]
 impl ImageCheck for crate::services::DeploymentService {
-    async fn check(&self, image: &str, image_use: ImageUse) -> Result<Option<String>, String> {
+    async fn check(
+        &self,
+        image: &str,
+        image_use: ImageUse,
+    ) -> Result<Option<String>, ImageCheckError> {
         self.check_image_on_node(image, image_use).await
+    }
+}
+
+/// How long a check may take before somebody is told what is being waited for.
+const QUIET_CHECK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Awaits `check`, which can take minutes when it looks inside the image, and
+/// runs `explain` once if it is a slow one.
+pub(crate) async fn explained_when_slow<T>(
+    check: impl std::future::Future<Output = T>,
+    explain: impl std::future::Future<Output = ()>,
+) -> T {
+    tokio::pin!(check);
+    match tokio::time::timeout(QUIET_CHECK, &mut check).await {
+        Ok(checked) => checked,
+        Err(_) => {
+            explain.await;
+            check.await
+        }
     }
 }
 
@@ -51,20 +99,18 @@ impl ImageCheck for crate::services::DeploymentService {
 /// digests a worker does not have.
 pub(crate) async fn check_image(
     admission: &dyn ImageAdmission,
-    host: Result<Arc<dyn ImageBuilder>, String>,
+    host: Result<Arc<dyn ImageBuilder>, BoxError>,
     own_copy: Option<&dyn ImageBuilder>,
     image: &str,
     image_use: ImageUse,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, ImageCheckError> {
     let identified = match host {
         Ok(host) => match host.image_identity(image).await {
-            Ok(identity) if identity.id.is_empty() => {
-                Err("the host reported no image ID".to_string())
-            }
+            Ok(identity) if identity.id.is_empty() => Err("the host reported no image ID".into()),
             Ok(identity) => Ok((host, identity)),
-            Err(error) => Err(error.to_string()),
+            Err(error) => Err(error.into()),
         },
-        Err(reason) => Err(reason),
+        Err(error) => Err(error),
     };
     let (subject, image_id) = match identified {
         Ok((host, mut identity)) => {
@@ -79,17 +125,21 @@ pub(crate) async fn check_image(
             };
             (subject, Ok(image_id))
         }
-        Err(reason) => {
+        Err(source) => {
             let place = match image_use.node_id {
                 Some(node_id) => format!("node {node_id}"),
                 None => "the control plane".to_string(),
             };
-            let reason = format!("Image '{image}' could not be read on {place}: {reason}");
+            let error = ImageCheckError::Unreadable {
+                image: image.to_string(),
+                place,
+                source,
+            };
             let subject = AdmissionSubject::UnidentifiedImage {
                 reference: image.to_string(),
-                reason: reason.clone(),
+                reason: error.to_string(),
             };
-            (subject, Err(reason))
+            (subject, Err(error))
         }
     };
     let decision = admission
@@ -104,8 +154,11 @@ pub(crate) async fn check_image(
     match decision {
         Ok(ImageAdmissionDecision::NotApplicable) => Ok(None),
         Ok(ImageAdmissionDecision::Admit) => image_id.map(Some),
-        Ok(ImageAdmissionDecision::Refuse { reason }) => Err(reason),
-        Err(error) => Err(format!("Image '{image}' could not be checked: {error}")),
+        Ok(ImageAdmissionDecision::Refuse { reason }) => Err(ImageCheckError::Refused { reason }),
+        Err(source) => Err(ImageCheckError::CheckFailed {
+            image: image.to_string(),
+            source,
+        }),
     }
 }
 
@@ -218,6 +271,26 @@ mod tests {
         node_id: Some(9),
     };
 
+    #[tokio::test(start_paused = true)]
+    async fn only_a_slow_check_is_explained_and_it_is_not_asked_twice() {
+        for (seconds, explained) in [(1, false), (60, true)] {
+            let asked = std::cell::Cell::new(0);
+            let said = std::cell::Cell::new(0);
+            let answer = explained_when_slow(
+                async {
+                    asked.set(asked.get() + 1);
+                    tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                    "answer"
+                },
+                async { said.set(said.get() + 1) },
+            )
+            .await;
+            assert_eq!(answer, "answer");
+            assert_eq!(asked.get(), 1);
+            assert_eq!(said.get() == 1, explained);
+        }
+    }
+
     #[tokio::test]
     async fn an_admitted_image_is_named_by_its_id() {
         let admission = answering(Ok(ImageAdmissionDecision::Admit));
@@ -229,7 +302,7 @@ mod tests {
             ON_WORKER,
         )
         .await;
-        assert_eq!(checked, Ok(Some("sha256:a".to_string())));
+        assert_eq!(checked.expect("admitted").as_deref(), Some("sha256:a"));
         let asked = admission.asked.lock().unwrap();
         assert_eq!(
             (
@@ -261,7 +334,7 @@ mod tests {
                 ON_WORKER,
             )
             .await;
-            assert!(checked.expect_err("refused").contains(reason));
+            assert!(checked.expect_err("refused").to_string().contains(reason));
         }
     }
 
@@ -269,16 +342,18 @@ mod tests {
     /// environment without a rule is not affected.
     #[tokio::test]
     async fn an_image_that_cannot_be_read_runs_only_where_there_is_no_rule() {
-        let unreadable: [Result<Arc<dyn ImageBuilder>, String>; 3] = [
-            Err("no agent".to_string()),
-            Ok(Arc::new(Store(None))),
-            Ok(holding("", &[])),
+        type Host = fn() -> Result<Arc<dyn ImageBuilder>, BoxError>;
+        let unreadable: [Host; 3] = [
+            || Err("no agent".into()),
+            || Ok(Arc::new(Store(None))),
+            || Ok(holding("", &[])),
         ];
         for host in unreadable {
             let admission = answering(Ok(ImageAdmissionDecision::Admit));
-            let refused = check_image(&admission, host.clone(), None, "app:1", ON_WORKER).await;
+            let refused = check_image(&admission, host(), None, "app:1", ON_WORKER).await;
             assert!(refused
                 .expect_err("refused")
+                .to_string()
                 .contains("could not be read on node 9"));
             assert!(matches!(
                 admission.asked.lock().unwrap()[0].subject,
@@ -286,8 +361,8 @@ mod tests {
             ));
 
             let no_rule = answering(Ok(ImageAdmissionDecision::NotApplicable));
-            let carried_on = check_image(&no_rule, host, None, "app:1", ON_WORKER).await;
-            assert_eq!(carried_on, Ok(None));
+            let carried_on = check_image(&no_rule, host(), None, "app:1", ON_WORKER).await;
+            assert_eq!(carried_on.expect("no rule"), None);
         }
     }
 

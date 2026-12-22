@@ -33,6 +33,7 @@ use crate::services::cron_jobs::{
     CronJobColumns, JobDispatch, CRON_OWNER_KIND, RECORD_RUN_FINALIZER,
 };
 use crate::services::deployment_token_service::DeploymentTokenService;
+use crate::services::image_check::{explained_when_slow, ImageCheck, ImageCheckError, ImageUse};
 use crate::services::sensitive_envelope::{read_sealed, SensitiveEnvelopeError};
 use temps_core::CronConcurrencyPolicy;
 use temps_entities::{environments, nodes, projects};
@@ -159,6 +160,11 @@ const CRON_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// [`MAX_CONCURRENT_CRON_RUNS`] slots, until this expires.
 const CRON_REQUEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+/// Upper bound on checking the image of one `job` run. The run waits for the
+/// answer in one of the [`MAX_CONCURRENT_CRON_RUNS`] slots, so it may hold it
+/// no longer than an HTTP call can.
+const JOB_IMAGE_CHECK_TIMEOUT: Duration = CRON_REQUEST_TIMEOUT;
+
 /// Age past which an HTTP call still recorded as `running` no longer stops
 /// the cron's next occurrence: the server making it stopped before it could
 /// record the answer. Longer than any call can take, so a call that is
@@ -217,7 +223,7 @@ pub struct DatabaseCronConfigService {
     /// Asked before a `job` run starts a container from the deployment's
     /// image. Set from `initialize_plugin_services`, and only when a plugin
     /// checks images. Unset means there is nothing to ask.
-    image_check: OnceLock<Arc<dyn crate::services::image_check::ImageCheck>>,
+    image_check: OnceLock<Arc<dyn ImageCheck>>,
     /// Results and alarms of `http` calls the database could not take when
     /// the call ended, written again on every sweep before anything is
     /// claimed ([`pending_completions`]).
@@ -525,7 +531,7 @@ impl DatabaseCronConfigService {
     }
 
     /// Wire in the check on the image of `job` runs.
-    pub fn set_image_check(&self, check: Arc<dyn crate::services::image_check::ImageCheck>) {
+    pub fn set_image_check(&self, check: Arc<dyn ImageCheck>) {
         let _ = self.image_check.set(check);
     }
 
@@ -1774,23 +1780,23 @@ impl DatabaseCronConfigService {
         // the deployment: what a check lets through is run by its image ID.
         let mut image = target.image.clone();
         if let Some(check) = self.image_check.get() {
-            let image_use = crate::services::image_check::ImageUse {
+            let image_use = ImageUse {
                 project_id: cron.project_id,
                 environment_id: cron.environment_id,
                 deployment_id: target.deployment_id,
                 node_id: target.container_node_id,
             };
-            match check.check(&target.image, image_use).await {
+            match check_job_image(check.as_ref(), &target.image, image_use).await {
                 Ok(None) => {}
                 Ok(Some(image_id)) => image = image_id,
-                Err(reason) => {
-                    warn!(cron_id = cron.id, %reason, "job cron run refused: its image may not run");
+                Err(error) => {
+                    warn!(cron_id = cron.id, %error, "job cron run refused: its image may not run");
                     return self
                         .record_job_outcome(
                             cron,
                             now,
                             cron_executions::STATE_FAILED,
-                            format!("ImageRefused: {reason}"),
+                            format!("ImageRefused: {error}"),
                         )
                         .await;
                 }
@@ -2340,8 +2346,34 @@ pub(crate) fn after_due(
     }
 }
 
+/// Ask about the image of one `job` run, for at most [`JOB_IMAGE_CHECK_TIMEOUT`].
+async fn check_job_image(
+    check: &dyn ImageCheck,
+    image: &str,
+    image_use: ImageUse,
+) -> Result<Option<String>, ImageCheckError> {
+    let explained = explained_when_slow(check.check(image, image_use), async {
+        info!(
+            environment_id = image_use.environment_id,
+            deployment_id = image_use.deployment_id,
+            image,
+            "a job cron run is waiting for the check on its image"
+        );
+    });
+    tokio::time::timeout(JOB_IMAGE_CHECK_TIMEOUT, explained)
+        .await
+        .unwrap_or_else(|_| {
+            Err(ImageCheckError::TooSlow {
+                image: image.to_string(),
+                minutes: JOB_IMAGE_CHECK_TIMEOUT.as_secs() / 60,
+            })
+        })
+}
+
 #[cfg(test)]
 mod tests {
+    mod image_check;
+
     use super::*;
 
     mod concurrency;
@@ -4522,84 +4554,6 @@ mod tests {
         assert_eq!(
             executions[0].output_tail.as_deref(),
             Some("report written\n")
-        );
-    }
-
-    /// A run starts a container of its own, so its image is checked like a
-    /// replica's, and it runs the image that was checked.
-    #[tokio::test]
-    async fn a_job_run_uses_the_checked_image_and_a_refused_one_does_not_start() {
-        use crate::services::image_check::{ImageCheck, ImageUse};
-
-        struct Answers(Result<Option<String>, String>, ImageUse);
-        #[async_trait]
-        impl ImageCheck for Answers {
-            async fn check(
-                &self,
-                image: &str,
-                image_use: ImageUse,
-            ) -> Result<Option<String>, String> {
-                assert_eq!(image, "registry.example.test/shop:41");
-                assert_eq!(image_use, self.1);
-                self.0.clone()
-            }
-        }
-
-        let Ok(test_db) = TestDatabase::with_migrations().await else {
-            println!("Docker not available, skipping");
-            return;
-        };
-        let db = test_db.connection_arc();
-        let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Allow).await;
-        let environment = environments::Entity::find_by_id(cron.environment_id)
-            .one(db.as_ref())
-            .await
-            .expect("query")
-            .expect("environment");
-        let image_use = ImageUse {
-            project_id: cron.project_id,
-            environment_id: cron.environment_id,
-            deployment_id: environment.current_deployment_id.expect("deployed"),
-            node_id: None,
-        };
-        let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
-        let due = Utc::now() - chrono::Duration::seconds(5);
-
-        let refusing = cron_service(&db);
-        let plane = nodeless_plane(&db);
-        refusing.set_workload_plane(plane.clone());
-        refusing.set_image_check(Arc::new(Answers(Err("not signed".to_string()), image_use)));
-        refusing
-            .dispatch_job(&cron, due, Utc::now())
-            .await
-            .expect("recorded");
-        assert!(plane.list_active(&owner).await.expect("active").is_empty());
-        let executions = executions_of(db.as_ref(), cron.id).await;
-        assert_eq!(executions.len(), 1);
-        assert_eq!(
-            executions[0].state.as_deref(),
-            Some(cron_executions::STATE_FAILED)
-        );
-        assert_eq!(
-            executions[0].error_message.as_deref(),
-            Some("ImageRefused: not signed")
-        );
-
-        let admitting = cron_service(&db);
-        admitting.set_workload_plane(plane.clone());
-        admitting.set_image_check(Arc::new(Answers(
-            Ok(Some("sha256:checked".to_string())),
-            image_use,
-        )));
-        admitting
-            .dispatch_job(&cron, due, Utc::now())
-            .await
-            .expect("dispatched");
-        let active = plane.list_active(&owner).await.expect("active");
-        assert_eq!(active.len(), 1);
-        assert_eq!(
-            active[0].spec.artifact,
-            temps_workload::Artifact::oci("sha256:checked")
         );
     }
 
