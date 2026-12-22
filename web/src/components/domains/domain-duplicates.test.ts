@@ -4,8 +4,10 @@
 import { expect, test } from 'bun:test'
 import {
   countDuplicates,
+  deleteConsequences,
   duplicateLabel,
   isDuplicateDomain,
+  isServedWildcard,
 } from './domain-duplicates'
 
 test('a superseded row is labelled with the name it duplicates', () => {
@@ -19,6 +21,28 @@ test('a live row has no duplicate label', () => {
     expect(isDuplicateDomain(live)).toBe(false)
     expect(duplicateLabel(live)).toBeNull()
   }
+})
+
+test('deleting says whether the row is the duplicate or the domain in use', () => {
+  const duplicate = deleteConsequences({
+    id: 9,
+    duplicate_of: 'app.example.com',
+  })
+  expect(duplicate).toContain('duplicate with ID 9')
+  expect(duplicate).toContain('the domain in use is not touched')
+  const live = deleteConsequences({ id: 7, duplicate_of: null })
+  expect(live).toContain('the domain in use (ID 7)')
+  expect(live).toContain('All TLS certificates')
+})
+
+test('a wildcard set aside as a duplicate serves nothing', () => {
+  const wildcard = { is_wildcard: true, status: 'active' }
+  expect(isServedWildcard(wildcard)).toBe(true)
+  expect(isServedWildcard({ ...wildcard, status: 'pending' })).toBe(false)
+  expect(isServedWildcard({ ...wildcard, is_wildcard: false })).toBe(false)
+  expect(isServedWildcard({ ...wildcard, duplicate_of: '*.example.com' })).toBe(
+    false
+  )
 })
 
 test('duplicates are counted for the note above the list', () => {

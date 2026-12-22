@@ -4479,6 +4479,41 @@ fn a_base_name_wildcard_covers_a_host_only_when_it_lists_it() {
     );
 }
 
+/// An expired certificate whose key is missing is never served, so the
+/// wildcard beside it covers the host and nothing is ordered; alone it is
+/// still the host's record.
+#[tokio::test]
+async fn a_certificate_without_its_key_does_not_hide_the_wildcard() {
+    use sea_orm::{ActiveModelTrait, Set};
+    let Some((test_db, _)) =
+        domains_test_service("a_certificate_without_its_key_does_not_hide_the_wildcard").await
+    else {
+        return;
+    };
+    let db = test_db.connection();
+    let now = Utc::now();
+    let row = |name: &str, key: Option<&str>, days: i64| temps_entities::domains::ActiveModel {
+        status: Set("active".to_string()),
+        certificate: Set(Some("CERT".to_string())),
+        private_key: Set(key.map(str::to_string)),
+        expiration_time: Set(Some(now + chrono::Duration::days(days))),
+        ..domain_row(name)
+    };
+    let state = || certificate_state_in(db, "app.example.com", Listener::ControlPlane, now);
+    row("app.example.com", None, -1)
+        .insert(db)
+        .await
+        .expect("the row without a key");
+    assert_eq!(state().await, Ok(CertificateState::Recorded));
+
+    row("*.example.com", Some("KEY"), 30)
+        .insert(db)
+        .await
+        .expect("the wildcard");
+
+    assert_eq!(state().await, Ok(CertificateState::Covered));
+}
+
 /// A report built from an earlier consent describes that consent's
 /// listener (a consent moved from address A to B): planning must not use
 /// A, however late the report was written, so node 0 counts as not

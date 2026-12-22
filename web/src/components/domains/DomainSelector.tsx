@@ -27,6 +27,7 @@ import { useSettings } from '@/hooks/useSettings'
 import { useQuery } from '@tanstack/react-query'
 import { Check, ChevronsUpDown, Cloud, Globe } from 'lucide-react'
 import { useState } from 'react'
+import { isDuplicateDomain } from './domain-duplicates'
 
 interface DomainSelectorProps {
   /** Currently selected domain string (e.g. "example.com" or "*.example.com") */
@@ -68,7 +69,8 @@ export function DomainSelector({
     enabled: open,
   })
 
-  const domains = data?.domains ?? []
+  // A duplicate keeps its old status but is never served.
+  const domains = (data?.domains ?? []).filter((d) => !isDuplicateDomain(d))
   const { data: platformSettings } = useSettings()
 
   // Names a tunnel carries need no certificate (ADR 058 D10): each tunnel's

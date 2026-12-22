@@ -1666,3 +1666,97 @@ async fn create_domain_http_normalizes_mixed_trailing_whitespace_and_dots() {
         .as_deref()
         .is_some_and(|error| error.contains("simulated provisioning failure")));
 }
+
+/// While `POST /domains` audits the row it made, someone deletes that row and
+/// adds the name again.
+struct RecreatingAudit(Arc<sea_orm::DatabaseConnection>);
+
+#[async_trait]
+impl AuditLogger for RecreatingAudit {
+    async fn create_audit_log(
+        &self,
+        _operation: &dyn AuditOperation,
+    ) -> temps_core::AuditResult<()> {
+        use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+        temps_entities::domains::Entity::delete_many()
+            .exec(self.0.as_ref())
+            .await
+            .expect("delete");
+        temps_entities::domains::ActiveModel {
+            domain: Set("app.example.com".to_string()),
+            status: Set("pending".to_string()),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        }
+        .insert(self.0.as_ref())
+        .await
+        .expect("add it again");
+        Ok(())
+    }
+}
+
+/// The request orders for the row it made, never for one that has its name
+/// by then.
+#[tokio::test]
+async fn creating_a_domain_never_orders_for_a_row_added_since() {
+    use sea_orm::EntityTrait;
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Docker unavailable; skipping recreated domain test: {error}");
+            return;
+        }
+        Err(error) => panic!("failed to create test database: {error}"),
+    };
+    let db = test_db.db.clone();
+    let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
+    let repository = Arc::new(DefaultCertificateRepository::new(
+        db.clone(),
+        encryption.clone(),
+    ));
+    let provider = Arc::new(FailingProvisionProvider);
+    let state = Arc::new(DomainAppState {
+        tls_service: Arc::new(TlsService::new(repository.clone(), provider.clone()).unwrap()),
+        repository: repository.clone(),
+        domain_service: Arc::new(DomainService::new(
+            db.clone(),
+            provider,
+            repository,
+            encryption,
+        )),
+        dns_provider_service: None,
+        audit_service: Arc::new(RecreatingAudit(db.clone())),
+        telemetry: Arc::new(NoopTelemetryReporter),
+        sensitive_action_authorizer: Arc::new(AllowAllSensitiveActions),
+        address_records: unused_address_records(),
+    });
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri("/domains")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"domain":"App.example.com"}"#))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(auth(vec![temps_auth::Permission::DomainsCreate]));
+    request.extensions_mut().insert(metadata());
+
+    let response = temps_domains::configure_routes()
+        .with_state(state)
+        .oneshot(request)
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let rows = temps_entities::domains::Entity::find()
+        .all(db.as_ref())
+        .await
+        .unwrap();
+    let [added] = rows.as_slice() else {
+        panic!("{rows:?}");
+    };
+    assert_ne!(json["id"], added.id, "{json}");
+    assert_eq!(added.last_error, None, "nothing was ordered for it");
+}

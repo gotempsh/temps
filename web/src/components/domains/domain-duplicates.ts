@@ -21,6 +21,29 @@ export function duplicateLabel(domain: DuplicateFields): string | null {
     : null
 }
 
+/**
+ * What deleting this row does. A duplicate can have the very name of the live
+ * row, so the text says which of the two it is.
+ */
+export function deleteConsequences(
+  domain: Pick<DomainResponse, 'id' | 'duplicate_of'>
+): string {
+  return domain.duplicate_of != null
+    ? `This is the duplicate with ID ${domain.id}. Only this row and its own certificates are removed; the domain in use is not touched.`
+    : `This is the domain in use (ID ${domain.id}). All TLS certificates issued for it are removed with it.`
+}
+
+/** Whether the row is a wildcard whose certificate is served. */
+export function isServedWildcard(
+  domain: Pick<DomainResponse, 'duplicate_of' | 'is_wildcard' | 'status'>
+): boolean {
+  return (
+    domain.is_wildcard &&
+    domain.status === 'active' &&
+    !isDuplicateDomain(domain)
+  )
+}
+
 export function countDuplicates(domains: readonly DuplicateFields[]): number {
   return domains.filter(isDuplicateDomain).length
 }

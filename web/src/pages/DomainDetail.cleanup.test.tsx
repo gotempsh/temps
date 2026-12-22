@@ -84,31 +84,36 @@ function renderDetail() {
   return { client, view }
 }
 
-test('a duplicate shows the records left behind without actions the server refuses', async () => {
-  const api = mockApi({
-    'GET /domains/1': () =>
-      jsonResponse({
-        ...domain,
-        superseded_at: '2026-12-01T00:00:00Z',
-        duplicate_of: 'app.example.test',
-        duplicate_of_id: 7,
-      }),
-    'GET /domains/1/order': () => jsonResponse({ order: retainedOrder }),
+for (const status of ['valid', 'pending', 'invalid']) {
+  test(`a duplicate shows the records its ${status} order left behind without actions the server refuses`, async () => {
+    const api = mockApi({
+      'GET /domains/1': () =>
+        jsonResponse({
+          ...domain,
+          superseded_at: '2026-12-01T00:00:00Z',
+          duplicate_of: 'app.example.test',
+          duplicate_of_id: 7,
+        }),
+      'GET /domains/1/order': () =>
+        jsonResponse({ order: { ...retainedOrder, status } }),
+    })
+    const { client, view } = renderDetail()
+    try {
+      await view.findByText('DNS cleanup pending')
+      expect(view.getByText(/old-txt-value/)).toBeTruthy()
+      expect(
+        view.queryByRole('button', { name: 'Retry DNS cleanup' })
+      ).toBeNull()
+      expect(
+        view.queryByRole('button', { name: 'Clear cleanup receipt' })
+      ).toBeNull()
+    } finally {
+      view.unmount()
+      client.clear()
+      api.restore()
+    }
   })
-  const { client, view } = renderDetail()
-  try {
-    await view.findByText('DNS cleanup pending')
-    expect(view.getByText(/old-txt-value/)).toBeTruthy()
-    expect(view.queryByRole('button', { name: 'Retry DNS cleanup' })).toBeNull()
-    expect(
-      view.queryByRole('button', { name: 'Clear cleanup receipt' })
-    ).toBeNull()
-  } finally {
-    view.unmount()
-    client.clear()
-    api.restore()
-  }
-})
+}
 
 for (const action of ['retry', 'manual'] as const) {
   test(`retained cleanup order supports ${action} recovery without issuing a new certificate`, async () => {

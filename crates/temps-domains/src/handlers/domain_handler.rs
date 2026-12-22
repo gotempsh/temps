@@ -917,10 +917,11 @@ async fn create_domain(
         error!("Failed to create audit log: {}", e);
     }
 
-    // Step 2: Automatically request challenge for the domain
+    // Step 2: Automatically request challenge for the domain, by its id: the
+    // name may be someone else's row by now, deleted and added again.
     match app_state
         .domain_service
-        .request_challenge(&domain_name, user_email)
+        .request_challenge_for_id(domain.id, user_email)
         .await
     {
         Ok(challenge_data) => {
@@ -933,7 +934,7 @@ async fn create_domain(
             // Get updated domain with challenge information
             let updated_domain = app_state
                 .domain_service
-                .get_domain(&domain_name)
+                .get_domain_by_id(domain.id)
                 .await
                 .map_err(|e| {
                     error!("Failed to get updated domain {}: {}", domain_name, e);
@@ -3334,6 +3335,9 @@ fn dns_cleanup_plan(
     }
 }
 
+/// Keep `plan` on `order` as its cleanup receipt. One that lists nothing is
+/// no receipt: every record was there already, or none was created, so
+/// nothing is left to clean up once the certificate is issued.
 fn store_dns_cleanup_plan(
     order: &mut crate::tls::models::AcmeOrder,
     plan: &DnsCleanupPlan,
@@ -3346,6 +3350,10 @@ fn store_dns_cleanup_plan(
             "ACME order authorizations must be a JSON object",
         ));
     };
+    if plan.records.is_empty() {
+        object.remove(DNS_CLEANUP_PLAN_KEY);
+        return Ok(());
+    }
     object.insert(
         DNS_CLEANUP_PLAN_KEY.to_string(),
         serde_json::to_value(plan)?,
@@ -3442,8 +3450,10 @@ async fn cleanup_dns_txt_records(
     // RRset/name in real user-controlled zones, so calling their
     // delete_record implementation could remove a sibling ACME order's value
     // even after our exact-value filter succeeds.
+    //
+    // A receipt stored before empty ones were dropped has nothing to remove.
     let provider_type = provider.provider_type();
-    if !supports_exact_txt_cleanup(provider_type) {
+    if !plan.records.is_empty() && !supports_exact_txt_cleanup(provider_type) {
         return Err(DnsCleanupError::SharedRecordSet {
             provider: provider_type,
         });
@@ -6205,6 +6215,69 @@ mod tests {
             }
             assert_eq!(provider.record_names().len(), 1, "{provider_type}");
         }
+    }
+
+    /// The operator adds the value next to another one by hand, as a refused
+    /// setup says, and sets up again. Temps has nothing of its own there, so
+    /// no receipt is left asking for a cleanup nobody can finish.
+    #[tokio::test]
+    async fn a_value_the_operator_added_leaves_nothing_to_clean_up() {
+        let provider = MockDnsProvider::seed(vec![
+            txt_record("_acme-challenge::TXT", "_acme-challenge", "sibling-token"),
+            txt_record(
+                "_acme-challenge::TXT",
+                "_acme-challenge",
+                "this-order-token",
+            ),
+        ])
+        .with_provider_type(DnsProviderType::Route53)
+        .keeping_one_record_set_per_name();
+        let store = RecordingCleanupReceiptStore::default();
+
+        let outcome = execute_dns_setup(
+            &provider,
+            &store,
+            test_acme_order(None),
+            42,
+            "example.com",
+            &[(
+                "_acme-challenge.example.com".to_string(),
+                "this-order-token".to_string(),
+            )],
+        )
+        .await
+        .expect("setup");
+
+        assert_eq!(outcome.records_created, 1, "{:?}", outcome.results);
+        let order = store.saved.lock().unwrap().last().expect("saved").clone();
+        assert_eq!(load_dns_cleanup_plan(&order).expect("decode"), None);
+        assert_eq!(provider.record_names().len(), 2);
+    }
+
+    /// Receipts that list nothing were stored before; retrying the cleanup of
+    /// one finishes instead of asking for manual work.
+    #[tokio::test]
+    async fn an_empty_receipt_needs_no_manual_cleanup() {
+        let provider = MockDnsProvider::new().with_provider_type(DnsProviderType::Route53);
+        let store = RecordingCleanupReceiptStore::default();
+        let mut order = test_acme_order(None);
+        order.status = "valid".to_string();
+        let order_url = order.order_url.clone();
+
+        let resolution = execute_dns_cleanup(
+            &provider,
+            &store,
+            order,
+            dns_cleanup_plan(42, "example.com", vec![]),
+        )
+        .await
+        .expect("cleanup");
+
+        assert!(
+            matches!(resolution, DnsCleanupResolution::Complete { deleted: 0 }),
+            "{resolution:?}"
+        );
+        assert_eq!(store.deleted.lock().unwrap().as_slice(), &[order_url]);
     }
 
     /// The order cannot be read again after the provider refused everything:

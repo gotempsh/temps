@@ -5709,9 +5709,10 @@ fn certificate_state_of(
 }
 
 /// The row the listener serves `host` from, in the proxy's order
-/// (`tls_cert_loader`): the host's own row whenever it holds a certificate,
-/// expired or not; else, on the control plane, the wildcard covering it;
-/// else the wildcard named after it when its certificate lists `host`. A
+/// (`tls_cert_loader`): the host's own row whenever it holds a certificate
+/// with its key, expired or not; else, on the control plane, the wildcard
+/// covering it; else the wildcard named after it when its certificate lists
+/// `host`. A
 /// valid wildcard never stands in for an expired certificate of the host's
 /// own, which is what the listener hands out.
 fn served_row<'a>(
@@ -5759,7 +5760,8 @@ async fn certificate_state_in(
 /// only, each the one row of its name.
 ///
 /// Every row, active or not: one named like `host` that covers nothing is
-/// still its record, which the run must not create again.
+/// still its record, which the run must not create again. A certificate
+/// without its key reads as none, for no listener serves it.
 async fn certificate_rows_for(
     db: &DatabaseConnection,
     host: &str,
@@ -5770,10 +5772,15 @@ async fn certificate_rows_for(
         names.extend(domains::wildcard_covering(host));
         names.extend(domains::base_name_wildcard(host));
     }
+    let served_certificate: sea_orm::sea_query::SimpleExpr = sea_orm::sea_query::Expr::case(
+        domains::Column::PrivateKey.is_not_null(),
+        sea_orm::sea_query::Expr::col(domains::Column::Certificate),
+    )
+    .into();
     domains::Entity::find()
         .select_only()
         .column(domains::Column::Domain)
-        .column(domains::Column::Certificate)
+        .column_as(served_certificate, "certificate")
         .column(domains::Column::ExpirationTime)
         .column(domains::Column::Status)
         .filter(domains::live_named(names))

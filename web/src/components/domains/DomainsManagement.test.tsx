@@ -370,6 +370,7 @@ test('a duplicate is badged, explained, never renewed, and deleted by its own id
   expect(view.queryByText('Renew certificate')).toBeNull()
   fireEvent.click(remove)
   const confirm = await view.findByRole('button', { name: 'Delete' })
+  expect(view.getByText(/This is the duplicate with ID 13/)).toBeTruthy()
   fireEvent.click(confirm)
 
   await waitFor(() =>

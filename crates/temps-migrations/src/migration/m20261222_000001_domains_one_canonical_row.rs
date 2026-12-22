@@ -102,8 +102,9 @@
 //!
 //! # Down
 //!
-//! Restores every renamed row's spelling from `original_domain`, then the
-//! exact `UNIQUE (domain)`, and drops the new columns and indexes. It fails,
+//! Restores every renamed row's spelling from `original_domain`, on its
+//! certificate copies too, then the exact `UNIQUE (domain)`, and drops the
+//! new columns and indexes. It fails,
 //! changing nothing, when two rows would share an exact name (a row created
 //! after this migration next to a superseded one): delete one, then run it
 //! again. References moved to the live row stay on it.
@@ -114,8 +115,7 @@ use sea_orm_migration::prelude::*;
 /// The canonical form of `domain` in SQL, as
 /// `temps_entities::domains::normalize_name` computes it for an ASCII name.
 /// (`btrim` alone strips only spaces, not a leading tab or newline.)
-const CANONICAL: &str =
-    "lower(regexp_replace(domain, '^[[:space:]]+|[.[:space:]]+$', '', 'g'))";
+const CANONICAL: &str = "lower(regexp_replace(domain, '^[[:space:]]+|[.[:space:]]+$', '', 'g'))";
 
 /// Whether the row's name is ASCII (one byte per character in UTF-8).
 const ASCII: &str = "octet_length(domain) = length(domain)";
@@ -362,6 +362,15 @@ impl MigrationTrait for Migration {
             )));
         }
         db.execute_unprepared(RELEASE_BY_NAME).await?;
+        // Copies are found by name again, and linked by it when upgraded once
+        // more: one made since carries the lowercase name, which may now be
+        // another row's.
+        db.execute_unprepared(
+            "UPDATE tls_acme_certificates AS copy SET domain = row.domain
+               FROM domains AS row
+              WHERE copy.domain_id = row.id AND copy.domain <> row.domain",
+        )
+        .await?;
         db.execute_unprepared(
             "ALTER TABLE domains ADD CONSTRAINT domains_domain_key UNIQUE (domain);
              DROP INDEX IF EXISTS idx_tls_acme_certificates_domain_id;

@@ -525,6 +525,21 @@ async fn assert_canonical(
     Ok(())
 }
 
+/// How many migrations are registered before the one under test, whatever is
+/// appended after it.
+fn migrations_before() -> u32 {
+    Migrator::migrations()
+        .iter()
+        .position(|migration| migration.name() == MIGRATION)
+        .expect("the migration is registered") as u32
+}
+
+/// Undo the migration under test, the last one these tests apply.
+async fn roll_back(db: &DatabaseConnection) -> Result<(), sea_orm::DbErr> {
+    let applied = Migrator::get_applied_migrations(db).await?.len() as u32;
+    Migrator::down(db, Some(applied - migrations_before())).await
+}
+
 async fn start_database() -> anyhow::Result<
     Option<(
         testcontainers::ContainerAsync<GenericImage>,
@@ -574,15 +589,8 @@ async fn upgrading_keeps_one_live_row_per_name_and_loses_nothing() -> anyhow::Re
     let Some((_container, db)) = start_database().await? else {
         return Ok(());
     };
-    let migrations = Migrator::migrations();
-    let last = migrations.last().expect("migrations exist");
-    assert_eq!(
-        last.name(),
-        MIGRATION,
-        "this test upgrades from the schema just before the migration"
-    );
-    // The schema `main` had: every migration but this one.
-    Migrator::up(&db, Some(migrations.len() as u32 - 1)).await?;
+    // The schema just before the migration.
+    Migrator::up(&db, Some(migrations_before())).await?;
 
     let f = seed(&db).await?;
     let refs = seed_references(&db, &f).await?;
@@ -600,7 +608,7 @@ async fn upgrading_keeps_one_live_row_per_name_and_loses_nothing() -> anyhow::Re
         before.push((id, payload(&db, id).await?));
     }
 
-    Migrator::up(&db, None).await?;
+    Migrator::up(&db, Some(1)).await?;
 
     assert_canonical(&db, &f, &[]).await?;
     assert_eq!(
@@ -728,9 +736,23 @@ async fn upgrading_keeps_one_live_row_per_name_and_loses_nothing() -> anyhow::Re
         "the live row's certificate copy is not released with a duplicate"
     );
 
+    // The live row is renewed: its new copy carries the lowercase name, which
+    // the duplicate has after down.
+    let renewed = scalar_i32(
+        &db,
+        "INSERT INTO tls_acme_certificates
+             (domain, certificate, private_key, expires_at, issued_at, domain_id)
+         VALUES ('keys.example.test', 'renewed-pem', 'renewed-key',
+                 now() + interval '90 days', now(), $1)
+         RETURNING id",
+        f.keys_holder,
+    )
+    .await?
+    .expect("the renewed copy");
+
     // Down restores every spelling and the exact UNIQUE; up again makes the
     // same choices.
-    Migrator::down(&db, Some(1)).await?;
+    roll_back(&db).await?;
     assert!(!column_exists(&db, "domains", "superseded_at").await?);
     assert!(!column_exists(&db, "tls_acme_certificates", "domain_id").await?);
     for (id, spelling) in [
@@ -750,8 +772,13 @@ async fn upgrading_keeps_one_live_row_per_name_and_loses_nothing() -> anyhow::Re
         "the exact UNIQUE (domain) is back after down"
     );
 
-    Migrator::up(&db, None).await?;
+    Migrator::up(&db, Some(1)).await?;
     assert_canonical(&db, &f, &[f.tri_sooner]).await?;
+    assert_eq!(
+        scalar_i32(&db, copy_row, renewed).await?,
+        Some(f.keys_holder),
+        "a copy made while upgraded still belongs to the row it was made for"
+    );
     assert_eq!(
         scalar_i32(&db, copy_row, linked_copy).await?,
         Some(f.keys_holder)
@@ -764,8 +791,7 @@ async fn down_refuses_names_two_rows_would_share_and_changes_nothing() -> anyhow
     let Some((_container, db)) = start_database().await? else {
         return Ok(());
     };
-    let migrations = Migrator::migrations();
-    Migrator::up(&db, Some(migrations.len() as u32 - 1)).await?;
+    Migrator::up(&db, Some(migrations_before())).await?;
     let empty = insert_row(
         &db,
         "keys.example.test",
@@ -786,7 +812,7 @@ async fn down_refuses_names_two_rows_would_share_and_changes_nothing() -> anyhow
         5,
     )
     .await?;
-    Migrator::up(&db, None).await?;
+    Migrator::up(&db, Some(1)).await?;
     assert!(row(&db, empty).await?.superseded);
 
     // After the upgrade the owner deletes the live row and adds the name
@@ -814,7 +840,7 @@ async fn down_refuses_names_two_rows_would_share_and_changes_nothing() -> anyhow
     );
     assert!(row(&db, empty).await?.superseded, "the mark is permanent");
 
-    let error = Migrator::down(&db, Some(1))
+    let error = roll_back(&db)
         .await
         .expect_err("down cannot restore the exact UNIQUE");
     let message = error.to_string();

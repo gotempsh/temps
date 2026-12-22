@@ -322,9 +322,11 @@ export function DomainDetail() {
   })
 
   const order = orderQuery.data ?? undefined
+  // A duplicate's order is never finalized or replaced, so whatever its
+  // status, its receipt goes with the row: list the records before that.
   const cleanupReceipt =
-    order?.status === 'valid'
-      ? (order.authorizations as ChallengeData | undefined)?.temps_dns_cleanup
+    order?.status === 'valid' || (!!domain && isDuplicateDomain(domain))
+      ? (order?.authorizations as ChallengeData | undefined)?.temps_dns_cleanup
       : undefined
   const pendingOrder =
     order && order.status !== 'valid' && !isTerminalOrderStatus(order.status)

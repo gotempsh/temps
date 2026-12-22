@@ -67,6 +67,7 @@ import {
 import { DNSConfigurationHelper } from './DNSConfigurationHelper'
 import {
   countDuplicates,
+  deleteConsequences,
   duplicateLabel,
   isDuplicateDomain,
 } from './domain-duplicates'
@@ -448,7 +449,7 @@ export function DomainsManagement({
         }}
         resourceType="domain"
         resourceName={domainToDelete?.domain ?? ''}
-        consequences="All TLS certificates issued for this domain are removed with it."
+        consequences={domainToDelete ? deleteConsequences(domainToDelete) : ''}
         isPending={deleteDomain.isPending}
         onConfirm={() => {
           if (domainToDelete) handleDeleteDomain(domainToDelete)
