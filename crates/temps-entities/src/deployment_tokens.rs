@@ -50,6 +50,11 @@ pub struct Model {
     /// `TEMPS_API_TOKEN`). Such a token is never reused for a deployment, and
     /// is revoked when the sandbox is destroyed. `NULL` for every other token.
     pub sandbox_id: Option<i32>,
+    /// Whether this is the token the deploy pipeline minted and injects into
+    /// deployments as `TEMPS_API_TOKEN`. The pipeline reuses only such a
+    /// token and respects its state: once revoked or expired it injects
+    /// nothing rather than minting a replacement. Defaults to `false`.
+    pub auto_injected: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
