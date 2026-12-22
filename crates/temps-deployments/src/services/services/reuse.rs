@@ -506,6 +506,9 @@ impl DeploymentService {
         builder
     }
 
+    /// End a rollback or promotion that cannot go on: the deployment becomes
+    /// `failed` unless it already ended another way, and the job rows it
+    /// leaves unfinished are closed, because nothing else runs or closes them.
     pub(super) async fn fail_reuse_deployment(
         &self,
         deployment_id: i32,
@@ -530,6 +533,20 @@ impl DeploymentService {
             .filter(deployments::Column::State.is_in(["pending", "running", "creating"]))
             .exec(self.db.as_ref())
             .await;
+
+        if let Err(error) = crate::services::job_tracker::close_unfinished_jobs_of_ended_deployment(
+            self.db.as_ref(),
+            deployment_id,
+            &reason,
+        )
+        .await
+        {
+            error!(
+                deployment_id,
+                %error,
+                "Failed to close the unfinished jobs of a rollback or promotion that ended"
+            );
+        }
 
         match update {
             Ok(result) if result.rows_affected == 1 => DeploymentError::Other(reason),
