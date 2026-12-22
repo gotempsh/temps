@@ -25,6 +25,7 @@ use clap::{Args, Subcommand};
 use colored::Colorize;
 use sea_orm::EntityTrait;
 use serde::Deserialize;
+use temps_network::control_plane::SavedControlPlane;
 
 use super::api_url::management_api_url;
 use crate::host_audit::{self, operations as audit};
@@ -288,65 +289,29 @@ fn pool_change_audit(
     })
 }
 
-/// What the database stores about the control plane's part of the overlay.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct StoredControlPlane {
-    underlay_address: Option<String>,
-    compute_cidr: Option<String>,
-    wireguard_endpoint: Option<String>,
-    overlay_ready: bool,
-}
-
-impl StoredControlPlane {
-    async fn load(db: &sea_orm::DatabaseConnection) -> Result<Self, sea_orm::DbErr> {
-        Ok(temps_entities::network_config::Entity::find_by_id(1)
-            .one(db)
-            .await?
-            .map(|config| Self {
-                underlay_address: config.control_plane_underlay_address,
-                compute_cidr: config.control_plane_compute_cidr,
-                wireguard_endpoint: config.control_plane_wg_endpoint,
-                overlay_ready: config.control_plane_overlay_ready,
-            })
-            .unwrap_or_default())
-    }
-
-    /// The record of a setup that found `before` and left this. A failed one
-    /// that saved nothing new has none.
-    fn audit(
-        self,
-        before: &Self,
-        completed: bool,
-    ) -> Option<audit::ControlPlaneNetworkConfiguredAudit> {
-        (completed || self != *before).then_some(audit::ControlPlaneNetworkConfiguredAudit {
+/// The record of a control-plane setup that saved this. A failed one that
+/// saved nothing has none.
+fn control_plane_audit(
+    saved: SavedControlPlane,
+    completed: bool,
+) -> Option<audit::ControlPlaneNetworkConfiguredAudit> {
+    (completed || saved != SavedControlPlane::default()).then(|| {
+        audit::ControlPlaneNetworkConfiguredAudit {
             actor: audit::SETUP_MULTI_NODE,
-            underlay_address: self.underlay_address,
-            compute_cidr: self.compute_cidr,
-            wireguard_endpoint: self.wireguard_endpoint,
+            underlay_address: saved
+                .reserved
+                .as_ref()
+                .map(|reserved| reserved.underlay_address.to_string()),
+            compute_cidr: saved
+                .reserved
+                .as_ref()
+                .map(|reserved| reserved.compute_cidr.to_string()),
+            wireguard_endpoint: saved
+                .published_endpoint
+                .map(|endpoint| endpoint.to_string()),
             completed,
-        })
-    }
-}
-
-/// Run the control plane's network setup and record what it stored: it saves
-/// its addresses before it changes the host, and can fail after that.
-async fn audited_control_plane_setup<T, E>(
-    db: &sea_orm::DatabaseConnection,
-    setup: impl std::future::Future<Output = Result<T, E>>,
-) -> Result<T, E> {
-    let before = StoredControlPlane::load(db).await;
-    let result = setup.await;
-    match (before, StoredControlPlane::load(db).await) {
-        (Ok(before), Ok(after)) => {
-            if let Some(configured) = after.audit(&before, result.is_ok()) {
-                host_audit::record(db, &configured).await;
-            }
         }
-        (Err(error), _) | (_, Err(error)) => {
-            host_audit::not_written(audit::CONTROL_PLANE_NETWORK_CONFIGURED, error).report();
-        }
-    }
-    result
+    })
 }
 
 async fn execute_setup_multi_node(cmd: SetupMultiNodeCommand) -> anyhow::Result<()> {
@@ -470,19 +435,23 @@ async fn execute_setup_multi_node(cmd: SetupMultiNodeCommand) -> anyhow::Result<
             .map_err(|error| anyhow::anyhow!("could not connect to Docker: {error}"))?,
     );
     let mesh_key_dir = temps_network::mesh::key_dir(&data_dir);
-    let overlay = audited_control_plane_setup(
-        db.as_ref(),
-        temps_network::control_plane::setup(
-            db.clone(),
-            docker.as_ref(),
-            Some(private_address.trim()),
-            advertised_wg_endpoint.as_deref(),
-            cmd.underlay_dev.as_deref(),
-            Some(&mesh_key_dir),
-        ),
+    let mut saved = SavedControlPlane::default();
+    let overlay = temps_network::control_plane::setup_reporting(
+        db.clone(),
+        docker.as_ref(),
+        Some(private_address.trim()),
+        advertised_wg_endpoint.as_deref(),
+        cmd.underlay_dev.as_deref(),
+        Some(&mesh_key_dir),
+        &mut saved,
     )
-    .await
-    .map_err(|error| anyhow::anyhow!("multi-node control-plane setup failed: {error}"))?;
+    .await;
+    // It saves its addresses before it changes the host, and can fail after.
+    if let Some(configured) = control_plane_audit(saved, overlay.is_ok()) {
+        host_audit::record(db.as_ref(), &configured).await;
+    }
+    let overlay = overlay
+        .map_err(|error| anyhow::anyhow!("multi-node control-plane setup failed: {error}"))?;
     let dns_registry = Arc::new(temps_dns::DnsRegistry::new(db.clone()));
     let services =
         temps_providers::ExternalServiceManager::new(db.clone(), encryption, docker, dns_registry);
@@ -921,64 +890,45 @@ mod tests {
         );
     }
 
-    /// Setup saves the addresses first; what is recorded is what it stored,
-    /// also when it then fails, and nothing when it stored nothing.
+    /// Setup saves the addresses first; what is recorded is what it saved,
+    /// also when it then fails, and nothing when it saved nothing.
     #[tokio::test]
-    async fn control_plane_setup_is_recorded_for_what_it_stored() {
+    async fn control_plane_setup_is_recorded_for_what_it_saved() {
         use crate::host_audit::tests::{host_rows, test_db};
-        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
         let Some(test_db) = test_db().await else {
             return;
         };
         let db = test_db.db.as_ref();
-        let store = |ready: bool, endpoint: Option<&'static str>| async move {
-            let mut config = temps_entities::network_config::Entity::find_by_id(1)
-                .one(db)
-                .await
-                .unwrap()
-                .unwrap()
-                .into_active_model();
-            config.control_plane_underlay_address = Set(Some("10.201.0.1".to_string()));
-            config.control_plane_compute_cidr = Set(Some("10.200.0.0/24".to_string()));
-            config.control_plane_wg_endpoint = Set(endpoint.map(str::to_string));
-            config.control_plane_overlay_ready = Set(ready);
-            config.update(db).await.unwrap();
+        let addresses = SavedControlPlane {
+            reserved: Some(temps_network::allocator::NodeAllocPersisted {
+                node_id: 0,
+                external_id: uuid::Uuid::nil(),
+                compute_cidr: "10.200.0.0/24".parse().unwrap(),
+                bridge_address: "10.200.0.1".parse().unwrap(),
+                underlay_address: "10.201.0.1".parse().unwrap(),
+            }),
+            published_endpoint: None,
         };
-
-        let refused: Result<(), &str> =
-            audited_control_plane_setup(db, async { Err("no such device") }).await;
-        assert!(refused.is_err());
-        let failed: Result<(), &str> = audited_control_plane_setup(db, async {
-            store(false, None).await;
-            Err("Docker is unavailable")
-        })
-        .await;
-        assert_eq!(failed, Err("Docker is unavailable"));
-        // The running server finishes a newer setup: the overlay is ready, but
-        // this command did not make it so.
-        let superseded: Result<(), &str> = audited_control_plane_setup(db, async {
-            store(true, None).await;
-            Err("superseded")
-        })
-        .await;
-        assert_eq!(superseded, Err("superseded"));
-        audited_control_plane_setup(db, async {
-            store(true, Some("203.0.113.7:4000")).await;
-            Ok::<_, ()>(())
-        })
-        .await
-        .unwrap();
+        let published = SavedControlPlane {
+            published_endpoint: Some("203.0.113.7:4000".parse().unwrap()),
+            ..addresses.clone()
+        };
+        assert!(control_plane_audit(SavedControlPlane::default(), false).is_none());
+        for (saved, completed) in [(addresses, false), (published, true)] {
+            let configured = control_plane_audit(saved, completed).unwrap();
+            host_audit::record(db, &configured).await;
+        }
 
         let rows = host_rows(db, "temps network setup-multi-node").await;
-        assert_eq!(rows.len(), 3, "{rows:?}");
-        for ((operation, data), completed) in rows.iter().zip([false, false, true]) {
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for ((operation, data), completed) in rows.iter().zip([false, true]) {
             assert_eq!(operation, "CONTROL_PLANE_NETWORK_CONFIGURED");
             assert_eq!(data["underlay_address"], "10.201.0.1");
             assert_eq!(data["compute_cidr"], "10.200.0.0/24");
             assert_eq!(data["completed"], completed);
         }
         assert!(rows[0].1["wireguard_endpoint"].is_null());
-        assert_eq!(rows[2].1["wireguard_endpoint"], "203.0.113.7:4000");
+        assert_eq!(rows[1].1["wireguard_endpoint"], "203.0.113.7:4000");
     }
 
     #[test]

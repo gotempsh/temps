@@ -209,8 +209,8 @@ pub(crate) struct WireguardMeshEnabledAudit {
 }
 impl_host_operation!(WireguardMeshEnabledAudit, |_| "WIREGUARD_MESH_ENABLED");
 
-/// The control plane's part of the cluster overlay, as the database stores
-/// it after setup. Setup reserves the addresses before it changes the host,
+/// The control plane's part of the cluster overlay, as this command's setup
+/// saved it. Setup reserves the addresses before it changes the host,
 /// so one that fails there leaves them saved with `completed` false.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ControlPlaneNetworkConfiguredAudit {
@@ -223,9 +223,8 @@ pub(crate) struct ControlPlaneNetworkConfiguredAudit {
     /// ready, which the running server can make it at the same time.
     pub completed: bool,
 }
-pub(crate) const CONTROL_PLANE_NETWORK_CONFIGURED: &str = "CONTROL_PLANE_NETWORK_CONFIGURED";
 impl_host_operation!(ControlPlaneNetworkConfiguredAudit, |_| {
-    CONTROL_PLANE_NETWORK_CONFIGURED
+    "CONTROL_PLANE_NETWORK_CONFIGURED"
 });
 
 /// How far a restore got. The error itself is printed, not recorded.

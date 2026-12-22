@@ -387,6 +387,54 @@ async fn stale_control_plane_setup_cannot_publish_replacement_reservation() {
     );
 }
 
+/// A failed setup reports the addresses it left reserved, and none when it
+/// released them or a newer setup replaced them.
+#[tokio::test]
+async fn a_failed_control_plane_setup_reports_only_what_it_left_saved() {
+    use temps_network::control_plane::{settle_failed_setup, SavedControlPlane};
+    let Some(fx) = fixture().await else { return };
+    let allocator = PostgresAllocator::new(fx.db.clone());
+    let reserve = || allocator.ensure_control_plane_reservation("10.200.4.1".parse().unwrap());
+    let stored = || async {
+        network_config::Entity::find_by_id(1)
+            .one(fx.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap()
+            .control_plane_underlay_address
+    };
+
+    // Refused before the host was changed: released.
+    let refused = reserve().await.unwrap();
+    let mut saved = SavedControlPlane {
+        reserved: Some(refused.alloc.clone()),
+        published_endpoint: None,
+    };
+    settle_failed_setup(&allocator, &refused, false, &mut saved)
+        .await
+        .unwrap();
+    assert_eq!(saved, SavedControlPlane::default());
+    assert_eq!(stored().await, None);
+
+    // Replaced by a newer setup, whose addresses are not its own.
+    let replaced = reserve().await.unwrap();
+    let newer = reserve().await.unwrap();
+    saved.reserved = Some(replaced.alloc.clone());
+    settle_failed_setup(&allocator, &replaced, false, &mut saved)
+        .await
+        .unwrap();
+    assert_eq!(saved, SavedControlPlane::default());
+    assert_eq!(stored().await.as_deref(), Some("10.200.4.1"));
+
+    // Failed while changing the host: kept for the retry.
+    saved.reserved = Some(newer.alloc.clone());
+    settle_failed_setup(&allocator, &newer, true, &mut saved)
+        .await
+        .unwrap();
+    assert_eq!(saved.reserved, Some(newer.alloc));
+    assert_eq!(stored().await.as_deref(), Some("10.200.4.1"));
+}
+
 #[tokio::test]
 async fn pool_change_is_rejected_while_control_plane_setup_is_in_flight() {
     let Some(fx) = fixture().await else { return };
