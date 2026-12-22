@@ -14,7 +14,8 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
-import { showSavedMonitor } from '@/lib/saved-monitor'
+import { useSavedFormValues } from '@/hooks/useSavedFormValues'
+import { monitorSaveStarted, showSavedMonitor } from '@/lib/saved-monitor'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useForm } from 'react-hook-form'
@@ -42,12 +43,16 @@ export function MonitorFailureThresholdForm({
   const queryClient = useQueryClient()
   const form = useForm<z.input<typeof schema>, unknown, Values>({
     resolver: zodResolver(schema),
-    values: { failure_threshold: monitor.failure_threshold ?? 1 },
+    defaultValues: { failure_threshold: monitor.failure_threshold ?? 1 },
+  })
+  useSavedFormValues(form, {
+    failure_threshold: monitor.failure_threshold ?? 1,
   })
   const mutation = useMutation({
     mutationFn: (values: Values) =>
       updateMonitorFailureThreshold(monitor, values.failure_threshold),
-    onSuccess: async (updated) => {
+    onMutate: () => monitorSaveStarted(queryClient),
+    onSuccess: async (updated, _values, started) => {
       // A server older than this setting ignores it and answers without the field.
       if (updated.failure_threshold == null) {
         form.setError('root', {
@@ -56,7 +61,12 @@ export function MonitorFailureThresholdForm({
         })
         return
       }
-      await showSavedMonitor(queryClient, updated, ['failure_threshold'])
+      await showSavedMonitor(
+        queryClient,
+        updated,
+        ['failure_threshold'],
+        started
+      )
       void queryClient.invalidateQueries({
         queryKey: listMonitorsQueryKey({
           path: { project_id: monitor.project_id },

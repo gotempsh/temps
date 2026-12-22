@@ -14,7 +14,7 @@ import {
   FormLabel,
   FormMessage,
 } from '@/components/ui/form'
-import { showSavedMonitor } from '@/lib/saved-monitor'
+import { monitorSaveStarted, showSavedMonitor } from '@/lib/saved-monitor'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useForm } from 'react-hook-form'
@@ -51,12 +51,14 @@ export function MonitorPathForm({ monitor }: { monitor: MonitorResponse }) {
   const mutation = useMutation({
     mutationFn: (values: z.infer<typeof schema>) =>
       updateMonitorPath(monitor.id, values.check_path),
-    onSuccess: async (updated) => {
-      await showSavedMonitor(queryClient, updated, [
-        'check_path',
-        'monitor_url',
-        'next_check_at',
-      ])
+    onMutate: () => monitorSaveStarted(queryClient),
+    onSuccess: async (updated, _values, started) => {
+      await showSavedMonitor(
+        queryClient,
+        updated,
+        ['check_path', 'monitor_url', 'next_check_at'],
+        started
+      )
       void queryClient.invalidateQueries({
         queryKey: listMonitorsQueryKey({
           path: { project_id: monitor.project_id },

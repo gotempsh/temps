@@ -194,7 +194,7 @@ test('a poll that started before the save does not bring the old value back', as
 function DetailForms() {
   const { data: monitor } = useQuery({
     ...getMonitorOptions({ path: { monitor_id: 5 } }),
-    // Read again only when a save asks for it, as between two polls.
+    // Read again only when the test polls.
     staleTime: Infinity,
   })
   if (!monitor) return null
@@ -211,11 +211,10 @@ function DetailForms() {
 /**
  * The page against a server that saves one field per request and answers with
  * the whole monitor as it was then. `hold` keeps back the answer to saves of
- * one field until `release` is called. `elsewhere` saves from another tab.
- * With `slowReads`, reading the monitor again is not answered before
- * `answerReads`, so that what a save itself shows can be seen.
+ * one field until `release` is called. `elsewhere` saves from another tab,
+ * and `poll` is the page reading the monitor again.
  */
-function showDetail(hold: keyof MonitorResponse, slowReads = false) {
+function showDetail(hold?: keyof MonitorResponse) {
   spyOn(toast, 'success').mockImplementation(() => 'id')
   let stored = {
     ...MONITOR,
@@ -228,14 +227,9 @@ function showDetail(hold: keyof MonitorResponse, slowReads = false) {
     release = resolve
   })
   let reads = 0
-  let answerReads: () => void = () => {}
-  const readsAnswered = new Promise<void>((resolve) => {
-    answerReads = resolve
-  })
   mockApi({
-    'GET /monitors/5': async () => {
+    'GET /monitors/5': () => {
       reads += 1
-      if (slowReads) await readsAnswered
       return jsonResponse(stored)
     },
     'PATCH /monitors/5': async (request) => {
@@ -243,7 +237,7 @@ function showDetail(hold: keyof MonitorResponse, slowReads = false) {
       saved.push(body)
       stored = { ...stored, ...body }
       const answer = stored
-      if (hold in body) await held
+      if (hold && hold in body) await held
       return jsonResponse(answer)
     },
   })
@@ -262,21 +256,32 @@ function showDetail(hold: keyof MonitorResponse, slowReads = false) {
     release: () => release(),
     shown: () => client.getQueryData<MonitorResponse>(key),
     reads: () => reads,
-    reading: () => client.isFetching({ queryKey: key }) > 0,
-    answerReads: () => answerReads(),
     elsewhere: (change: Partial<MonitorResponse>) => {
       stored = { ...stored, ...change }
     },
+    poll: () => client.refetchQueries({ queryKey: key }),
   }
 }
 
-function save(label: string, value: string, button: string) {
+function type(label: string, value: string) {
   fireEvent.change(screen.getByLabelText(label), { target: { value } })
+}
+
+function save(label: string, value: string, button: string) {
+  type(label, value)
   fireEvent.click(screen.getByRole('button', { name: button }))
 }
 
+function valueOf(label: string) {
+  return (screen.getByLabelText(label) as HTMLInputElement).value
+}
+
+function button(name: string) {
+  return screen.getByRole('button', { name }) as HTMLButtonElement
+}
+
 test('a late threshold answer keeps the status codes saved meanwhile', async () => {
-  const page = showDetail('failure_threshold', true)
+  const page = showDetail('failure_threshold')
   save('Failed checks before an outage', '3', 'Save threshold')
   await waitFor(() => expect(page.saved).toEqual([{ failure_threshold: 3 }]))
   save('Status codes', '200, 201, 204', 'Save status codes')
@@ -291,44 +296,49 @@ test('a late threshold answer keeps the status codes saved meanwhile', async () 
   expect(page.shown()?.failure_threshold).toBe(3)
   expect(page.shown()?.accepted_statuses).toEqual(['200', '201', '204'])
 
-  fireEvent.click(screen.getByRole('button', { name: 'Accept HTTP 401' }))
+  fireEvent.click(button('Accept HTTP 401'))
   await waitFor(() =>
     expect(page.saved[page.saved.length - 1]).toEqual({
       accepted_statuses: ['200', '201', '204', '401'],
     })
   )
-  page.answerReads()
-  await waitFor(() =>
-    expect(page.shown()?.accepted_statuses).toEqual([
-      '200',
-      '201',
-      '204',
-      '401',
-    ])
-  )
-  expect(page.shown()?.failure_threshold).toBe(3)
+  // Nothing here needed the monitor to be read again.
+  expect(page.reads()).toBe(0)
 })
 
-test('a threshold save shows the status codes another tab saved, so the next save keeps them', async () => {
-  const page = showDetail('check_path')
-  // Nothing is read while the page only shows what it has.
-  expect(page.reads()).toBe(0)
+test('a threshold save shows the status codes another tab saved at once, so the next save keeps them', async () => {
+  const page = showDetail()
   page.elsewhere({ accepted_statuses: ['200', '201', '204'] })
   save('Failed checks before an outage', '3', 'Save threshold')
   await waitFor(() =>
     expect(toast.success).toHaveBeenCalledWith('Failure threshold updated')
   )
-  await waitFor(() =>
-    expect(page.shown()?.accepted_statuses).toEqual(['200', '201', '204'])
-  )
+  // From the answer to the save itself: there is no read to wait for.
+  expect(page.reads()).toBe(0)
+  expect(page.shown()?.accepted_statuses).toEqual(['200', '201', '204'])
   expect(page.shown()?.failure_threshold).toBe(3)
 
-  fireEvent.click(screen.getByRole('button', { name: 'Accept HTTP 401' }))
+  fireEvent.click(button('Accept HTTP 401'))
   await waitFor(() =>
     expect(page.saved[page.saved.length - 1]).toEqual({
       accepted_statuses: ['200', '201', '204', '401'],
     })
   )
+})
+
+test('a setting saved here before a request was sent is taken from its answer', async () => {
+  const page = showDetail()
+  save('Status codes', '200, 201, 204', 'Save status codes')
+  await waitFor(() =>
+    expect(toast.success).toHaveBeenCalledWith('Healthy status codes updated')
+  )
+  // Another tab narrows the list again; the next answer here knows.
+  page.elsewhere({ accepted_statuses: ['200'] })
+  save('Failed checks before an outage', '3', 'Save threshold')
+  await waitFor(() =>
+    expect(toast.success).toHaveBeenCalledWith('Failure threshold updated')
+  )
+  expect(page.shown()?.accepted_statuses).toEqual(['200'])
 })
 
 test.each([
@@ -349,7 +359,7 @@ test.each([
     shown: '/healthz',
   },
 ])('a late $field answer keeps the threshold saved meanwhile', async (late) => {
-  const page = showDetail(late.field, true)
+  const page = showDetail(late.field)
   save(late.label, late.value, late.button)
   await waitFor(() => expect(page.saved).toHaveLength(1))
   save('Failed checks before an outage', '3', 'Save threshold')
@@ -360,10 +370,66 @@ test.each([
   expect(page.shown()).toMatchObject({ [late.field]: late.shown })
   expect(page.shown()?.failure_threshold).toBe(3)
   expect(thresholdInput().value).toBe('3')
+})
 
-  expect(page.reading()).toBe(true)
-  page.answerReads()
-  await waitFor(() => expect(page.reading()).toBe(false))
-  expect(page.shown()).toMatchObject({ [late.field]: late.shown })
-  expect(page.shown()?.failure_threshold).toBe(3)
+test("status codes being typed survive a threshold save that brings another tab's list", async () => {
+  const page = showDetail()
+  page.elsewhere({ accepted_statuses: ['200', '201', '204'] })
+  type('Status codes', '200, 201, 418')
+  save('Failed checks before an outage', '3', 'Save threshold')
+  await waitFor(() =>
+    expect(toast.success).toHaveBeenCalledWith('Failure threshold updated')
+  )
+  expect(page.shown()?.accepted_statuses).toEqual(['200', '201', '204'])
+  expect(valueOf('Status codes')).toBe('200, 201, 418')
+  expect(button('Save status codes').disabled).toBe(false)
+
+  fireEvent.click(button('Save status codes'))
+  await waitFor(() =>
+    expect(page.saved[page.saved.length - 1]).toEqual({
+      accepted_statuses: ['200', '201', '418'],
+    })
+  )
+})
+
+test("a threshold being typed survives a path save and a poll that bring another tab's threshold", async () => {
+  const page = showDetail()
+  page.elsewhere({ failure_threshold: 5 })
+  type('Failed checks before an outage', '4')
+  save('Monitor path', '/healthz', 'Save monitor path')
+  await waitFor(() =>
+    expect(toast.success).toHaveBeenCalledWith('Monitor path updated')
+  )
+  expect(page.shown()?.failure_threshold).toBe(5)
+  expect(thresholdInput().value).toBe('4')
+  expect(button('Save threshold').disabled).toBe(false)
+
+  page.elsewhere({ failure_threshold: 6 })
+  await page.poll()
+  await waitFor(() => expect(page.shown()?.failure_threshold).toBe(6))
+  expect(thresholdInput().value).toBe('4')
+  expect(button('Save threshold').disabled).toBe(false)
+})
+
+test('status codes being typed have nothing left to save once another tab saved the same', async () => {
+  const page = showDetail()
+  type('Status codes', '200, 201, 418')
+  expect(button('Save status codes').disabled).toBe(false)
+  page.elsewhere({ accepted_statuses: ['200', '201', '418'] })
+  await page.poll()
+  await waitFor(() => expect(button('Save status codes').disabled).toBe(true))
+  expect(valueOf('Status codes')).toBe('200, 201, 418')
+})
+
+test('a form nobody is typing in follows what a poll brings', async () => {
+  const page = showDetail()
+  page.elsewhere({
+    failure_threshold: 5,
+    accepted_statuses: ['200', '201', '204'],
+  })
+  await page.poll()
+  await waitFor(() => expect(thresholdInput().value).toBe('5'))
+  expect(valueOf('Status codes')).toBe('200, 201, 204')
+  expect(button('Save threshold').disabled).toBe(true)
+  expect(button('Save status codes').disabled).toBe(true)
 })

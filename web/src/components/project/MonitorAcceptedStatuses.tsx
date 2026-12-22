@@ -28,7 +28,8 @@ import {
   splitAcceptedStatuses,
 } from '@/lib/accepted-statuses'
 import { queryKeyPrefix } from '@/lib/refresh'
-import { showSavedMonitor } from '@/lib/saved-monitor'
+import { useSavedFormValues } from '@/hooks/useSavedFormValues'
+import { monitorSaveStarted, showSavedMonitor } from '@/lib/saved-monitor'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Callout } from '@temps-sdk/ds'
@@ -82,11 +83,14 @@ function useAcceptedStatusesMutation(monitor: MonitorResponse) {
   return useMutation({
     mutationFn: (patterns: string[]) =>
       updateMonitorAcceptedStatuses(monitor.id, patterns),
-    onSuccess: async (updated) => {
-      await showSavedMonitor(queryClient, updated, [
-        'accepted_statuses',
-        'next_check_at',
-      ])
+    onMutate: () => monitorSaveStarted(queryClient),
+    onSuccess: async (updated, _patterns, started) => {
+      await showSavedMonitor(
+        queryClient,
+        updated,
+        ['accepted_statuses', 'next_check_at'],
+        started
+      )
       void queryClient.invalidateQueries({
         queryKey: listMonitorsQueryKey({
           path: { project_id: monitor.project_id },
@@ -109,9 +113,10 @@ export function MonitorAcceptedStatusesForm({
 }) {
   const form = useForm<Values>({
     resolver: zodResolver(schema),
-    // Follows the saved list, which "Treat as healthy" changes as well.
-    values: formValues(monitor.accepted_statuses ?? []),
+    defaultValues: formValues(monitor.accepted_statuses ?? []),
   })
+  // Follows the saved list, which "Treat as healthy" changes as well.
+  useSavedFormValues(form, formValues(monitor.accepted_statuses ?? []))
   const mutation = useAcceptedStatusesMutation(monitor)
   const [preset, custom] = useWatch({
     control: form.control,
