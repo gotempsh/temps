@@ -187,10 +187,26 @@ impl Server {
     }
 
     fn stays_running_with(&self, options: &[String]) -> bool {
-        !options.iter().any(|option| {
-            let name = option.split('=').next().unwrap_or(option);
-            // MySQL takes `_` for `-` in option names.
-            self.exits_with.contains(&name.replace('_', "-").as_str())
+        !options.iter().any(|option| self.may_exit_with(option))
+    }
+
+    /// Whether `option` is one of `exits_with`, in any spelling the servers
+    /// accept. A doubtful one counts, so its service is left alone.
+    fn may_exit_with(&self, option: &str) -> bool {
+        if !option.starts_with('-') {
+            return false;
+        }
+        // MySQL takes `_` for `-` in option names.
+        let name = option.split('=').next().unwrap_or(option).replace('_', "-");
+        self.exits_with.iter().any(|exits| {
+            if exits.starts_with("--") {
+                // MySQL and memcached accept a long option cut short.
+                exits.starts_with(&name)
+            } else {
+                // Short options can be grouped (`-vd`) or carry their value
+                // (`-Cmax_connections`).
+                !name.starts_with("--") && name.contains(exits.trim_start_matches('-'))
+            }
         })
     }
 }

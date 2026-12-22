@@ -91,6 +91,8 @@ fn commands_that_start_the_server_are_recognised() {
             "command: -c max_connections=200 -c 'shared_buffers=1GB'",
             "command: [\"postgres\", \"-c\", \"config_file=/etc/postgresql.conf\"]",
             "command: [\"-p\", 5433]",
+            "command: postgres -p5433 -cmax_connections=200",
+            "command: -c log_directory=/logs/-C -c application_name=V",
             "command: /usr/local/bin/docker-entrypoint.sh postgres -c fsync=off",
             "command: docker-entrypoint.sh -c fsync=off",
             "command: sh -c 'exec postgres -c max_connections=200'",
@@ -137,7 +139,11 @@ fn commands_that_start_the_server_are_recognised() {
     assert_runs(
         true,
         "memcached:1.6",
-        &["command: memcached -m 64", "command: -m 64"],
+        &[
+            "command: memcached -m 64",
+            "command: -m 64",
+            "command: memcached -m64 -vv -c1024",
+        ],
     );
 }
 
@@ -155,6 +161,9 @@ fn one_shot_commands_are_not_servers() {
             "command: postgres --version",
             "command: --version",
             "command: postgres -C max_connections",
+            "command: [\"postgres\", \"-Cmax_connections\"]",
+            "command: -Cmax_connections",
+            "command: postgres -iCmax_connections",
             "command: postgres --single app",
             "command: postgresql-check",
             "command: []",
@@ -179,6 +188,9 @@ fn one_shot_commands_are_not_servers() {
             "command: mysqld --initialize-insecure",
             "command: mysqld --initialize_insecure",
             "command: --validate-config",
+            "command: mysqld --initialize-i",
+            "command: mysqld --daemon",
+            "command: mysqld -sD",
         ],
     );
     assert_runs(
@@ -196,6 +208,16 @@ fn one_shot_commands_are_not_servers() {
         &[
             "command: mongosh --host db --eval 'rs.initiate()'",
             "command: mongod --fork --logpath /l",
+        ],
+    );
+    assert_runs(
+        false,
+        "memcached:1.6",
+        &[
+            "command: memcached -d",
+            "command: memcached -vd",
+            "command: -dm64",
+            "command: memcached --daem",
         ],
     );
 }
