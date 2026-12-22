@@ -15171,10 +15171,12 @@ async fn git_webhook_registrations_migration_keeps_what_is_left_to_remove_and_ro
 
     db.execute_unprepared(
         r#"
-INSERT INTO git_providers(id,name,provider_type,auth_method,auth_config,is_active,is_default)
-    VALUES (9901,'example','github','pat','{}',true,false);
-INSERT INTO git_provider_connections(id,provider_id,account_name,account_type)
-    VALUES (9901,9901,'example-owner','User');
+INSERT INTO git_providers
+    (id,name,provider_type,auth_method,auth_config,is_active,is_default,created_at,updated_at)
+    VALUES (9901,'example','github','pat','{}',true,false,now(),now());
+INSERT INTO git_provider_connections
+    (id,provider_id,account_name,account_type,is_active,created_at,updated_at)
+    VALUES (9901,9901,'example-owner','User',true,now(),now());
 INSERT INTO git_webhook_registrations
     (project_id,connection_id,provider_type,repo_owner,repo_name,hook_id,state)
     VALUES (9901,9901,'github','example-owner','example','11','removing');
