@@ -289,6 +289,7 @@ async fn health_probe_exec_output_is_only_written_to_authorized_job_log() {
     let job = DeployImageJobBuilder::new(
         "worker",
         temps_core::docker_socket_grant::DeployCaller::Platform,
+        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy".into())
     .build_job_id("build".into())

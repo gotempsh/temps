@@ -511,6 +511,11 @@ impl ImageBuilder for DockerRuntime {
                 )));
             }
         }
+        // The pull itself stored the image under `reference`. A digest cannot
+        // be used as a tag, so tagging it as itself would fail.
+        if tag == reference {
+            return Ok(());
+        }
         let (repo, image_tag) = split_repository_and_tag(tag);
         docker
             .tag_image(

@@ -264,6 +264,9 @@ async fn register_builtin_plugins<R: PluginRegistrar>(
     ));
 
     plugin_manager.register_table(&[
+        // Which images may run here. Before every plugin that starts one:
+        // DeploymentsPlugin refuses to start without its admission service.
+        || Box::new(temps_workload_images::WorkloadImagesPlugin::new()),
         // Project management (depends on providers, config, queue, templates).
         || Box::new(ProjectsPlugin::new()),
         // Container deployment (depends on Docker).
@@ -547,6 +550,7 @@ mod tests {
         "surveys",
         "ingress",
         "environments",
+        "workload-images",
         "projects",
         "deployer",
         "screenshots",

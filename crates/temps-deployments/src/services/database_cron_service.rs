@@ -1863,14 +1863,6 @@ impl DatabaseCronConfigService {
             .one(self.db.as_ref())
             .await?
             .ok_or_else(no_deployment)?;
-        let image = deployment
-            .image_name
-            .filter(|image| !image.trim().is_empty())
-            .ok_or(CronServiceError::NoJobImage {
-                cron_id: cron.id,
-                deployment_id,
-                env_id: cron.environment_id,
-            })?;
         let container = deployment_containers::Entity::find()
             .filter(deployment_containers::Column::DeploymentId.eq(deployment_id))
             .filter(deployment_containers::Column::DeletedAt.is_null())
@@ -1878,6 +1870,21 @@ impl DatabaseCronConfigService {
             .one(self.db.as_ref())
             .await?
             .ok_or_else(no_deployment)?;
+        // An image deployed from a registry is resolved to its digest, and the
+        // tag it was asked for may name another image by now. The container
+        // records what its own node holds.
+        let resolved = deployment
+            .resolved_image
+            .and(container.image_name)
+            .filter(|image| !image.trim().is_empty());
+        let image = resolved
+            .or(deployment.image_name)
+            .filter(|image| !image.trim().is_empty())
+            .ok_or(CronServiceError::NoJobImage {
+                cron_id: cron.id,
+                deployment_id,
+                env_id: cron.environment_id,
+            })?;
         let project = projects::Entity::find_by_id(cron.project_id)
             .one(self.db.as_ref())
             .await?

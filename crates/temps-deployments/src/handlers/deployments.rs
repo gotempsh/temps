@@ -493,6 +493,7 @@ impl From<crate::services::services::DeploymentError> for Problem {
                     .with_title("Database Error")
                     .with_detail(reason)
             }
+            DeploymentError::ImageNotAllowed(refusal) => refusal.into(),
             DeploymentError::InvalidInput(msg) => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Invalid Input")
                 .with_detail(msg),
@@ -804,6 +805,7 @@ pub async fn get_deployment(
         (status = 403, description = "Missing permission or project access"),
         (status = 404, description = "Project or deployment not found"),
         (status = 409, description = "The deployment's image is no longer on this server and it records no commit to rebuild it from"),
+        (status = 422, description = "The image policy does not allow this image"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -934,6 +936,7 @@ where
         (status = 200, description = "Promotion initiated successfully", body = DeploymentResponse),
         (status = 400, description = "Invalid deployment state for promotion"),
         (status = 404, description = "Project, deployment, or target environment not found"),
+        (status = 422, description = "The image policy does not allow this image"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -5276,6 +5279,7 @@ pub(crate) mod tests {
             deployer,
             Arc::new(MockImageBuilder),
             encryption_service.clone(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         ));
 
         let deployment_token_service = Arc::new(
@@ -5313,6 +5317,7 @@ pub(crate) mod tests {
             config_service.clone(),
             dsn_service,
             encryption_service.clone(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         ));
 
         let rustfs_service = Arc::new(temps_providers::externalsvc::RustfsService::new(
@@ -5382,6 +5387,7 @@ pub(crate) mod tests {
                 )
                 .expect("CI dispatch service"),
             ),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         ));
 
         let failure_report_service = Arc::new(

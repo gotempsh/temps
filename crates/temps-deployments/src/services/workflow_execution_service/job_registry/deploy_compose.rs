@@ -168,7 +168,7 @@ impl FromJobRecord for DeployComposeJob {
                     }),
             );
 
-        let job = DeployComposeJobBuilder::new()
+        let job = DeployComposeJobBuilder::new(service.image_policy_for(deployment))
             .job_id(db_job.job_id.clone())
             .deployment_id(deployment.id)
             .project_id(project.id)

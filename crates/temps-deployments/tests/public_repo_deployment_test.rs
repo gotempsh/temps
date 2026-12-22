@@ -436,6 +436,7 @@ mod public_repo_tests {
         let deploy_job = DeployImageJobBuilder::new(
             "public-repo-test",
             temps_core::docker_socket_grant::DeployCaller::Platform,
+            temps_deployments::services::image_check::ImagePolicyCheck::without_rules(),
         )
         .job_id("deploy_public_repo".to_string())
         .build_job_id("build_public_repo".to_string())

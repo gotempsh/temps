@@ -311,6 +311,31 @@ impl DeploymentService {
         })
     }
 
+    /// Whether the image `deployment` ran may be used again in
+    /// `environment_id`, by the image policy as it is now. Asked before a
+    /// rollback or promotion creates anything. An image built or uploaded here
+    /// came from no registry, and is identified by its ID.
+    pub(super) async fn check_reused_image(
+        &self,
+        environment_id: i32,
+        deployment: &deployments::Model,
+        provenance: &ReuseImageProvenance,
+        image_name: &str,
+    ) -> Result<(), DeploymentError> {
+        if provenance.source != crate::jobs::DeployImageSource::Registry {
+            return Ok(());
+        }
+        self.image_policy
+            .check_recorded(
+                environment_id,
+                deployment.id,
+                image_name,
+                deployment.resolved_image.as_deref(),
+            )
+            .await
+            .map_err(DeploymentError::from)
+    }
+
     /// What the origin deployment's build recorded about the workers holding
     /// `image_name`, for a rollback/promotion that must reach those workers.
     ///

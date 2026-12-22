@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "temps-workload-images"
+version.workspace = true
+edition.workspace = true
+description = "Image policy: which container images a server and its environments may run, and the one check every workload asks before it starts one"
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+# Internal crates
+temps-core = { path = "../temps-core" }
+temps-authz = { path = "../temps-authz" }
+temps-docker-util = { path = "../temps-docker-util" }
+temps-entities = { path = "../temps-entities" }
+
+# Web framework
+axum.workspace = true
+
+# Serialization
+serde.workspace = true
+
+# Error handling & logging
+thiserror.workspace = true
+tracing.workspace = true
+
+# API Documentation
+utoipa.workspace = true
+
+# Data access
+async-trait.workspace = true
+chrono.workspace = true
+sea-orm.workspace = true
+
+[dev-dependencies]
+temps-test-utils = { path = "../temps-test-utils" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

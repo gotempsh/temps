@@ -13,6 +13,7 @@ homepage.workspace = true
 
 [dependencies]
 temps-docker-util = { path = "../temps-docker-util" }
+temps-workload-images = { path = "../temps-workload-images" }
 temps-runtime-health = { path = "../temps-runtime-health" }
 temps-auth = { path = "../temps-auth" }
 temps-blob = { path = "../temps-blob" }
@@ -93,6 +94,8 @@ temps-test-utils = { path = "../temps-test-utils" }
 temps-network-policy = { path = "../temps-network-policy" }
 sea-orm-migration = { workspace = true }
 temps-migrations = { path = "../temps-migrations" }
+temps-test-containers = { path = "../temps-test-containers" }
+testcontainers = { workspace = true }
 tokio-test = { workspace = true }
 mockall = { workspace = true }
 tower = { workspace = true }

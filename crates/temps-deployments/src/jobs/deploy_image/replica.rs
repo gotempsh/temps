@@ -242,6 +242,7 @@ impl DeployImageJob {
         let ReplicaTarget {
             assignment,
             docker_socket_required,
+            image_reference,
         } = target;
 
         let PreparedReplica {
@@ -253,7 +254,7 @@ impl DeployImageJob {
             .prepare_replica(image_tag, context, replica_index, assignment)
             .await?;
         let request = self
-            .admit_replica_image(request, context, assignment)
+            .admit_replica_image(request, context, assignment, image_reference)
             .await?;
 
         let replica = CreatedReplica {
@@ -786,15 +787,24 @@ impl DeployImageJob {
         }
     }
 
-    /// Ask the registered [`ImageAdmission`], if any, whether this replica may
-    /// run the image its host holds. An admitted replica is created from the
-    /// image ID that was checked. Nothing has been created yet.
+    /// Whether this replica may run its image: by the server's image policy,
+    /// which decides on `image_reference`, and then by the registered
+    /// [`ImageAdmission`], if any, which gets the image its host holds. A
+    /// replica the latter admits is created from the image ID that was
+    /// checked. Nothing has been created yet.
     async fn admit_replica_image(
         &self,
         mut request: DeployRequest,
         context: &WorkflowContext,
         assignment: &NodeAssignment,
+        image_reference: &str,
     ) -> Result<DeployRequest, WorkflowError> {
+        if self.resolved_image_source(image_reference) == DeployImageSource::Registry {
+            self.image_policy
+                .check(context.environment_id, image_reference)
+                .await
+                .map_err(|refusal| WorkflowError::JobExecutionFailed(refusal.to_string()))?;
+        }
         let Some(admission) = &self.image_admission else {
             return Ok(request);
         };
@@ -1885,6 +1895,7 @@ mod tests {
         DeployImageJobBuilder::new(
             "test-project",
             temps_core::docker_socket_grant::DeployCaller::Platform,
+            crate::services::image_check::ImagePolicyCheck::without_rules(),
         )
         .job_id("deploy".to_string())
         .build_job_id("build".to_string())
@@ -1929,6 +1940,7 @@ mod tests {
             ReplicaTarget {
                 assignment,
                 docker_socket_required,
+                image_reference: "test:latest",
             },
         )
         .await

@@ -14997,3 +14997,123 @@ async fn tables_named(db: &DatabaseConnection, name: &str) -> anyhow::Result<i64
         .expect("a count")
         .try_get::<i64>("", "n")?)
 }
+
+/// An upgrade restricts nothing and leaves deployments as they were; there is
+/// one policy for the server and one per environment; the migration can run
+/// again over its own result, and reverses.
+#[tokio::test]
+async fn test_image_policies_restrict_nothing_and_reverse() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261222_000001_image_policies";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping image policies migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let before = Migrator::migrations().len() as u32 - steps_back_to(MIGRATION);
+    Migrator::up(&db, Some(before)).await?;
+    db.execute_unprepared(
+        "INSERT INTO projects (id, name, repo_name, repo_owner, directory, main_branch, preset, \
+         created_at, updated_at, slug) \
+         VALUES (1, 'shop', '', '', '.', 'main', 'dockerfile', now(), now(), 'shop'); \
+         INSERT INTO environments (id, project_id, name, slug, host, upstreams, subdomain, \
+         created_at, updated_at) \
+         VALUES (1, 1, 'Production', 'production', 'shop', '[]', 'shop', now(), now()); \
+         INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
+         image_name, created_at, updated_at) \
+         VALUES (1, 1, 1, 'shop-1', 'deployed', '{}', 'nginx:1', now(), now())",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+
+    let count = |sql: &'static str| {
+        let db = &db;
+        async move {
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                sql.to_string(),
+            ))
+            .await?
+            .expect("a count")
+            .try_get::<i64>("", "n")
+        }
+    };
+    assert_eq!(
+        count("SELECT count(*) AS n FROM image_policies").await?,
+        0,
+        "an upgrade adds no rule"
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) AS n FROM deployments \
+             WHERE image_name = 'nginx:1' AND resolved_image IS NULL"
+        )
+        .await?,
+        1,
+        "an earlier deployment is unchanged"
+    );
+
+    let server = "INSERT INTO image_policies (require_digest) VALUES (true)";
+    let environment = "INSERT INTO image_policies (environment_id) VALUES (1)";
+    for policy in [server, environment] {
+        db.execute_unprepared(policy).await?;
+        assert!(
+            db.execute_unprepared(policy).await.is_err(),
+            "one policy per scope: {policy}"
+        );
+    }
+
+    // The schema change runs again over its own result, as it does after a
+    // restart that lost the record of it.
+    db.execute_unprepared(&format!(
+        "DELETE FROM seaql_migrations WHERE version = '{MIGRATION}'"
+    ))
+    .await?;
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(
+        count("SELECT count(*) AS n FROM image_policies").await?,
+        2,
+        "running again keeps the policies"
+    );
+    db.execute_unprepared("DELETE FROM environments WHERE id = 1")
+        .await?;
+    assert_eq!(
+        count("SELECT count(*) AS n FROM image_policies WHERE require_digest").await?,
+        1,
+        "an environment takes its policy along, the server's stays"
+    );
+
+    roll_back_through(&db, MIGRATION).await?;
+    assert_eq!(tables_named(&db, "image_policies").await?, 0);
+    Migrator::up(&db, None).await?;
+    assert_eq!(tables_named(&db, "image_policies").await?, 1);
+    Ok(())
+}

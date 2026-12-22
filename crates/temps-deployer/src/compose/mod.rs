@@ -21,6 +21,7 @@
 //!   snapshotting the files it includes or references
 //! - `normalize`: the narrowing rewrites applied before the policy judges a
 //!   model (loopback ports, container names as network aliases)
+//! - `images`: the registry images a checked configuration uses
 //! - `security_policy`: the deny-list applied to compose documents and overrides
 //! - `fs_confinement`: keeping every host path inside the project directory
 //! - `overrides`: generated env, network, security and label overrides
@@ -32,6 +33,7 @@ mod diagnostics;
 mod exec;
 mod files;
 mod fs_confinement;
+mod images;
 mod lifecycle;
 mod normalize;
 mod overrides;
@@ -49,6 +51,7 @@ pub(crate) use bind_sources::VOLUME_RECORDS_PATH;
 pub use diagnostics::{redact_variable_text, SubstitutedValues};
 pub use exec::{ComposeOutputCallback, ComposeOutputSink};
 pub use files::{EnvFilePlan, EnvFileSource};
+pub use images::{StackImage, StackImagesError};
 pub use normalize::ComposeRewrite;
 pub use previous_stack::PreviousStack;
 pub use resolve::{CheckedComposeConfiguration, ComposeCheckInput, ResolvedComposeConfiguration};

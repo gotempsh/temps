@@ -367,6 +367,8 @@ impl DeploymentService {
                         image,
                     )
                     .await?;
+                self.check_reused_image(environment_id, &target_deployment, &provenance, image)
+                    .await?;
                 if provenance.served_only_by_control_plane()
                     && self
                         .control_plane_image_is_gone(image, project_id, deployment_id)
@@ -462,6 +464,7 @@ impl DeploymentService {
             // Re-checked by this deployment's own deploy job.
             runs_as_root: Set(false),
             image_user: Set(None),
+            resolved_image: Set(target_deployment.resolved_image.clone()),
             created_at: Set(now),
             updated_at: Set(now),
         };
@@ -677,7 +680,11 @@ impl DeploymentService {
             // one. A rollback or promotion of a granted project that omitted
             // it would be placed anywhere and started without its socket.
             let mut deploy_builder =
-                crate::jobs::DeployImageJobBuilder::new(project.slug.clone(), caller)
+                crate::jobs::DeployImageJobBuilder::new(
+                    project.slug.clone(),
+                    caller,
+                    crate::services::image_check::ImagePolicyCheck::new(self.image_policy.clone()),
+                )
                     // The project's container security opt-in, as it is now:
                     // a rollback or promotion starts containers too.
                     .allowed_capabilities(project.container_capabilities())
@@ -775,7 +782,12 @@ impl DeploymentService {
                     .map_err(|e| {
                         DeploymentError::Other(format!("Failed to create deploy job: {}", e))
                     })?
-                    .with_external_image_tag(image_name.clone()),
+                    .with_external_image_tag(
+                        target_deployment
+                            .resolved_image
+                            .clone()
+                            .unwrap_or_else(|| image_name.clone()),
+                    ),
             );
 
             // Create workflow context for the NEW rollback deployment

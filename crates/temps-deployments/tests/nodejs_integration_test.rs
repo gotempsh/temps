@@ -283,6 +283,7 @@ async fn test_nodejs_three_stage_deployment() {
     let deploy_job = DeployImageJobBuilder::new(
         "nodejs-integration-test",
         temps_core::docker_socket_grant::DeployCaller::Platform,
+        temps_deployments::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy_nodejs".to_string())
     .build_job_id("build_nodejs".to_string())

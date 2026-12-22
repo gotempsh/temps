@@ -1151,6 +1151,7 @@ impl TemplateServiceCreator {
                 health_check_path: runtime.health_check_path,
                 command: runtime.command,
                 recovery_of_deployment_id: None,
+                continues_deployment_id: None,
                 // ADR 045: claiming a declared slug is already instance-admin-only
                 // with step-up, so the first deploy of a project that admin just
                 // created must not be refused by the planner.

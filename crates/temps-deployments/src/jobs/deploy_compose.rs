@@ -7,6 +7,7 @@
 //! Outputs container IDs, names, ports, and service names for
 //! MarkDeploymentCompleteJob to register in deployment_containers.
 
+use crate::services::image_check::ImagePolicyCheck;
 use crate::workflow::JobResult;
 use crate::workflow::WorkflowCancellationProvider;
 use crate::workflow::WorkflowContext;
@@ -251,6 +252,8 @@ pub struct DeployComposeJob {
     retained_failed_stack: AtomicBool,
     /// The optional last check on images, asked before the stack is touched.
     image_admission: Option<Arc<dyn ImageAdmission>>,
+    /// The server's own image policy, asked about every image of the stack.
+    image_policy: ImagePolicyCheck,
     /// Unique to this in-memory job construction, including a replay of the
     /// same durable deployment/workflow identifiers.
     secret_generation: String,
@@ -287,6 +290,7 @@ pub struct DeployComposeJobBuilder {
     unsandboxed_services: Vec<String>,
     ready_timeout_secs: Option<u64>,
     image_admission: Option<Arc<dyn ImageAdmission>>,
+    image_policy: ImagePolicyCheck,
     public_ports: Vec<ComposePublicPort>,
     environment_vars: HashMap<String, String>,
     secrets: HashMap<String, String>,
@@ -302,14 +306,10 @@ pub struct DeployComposeJobBuilder {
     placement_drift: Option<String>,
 }
 
-impl Default for DeployComposeJobBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl DeployComposeJobBuilder {
-    pub fn new() -> Self {
+    /// `image_policy` is required: a stack that forgot it would start any
+    /// image on a server that allows only some.
+    pub fn new(image_policy: ImagePolicyCheck) -> Self {
         Self {
             job_id: None,
             deployment_id: None,
@@ -326,6 +326,7 @@ impl DeployComposeJobBuilder {
             unsandboxed_services: Vec::new(),
             ready_timeout_secs: None,
             image_admission: None,
+            image_policy,
             public_ports: Vec::new(),
             environment_vars: HashMap::new(),
             secrets: HashMap::new(),
@@ -501,6 +502,7 @@ impl DeployComposeJobBuilder {
             unsandboxed_services: self.unsandboxed_services,
             ready_timeout_secs: self.ready_timeout_secs,
             image_admission: self.image_admission,
+            image_policy: self.image_policy,
             public_ports: self.public_ports,
             environment_vars: self.environment_vars,
             secrets: self.secrets,
@@ -1462,6 +1464,38 @@ impl DeployComposeJob {
         Err(WorkflowError::JobExecutionFailed(reason))
     }
 
+    /// Refuse the stack when the image policy does not allow one of its
+    /// images. Nothing has been pulled or stopped yet.
+    async fn check_stack_images(
+        &self,
+        checked: &temps_deployer::compose::CheckedComposeConfiguration,
+    ) -> Result<(), WorkflowError> {
+        let Err(refusal) = self
+            .image_policy
+            .check_stack(self.environment_id, checked)
+            .await
+        else {
+            return Ok(());
+        };
+        let refusal = checked
+            .resolution
+            .substituted_values
+            .redact(&refusal.to_string());
+        if let Some(ref log_id) = self.log_id {
+            let _ = self
+                .log_service
+                .log_error(log_id, &format!("ERROR: {refusal}"))
+                .await;
+        }
+        self.record_compose_check(
+            false,
+            Some(temps_presets::compose_check::ComposeCheckErrorClass::PolicyViolation),
+            Some(refusal.clone()),
+        )
+        .await;
+        Err(WorkflowError::JobExecutionFailed(refusal))
+    }
+
     async fn execute_locked(
         &self,
         mut context: WorkflowContext,
@@ -1666,6 +1700,7 @@ impl DeployComposeJob {
             .await
         {
             Ok(checked) => {
+                self.check_stack_images(&checked).await?;
                 self.record_compose_check(true, None, None).await;
                 checked
             }
@@ -2860,7 +2895,7 @@ mod tests {
             bollard::Docker::connect_with_local_defaults()
                 .expect("constructing the Docker client should not contact the daemon"),
         );
-        DeployComposeJobBuilder::new()
+        DeployComposeJobBuilder::new(ImagePolicyCheck::without_rules())
             .job_id("deploy_compose".to_string())
             .deployment_id(7)
             .project_id(2)
@@ -2917,6 +2952,46 @@ mod tests {
         );
     }
 
+    /// Every image of the stack is held to the image policy, before the
+    /// running stack is touched, and a value from the project's variables is
+    /// not repeated in the refusal.
+    #[tokio::test]
+    async fn a_stack_with_an_image_that_has_no_digest_is_refused_under_the_rule() {
+        let pinned = format!("registry.example.com/team/db@sha256:{}", "a".repeat(64));
+        let content = format!(
+            "services:\n  db:\n    image: {pinned}\n  web:\n    image: \
+             registry.example.com/team/app:${{RELEASE}}\n"
+        );
+        let mut job = test_job_with_db(Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        ));
+        job.compose_content = Some(content);
+        job.environment_vars =
+            HashMap::from([("RELEASE".to_string(), "private-release".to_string())]);
+        job.image_policy =
+            ImagePolicyCheck::new(temps_workload_images::ImageAdmissionService::new(Arc::new(
+                temps_workload_images::ImageRules {
+                    require_digest: Some(temps_workload_images::RuleOrigin::Server),
+                },
+            )));
+        let context = crate::test_utils::create_test_context("run-7".to_string(), 7, 2, 3);
+
+        let error = job
+            .execute_locked(context)
+            .await
+            .expect_err("the stack must be refused")
+            .to_string();
+
+        assert!(error.contains("Service 'web'"), "{error}");
+        assert!(error.contains("has no digest"), "{error}");
+        assert!(!error.contains("private-release"), "{error}");
+    }
+
     /// A job whose `ComposeExecutor` was built from a `DockerHandle::disabled`
     /// -- the control-plane serve profile, which never constructs a Docker
     /// client at all. Never touches a real socket or daemon, so unlike
@@ -2927,7 +3002,7 @@ mod tests {
             temps_core::PROFILE_CONTROL_PLANE,
             temps_core::CONTROL_PLANE_DOCKER_REASON,
         ));
-        DeployComposeJobBuilder::new()
+        DeployComposeJobBuilder::new(ImagePolicyCheck::without_rules())
             .job_id("deploy_compose".to_string())
             .deployment_id(7)
             .project_id(2)
@@ -3256,7 +3331,7 @@ mod tests {
             bollard::Docker::connect_with_local_defaults()
                 .expect("constructing the Docker client should not contact the daemon"),
         );
-        let job = DeployComposeJobBuilder::new()
+        let job = DeployComposeJobBuilder::new(ImagePolicyCheck::without_rules())
             .job_id("deploy_compose".to_string())
             .deployment_id(1)
             .project_id(2)
@@ -3280,7 +3355,7 @@ mod tests {
         assert_eq!(job.public_ports[0].port, 8000);
         assert_eq!(job.public_ports[0].published, Some(18005));
 
-        let replay = DeployComposeJobBuilder::new()
+        let replay = DeployComposeJobBuilder::new(ImagePolicyCheck::without_rules())
             .job_id("deploy_compose".to_string())
             .deployment_id(1)
             .project_id(2)
@@ -3550,7 +3625,7 @@ mod tests {
             bollard::Docker::connect_with_local_defaults()
                 .expect("constructing the Docker client should not contact the daemon"),
         );
-        let job = DeployComposeJobBuilder::new()
+        let job = DeployComposeJobBuilder::new(ImagePolicyCheck::without_rules())
             .job_id("deploy_compose".to_string())
             .deployment_id(1)
             .project_id(2)
@@ -4031,7 +4106,7 @@ services:
             temps_core::PROFILE_CONTROL_PLANE,
             temps_core::CONTROL_PLANE_DOCKER_REASON,
         ));
-        DeployComposeJobBuilder::new()
+        DeployComposeJobBuilder::new(ImagePolicyCheck::without_rules())
             .job_id("deploy_compose".to_string())
             .deployment_id(7)
             .project_id(2)

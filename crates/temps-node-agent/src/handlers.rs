@@ -24,6 +24,9 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use temps_deployer::{ContainerDeployer, DeployRequest, ImageBuilder};
+use temps_docker_util::image_reference::{
+    digest_from_pull_status, digest_in_repository, ImageReference,
+};
 use tokio::io::AsyncWriteExt;
 use utoipa::{OpenApi, ToSchema};
 
@@ -2636,12 +2639,7 @@ pub async fn pull_image(
         match docker.inspect_image(&request.image).await {
             Ok(info) => {
                 let image_id = info.id.unwrap_or_default();
-                let digest = info
-                    .repo_digests
-                    .as_ref()
-                    .and_then(|d| d.first())
-                    .and_then(|s| s.rsplit('@').next())
-                    .map(String::from);
+                let digest = own_digest(&request.image, info.repo_digests.as_deref());
                 tracing::info!(
                     image = %request.image,
                     image_id = %image_id,
@@ -2733,18 +2731,28 @@ pub async fn pull_image(
         );
 
         let mut stream_errors: Vec<String> = Vec::new();
+        let mut digest: Option<String> = None;
         while let Some(item) = stream.next().await {
-            if let Err(e) = item {
+            match item {
+                Ok(progress) => {
+                    if let Some(pulled) =
+                        progress.status.as_deref().and_then(digest_from_pull_status)
+                    {
+                        digest = Some(pulled.to_string());
+                    }
+                }
                 // Collect without logging — error text may echo registry
                 // challenge details but never contains our credentials.
-                stream_errors.push(e.to_string());
+                Err(e) => stream_errors.push(e.to_string()),
             }
         }
-        stream_errors
+        (stream_errors, digest)
     });
 
-    let stream_errors = match tokio::time::timeout_at(deadline, &mut pull_task).await {
-        Ok(Ok(errors)) => errors,
+    let (stream_errors, pulled_digest) = match tokio::time::timeout_at(deadline, &mut pull_task)
+        .await
+    {
+        Ok(Ok(outcome)) => outcome,
         Ok(Err(join_error)) => {
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2789,12 +2797,8 @@ pub async fn pull_image(
     match docker.inspect_image(&request.image).await {
         Ok(info) => {
             let image_id = info.id.unwrap_or_default();
-            let digest = info
-                .repo_digests
-                .as_ref()
-                .and_then(|d| d.first())
-                .and_then(|s| s.rsplit('@').next())
-                .map(String::from);
+            let digest =
+                pulled_digest.or_else(|| own_digest(&request.image, info.repo_digests.as_deref()));
             tracing::info!(
                 image = %request.image,
                 image_id = %image_id,
@@ -2812,6 +2816,14 @@ pub async fn pull_image(
             error_response(status, message).into_response()
         }
     }
+}
+
+/// The digest `image`'s own repository serves it under. An image this node
+/// also holds under another repository lists that one's digest too, and it
+/// would name nothing in this one.
+fn own_digest(image: &str, repo_digests: Option<&[String]>) -> Option<String> {
+    let reference = ImageReference::parse(image).ok()?;
+    digest_in_repository(&reference, repo_digests?)
 }
 
 /// Whether a pull asked to replace a cached image failed. Without a pull that
@@ -3225,6 +3237,26 @@ mod pull_image_tests {
         let parsed: PullImageResponse = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed.image_id, "sha256:abc123");
         assert_eq!(parsed.digest.as_deref(), Some("sha256:abc123"));
+    }
+
+    /// An image held under two repositories lists both digests: the one
+    /// reported must be the one the asked-for repository serves.
+    #[test]
+    fn the_reported_digest_belongs_to_the_requested_repository() {
+        let (own, other) = ("a".repeat(64), "b".repeat(64));
+        let listed = vec![
+            format!("registry.example.com/other/app@sha256:{other}"),
+            format!("registry.example.com/team/app@sha256:{own}"),
+        ];
+        assert_eq!(
+            own_digest("registry.example.com/team/app:v1", Some(&listed)),
+            Some(format!("sha256:{own}"))
+        );
+        assert_eq!(
+            own_digest("registry.example.com/unlisted:v1", Some(&listed)),
+            None
+        );
+        assert_eq!(own_digest("registry.example.com/team/app:v1", None), None);
     }
 
     #[test]

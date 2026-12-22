@@ -13,6 +13,11 @@ pub enum DeploymentError {
     #[error("Deployment not found")]
     NotFound(String),
 
+    /// The server's or the environment's image policy refused the image, or
+    /// could not be read.
+    #[error(transparent)]
+    ImageNotAllowed(#[from] temps_workload_images::ImageAdmissionError),
+
     #[error("Database error: {reason}")]
     DatabaseError { reason: String },
 

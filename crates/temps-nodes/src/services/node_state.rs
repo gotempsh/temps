@@ -31,6 +31,7 @@ use temps_deployer::{
     ContainerDeployer, ContainerLogConfig, ContainerStatus, DeployRequest, DeployerError,
     ImageBuilder, ResourceLimits,
 };
+use temps_docker_util::image_reference::name_to_export;
 use temps_entities::deployment_config::DeploymentConfig;
 use temps_entities::{environments, nodes, projects};
 use temps_workload::stream::{
@@ -512,22 +513,29 @@ impl RuntimeDriver for AgentApiDriver {
             });
         }
         if let Some(local) = &self.local_images {
-            if local.inspect_image(&reference).await.is_ok() {
+            // An image known only by its digest has no name to import it
+            // under; the node pulls that one below.
+            let exported = match local.inspect_image(&reference).await {
+                Ok(image) => name_to_export(&reference, &image.tags),
+                Err(_) => None,
+            };
+            if let Some(name) = exported {
                 let stream = local
-                    .export_image_stream(&reference)
+                    .export_image_stream(&name)
                     .await
                     .map_err(|e| failed(format!("exporting it from the control plane: {e}")))?;
-                ImageBuilder::import_image_stream(self.remote.as_ref(), stream, &reference)
+                ImageBuilder::import_image_stream(self.remote.as_ref(), stream, &name)
                     .await
                     .map_err(|e| failed(format!("importing it on the node: {e}")))?;
                 tracing::info!(
                     node_id = self.node_id,
                     image = %reference,
+                    imported_as = %name,
                     "moved the control plane's image to the node for a workload"
                 );
                 return Ok(PreparedArtifact {
                     artifact: artifact.clone(),
-                    local_ref: reference,
+                    local_ref: name,
                 });
             }
         }

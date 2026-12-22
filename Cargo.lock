@@ -13394,6 +13394,7 @@ dependencies = [
  "temps-workload",
  "temps-workload-activator",
  "temps-workload-egress",
+ "temps-workload-images",
  "temps-workload-plane",
  "thiserror 2.0.21",
  "tikv-jemallocator",
@@ -13810,6 +13811,7 @@ dependencies = [
  "temps-queue",
  "temps-runtime-health",
  "temps-screenshots",
+ "temps-test-containers",
  "temps-test-utils",
  "temps-traefik-discovery",
  "temps-vulnerability-scanner",
@@ -13817,9 +13819,11 @@ dependencies = [
  "temps-workload-docker",
  "temps-workload-egress",
  "temps-workload-env",
+ "temps-workload-images",
  "temps-workload-netpol",
  "temps-workload-plane",
  "temps-workload-volumes",
+ "testcontainers",
  "thiserror 2.0.21",
  "tokio",
  "tokio-test",
@@ -14527,6 +14531,7 @@ dependencies = [
  "temps-projects",
  "temps-providers",
  "temps-test-utils",
+ "temps-workload-images",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -15244,6 +15249,7 @@ dependencies = [
  "temps-database",
  "temps-deployer",
  "temps-dns",
+ "temps-docker-util",
  "temps-entities",
  "temps-log-aggregator",
  "temps-metrics",
@@ -16685,6 +16691,26 @@ dependencies = [
  "temps-workload",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "temps-workload-images"
+version = "0.1.0-beta.68"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "sea-orm 1.1.20",
+ "serde",
+ "temps-authz",
+ "temps-core",
+ "temps-docker-util",
+ "temps-entities",
+ "temps-test-utils",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "utoipa",
 ]
 
 [[package]]

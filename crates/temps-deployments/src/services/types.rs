@@ -35,6 +35,8 @@ pub struct Deployment {
     pub runs_as_root: bool,
     /// The `USER` the deployment's image declares, as written.
     pub image_user: Option<String>,
+    /// The registry image the deployment runs, by digest.
+    pub resolved_image: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

@@ -598,19 +598,29 @@ impl ComposeExecutor {
     /// confinement is not checked; `docker compose config` runs only when the
     /// local Compose CLI is usable, otherwise the report notes the skip.
     pub async fn check_report(&self, request: ComposeCheckRequest) -> ComposeCheckReport {
+        self.check_report_with_configuration(request).await.0
+    }
+
+    /// [`Self::check_report`], with the configuration it checked when it
+    /// passed, for rules that are not the Compose security policy's.
+    pub async fn check_report_with_configuration(
+        &self,
+        request: ComposeCheckRequest,
+    ) -> (ComposeCheckReport, Option<CheckedComposeConfiguration>) {
         let workspace = match tempfile::Builder::new()
             .prefix(".temps-compose-check-")
             .tempdir()
         {
             Ok(workspace) => workspace,
             Err(error) => {
-                return ComposeCheckReport::failure(
+                let report = ComposeCheckReport::failure(
                     ComposeCheckErrorClass::Internal,
                     format!(
                         "Failed to create a temporary directory for the Compose check of project '{}': {error}",
                         request.project_name
                     ),
-                )
+                );
+                return (report, None);
             }
         };
         // `docker compose config` reads files only; it needs the CLI, not a daemon.
@@ -659,7 +669,7 @@ impl ComposeExecutor {
         };
         match result {
             Ok(checked) => {
-                let mut resolution = checked.resolution;
+                let mut resolution = checked.resolution.clone();
                 // The same rewrites the deploy would log, so the preview and
                 // the "Run compose check" action say up front what Temps
                 // will change in the file.
@@ -680,7 +690,7 @@ impl ComposeExecutor {
                         .unset_variables
                         .extend(resolution.deferred_required_variables.iter().cloned());
                 }
-                ComposeCheckReport {
+                let report = ComposeCheckReport {
                     passed: true,
                     error_class: None,
                     error: None,
@@ -696,7 +706,8 @@ impl ComposeExecutor {
                     unset_variables: resolution.unset_variables.into_iter().collect(),
                     referenced_variables: resolution.referenced_variables.into_iter().collect(),
                     notes: resolution.notes,
-                }
+                };
+                (report, Some(checked))
             }
             Err(error) => {
                 let command = match &error {
@@ -710,12 +721,13 @@ impl ComposeExecutor {
                         .into_iter()
                         .map(str::to_string)
                         .collect();
-                ComposeCheckReport {
+                let report = ComposeCheckReport {
                     resolution_ran: command.is_some(),
                     command,
                     resolution_reasons,
                     ..ComposeCheckReport::failure(error.class(), error.to_string())
-                }
+                };
+                (report, None)
             }
         }
     }

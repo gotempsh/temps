@@ -312,6 +312,16 @@ pub struct DeploymentResponse {
     /// was not checked.
     #[serde(default)]
     pub image_user: Option<String>,
+    /// The registry image this deployment runs, by digest
+    /// (`registry.example.com/team/app@sha256:…`). A tag it was deployed by
+    /// was looked up once; restarts, replicas, other nodes, rollbacks and
+    /// promotions all use this. `null` for an image built or uploaded here,
+    /// until the image is pulled, and for deployments older than the field.
+    #[serde(default)]
+    pub resolved_image: Option<String>,
+    /// The digest part of `resolved_image` (`sha256:…`).
+    #[serde(default)]
+    pub image_digest: Option<String>,
 }
 
 // Add new struct for environment info in response
@@ -385,6 +395,12 @@ impl DeploymentResponse {
             metadata: deployment.metadata,
             runs_as_root: deployment.runs_as_root,
             image_user: deployment.image_user,
+            image_digest: deployment
+                .resolved_image
+                .as_deref()
+                .and_then(|image| image.rsplit_once('@'))
+                .map(|(_, digest)| digest.to_string()),
+            resolved_image: deployment.resolved_image,
         }
     }
 }
@@ -1267,6 +1283,7 @@ mod deployment_response_tests {
             metadata: None,
             runs_as_root,
             image_user: image_user.map(str::to_string),
+            resolved_image: None,
         }
     }
 

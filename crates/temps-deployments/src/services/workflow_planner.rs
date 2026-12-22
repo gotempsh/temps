@@ -13,6 +13,7 @@ use temps_deployment_logs::LogService;
 use temps_entities::{deployment_jobs, deployments, environments, projects, types::JobStatus};
 use temps_presets::templates::canonical_managed_service_type;
 use temps_providers::ExternalServiceError;
+use temps_workload_images::ImageAdmissionService;
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
@@ -446,6 +447,8 @@ pub struct WorkflowPlanner {
     dsn_service: Arc<temps_error_tracking::DSNService>,
     deployment_token_service: Arc<DeploymentTokenService>,
     encryption_service: Arc<EncryptionService>,
+    /// Which images may run. Asked before a deployment gets any job.
+    image_policy: ImageAdmissionService,
     /// Optional EE-provided resolver for secrets-manager bindings.
     ///
     /// Held behind a shared lock — identical to the `deployment_gate` slot in
@@ -511,6 +514,7 @@ impl WorkflowPlanner {
         config_service: Arc<temps_config::ConfigService>,
         dsn_service: Arc<temps_error_tracking::DSNService>,
         encryption_service: Arc<EncryptionService>,
+        image_policy: ImageAdmissionService,
     ) -> Self {
         let deployment_token_service = Arc::new(DeploymentTokenService::new(
             db.clone(),
@@ -524,6 +528,7 @@ impl WorkflowPlanner {
             dsn_service,
             deployment_token_service,
             encryption_service,
+            image_policy,
             secrets_resolver: Arc::new(tokio::sync::RwLock::new(None)),
         }
     }
@@ -2810,6 +2815,25 @@ impl WorkflowPlanner {
             .as_ref()
             .and_then(|m| m.uploaded_image_id.clone());
 
+        // The digest an earlier deployment of the same image resolved, when
+        // this one repeats it on another node.
+        let recorded_image = deployment
+            .resolved_image
+            .as_deref()
+            .filter(|_| !is_uploaded_locally);
+        // Every queued or requested image deployment is planned here. One that
+        // moves a running workload is not held to a policy turned on since.
+        if !is_uploaded_locally
+            && super::continued_deployment::continued_deployment(deployment).is_none()
+        {
+            self.image_policy
+                .check(
+                    environment.id,
+                    recorded_image.unwrap_or(&external_image_ref),
+                )
+                .await?;
+        }
+
         info!(
             "📦 Planning Docker image deployment for project {} with image: {} (uploaded_locally: {})",
             project.name, external_image_ref, is_uploaded_locally
@@ -2849,6 +2873,7 @@ impl WorkflowPlanner {
                 dependencies: vec![],
                 job_config: Some(serde_json::json!({
                     "image_ref": external_image_ref,
+                    "recorded_image": recorded_image,
                     "external_image_id": deployment.metadata.as_ref().and_then(|m| m.external_image_id),
                 })),
                 required_for_completion: true,
@@ -3618,6 +3643,7 @@ mod tests {
             create_test_config_service(db.clone()),
             create_test_dsn_service(db.clone()),
             create_test_encryption_service(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
         let (project, _, deployment) = create_test_project(db.as_ref(), Preset::Dockerfile).await?;
         let project_id = project.id;
@@ -3682,6 +3708,7 @@ mod tests {
             config_service,
             dsn_service,
             create_test_encryption_service(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         let (_project, _environment, deployment) =
@@ -3735,6 +3762,7 @@ mod tests {
             config_service,
             dsn_service,
             create_test_encryption_service(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         // Create project without git info
@@ -3822,6 +3850,7 @@ mod tests {
             config_service,
             dsn_service,
             create_test_encryption_service(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         let (_project, _environment, deployment) =
@@ -3874,6 +3903,7 @@ mod tests {
             config_service,
             dsn_service,
             create_test_encryption_service(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         let (_project, _environment, deployment) =
@@ -3923,6 +3953,7 @@ mod tests {
             config_service,
             dsn_service,
             encryption_service.clone(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         let (project, environment, deployment) =
@@ -4032,6 +4063,7 @@ mod tests {
             create_test_config_service(db.clone()),
             create_test_dsn_service(db.clone()),
             encryption_service.clone(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         let mut secrets = std::collections::HashMap::new();
@@ -4124,6 +4156,7 @@ mod tests {
             create_test_config_service(db.clone()),
             create_test_dsn_service(db.clone()),
             create_test_encryption_service(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
         let (project, _environment, deployment) =
             create_test_project(db.as_ref(), Preset::DockerCompose).await?;
@@ -4221,6 +4254,7 @@ mod tests {
             create_test_config_service(db.clone()),
             create_test_dsn_service(db.clone()),
             create_test_encryption_service(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
         let (project, _environment, deployment) = create_test_project(db.as_ref(), preset).await?;
 
@@ -4332,6 +4366,7 @@ mod tests {
             create_test_config_service(db.clone()),
             create_test_dsn_service(db.clone()),
             create_test_encryption_service(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
         let (_project, _environment, deployment) =
             create_test_project(db.as_ref(), Preset::NextJs).await?;
@@ -4386,6 +4421,7 @@ mod tests {
             create_test_config_service(db.clone()),
             create_test_dsn_service(db.clone()),
             encryption_service.clone(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         let (project, environment, deployment) =
@@ -4478,6 +4514,7 @@ mod tests {
             config_service,
             dsn_service,
             create_test_encryption_service(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         let (project, environment, deployment) =
@@ -4514,6 +4551,94 @@ mod tests {
         Ok(())
     }
 
+    /// Every image deployment is planned here, however it was asked for. A
+    /// refused one gets no job; one that moves a running workload is not a
+    /// request for an image.
+    #[tokio::test]
+    async fn a_tag_gets_no_job_when_only_digests_may_run() -> Result<(), Box<dyn std::error::Error>>
+    {
+        const TAG: &str = "registry.example.com/team/app:main";
+        let pinned = format!("registry.example.com/team/app@sha256:{}", "a".repeat(64));
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+        let planner = WorkflowPlanner::new(
+            db.clone(),
+            Arc::new(LogService::new(std::env::temp_dir())),
+            create_test_external_service_manager(db.clone()),
+            create_test_config_service(db.clone()),
+            create_test_dsn_service(db.clone()),
+            create_test_encryption_service(),
+            ImageAdmissionService::new(Arc::new(temps_workload_images::ImageRules {
+                require_digest: Some(temps_workload_images::RuleOrigin::Server),
+            })),
+        );
+        let (_, _, first) = create_test_project(db.as_ref(), Preset::Dockerfile).await?;
+        let deployment = |slug: &str, image: &str, context_vars, resolved_image| {
+            deployments::ActiveModel {
+                project_id: Set(first.project_id),
+                environment_id: Set(first.environment_id),
+                slug: Set(slug.to_string()),
+                state: Set("pending".to_string()),
+                metadata: Set(Some(temps_entities::deployments::DeploymentMetadata {
+                    external_image_ref: Some(image.to_string()),
+                    deployment_source_type: Some(
+                        temps_entities::source_type::SourceType::DockerImage,
+                    ),
+                    ..Default::default()
+                })),
+                image_name: Set(Some(image.to_string())),
+                context_vars: Set(context_vars),
+                resolved_image: Set(resolved_image),
+                created_at: Set(Utc::now()),
+                updated_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+        };
+        let moved = || {
+            Some(
+                serde_json::json!({ crate::services::continued_deployment::CONTINUES_DEPLOYMENT_KEY: first.id }),
+            )
+        };
+        let caller = temps_core::docker_socket_grant::DeployCaller::Platform;
+
+        let tagged = deployment("tagged", TAG, None, None).await?;
+        let error = planner
+            .create_deployment_jobs(tagged.id, caller)
+            .await
+            .expect_err("a tag must be refused");
+        assert!(error.to_string().contains("has no digest"), "{error}");
+        let jobs = deployment_jobs::Entity::find()
+            .filter(deployment_jobs::Column::DeploymentId.eq(tagged.id))
+            .all(db.as_ref())
+            .await?;
+        assert!(jobs.is_empty(), "{jobs:?}");
+
+        for (slug, image, context, resolved) in [
+            ("pinned", pinned.as_str(), None, None),
+            ("moved", TAG, moved(), Some(pinned.clone())),
+            ("moved-without-digest", TAG, moved(), None),
+        ] {
+            let accepted = deployment(slug, image, context, resolved.clone()).await?;
+            let jobs = planner
+                .create_deployment_jobs(accepted.id, caller)
+                .await
+                .map_err(|error| format!("{slug}: {error}"))?;
+            let pull = jobs
+                .iter()
+                .find(|job| job.job_id == "pull_external_image")
+                .and_then(|job| job.job_config.as_ref())
+                .ok_or("no pull job")?;
+            assert_eq!(pull["image_ref"], image, "{slug}");
+            assert_eq!(
+                pull["recorded_image"].as_str(),
+                resolved.as_deref(),
+                "{slug}"
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_git_project_with_docker_image_deployment(
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -4530,6 +4655,7 @@ mod tests {
             config_service,
             dsn_service,
             create_test_encryption_service(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         // Create a Git project (default source_type)
@@ -4662,6 +4788,7 @@ mod tests {
             create_test_config_service(db.clone()),
             create_test_dsn_service(db.clone()),
             create_test_encryption_service(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         let project = projects::ActiveModel {
@@ -4941,6 +5068,7 @@ mod tests {
             config_service,
             dsn_service,
             create_test_encryption_service(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         ));
 
         // Wire in a resolver that always fails.
@@ -4996,6 +5124,7 @@ mod tests {
             config_service,
             dsn_service,
             create_test_encryption_service(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         ));
 
         // Wire in a resolver that returns one secret.
@@ -5042,6 +5171,7 @@ mod tests {
             config_service,
             dsn_service,
             create_test_encryption_service(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         // Verify the slot is indeed None.
@@ -5200,6 +5330,7 @@ mod tests {
             create_test_config_service(db.clone()),
             create_test_dsn_service(db.clone()),
             encryption_service.clone(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
 
         let catalog_preset = temps_presets::all_presets()
@@ -5462,6 +5593,7 @@ mod tests {
             create_test_config_service(db.clone()),
             create_test_dsn_service(db.clone()),
             encryption_service.clone(),
+            temps_workload_images::ImageAdmissionService::without_rules(),
         );
         const PUBLIC_USER_VARS: [&str; 4] = [
             "VITE_API_URL",

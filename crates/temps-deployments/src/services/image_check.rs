@@ -1,17 +1,122 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Asks the optional [`ImageAdmission`] about an image, on the host that is
-//! about to run it. Shared by application replicas and `job` cron runs, the
-//! two things that create a container from a project's image.
+//! What is asked about an image right before a container is created from it:
+//! the server's own policy ([`ImagePolicyCheck`]), then the optional
+//! [`ImageAdmission`], on the host that is about to run it. Shared by
+//! application replicas and `job` cron runs, the two things that create a
+//! container from a project's image.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use temps_deployer::compose::{CheckedComposeConfiguration, StackImagesError};
 use temps_deployer::image_admission::{
     AdmissionSubject, ImageAdmission, ImageAdmissionDecision, ImageAdmissionRequest,
 };
 use temps_deployer::{ImageBuilder, LocalImageIdentity};
+use temps_workload_images::{ImageAdmissionError, ImageAdmissionService};
+
+/// The server's image policy as one deployment is held to it, asked at the
+/// moment a container is about to be created. The request was checked long
+/// before: a deployment can wait for an approval while the policy changes.
+#[derive(Clone)]
+pub struct ImagePolicyCheck {
+    service: ImageAdmissionService,
+    applies: bool,
+}
+
+impl ImagePolicyCheck {
+    pub fn new(service: ImageAdmissionService) -> Self {
+        Self {
+            service,
+            applies: true,
+        }
+    }
+
+    /// For a deployment that moves what is already running, because its node
+    /// is drained or lost. A policy turned on since does not stop it: what
+    /// runs keeps running, here or on another node.
+    pub fn for_running_workload(service: ImageAdmissionService) -> Self {
+        Self {
+            service,
+            applies: false,
+        }
+    }
+
+    /// No rule at all, for a pipeline assembled without a policy store.
+    pub fn without_rules() -> Self {
+        Self::new(ImageAdmissionService::without_rules())
+    }
+
+    /// May `reference`, an image from a registry, start in this environment?
+    pub async fn check(
+        &self,
+        environment_id: i32,
+        reference: &str,
+    ) -> Result<(), ImageAdmissionError> {
+        if self.applies {
+            self.service.check(environment_id, reference).await
+        } else {
+            Ok(())
+        }
+    }
+
+    /// [`check_stack_images`] for this deployment.
+    pub async fn check_stack(
+        &self,
+        environment_id: i32,
+        checked: &CheckedComposeConfiguration,
+    ) -> Result<(), StackImageError> {
+        if self.applies {
+            check_stack_images(&self.service, Some(environment_id), checked).await
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Why the image policy refuses a Compose stack. Shown to the person
+/// deploying; the message holds what the Compose file says, which can be the
+/// value of a variable.
+#[derive(Debug, thiserror::Error)]
+pub enum StackImageError {
+    #[error("Service '{service}': {refusal}")]
+    Refused {
+        service: String,
+        refusal: ImageAdmissionError,
+    },
+    #[error("The images of this Compose stack cannot be checked against the image policy: {0}")]
+    Unreadable(#[from] StackImagesError),
+    #[error(transparent)]
+    PolicyUnavailable(ImageAdmissionError),
+}
+
+/// May every image a checked Compose configuration takes from a registry run
+/// in this environment? Compose is given exactly this configuration, on this
+/// host or on a worker. Without a rule nothing about it is examined.
+pub async fn check_stack_images(
+    policy: &ImageAdmissionService,
+    environment_id: Option<i32>,
+    checked: &CheckedComposeConfiguration,
+) -> Result<(), StackImageError> {
+    let rules = policy
+        .rules(environment_id)
+        .await
+        .map_err(StackImageError::PolicyUnavailable)?;
+    if !rules.restricts() {
+        return Ok(());
+    }
+    for image in checked.registry_images()? {
+        rules
+            .check(&image.image)
+            .map_err(|refusal| StackImageError::Refused {
+                service: image.service,
+                refusal,
+            })?;
+    }
+    Ok(())
+}
 
 /// What the container will be, and where.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
