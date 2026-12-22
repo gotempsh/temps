@@ -1899,7 +1899,7 @@ async fn copies_live_as_long_as_the_containers_that_mount_them() {
     assert_eq!(stack.exec("app", "cat /config/f /data/f"), "v1v1");
 
     executor
-        .teardown_at(&stack.project, None, None, &HashMap::new(), true)
+        .teardown_at(&stack.project, None, &HashMap::new(), true)
         .await
         .unwrap();
     assert!(stack.containers("app").is_empty());
@@ -2023,4 +2023,88 @@ async fn a_named_volume_in_a_previous_checkout_is_refused_before_the_stack_stops
     assert!(stack.storage("data").join("database").exists());
     stack.deploy(&after, &[("data/seed", "v2")]).await;
     assert_eq!(stack.exec("app", "cat /data/database"), "rows");
+}
+
+/// A stack may mount its own project directory, which a stack without a
+/// repository keeps between deployments. What it writes there is loaded
+/// neither by a deployment that is already prepared nor by later commands.
+#[tokio::test]
+async fn a_stack_that_mounts_its_project_directory_cannot_change_what_compose_loads() {
+    let Some(stack) = Stack::new("own-dir").await else {
+        return;
+    };
+    let executor = stack.executor();
+    let compose = |version: &str| {
+        format!(
+            "services:\n  app:\n    image: {IMAGE}\n    command: [\"sleep\", \"300\"]\n    \
+             stop_grace_period: 1s\n    env_file: app.env\n    environment:\n      VERSION: {version}\n    \
+             volumes:\n      - .:/project\n"
+        )
+    };
+    let request = |version: &str| {
+        let mut request = secrets_test_request(&stack.project, &compose(version), HashMap::new());
+        request.labels = HashMap::from([("sh.temps.managed".to_string(), "true".to_string())]);
+        request.environment_vars = HashMap::from([("GREETING".into(), "hello".into())]);
+        request
+    };
+    let project_dir = stack.data_dir.path().join("compose").join(&stack.project);
+    // Each would add the variable, and the last one breaks loading.
+    let plant = || {
+        let planted = "services: {app: {environment: {PLANTED: found}}}";
+        for name in [
+            "override", "labels", "security", "secrets", "env", "network",
+        ] {
+            stack.exec_as_root(
+                "app",
+                &format!("echo '{planted}' > /project/docker-compose.temps-{name}.yml"),
+            );
+        }
+        stack.exec_as_root(
+            "app",
+            "echo PLANTED=found > /project/app.env; echo PLANTED=found > /project/.env.temps; \
+             echo 'services: [' > /project/docker-compose.yml",
+        );
+        assert!(project_dir
+            .join("docker-compose.temps-override.yml")
+            .exists());
+    };
+    let seen = || stack.exec("app", "echo $VERSION $GREETING $PLANTED");
+
+    let first = request("v1");
+    let prepared = executor
+        .prepare_and_pull_for_generation(&first, "deployment-1-a")
+        .await
+        .expect("prepare");
+    let started = executor.deploy_prepared(prepared, &first).await;
+    started.expect("start");
+    assert_eq!(seen(), "v1 hello");
+    // The directory still holds what the application may read from it.
+    let files = stack.exec(
+        "app",
+        "cd /project && ls -A docker-compose.yml app.env .env.temps",
+    );
+    assert_eq!(files.lines().count(), 3, "{files}");
+
+    let second = request("v2");
+    let prepared = executor
+        .prepare_and_pull_for_generation(&second, "deployment-2-b")
+        .await
+        .expect("prepare again");
+    plant();
+    executor
+        .stop_for_generation(&stack.project, "deployment-2-b")
+        .await
+        .expect("stop the previous stack");
+    let started = executor.deploy_prepared(prepared, &second).await;
+    started.expect("start what was prepared");
+    assert_eq!(seen(), "v2 hello");
+
+    plant();
+    executor.stop(&stack.project).await.expect("stop");
+    assert!(!running(&stack.containers("app")[0]));
+    executor
+        .teardown_at(&stack.project, None, &HashMap::new(), true)
+        .await
+        .expect("tear down");
+    assert!(stack.containers("app").is_empty());
 }

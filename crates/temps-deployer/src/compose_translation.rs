@@ -2970,14 +2970,13 @@ volumes:
                 routed_services: fixture.routed.clone(),
                 output_sink: None,
             };
-            executor
+            let inputs = executor
                 .write_compose_files(checkout.path(), &request, "gen-1")
                 .await
                 .unwrap();
-            let args = ComposeExecutor::compose_input_args(checkout.path(), fixture.compose_file);
             let output = tokio::process::Command::new("docker")
                 .args(["compose", "-p", PROJECT])
-                .args(&args)
+                .args(inputs.args())
                 .args(["config", "--format", "json"])
                 .current_dir(checkout.path())
                 .output()

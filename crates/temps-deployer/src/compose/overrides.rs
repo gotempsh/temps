@@ -12,7 +12,7 @@ use temps_entities::compose_security::ComposeSecurityCheck as PolicyCheck;
 use tokio::io::AsyncReadExt;
 
 use super::diagnostics::sanitize_compose_diagnostic;
-use super::exec::isolated_docker_command;
+use super::inputs::ComposeInputs;
 use super::{
     ComposeError, ComposeExecutor, COMPOSE_CONFIG_TIMEOUT, COMPOSE_SERVICE_MEMORY_LIMIT,
     DOCKER_IMAGE_INSPECT_TIMEOUT, MAX_COMPOSE_DIAGNOSTIC_BYTES, MAX_CONCURRENT_IMAGE_INSPECTIONS,
@@ -34,18 +34,13 @@ fn compose_entry(key: &str, value: &str) -> Value {
 impl ComposeExecutor {
     pub(super) async fn detect_image_owned_init_services(
         &self,
-        project_dir: &Path,
+        inputs: &ComposeInputs,
         project_name: &str,
-        compose_file: &str,
         redact_values: &[String],
     ) -> Result<HashSet<String>, ComposeError> {
-        let mut cmd = isolated_docker_command();
-        cmd.args(["compose", "-p", project_name]);
-        Self::append_compose_input_args(&mut cmd, project_dir, compose_file);
+        let mut cmd = inputs.command(project_name);
         cmd.arg("config")
-            .current_dir(project_dir)
-            .env("PWD", project_dir.to_string_lossy().to_string());
-        cmd.kill_on_drop(true)
+            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(ComposeError::Io)?;

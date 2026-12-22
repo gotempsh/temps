@@ -8,7 +8,6 @@ use bollard::query_parameters::{LogsOptions, RemoveContainerOptions};
 use futures::{StreamExt, TryStreamExt};
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::path::Path;
 
 use super::diagnostics::{
     looks_like_capability_denial, quote_service_list, sanitize_compose_diagnostic,
@@ -39,15 +38,10 @@ impl ComposeExecutor {
     /// the (already-failing) deploy from reporting its real error.
     pub(super) async fn describe_unhealthy_containers(
         &self,
-        project_dir: &Path,
         project_name: &str,
-        compose_file: &str,
         redact_values: &[String],
     ) -> String {
-        let entries = match self
-            .compose_ps(project_dir, project_name, compose_file)
-            .await
-        {
+        let entries = match self.compose_ps(project_name).await {
             Ok(entries) => entries,
             Err(e) => {
                 return format!(
@@ -166,9 +160,7 @@ impl ComposeExecutor {
     /// instead of waiting out the full timeout.
     pub(super) async fn wait_for_services_ready(
         &self,
-        project_dir: &Path,
         project_name: &str,
-        compose_file: &str,
         redact_values: &[String],
         timeout: std::time::Duration,
         expectations: &ReadinessExpectations,
@@ -176,9 +168,7 @@ impl ComposeExecutor {
         let start = std::time::Instant::now();
         let mut observed_ready_once = false;
         loop {
-            let entries = self
-                .compose_ps(project_dir, project_name, compose_file)
-                .await?;
+            let entries = self.compose_ps(project_name).await?;
             match Self::classify_readiness_with(&entries, expectations) {
                 ComposeReadiness::Ready => {
                     // `docker compose ps` reports a container "running" the
@@ -210,12 +200,7 @@ impl ComposeExecutor {
                     observed_ready_once = false;
                     if start.elapsed() >= timeout {
                         let container_logs = self
-                            .describe_unhealthy_containers(
-                                project_dir,
-                                project_name,
-                                compose_file,
-                                redact_values,
-                            )
+                            .describe_unhealthy_containers(project_name, redact_values)
                             .await;
                         return Err(ComposeError::ServicesNotReady {
                             project: project_name.to_string(),
@@ -227,12 +212,7 @@ impl ComposeExecutor {
                 }
                 ComposeReadiness::Failed(reasons) => {
                     let container_logs = self
-                        .describe_unhealthy_containers(
-                            project_dir,
-                            project_name,
-                            compose_file,
-                            redact_values,
-                        )
+                        .describe_unhealthy_containers(project_name, redact_values)
                         .await;
                     return Err(ComposeError::ServicesNotReady {
                         project: project_name.to_string(),
@@ -244,12 +224,7 @@ impl ComposeExecutor {
                     observed_ready_once = false;
                     if start.elapsed() >= timeout {
                         let container_logs = self
-                            .describe_unhealthy_containers(
-                                project_dir,
-                                project_name,
-                                compose_file,
-                                redact_values,
-                            )
+                            .describe_unhealthy_containers(project_name, redact_values)
                             .await;
                         return Err(ComposeError::ServicesNotReady {
                             project: project_name.to_string(),
@@ -477,13 +452,9 @@ impl ComposeExecutor {
 
     pub(super) async fn discover_containers(
         &self,
-        project_dir: &Path,
         project_name: &str,
-        compose_file: &str,
     ) -> Result<Vec<ComposeServiceResult>, ComposeError> {
-        let ps_entries = self
-            .compose_ps(project_dir, project_name, compose_file)
-            .await?;
+        let ps_entries = self.compose_ps(project_name).await?;
         let mut results = Vec::new();
 
         for ps_entry in ps_entries {
@@ -526,16 +497,11 @@ impl ComposeExecutor {
     /// no safe live diagnostic surface to retain.
     pub(super) async fn failure_with_discovered_containers(
         &self,
-        project_dir: &Path,
         project_name: &str,
-        compose_file: &str,
         request: &ComposeDeployRequest,
         error: ComposeError,
     ) -> ComposeDeployFailure {
-        let containers = match self
-            .discover_containers(project_dir, project_name, compose_file)
-            .await
-        {
+        let containers = match self.discover_containers(project_name).await {
             Ok(containers) => containers,
             Err(discovery_error) => {
                 warn!(
@@ -1265,8 +1231,8 @@ services:
     /// command inputs and env files, and is ready once the migration exits 0.
     #[tokio::test]
     async fn sample_compose_app_scenario_is_deployable() {
-        let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample-compose-app");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/sample-compose-app");
         let checkout = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(checkout.path().join("deploy")).unwrap();
         for file in ["deploy/compose.yaml", "deploy/app.env"] {
@@ -1297,16 +1263,23 @@ services:
         request.routed_services = vec!["web".into()];
         let data_dir = tempfile::tempdir().unwrap();
         let writer = disabled_executor(data_dir.path().to_path_buf());
-        writer
+        let inputs = writer
             .write_compose_files(checkout.path(), &request, "gen-1")
             .await
             .unwrap();
-        let args = ComposeExecutor::compose_input_args(checkout.path(), compose_file);
-        assert_eq!(&args[..2], ["-f", compose_file]);
-        let env_files: Vec<&String> = args
+        let args = inputs.args();
+        // Relative paths resolve against the compose file's own directory.
+        assert_eq!(
+            args[..2],
+            [
+                "--project-directory".to_string(),
+                checkout.path().join("deploy").display().to_string()
+            ]
+        );
+        let env_files: Vec<_> = args
             .windows(2)
             .filter(|pair| pair[0] == "--env-file")
-            .map(|pair| &pair[1])
+            .map(|pair| std::path::Path::new(&pair[1]).file_name().unwrap())
             .collect();
         assert_eq!(env_files, [".env", ".env.temps"]);
 

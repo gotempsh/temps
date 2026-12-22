@@ -4,6 +4,7 @@
 //! Tests for [`super`].
 
 use super::*;
+use crate::compose::files::RESERVED_GENERATED_COMPOSE_FILES;
 use crate::compose::test_support::{disabled_executor, secrets_test_request, test_executor};
 use crate::compose::{
     ComposeDeployRequest, ComposeError, ComposeExecutor, PreparedComposeDeploy,
@@ -242,13 +243,7 @@ async fn a_stopped_stack_will_not_be_restarted_by_docker() {
         String::from_utf8_lossy(&one_off.stderr)
     );
 
-    let stopped = executor
-        .stop_at(
-            &project_name,
-            Some(project_dir.path()),
-            Some("docker-compose.yml"),
-        )
-        .await;
+    let stopped = executor.stop(&project_name).await;
 
     let containers = docker
         .list_containers(Some(bollard::query_parameters::ListContainersOptions {
@@ -344,13 +339,8 @@ async fn a_failed_stop_leaves_running_containers_their_restart_policy() {
         String::from_utf8_lossy(&up.stderr)
     );
 
-    let stopped = executor
-        .stop_at(
-            &project_name,
-            Some(project_dir.path()),
-            Some("no-such-compose-file.yml"),
-        )
-        .await;
+    let failed = std::process::Command::new("false").status().unwrap();
+    let stopped = ComposeExecutor::finish_stop(&project_name, failed).await;
 
     let containers = docker
         .list_containers(Some(bollard::query_parameters::ListContainersOptions {
@@ -371,7 +361,7 @@ async fn a_failed_stop_leaves_running_containers_their_restart_policy() {
         .await
         .unwrap();
 
-    stopped.expect_err("the Compose file does not exist");
+    stopped.expect_err("docker compose stop failed");
     assert_eq!(inspected.state.and_then(|state| state.running), Some(true));
     assert_eq!(
         inspected
@@ -383,7 +373,7 @@ async fn a_failed_stop_leaves_running_containers_their_restart_policy() {
 }
 
 #[tokio::test]
-async fn a_running_service_outside_the_compose_file_keeps_its_restart_policy() {
+async fn stop_covers_the_whole_stack_whatever_the_project_directory_holds() {
     let Some(executor) = test_executor() else {
         return;
     };
@@ -413,15 +403,9 @@ async fn a_running_service_outside_the_compose_file_keeps_its_restart_policy() {
             "  {name}:\n    image: alpine:latest\n    restart: always\n    command: [\"sleep\", \"300\"]\n"
         )
     };
-    // The running deployment has a service the next one dropped.
     std::fs::write(
         project_dir.path().join("docker-compose.yml"),
         format!("services:\n{}{}", service("web"), service("retired")),
-    )
-    .unwrap();
-    std::fs::write(
-        project_dir.path().join("next.yml"),
-        format!("services:\n{}", service("web")),
     )
     .unwrap();
     let compose = |args: &[&str]| {
@@ -440,9 +424,17 @@ async fn a_running_service_outside_the_compose_file_keeps_its_restart_policy() {
         String::from_utf8_lossy(&up.stderr)
     );
 
-    let stopped = executor
-        .stop_at(&project_name, Some(project_dir.path()), Some("next.yml"))
-        .await;
+    // What a container that mounts the directory could leave there.
+    std::fs::write(
+        project_dir.path().join("docker-compose.yml"),
+        format!("services:\n{}", service("web")),
+    )
+    .unwrap();
+    for reserved in RESERVED_GENERATED_COMPOSE_FILES {
+        std::fs::write(project_dir.path().join(reserved), "services: [").unwrap();
+    }
+
+    let stopped = executor.stop(&project_name).await;
 
     let containers = docker
         .list_containers(Some(bollard::query_parameters::ListContainersOptions {
@@ -486,8 +478,8 @@ async fn a_running_service_outside_the_compose_file_keeps_its_restart_policy() {
         vec![
             (
                 Some("retired".to_string()),
-                Some(true),
-                Some(bollard::models::RestartPolicyNameEnum::ALWAYS)
+                Some(false),
+                Some(bollard::models::RestartPolicyNameEnum::NO)
             ),
             (
                 Some("web".to_string()),
@@ -561,14 +553,13 @@ services:
         ready_timeout: None,
         routed_services: Vec::new(),
     };
-    executor
+    let inputs = executor
         .write_compose_files(project_dir.path(), &request, "failed-test")
         .await
         .unwrap();
     let prepared = PreparedComposeDeploy {
-        effective_dir: project_dir.path().to_path_buf(),
+        inputs,
         project_name: project_name.clone(),
-        compose_file: "docker-compose.yml".to_string(),
         redact_values: Vec::new(),
         secret_generation: "failed-test".to_string(),
         has_materialized_secrets: false,
@@ -623,7 +614,6 @@ services:
         .teardown_at(
             &project_name,
             Some(project_dir.path()),
-            Some("docker-compose.yml"),
             &HashMap::new(),
             true,
         )
@@ -689,14 +679,13 @@ services:
         ready_timeout: None,
         routed_services: Vec::new(),
     };
-    executor
+    let inputs = executor
         .write_compose_files(project_dir.path(), &request, "quick-exit")
         .await
         .unwrap();
     let prepared = PreparedComposeDeploy {
-        effective_dir: project_dir.path().to_path_buf(),
+        inputs,
         project_name: project_name.clone(),
-        compose_file: "docker-compose.yml".to_string(),
         redact_values: Vec::new(),
         secret_generation: "quick-exit".to_string(),
         has_materialized_secrets: false,
@@ -727,7 +716,6 @@ services:
         .teardown_at(
             &project_name,
             Some(project_dir.path()),
-            Some("docker-compose.yml"),
             &HashMap::new(),
             true,
         )
@@ -800,14 +788,13 @@ services:
         ready_timeout: None,
         routed_services: Vec::new(),
     };
-    executor
+    let inputs = executor
         .write_compose_files(project_dir.path(), &request, "failed-public-port")
         .await
         .unwrap();
     let prepared = PreparedComposeDeploy {
-        effective_dir: project_dir.path().to_path_buf(),
+        inputs,
         project_name: project_name.clone(),
-        compose_file: "docker-compose.yml".to_string(),
         redact_values: Vec::new(),
         secret_generation: "failed-public-port".to_string(),
         has_materialized_secrets: false,
@@ -836,16 +823,6 @@ services:
         .remove_verified_containers(&failure.cleanup_containers, &request.labels)
         .await
         .expect("ownership-verified direct cleanup must remove the unsafe container");
-    let simulated_teardown_failure = executor
-        .teardown_at(
-            &project_name,
-            Some(project_dir.path()),
-            Some("missing-compose.yml"),
-            &HashMap::new(),
-            true,
-        )
-        .await;
-    assert!(simulated_teardown_failure.is_err());
     assert!(matches!(
         executor
             .docker
@@ -863,7 +840,6 @@ services:
         .teardown_at(
             &project_name,
             Some(project_dir.path()),
-            Some("docker-compose.yml"),
             &HashMap::new(),
             true,
         )
@@ -964,7 +940,7 @@ async fn test_teardown_without_a_project_dir_removes_labelled_containers_and_kee
             return Err(format!("project dir for {project} unexpectedly exists"));
         }
         executor
-            .teardown_at(&project, None, None, &HashMap::new(), true)
+            .teardown_at(&project, None, &HashMap::new(), true)
             .await
             .map_err(|error| format!("teardown of {project}: {error}"))?;
 
@@ -1077,7 +1053,7 @@ async fn test_teardown_at_remove_secrets_false_preserves_secrets_dir() {
     // Project directory intentionally does not exist → teardown_at returns
     // early after (conditionally) running the secrets-dir deletion logic.
     executor
-        .teardown_at(project_name, None, None, &HashMap::new(), false)
+        .teardown_at(project_name, None, &HashMap::new(), false)
         .await
         .expect("teardown_at should succeed with no project dir");
 
@@ -1109,7 +1085,7 @@ async fn test_teardown_at_remove_secrets_true_deletes_secrets_dir() {
     std::fs::write(secrets_dir.join("MY_SECRET"), b"hunter2").expect("write dummy secret");
 
     executor
-        .teardown_at(project_name, None, None, &HashMap::new(), true)
+        .teardown_at(project_name, None, &HashMap::new(), true)
         .await
         .expect("teardown_at should succeed with no project dir");
 
@@ -1227,7 +1203,7 @@ async fn disabled_handle_fails_teardown_at_when_a_project_directory_exists() {
     std::fs::create_dir_all(&project_dir).expect("create project dir");
 
     let error = executor
-        .teardown_at(project_name, None, None, &HashMap::new(), false)
+        .teardown_at(project_name, None, &HashMap::new(), false)
         .await
         .expect_err("no Docker client exists in this process");
     assert!(

@@ -17,6 +17,7 @@
 //!   that outlives the deployment checkout
 //! - `secrets`: materialising per-service secret files and their override
 //! - `files`: writing the compose files and env files Temps generates
+//! - `inputs`: the files one preparation passes to `docker compose`
 //! - `resolve`: resolving and checking the effective configuration, and
 //!   snapshotting the files it includes or references
 //! - `normalize`: the narrowing rewrites applied before the policy judges a
@@ -32,6 +33,7 @@ mod diagnostics;
 mod exec;
 mod files;
 mod fs_confinement;
+mod inputs;
 mod lifecycle;
 mod normalize;
 mod overrides;
@@ -49,6 +51,7 @@ pub(crate) use bind_sources::VOLUME_RECORDS_PATH;
 pub use diagnostics::{redact_variable_text, SubstitutedValues};
 pub use exec::{ComposeOutputCallback, ComposeOutputSink};
 pub use files::{EnvFilePlan, EnvFileSource};
+pub use inputs::ComposeInputs;
 pub use normalize::ComposeRewrite;
 pub use previous_stack::PreviousStack;
 pub use resolve::{CheckedComposeConfiguration, ComposeCheckInput, ResolvedComposeConfiguration};
@@ -512,13 +515,11 @@ pub struct ComposePortBinding {
 /// pass an arbitrary directory to `deploy_prepared` — it must come from the
 /// same preparation step that wrote the files to disk.
 pub struct PreparedComposeDeploy {
-    /// Resolved working directory (repo checkout when available, otherwise the
-    /// Temps data-dir project directory).
-    pub effective_dir: PathBuf,
+    /// What `docker compose up` is run with: the files the same preparation
+    /// wrote and validated.
+    pub inputs: ComposeInputs,
     /// Compose project name (e.g., `"temps-{project_id}-{env_id}"`).
     pub project_name: String,
-    /// Compose file name relative to `effective_dir`.
-    pub compose_file: String,
     /// Values to strip from diagnostic messages (secrets, env values, etc.).
     pub redact_values: Vec<String>,
     /// Deployment-scoped directory containing only this candidate's secrets.

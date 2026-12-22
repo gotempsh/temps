@@ -121,7 +121,7 @@
     },
     "temps-deployer": {
       "lazy_error_variants": 20,
-      "functions_over_300_lines": 3,
+      "functions_over_300_lines": 2,
       "reqwest_client_own_tls": 4
     },
     "temps-deployments": {

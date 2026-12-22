@@ -559,7 +559,7 @@ mod tests {
             one_secret("DB_PASSWORD", "hunter2"),
         );
 
-        executor
+        let inputs = executor
             .write_compose_files(project_dir.path(), &request, "test-generation")
             .await
             .unwrap();
@@ -573,10 +573,7 @@ mod tests {
             "hunter2"
         );
 
-        let override_yaml =
-            tokio::fs::read_to_string(project_dir.path().join(TEMPS_SECRETS_OVERRIDE))
-                .await
-                .unwrap();
+        let override_yaml = inputs.read(TEMPS_SECRETS_OVERRIDE).unwrap();
         let parsed: YamlValue = yaml_serde::from_str(&override_yaml).unwrap();
         for service in ["web", "worker"] {
             let volumes = parsed["services"][service]["volumes"]
@@ -846,17 +843,13 @@ mod tests {
             HashMap::from([("APP_ONLY".to_string(), vec!["web".to_string()])]),
         );
 
-        executor
+        let inputs = executor
             .write_compose_files(project_dir.path(), &request, "test-generation")
             .await
             .unwrap();
 
-        let parsed: YamlValue = yaml_serde::from_str(
-            &tokio::fs::read_to_string(project_dir.path().join(TEMPS_SECRETS_OVERRIDE))
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let parsed: YamlValue =
+            yaml_serde::from_str(&inputs.read(TEMPS_SECRETS_OVERRIDE).unwrap()).unwrap();
         assert!(parsed["services"]["web"].is_mapping());
         // An empty /run/secrets mount would imply "this app has no secrets";
         // no mount at all is the honest representation.

@@ -7,7 +7,7 @@ use super::*;
 use crate::compose::test_support::{
     disabled_executor, executor_with_checks_disabled, test_executor,
 };
-use crate::compose::{ComposeError, ComposeExecutor};
+use crate::compose::{ComposeError, ComposeExecutor, ComposeInputs};
 use bollard::Docker;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -691,23 +691,18 @@ services:
   ordinary-image:
     image: alpine:latest
 "#;
-    tokio::fs::write(project_dir.path().join("docker-compose.yml"), compose)
+    let mut inputs = ComposeInputs::new(project_dir.path(), "docker-compose.yml").unwrap();
+    inputs.set_compose_file(compose).await.unwrap();
+    inputs
+        .set_override(
+            "docker-compose.temps-security.yml",
+            &executor.generate_security_override(compose, &[]),
+        )
         .await
         .unwrap();
-    tokio::fs::write(
-        project_dir.path().join("docker-compose.temps-security.yml"),
-        executor.generate_security_override(compose, &[]),
-    )
-    .await
-    .unwrap();
 
     let detected = executor
-        .detect_image_owned_init_services(
-            project_dir.path(),
-            "temps-image-init-metadata-test",
-            "docker-compose.yml",
-            &[],
-        )
+        .detect_image_owned_init_services(&inputs, "temps-image-init-metadata-test", &[])
         .await
         .unwrap();
 

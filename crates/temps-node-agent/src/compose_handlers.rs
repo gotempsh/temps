@@ -985,7 +985,6 @@ async fn stop_stack_on_moved_bind_address(
         .teardown_at(
             &request.project_name,
             request.repo_dir.as_deref(),
-            request.compose_path.as_deref(),
             &HashMap::new(),
             true,
         )
@@ -1073,7 +1072,6 @@ pub async fn teardown(
                 .teardown_at(
                     &request.project_name,
                     source.as_deref(),
-                    request.compose_path.as_deref(),
                     &HashMap::new(),
                     request.remove_secrets,
                 )
@@ -1112,14 +1110,10 @@ pub async fn stop(
     Json(request): Json<ComposeStackRequest>,
 ) -> Result<Json<AgentResponse<ComposeAck>>, Problem> {
     permission_guard!(auth, DeploymentsCreate);
-    let source = stack_source(&state, &request).await?;
+    validate_stack_request(&request)?;
     let executor = state.executor()?;
     executor
-        .stop_at(
-            &request.project_name,
-            source.as_deref(),
-            request.compose_path.as_deref(),
-        )
+        .stop(&request.project_name)
         .await
         .map_err(|error| AgentComposeError::Operation {
             project: request.project_name.clone(),
@@ -1128,15 +1122,20 @@ pub async fn stop(
     Ok(ack(request.project_name))
 }
 
-async fn stack_source(
-    state: &ComposeHostState,
-    request: &ComposeStackRequest,
-) -> Result<Option<PathBuf>, AgentComposeError> {
+fn validate_stack_request(request: &ComposeStackRequest) -> Result<(), AgentComposeError> {
     validate_stack_name(&request.project_name, "project_name")
         .map_err(AgentComposeError::Invalid)?;
     if let Some(generation) = request.generation.as_deref() {
         validate_stack_name(generation, "generation").map_err(AgentComposeError::Invalid)?;
     }
+    Ok(())
+}
+
+async fn stack_source(
+    state: &ComposeHostState,
+    request: &ComposeStackRequest,
+) -> Result<Option<PathBuf>, AgentComposeError> {
+    validate_stack_request(request)?;
     Ok(state
         .source_dir_for(&request.project_name, request.generation.as_deref())
         .await)
@@ -1432,9 +1431,12 @@ mod tests {
         PreparedGeneration {
             executor: Arc::new(executor),
             prepared: PreparedComposeDeploy {
-                effective_dir: std::env::temp_dir(),
+                inputs: temps_deployer::compose::ComposeInputs::new(
+                    &std::env::temp_dir(),
+                    "docker-compose.yml",
+                )
+                .unwrap(),
                 project_name: project.to_string(),
-                compose_file: "docker-compose.yml".to_string(),
                 redact_values: Vec::new(),
                 secret_generation: generation.to_string(),
                 has_materialized_secrets: false,

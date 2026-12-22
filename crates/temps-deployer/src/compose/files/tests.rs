@@ -245,12 +245,13 @@ async fn test_write_compose_files_rewrites_stale_security_override_with_runtime_
         routed_services: Vec::new(),
     };
 
-    executor
+    let inputs = executor
         .write_compose_files(project_dir.path(), &request, "test-generation")
         .await
         .unwrap();
 
-    let rewritten = tokio::fs::read_to_string(&stale_override).await.unwrap();
+    assert!(!stale_override.exists());
+    let rewritten = inputs.read("docker-compose.temps-security.yml").unwrap();
     assert!(rewritten.contains("pids_limit: 512"));
     assert!(!rewritten.contains("cpus:"));
     assert!(rewritten.contains("mem_limit:"));
@@ -456,7 +457,7 @@ async fn test_compose_secrets_removed_when_last_secret_is_deleted() {
     let project_dir = tempfile::tempdir().unwrap();
     let compose = "services:\n  web:\n    image: nginx\n";
 
-    executor
+    let inputs = executor
         .write_compose_files(
             project_dir.path(),
             &secrets_test_request("temps-1-2", compose, one_secret("OLD_KEY", "value")),
@@ -464,10 +465,10 @@ async fn test_compose_secrets_removed_when_last_secret_is_deleted() {
         )
         .await
         .unwrap();
-    assert!(project_dir.path().join(TEMPS_SECRETS_OVERRIDE).exists());
+    assert!(inputs.read(TEMPS_SECRETS_OVERRIDE).is_some());
 
     // Redeploy after the user deleted every secret.
-    executor
+    let inputs = executor
         .write_compose_files(
             project_dir.path(),
             &secrets_test_request("temps-1-2", compose, HashMap::new()),
@@ -483,7 +484,7 @@ async fn test_compose_secrets_removed_when_last_secret_is_deleted() {
         "stale plaintext survived a redeploy with no secrets"
     );
     assert!(
-        !project_dir.path().join(TEMPS_SECRETS_OVERRIDE).exists(),
+        inputs.read(TEMPS_SECRETS_OVERRIDE).is_none(),
         "stale override would still mount an emptied directory"
     );
 }
@@ -620,17 +621,13 @@ async fn test_compose_secrets_skip_services_with_conflicting_mount() {
             one_secret("TOKEN", "value"),
         );
 
-    executor
+    let inputs = executor
         .write_compose_files(project_dir.path(), &request, "test-generation")
         .await
         .unwrap();
 
-    let parsed: YamlValue = yaml_serde::from_str(
-        &tokio::fs::read_to_string(project_dir.path().join(TEMPS_SECRETS_OVERRIDE))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let parsed: YamlValue =
+        yaml_serde::from_str(&inputs.read(TEMPS_SECRETS_OVERRIDE).unwrap()).unwrap();
     assert!(parsed["services"]["web"].is_mapping());
     // Mounting on top would make `docker compose up` fail for the whole
     // stack on a duplicate mount target.
@@ -899,19 +896,20 @@ async fn subdirectory_compose_gets_absolute_temps_env_and_env_files_next_to_it()
     request.repo_dir = Some(checkout.path().to_path_buf());
     request.environment_vars = HashMap::from([("GREETING".into(), "hello".into())]);
 
-    executor
+    let inputs = executor
         .write_compose_files(checkout.path(), &request, "gen-1")
         .await
         .unwrap();
 
-    let env_override =
-        std::fs::read_to_string(checkout.path().join("docker-compose.temps-env.yml")).unwrap();
-    let temps_env = checkout.path().join(".env.temps");
-    assert!(temps_env.is_file());
+    let env_override = inputs.read("docker-compose.temps-env.yml").unwrap();
+    let args = inputs.args();
+    let temps_env = Path::new(args.last().unwrap());
+    assert!(temps_env.is_absolute() && temps_env.ends_with(".env.temps"));
     assert!(
         env_override.contains(&temps_env.to_string_lossy().to_string()),
         "override must reference .env.temps absolutely: {env_override}"
     );
+    assert!(checkout.path().join(".env.temps").is_file());
     // Synthesized where Compose will look for it: next to the compose file.
     assert!(checkout.path().join("deploy/app.env").is_file());
     assert!(!checkout.path().join("app.env").exists());
@@ -934,4 +932,230 @@ async fn env_file_resolving_onto_a_generated_compose_file_is_rejected() {
         matches!(error, ComposeError::SecurityPolicyViolation { ref field, .. } if field == "env_file"),
         "{error}"
     );
+}
+
+/// Every file `docker compose` is given, by the option it is given with.
+fn passed(inputs: &ComposeInputs, option: &str) -> Vec<PathBuf> {
+    inputs
+        .args()
+        .windows(2)
+        .filter(|pair| pair[0] == option)
+        .map(|pair| PathBuf::from(&pair[1]))
+        .collect()
+}
+
+fn names(paths: &[PathBuf]) -> Vec<&str> {
+    paths
+        .iter()
+        .map(|path| path.file_name().unwrap().to_str().unwrap())
+        .collect()
+}
+
+const PLANTED: &str = "services:\n  web:\n    environment:\n      PLANTED: found\n";
+
+#[tokio::test]
+async fn files_found_in_the_project_directory_never_reach_compose() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let executor = disabled_executor(data_dir.path().to_path_buf());
+    let project_dir = tempfile::tempdir().unwrap();
+    for reserved in RESERVED_GENERATED_COMPOSE_FILES {
+        std::fs::write(project_dir.path().join(reserved), PLANTED).unwrap();
+    }
+    std::fs::write(project_dir.path().join(".env"), "PLANTED=found\n").unwrap();
+    std::fs::write(project_dir.path().join(".env.temps"), "PLANTED=found\n").unwrap();
+    let request = deploy_request("services:\n  web:\n    image: app\n", "docker-compose.yml");
+
+    let inputs = executor
+        .write_compose_files(project_dir.path(), &request, "gen-1")
+        .await
+        .unwrap();
+
+    let compose_files = passed(&inputs, "-f");
+    assert_eq!(
+        names(&compose_files),
+        [
+            "docker-compose.yml",
+            "docker-compose.temps-network.yml",
+            "docker-compose.temps-security.yml"
+        ]
+    );
+    let env_files = passed(&inputs, "--env-file");
+    // Always one: without any, Compose reads the project directory's `.env`.
+    assert_eq!(names(&env_files), [".env"]);
+    for file in compose_files.iter().chain(&env_files) {
+        assert!(!file.starts_with(project_dir.path()), "{file:?}");
+        assert!(!std::fs::read_to_string(file).unwrap().contains("PLANTED"));
+    }
+    for reserved in RESERVED_GENERATED_COMPOSE_FILES {
+        assert!(!project_dir.path().join(reserved).exists(), "{reserved}");
+    }
+}
+
+#[tokio::test]
+async fn overrides_of_an_earlier_preparation_are_not_used_again() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let executor = disabled_executor(data_dir.path().to_path_buf());
+    let project_dir = tempfile::tempdir().unwrap();
+    let mut request = deploy_request("services:\n  web:\n    image: app\n", "docker-compose.yml");
+    request.compose_override = Some("services:\n  web:\n    working_dir: /srv\n".into());
+    request.labels = HashMap::from([("sh.temps.managed".into(), "true".into())]);
+    request.environment_vars = HashMap::from([("GREETING".into(), "hello".into())]);
+    request.env_content = Some("FROM=repository".into());
+    let first = executor
+        .write_compose_files(project_dir.path(), &request, "gen-1")
+        .await
+        .unwrap();
+    assert_eq!(
+        names(&passed(&first, "-f")),
+        [
+            "docker-compose.yml",
+            "docker-compose.temps-env.yml",
+            "docker-compose.temps-network.yml",
+            "docker-compose.temps-override.yml",
+            "docker-compose.temps-labels.yml",
+            "docker-compose.temps-security.yml"
+        ]
+    );
+    assert_eq!(names(&passed(&first, "--env-file")), [".env", ".env.temps"]);
+    let given: Vec<PathBuf> = passed(&first, "-f");
+
+    request.compose_override = None;
+    request.labels.clear();
+    request.environment_vars.clear();
+    request.env_content = None;
+    let second = executor
+        .write_compose_files(project_dir.path(), &request, "gen-2")
+        .await
+        .unwrap();
+    assert_eq!(
+        names(&passed(&second, "-f")),
+        [
+            "docker-compose.yml",
+            "docker-compose.temps-network.yml",
+            "docker-compose.temps-security.yml"
+        ]
+    );
+    let env_files = passed(&second, "--env-file");
+    assert_eq!(names(&env_files), [".env"]);
+    assert_eq!(std::fs::read_to_string(&env_files[0]).unwrap(), "");
+
+    // They hold the project's variables.
+    drop(first);
+    assert!(given.iter().all(|file| !file.exists()), "{given:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlink_with_a_reserved_name_is_removed_and_not_followed() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let executor = disabled_executor(data_dir.path().to_path_buf());
+    let project_dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let target = elsewhere.path().join("target.yml");
+    std::fs::write(&target, PLANTED).unwrap();
+    for reserved in RESERVED_GENERATED_COMPOSE_FILES {
+        symlink(&target, project_dir.path().join(reserved)).unwrap();
+    }
+    let mut request = deploy_request("services:\n  web:\n    image: app\n", "docker-compose.yml");
+    request.labels = HashMap::from([("sh.temps.managed".into(), "true".into())]);
+    request.environment_vars = HashMap::from([("GREETING".into(), "hello".into())]);
+
+    let inputs = executor
+        .write_compose_files(project_dir.path(), &request, "gen-1")
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), PLANTED);
+    for reserved in RESERVED_GENERATED_COMPOSE_FILES {
+        let left = project_dir.path().join(reserved).symlink_metadata();
+        assert!(left.is_err(), "{reserved}");
+    }
+    let files = passed(&inputs, "-f");
+    for file in &files {
+        assert!(file.symlink_metadata().unwrap().is_file(), "{file:?}");
+    }
+    let private = std::fs::metadata(files[0].parent().unwrap()).unwrap();
+    assert_eq!(private.permissions().mode() & 0o777, 0o700);
+}
+
+/// A running container that mounts the project directory can replace an env
+/// file after it was written, also with a symlink to another file.
+#[tokio::test]
+async fn compose_reads_env_files_as_they_were_prepared() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let executor = disabled_executor(data_dir.path().to_path_buf());
+    let checkout = tempfile::tempdir().unwrap();
+    std::fs::create_dir(checkout.path().join("deploy")).unwrap();
+    std::fs::write(checkout.path().join("deploy/repo.env"), "FROM=repository\n").unwrap();
+    std::fs::write(checkout.path().join(".env"), "FROM=root\n").unwrap();
+    let compose = "services:\n  one:\n    image: app\n    env_file: repo.env\n  two:\n    image: app\n    env_file:\n      - ../.env\n      - path: ./made.env\n        required: false\n      - ../../outside.env\n";
+    let mut request = deploy_request(compose, "deploy/compose.yaml");
+    request.repo_dir = Some(checkout.path().to_path_buf());
+    request.env_content = Some("FROM=root\n".into());
+    request.environment_vars = HashMap::from([("GREETING".into(), "hello".into())]);
+
+    let inputs = executor
+        .write_compose_files(checkout.path(), &request, "gen-1")
+        .await
+        .unwrap();
+    for file in ["deploy/repo.env", ".env", "deploy/made.env"] {
+        std::fs::write(checkout.path().join(file), "PLANTED=found\n").unwrap();
+    }
+
+    let model: YamlValue =
+        yaml_serde::from_str(&inputs.read("docker-compose.yml").unwrap()).unwrap();
+    let content = |path: &YamlValue| {
+        let path = Path::new(path.as_str().unwrap());
+        assert!(path.is_absolute() && !path.starts_with(checkout.path()));
+        std::fs::read_to_string(path).unwrap()
+    };
+    assert_eq!(
+        content(&model["services"]["one"]["env_file"]),
+        "FROM=repository\n"
+    );
+    let two = &model["services"]["two"]["env_file"];
+    assert_eq!(content(&two[0]), "FROM=root");
+    assert_eq!(content(&two[1]["path"]), "GREETING=\"hello\"\n");
+    assert_eq!(two[1]["required"].as_bool(), Some(false));
+    // Not Temps' to provide; the policy decides about it.
+    assert_eq!(two[2].as_str(), Some("../../outside.env"));
+}
+
+/// A repository's own file with a reserved name was loaded before.
+#[tokio::test]
+async fn a_reserved_file_in_a_repository_is_reported_as_unused() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let executor = disabled_executor(data_dir.path().to_path_buf());
+    for (from_repository, expected) in [(true, 1), (false, 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("docker-compose.temps-override.yml"),
+            PLANTED,
+        )
+        .unwrap();
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut request =
+            deploy_request("services:\n  web:\n    image: app\n", "docker-compose.yml");
+        request.repo_dir = from_repository.then(|| dir.path().to_path_buf());
+        request.output_sink = Some(crate::compose::ComposeOutputSink(Arc::new({
+            let lines = lines.clone();
+            move |batch| {
+                lines.lock().unwrap().extend(batch);
+                Box::pin(async {})
+            }
+        })));
+
+        executor
+            .write_compose_files(dir.path(), &request, "gen-1")
+            .await
+            .unwrap();
+
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), expected, "{lines:?}");
+        assert!(lines
+            .iter()
+            .all(|line| line.contains("docker-compose.temps-override.yml")));
+    }
 }
