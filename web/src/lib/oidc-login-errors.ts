@@ -45,7 +45,7 @@ export const OIDC_ERROR_MESSAGES: Record<string, string> = {
   issuer_managed_by_cloud:
     'This issuer is already used by the Temps Cloud-managed sign-in provider. Use "Continue with Temps Cloud" to sign in, or remove the Cloud link before adding a custom provider with this issuer.',
   provider_revoked:
-    'This SSO provider was disabled or removed while you were signing in. Start sign-in again, or use another way to sign in.',
+    'This SSO provider was changed, disabled or removed while you were signing in. Start sign-in again, or use another way to sign in.',
   link_reset:
     'Your SSO link was reset while you were signing in. Sign in with SSO again.',
   role_changed:
@@ -53,11 +53,13 @@ export const OIDC_ERROR_MESSAGES: Record<string, string> = {
   identity_mismatch:
     'This Temps account is linked to a different identity at your provider. Ask an administrator to reset your SSO link under Users, then sign in again.',
   link_not_allowed:
-    'This is an admin account, so single sign-on does not link to it by itself. Sign in another way, choose "Allow next link" under Single sign-on on your Account page, then sign in with SSO again.',
+    'This is an admin account, so single sign-on does not link to it by itself. Sign in another way, choose "Allow next link" for this provider under Single sign-on on your Account page, then sign in with SSO again.',
   account_deleted:
     'The Temps account linked to this identity was deleted. Ask an administrator to restore it.',
   user_unavailable:
     'Your Temps account could not be found or is no longer active. Ask an administrator.',
+  role_request_unavailable:
+    'This role request was replaced or its provider is off. Ask an administrator.',
   internal_error:
     'An internal error occurred while processing the SSO callback.',
 }

@@ -3,7 +3,13 @@
 
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, cleanup, render, waitFor } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from '@testing-library/react'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { SsoLinkCard } from './SsoLinkCard'
@@ -32,8 +38,7 @@ test('an account no provider holds back is not told it is protected', async () =
     'GET /users/me/sso-link': () =>
       jsonResponse({
         identities: linked,
-        link_allowed_until: null,
-        link_requires_permission: false,
+        withheld: [],
       }),
   })
   const view = render(card())
@@ -42,25 +47,46 @@ test('an account no provider holds back is not told it is protected', async () =
   expect(view.queryByText(/confirms admin access/)).toBeNull()
 })
 
-test('the protection is described as the confirming providers’ only', async () => {
+test('allowing a link names the one provider it is for', async () => {
+  const bodies: unknown[] = []
   mockApi({
     'GET /users/me/sso-link': () =>
       jsonResponse({
         identities: linked,
-        link_allowed_until: null,
-        link_requires_permission: true,
+        withheld: [
+          {
+            provider_id: 2,
+            provider_name: 'Contractor directory',
+            link_allowed_until: null,
+          },
+          {
+            provider_id: 3,
+            provider_name: 'Partner directory',
+            link_allowed_until: '2026-01-15T11:30:00Z',
+          },
+        ],
       }),
+    'POST /users/me/sso-link/allow': async (request) => {
+      bodies.push(await request.json())
+      return jsonResponse({
+        provider_id: 2,
+        provider_name: 'Contractor directory',
+        link_allowed_until: '2026-01-15T11:30:00Z',
+      })
+    },
   })
   const view = render(card())
-  expect(
-    await view.findByRole('button', { name: 'Allow next link' })
-  ).toBeTruthy()
-  expect(
-    view.getByText(
-      'A provider that confirms admin access links to this account only after you allow the next link.'
-    )
-  ).toBeTruthy()
-  expect(view.queryByText(/^Administrator accounts are not linked/)).toBeNull()
+  const buttons = await view.findAllByRole('button', {
+    name: 'Allow next link',
+  })
+  expect(buttons).toHaveLength(2)
+  // Only the provider that was allowed says so.
+  expect(view.getAllByText(/^Allowed until/)).toHaveLength(1)
+
+  await act(async () => {
+    fireEvent.click(buttons[0])
+  })
+  await waitFor(() => expect(bodies).toEqual([{ provider_id: 2 }]))
 })
 
 test('a failed refresh keeps the loaded identities and says it failed', async () => {
@@ -78,8 +104,7 @@ test('a failed refresh keeps the loaded identities and says it failed', async ()
           )
         : jsonResponse({
             identities: linked,
-            link_allowed_until: null,
-            link_requires_permission: false,
+            withheld: [],
           }),
   })
   const client = new QueryClient({
@@ -111,8 +136,7 @@ test('a failed refresh without a server explanation still says it failed', async
         ? jsonResponse({ title: 'Internal Server Error', status: 500 }, 500)
         : jsonResponse({
             identities: linked,
-            link_allowed_until: null,
-            link_requires_permission: false,
+            withheld: [],
           }),
   })
   const client = new QueryClient({

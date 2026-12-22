@@ -26,7 +26,7 @@ export function userAccessActionCopy(action: UserAccessAction): {
         verb: 'Reset',
         resourceType: 'single sign-on for',
         consequences:
-          'Unlinks the identity providers they sign in with and signs out all of their sessions. Their next single sign-on links an identity again. Use this when their account at the provider was replaced.',
+          'Unlinks their identity at one provider and signs out all of their sessions. Their next sign-in through that provider links an identity again.',
       }
     case 'revoke_sessions':
       return {
@@ -42,11 +42,12 @@ export function userAccessActionCopy(action: UserAccessAction): {
 export function userAccessActionDone(
   action: UserAccessAction,
   name: string,
-  sessionsRevoked: number
+  sessionsRevoked: number,
+  providerName?: string
 ): string {
   const sessions =
     sessionsRevoked === 1 ? '1 session' : `${sessionsRevoked} sessions`
   return action === 'reset_sso_link'
-    ? `Single sign-on reset for ${name}; ${sessions} signed out`
+    ? `${providerName ?? 'Single sign-on'} link reset for ${name}; ${sessions} signed out`
     : `${name} signed out of ${sessions}`
 }

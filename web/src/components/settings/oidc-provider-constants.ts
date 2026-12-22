@@ -209,6 +209,22 @@ export type OidcProviderUpdateBody = {
   default_role: string
   trust_idp_email: boolean
   confirm_privileged_roles?: boolean
+  unlink_users?: boolean
+}
+
+/**
+ * How many linked users a refused save would unlink, when that is why the
+ * server refused it. The server decides which changes do: it compares the
+ * issuers, and nothing was saved yet.
+ */
+export function usersToUnlink(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined
+  const problem = error as { type?: unknown; linked_users?: unknown }
+  return problem.type ===
+    'https://temps.sh/probs/oidc-provider-change-unlinks-users' &&
+    typeof problem.linked_users === 'number'
+    ? problem.linked_users
+    : undefined
 }
 
 /**

@@ -8,6 +8,7 @@ test('a request says what was asked for, through which provider, and what that s
   expect(
     elevationSummary({
       user_id: 4,
+      request_id: '6f1c0a52-7d3e-4b8f-9a61-2c5d8e0f4b17',
       user_name: 'Pat',
       user_email: 'pat@example.test',
       provider_id: 2,

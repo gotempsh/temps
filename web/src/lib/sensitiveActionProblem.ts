@@ -51,12 +51,13 @@ export interface SaveCallbacks {
  * A save whose retry after identity verification carries the same `onSaved`
  * as the first attempt. Retrying with the bare variables would drop the
  * per-call callback, so whatever the caller does once the server stored the
- * body (moving an editor's baseline) would never run.
+ * body (moving an editor's baseline) would never run. `onFailure` gets both
+ * too, for a refusal the person can accept and send again.
  */
 export function saveWithVerificationRetry<V>(
   mutate: (variables: V, callbacks: SaveCallbacks) => void,
   handleSensitiveActionError: (error: unknown, retry: () => void) => boolean,
-  onFailure: (error: unknown) => void
+  onFailure: (error: unknown, variables: V, onSaved: () => void) => void
 ): (variables: V, onSaved: () => void) => void {
   const save = (variables: V, onSaved: () => void): void => {
     mutate(variables, {
@@ -64,7 +65,7 @@ export function saveWithVerificationRetry<V>(
       onError: (error) => {
         if (handleSensitiveActionError(error, () => save(variables, onSaved)))
           return
-        onFailure(error)
+        onFailure(error, variables, onSaved)
       },
     })
   }

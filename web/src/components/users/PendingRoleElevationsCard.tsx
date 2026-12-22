@@ -56,6 +56,9 @@ export function PendingRoleElevationsCard({ enabled }: { enabled: boolean }) {
     })
   }
 
+  // Both decisions name the request on screen, so the retry after identity
+  // verification does too: if a later sign-in replaced it, the server refuses
+  // and the refreshed list shows the new one.
   const confirm = useMutation({
     ...confirmSsoRoleElevationMutation(),
     onSuccess: (data) => {
@@ -164,7 +167,12 @@ export function PendingRoleElevationsCard({ enabled }: { enabled: boolean }) {
                   variant="outline"
                   disabled={busyUser !== undefined}
                   onClick={() =>
-                    dismiss.mutate({ path: { user_id: request.user_id } })
+                    dismiss.mutate({
+                      path: {
+                        user_id: request.user_id,
+                        request_id: request.request_id,
+                      },
+                    })
                   }
                 >
                   Dismiss
@@ -173,7 +181,12 @@ export function PendingRoleElevationsCard({ enabled }: { enabled: boolean }) {
                   size="sm"
                   disabled={busyUser !== undefined}
                   onClick={() =>
-                    confirm.mutate({ path: { user_id: request.user_id } })
+                    confirm.mutate({
+                      path: {
+                        user_id: request.user_id,
+                        request_id: request.request_id,
+                      },
+                    })
                   }
                 >
                   {busyUser === request.user_id && confirm.isPending && (

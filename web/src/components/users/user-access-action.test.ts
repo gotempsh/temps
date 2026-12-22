@@ -28,7 +28,7 @@ test('the result counts the sessions it ended', () => {
   expect(userAccessActionDone('revoke_sessions', 'Pat', 1)).toBe(
     'Pat signed out of 1 session'
   )
-  expect(userAccessActionDone('reset_sso_link', 'Pat', 3)).toBe(
-    'Single sign-on reset for Pat; 3 sessions signed out'
-  )
+  expect(
+    userAccessActionDone('reset_sso_link', 'Pat', 3, 'Company directory')
+  ).toBe('Company directory link reset for Pat; 3 sessions signed out')
 })
