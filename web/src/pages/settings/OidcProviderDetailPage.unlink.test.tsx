@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, mock, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   act,
@@ -38,7 +38,7 @@ const PROVIDER = {
 }
 
 /** Opens the editor; each PATCH that does not accept the unlink is refused. */
-async function openEditor() {
+async function openEditor(appWideError = () => {}) {
   const bodies: Record<string, unknown>[] = []
   mockApi({
     'GET /admin/oidc/providers': () => jsonResponse([PROVIDER]),
@@ -65,7 +65,7 @@ async function openEditor() {
         new QueryClient({
           defaultOptions: {
             queries: { retry: false },
-            mutations: { retry: false },
+            mutations: { retry: false, onError: appWideError },
           },
         })
       }
@@ -129,4 +129,12 @@ test('cancelling the unlink saves nothing and keeps the edit', async () => {
   expect(
     view.container.querySelector<HTMLInputElement>('#oidc-issuer')!.value
   ).toBe('https://new-idp.example.test')
+})
+
+test('the unlink question is not announced as a failure as well', async () => {
+  // The app shows a toast for a failed mutation that does not handle it.
+  const appWideError = mock(() => {})
+  const { view } = await openEditor(appWideError)
+  expect(await view.findByText('Unlink 3 users?')).toBeTruthy()
+  expect(appWideError).not.toHaveBeenCalled()
 })

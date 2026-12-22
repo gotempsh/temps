@@ -18,7 +18,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import { problemDetail } from '@/lib/api-problem'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { toast } from 'sonner'
 
@@ -37,6 +37,7 @@ type Props = {
 export function UserAccessActionDialog({ target, onClose }: Props) {
   const { handleSensitiveActionError, verificationDialog } =
     useSensitiveActionVerification()
+  const queryClient = useQueryClient()
   const name = target ? target.name || target.email : ''
   const resetting = target?.action === 'reset_sso_link'
 
@@ -57,6 +58,16 @@ export function UserAccessActionDialog({ target, onClose }: Props) {
         : undefined
   const provider = providers.data?.find((p) => p.id === providerId)
 
+  // Both actions withdraw a role request waiting for a decision.
+  const refreshRoleRequests = () => {
+    void queryClient.invalidateQueries({
+      predicate: (query) => {
+        const key = query.queryKey[0] as { _id?: string } | undefined
+        return key?._id === 'listSsoRoleElevations'
+      },
+    })
+  }
+
   const onError = (error: unknown, retry: () => void) => {
     if (handleSensitiveActionError(error, retry)) return
     toast.error('The action failed', {
@@ -74,6 +85,7 @@ export function UserAccessActionDialog({ target, onClose }: Props) {
           provider?.name
         )
       )
+      refreshRoleRequests()
       onClose()
     },
     onError: (error, variables) =>
@@ -85,6 +97,7 @@ export function UserAccessActionDialog({ target, onClose }: Props) {
       toast.success(
         userAccessActionDone('revoke_sessions', name, data.sessions_revoked)
       )
+      refreshRoleRequests()
       onClose()
     },
     onError: (error, variables) =>

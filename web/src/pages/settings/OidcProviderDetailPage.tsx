@@ -134,6 +134,9 @@ export function OidcProviderDetailPage() {
 
   const updateProvider = useMutation({
     ...updateOidcProviderMutation(),
+    // Each save answers its own refusal: identity verification, the unlink
+    // question or a toast. This replaces the app-wide error toast.
+    onError: () => {},
     onSuccess: async () => {
       toast.success('SSO provider saved')
       await queryClient.invalidateQueries({
