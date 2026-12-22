@@ -48,6 +48,37 @@ describe('PageBackendContent', () => {
     expect(html).toContain('400ms')
   })
 
+  test('says Cloud path keys outside the allowlist were not looked up, keeping the vitals', () => {
+    const html = render({
+      ...base,
+      reason:
+        "The backend requests for /pricing could not be looked up, and the path was not sent to Temps Cloud: Cloud serves this window, and this project's telemetry settings do not currently allow url.path or http.target to be sent there. Spans sent while request paths were not allowed don't carry them.",
+      setup_path: 'settings/telemetry',
+    })
+    expect(html).toContain('could not be looked up')
+    expect(html).toContain('href="/projects/shop/settings/telemetry"')
+    expect(html).toContain('Telemetry settings')
+    expect(html).not.toContain('See traces')
+    expect(html).toContain('400ms')
+  })
+
+  test('marks requests found by only one path key as partial', () => {
+    const html = render({
+      ...base,
+      configured: true,
+      reason:
+        "Partial: these are the requests found by url.path. http.target isn't in this project's Cloud attribute allowlist, so requests recorded only under it are not counted.",
+      setup_path: 'settings/telemetry',
+      requests: 4,
+      p50_ms: 100,
+      p75_ms: 120,
+      p95_ms: 200,
+    })
+    expect(html).toContain('Partial: these are the requests found by url.path')
+    expect(html).toContain('4 backend requests for this path')
+    expect(html).toContain('href="/projects/shop/settings/telemetry"')
+  })
+
   test('says how much of the wait the backend explains and links each slow request', () => {
     const html = render({
       ...base,

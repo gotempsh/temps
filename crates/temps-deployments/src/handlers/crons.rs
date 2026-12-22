@@ -21,6 +21,7 @@ use tracing::info;
 use utoipa::{OpenApi, ToSchema};
 
 use crate::handlers::types::AppState;
+use crate::services::database_cron_service::{interrupted_call_message, HTTP_CALL_STALE_AFTER};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -30,7 +31,7 @@ use crate::handlers::types::AppState;
         get_cron_executions
     ),
     components(
-        schemas(CronInfo, CronExecutionInfo, PaginationParams)
+        schemas(CronInfo, CronExecutionInfo, CronRunState, PaginationParams)
     ),
     info(
         title = "Cron Jobs API",
@@ -129,19 +130,79 @@ impl From<temps_entities::crons::Model> for CronInfo {
     }
 }
 
+/// Where a cron run is: still going, or how it ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CronRunState {
+    /// Started and not finished: an `http` call waiting for its answer, a
+    /// `job` run executing, a `workflow` run in progress.
+    Running,
+    /// An `http` call answered with a 2xx status, or a run that succeeded.
+    Succeeded,
+    /// An `http` call answered with another status or not at all (its
+    /// server stopped before recording the answer), or a run that failed.
+    Failed,
+    /// Not started, `error_message` says why (the previous run had not
+    /// finished, the starting deadline had passed).
+    Skipped,
+}
+
+impl CronRunState {
+    /// The state of `exec` at `now`: stored for every run except an `http`
+    /// call that finished, whose outcome is its status code. An `http` call
+    /// still recorded as running past [`HTTP_CALL_STALE_AFTER`] is failed:
+    /// its server stopped before recording the answer, and the row is
+    /// marked so when the cron next runs.
+    fn at(
+        exec: &temps_entities::cron_executions::Model,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Self {
+        use temps_entities::cron_executions::{
+            STATE_FAILED, STATE_RUNNING, STATE_SKIPPED, STATE_SUCCEEDED,
+        };
+        match exec.state.as_deref() {
+            Some(STATE_RUNNING) if is_interrupted_http_call(exec, now) => Self::Failed,
+            Some(STATE_RUNNING) => Self::Running,
+            Some(STATE_SUCCEEDED) => Self::Succeeded,
+            Some(STATE_SKIPPED) => Self::Skipped,
+            Some(STATE_FAILED) => Self::Failed,
+            // Not a state this server writes: report it as not succeeded
+            // rather than guess.
+            Some(_) => Self::Failed,
+            None if (200..300).contains(&exec.status_code) => Self::Succeeded,
+            None => Self::Failed,
+        }
+    }
+}
+
+/// An `http` call recorded as running for longer than any call can take.
+fn is_interrupted_http_call(
+    exec: &temps_entities::cron_executions::Model,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    exec.workload_id.is_none()
+        && exec.workflow_run_id.is_none()
+        && chrono::Duration::from_std(HTTP_CALL_STALE_AFTER)
+            .is_ok_and(|stale_after| exec.executed_at + stale_after <= now)
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct CronExecutionInfo {
     id: i32,
     cron_id: i32,
     executed_at: String,
     url: String,
+    /// The `http` call's answer status. `0` while `state` is `running` and
+    /// for a skipped occurrence; set by the gateway for `job` and `workflow`
+    /// runs (200 succeeded, 500 failed).
     status_code: i32,
     headers: String,
+    /// How long the `http` call took. `0` while `state` is `running`.
     response_time_ms: i32,
     error_message: Option<String>,
-    /// `running | succeeded | failed | skipped` for a `job` or `workflow`
-    /// run; absent for an `http` call, whose outcome is `status_code`.
-    state: Option<String>,
+    /// Whether the run is still going, and how it ended: read this before
+    /// `status_code`, which an `http` call only has once it is answered.
+    state: CronRunState,
     /// Exit code of the run's last attempt.
     exit_code: Option<i32>,
     /// Attempts made (1 + retries).
@@ -158,6 +219,16 @@ pub struct CronExecutionInfo {
 
 impl From<temps_entities::cron_executions::Model> for CronExecutionInfo {
     fn from(exec: temps_entities::cron_executions::Model) -> Self {
+        let now = chrono::Utc::now();
+        let state = CronRunState::at(&exec, now);
+        let error_message = if exec.state.as_deref()
+            == Some(temps_entities::cron_executions::STATE_RUNNING)
+            && is_interrupted_http_call(&exec, now)
+        {
+            Some(interrupted_call_message())
+        } else {
+            exec.error_message
+        };
         Self {
             id: exec.id,
             cron_id: exec.cron_id,
@@ -166,8 +237,8 @@ impl From<temps_entities::cron_executions::Model> for CronExecutionInfo {
             status_code: exec.status_code,
             headers: exec.headers,
             response_time_ms: exec.response_time_ms,
-            error_message: exec.error_message,
-            state: exec.state,
+            state,
+            error_message,
             exit_code: exec.exit_code,
             attempt: exec.attempt,
             finished_at: exec
@@ -354,4 +425,87 @@ async fn get_cron_executions(
         .collect();
 
     Ok(Json(execution_infos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use temps_entities::cron_executions;
+
+    fn execution(state: Option<&str>, status_code: i32) -> cron_executions::Model {
+        cron_executions::Model {
+            id: 1,
+            cron_id: 2,
+            executed_at: chrono::Utc::now(),
+            url: "/tick".to_string(),
+            status_code,
+            headers: "{}".to_string(),
+            response_time_ms: 0,
+            error_message: None,
+            workload_id: None,
+            state: state.map(str::to_string),
+            exit_code: None,
+            attempt: None,
+            finished_at: None,
+            output_tail: None,
+            workflow_run_id: None,
+        }
+    }
+
+    /// An `http` call still waiting for its answer is reported as running,
+    /// not as a call that answered with status 0; one that finished is
+    /// reported by its status.
+    #[test]
+    fn an_http_call_reports_its_state() {
+        let state = |state, status| CronRunState::at(&execution(state, status), chrono::Utc::now());
+        assert_eq!(
+            state(Some(cron_executions::STATE_RUNNING), 0),
+            CronRunState::Running
+        );
+        assert_eq!(state(None, 204), CronRunState::Succeeded);
+        assert_eq!(state(None, 503), CronRunState::Failed);
+        assert_eq!(state(None, 0), CronRunState::Failed);
+        assert_eq!(
+            state(Some(cron_executions::STATE_SKIPPED), 0),
+            CronRunState::Skipped
+        );
+        assert_eq!(
+            state(Some(cron_executions::STATE_FAILED), 0),
+            CronRunState::Failed
+        );
+        assert_eq!(
+            state(Some(cron_executions::STATE_SUCCEEDED), 200),
+            CronRunState::Succeeded
+        );
+
+        let running = serde_json::to_value(CronExecutionInfo::from(execution(
+            Some(cron_executions::STATE_RUNNING),
+            0,
+        )))
+        .expect("serialize");
+        assert_eq!(running["state"], "running");
+    }
+
+    /// A call recorded as running for longer than any call can take lost its
+    /// server: it is reported as failed, with why, not as running forever.
+    #[test]
+    fn an_http_call_running_past_the_stale_cutoff_is_reported_failed() {
+        let mut call = execution(Some(cron_executions::STATE_RUNNING), 0);
+        call.executed_at = chrono::Utc::now()
+            - chrono::Duration::from_std(HTTP_CALL_STALE_AFTER).expect("duration")
+            - chrono::Duration::seconds(1);
+        let reported =
+            serde_json::to_value(CronExecutionInfo::from(call.clone())).expect("serialize");
+        assert_eq!(reported["state"], "failed");
+        assert!(reported["error_message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("Interrupted")));
+
+        // A job run is not an HTTP call: its finalizer settles it.
+        call.workload_id = Some(9);
+        assert_eq!(
+            CronRunState::at(&call, chrono::Utc::now()),
+            CronRunState::Running
+        );
+    }
 }

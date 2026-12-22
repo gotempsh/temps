@@ -13,7 +13,7 @@
 //! kinds of credential are refused, even for their own project, because
 //! admitting them would change what they may reach, a change to be made
 //! deliberately and on its own: deployment tokens hold no `projects:read`,
-//! and project-scoped API keys are confined by `ApiKeyScope::allows_path`,
+//! and project-scoped API keys are confined by `ApiKeyScope::allows_request`,
 //! which does not list this path.
 
 use axum::{

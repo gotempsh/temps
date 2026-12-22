@@ -105,7 +105,7 @@ fn test_role_from_str_roundtrip() {
 #[test]
 fn test_role_all() {
     let roles = Role::all();
-    assert_eq!(roles.len(), 7);
+    assert_eq!(roles.len(), 8);
     assert!(roles.contains(&Role::Admin));
     assert!(roles.contains(&Role::PlatformAdmin));
     assert!(roles.contains(&Role::User));
@@ -113,6 +113,7 @@ fn test_role_all() {
     assert!(roles.contains(&Role::ApiReader));
     assert!(roles.contains(&Role::Custom));
     assert!(roles.contains(&Role::MetricsIngest));
+    assert!(roles.contains(&Role::VaultLauncher));
     // The `mcp` role was removed with the MCP feature.
     assert!(!roles.iter().any(|r| r.to_string() == "mcp"));
 }

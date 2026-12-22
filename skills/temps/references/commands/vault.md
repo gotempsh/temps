@@ -6,12 +6,14 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 
 ## Contents
 
+- [`vault run`](#vault-run)
 - [`vault list-services`](#vault-list-services)
 - [`vault create-service`](#vault-create-service)
 - [`vault delete-service`](#vault-delete-service)
 - [`vault get-service`](#vault-get-service)
 - [`vault update-service`](#vault-update-service)
 - [`vault sessions`](#vault-sessions)
+- [`vault access-log`](#vault-access-log)
 - [`vault list`](#vault-list)
 - [`vault create`](#vault-create)
 - [`vault delete`](#vault-delete)
@@ -29,6 +31,8 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`vault sandbox`](#vault-sandbox)
 - [`vault capability`](#vault-capability)
 - [`vault service-catalog`](#vault-service-catalog)
+- [`vault agent-keys`](#vault-agent-keys)
+- [`vault agent-proxy`](#vault-agent-proxy)
 
 ## `vault`
 
@@ -36,12 +40,14 @@ Access vaults, the services they hold and their sessions
 
 **Subcommands:**
 
+- `run` - Run a command (a coding agent) whose HTTPS requests reach your vault services through Temps, without it holding any key
 - `list-services` - List access services general
 - `create-service` - Create access service general
 - `delete-service` - Delete access service general
 - `get-service` - Get access service general
 - `update-service` - Update access service general
 - `sessions` - Sessions commands
+- `access-log` - List requests sandboxes made with vault credentials, newest first (instance admins; sandboxes on worker nodes are not logged yet)
 - `list` - List access vaults general
 - `create` - Create access vault general
 - `delete` - Delete access vault general
@@ -59,6 +65,22 @@ Access vaults, the services they hold and their sessions
 - `sandbox` - Sandbox access vaults
 - `capability` - General access capability
 - `service-catalog` - Service catalog
+- `agent-keys` - Agent keys commands
+- `agent-proxy` - Agent proxy commands
+
+### `vault run`
+
+Run a command (a coding agent) whose HTTPS requests reach your vault services through Temps, without it holding any key
+
+**Usage:** `vault run <command...> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--env <names...>` | Also set these variables to the placeholder value | - | No |
+| `-u, --url <url>` | Your Temps console URL (default: TEMPS_URL, TEMPS_API_URL or the active context) | - | No |
+| `--json` | Write status lines as JSON objects on stderr (the command keeps stdout) | - | No |
 
 ### `vault list-services`
 
@@ -218,6 +240,24 @@ Create access session general
 | `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault access-log`
+
+List requests sandboxes made with vault credentials, newest first (instance admins; sandboxes on worker nodes are not logged yet)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--vault-id <value>` | Only this vault's requests | - | No |
+| `--sandbox-id <value>` | Only this sandbox's requests, by its public ID | - | No |
+| `--consumer-id <value>` | Only this consumer's requests, e.g. consumer_sandbox_42 | - | No |
+| `--outcome <value>` | success, denied or failure | - | No |
+| `--since <value>` | From this time, ISO 8601 (e.g. 2026-12-17T00:00:00Z) | - | No |
+| `--until <value>` | Before this time, ISO 8601 | - | No |
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Query parameter page_size | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `vault list`
@@ -671,4 +711,96 @@ Service catalog
 | `--page-size <n>` | Query parameter page_size | - | No |
 | `--search <value>` | Query parameter search | - | No |
 | `--id <value>` | Query parameter id | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault agent-keys`
+
+Agent keys commands
+
+**Subcommands:**
+
+- `list` - List the agent keys issued for a vault's bundles
+- `issue` - Issue an agent key (tkv_) for one bundle of a vault; the key is shown once
+- `revoke` - Revoke an agent key and end its sessions
+
+#### `vault agent-keys list`
+
+List the agent keys issued for a vault's bundles
+
+**Usage:** `vault agent-keys list <vault-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Query parameter page_size | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `vault agent-keys issue`
+
+Issue an agent key (tkv_) for one bundle of a vault; the key is shown once
+
+**Usage:** `vault agent-keys issue <vault-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--name <value>` | Body field name [required] | - | No |
+| `--bundle-id <value>` | Body field bundle_id [required] | - | No |
+| `--expires-at <value>` | When the key stops working (RFC 3339), at most 90 days ahead [required] | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `vault agent-keys revoke`
+
+Revoke an agent key and end its sessions
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `vault agent-keys revoke <vault-id> <key-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `vault agent-proxy`
+
+Agent proxy commands
+
+**Subcommands:**
+
+- `get` - Show the agent proxy listener temps vault run connects to
+- `set` - Turn the agent proxy listener on or off, or change its port, bind address or public host
+
+#### `vault agent-proxy get`
+
+Show the agent proxy listener temps vault run connects to
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+#### `vault agent-proxy set`
+
+Turn the agent proxy listener on or off, or change its port, bind address or public host
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--enabled` | Body field enabled | - | No |
+| `--no-enabled` | Set enabled to false | - | No |
+| `--port <n>` | Body field port | - | No |
+| `--public-host <value>` | Host name agents connect to (default: the external URL's host) | - | No |
+| `--bind-address <value>` | IP address of this server to listen on: 0.0.0.0 (default, every IPv4 interface), :: (every interface) or one interface's address | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |

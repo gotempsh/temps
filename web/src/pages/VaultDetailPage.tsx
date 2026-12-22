@@ -6,6 +6,8 @@ import { useQuery } from '@tanstack/react-query'
 import { serviceProviderName } from '@/components/service-access/service-provider-registry'
 import {
   Clock3,
+  History,
+  KeyRound,
   Pencil,
   ScrollText,
   Link2,
@@ -49,6 +51,8 @@ import {
 } from '@/components/service-access/service-providers'
 import { AccessSessionsList } from '@/components/service-access/AccessSessionsList'
 import { VaultLinks } from '@/components/service-access/VaultLinks'
+import { VaultAccessLog } from '@/components/service-access/VaultAccessLog'
+import { VaultAgentKeys } from '@/components/service-access/VaultAgentKeys'
 import { VaultEditor } from '@/components/service-access/VaultEditor'
 import { AuditLogView } from './AuditLogs-components'
 import { useCanViewAuditLogs } from '@/hooks/useAuditAccess'
@@ -136,7 +140,10 @@ function VaultDetail({
   const tab =
     requestedTab === 'bundles' ||
     requestedTab === 'sessions' ||
-    (requestedTab === 'links' && canWrite) ||
+    ((requestedTab === 'links' ||
+      requestedTab === 'agent-keys' ||
+      requestedTab === 'access-log') &&
+      canWrite) ||
     (requestedTab === 'audit' && canViewAuditLogs)
       ? requestedTab
       : 'services'
@@ -197,7 +204,10 @@ function VaultDetail({
         <Skeleton className="h-48" />
       ) : (
         <Tabs value={tab} onValueChange={changeTab}>
-          <TabsList>
+          <TabsList
+            aria-label="Vault sections"
+            className="flex-wrap gap-x-5 gap-y-0 overflow-visible"
+          >
             <TabsTrigger
               value="services"
               icon={PlugZap}
@@ -212,8 +222,18 @@ function VaultDetail({
               Sessions
             </TabsTrigger>
             {canWrite && (
+              <TabsTrigger value="agent-keys" icon={KeyRound}>
+                Agent keys
+              </TabsTrigger>
+            )}
+            {canWrite && (
               <TabsTrigger value="links" icon={Link2}>
                 Linked to
+              </TabsTrigger>
+            )}
+            {canWrite && (
+              <TabsTrigger value="access-log" icon={History}>
+                Access log
               </TabsTrigger>
             )}
             {canViewAuditLogs && (
@@ -223,8 +243,26 @@ function VaultDetail({
             )}
           </TabsList>
           {canWrite && (
+            <TabsContent
+              value="agent-keys"
+              forceMount
+              hidden={tab !== 'agent-keys'}
+            >
+              <VaultAgentKeys vaultId={vaultId} active={tab === 'agent-keys'} />
+            </TabsContent>
+          )}
+          {canWrite && (
             <TabsContent value="links" forceMount hidden={tab !== 'links'}>
               <VaultLinks vaultId={vaultId} active={tab === 'links'} />
+            </TabsContent>
+          )}
+          {canWrite && (
+            <TabsContent
+              value="access-log"
+              forceMount
+              hidden={tab !== 'access-log'}
+            >
+              <VaultAccessLog vaultId={vaultId} active={tab === 'access-log'} />
             </TabsContent>
           )}
           {canViewAuditLogs && (

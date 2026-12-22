@@ -124,3 +124,32 @@ for (const [suffix, label] of [
     expect(view.getAllByRole('tabpanel')).toHaveLength(1)
   })
 }
+
+test('the access log tab appears only when its panel is given', () => {
+  const panels = {
+    terminal: <p>Terminal panel</p>,
+    files: <p>Files panel</p>,
+    services: <p>Services panel</p>,
+    network: <p>Network panel</p>,
+    access: <p>Access panel</p>,
+    activity: <p>Activity panel</p>,
+  }
+  const without = render(
+    <MemoryRouter initialEntries={['/sandboxes/example?tab=access-log']}>
+      <SandboxDetailTabs panels={{ ...panels, 'access-log': undefined }} />
+    </MemoryRouter>
+  )
+  expect(without.queryByRole('tab', { name: /Access log/ })).toBeNull()
+  // A link to a tab this user cannot see lands on the terminal.
+  expect(without.getByText('Terminal panel')).toBeTruthy()
+  cleanup()
+  const withLog = render(
+    <MemoryRouter initialEntries={['/sandboxes/example?tab=access-log']}>
+      <SandboxDetailTabs
+        panels={{ ...panels, 'access-log': <p>Requests with credentials</p> }}
+      />
+    </MemoryRouter>
+  )
+  expect(withLog.getByRole('tab', { name: /Access log/ })).toBeTruthy()
+  expect(withLog.getByText('Requests with credentials')).toBeTruthy()
+})

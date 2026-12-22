@@ -731,10 +731,10 @@ mod tests {
         let key = project_key(project, None);
         assert!(!key
             .api_key_scope()
-            .is_some_and(|scope| scope.allows_path(&format!(
-                "/api/email-domains/{}/projects/{project}",
-                shared.id
-            ))));
+            .is_some_and(|scope| scope.allows_request(
+                &axum::http::Method::POST,
+                &format!("/api/email-domains/{}/projects/{project}", shared.id)
+            )));
         for target in [project, other_project] {
             let response = admin_domains_app(state.clone(), key.clone())
                 .oneshot(
