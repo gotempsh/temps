@@ -364,6 +364,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "delete_user",
             "disable_mfa",
             "get_admin_gate",
+            // How long credentials may live, and everyone's live ones by name.
+            "get_credential_policy",
+            "get_credential_policy_report",
+            "update_credential_policy",
             "list_log_ingest_keys",
             "list_users",
             "get_user",

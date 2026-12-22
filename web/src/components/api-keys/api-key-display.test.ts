@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import {
   apiKeyExpiryTone,
+  apiKeyNotes,
   apiKeyCanActivate,
   apiKeyCanDeactivate,
   apiKeyRoleLabel,
@@ -92,4 +93,34 @@ test('an agent key is never offered a reversible deactivation', () => {
   expect(apiKeyCanDeactivate({ is_active: false, role_type: 'custom' })).toBe(
     false
   )
+})
+
+describe('apiKeyNotes', () => {
+  const key = { outside_policy: false, unused: false, expires_at: null }
+
+  test('says nothing about a key within the policy', () => {
+    expect(apiKeyNotes(key)).toEqual([])
+  })
+
+  test('says why a key is outside the policy', () => {
+    expect(apiKeyNotes({ ...key, outside_policy: true })).toEqual([
+      'Never expires',
+    ])
+    expect(
+      apiKeyNotes({
+        ...key,
+        outside_policy: true,
+        expires_at: '2030-01-01T00:00:00Z',
+      })
+    ).toEqual(['Lives longer than allowed now'])
+  })
+
+  test('says how long a key has gone unused', () => {
+    expect(apiKeyNotes({ ...key, unused: true }, 90)).toEqual([
+      'Not used for 90 days',
+    ])
+    expect(apiKeyNotes({ ...key, unused: true })).toEqual([
+      'Not used for a long time',
+    ])
+  })
 })

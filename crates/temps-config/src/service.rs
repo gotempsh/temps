@@ -111,7 +111,8 @@ pub struct SettingsRevisionCheck {
 /// Sections a generic settings write takes from the locked row whatever the
 /// caller sent (their dedicated writers own them), so a change to them since
 /// the caller's merge base cannot be reverted and does not make it stale.
-const KEPT_FROM_LOCKED_ROW: [&str; 10] = [
+const KEPT_FROM_LOCKED_ROW: [&str; 11] = [
+    crate::credential_policy::CREDENTIAL_POLICY_KEY,
     "plugin_installation_reporting_enabled",
     "anonymous_telemetry_enabled",
     "preview_gateway",
@@ -2244,6 +2245,8 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // Anonymous product telemetry consent likewise has its own locked,
         // audit-logged write path (`set_anonymous_telemetry_enabled`).
         settings.anonymous_telemetry_enabled = locked_settings.anonymous_telemetry_enabled;
+        // And so has the credential policy (`CredentialPolicy::store`).
+        settings.credential_policy = locked_settings.credential_policy.clone();
         // CA lifecycle and join tokens have dedicated, locked write paths. Generic
         // settings saves must neither erase them nor revert a concurrent rotation.
         settings.multi_node.cluster_ca_cert_pem =
@@ -4724,6 +4727,7 @@ mod tests {
         let mut locked_settings = AppSettings::from_json(locked.data.clone());
         locked_settings.plugin_installation_reporting_enabled = true;
         locked_settings.anonymous_telemetry_enabled = Some(false);
+        locked_settings.credential_policy.max_lifetime_days = Some(30);
         locked_settings.agent_sandbox.providers.insert(
             "codex_cli".into(),
             crate::ProviderConfig {
@@ -4766,6 +4770,7 @@ mod tests {
         assert_eq!(cached.preview_domain, "new.example.com");
         assert!(cached.plugin_installation_reporting_enabled);
         assert_eq!(cached.anonymous_telemetry_enabled, Some(false));
+        assert_eq!(cached.credential_policy.max_lifetime_days, Some(30));
         let provider = &cached.agent_sandbox.providers["codex_cli"];
         assert_eq!(provider.auth_type, "subscription");
         assert_eq!(

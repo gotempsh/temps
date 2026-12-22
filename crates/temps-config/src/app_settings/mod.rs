@@ -10,6 +10,8 @@ use temps_core::{
 };
 use utoipa::ToSchema;
 
+use crate::credential_policy::CredentialPolicy;
+
 mod env_migration;
 mod error_ingest;
 mod ip_names;
@@ -377,6 +379,13 @@ pub struct AppSettings {
     /// an older client round-tripping the whole document cannot flip it.
     #[serde(default)]
     pub anonymous_telemetry_enabled: Option<bool>,
+
+    /// How long API keys and project tokens may live, and after how long
+    /// without use one is pointed out. Owned by `PUT /api-keys/policy`; the
+    /// generic settings update preserves the stored value. Whoever issues a
+    /// credential reads it with [`CredentialPolicy::load`], never from here.
+    #[serde(default)]
+    pub credential_policy: CredentialPolicy,
 
     /// One-click "Update now" from the console. Enabled by default; an admin
     /// can turn it off here to keep upgrades on the CLI/config-management path.
@@ -2719,6 +2728,7 @@ impl Default for AppSettings {
             require_mfa_for_admins: false,
             plugin_installation_reporting_enabled: false,
             anonymous_telemetry_enabled: None,
+            credential_policy: CredentialPolicy::default(),
             self_update: None,
             console_version: None,
         }
@@ -2999,8 +3009,10 @@ impl AppSettings {
                     serde_json::from_value::<VaultAgentProxySettings>(section.clone()).ok()
                 })
                 .unwrap_or_default();
+            let credential_policy = CredentialPolicy::from_document(&value).unwrap_or_default();
             Self {
                 anonymous_telemetry_enabled,
+                credential_policy,
                 expose_platform_identity,
                 clickhouse,
                 on_demand_tls,

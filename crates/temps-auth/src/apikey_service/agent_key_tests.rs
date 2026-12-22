@@ -415,3 +415,33 @@ async fn an_agent_key_is_refused_before_the_handler_on_routes_any_caller_reaches
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+#[tokio::test]
+async fn a_lower_server_limit_also_holds_for_agent_keys() {
+    let (db, service, issuer, bundle_id) = setup().await;
+    service
+        .set_credential_policy(CredentialPolicy {
+            max_lifetime_days: Some(7),
+            ..CredentialPolicy::default()
+        })
+        .await
+        .unwrap();
+    let issue = |name: &'static str, days: i64| {
+        ApiKeyService::insert_agent_key(
+            db.db.as_ref(),
+            issuer.id,
+            name,
+            &bundle_id,
+            Utc::now() + Duration::days(days),
+        )
+    };
+    let error = issue("too long", 8).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ApiKeyServiceError::LifetimeTooLong { max_days: 7, .. }
+        ),
+        "{error}"
+    );
+    issue("allowed", 7).await.unwrap();
+}

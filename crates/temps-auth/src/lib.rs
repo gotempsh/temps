@@ -12,6 +12,7 @@ mod ai_harness;
 mod apikey_handler;
 mod apikey_handler_types;
 mod apikey_plugin;
+mod apikey_policy_handler;
 mod apikey_service;
 mod apikey_types;
 mod audit;
@@ -68,8 +69,8 @@ pub use plugin::AuthPlugin;
 
 // Export services
 pub use apikey_service::{
-    cap_api_key_grant, current_owner_role, AgentKeyChangeListener, AgentKeyCutError,
-    AgentKeyCutFuture, ApiKeyService, ApiKeyServiceError, CreateApiKeyRequest,
+    cap_api_key_grant, credential_policy_problem, current_owner_role, AgentKeyChangeListener,
+    AgentKeyCutError, AgentKeyCutFuture, ApiKeyService, ApiKeyServiceError, CreateApiKeyRequest,
     CreateApiKeyResponse, UpdateApiKeyRequest, AGENT_KEY_MAX_DAYS, AGENT_KEY_PREFIX,
 };
 pub use auth_service::{validate_password_complexity, AuthService, VerifiedSession};

@@ -22,7 +22,11 @@ use tracing::warn;
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 
+use temps_config::credential_policy::{CredentialPolicy, CredentialPolicyError};
 use utoipa::ToSchema;
+
+mod policy;
+pub use policy::{CredentialKind, CredentialPolicyReport, ReportedCredential};
 
 /// How many days before its expiry an active key counts as expiring soon.
 pub const API_KEY_EXPIRING_SOON_DAYS: i64 = 30;
@@ -126,9 +130,31 @@ pub struct ApiKeyResponse {
     /// Immutable optional deployment resource scope.
     pub project_id: Option<i32>,
     pub environment_id: Option<i32>,
+    /// It never expires although new keys have to, or has longer to live than
+    /// one made now could. It keeps working. Set in the list of keys only.
+    #[serde(default)]
+    pub outside_policy: bool,
+    /// Active and not used for the policy's `unused_warning_days`. Set in the
+    /// list of keys only.
+    #[serde(default)]
+    pub unused: bool,
 }
 
 impl ApiKeyResponse {
+    /// Marks what `policy` points out about an active key.
+    fn judged_by(
+        mut self,
+        policy: &CredentialPolicy,
+        updated_at: UtcDateTime,
+        now: UtcDateTime,
+    ) -> Self {
+        if self.status == ApiKeyStatus::Active {
+            self.outside_policy = policy.is_exceeded_at(self.expires_at, now);
+            self.unused = policy.is_unused_at(self.last_used_at.unwrap_or(updated_at), now);
+        }
+        self
+    }
+
     /// Builds the response with the key's status as of `now`.
     pub fn from_model_at(model: temps_entities::api_keys::Model, now: UtcDateTime) -> Self {
         let status = ApiKeyStatus::at(model.is_active, model.expires_at, now);
@@ -149,6 +175,8 @@ impl ApiKeyResponse {
             expires_at: model.expires_at,
             last_used_at: model.last_used_at,
             created_at: model.created_at,
+            outside_policy: false,
+            unused: false,
         }
     }
 }
@@ -212,6 +240,8 @@ pub struct ApiKeyListResponse {
     /// Every key the caller owns, across all pages.
     pub total: u64,
     pub summary: ApiKeySummary,
+    /// What a new key has to meet, and when one counts as unused.
+    pub policy: CredentialPolicy,
 }
 
 #[derive(Debug, sea_orm::FromQueryResult)]
@@ -388,6 +418,20 @@ pub enum ApiKeyServiceError {
     },
 
     #[error(
+        "API key '{name}' must expire within {max_days} days of its creation ({} at the \
+         latest), the longest this server allows",
+        latest.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    )]
+    LifetimeTooLong {
+        name: String,
+        max_days: u32,
+        latest: UtcDateTime,
+    },
+
+    #[error(transparent)]
+    Policy(#[from] CredentialPolicyError),
+
+    #[error(
         "agent key {api_key_id} was revoked, which ended its vault link and sessions; \
          issue a new key instead of reactivating it"
     )]
@@ -510,6 +554,20 @@ impl ApiKeyServiceError {
                     .value("error_code", "API_KEY_PERMISSIONS_IMMUTABLE")
                     .build()
             }
+            ApiKeyServiceError::LifetimeTooLong {
+                max_days, latest, ..
+            } => ErrorBuilder::new(StatusCode::BAD_REQUEST)
+                .type_("https://temps.sh/probs/credential-lifetime-too-long")
+                .title("Lifetime Too Long")
+                .detail(self.to_string())
+                .value("error_code", "CREDENTIAL_LIFETIME_TOO_LONG")
+                .value("max_lifetime_days", *max_days)
+                .value(
+                    "latest_expires_at",
+                    latest.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                )
+                .build(),
+            ApiKeyServiceError::Policy(error) => credential_policy_problem(error),
             ApiKeyServiceError::ExpiryRequired { .. } => ErrorBuilder::new(StatusCode::BAD_REQUEST)
                 .type_("https://temps.sh/probs/api-key-expiry-required")
                 .title("API Key Expiry Required")
@@ -518,6 +576,32 @@ impl ApiKeyServiceError {
                 .build(),
         }
     }
+}
+
+/// The Problem for a credential policy that could not be used or stored.
+pub fn credential_policy_problem(error: &CredentialPolicyError) -> Problem {
+    let (status, slug, title) = match error {
+        CredentialPolicyError::DaysOutOfRange { .. } => (
+            StatusCode::BAD_REQUEST,
+            "invalid-credential-policy",
+            "Invalid Credential Policy",
+        ),
+        CredentialPolicyError::Malformed { .. } => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "credential-policy-unreadable",
+            "Credential Policy Unreadable",
+        ),
+        CredentialPolicyError::Database(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "database-error",
+            "Database Error",
+        ),
+    };
+    ErrorBuilder::new(status)
+        .type_(format!("https://temps.sh/probs/{slug}"))
+        .title(title)
+        .detail(error.to_string())
+        .build()
 }
 
 /// A validated key retains its immutable scope through authentication adapters.
@@ -754,10 +838,15 @@ impl ApiKeyService {
         let key_prefix = api_key.chars().take(8).collect::<String>();
 
         let now = Utc::now();
-        let expires_at = request.expires_at.or_else(|| {
-            // Default expiration: 1 year from now
-            Some(now + chrono::Duration::days(365))
-        });
+        let policy = CredentialPolicy::load(&txn).await?;
+        let expires_at = match request.expires_at {
+            Some(expires_at) => {
+                policy::require_allowed_expiry(&policy, &request.name, now, expires_at)?;
+                Some(expires_at)
+            }
+            // Default expiration: 1 year from now, or the server's limit.
+            None => Some(policy.clamp(now, now + chrono::Duration::days(365))),
+        };
 
         let new_api_key = ApiKeyActiveModel {
             project_id: Set(request.project_id),
@@ -814,9 +903,13 @@ impl ApiKeyService {
             .fetch_page(temps_core::config::page_index(page))
             .await?;
 
+        let policy = CredentialPolicy::load(self.db.as_ref()).await?;
         let api_keys = api_keys_models
             .into_iter()
-            .map(|model| ApiKeyResponse::from_model_at(model, now))
+            .map(|model| {
+                let updated_at = model.updated_at;
+                ApiKeyResponse::from_model_at(model, now).judged_by(&policy, updated_at, now)
+            })
             .collect();
 
         // `total` comes from the same aggregate as the summary, so the counts
@@ -828,6 +921,7 @@ impl ApiKeyService {
             api_keys,
             total,
             summary,
+            policy,
         })
     }
 
@@ -956,7 +1050,15 @@ impl ApiKeyService {
             // must not require extending it. Only a new expiry must be future.
             Some(Some(expires_at)) if api_key.expires_at == Some(expires_at) => {}
             Some(Some(expires_at)) => {
-                require_future_expiry(name.as_deref().unwrap_or(&api_key.name), expires_at)?
+                let name = name.as_deref().unwrap_or(&api_key.name);
+                require_future_expiry(name, expires_at)?;
+                // Counted from the key's creation, so that extending it again
+                // and again does not get past the limit. Shortening a key
+                // that is over it is always allowed.
+                if api_key.expires_at.is_some_and(|stored| expires_at > stored) {
+                    let policy = CredentialPolicy::load(&txn).await?;
+                    policy::require_allowed_expiry(&policy, name, api_key.created_at, expires_at)?;
+                }
             }
             // Removing an expiry would make the key never expire, which
             // creation does not allow either. `null` for a key without one
@@ -1352,13 +1454,26 @@ impl ApiKeyService {
         let key_hash = self.hash_api_key(&new_secret);
         let key_prefix = new_secret.chars().take(8).collect::<String>();
 
+        // The new secret gets no longer life than a new key could have. The
+        // old one stops working either way, so this ends nothing in use.
+        let now = Utc::now();
+        let policy = CredentialPolicy::load(self.db.as_ref()).await?;
+        let expires_at = match api_key.expires_at {
+            Some(expires_at) => Some(policy.clamp(now, expires_at)),
+            None => policy.latest_expiry(now),
+        };
+        let shortened = expires_at != api_key.expires_at;
+
         let mut api_key_active: ApiKeyActiveModel = api_key.into();
+        if shortened {
+            api_key_active.expires_at = Set(expires_at);
+        }
         api_key_active.key_hash = Set(key_hash);
         api_key_active.key_prefix = Set(key_prefix.clone());
         // The old secret is gone, so any "last used" timestamp recorded
         // against it no longer means anything for the new secret.
         api_key_active.last_used_at = Set(None);
-        api_key_active.updated_at = Set(Utc::now());
+        api_key_active.updated_at = Set(now);
 
         let updated = api_key_active.update(self.db.as_ref()).await?;
 
@@ -1478,6 +1593,8 @@ impl ApiKeyService {
         if expires_at > latest {
             return Err(ApiKeyServiceError::AgentKeyLifetimeTooLong { name, latest });
         }
+        let policy = CredentialPolicy::load(db).await?;
+        policy::require_allowed_expiry(&policy, &name, now, expires_at)?;
         let taken = ApiKeyEntity::find()
             .filter(temps_entities::api_keys::Column::UserId.eq(issuer_user_id))
             .filter(temps_entities::api_keys::Column::Name.eq(&name))

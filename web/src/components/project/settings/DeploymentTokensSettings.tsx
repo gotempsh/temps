@@ -7,6 +7,7 @@ import {
   listDeploymentTokensQueryKey,
   createDeploymentTokenMutation,
   deleteDeploymentTokenMutation,
+  getCredentialPolicyOptions,
   getEnvironmentsOptions,
   rotateDeploymentTokenMutation,
 } from '@/api/client/@tanstack/react-query.gen'
@@ -59,6 +60,7 @@ import { Loader2, RefreshCw, Trash2, Key, Plus } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import type { DeploymentTokenResponse } from '@/api/client/types.gen'
+import { dayCount, expiryRequired } from '@/lib/credential-policy'
 import {
   DEPLOYMENT_TOKEN_PERMISSIONS,
   deploymentTokenErrorMessage,
@@ -92,6 +94,8 @@ export function DeploymentTokensSettings({
     value: string
   } | null>(null)
 
+  const { data: policy } = useQuery(getCredentialPolicyOptions())
+  const mustExpire = expiryRequired(policy)
   const tokensQuery = useQuery({
     ...listDeploymentTokensOptions({
       path: { project_id: project.id },
@@ -140,7 +144,8 @@ export function DeploymentTokensSettings({
     const validationError = validateDeploymentTokenInput(
       tokenName,
       expiresAt,
-      permissions
+      permissions,
+      policy
     )
     if (validationError) {
       setCreateError(validationError)
@@ -432,14 +437,20 @@ export function DeploymentTokensSettings({
               </div>
               <div className="space-y-2">
                 <Label htmlFor="deployment-token-expiry">
-                  Expires (optional)
+                  {mustExpire ? 'Expires' : 'Expires (optional)'}
                 </Label>
                 <Input
                   id="deployment-token-expiry"
                   type="datetime-local"
                   value={expiresAt}
                   onChange={(event) => setExpiresAt(event.target.value)}
+                  required={mustExpire}
                 />
+                {policy?.max_lifetime_days != null && (
+                  <p className="text-xs text-muted-foreground">
+                    At most {dayCount(policy.max_lifetime_days)} from now
+                  </p>
+                )}
               </div>
             </div>
             <fieldset className="space-y-3">

@@ -15,6 +15,7 @@ import {
 import {
   createApiKeyMutation,
   getApiKeyPermissionsOptions,
+  getCredentialPolicyOptions,
   getEnvironmentsOptions,
 } from '@/api/client/@tanstack/react-query.gen'
 import { PermissionPicker } from '@/components/api-keys/PermissionPicker'
@@ -54,6 +55,12 @@ import {
 } from './api-key-ceiling'
 import { earliestExpiryDate, expiryFromDateInput } from './api-key-expiry'
 import {
+  dayCount,
+  latestExpiryDate,
+  withinLifetime,
+} from '@/lib/credential-policy'
+import {
+  API_KEY_EXPIRY_DAYS,
   API_KEY_EXPIRY_LABELS,
   API_KEY_EXPIRY_PRESETS,
   DEFAULT_API_KEY_EXPIRY,
@@ -72,6 +79,7 @@ import {
 
 export const API_KEY_CREATE_PATH = '/settings/keys/new'
 const CUSTOM_DATE = 'custom'
+const LONGEST_ALLOWED = 'longest'
 /** How many names a notice or warning lists before "and N more". */
 const LIST_LIMIT = 12
 
@@ -249,6 +257,13 @@ function ApiKeyCreateForm({
     prefill.expiresIn ?? DEFAULT_API_KEY_EXPIRY
   )
   const [customDate, setCustomDate] = useState('')
+  const { data: policy } = useQuery(getCredentialPolicyOptions())
+  const allowed = (preset: ApiKeyExpiryPreset) =>
+    withinLifetime(policy, API_KEY_EXPIRY_DAYS[preset])
+  // The server's limit may be lower than the preset the form (or a link)
+  // starts with: leave the expiry to the server, which picks the longest one.
+  const presetTooLong = expiry !== CUSTOM_DATE && !allowed(expiry)
+  const latestDate = latestExpiryDate(policy)
   const [projectId, setProjectId] = useState<number | null>(
     prefill.scope?.kind === 'project' ? prefill.scope.projectId : null
   )
@@ -326,7 +341,9 @@ function ApiKeyCreateForm({
   const trimmedName = name.trim()
   const customDateValid =
     expiry !== CUSTOM_DATE ||
-    (customDate !== '' && customDate >= earliestExpiryDate())
+    (customDate !== '' &&
+      customDate >= earliestExpiryDate() &&
+      (latestDate === undefined || customDate <= latestDate))
   const accessReady =
     access?.kind === 'role' || (access?.kind === 'custom' && selected.size > 0)
   const canCreate =
@@ -341,7 +358,9 @@ function ApiKeyCreateForm({
     : !accessReady
       ? 'Choose an access level or at least one permission'
       : !customDateValid
-        ? 'Choose an expiration date after today'
+        ? latestDate === undefined
+          ? 'Choose an expiration date after today'
+          : `Choose an expiration date after today, up to ${latestDate}`
         : needsAcknowledgement && !isAcknowledged
           ? 'Confirm you have reviewed the high-risk access above'
           : undefined
@@ -358,7 +377,9 @@ function ApiKeyCreateForm({
       expires_at:
         expiry === CUSTOM_DATE
           ? (expiryFromDateInput(customDate) ?? undefined)
-          : expiryFromPreset(expiry),
+          : presetTooLong
+            ? undefined
+            : expiryFromPreset(expiry),
     }
     createMutation.mutate(
       { body },
@@ -418,7 +439,7 @@ function ApiKeyCreateForm({
             <div className="space-y-2">
               <Label htmlFor="expires-in">Expires in</Label>
               <Select
-                value={expiry}
+                value={presetTooLong ? LONGEST_ALLOWED : expiry}
                 onValueChange={(value) =>
                   setExpiry(value as ApiKeyExpiryPreset | typeof CUSTOM_DATE)
                 }
@@ -427,7 +448,12 @@ function ApiKeyCreateForm({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {API_KEY_EXPIRY_PRESETS.map((preset) => (
+                  {presetTooLong && policy?.max_lifetime_days != null && (
+                    <SelectItem value={LONGEST_ALLOWED}>
+                      {dayCount(policy.max_lifetime_days)} (longest allowed)
+                    </SelectItem>
+                  )}
+                  {API_KEY_EXPIRY_PRESETS.filter(allowed).map((preset) => (
                     <SelectItem key={preset} value={preset}>
                       {API_KEY_EXPIRY_LABELS[preset]}
                     </SelectItem>
@@ -441,6 +467,7 @@ function ApiKeyCreateForm({
                   type="date"
                   value={customDate}
                   min={earliestExpiryDate()}
+                  max={latestDate}
                   onChange={(event) => setCustomDate(event.target.value)}
                   className="w-full sm:w-[240px]"
                 />

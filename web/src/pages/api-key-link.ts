@@ -29,6 +29,15 @@ export const API_KEY_EXPIRY_LABELS: Record<ApiKeyExpiryPreset, string> = {
   '1y': '1 year',
 }
 
+/** The most days each preset can come to (a year may be a leap year). */
+export const API_KEY_EXPIRY_DAYS: Record<ApiKeyExpiryPreset, number> = {
+  '1d': 1,
+  '7d': 7,
+  '30d': 30,
+  '90d': 90,
+  '1y': 366,
+}
+
 /** A longer query string is ignored as a whole rather than parsed. */
 export const MAX_LINK_QUERY_LENGTH = 8192
 /** The server's limit on a key name, in characters. */

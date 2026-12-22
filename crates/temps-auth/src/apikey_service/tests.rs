@@ -2366,3 +2366,345 @@ async fn resending_the_stored_expiry_does_not_write_it() {
     assert!(set.contains("is_active"), "{update}");
     assert!(!set.contains("expires_at"), "{update}");
 }
+
+// ---- credential policy ------------------------------------------------------
+
+/// Keep whole seconds: Postgres stores microseconds, `Utc::now()` has more.
+fn days_from_now(days: i64) -> UtcDateTime {
+    use chrono::SubsecRound;
+    (Utc::now() + Duration::days(days)).trunc_subsecs(0)
+}
+
+async fn limit(service: &ApiKeyService, max_lifetime_days: Option<u32>) {
+    service
+        .set_credential_policy(CredentialPolicy {
+            max_lifetime_days,
+            ..CredentialPolicy::default()
+        })
+        .await
+        .unwrap();
+}
+
+fn key_expiring(name: &str, expires_at: Option<UtcDateTime>) -> CreateApiKeyRequest {
+    CreateApiKeyRequest {
+        expires_at,
+        ..admin_key_request(name)
+    }
+}
+
+/// Moves a key's creation and last change into the past.
+async fn age_key(db: &TestDatabase, id: i32, days: i64) {
+    let row = ApiKeyEntity::find_by_id(id)
+        .one(db.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut row: api_keys::ActiveModel = row.into();
+    row.created_at = Set(days_from_now(-days));
+    row.updated_at = Set(days_from_now(-days));
+    row.update(db.db.as_ref()).await.unwrap();
+}
+
+#[tokio::test]
+async fn without_a_policy_keys_are_made_as_before() {
+    let (_db, service, user) = setup_test_env().await;
+    let default = service
+        .create_api_key(user.id, key_expiring("default", None))
+        .await
+        .unwrap();
+    let expires_at = default.expires_at.unwrap();
+    assert!((expires_at - days_from_now(365)).num_minutes().abs() < 5);
+    service
+        .create_api_key(user.id, key_expiring("long", Some(days_from_now(3000))))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_new_key_cannot_outlive_the_server_s_limit() {
+    let (_db, service, user) = setup_test_env().await;
+    limit(&service, Some(30)).await;
+
+    let error = service
+        .create_api_key(user.id, key_expiring("long", Some(days_from_now(31))))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, ApiKeyServiceError::LifetimeTooLong { name, max_days: 30, .. } if name == "long"),
+        "{error}"
+    );
+    assert_eq!(error.to_problem().status_code, StatusCode::BAD_REQUEST);
+
+    // The client's own clock may run ahead a little.
+    service
+        .create_api_key(user.id, key_expiring("allowed", Some(days_from_now(30))))
+        .await
+        .unwrap();
+    // Without one, Temps picks the longest allowed instead of a year.
+    let picked = service
+        .create_api_key(user.id, key_expiring("picked", None))
+        .await
+        .unwrap();
+    assert!(picked.expires_at.unwrap() <= Utc::now() + Duration::days(30));
+}
+
+/// Extending a key every month must not keep one secret alive for years.
+#[tokio::test]
+async fn extending_a_key_again_does_not_get_past_the_limit() {
+    let (db, service, user) = setup_test_env().await;
+    let key = service
+        .create_api_key(user.id, key_expiring("renewed", Some(days_from_now(20))))
+        .await
+        .unwrap();
+    age_key(&db, key.id, 25).await;
+    limit(&service, Some(30)).await;
+    let extend = |days: i64| UpdateApiKeyRequest {
+        expires_at: Some(Some(days_from_now(days))),
+        ..Default::default()
+    };
+
+    let error = service
+        .update_api_key(user.id, key.id, extend(25), false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ApiKeyServiceError::LifetimeTooLong { .. }),
+        "{error}"
+    );
+    // Already over the limit (it ends 45 days after it was made), it can
+    // still be shortened, though not to within it.
+    let shortened = service
+        .update_api_key(user.id, key.id, extend(10), false)
+        .await
+        .unwrap();
+    assert!(shortened.expires_at.unwrap() < Utc::now() + Duration::days(11));
+}
+
+#[tokio::test]
+async fn setting_a_limit_ends_no_existing_key_and_reports_it() {
+    let (_db, service, user) = setup_test_env().await;
+    let old = service
+        .create_api_key(user.id, key_expiring("old", Some(days_from_now(300))))
+        .await
+        .unwrap();
+    let short = service
+        .create_api_key(user.id, key_expiring("short", Some(days_from_now(5))))
+        .await
+        .unwrap();
+    limit(&service, Some(30)).await;
+
+    assert!(service.validate_api_key(&old.api_key).await.is_ok());
+    let listed = service.list_api_keys(user.id, 1, 20).await.unwrap();
+    assert_eq!(listed.policy.max_lifetime_days, Some(30));
+    let flagged = |id: i32| {
+        listed
+            .api_keys
+            .iter()
+            .find(|key| key.id == id)
+            .unwrap()
+            .outside_policy
+    };
+    assert!(flagged(old.id));
+    assert!(!flagged(short.id));
+    // Renaming or switching it off needs no new expiry.
+    service.deactivate_api_key(user.id, old.id).await.unwrap();
+    service.activate_api_key(user.id, old.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn rotating_a_key_brings_the_new_secret_within_the_limit() {
+    let (_db, service, user) = setup_test_env().await;
+    let long = service
+        .create_api_key(user.id, key_expiring("long", Some(days_from_now(300))))
+        .await
+        .unwrap();
+    let short = service
+        .create_api_key(user.id, key_expiring("short", Some(days_from_now(5))))
+        .await
+        .unwrap();
+    limit(&service, Some(30)).await;
+
+    let rotated = service.rotate_api_key(user.id, long.id).await.unwrap();
+    assert!(rotated.expires_at.unwrap() <= Utc::now() + Duration::days(30));
+    // Rotation never adds life.
+    let rotated = service.rotate_api_key(user.id, short.id).await.unwrap();
+    assert_eq!(rotated.expires_at, short.expires_at);
+}
+
+#[tokio::test]
+async fn a_key_nobody_used_for_a_long_time_is_pointed_out() {
+    let (db, service, user) = setup_test_env().await;
+    let idle = service
+        .create_api_key(user.id, key_expiring("idle", None))
+        .await
+        .unwrap();
+    let used = service
+        .create_api_key(user.id, key_expiring("used", None))
+        .await
+        .unwrap();
+    age_key(&db, idle.id, 100).await;
+    age_key(&db, used.id, 100).await;
+    service.validate_api_key(&used.api_key).await.unwrap();
+
+    let unused = |listed: ApiKeyListResponse| -> Vec<i32> {
+        listed
+            .api_keys
+            .iter()
+            .filter(|key| key.unused)
+            .map(|key| key.id)
+            .collect()
+    };
+    let listed = service.list_api_keys(user.id, 1, 20).await.unwrap();
+    assert_eq!(unused(listed), [idle.id]);
+    // It is a warning: the key works.
+    assert!(service.validate_api_key(&idle.api_key).await.is_ok());
+
+    age_key(&db, idle.id, 100).await;
+    service
+        .set_credential_policy(CredentialPolicy {
+            unused_warning_days: None,
+            ..CredentialPolicy::default()
+        })
+        .await
+        .unwrap();
+    let listed = service.list_api_keys(user.id, 1, 20).await.unwrap();
+    assert!(unused(listed).is_empty());
+}
+
+/// The report covers every user's keys and the project tokens people made,
+/// and leaves out what Temps itself gives an app, a sandbox or a service.
+#[tokio::test]
+async fn the_report_covers_every_user_and_only_credentials_people_made() {
+    let (db, service, user) = setup_test_env().await;
+    let other = users::ActiveModel {
+        email: Set(format!("other_{}@example.com", uuid::Uuid::new_v4())),
+        name: Set("Other".to_string()),
+        email_verified: Set(true),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        mfa_enabled: Set(false),
+        ..Default::default()
+    }
+    .insert(db.db.as_ref())
+    .await
+    .unwrap();
+    let theirs = create_test_api_key(&db.db, other.id, "theirs", "reader").await;
+    let expired = create_test_api_key(&db.db, other.id, "expired", "reader").await;
+    let mut row: api_keys::ActiveModel = expired.into();
+    row.expires_at = Set(Some(days_from_now(-1)));
+    row.update(db.db.as_ref()).await.unwrap();
+
+    let project = temps_entities::projects::ActiveModel {
+        name: Set("shop".to_string()),
+        slug: Set(format!("shop-{}", uuid::Uuid::new_v4())),
+        repo_owner: Set("example".to_string()),
+        repo_name: Set("shop".to_string()),
+        main_branch: Set("main".to_string()),
+        preset: Set(temps_entities::preset::Preset::NextJs),
+        directory: Set("/".to_string()),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.db.as_ref())
+    .await
+    .unwrap();
+    let token =
+        |name: &str, created_by: Option<i32>| temps_entities::deployment_tokens::ActiveModel {
+            project_id: Set(project.id),
+            name: Set(name.to_string()),
+            token_hash: Set(uuid::Uuid::new_v4().to_string()),
+            token_prefix: Set("dt_abcde".to_string()),
+            is_active: Set(true),
+            created_by: Set(created_by),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        };
+    let by_hand = token("by hand", Some(user.id))
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+    token("the app's own", None)
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+
+    let policy = CredentialPolicy {
+        max_lifetime_days: Some(30),
+        ..CredentialPolicy::default()
+    };
+    let report = service
+        .credential_policy_report(&policy, 1, 20)
+        .await
+        .unwrap();
+    let mut found: Vec<_> = report
+        .credentials
+        .iter()
+        .map(|row| (row.kind, row.id, row.outside_policy, row.unused))
+        .collect();
+    found.sort_by_key(|row| row.0 != CredentialKind::ApiKey);
+    assert_eq!(
+        found,
+        [
+            (CredentialKind::ApiKey, theirs.id, true, false),
+            (CredentialKind::ProjectToken, by_hand.id, true, false),
+        ]
+    );
+    assert_eq!(
+        (report.total, report.outside_policy, report.unused),
+        (2, 2, 0)
+    );
+    let token_row = report
+        .credentials
+        .iter()
+        .find(|row| row.kind == CredentialKind::ProjectToken)
+        .unwrap();
+    assert_eq!(token_row.project_name.as_deref(), Some("shop"));
+    assert_eq!(token_row.user_email.as_deref(), Some(user.email.as_str()));
+
+    // The counts cover every page; the second page holds the other row.
+    let second = service
+        .credential_policy_report(&policy, 2, 1)
+        .await
+        .unwrap();
+    assert_eq!((second.credentials.len(), second.total), (1, 2));
+
+    // Nothing is pointed out without a policy, and every flag matches the
+    // rule the key list applies.
+    let quiet = service
+        .credential_policy_report(&CredentialPolicy::default(), 1, 20)
+        .await
+        .unwrap();
+    assert_eq!(quiet.total, 0);
+}
+
+/// A policy that cannot be read must not turn into "no limit".
+#[tokio::test]
+async fn an_unreadable_policy_stops_new_keys_and_leaves_existing_ones() {
+    let (db, service, user) = setup_test_env().await;
+    let existing = service
+        .create_api_key(user.id, key_expiring("existing", None))
+        .await
+        .unwrap();
+    limit(&service, Some(30)).await;
+    db.db
+        .execute_unprepared(
+            "UPDATE settings SET data = jsonb_set(data::jsonb, \
+             '{credential_policy,max_lifetime_days}', '\"many\"')",
+        )
+        .await
+        .unwrap();
+    let error = service
+        .create_api_key(user.id, key_expiring("new", None))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ApiKeyServiceError::Policy(_)), "{error}");
+    assert!(service.validate_api_key(&existing.api_key).await.is_ok());
+    // Saving it again repairs it.
+    limit(&service, Some(30)).await;
+    service
+        .create_api_key(user.id, key_expiring("new", None))
+        .await
+        .unwrap();
+}

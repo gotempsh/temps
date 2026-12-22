@@ -28,8 +28,10 @@ import {
   keyChangeWasSaved,
 } from '@/lib/api-key-queries'
 import { ApiKeyTable } from '@/components/api-keys'
+import { CredentialPolicyCard } from '@/components/api-keys/CredentialPolicyCard'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 
 export const API_KEYS_PAGE_SIZE = 20
 const API_KEYS_PAGE_SIZE_OPTIONS = [20, 50, 100] as const
@@ -105,6 +107,7 @@ function ApiKeyStatsSkeleton() {
 export default function ApiKeys() {
   usePageTitle('API keys')
   const navigate = useNavigate()
+  const isInstanceAdmin = useIsInstanceAdmin()
   const [keyToDelete, setKeyToDelete] = useState<ApiKeyResponse | null>(null)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState<number>(API_KEYS_PAGE_SIZE)
@@ -231,6 +234,7 @@ export default function ApiKeys() {
             apiKeys={apiKeys}
             total={listData?.total}
             expiringSoonDays={listData?.summary.expiring_soon_days}
+            unusedWarningDays={listData?.policy?.unused_warning_days}
             pagination={
               total > API_KEYS_PAGE_SIZE_OPTIONS[0]
                 ? {
@@ -263,6 +267,8 @@ export default function ApiKeys() {
           />
         </CardContent>
       </Card>
+
+      {isInstanceAdmin && <CredentialPolicyCard />}
 
       <ConfirmDeleteDialog
         open={keyToDelete !== null}

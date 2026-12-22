@@ -10,6 +10,7 @@ export const metadata = {
 export const sections = [
   { title: "What you can automate", id: "overview" },
   { title: "Create an API key", id: "api-keys" },
+  { title: "Limit how long keys live", id: "key-limits" },
   { title: "Make a request", id: "requests" },
   { title: "Explore the API", id: "openapi" },
   { title: "Compatibility and deprecation", id: "compatibility" },
@@ -66,6 +67,44 @@ TEMPS_DATABASE_URL=postgresql://... temps api-key --name ci-deploy --role user -
 `temps api-key` defaults to the `admin` role. Pass `--role` (or `--permissions` with a `custom` role) to narrow it.
 
 For more on roles and permission scopes, see [Manage team access](/docs/manage-team-access).
+
+---
+
+## Limit how long keys live {{ anchor: true, id: 'key-limits' }}
+
+An instance admin can set limits for every API key and every project token people make, under **Settings → API Keys → Limits for everyone**, with the CLI, or with `PUT /api/api-keys/policy`:
+
+```bash
+temps apikeys policy set --max-lifetime 90
+temps apikeys policy report
+```
+
+| Limit | Default | What it does |
+|-------|---------|--------------|
+| Longest lifetime | No limit | A new key or token cannot expire later than this many days after it was made. Extending one does not get past it |
+| Every key and token must expire | Off | A project token without an expiry is refused. A longest lifetime turns this on by itself |
+| Warn when unused for | 90 days | Marks keys and tokens nobody used for that long. It stops nothing |
+
+Setting a limit never ends a key that exists. Those outside it keep working and are listed in the report until someone shortens, rotates or deletes them. Rotating one gives the new secret at most the longest lifetime.
+
+The limits cover:
+
+- **API keys** (`tk_`, `tkp_`), whoever makes them and however: the console, the API, `temps api-key` on the server. Without an expiry in the request, a key gets 365 days or the longest lifetime, whichever is shorter.
+- **The key `temps login` gets** when you approve it in the browser. It lives 90 days, or the longest lifetime when that is shorter; signing in keeps working.
+- **Agent keys** (`tkv_`), which never live longer than 90 days anyway.
+- **Project tokens** (`dt_`) that someone made.
+
+They do not cover credentials Temps makes for itself, which end with what they were made for, or keys that can only send data in:
+
+| Credential | When it ends |
+|------------|--------------|
+| The deployment token of an app (`TEMPS_API_TOKEN`) | When it is revoked or rotated. A running app has nobody to renew it, so it has no expiry |
+| The token of a workspace sandbox or a workflow run | With the sandbox or the run |
+| The metrics key of a managed service (`si_`) | With the service. It can only send metrics |
+| Analytics (`pa_`) and log (`tlk_`) ingest keys | When they are revoked. They can only send events or logs; analytics keys are public in your pages |
+| Attack mode bypass tokens (`tst_`) | When they are revoked. They skip the challenge page and grant no API access |
+| Worker node credentials | When the node is removed. The token that enrolls a node expires |
+| Browser sessions | By the session lifetime, not these limits |
 
 ---
 
@@ -264,7 +303,7 @@ Deployed applications do not need an API key. Temps injects two environment vari
 | `TEMPS_API_URL` | URL of the Temps API |
 | `TEMPS_API_TOKEN` | A deployment token for the application's project |
 
-Deployment tokens start with `dt_` and are bound to one project. The automatically generated token has full access to its project and does not expire. You can also create additional tokens with narrower permissions, and rotate or revoke tokens, under `/api/projects/{project_id}/deployment-tokens`.
+Deployment tokens start with `dt_` and are bound to one project. The automatically generated token has full access to its project and does not expire. You can also create additional tokens with narrower permissions, and rotate or revoke tokens, under `/api/projects/{project_id}/deployment-tokens`. Those can be [limited in how long they live](#key-limits).
 
 ---
 

@@ -1,6 +1,13 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import type { CredentialPolicy } from '@/api/client'
+import {
+  dayCount,
+  expiryRequired,
+  withinLifetime,
+} from '@/lib/credential-policy'
+
 export const DEPLOYMENT_TOKEN_PERMISSIONS = [
   {
     value: '*',
@@ -69,13 +76,19 @@ export const DEPLOYMENT_TOKEN_PERMISSIONS = [
 export function validateDeploymentTokenInput(
   name: string,
   expiresAt: string,
-  permissions: string[]
+  permissions: string[],
+  policy?: CredentialPolicy
 ) {
   if (!name.trim()) return 'Name is required.'
+  if (!expiresAt && expiryRequired(policy)) return 'Expiration is required.'
   if (expiresAt) {
     const expirationTime = new Date(expiresAt).getTime()
     if (!Number.isFinite(expirationTime) || expirationTime <= Date.now()) {
       return 'Expiration must be in the future.'
+    }
+    const days = (expirationTime - Date.now()) / (24 * 60 * 60 * 1000)
+    if (policy?.max_lifetime_days != null && !withinLifetime(policy, days)) {
+      return `Expiration must be within ${dayCount(policy.max_lifetime_days)}.`
     }
   }
   if (permissions.length === 0) return 'Select at least one permission.'

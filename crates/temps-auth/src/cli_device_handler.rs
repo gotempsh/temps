@@ -548,7 +548,17 @@ pub async fn cli_device_approve(
         device_label,
         now.timestamp()
     );
-    let expires_at = Some(now + Duration::days(CLI_KEY_TTL_DAYS));
+    // Temps picks this lifetime, not the person signing in, so a lower
+    // server-wide maximum shortens it instead of refusing the sign-in.
+    let policy = state
+        .api_key_service
+        .credential_policy()
+        .await
+        .map_err(|e| CliDeviceFlowError::ApiKeyMintFailed {
+            user_id: user.id,
+            reason: e.to_string(),
+        })?;
+    let expires_at = Some(policy.clamp(now, now + Duration::days(CLI_KEY_TTL_DAYS)));
 
     let created = state
         .api_key_service

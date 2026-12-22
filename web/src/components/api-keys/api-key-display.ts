@@ -3,6 +3,7 @@
 
 import type { ApiKeyResponse } from '@/api/client'
 import type { StatusTone } from '@temps-sdk/ds'
+import { dayCount } from '@/lib/credential-policy'
 
 /**
  * The badge for a key's status. The server computes `status` with the rule
@@ -102,4 +103,23 @@ export function apiKeyCanDeactivate(
 
 export function permissionCountLabel(count: number): string {
   return `${count} ${count === 1 ? 'permission' : 'permissions'}`
+}
+
+/** What the server's credential policy points out about a working key. */
+export function apiKeyNotes(
+  key: Pick<ApiKeyResponse, 'outside_policy' | 'unused' | 'expires_at'>,
+  unusedWarningDays?: number | null
+): string[] {
+  const notes: string[] = []
+  if (key.outside_policy)
+    notes.push(
+      key.expires_at ? 'Lives longer than allowed now' : 'Never expires'
+    )
+  if (key.unused)
+    notes.push(
+      unusedWarningDays
+        ? `Not used for ${dayCount(unusedWarningDays)}`
+        : 'Not used for a long time'
+    )
+  return notes
 }

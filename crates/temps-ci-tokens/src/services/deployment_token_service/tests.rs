@@ -2363,3 +2363,137 @@ async fn names_with_control_characters_are_refused_but_an_old_one_still_saves() 
         .expect("an old name can be renamed to a clean one");
     assert_eq!(renamed.name, "ci");
 }
+
+// ---- credential policy ------------------------------------------------------
+
+fn token_request(name: &str, expires_at: Option<UtcDateTime>) -> CreateDeploymentTokenRequest {
+    CreateDeploymentTokenRequest {
+        name: name.to_string(),
+        environment_id: None,
+        deployment_id: None,
+        permissions: Some(vec!["analytics:read".to_string()]),
+        expires_at,
+    }
+}
+
+async fn limit_lifetime(db: &TestDatabase, days: u32) {
+    CredentialPolicy {
+        max_lifetime_days: Some(days),
+        ..CredentialPolicy::default()
+    }
+    .store(db.db.as_ref())
+    .await
+    .unwrap();
+}
+
+async fn a_user(db: &TestDatabase) -> i32 {
+    users::Entity::find()
+        .one(db.db.as_ref())
+        .await
+        .unwrap()
+        .expect("the fixture made a user")
+        .id
+}
+
+#[tokio::test]
+async fn a_token_made_by_hand_meets_the_server_s_limit() {
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let user = Some(a_user(&db).await);
+    // Before there is a limit, a token may live for ever.
+    let old = service
+        .create_token(project.id, user, token_request("old", None))
+        .await
+        .unwrap();
+    limit_lifetime(&db, 30).await;
+
+    let error = service
+        .create_token(project.id, user, token_request("for ever", None))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, DeploymentTokenServiceError::ExpiryRequired { name, .. } if name == "for ever"),
+        "{error}"
+    );
+    let too_long = Some(Utc::now() + Duration::days(31));
+    let error = service
+        .create_token(project.id, user, token_request("long", too_long))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            DeploymentTokenServiceError::LifetimeTooLong { max_days: 30, .. }
+        ),
+        "{error}"
+    );
+    let token = service
+        .create_token(
+            project.id,
+            user,
+            token_request("short", Some(Utc::now() + Duration::days(10))),
+        )
+        .await
+        .unwrap();
+
+    // Neither removing the expiry nor extending it gets around the limit.
+    for expires_at in [None, too_long] {
+        let error = service
+            .update_token(
+                project.id,
+                token.id,
+                UpdateDeploymentTokenRequest {
+                    expires_at: Some(expires_at),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DeploymentTokenServiceError::ExpiryRequired { .. }
+                    | DeploymentTokenServiceError::LifetimeTooLong { .. }
+            ),
+            "{error}"
+        );
+    }
+
+    // The one made before keeps working, and its next secret gets an end.
+    assert!(service.validate_token(&old.token).await.is_ok());
+    let rotated = service.rotate_token(project.id, old.id).await.unwrap();
+    assert!(rotated.expires_at.unwrap() <= Utc::now() + Duration::days(30));
+}
+
+/// An app's own token is not made by anyone and has nobody to renew it: a
+/// limit must neither refuse a deployment its token nor end a running app's.
+#[tokio::test]
+async fn the_limit_leaves_the_tokens_temps_gives_an_app_alone() {
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    limit_lifetime(&db, 1).await;
+    let secret = service
+        .get_or_create_deployment_token(project.id, None, None)
+        .await
+        .unwrap();
+    assert!(service.validate_token(&secret).await.is_ok());
+    let row = DeploymentTokenEntity::find()
+        .one(db.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((row.created_by, row.expires_at), (None, None));
+    let rotated = service.rotate_token(project.id, row.id).await.unwrap();
+    assert_eq!(rotated.expires_at, None);
+    // Nor does it cut a run's own token short, which ends with the run.
+    service
+        .create_token(
+            project.id,
+            None,
+            token_request("run", Some(Utc::now() + Duration::days(2))),
+        )
+        .await
+        .unwrap();
+}

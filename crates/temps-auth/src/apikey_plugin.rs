@@ -114,6 +114,7 @@ impl TempsPlugin for ApiKeyPlugin {
                 "/api-keys/ai-harness/status",
                 get(apikey_handler::get_ai_harness_status),
             )
+            .merge(crate::apikey_policy_handler::configure_credential_policy_routes())
             .with_state(apikey_state);
 
         Some(PluginRoutes::new(temps_authz::never_for_plugins(
@@ -123,7 +124,11 @@ impl TempsPlugin for ApiKeyPlugin {
     }
 
     fn openapi_schema(&self) -> Option<OpenApi> {
-        Some(<ApiKeyApiDoc as OpenApiTrait>::openapi())
+        let mut doc = <ApiKeyApiDoc as OpenApiTrait>::openapi();
+        doc.merge(
+            <crate::apikey_policy_handler::CredentialPolicyApiDoc as OpenApiTrait>::openapi(),
+        );
+        Some(doc)
     }
 }
 
