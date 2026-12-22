@@ -5880,7 +5880,7 @@ export const listRepositoriesByConnection = <ThrowOnError extends boolean = fals
  * Create an empty repository through a git connection
  *
  * Uses a connection you connected, or one shared with the team, and needs
- * `git_repositories:write`. The repository is created with exactly the access
+ * both `git_repositories:create` and `git_repositories:write`. The repository is created with exactly the access
  * that connection's credential has. Someone else's personal connection
  * answers 403 with `code: connection_not_shared`. Pushing code into the new
  * repository is a separate step.

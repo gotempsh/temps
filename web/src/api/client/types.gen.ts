@@ -73956,7 +73956,7 @@ export type CreateRepositoryData = {
 
 export type CreateRepositoryErrors = {
     /**
-     * Invalid name, owner or description, or the connection is inactive
+     * Invalid name, owner or description, or the connection is expired or its provider inactive
      */
     400: unknown;
     /**
@@ -73972,7 +73972,7 @@ export type CreateRepositoryErrors = {
      */
     404: unknown;
     /**
-     * A repository with that name already exists
+     * A repository with that name already exists, or the connection is deactivated
      */
     409: unknown;
     /**
@@ -74012,7 +74012,7 @@ export type CommitRepositoryFilesData = {
 
 export type CommitRepositoryFilesErrors = {
     /**
-     * Invalid path (including one through a symlink tracked in the repository), branch, message or file content, or the connection is inactive
+     * Invalid path (including one through a symlink tracked in the repository), branch, message or file content, or the connection is expired or its provider inactive
      */
     400: unknown;
     /**
@@ -74028,7 +74028,7 @@ export type CommitRepositoryFilesErrors = {
      */
     404: unknown;
     /**
-     * Nothing to commit (the files already match the branch), or the remote rejected the push (protected branch, hook, non-fast-forward)
+     * Nothing to commit (the files already match the branch), or the remote rejected the push (protected branch, hook, non-fast-forward), or the connection is deactivated
      */
     409: unknown;
     /**
@@ -74072,7 +74072,7 @@ export type OpenRepositoryPullRequestData = {
 
 export type OpenRepositoryPullRequestErrors = {
     /**
-     * Invalid title, branch or body, or the connection is inactive
+     * Invalid title, branch or body, or the connection is expired or its provider inactive
      */
     400: unknown;
     /**
@@ -74087,6 +74087,10 @@ export type OpenRepositoryPullRequestErrors = {
      * Connection not found
      */
     404: unknown;
+    /**
+     * The connection is deactivated
+     */
+    409: unknown;
     /**
      * The git provider rejected or failed the request
      */

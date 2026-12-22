@@ -145601,7 +145601,7 @@
         ]
       },
       "post": {
-        "description": "Uses a connection you connected, or one shared with the team, and needs\n`git_repositories:write`. The repository is created with exactly the access\nthat connection's credential has. Someone else's personal connection\nanswers 403 with `code: connection_not_shared`. Pushing code into the new\nrepository is a separate step.",
+        "description": "Uses a connection you connected, or one shared with the team, and needs\nboth `git_repositories:create` and `git_repositories:write`. The repository is created with exactly the access\nthat connection's credential has. Someone else's personal connection\nanswers 403 with `code: connection_not_shared`. Pushing code into the new\nrepository is a separate step.",
         "operationId": "create_repository",
         "parameters": [
           {
@@ -145637,7 +145637,7 @@
             "description": "Repository created"
           },
           "400": {
-            "description": "Invalid name, owner or description, or the connection is inactive"
+            "description": "Invalid name, owner or description, or the connection is expired or its provider inactive"
           },
           "401": {
             "description": "Unauthorized"
@@ -145649,7 +145649,7 @@
             "description": "Connection not found"
           },
           "409": {
-            "description": "A repository with that name already exists"
+            "description": "A repository with that name already exists, or the connection is deactivated"
           },
           "502": {
             "description": "The git provider rejected or failed the request"
@@ -145722,7 +145722,7 @@
             "description": "Files committed"
           },
           "400": {
-            "description": "Invalid path (including one through a symlink tracked in the repository), branch, message or file content, or the connection is inactive"
+            "description": "Invalid path (including one through a symlink tracked in the repository), branch, message or file content, or the connection is expired or its provider inactive"
           },
           "401": {
             "description": "Unauthorized"
@@ -145734,7 +145734,7 @@
             "description": "Connection not found"
           },
           "409": {
-            "description": "Nothing to commit (the files already match the branch), or the remote rejected the push (protected branch, hook, non-fast-forward)"
+            "description": "Nothing to commit (the files already match the branch), or the remote rejected the push (protected branch, hook, non-fast-forward), or the connection is deactivated"
           },
           "502": {
             "description": "The git provider failed the request"
@@ -145810,7 +145810,7 @@
             "description": "Pull request opened"
           },
           "400": {
-            "description": "Invalid title, branch or body, or the connection is inactive"
+            "description": "Invalid title, branch or body, or the connection is expired or its provider inactive"
           },
           "401": {
             "description": "Unauthorized"
@@ -145820,6 +145820,9 @@
           },
           "404": {
             "description": "Connection not found"
+          },
+          "409": {
+            "description": "The connection is deactivated"
           },
           "502": {
             "description": "The git provider rejected or failed the request"
