@@ -205,14 +205,19 @@ impl Installation {
         .id
     }
 
-    /// Save a check of the monitor's current target, as the scheduler does; its id.
-    pub(super) async fn check(&self, status: &str, message: Option<&str>, minutes_ago: i64) -> i32 {
+    /// Save a check of the monitor's current target, as the scheduler does.
+    pub(super) async fn check(
+        &self,
+        status: &str,
+        message: Option<&str>,
+        minutes_ago: i64,
+    ) -> SavedStatusCheck {
         let monitor = status_monitors::Entity::find_by_id(self.monitor_id)
             .one(self.db.as_ref())
             .await
             .unwrap()
             .unwrap();
-        status_checks::ActiveModel {
+        let saved = status_checks::ActiveModel {
             checked_subject: Set(Some(monitor.checked_subject())),
             monitor_id: Set(self.monitor_id),
             status: Set(status.into()),
@@ -222,8 +227,11 @@ impl Installation {
         }
         .insert(self.db.as_ref())
         .await
-        .unwrap()
-        .id
+        .unwrap();
+        SavedStatusCheck {
+            id: saved.id,
+            checked_at: saved.checked_at,
+        }
     }
 
     /// A check as the scheduler reports it, through the event loop.
@@ -242,7 +250,7 @@ impl Installation {
             monitor_id: self.monitor_id,
             status: status.into(),
             error_message: message.map(str::to_string),
-            check_id: None,
+            check: None,
         });
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(2),

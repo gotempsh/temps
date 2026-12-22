@@ -20,7 +20,9 @@ use temps_core::uptime_monitor_ip_access::{
     local_probe_destination, monitor_source_address, UptimeMonitorIpAccess,
     UptimeMonitorIpAccessSlot,
 };
-use temps_core::{Job, JobQueue, JobReceiver, QueueError, StatusCheckCompletedJob};
+use temps_core::{
+    Job, JobQueue, JobReceiver, QueueError, SavedStatusCheck, StatusCheckCompletedJob,
+};
 use temps_entities::{
     cloudflare_access_providers, deployment_containers, deployments, environment_domains,
     environments, project_custom_domains, projects, status_checks, status_monitors,
@@ -1357,7 +1359,7 @@ impl HealthCheckService {
             );
             return Ok(());
         }
-        let check_id = check.insert(&txn).await?.id;
+        let saved = check.insert(&txn).await?;
         if let Some(locations) = locations {
             let json = serde_json::to_value(&locations).map_err(|error| {
                 StatusPageError::InvalidRequest(format!(
@@ -1384,7 +1386,10 @@ impl HealthCheckService {
             monitor_id: monitor.id,
             status,
             error_message: outcome.message,
-            check_id: Some(check_id),
+            check: Some(SavedStatusCheck {
+                id: saved.id,
+                checked_at: saved.checked_at,
+            }),
         });
         if let Err(e) = job_queue.send(job).await {
             error!(
@@ -1582,7 +1587,7 @@ impl HealthCheckService {
                     monitor_id: monitor.id,
                     status: "not_applicable".into(),
                     error_message: None,
-                    check_id: None,
+                    check: None,
                 }))
                 .await
                 .map_err(|error| {
@@ -2231,7 +2236,7 @@ impl HealthCheckService {
                     );
                     return Ok(());
                 }
-                Ok(Some(check_id)) => {
+                Ok(Some(saved)) => {
                     if attempt > 0 {
                         debug!("Database insert succeeded after {} attempts", attempt + 1);
                     }
@@ -2247,7 +2252,7 @@ impl HealthCheckService {
                         monitor_id: probe.monitor_id,
                         status: status.clone(),
                         error_message: error_message.clone(),
-                        check_id: Some(check_id),
+                        check: Some(saved),
                     });
 
                     if let Err(e) = job_queue.send(job).await {
@@ -2304,14 +2309,14 @@ impl HealthCheckService {
     /// environment's current, unpaused deployment. The environment row lock
     /// gives deployment promotion and this insert one database ordering, and
     /// the monitor lock serializes concurrent probes for the same endpoint.
-    /// The id of the saved check, or `None` when nothing was saved.
+    /// Returns the saved check, or `None` when nothing was saved.
     async fn persist_check_if_current(
         db: &Arc<DatabaseConnection>,
         monitor_id: i32,
         deployment_id: i32,
         expected_monitor_updated_at: temps_core::UtcDateTime,
         check: status_checks::ActiveModel,
-    ) -> Result<Option<i32>, sea_orm::DbErr> {
+    ) -> Result<Option<SavedStatusCheck>, sea_orm::DbErr> {
         let monitor_snapshot = status_monitors::Entity::find_by_id(monitor_id)
             .one(db.as_ref())
             .await?;
@@ -2355,9 +2360,12 @@ impl HealthCheckService {
             return Ok(None);
         }
 
-        let check_id = check.insert(&transaction).await?.id;
+        let saved = check.insert(&transaction).await?;
         transaction.commit().await?;
-        Ok(Some(check_id))
+        Ok(Some(SavedStatusCheck {
+            id: saved.id,
+            checked_at: saved.checked_at,
+        }))
     }
 
     /// Initialize monitors for all existing environments
@@ -5647,6 +5655,43 @@ mod tests {
         assert!(
             checks.is_empty(),
             "a result from a monitor path changed mid-probe must be discarded"
+        );
+
+        // A result that is saved is reported with its place in the history,
+        // so outage detection finds it without searching every partition.
+        let monitor = status_monitors::Entity::find_by_id(monitor.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        let captured = Arc::new(CaptureCheck::default());
+        let job_queue: Arc<dyn temps_core::JobQueue> = captured.clone();
+        HealthCheckService::record_check(
+            &db,
+            MonitorProbeSnapshot {
+                monitor_id: monitor.id,
+                deployment_id: current_deployment.id,
+                monitor_updated_at: monitor.updated_at,
+                checked_subject: monitor.checked_subject(),
+            },
+            CheckOutcome::new("major_outage", Some(5000), Some("refused".to_string())),
+            &job_queue,
+        )
+        .await
+        .unwrap();
+        let saved = status_checks::Entity::find()
+            .filter(status_checks::Column::MonitorId.eq(monitor.id))
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .expect("the current result is saved");
+        let reported = captured.0.lock().unwrap().take().expect("a completion");
+        assert_eq!(
+            reported.check,
+            Some(SavedStatusCheck {
+                id: saved.id,
+                checked_at: saved.checked_at,
+            })
         );
     }
 

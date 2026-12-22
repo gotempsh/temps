@@ -341,17 +341,29 @@ pub struct VulnerabilityScanCompletedJob {
     pub status: String,
 }
 
+/// A saved `status_checks` row: its place in the monitor's history.
+///
+/// It carries the time as well as the id because `status_checks` is
+/// partitioned by `checked_at`: a read by id alone searches every partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedStatusCheck {
+    pub id: i32,
+    /// `status_checks.checked_at` as stored.
+    pub checked_at: UtcDateTime,
+}
+
 /// Job for when a status check is completed (for outage detection)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusCheckCompletedJob {
     pub monitor_id: i32,
     pub status: String,
     pub error_message: Option<String>,
-    /// The saved `status_checks` row this completion reports, so outage
-    /// detection reads the monitor's history up to that check and not past
-    /// it. `None` when no check row was saved for it (a retired monitor).
+    /// The saved check this completion reports, so outage detection reads
+    /// the monitor's history up to that check and not past it. `None` when
+    /// no check row was saved for it (a retired monitor), and for a job
+    /// queued by a version without the field.
     #[serde(default)]
-    pub check_id: Option<i32>,
+    pub check: Option<SavedStatusCheck>,
 }
 
 /// Job for when an alarm is fired (container restart, outage, high resource usage, etc.)
@@ -814,7 +826,39 @@ pub trait JobReceiver: Send {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeployImageRequestedJob, GitPushEventJob};
+    use super::{
+        DeployImageRequestedJob, GitPushEventJob, SavedStatusCheck, StatusCheckCompletedJob,
+    };
+
+    #[test]
+    fn a_status_check_job_queued_without_its_saved_check_is_still_read() {
+        let job: StatusCheckCompletedJob = serde_json::from_value(serde_json::json!({
+            "monitor_id": 7,
+            "status": "down",
+            "error_message": "refused"
+        }))
+        .expect("a job queued before the field existed");
+        assert_eq!(job.check, None);
+    }
+
+    #[test]
+    fn a_status_check_job_keeps_the_exact_time_of_its_saved_check() {
+        let check = SavedStatusCheck {
+            id: 3,
+            checked_at: chrono::DateTime::from_timestamp_micros(1_760_000_000_123_457)
+                .expect("a valid time"),
+        };
+        let job = StatusCheckCompletedJob {
+            monitor_id: 7,
+            status: "down".into(),
+            error_message: None,
+            check: Some(check),
+        };
+        let queued = serde_json::to_string(&job).expect("job serializes");
+        let read: StatusCheckCompletedJob =
+            serde_json::from_str(&queued).expect("job deserializes");
+        assert_eq!(read.check, Some(check));
+    }
 
     #[test]
     fn test_git_push_event_job_missing_recovery_source_defaults_to_none() {

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use temps_core::notifications::{
     NotificationData, NotificationPriority, NotificationService, NotificationType,
 };
-use temps_core::{AutopilotTriggerJob, Job, JobQueue, JobReceiver};
+use temps_core::{AutopilotTriggerJob, Job, JobQueue, JobReceiver, SavedStatusCheck};
 use temps_entities::{
     deployments, environments, projects, status_checks, status_incidents, status_monitors,
 };
@@ -129,6 +129,21 @@ impl MonitorState {
         consecutive_failures: 0,
         unresolved_alarm: None,
     };
+}
+
+/// The failures in a row some of a monitor's saved checks show.
+struct StoredRun {
+    failed: u32,
+    /// Whether earlier checks cannot change the count: it reached the limit,
+    /// or a check that ends the run was found.
+    decided: bool,
+}
+
+/// How far back a monitor's last `checks` checks normally reach: twice their
+/// intervals, so late ones fit too, and at least a day.
+fn recent_history(monitor: &status_monitors::Model, checks: u32) -> Duration {
+    let intervals = i64::from(monitor.check_interval_seconds.max(0)) * i64::from(checks) * 2;
+    Duration::seconds(intervals).max(Duration::days(1))
 }
 
 /// The state a check leaves, and the status it moved from when the change is one to report.
@@ -378,8 +393,8 @@ impl OutageDetectionService {
     }
 
     /// How many of a monitor's saved checks failed in a row, up to and
-    /// including the check being judged (`up_to_check`, else the latest
-    /// saved), counting at most `limit`. This is the authoritative count: it
+    /// including the check being judged (`up_to`, else the latest saved),
+    /// counting at most `limit`. This is the authoritative count: it
     /// confirms an outage as well as cancelling one, so a completion that
     /// never reached this process (a failed send, a lagging or restarted
     /// listener) loses no failure and hides no success.
@@ -394,30 +409,67 @@ impl OutageDetectionService {
     /// - Checks that say nothing about the application, and checks saved
     ///   while a maintenance window covered the monitor (which the detector
     ///   ignored), are skipped: they neither count nor break the run.
+    ///
+    /// `status_checks` keeps 90 days in daily partitions, the older ones
+    /// compressed, so the recent ones are read first. They decide the count
+    /// unless they hold only a run shorter than `limit`: it may then have
+    /// begun before them (a monitor that was paused, or checked for the
+    /// first time), and the whole history is read.
     async fn stored_failures_in_a_row(
         &self,
         monitor: &status_monitors::Model,
-        up_to_check: Option<i32>,
+        up_to: Option<SavedStatusCheck>,
         limit: u32,
     ) -> Result<u32, OutageError> {
+        let judged_at = up_to.map_or_else(Utc::now, |check| check.checked_at);
+        let recent = judged_at.checked_sub_signed(recent_history(monitor, limit));
+        if let Some(recent) = recent {
+            let run = self.stored_run(monitor, up_to, Some(recent), limit).await?;
+            if run.decided {
+                return Ok(run.failed);
+            }
+        }
+        Ok(self.stored_run(monitor, up_to, None, limit).await?.failed)
+    }
+
+    /// The failures in a row that end at `up_to` (else at the latest saved
+    /// check), among the checks saved at or after `since`.
+    async fn stored_run(
+        &self,
+        monitor: &status_monitors::Model,
+        up_to: Option<SavedStatusCheck>,
+        since: Option<DateTime<Utc>>,
+        limit: u32,
+    ) -> Result<StoredRun, OutageError> {
         use temps_core::environment_address::{NO_ADDRESS_CHECK_STATUS, UNVERIFIED_CHECK_STATUS};
-        // A judged check that is gone (retention) bounds nothing: the
-        // latest saved checks are read, as without one.
+        let mut values: Vec<sea_orm::Value> = vec![
+            monitor.id.into(),
+            NO_ADDRESS_CHECK_STATUS.into(),
+            UNVERIFIED_CHECK_STATUS.into(),
+            i64::from(limit).into(),
+        ];
+        // Plain comparisons of `checked_at` with a value: only those let the
+        // planner leave partitions out.
+        let mut bounds = String::new();
+        if let Some(check) = up_to {
+            bounds.push_str("AND c.checked_at <= $5 AND (c.checked_at < $5 OR c.id <= $6) ");
+            values.extend([check.checked_at.into(), check.id.into()]);
+        }
+        if let Some(since) = since {
+            values.push(since.into());
+            bounds.push_str(&format!("AND c.checked_at >= ${}", values.len()));
+        }
         let rows = self
             .db
             .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                r#"
+                format!(
+                    r#"
                 SELECT c.status, c.checked_subject
                 FROM status_checks c
                 WHERE c.monitor_id = $1
                   AND c.status NOT IN ($2, $3, 'not_applicable')
-                  AND NOT EXISTS (
-                      SELECT 1 FROM status_checks judged
-                      WHERE judged.id = $4
-                        AND judged.monitor_id = $1
-                        AND (c.checked_at, c.id) > (judged.checked_at, judged.id)
-                  )
+                  {bounds}
                   AND NOT EXISTS (
                       SELECT 1
                       FROM status_page_maintenance_monitors mm
@@ -431,15 +483,10 @@ impl OutageDetectionService {
                         AND m.ends_at > c.checked_at
                   )
                 ORDER BY c.checked_at DESC, c.id DESC
-                LIMIT $5
-                "#,
-                [
-                    monitor.id.into(),
-                    NO_ADDRESS_CHECK_STATUS.into(),
-                    UNVERIFIED_CHECK_STATUS.into(),
-                    up_to_check.into(),
-                    i64::from(limit).into(),
-                ],
+                LIMIT $4
+                "#
+                ),
+                values,
             ))
             .await?;
         let subject = monitor.checked_subject();
@@ -450,11 +497,17 @@ impl OutageDetectionService {
             if checked.is_some_and(|checked| checked != subject)
                 || !MonitorStatus::from_str(&status).is_outage()
             {
-                break;
+                return Ok(StoredRun {
+                    failed,
+                    decided: true,
+                });
             }
             failed = failed.saturating_add(1);
         }
-        Ok(failed)
+        Ok(StoredRun {
+            failed,
+            decided: failed >= limit,
+        })
     }
 
     /// Resolve a project's slug for display in human-facing notifications.
@@ -478,13 +531,13 @@ impl OutageDetectionService {
         }
     }
 
-    /// Process a new status check and detect state transitions. `check_id`
+    /// Process a new status check and detect state transitions. `check`
     /// is the saved check being judged, when there is one: the saved history
     /// is read up to it.
     pub async fn process_check(
         &self,
         monitor_id: i32,
-        check_id: Option<i32>,
+        check: Option<SavedStatusCheck>,
         status: MonitorStatus,
         error_message: Option<String>,
     ) -> Result<Option<OutageEvent>, OutageError> {
@@ -531,24 +584,33 @@ impl OutageDetectionService {
         // is judged against what an earlier one left open. A failed read
         // stores no state, so the next check tries again.
         let threshold = self.failure_threshold_of(&monitor);
+        let known = self
+            .monitor_states
+            .read()
+            .await
+            .get(&monitor_id)
+            .map(|state| state.status);
+        let restored = if known.is_some() {
+            None
+        } else {
+            self.restore_state(&monitor, status).await?
+        };
+        let outage_open = known
+            .or(restored.as_ref().map(|state| state.status))
+            .is_some_and(|status| status.is_outage());
         // Completions can go missing (a send that failed after the check was
         // saved, a lagging or restarted listener), and a missed one may have
         // been a failure or a success. The saved history is what proves the
         // failures came in a row, so a failed check of a monitor that waits
-        // for several is judged on it.
-        let stored_failures = if status.is_outage() && threshold > 1 {
+        // for several is judged on it. While an outage is open there is
+        // nothing to confirm: the next success ends it, whatever the count.
+        let stored_failures = if status.is_outage() && threshold > 1 && !outage_open {
             Some(
-                self.stored_failures_in_a_row(&monitor, check_id, threshold)
+                self.stored_failures_in_a_row(&monitor, check, threshold)
                     .await?,
             )
         } else {
             None
-        };
-        let seen = self.monitor_states.read().await.contains_key(&monitor_id);
-        let restored = if seen {
-            None
-        } else {
-            self.restore_state(&monitor, status).await?
         };
 
         let mut states = self.monitor_states.write().await;
@@ -1107,7 +1169,15 @@ impl OutageDetectionService {
                 }
                 let status = MonitorStatus::from_str(&check.status);
                 let event = self
-                    .process_check(monitor.id, Some(check.id), status, check.error_message)
+                    .process_check(
+                        monitor.id,
+                        Some(SavedStatusCheck {
+                            id: check.id,
+                            checked_at: check.checked_at,
+                        }),
+                        status,
+                        check.error_message,
+                    )
                     .await?;
                 self.scanned_checks
                     .write()
@@ -1278,7 +1348,7 @@ WHERE NOT EXISTS (
                     }
                     let status = MonitorStatus::from_str(&job.status);
                     match self
-                        .process_check(job.monitor_id, job.check_id, status, job.error_message)
+                        .process_check(job.monitor_id, job.check, status, job.error_message)
                         .await
                     {
                         Ok(Some(event)) => {
@@ -2058,7 +2128,10 @@ pub(crate) mod tests {
         }
     }
 
-    fn make_status_monitor_model(id: i32, environment_id: Option<i32>) -> status_monitors::Model {
+    pub(super) fn make_status_monitor_model(
+        id: i32,
+        environment_id: Option<i32>,
+    ) -> status_monitors::Model {
         status_monitors::Model {
             id,
             project_id: 1,
@@ -2218,7 +2291,7 @@ pub(crate) mod tests {
                 monitor_id: 3,
                 status: recorded.to_string(),
                 error_message: Some("Temps answered".to_string()),
-                check_id: None,
+                check: None,
             });
             let _ = tokio::time::timeout(
                 std::time::Duration::from_millis(100),

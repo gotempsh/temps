@@ -39,9 +39,9 @@ impl Installation {
     /// A check as the scheduler runs it: saved first, then judged.
     async fn checked(&self, status: MonitorStatus) -> Option<OutageEvent> {
         let message = status.is_outage().then(|| REFUSED.to_string());
-        let check_id = self.check(status.as_str(), message.as_deref(), 0).await;
+        let check = self.check(status.as_str(), message.as_deref(), 0).await;
         self.service
-            .process_check(self.monitor_id, Some(check_id), status, message)
+            .process_check(self.monitor_id, Some(check), status, message)
             .await
             .unwrap()
     }
@@ -220,13 +220,13 @@ async fn a_failed_receive_loses_no_failure() {
     i.set_failure_threshold(Some(2)).await;
     i.check("down", Some(REFUSED), 2).await;
     let second = i.check("down", Some(REFUSED), 1).await;
-    let down = |check_id: i32| {
+    let down = |check: SavedStatusCheck| {
         Ok(Job::StatusCheckCompleted(
             temps_core::StatusCheckCompletedJob {
                 monitor_id: i.monitor_id,
                 status: "down".into(),
                 error_message: Some(REFUSED.into()),
-                check_id: Some(check_id),
+                check: Some(check),
             },
         ))
     };
@@ -357,13 +357,13 @@ async fn a_lagging_detector_judges_each_check_on_the_history_up_to_it() {
     let jobs = Jobs(
         saved
             .iter()
-            .map(|(status, message, check_id)| {
+            .map(|(status, message, check)| {
                 Ok(Job::StatusCheckCompleted(
                     temps_core::StatusCheckCompletedJob {
                         monitor_id: i.monitor_id,
                         status: (*status).into(),
                         error_message: message.map(str::to_string),
-                        check_id: Some(*check_id),
+                        check: Some(*check),
                     },
                 ))
             })
@@ -560,4 +560,163 @@ async fn a_check_saved_during_maintenance_does_not_break_the_run() {
         "the second failure in a row outside the window"
     );
     assert_eq!(i.open_incidents().await, 1);
+}
+
+/// Judging a failed check reads none of the monitor's old partitions: they
+/// stay locked here, and a query that so much as plans over one waits for it.
+#[tokio::test]
+async fn a_failed_check_leaves_the_old_partitions_alone() {
+    let Some(i) = installation().await else {
+        return;
+    };
+    i.set_failure_threshold(Some(2)).await;
+    for days in [40, 20] {
+        i.check("operational", None, days * 24 * 60).await;
+    }
+    let old =
+        i.db.query_all(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT chunk::text AS name \
+             FROM show_chunks('status_checks', older_than => INTERVAL '10 days') AS chunk \
+             ORDER BY chunk::text",
+        ))
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.try_get::<String>("", "name").unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(old.len(), 2, "one daily partition per old check: {old:?}");
+    i.db.execute_unprepared(&format!("SELECT compress_chunk('{}')", old[0]))
+        .await
+        .unwrap();
+    i.check("down", Some(REFUSED), 1).await;
+    let second = i.check("down", Some(REFUSED), 0).await;
+
+    let locked = i.db.begin().await.unwrap();
+    for chunk in &old {
+        locked
+            .execute_unprepared(&format!("LOCK TABLE {chunk} IN ACCESS EXCLUSIVE MODE"))
+            .await
+            .unwrap();
+    }
+    let opened = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        i.service.process_check(
+            i.monitor_id,
+            Some(second),
+            MonitorStatus::Down,
+            Some(REFUSED.into()),
+        ),
+    )
+    .await
+    .expect("the check waited for an old partition")
+    .unwrap();
+    locked.rollback().await.unwrap();
+    assert!(opened.is_some(), "the second failure in a row");
+    assert_eq!(i.open_incidents().await, 1);
+}
+
+/// While an outage is open a failed check has nothing to confirm, so it does
+/// not read the saved checks at all; also right after a restart.
+#[tokio::test]
+async fn a_failed_check_during_an_outage_reads_no_history() {
+    let Some(i) = installation().await else {
+        return;
+    };
+    i.set_failure_threshold(Some(2)).await;
+    assert!(i.checked(MonitorStatus::Down).await.is_none());
+    assert!(i.checked(MonitorStatus::Down).await.is_some());
+    let third = i.check("down", Some(REFUSED), 0).await;
+
+    let locked = i.db.begin().await.unwrap();
+    locked
+        .execute_unprepared("LOCK TABLE status_checks IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    for service in [i.service.clone(), i.restarted()] {
+        let event = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            service.process_check(
+                i.monitor_id,
+                Some(third),
+                MonitorStatus::Down,
+                Some(REFUSED.into()),
+            ),
+        )
+        .await
+        .expect("the check read the saved history")
+        .unwrap();
+        assert!(event.is_none(), "{event:?}");
+    }
+    locked.rollback().await.unwrap();
+    assert_eq!(i.open_incidents().await, 1);
+}
+
+/// A run of failures counts however long ago it began: a paused monitor saves
+/// no checks, and its last failure is still the one before this one.
+#[tokio::test]
+async fn failures_on_both_sides_of_a_long_gap_are_in_a_row() {
+    let Some(i) = installation().await else {
+        return;
+    };
+    i.set_failure_threshold(Some(3)).await;
+    const DAY: i64 = 24 * 60;
+    i.check("operational", None, 42 * DAY).await;
+    i.check("down", Some(REFUSED), 41 * DAY).await;
+    assert!(
+        i.checked(MonitorStatus::Down).await.is_none(),
+        "the second failure since the success"
+    );
+    assert!(
+        i.checked(MonitorStatus::Down).await.is_some(),
+        "the third failure, the first of them before the gap"
+    );
+    assert_eq!(i.open_incidents().await, 1);
+}
+
+/// Two checks saved at the same instant are ordered by id, so the one judged
+/// first is not judged on the other.
+#[tokio::test]
+async fn a_check_of_the_same_instant_saved_after_the_judged_one_is_not_read() {
+    let Some(i) = installation().await else {
+        return;
+    };
+    i.set_failure_threshold(Some(2)).await;
+    i.check("down", Some(REFUSED), 1).await;
+    let judged = i.check("down", Some(REFUSED), 0).await;
+    let later = i.check("operational", None, 0).await;
+    assert!(later.id > judged.id);
+    status_checks::Entity::update_many()
+        .col_expr(
+            status_checks::Column::CheckedAt,
+            sea_orm::sea_query::Expr::value(judged.checked_at),
+        )
+        .filter(status_checks::Column::Id.eq(later.id))
+        .exec(i.db.as_ref())
+        .await
+        .unwrap();
+    assert!(i
+        .service
+        .process_check(
+            i.monitor_id,
+            Some(judged),
+            MonitorStatus::Down,
+            Some(REFUSED.into())
+        )
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn the_recent_history_covers_the_intervals_of_a_run_and_at_least_a_day() {
+    let every = |seconds: i32| status_monitors::Model {
+        check_interval_seconds: seconds,
+        ..super::tests::make_status_monitor_model(1, None)
+    };
+    assert_eq!(recent_history(&every(60), 10), Duration::days(1));
+    // A daily check with a threshold of ten: its run spans ten days.
+    assert_eq!(recent_history(&every(86_400), 10), Duration::days(20));
+    // The interval has no upper limit.
+    assert!(recent_history(&every(i32::MAX), 10) > Duration::days(365));
 }
