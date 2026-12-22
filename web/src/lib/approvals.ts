@@ -36,6 +36,9 @@ export const REFUSED_WHILE_ON = [
   'Services a plugin provisions as projects',
   'Uploading source files or an image tarball to a protected environment',
   'Uploading source files to a project that has no source yet',
+  'Creating a user with a password you chose',
+  'Changing the mail server that sends sign-in and reset mail',
+  'Changing the external URL',
 ] as const
 
 type ProblemLike = {
@@ -150,6 +153,17 @@ const ACTION_LABELS: Record<string, string> = {
   promote_to_protected_environment: 'Promote to a protected environment',
   rollback_protected_environment: 'Roll back a protected environment',
   unprotect_environment: 'Remove an environment’s protection',
+  create_user: 'Create a user',
+  restore_user: 'Restore a deleted user',
+  assign_role: 'Give a user a role',
+  change_user_email: 'Change a user’s email address',
+  reset_user_password: 'Reset a user’s password',
+  reset_user_mfa: 'Reset a user’s second factor',
+  create_oidc_provider: 'Add a single sign-on provider',
+  update_oidc_provider: 'Change a single sign-on provider',
+  create_oidc_role_mapping: 'Add a single sign-on role rule',
+  delete_oidc_role_mapping: 'Remove a single sign-on role rule',
+  enable_cloud_console_access: 'Let Temps Cloud open this console',
 }
 
 /** A readable name for an action id; an unknown id is shown as words. */
@@ -200,6 +214,7 @@ const STATUS: Record<string, { label: string; tone: ApprovalStatusTone }> = {
   executing: { label: 'Running', tone: 'warning-subtle' },
   executed: { label: 'Approved', tone: 'success-subtle' },
   failed: { label: 'Failed', tone: 'destructive-subtle' },
+  interrupted: { label: 'Outcome unknown', tone: 'warning-subtle' },
   rejected: { label: 'Rejected', tone: 'neutral-subtle' },
   cancelled: { label: 'Cancelled', tone: 'neutral-subtle' },
   expired: { label: 'Expired', tone: 'neutral-subtle' },

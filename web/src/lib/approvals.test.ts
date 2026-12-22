@@ -69,6 +69,17 @@ test('every gated action has a readable label, and an unknown one is worded', ()
     'promote_to_protected_environment',
     'rollback_protected_environment',
     'unprotect_environment',
+    'create_user',
+    'restore_user',
+    'assign_role',
+    'change_user_email',
+    'reset_user_password',
+    'reset_user_mfa',
+    'create_oidc_provider',
+    'update_oidc_provider',
+    'create_oidc_role_mapping',
+    'delete_oidc_role_mapping',
+    'enable_cloud_console_access',
   ]) {
     expect(approvalActionLabel(action)).not.toContain('_')
   }
@@ -81,6 +92,11 @@ test('requester kinds and statuses have labels, with a fallback', () => {
   expect(approvalRequesterKindLabel('new_kind')).toBe('new kind')
   expect(approvalStatusBadge('pending')).toEqual({
     label: 'Waiting',
+    tone: 'warning-subtle',
+  })
+  // It may have changed its target: never shown as failed.
+  expect(approvalStatusBadge('interrupted')).toEqual({
+    label: 'Outcome unknown',
     tone: 'warning-subtle',
   })
   expect(approvalStatusBadge('mystery').label).toBe('mystery')

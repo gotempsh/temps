@@ -8,7 +8,11 @@ import {
   listApprovalRequestsOptions,
   rejectApprovalRequestMutation,
 } from '@/api/client/@tanstack/react-query.gen'
-import type { ApprovalRequestResponse } from '@/api/client/types.gen'
+import type {
+  ApprovalRequestResponse,
+  IssuedCredentialResponse,
+} from '@/api/client/types.gen'
+import { ApprovalReviewDialog } from '@/components/approvals/ApprovalReviewDialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { EmptyState } from '@/components/ui/empty-state'
@@ -47,8 +51,8 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query'
-import { Check, UserCheck, X } from 'lucide-react'
-import { useEffect } from 'react'
+import { Eye, UserCheck, X } from 'lucide-react'
+import { useEffect, useState } from 'react'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
 
@@ -213,6 +217,10 @@ export function ApprovalRequestsPage() {
     if (pastEnd) url.patch({ page: totalPages === 1 ? undefined : totalPages })
   }, [pastEnd, totalPages, url])
 
+  const [reviewing, setReviewing] = useState<number | null>(null)
+  // Dropped from memory as soon as the dialog goes away.
+  const [issued, setIssued] = useState<IssuedCredentialResponse | null>(null)
+
   // An approved change has just run somewhere else in the console (a project
   // was created, a source changed), so everything shown may be stale.
   const refreshAll = () => queryClient.invalidateQueries()
@@ -221,8 +229,14 @@ export function ApprovalRequestsPage() {
     ...approveApprovalRequestMutation(),
     meta: { errorTitle: 'Failed to approve the request' },
     onSuccess: (saved) => {
+      setIssued(saved.issued_credential ?? null)
+      if (!saved.issued_credential) setReviewing(null)
       if (saved.status === 'failed') {
         toast.error('Approved, but the change failed', {
+          description: saved.error ?? undefined,
+        })
+      } else if (saved.status === 'interrupted') {
+        toast.warning('Approved, but the outcome is unknown', {
           description: saved.error ?? undefined,
         })
       } else {
@@ -247,6 +261,7 @@ export function ApprovalRequestsPage() {
     ...rejectApprovalRequestMutation(),
     meta: { errorTitle: 'Failed to reject the request' },
     onSuccess: (saved) => {
+      setReviewing(null)
       toast.success(`Rejected: ${saved.summary}`)
       void refreshAll()
     },
@@ -309,11 +324,11 @@ export function ApprovalRequestsPage() {
               type="button"
               size="sm"
               disabled={busy(request)}
-              aria-label={`Approve request ${request.id}`}
-              onClick={() => approve.mutate({ path: { id: request.id } })}
+              aria-label={`Review request ${request.id}`}
+              onClick={() => setReviewing(request.id)}
             >
-              <Check className="h-4 w-4" />
-              <span className="ml-1 max-sm:sr-only">Approve</span>
+              <Eye className="h-4 w-4" />
+              <span className="ml-1 max-sm:sr-only">Review</span>
             </Button>
           )}
           {approvalDecisions(request).reject && (
@@ -419,7 +434,7 @@ export function ApprovalRequestsPage() {
             size="compact"
             icon={UserCheck}
             title="Approvals are off"
-            description="Turned on, creating a project, changing a project’s repository or branch, letting a project skip Compose security checks, and deploying to, promoting into or rolling back a protected environment wait here until a second administrator approves them. For example, a deploy to production from a CI key does not start until someone signed in with a second factor approves it."
+            description="Turned on, creating a project, changing a project’s repository or branch, letting a project skip Compose security checks, deploying to, promoting into or rolling back a protected environment, and creating or taking over an account wait here until a second administrator approves them. For example, a deploy to production from a CI key does not start until someone signed in with a second factor approves it."
             action={
               <Button asChild>
                 <Link to={settingsLink}>Approval settings</Link>
@@ -462,6 +477,22 @@ export function ApprovalRequestsPage() {
           }
         />
       )}
+      <ApprovalReviewDialog
+        requestId={reviewing}
+        deciding={
+          (approve.isPending && approve.variables?.path.id === reviewing) ||
+          (reject.isPending && reject.variables?.path.id === reviewing)
+        }
+        issued={issued}
+        onApprove={(id) => approve.mutate({ path: { id } })}
+        onReject={(id) => reject.mutate({ path: { id }, body: {} })}
+        onClose={() => {
+          setReviewing(null)
+          setIssued(null)
+          // The answer to the approval holds the credential too.
+          approve.reset()
+        }}
+      />
       {verificationDialog}
     </div>
   )

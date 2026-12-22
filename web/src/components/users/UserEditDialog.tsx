@@ -22,6 +22,8 @@ import {
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
 import { zodResolver } from '@hookform/resolvers/zod'
+import { isApprovalRequired } from '@/lib/approvals'
+import { announceMutationFailure } from '@/lib/mutation-error-toast'
 import { useMutation } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
 import { useForm } from 'react-hook-form'
@@ -69,6 +71,17 @@ export function UserEditDialog({
       toast.success('User updated successfully')
       onEdit(data)
       onOpenChange(false)
+    },
+    onError: (error, _variables, _onMutateResult, context) => {
+      // A new email address may wait for a second person; the app-wide
+      // notice has said so, and there is nothing left to edit here.
+      if (isApprovalRequired(error)) onOpenChange(false)
+      else {
+        announceMutationFailure(
+          error as { title?: string; detail?: string },
+          context
+        )
+      }
     },
   })
 

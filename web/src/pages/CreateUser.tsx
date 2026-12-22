@@ -5,6 +5,7 @@ import {
   addTeamMemberMutation,
   createUserMutation,
   getApiKeyPermissionsOptions,
+  getApprovalsStatusOptions,
   listTeamsOptions,
 } from '@/api/client/@tanstack/react-query.gen'
 import type { TeamRole } from '@/api/client'
@@ -41,12 +42,14 @@ import {
 } from '@/components/ui/tooltip'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { isApprovalRequired } from '@/lib/approvals'
 import {
   PASSWORD_REQUIREMENTS,
   generateCompliantPassword,
   passwordRequirementResults,
   passwordSchema,
 } from '@/lib/password-policy'
+import { Callout } from '@temps-sdk/ds'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -74,6 +77,9 @@ const createUserSchema = z.object({
   teamId: z.string(),
   teamRole: z.enum(['owner', 'admin', 'deployer', 'viewer']),
 })
+
+/** While approvals are on nobody chooses the password of a new account. */
+const createHeldUserSchema = createUserSchema.extend({ password: z.string() })
 
 type CreateUserFormData = z.infer<typeof createUserSchema>
 
@@ -153,8 +159,13 @@ export function CreateUser() {
         ? 'available'
         : 'empty'
 
+  const approvals = useQuery({ ...getApprovalsStatusOptions() })
+  const approvalsOn = approvals.data?.configured === true
+
   const form = useForm<CreateUserFormData>({
-    resolver: zodResolver(createUserSchema),
+    resolver: zodResolver(
+      approvalsOn ? createHeldUserSchema : createUserSchema
+    ),
     defaultValues: {
       name: '',
       email: '',
@@ -225,12 +236,23 @@ export function CreateUser() {
         body: {
           username: data.name,
           email: data.email,
-          password: data.password,
           roles: [data.role],
-          must_change_password: data.mustChangePassword,
+          // Without a password there is none to change at first sign-in.
+          ...(approvalsOn
+            ? { must_change_password: false }
+            : {
+                password: data.password,
+                must_change_password: data.mustChangePassword,
+              }),
         },
       })
     } catch (error) {
+      if (isApprovalRequired(error)) {
+        // Recorded for a second person; the app-wide notice says so. The team
+        // is chosen once the account exists.
+        navigate('/settings/users')
+        return
+      }
       // The mutation's error handler already shows the failure toast with the
       // server's reason. Letting the rejection reach react-hook-form's submit
       // handler would also surface it as an unhandled rejection, thrown as a
@@ -327,113 +349,129 @@ export function CreateUser() {
                   />
                 </div>
 
-                <FormField
-                  control={form.control}
-                  name="password"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>Temporary password</FormLabel>
-                      <FormControl>
-                        <div className="relative">
-                          <Input
-                            type={showPassword ? 'text' : 'password'}
-                            placeholder="Enter a temporary password"
-                            autoComplete="new-password"
-                            className="pr-20"
-                            {...field}
-                          />
-                          <Tooltip>
-                            <TooltipTrigger asChild>
+                {approvalsOn ? (
+                  <Callout tone="info" title="The new user sets their password">
+                    Approvals are on, so another administrator approves this
+                    account first and you do not choose its password. Once it is
+                    approved, its owner uses “Forgot password”, or an
+                    administrator resets the password.
+                  </Callout>
+                ) : (
+                  <>
+                    <FormField
+                      control={form.control}
+                      name="password"
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>Temporary password</FormLabel>
+                          <FormControl>
+                            <div className="relative">
+                              <Input
+                                type={showPassword ? 'text' : 'password'}
+                                placeholder="Enter a temporary password"
+                                autoComplete="new-password"
+                                className="pr-20"
+                                {...field}
+                              />
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon"
+                                    className="absolute inset-y-0 right-10 text-muted-foreground hover:text-foreground"
+                                    onClick={() => {
+                                      field.onChange(
+                                        generateCompliantPassword()
+                                      )
+                                      setShowPassword(true)
+                                    }}
+                                    aria-label="Generate a secure temporary password"
+                                  >
+                                    <WandSparkles className="size-4 shrink-0" />
+                                  </Button>
+                                </TooltipTrigger>
+                                <TooltipContent>
+                                  Generate secure password
+                                </TooltipContent>
+                              </Tooltip>
                               <Button
                                 type="button"
                                 variant="ghost"
                                 size="icon"
-                                className="absolute inset-y-0 right-10 text-muted-foreground hover:text-foreground"
-                                onClick={() => {
-                                  field.onChange(generateCompliantPassword())
-                                  setShowPassword(true)
-                                }}
-                                aria-label="Generate a secure temporary password"
+                                className="absolute inset-y-0 right-0"
+                                onClick={() =>
+                                  setShowPassword((visible) => !visible)
+                                }
                               >
-                                <WandSparkles className="size-4 shrink-0" />
+                                {showPassword ? (
+                                  <EyeOff className="size-4 shrink-0" />
+                                ) : (
+                                  <Eye className="size-4 shrink-0" />
+                                )}
+                                <span className="sr-only">
+                                  {showPassword
+                                    ? 'Hide password'
+                                    : 'Show password'}
+                                </span>
                               </Button>
-                            </TooltipTrigger>
-                            <TooltipContent>
-                              Generate secure password
-                            </TooltipContent>
-                          </Tooltip>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            className="absolute inset-y-0 right-0"
-                            onClick={() =>
-                              setShowPassword((visible) => !visible)
-                            }
-                          >
-                            {showPassword ? (
-                              <EyeOff className="size-4 shrink-0" />
-                            ) : (
-                              <Eye className="size-4 shrink-0" />
-                            )}
-                            <span className="sr-only">
-                              {showPassword ? 'Hide password' : 'Show password'}
-                            </span>
-                          </Button>
-                        </div>
-                      </FormControl>
-                      <FormDescription>
-                        The password must meet every requirement below.
-                      </FormDescription>
-                      <FormMessage />
-                      <ul role="list" className="grid gap-2 sm:grid-cols-2">
-                        {PASSWORD_REQUIREMENTS.map((requirement, index) => {
-                          const met = requirementResults[index]?.met ?? false
-                          return (
-                            <li
-                              key={requirement.id}
-                              className="flex items-baseline gap-2 text-base text-muted-foreground sm:text-sm"
-                            >
-                              {met ? (
-                                <Check className="size-4 h-lh shrink-0 stroke-emerald-600" />
-                              ) : (
-                                <Circle className="size-4 h-lh shrink-0 stroke-muted-foreground" />
-                              )}
-                              <div>{requirement.label}</div>
-                            </li>
-                          )
-                        })}
-                      </ul>
-                    </FormItem>
-                  )}
-                />
-
-                <FormField
-                  control={form.control}
-                  name="mustChangePassword"
-                  render={({ field }) => (
-                    <FormItem className="rounded-lg bg-muted/50 p-4">
-                      <div className="flex items-start gap-3">
-                        <FormControl>
-                          <Checkbox
-                            checked={field.value}
-                            onCheckedChange={field.onChange}
-                          />
-                        </FormControl>
-                        <div className="min-w-0 space-y-1">
-                          <FormLabel>
-                            Require a new password at first sign-in
-                          </FormLabel>
-                          <FormDescription className="text-pretty text-base sm:text-sm">
-                            The temporary password only starts a protected
-                            password-change session. The user cannot access the
-                            platform until they choose a new password.
+                            </div>
+                          </FormControl>
+                          <FormDescription>
+                            The password must meet every requirement below.
                           </FormDescription>
-                        </div>
-                      </div>
-                    </FormItem>
-                  )}
-                />
+                          <FormMessage />
+                          <ul role="list" className="grid gap-2 sm:grid-cols-2">
+                            {PASSWORD_REQUIREMENTS.map((requirement, index) => {
+                              const met =
+                                requirementResults[index]?.met ?? false
+                              return (
+                                <li
+                                  key={requirement.id}
+                                  className="flex items-baseline gap-2 text-base text-muted-foreground sm:text-sm"
+                                >
+                                  {met ? (
+                                    <Check className="size-4 h-lh shrink-0 stroke-emerald-600" />
+                                  ) : (
+                                    <Circle className="size-4 h-lh shrink-0 stroke-muted-foreground" />
+                                  )}
+                                  <div>{requirement.label}</div>
+                                </li>
+                              )
+                            })}
+                          </ul>
+                        </FormItem>
+                      )}
+                    />
+
+                    <FormField
+                      control={form.control}
+                      name="mustChangePassword"
+                      render={({ field }) => (
+                        <FormItem className="rounded-lg bg-muted/50 p-4">
+                          <div className="flex items-start gap-3">
+                            <FormControl>
+                              <Checkbox
+                                checked={field.value}
+                                onCheckedChange={field.onChange}
+                              />
+                            </FormControl>
+                            <div className="min-w-0 space-y-1">
+                              <FormLabel>
+                                Require a new password at first sign-in
+                              </FormLabel>
+                              <FormDescription className="text-pretty text-base sm:text-sm">
+                                The temporary password only starts a protected
+                                password-change session. The user cannot access
+                                the platform until they choose a new password.
+                              </FormDescription>
+                            </div>
+                          </div>
+                        </FormItem>
+                      )}
+                    />
+                  </>
+                )}
               </CardContent>
             </Card>
 
@@ -568,6 +606,13 @@ export function CreateUser() {
                     )}
                   />
                 </div>
+
+                {approvalsOn && selectedTeamId && (
+                  <Callout tone="info" title="Add them to the team later">
+                    The account does not exist until it is approved. Add it to
+                    the team from the team’s page then.
+                  </Callout>
+                )}
 
                 {selectedTeamId && (
                   <div className="rounded-lg border border-border/60 bg-muted/40 p-4 text-sm text-muted-foreground">

@@ -179,10 +179,11 @@ export function ApprovalSettingsPage() {
               </Label>
               <p className="text-xs text-muted-foreground">
                 Creating a project, changing a project’s repository or branch,
-                letting a project skip Compose security checks, and deploying
-                to, promoting into or rolling back a protected environment wait
-                for another administrator’s approval, whoever asks: a person, an
-                API key or the CLI.
+                letting a project skip Compose security checks, deploying to,
+                promoting into or rolling back a protected environment, and
+                creating, promoting or resetting an account wait for another
+                administrator’s approval, whoever asks: a person, an API key or
+                the CLI.
               </p>
             </div>
             <Controller
@@ -200,9 +201,10 @@ export function ApprovalSettingsPage() {
 
           {noApprover && (
             <Callout tone="warning" title="Nobody else could approve yet">
-              Turning approvals on needs another administrator with two-factor
-              authentication set up in Temps, or the first request could never
-              be approved.{' '}
+              Turning approvals on needs another administrator who has had both
+              the role and two-factor authentication in Temps for{' '}
+              {stored.approver_mfa_min_age_hours} hours, the age set below, or
+              the first request could never be approved.{' '}
               <Link
                 to="/settings/users"
                 className="font-medium text-foreground underline"
@@ -235,7 +237,7 @@ export function ApprovalSettingsPage() {
           <div className="grid gap-6 sm:grid-cols-2">
             <div className="space-y-2">
               <Label htmlFor="approvals-mfa-age">
-                Second factor age (hours)
+                Approver waiting period (hours)
               </Label>
               <Input
                 id="approvals-mfa-age"
@@ -247,8 +249,8 @@ export function ApprovalSettingsPage() {
                 })}
               />
               <p className="text-xs text-muted-foreground">
-                An account whose two-factor authentication was set up more
-                recently than this cannot approve.{' '}
+                An account that became an administrator, or set up two-factor
+                authentication, more recently than this cannot approve.{' '}
                 {APPROVER_MFA_MIN_AGE_HOURS.min}–
                 {APPROVER_MFA_MIN_AGE_HOURS.max}. Default{' '}
                 {APPROVER_MFA_MIN_AGE_HOURS.default}.
