@@ -15,12 +15,31 @@ use temps_authz::RequireAuth;
 use tracing::error;
 use utoipa::OpenApi;
 
+use super::chain::{
+    export_audit_logs, verify_audit_chain, AuditChainCopyCheck, AuditChainProblemKind,
+    AuditChainProblemResponse, AuditChainStatus, AuditChainVerificationResponse,
+};
 use super::types::{AuditLogIpInfo, AuditLogResponse, AuditLogUserInfo, ListAuditLogsQuery};
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(list_audit_logs, get_audit_log),
-    components(schemas(AuditLogResponse, ListAuditLogsQuery, AuditLogUserInfo, AuditLogIpInfo)),
+    paths(
+        list_audit_logs,
+        get_audit_log,
+        super::chain::verify_audit_chain,
+        super::chain::export_audit_logs
+    ),
+    components(schemas(
+        AuditLogResponse,
+        ListAuditLogsQuery,
+        AuditLogUserInfo,
+        AuditLogIpInfo,
+        AuditChainVerificationResponse,
+        AuditChainStatus,
+        AuditChainCopyCheck,
+        AuditChainProblemKind,
+        AuditChainProblemResponse
+    )),
     info(
         title = "Audit API",
         description = "API endpoints for managing and retrieving audit logs. \
@@ -33,7 +52,9 @@ pub struct AuditApiDoc;
 pub fn configure_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/audit/logs", get(list_audit_logs))
+        .route("/audit/logs/export", get(export_audit_logs))
         .route("/audit/logs/{id}", get(get_audit_log))
+        .route("/audit/chain/verify", get(verify_audit_chain))
 }
 
 /// Most audit logs one request returns.
@@ -147,7 +168,7 @@ async fn get_audit_log(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{get_audit_log, list_audit_logs};
     use crate::handlers::types::{AppState, ListAuditLogsQuery};
     use crate::services::AuditService;
@@ -172,7 +193,7 @@ mod tests {
         }
     }
 
-    fn test_user() -> users::Model {
+    pub(crate) fn test_user() -> users::Model {
         let now = chrono::Utc::now();
         users::Model {
             id: 1,
@@ -200,8 +221,19 @@ mod tests {
         let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
         let geoip = Arc::new(GeoIpService::Mock(MockGeoIpService::new()));
         let ip_service = Arc::new(IpAddressService::new(db.clone(), geoip));
-        let audit_service = Arc::new(AuditService::new(db, ip_service));
-        Arc::new(AppState { audit_service })
+        let audit_service = Arc::new(AuditService::new(db.clone(), ip_service));
+        state(db, audit_service)
+    }
+
+    fn state(
+        db: Arc<sea_orm::DatabaseConnection>,
+        audit_service: Arc<AuditService>,
+    ) -> Arc<AppState> {
+        let encryption = Arc::new(temps_core::EncryptionService::new_from_password("fixture"));
+        Arc::new(AppState {
+            audit_service,
+            chain_service: Arc::new(crate::chain::ChainService::new(db, encryption)),
+        })
     }
 
     fn empty_query() -> ListAuditLogsQuery {
@@ -250,16 +282,14 @@ mod tests {
         let geoip = Arc::new(GeoIpService::Mock(MockGeoIpService::new()));
         let service = Arc::new(AuditService::new(
             db.clone(),
-            Arc::new(IpAddressService::new(db, geoip)),
+            Arc::new(IpAddressService::new(db.clone(), geoip)),
         ));
         let query = ListAuditLogsQuery {
             resource_id: Some("vault_fixture".into()),
             ..empty_query()
         };
         let response = list_audit_logs(
-            State(Arc::new(AppState {
-                audit_service: service,
-            })),
+            State(state(db, service)),
             RequireAuth(AuthContext::new_session(test_user(), Role::Admin)),
             Query(query.clone()),
         )
