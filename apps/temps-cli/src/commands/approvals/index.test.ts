@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
+import { Command } from 'commander'
 import type { ApprovalSettingsResponse } from '../../api/types.gen.js'
 import {
   decisionHint,
@@ -10,8 +11,10 @@ import {
   parseListStatus,
   parseNonNegativeInt,
   parsePositiveInt,
+  registerApprovalsCommands,
   requestFieldLines,
   settingsUpdate,
+  wantsJson,
 } from './index.js'
 
 const stored: ApprovalSettingsResponse = {
@@ -125,5 +128,28 @@ describe('the decision hint', () => {
     expect(decisionHint({ can_decide: true, can_approve: true })).toContain('Approve or reject')
     expect(decisionHint({ can_decide: true, can_approve: false })).toContain('cannot be approved')
     expect(decisionHint({ can_decide: false, can_approve: false })).toBeUndefined()
+  })
+})
+
+describe('approvals settings set', () => {
+  async function asksForJson(...flags: string[]): Promise<boolean> {
+    const program = new Command()
+    registerApprovalsCommands(program)
+    const set = program.commands
+      .find((command) => command.name() === 'approvals')
+      ?.commands.find((command) => command.name() === 'settings')
+      ?.commands.find((command) => command.name() === 'set')
+    let json: boolean | undefined
+    set?.action((_options, command: Command) => {
+      json = wantsJson(command)
+    })
+    await program.parseAsync(['approvals', 'settings', 'set', ...flags], { from: 'user' })
+    if (json === undefined) throw new Error('`approvals settings set` did not run')
+    return json
+  }
+
+  test('answers in JSON when asked to, though its parent takes the same flag', async () => {
+    expect(await asksForJson('--enabled', 'true', '--json')).toBe(true)
+    expect(await asksForJson('--enabled', 'true')).toBe(false)
   })
 })

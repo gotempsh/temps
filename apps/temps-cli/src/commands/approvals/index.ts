@@ -352,7 +352,15 @@ async function settingsShowAction(options: JsonOptions): Promise<void> {
   newline()
 }
 
-async function settingsSetAction(options: SettingsSetOptions): Promise<void> {
+/**
+ * `settings` and `settings set` both take `--json`, and the parent keeps the
+ * flag wherever it is written, so read it from the parent too.
+ */
+export function wantsJson(command: Pick<Command, 'optsWithGlobals'>): boolean {
+  return command.optsWithGlobals<JsonOptions>().json === true
+}
+
+async function settingsSetAction(options: SettingsSetOptions, command: Command): Promise<void> {
   await requireAuth()
   await setupClient()
 
@@ -365,7 +373,7 @@ async function settingsSetAction(options: SettingsSetOptions): Promise<void> {
     return data
   })
 
-  if (options.json) {
+  if (wantsJson(command)) {
     json(saved)
     return
   }
