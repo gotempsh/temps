@@ -1206,6 +1206,53 @@ fn only_the_gated_creation_handlers_clear_a_creation() {
     }
 }
 
+/// An approved creation runs as the approver. What it creates is still the
+/// requester's: they manage who gets into it, and only they own the Git
+/// connection a template is forked with.
+#[test]
+fn an_approved_creation_belongs_to_whoever_asked() {
+    let auth = AuthContext::new_persisted_session(user(true), Role::Admin, 11);
+    let caller = auth.user_id_opt();
+    let approved = ApprovedChange::new(1, "create_project");
+    let asked_by_someone = approved.clone().with_requested_by(Some(404));
+
+    assert_eq!(creation_owner(&auth, None), caller);
+    assert_eq!(creation_owner(&auth, Some(&asked_by_someone)), Some(404));
+    // Nobody is recorded behind the request: the approver, as before.
+    assert_eq!(creation_owner(&auth, Some(&approved)), caller);
+
+    let handlers = include_str!("../handlers.rs");
+    for (handler, uses) in [
+        (
+            "pub async fn create_project(",
+            &[
+                "created_by_user_id: owner_user_id,",
+                ".created_by(owner_user_id)",
+            ][..],
+        ),
+        (
+            "pub async fn create_project_from_template(",
+            &[
+                "owner_user_id.unwrap_or_else(|| auth.user_id()),",
+                ".created_by(owner_user_id)",
+            ][..],
+        ),
+    ] {
+        let start = handlers
+            .find(handler)
+            .unwrap_or_else(|| panic!("{handler}"));
+        let body = &handlers[start..];
+        let body = &body[..body.find("\n}\n").expect("the handler ends")];
+        assert!(
+            body.contains("approval_gates::creation_owner("),
+            "{handler}"
+        );
+        for owned in uses {
+            assert!(body.contains(owned), "{handler} lacks {owned}");
+        }
+    }
+}
+
 fn pipeline_environment(protected: bool) -> temps_entities::environments::Model {
     serde_json::from_value(serde_json::json!({
         "id": 9, "project_id": PROJECT, "name": "production", "slug": "production",

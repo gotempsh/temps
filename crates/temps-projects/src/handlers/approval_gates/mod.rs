@@ -762,5 +762,14 @@ pub(super) async fn current_source(
     })
 }
 
+/// Who a creation belongs to: the person who asked for it. An approved one
+/// runs as the approver, who neither manages access to the project nor owns
+/// the requester's Git connection.
+pub(super) fn creation_owner(auth: &AuthContext, approved: Option<&ApprovedChange>) -> Option<i32> {
+    approved
+        .and_then(ApprovedChange::requested_by)
+        .or_else(|| auth.user_id_opt())
+}
+
 #[cfg(test)]
 mod tests;

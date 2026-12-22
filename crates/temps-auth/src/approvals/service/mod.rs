@@ -595,8 +595,8 @@ impl ApprovalService {
         let (approver_id, session_id) =
             interactive_session(approver).ok_or(ApprovalError::SessionRequired { request_id })?;
         let row = self.pending_request(request_id).await?;
-        self.ensure_not_requester(&row, approver_id).await?;
-        self.ensure_not_in_control_of_requester(&row, approver_id)
+        let credential = self.ensure_not_requester(&row, approver_id).await?;
+        self.ensure_not_in_control_of_requester(&row, credential, approver_id)
             .await?;
         self.ensure_requester_still_permitted(&row).await?;
 
@@ -684,7 +684,8 @@ impl ApprovalService {
         );
 
         let approved = ApprovedChange::new(request_id, row.action.clone())
-            .with_precondition(row.precondition.clone());
+            .with_precondition(row.precondition.clone())
+            .with_requested_by(row.requested_by);
         let mut outcome = match tokio::time::timeout(
             RUN_TIMEOUT,
             run_approved_request(router, &stored, approver.clone(), approved),
@@ -997,7 +998,7 @@ impl ApprovalService {
         &self,
         row: &approval_requests::Model,
         approver_id: i32,
-    ) -> Result<(), ApprovalError> {
+    ) -> Result<RequestCredential, ApprovalError> {
         let request_id = row.id;
         if row.requested_by == Some(approver_id) {
             return Err(ApprovalError::ApproverIsRequester {
@@ -1027,7 +1028,7 @@ impl ApprovalService {
             let accountless = row.requester_kind == ChangeRequesterKind::DeploymentToken.as_str()
                 || row.requester_kind == ChangeRequesterKind::Unattended.as_str();
             return if accountless {
-                Ok(())
+                Ok(credential)
             } else {
                 Err(ApprovalError::RequesterGone { request_id })
             };
@@ -1036,17 +1037,18 @@ impl ApprovalService {
             .one(self.db.as_ref())
             .await?;
         match requester {
-            Some(user) if user.deleted_at.is_none() => Ok(()),
+            Some(user) if user.deleted_at.is_none() => Ok(credential),
             Some(_) | None => Err(ApprovalError::RequesterGone { request_id }),
         }
     }
 
-    /// The approver is not the person the change is about, and was not
-    /// handed the password the requesting account signs in with. Either
-    /// would let one person act as both.
+    /// The approver is not the person the change is about, and neither they
+    /// nor whoever stands behind the request was handed the other's password.
+    /// Either would let one person act as both.
     async fn ensure_not_in_control_of_requester(
         &self,
         row: &approval_requests::Model,
+        credential: RequestCredential,
         approver_id: i32,
     ) -> Result<(), ApprovalError> {
         let request_id = row.id;
@@ -1056,36 +1058,63 @@ impl ApprovalService {
                 user_id: approver_id,
             });
         }
-        let Some(requested_by) = row.requested_by else {
+        // Whoever issued the key that asked stands behind the request as much
+        // as the account it belongs to.
+        let behind: Vec<i32> = row
+            .requested_by
+            .into_iter()
+            .chain(credential.created_by)
+            .collect();
+        if behind.is_empty() {
             return Ok(());
-        };
+        }
         // Whoever approves a password reset is shown the new password. The
-        // latest reset decides: it replaced every password before it. That
-        // the account has chosen another since proves nothing, as whoever
-        // held the temporary one could have been the one to choose it.
-        let reset = approval_requests::Entity::find()
+        // latest reset of an account decides: it replaced every password
+        // before it. That the account has chosen another since proves
+        // nothing, as whoever held the temporary one could have been the one
+        // to choose it.
+        let resets = approval_requests::Entity::find()
+            .distinct_on([(
+                approval_requests::Entity,
+                approval_requests::Column::TargetUserId,
+            )])
             .filter(
                 approval_requests::Column::Action.eq(SensitiveAction::ResetUserPassword {
-                    user_id: requested_by,
+                    user_id: approver_id,
                 }
                 .as_str()),
             )
-            .filter(approval_requests::Column::TargetUserId.eq(requested_by))
+            .filter(
+                approval_requests::Column::TargetUserId
+                    .is_in(behind.iter().copied().chain([approver_id])),
+            )
             .filter(approval_requests::Column::Status.eq(ApprovalStatus::Executed.as_str()))
+            .order_by_asc(approval_requests::Column::TargetUserId)
             .order_by_desc(approval_requests::Column::DecidedAt)
-            .one(self.db.as_ref())
+            .all(self.db.as_ref())
             .await?;
-        match reset {
-            Some(reset) if reset.decided_by == Some(approver_id) => {
-                Err(ApprovalError::ApproverHoldsRequesterPassword {
+        for reset in resets {
+            let (Some(owner), Some(holder)) = (reset.target_user_id, reset.decided_by) else {
+                continue;
+            };
+            if holder == approver_id && behind.contains(&owner) {
+                return Err(ApprovalError::ApproverHoldsRequesterPassword {
                     request_id,
                     user_id: approver_id,
-                    requester_id: requested_by,
+                    requester_id: owner,
                     reset_request_id: reset.id,
-                })
+                });
             }
-            Some(_) | None => Ok(()),
+            if owner == approver_id && behind.contains(&holder) {
+                return Err(ApprovalError::RequesterHoldsApproverPassword {
+                    request_id,
+                    user_id: approver_id,
+                    requester_id: holder,
+                    reset_request_id: reset.id,
+                });
+            }
         }
+        Ok(())
     }
 
     /// The requester still holds the permission the request needs, by the

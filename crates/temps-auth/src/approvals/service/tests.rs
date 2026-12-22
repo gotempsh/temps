@@ -234,6 +234,8 @@ struct Seen {
     body: Vec<u8>,
     content_type: Option<String>,
     acting_user: Option<i32>,
+    /// Whose change it is, as the replayed handler sees it.
+    requested_by: Option<i32>,
     approved: Option<(i32, String)>,
     /// The state the approval was held against, as the replayed handler sees it.
     precondition: Option<String>,
@@ -275,6 +277,10 @@ fn recording_router(recorder: &Recorder, status: StatusCode, body: &'static str)
                     .extensions
                     .get::<ApprovedChange>()
                     .map(|approved| (approved.request_id(), approved.action().to_string())),
+                requested_by: parts
+                    .extensions
+                    .get::<ApprovedChange>()
+                    .and_then(ApprovedChange::requested_by),
                 precondition: parts
                     .extensions
                     .get::<ApprovedChange>()
@@ -622,6 +628,7 @@ async fn an_approval_runs_the_stored_request_unchanged_as_the_approver() {
             body: STORED_BODY.to_vec(),
             content_type: Some("application/json".to_string()),
             acting_user: Some(APPROVER),
+            requested_by: Some(REQUESTER),
             approved: Some((41, "create_project".to_string())),
             precondition: None,
         }]
@@ -1601,10 +1608,7 @@ async fn whoever_was_shown_the_requesters_password_cannot_approve_for_them() {
     // Approving a password reset shows the new password. With it, that
     // person signs in as the requester, asks, and would approve as themselves.
     let recorder = Recorder::default();
-    let mut reset = request_row(30, Some(99), ApprovalStatus::Executed);
-    reset.action = "reset_user_password".to_string();
-    reset.target_user_id = Some(REQUESTER);
-    reset.decided_by = Some(APPROVER);
+    let reset = password_reset(30, REQUESTER, APPROVER);
     let db = mock()
         .append_query_results([vec![pending(41)]])
         .append_query_results([vec![user(REQUESTER, false)]])
@@ -1617,6 +1621,75 @@ async fn whoever_was_shown_the_requesters_password_cannot_approve_for_them() {
         matches!(
             error,
             ApprovalError::ApproverHoldsRequesterPassword {
+                request_id: 41,
+                user_id: APPROVER,
+                requester_id: REQUESTER,
+                reset_request_id: 30,
+            }
+        ),
+        "{error:?}"
+    );
+    assert_nothing_ran(&recorder, service, db);
+}
+
+/// An executed reset of the password of `target`, approved by `approver`.
+fn password_reset(id: i32, target: i32, approver: i32) -> approval_requests::Model {
+    let mut reset = request_row(id, Some(99), ApprovalStatus::Executed);
+    reset.action = "reset_user_password".to_string();
+    reset.target_user_id = Some(target);
+    reset.decided_by = Some(approver);
+    reset
+}
+
+#[tokio::test]
+async fn whoever_was_shown_the_password_of_the_keys_issuer_cannot_approve() {
+    // Signed in as the issuer, they would make a key for a third account,
+    // ask with it, and approve as themselves.
+    const ISSUER: i32 = 55;
+    let recorder = Recorder::default();
+    let mut asked_with_key = pending(41);
+    asked_with_key.requester_kind = "api_key".to_string();
+    asked_with_key.requester_credential_id = Some(12);
+    let db = mock()
+        .append_query_results([vec![asked_with_key]])
+        .append_query_results([vec![api_key(12, REQUESTER, Some(ISSUER))]])
+        .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([vec![password_reset(30, ISSUER, APPROVER)]]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service.approve(41, &approver()).await.expect_err("refused");
+
+    assert!(
+        matches!(
+            error,
+            ApprovalError::ApproverHoldsRequesterPassword {
+                request_id: 41,
+                user_id: APPROVER,
+                requester_id: ISSUER,
+                reset_request_id: 30,
+            }
+        ),
+        "{error:?}"
+    );
+    assert_nothing_ran(&recorder, service, db);
+}
+
+#[tokio::test]
+async fn an_account_whose_password_the_requester_was_shown_cannot_approve() {
+    // The other way round: the requester could sign in as the approver.
+    let recorder = Recorder::default();
+    let db = mock()
+        .append_query_results([vec![pending(41)]])
+        .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([vec![password_reset(30, APPROVER, REQUESTER)]]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service.approve(41, &approver()).await.expect_err("refused");
+
+    assert!(
+        matches!(
+            error,
+            ApprovalError::RequesterHoldsApproverPassword {
                 request_id: 41,
                 user_id: APPROVER,
                 requester_id: REQUESTER,

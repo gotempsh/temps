@@ -295,6 +295,7 @@ pub struct ApprovedChange {
     request_id: i32,
     action: String,
     precondition: Option<String>,
+    requested_by: Option<i32>,
     claimed: Arc<AtomicBool>,
 }
 
@@ -304,6 +305,7 @@ impl ApprovedChange {
             request_id,
             action: action.into(),
             precondition: None,
+            requested_by: None,
             claimed: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -312,6 +314,20 @@ impl ApprovedChange {
     pub fn with_precondition(mut self, precondition: Option<String>) -> Self {
         self.precondition = precondition;
         self
+    }
+
+    /// The account the request was made with.
+    pub fn with_requested_by(mut self, user_id: Option<i32>) -> Self {
+        self.requested_by = user_id;
+        self
+    }
+
+    /// Whose change this is. It runs with the approver's authority, but what
+    /// it creates belongs to the person who asked for it, and what only that
+    /// person owns (a Git connection) is theirs to use. `None` when no
+    /// account is behind the request.
+    pub fn requested_by(&self) -> Option<i32> {
+        self.requested_by
     }
 
     /// The fingerprint of the target's state when the request was held.

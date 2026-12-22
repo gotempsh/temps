@@ -123,6 +123,11 @@ impl From<ApprovalError> for Problem {
                 .detail(detail)
                 .value("error_code", "APPROVER_HOLDS_REQUESTER_PASSWORD")
                 .build(),
+            ApprovalError::RequesterHoldsApproverPassword { .. } => forbidden()
+                .title("Someone Else Must Approve")
+                .detail(detail)
+                .value("error_code", "REQUESTER_HOLDS_APPROVER_PASSWORD")
+                .build(),
             ApprovalError::ApproverRoleTooRecent { eligible_at, .. } => forbidden()
                 .title("Became An Administrator Too Recently")
                 .detail(detail)

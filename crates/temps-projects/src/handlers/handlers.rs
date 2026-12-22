@@ -1216,6 +1216,7 @@ pub async fn create_project(
     )
     .await?;
     super::approval_gates::create_project(call, &project, holds_docker_socket).await?;
+    let owner_user_id = super::approval_gates::creation_owner(&auth, approved.as_deref());
 
     let project_req = crate::services::types::CreateProjectRequest {
         cloudflare_enabled: project.cloudflare_enabled,
@@ -1273,7 +1274,7 @@ pub async fn create_project(
                 env_aliases: service.env_aliases,
             })
             .collect(),
-        created_by_user_id: Some(auth.user_id()),
+        created_by_user_id: owner_user_id,
     };
 
     let audit_context = AuditContext {
@@ -1305,6 +1306,7 @@ pub async fn create_project(
                         &auth,
                         authorizer.as_ref(),
                     )
+                    .created_by(owner_user_id)
                     .cleared_by_approval_gate(),
                 )
                 .await;
@@ -4095,6 +4097,7 @@ pub async fn create_project_from_template(
     .await?;
     super::approval_gates::create_project_from_template(call, &request, holds_docker_socket)
         .await?;
+    let owner_user_id = super::approval_gates::creation_owner(&auth, approved.as_deref());
 
     // 1. Get the template
     let template = state
@@ -4180,6 +4183,7 @@ pub async fn create_project_from_template(
         &auth,
         state.sensitive_action_authorizer.as_ref(),
     )
+    .created_by(owner_user_id)
     .cleared_by_approval_gate();
     state
         .project_service
@@ -4252,7 +4256,9 @@ pub async fn create_project_from_template(
             .git_provider_manager
             .create_repository_and_push_template(
                 connection_id,
-                auth.user_id(),
+                // Only its owner may fork with a connection: the person who
+                // asked, also when somebody else approved.
+                owner_user_id.unwrap_or_else(|| auth.user_id()),
                 repository_name,
                 request.repository_owner.as_deref(),
                 Some(&format!("Created from template: {}", template.name)),
@@ -4335,16 +4341,7 @@ pub async fn create_project_from_template(
         .await?;
 
     // 4. Return the response with the source/repository URL.
-    let deploy_note = match deploy_mode {
-        "image" if created.deployment_queued == Some(true) => {
-            "Initial deployment queued from the template's prebuilt image (no build)."
-        }
-        "image" => {
-            "Project created from the template's prebuilt image; deployment requires a retry."
-        }
-        "fork" => "Repository created and initialized with template code.",
-        _ => "Deployed directly from the template's public source repository.",
-    };
+    let deploy_note = template_deploy_note(deploy_mode, created.deployment_queued == Some(true));
     let response = super::templates::CreateProjectFromTemplateResponse {
         project_id: created.project.id,
         project_slug: created.project.slug,
@@ -4360,6 +4357,20 @@ pub async fn create_project_from_template(
     };
 
     Ok((StatusCode::CREATED, Json(response)))
+}
+
+/// What happened to the source and the first deployment, for the response.
+fn template_deploy_note(deploy_mode: &str, deployment_queued: bool) -> &'static str {
+    match deploy_mode {
+        "image" if deployment_queued => {
+            "Initial deployment queued from the template's prebuilt image (no build)."
+        }
+        "image" => {
+            "Project created from the template's prebuilt image; deployment requires a retry."
+        }
+        "fork" => "Repository created and initialized with template code.",
+        _ => "Deployed directly from the template's public source repository.",
+    }
 }
 
 /// The creator used by both template endpoints.

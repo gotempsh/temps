@@ -183,7 +183,11 @@ time: a project deleted in between is a `404`, recorded on the request as
 The replayed request carries the **approver's** identity and an
 `ApprovedChange` marker naming the request and its action. The gate accepts
 the marker once, and only for the action it names. The marker is a
-server-side request extension; a client cannot supply it.
+server-side request extension; a client cannot supply it. It also names the
+account that asked, because running with the approver's authority does not make
+the change theirs: a project created this way, and the databases created with
+it, belong to the requester, and a template is forked with the requester's own
+Git connection.
 
 Nothing the requester sends after the request was held changes what runs. A
 later, different request is a new pending request with its own decision.
@@ -251,8 +255,9 @@ and not against the session's cached copy:
    can request; they can never approve or reject.
 2. The approver is not the requester, did not create the credential that
    asked, is not the account the request changes, and did not approve the
-   latest password reset of the requester, which showed them its new password
-   (D8). An API
+   latest password reset of anyone who stands behind the request, which showed
+   them that account's new password (D8). Nor did anyone behind the request
+   approve the latest reset of the approver. An API
    key issued for another user records who issued it, and that person stands
    behind the request as much as its owner does. A key made with a key records
    the person behind the key that made it. Rotating a key keeps the person it
@@ -370,8 +375,11 @@ credential asks:
 - Creating or changing an identity provider, and creating or deleting a role
   mapping.
 - Letting the administrators of the linked Temps Cloud organization sign in
-  (`PATCH /cloud/features`). Linking the installation anew while they may is
-  refused: an enrollment code works once and expires.
+  (`PATCH /cloud/features`). The approver is shown which organization that is,
+  and the approval is for that one: linking another is not held while sign-in
+  is off, so a request held against a different link is stale. Linking the
+  installation anew while they may sign in is refused: an enrollment code works
+  once and expires.
 - Creating or changing a mail server that password reset links are sent
   through. Changing the installation's external URL, which those links point
   at, is refused: the settings document it is part of is too large to hold.
@@ -385,7 +393,8 @@ refused (`403 APPROVAL_NOT_AVAILABLE`); without one, the owner sets it from
 the reset email. An approved password reset makes the temporary password when
 it runs and answers it once, to the approver, with `Cache-Control: no-store`.
 It is not stored, logged or audited. The approver then held a password of
-that account, so they cannot approve what it asks for. The owner choosing a
+that account, so they cannot approve what it asks for, nor what is asked with
+a key it issued, and it cannot approve what they ask for. The owner choosing a
 new password does not lift this: whoever holds the temporary one can sign in
 and choose the new one too, and Temps cannot tell the two apart. Another
 approved reset lifts it, once somebody else approves that one.
