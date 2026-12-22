@@ -555,6 +555,9 @@ fn sql(text: &str, values: Vec<sea_orm::Value>) -> Statement {
 fn live_scope(project: &str, environment: &str) -> String {
     format!("EXISTS(SELECT 1 FROM projects WHERE id={project} AND NOT is_deleted AND deleted_at IS NULL) AND ({environment} IS NULL OR EXISTS(SELECT 1 FROM environments WHERE id={environment} AND project_id={project} AND deleted_at IS NULL))")
 }
+/// SQL condition that the alarm a monitor links to is resolved.
+const LINKED_ALARM_RESOLVED: &str =
+    "EXISTS(SELECT 1 FROM alarms a WHERE a.id=cron_monitors.alarm_id AND a.status='resolved')";
 
 #[derive(Debug, Default)]
 pub struct CheckInIngestResult {
@@ -857,7 +860,9 @@ impl CronMonitorService {
         // so a resolved alarm still linked was resolved after the last
         // failure was recorded. The run's own times cannot tell: they are
         // from when the check-in arrived, before it waited for its locks.
-        tx.execute(sql("UPDATE cron_monitors SET alarm_pending=true, alarm_id=CASE WHEN NOT $2 AND EXISTS(SELECT 1 FROM alarms a WHERE a.id=cron_monitors.alarm_id AND a.status='resolved') THEN NULL ELSE alarm_id END, pending_alarm_severity=CASE WHEN NOT $2 AND (status='failing' OR consecutive_failures+$5 >= $3) THEN COALESCE(pending_alarm_severity,$6) WHEN $2 AND consecutive_successes+1 >= $4 THEN NULL ELSE pending_alarm_severity END, consecutive_failures=CASE WHEN $2 THEN 0 ELSE LEAST(consecutive_failures+$5,1000000) END, consecutive_successes=CASE WHEN $2 THEN LEAST(consecutive_successes+1,1000000) ELSE 0 END,status=CASE WHEN $2 AND consecutive_successes+1 >= $4 THEN 'ok' WHEN NOT $2 AND consecutive_failures+$5 >= $3 THEN 'failing' ELSE status END WHERE id=$1 AND enabled",vec![id.into(),ok.into(),(config.failure_issue_threshold as i32).into(),(config.recovery_threshold as i32).into(),count.into(),config.severity.as_str().into()])).await?;
+        // That resolution also settled any failure still waiting, so this one
+        // records its own severity instead of keeping that failure's.
+        tx.execute(sql(&format!("UPDATE cron_monitors SET alarm_pending=true, alarm_id=CASE WHEN NOT $2 AND {LINKED_ALARM_RESOLVED} THEN NULL ELSE alarm_id END, pending_alarm_severity=CASE WHEN NOT $2 AND (status='failing' OR consecutive_failures+$5 >= $3) THEN CASE WHEN {LINKED_ALARM_RESOLVED} THEN $6 ELSE COALESCE(pending_alarm_severity,$6) END WHEN $2 AND consecutive_successes+1 >= $4 THEN NULL ELSE pending_alarm_severity END, consecutive_failures=CASE WHEN $2 THEN 0 ELSE LEAST(consecutive_failures+$5,1000000) END, consecutive_successes=CASE WHEN $2 THEN LEAST(consecutive_successes+1,1000000) ELSE 0 END,status=CASE WHEN $2 AND consecutive_successes+1 >= $4 THEN 'ok' WHEN NOT $2 AND consecutive_failures+$5 >= $3 THEN 'failing' ELSE status END WHERE id=$1 AND enabled"),vec![id.into(),ok.into(),(config.failure_issue_threshold as i32).into(),(config.recovery_threshold as i32).into(),count.into(),config.severity.as_str().into()])).await?;
         Ok(())
     }
     async fn reschedule(

@@ -230,9 +230,10 @@ async fn a_failure_is_raised_at_the_severity_it_was_recorded_at() {
     }
 }
 /// A recorded failure keeps the severity it failed at for the sweep: set
-/// when the run leaves the monitor failing, kept when one is already
-/// waiting, and cleared by a recovery. (End to end:
-/// `a_failure_is_raised_at_the_severity_it_failed_at`.)
+/// when the run leaves the monitor failing, kept when one is already waiting
+/// unless its alarm was resolved since, and cleared by a recovery. (End to
+/// end: `a_failure_is_raised_at_the_severity_it_failed_at` and
+/// `a_resolution_settles_the_severity_waiting_with_it`.)
 #[tokio::test]
 async fn a_failure_records_the_severity_it_failed_at() {
     let db = mock()
@@ -258,7 +259,7 @@ async fn a_failure_records_the_severity_it_failed_at() {
         .find(|statement| statement.sql.starts_with("UPDATE cron_monitors"))
         .expect("the result was recorded");
     assert!(
-        update.sql.contains("pending_alarm_severity=CASE WHEN NOT $2 AND (status='failing' OR consecutive_failures+$5 >= $3) THEN COALESCE(pending_alarm_severity,$6) WHEN $2 AND consecutive_successes+1 >= $4 THEN NULL ELSE pending_alarm_severity END"),
+        update.sql.contains("pending_alarm_severity=CASE WHEN NOT $2 AND (status='failing' OR consecutive_failures+$5 >= $3) THEN CASE WHEN EXISTS(SELECT 1 FROM alarms a WHERE a.id=cron_monitors.alarm_id AND a.status='resolved') THEN $6 ELSE COALESCE(pending_alarm_severity,$6) END WHEN $2 AND consecutive_successes+1 >= $4 THEN NULL ELSE pending_alarm_severity END"),
         "{}",
         update.sql
     );
@@ -608,6 +609,66 @@ async fn a_failure_is_raised_at_the_severity_it_failed_at() {
         .try_get("", "pending_alarm_severity")
         .unwrap();
     assert_eq!(left, None, "the sweep clears what it raised");
+}
+/// Failures recorded before a sweep, with nothing resolved in between, raise
+/// one alarm at the severity of the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_failure_waiting_decides_the_severity() {
+    let Some(real) = Real::new("Synthetic first severity").await else {
+        return;
+    };
+    let slug = "synthetic-first";
+    real.check_in(slug, 'a', "error", Some("critical")).await;
+    real.check_in(slug, 'b', "error", Some("info")).await;
+    real.sync().await;
+    let alarms = real.alarms().await;
+    assert_eq!(alarms.len(), 1);
+    assert_eq!(alarms[0].severity, "critical");
+}
+/// Of several failures recorded before a sweep the first decides the severity,
+/// unless the alarm they followed was resolved in between: that settled the
+/// earlier ones, so the next failure is raised at its own. The same holds
+/// for a monitor still failing below its threshold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resolution_settles_the_severity_waiting_with_it() {
+    let Some(real) = Real::new("Synthetic settled severity").await else {
+        return;
+    };
+    let severity = |severity: &str| serde_json::json!({"config": {"severity": severity}});
+    for (slug, ids, threshold) in [
+        ("synthetic-settled", ['a', 'b', 'c', 'd'], "1"),
+        ("synthetic-settled-below", ['e', 'f', 'g', 'h'], "9"),
+    ] {
+        real.check_in(slug, ids[0], "error", None).await;
+        real.sync().await;
+        let first = real.alarm_of(slug).await;
+        assert_eq!(first.severity, "warning");
+        // Edited, so the check-ins below no longer configure the monitor.
+        real.edit(slug, severity("warning")).await;
+        let monitor = real.monitor(slug).await.id;
+        real.run(
+            &format!("UPDATE cron_monitors SET consecutive_failures=0,config=jsonb_set(config,'{{failure_issue_threshold}}','{threshold}') WHERE id=$1"),
+            monitor,
+        )
+        .await;
+
+        // This failure waits at `warning`; the resolution settles it.
+        real.check_in(slug, ids[1], "error", None).await;
+        real.alarms
+            .resolve_alarm(first.id, Some(real.project))
+            .await
+            .unwrap();
+        real.edit(slug, severity("critical")).await;
+        real.check_in(slug, ids[2], "error", None).await;
+        // No resolution before this one, so the failure above still decides.
+        real.edit(slug, severity("info")).await;
+        real.check_in(slug, ids[3], "error", None).await;
+        assert_eq!(real.monitor(slug).await.status, "failing", "{slug}");
+        real.sync().await;
+        let raised = real.alarm_of(slug).await;
+        assert_ne!(raised.id, first.id, "{slug}");
+        assert_eq!(raised.severity, "critical", "{slug}");
+    }
 }
 /// A monitor whose environment is deleted between its failure and the sweep
 /// raises no alarm, until it fails again after a restoration.
