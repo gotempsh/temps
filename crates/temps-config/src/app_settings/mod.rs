@@ -3012,7 +3012,17 @@ impl AppSettings {
                     serde_json::from_value::<VaultAgentProxySettings>(section.clone()).ok()
                 })
                 .unwrap_or_default();
+            // A standalone proxy starts local containers unless this says
+            // `control-plane`, so an unrelated bad section must not read as
+            // "never recorded". Something that is not a name is kept as
+            // written: the proxy knows no such profile and refuses.
+            let serve_profile = match value.get("serve_profile") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(profile)) => Some(profile.clone()),
+                Some(other) => Some(other.to_string()),
+            };
             Self {
+                serve_profile,
                 anonymous_telemetry_enabled,
                 expose_platform_identity,
                 clickhouse,
