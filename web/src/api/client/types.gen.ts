@@ -4048,6 +4048,197 @@ export type ApplyServiceHealthcheckResponse = {
     service_id: number;
 };
 
+/**
+ * One line of what a change will do.
+ */
+export type ApprovalDetailResponse = {
+    label: string;
+    value: string;
+};
+
+/**
+ * Which requests to list.
+ */
+export type ApprovalListStatus = 'pending' | 'decided' | 'all';
+
+export type ApprovalPersonResponse = {
+    email: string;
+    id: number;
+    name: string;
+};
+
+/**
+ * One field the held request sets.
+ */
+export type ApprovalRequestFieldResponse = {
+    /**
+     * Whether the value, or part of it, is hidden because it is a secret.
+     */
+    masked: boolean;
+    /**
+     * Where it is in the request, such as `services[0].name`.
+     */
+    name: string;
+    /**
+     * Its whole value, or `***` in place of a secret.
+     */
+    value: string;
+};
+
+export type ApprovalRequestListResponse = {
+    items: Array<ApprovalRequestResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+    total_pages: number;
+};
+
+/**
+ * An approval request. The stored request's body is never returned as it is:
+ * `request_fields` lists what it sets, with the secrets hidden.
+ */
+export type ApprovalRequestResponse = {
+    /**
+     * Stable name of the gated action, e.g. `create_project`.
+     */
+    action: string;
+    /**
+     * Whether the caller may also approve it: `can_decide`, the change is
+     * not to their own account, and the session or credential that asked
+     * still stands (it was not revoked and did not expire, and it is not a
+     * token Temps minted for a workload). A request nobody can approve can
+     * still be rejected. Approving also needs a second factor and a
+     * requester who still holds the permission, checked when they try.
+     */
+    can_approve: boolean;
+    /**
+     * Whether the caller asked for it and can still withdraw it.
+     */
+    can_cancel: boolean;
+    /**
+     * Whether the caller may decide it, which always includes rejecting:
+     * it is pending, they hold `approvals:write`, and they neither asked for
+     * it nor created the credential that did.
+     */
+    can_decide: boolean;
+    created_at: string;
+    decided_at?: string | null;
+    decided_by?: ApprovalPersonResponse | null;
+    /**
+     * The approver's note on a rejection.
+     */
+    decision_note?: string | null;
+    /**
+     * What the change will do.
+     */
+    details: Array<ApprovalDetailResponse>;
+    environment_id?: number | null;
+    /**
+     * Why the run failed, or why its outcome is not known.
+     */
+    error?: string | null;
+    expires_at: string;
+    finished_at?: string | null;
+    id: number;
+    issued_credential?: IssuedCredentialResponse | null;
+    project_id?: number | null;
+    /**
+     * Every field the held request sets, whole. Present only when one
+     * request is read by someone who can decide it; values that are secrets
+     * are hidden, their names are not.
+     */
+    request_fields?: Array<ApprovalRequestFieldResponse> | null;
+    /**
+     * HTTP method of the request that runs on approval.
+     */
+    request_method: string;
+    /**
+     * Path of the request that runs on approval.
+     */
+    request_path: string;
+    requested_by?: ApprovalPersonResponse | null;
+    /**
+     * How the requester authenticated: `user_session`, `api_key`,
+     * `cli_token`, `deployment_token` or `unattended`.
+     */
+    requester_kind: string;
+    /**
+     * Permission an approver needs besides `approvals:write`.
+     */
+    required_permission: string;
+    /**
+     * HTTP status the request answered with when it ran.
+     */
+    result_status?: number | null;
+    status: ApprovalRequestStatus;
+    /**
+     * One sentence naming the change.
+     */
+    summary: string;
+};
+
+/**
+ * Lifecycle status of an approval request.
+ */
+export type ApprovalRequestStatus = 'pending' | 'executing' | 'executed' | 'failed' | 'interrupted' | 'rejected' | 'cancelled' | 'expired';
+
+export type ApprovalSettingsResponse = {
+    /**
+     * Hours an approver must have had their second factor and their
+     * administrator role.
+     */
+    approver_mfa_min_age_hours: number;
+    /**
+     * Whether the caller may change these settings.
+     */
+    can_edit: boolean;
+    /**
+     * Whether the gated actions wait for a second person.
+     */
+    enabled: boolean;
+    /**
+     * Administrators other than the caller who could approve now: their
+     * second factor and their administrator role are both at least
+     * `approver_mfa_min_age_hours` old. Saving with approvals on needs one,
+     * counted with the age being saved.
+     */
+    other_eligible_approvers: number;
+    /**
+     * Hours a request waits before it expires.
+     */
+    request_ttl_hours: number;
+};
+
+/**
+ * Whether approvals are on, and what waits for the caller.
+ */
+export type ApprovalsStatusResponse = {
+    /**
+     * Pending requests from other people the caller could decide.
+     */
+    awaiting_my_decision: number;
+    /**
+     * Whether the caller holds `approvals:write`.
+     */
+    can_decide: boolean;
+    /**
+     * Whether second-person approvals are turned on.
+     */
+    configured: boolean;
+    /**
+     * The caller's own pending requests.
+     */
+    my_pending: number;
+    /**
+     * Why not, when they are off.
+     */
+    reason?: string | null;
+    /**
+     * Console path of the setting that turns them on.
+     */
+    setup_path?: string | null;
+};
+
 export type ApproveNodeLabelsRequest = {
     /**
      * The node's `reported_labels` as they were shown. The approval is refused
@@ -24772,6 +24963,20 @@ export type IssuedAgentKeyResponse = {
 };
 
 /**
+ * A credential an approved change made, such as a temporary password.
+ */
+export type IssuedCredentialResponse = {
+    /**
+     * What it is.
+     */
+    label: string;
+    /**
+     * The credential, in plain text.
+     */
+    secret: string;
+};
+
+/**
  * A new workflow credential. `token` is shown this once.
  */
 export type IssuedWorkflowCredentialResponse = {
@@ -36492,6 +36697,13 @@ export type ReinstallWebhookResponse = {
     message: string;
 };
 
+export type RejectApprovalRequest = {
+    /**
+     * Why, for the requester. Optional, at most 500 characters.
+     */
+    note?: string | null;
+};
+
 /**
  * Outcome of an operator-triggered release check.
  */
@@ -46892,6 +47104,18 @@ export type UpdateApplicationWorkspaceRequest = {
     runtime?: string | null;
 };
 
+export type UpdateApprovalSettingsRequest = {
+    /**
+     * 0 to 8760. 0 lets a newly enrolled second factor approve at once.
+     */
+    approver_mfa_min_age_hours: number;
+    enabled: boolean;
+    /**
+     * 1 to 720.
+     */
+    request_ttl_hours: number;
+};
+
 export type UpdateAutoResolveRequest = {
     /**
      * Hours without an event before an issue is resolved, 1 to 720;
@@ -53824,10 +54048,16 @@ export type CreateOidcProviderData = {
 
 export type CreateOidcProviderErrors = {
     /**
+     * Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)
+     */
+    403: ProblemDetails;
+    /**
      * Another OIDC provider already uses that name
      */
     409: unknown;
 };
+
+export type CreateOidcProviderError = CreateOidcProviderErrors[keyof CreateOidcProviderErrors];
 
 export type CreateOidcProviderResponses = {
     /**
@@ -53907,6 +54137,15 @@ export type UpdateOidcProviderData = {
     url: '/admin/oidc/providers/{provider_id}';
 };
 
+export type UpdateOidcProviderErrors = {
+    /**
+     * Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)
+     */
+    403: ProblemDetails;
+};
+
+export type UpdateOidcProviderError = UpdateOidcProviderErrors[keyof UpdateOidcProviderErrors];
+
 export type UpdateOidcProviderResponses = {
     /**
      * OIDC provider updated
@@ -53942,6 +54181,15 @@ export type CreateOidcRoleMappingData = {
     query?: never;
     url: '/admin/oidc/providers/{provider_id}/role-mappings';
 };
+
+export type CreateOidcRoleMappingErrors = {
+    /**
+     * Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)
+     */
+    403: ProblemDetails;
+};
+
+export type CreateOidcRoleMappingError = CreateOidcRoleMappingErrors[keyof CreateOidcRoleMappingErrors];
 
 export type CreateOidcRoleMappingResponses = {
     /**
@@ -54023,6 +54271,15 @@ export type DeleteOidcRoleMappingData = {
     query?: never;
     url: '/admin/oidc/role-mappings/{mapping_id}';
 };
+
+export type DeleteOidcRoleMappingErrors = {
+    /**
+     * Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)
+     */
+    403: ProblemDetails;
+};
+
+export type DeleteOidcRoleMappingError = DeleteOidcRoleMappingErrors[keyof DeleteOidcRoleMappingErrors];
 
 export type DeleteOidcRoleMappingResponses = {
     /**
@@ -61580,6 +61837,339 @@ export type RotateApiKeyResponses = {
 
 export type RotateApiKeyResponse = RotateApiKeyResponses[keyof RotateApiKeyResponses];
 
+export type ListApprovalRequestsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * `pending` (default), `decided` or `all`.
+         */
+        status?: ApprovalListStatus | null;
+        /**
+         * Only the requests about this project.
+         */
+        project_id?: number | null;
+        /**
+         * Page number, starting at 1.
+         */
+        page?: number | null;
+        /**
+         * Requests per page: 20 by default, 100 at most.
+         */
+        page_size?: number | null;
+    };
+    url: '/approvals/requests';
+};
+
+export type ListApprovalRequestsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListApprovalRequestsResponses = {
+    /**
+     * A page of approval requests, newest first
+     */
+    200: ApprovalRequestListResponse;
+};
+
+export type ListApprovalRequestsResponse = ListApprovalRequestsResponses[keyof ListApprovalRequestsResponses];
+
+export type GetApprovalRequestData = {
+    body?: never;
+    path: {
+        /**
+         * Approval request ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/approvals/requests/{id}';
+};
+
+export type GetApprovalRequestErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * No such request, or not one the caller may see
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetApprovalRequestResponses = {
+    /**
+     * The approval request
+     */
+    200: ApprovalRequestResponse;
+};
+
+export type GetApprovalRequestResponse = GetApprovalRequestResponses[keyof GetApprovalRequestResponses];
+
+export type ApproveApprovalRequestData = {
+    body?: never;
+    path: {
+        /**
+         * Approval request ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/approvals/requests/{id}/approve';
+};
+
+export type ApproveApprovalRequestErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * The caller cannot approve this request: they asked for it, are not on a browser session, lack a permission, are the account it changes, hold a password they reset for the requester, or their second factor or administrator role is missing or too recent
+     */
+    403: unknown;
+    /**
+     * Approval request not found
+     */
+    404: unknown;
+    /**
+     * The request was already decided, expired, or its requester no longer exists or no longer holds the permission it needs
+     */
+    409: unknown;
+    /**
+     * Verify the second factor in this session, then retry
+     */
+    428: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+    /**
+     * The server is still starting; retry shortly
+     */
+    503: unknown;
+};
+
+export type ApproveApprovalRequestResponses = {
+    /**
+     * Approved; `status` is `executed`, or `failed` with `error`
+     */
+    200: ApprovalRequestResponse;
+};
+
+export type ApproveApprovalRequestResponse = ApproveApprovalRequestResponses[keyof ApproveApprovalRequestResponses];
+
+export type CancelApprovalRequestData = {
+    body?: never;
+    path: {
+        /**
+         * Approval request ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/approvals/requests/{id}/cancel';
+};
+
+export type CancelApprovalRequestErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Only the account that asked can cancel
+     */
+    403: unknown;
+    /**
+     * Approval request not found
+     */
+    404: unknown;
+    /**
+     * The request was already decided
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type CancelApprovalRequestResponses = {
+    /**
+     * Cancelled; nothing ran
+     */
+    200: ApprovalRequestResponse;
+};
+
+export type CancelApprovalRequestResponse = CancelApprovalRequestResponses[keyof CancelApprovalRequestResponses];
+
+export type RejectApprovalRequestData = {
+    body: RejectApprovalRequest;
+    path: {
+        /**
+         * Approval request ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/approvals/requests/{id}/reject';
+};
+
+export type RejectApprovalRequestErrors = {
+    /**
+     * The note is too long
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * The caller asked for this request, or is not on a browser session
+     */
+    403: unknown;
+    /**
+     * Approval request not found
+     */
+    404: unknown;
+    /**
+     * The request was already decided or expired
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type RejectApprovalRequestResponses = {
+    /**
+     * Rejected; nothing ran
+     */
+    200: ApprovalRequestResponse;
+};
+
+export type RejectApprovalRequestResponse = RejectApprovalRequestResponses[keyof RejectApprovalRequestResponses];
+
+export type GetApprovalSettingsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/approvals/settings';
+};
+
+export type GetApprovalSettingsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetApprovalSettingsResponses = {
+    /**
+     * The approval settings
+     */
+    200: ApprovalSettingsResponse;
+};
+
+export type GetApprovalSettingsResponse = GetApprovalSettingsResponses[keyof GetApprovalSettingsResponses];
+
+export type UpdateApprovalSettingsData = {
+    body: UpdateApprovalSettingsRequest;
+    path?: never;
+    query?: never;
+    url: '/approvals/settings';
+};
+
+export type UpdateApprovalSettingsErrors = {
+    /**
+     * A value is out of range
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, or `APPROVAL_REQUIRED`: approvals are on, so the change was recorded and waits for a second person
+     */
+    403: unknown;
+    /**
+     * Approvals cannot be on under these settings: no other administrator has a second factor and the administrator role for as long as they ask (`APPROVALS_NO_ELIGIBLE_APPROVER`); or the settings changed after this save was checked (`APPROVAL_SETTINGS_CHANGED`), or an approved change no longer matches them (`APPROVED_CHANGE_STALE`); nothing was saved
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateApprovalSettingsResponses = {
+    /**
+     * Settings saved
+     */
+    200: ApprovalSettingsResponse;
+};
+
+export type UpdateApprovalSettingsResponse = UpdateApprovalSettingsResponses[keyof UpdateApprovalSettingsResponses];
+
+export type GetApprovalsStatusData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/approvals/status';
+};
+
+export type GetApprovalsStatusErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetApprovalsStatusResponses = {
+    /**
+     * Whether approvals are on and what is waiting
+     */
+    200: ApprovalsStatusResponse;
+};
+
+export type GetApprovalsStatusResponse = GetApprovalsStatusResponses[keyof GetApprovalsStatusResponses];
+
 export type ListAuditLogsData = {
     body?: never;
     path?: never;
@@ -64235,6 +64825,21 @@ export type EnrollCloudData = {
     url: '/cloud/enroll';
 };
 
+export type EnrollCloudErrors = {
+    /**
+     * The enrollment code is empty
+     */
+    400: unknown;
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission, or `APPROVAL_NOT_AVAILABLE`: Cloud console access is on and approvals are on, so linking another organization would let its administrators in without a second person's approval
+     */
+    403: unknown;
+};
+
 export type EnrollCloudResponses = {
     200: CloudStatus;
 };
@@ -64246,6 +64851,17 @@ export type UpdateCloudFeaturesData = {
     path?: never;
     query?: never;
     url: '/cloud/features';
+};
+
+export type UpdateCloudFeaturesErrors = {
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission, or `APPROVAL_REQUIRED`: turning console access on lets the administrators of the linked Cloud organization sign in here, and now waits for a second person's approval
+     */
+    403: unknown;
 };
 
 export type UpdateCloudFeaturesResponses = {
@@ -75362,7 +75978,7 @@ export type ExecuteImportErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: second-person approvals are on and an import cannot be held for approval
      */
     403: unknown;
 };
@@ -86938,7 +87554,7 @@ export type CreateProjectErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)
+     * Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created
      */
     403: unknown;
     /**
@@ -87058,7 +87674,7 @@ export type CreateProjectFromTemplateErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions, or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)
+     * Insufficient permissions, or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created
      */
     403: unknown;
     /**
@@ -87205,13 +87821,17 @@ export type UpdateProjectErrors = {
      */
     401: unknown;
     /**
-     * Forbidden
+     * Forbidden; or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made
      */
     403: unknown;
     /**
      * Project not found
      */
     404: unknown;
+    /**
+     * The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -87314,7 +87934,7 @@ export type UpdateComposeSecurityErrors = {
      */
     400: unknown;
     /**
-     * Instance administrator required
+     * Instance administrator required, or the change now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`)
      */
     403: unknown;
     /**
@@ -87632,13 +88252,17 @@ export type ChangeProjectSourceErrors = {
      */
     401: unknown;
     /**
-     * Forbidden
+     * Forbidden; or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made
      */
     403: unknown;
     /**
      * Project not found
      */
     404: unknown;
+    /**
+     * The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -87676,7 +88300,7 @@ export type TriggerProjectPipelineErrors = {
      */
     401: unknown;
     /**
-     * Deployment permission or scope denied
+     * Deployment permission or scope denied, or `APPROVAL_REQUIRED`: the environment is protected and the deployment now waits for a second person's approval
      */
     403: unknown;
     /**
@@ -95490,6 +96114,14 @@ export type PromoteDeploymentErrors = {
      */
     400: unknown;
     /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or `APPROVAL_REQUIRED`: the target environment is protected and the promotion now waits for a second person's approval
+     */
+    403: unknown;
+    /**
      * Project, deployment, or target environment not found
      */
     404: unknown;
@@ -95574,7 +96206,7 @@ export type RollbackToDeploymentErrors = {
      */
     401: unknown;
     /**
-     * Missing permission or project access
+     * Missing permission or project access, or `APPROVAL_REQUIRED`: the environment is protected and the rollback now waits for a second person's approval
      */
     403: unknown;
     /**
@@ -97092,11 +97724,19 @@ export type CreateEnvironmentErrors = {
      */
     400: unknown;
     /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access, or `APPROVAL_REQUIRED`: a deleted environment with this name would come back, with its variables and secrets, on another branch, and that now waits for a second person's approval
+     */
+    403: unknown;
+    /**
      * Project not found
      */
     404: unknown;
     /**
-     * An environment with this name already exists in the project
+     * An environment with this name already exists in the project, or `APPROVED_CHANGE_STALE` / `ENVIRONMENT_RESTORE_NOT_CHECKED`: the deleted environment it would restore changed meanwhile
      */
     409: ProblemDetails;
     /**
@@ -97567,13 +98207,17 @@ export type UpdateEnvironmentSettingsErrors = {
      */
     401: unknown;
     /**
-     * Missing environments:write, or containers:exec when container_exec_enabled is sent
+     * Missing environments:write, or containers:exec when container_exec_enabled is sent; or `APPROVAL_REQUIRED`: the change of branch, or the removal of the environment's protection, now waits for a second person's approval and nothing was saved
      */
     403: unknown;
     /**
      * Project or environment not found
      */
     404: unknown;
+    /**
+     * The environment's settings changed after this request was checked (`error_code` `ENVIRONMENT_SETTINGS_CHANGED`), or an approved save no longer matches the environment it was held against (`APPROVED_CHANGE_STALE`); nothing was saved
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -98510,7 +99154,7 @@ export type DeployFromImageErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or `APPROVAL_REQUIRED`: the environment is protected and the deployment now waits for a second person's approval
      */
     403: unknown;
     /**
@@ -98576,7 +99220,7 @@ export type DeployFromImageUploadErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: the environment is protected, approvals are on, and an upload cannot be held for approval
      */
     403: unknown;
     /**
@@ -98680,6 +99324,10 @@ export type DeployFromUploadedSourceErrors = {
      */
     400: unknown;
     /**
+     * Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: the environment is protected, approvals are on, and an upload cannot be held for approval
+     */
+    403: unknown;
+    /**
      * Project or environment not found
      */
     404: unknown;
@@ -98770,7 +99418,7 @@ export type DeployFromStaticErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or `APPROVAL_REQUIRED`: the environment is protected and the deployment now waits for a second person's approval
      */
     403: unknown;
     /**
@@ -105908,13 +106556,17 @@ export type UpdateGitSettingsErrors = {
      */
     401: unknown;
     /**
-     * Forbidden
+     * Forbidden; or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made
      */
     403: unknown;
     /**
      * Project not found
      */
     404: unknown;
+    /**
+     * The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -111296,13 +111948,17 @@ export type UpdateProjectSettingsErrors = {
      */
     401: unknown;
     /**
-     * Forbidden, or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)
+     * Forbidden, or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045); or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made
      */
     403: unknown;
     /**
      * Project not found
      */
     404: unknown;
+    /**
+     * The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed
+     */
+    409: unknown;
     /**
      * The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)
      */
@@ -120875,6 +121531,10 @@ export type CreateUserErrors = {
      */
     400: unknown;
     /**
+     * users:manage required, or a second person must approve it first (`APPROVAL_REQUIRED`); with a `password` it cannot wait and is refused (`APPROVAL_NOT_AVAILABLE`)
+     */
+    403: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -121182,7 +121842,7 @@ export type UpdateUserErrors = {
      */
     401: unknown;
     /**
-     * Forbidden - Non-admin attempt
+     * Forbidden - Non-admin attempt, or a second person must approve a new email address first (`APPROVAL_REQUIRED`)
      */
     403: unknown;
     /**
@@ -121226,7 +121886,7 @@ export type ResetUserMfaErrors = {
      */
     401: unknown;
     /**
-     * users:manage required, or attempted to reset your own MFA (use DELETE /users/me/mfa)
+     * users:manage required, or attempted to reset your own MFA (use DELETE /users/me/mfa), or a second person must approve it first (`APPROVAL_REQUIRED`)
      */
     403: unknown;
     /**
@@ -121274,7 +121934,7 @@ export type ResetUserPasswordErrors = {
      */
     401: unknown;
     /**
-     * users:manage required, or attempted to reset your own password (use POST /users/me/password)
+     * users:manage required, or attempted to reset your own password (use POST /users/me/password), or a second person must approve it first (`APPROVAL_REQUIRED`)
      */
     403: unknown;
     /**
@@ -121326,7 +121986,7 @@ export type RestoreUserErrors = {
      */
     401: unknown;
     /**
-     * Forbidden - Non-admin attempt
+     * Forbidden - Non-admin attempt, or a second person must approve it first (`APPROVAL_REQUIRED`)
      */
     403: unknown;
     /**
@@ -121374,7 +122034,7 @@ export type AssignRoleErrors = {
      */
     401: unknown;
     /**
-     * Admin role required or self-modification forbidden
+     * Admin role required, self-modification forbidden, or a second person must approve it first (`APPROVAL_REQUIRED`)
      */
     403: unknown;
     /**

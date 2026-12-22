@@ -85,6 +85,6 @@ Change the approval settings; while approvals are on, the change itself waits fo
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--enabled <bool>` | true or false | - | No |
-| `--approver-mfa-min-age-hours <n>` | How long an approver must have had a second factor | - | No |
+| `--approver-mfa-min-age-hours <n>` | How long an approver must have had a second factor and the administrator role | - | No |
 | `--request-ttl-hours <n>` | How long a request waits before it expires | - | No |
 | `--json` | Output in JSON format | - | No |

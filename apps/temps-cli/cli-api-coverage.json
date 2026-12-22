@@ -222,6 +222,13 @@
         "POST /vault-agent/sessions",
         "POST /vault-agent/sessions/{session_id}/renew"
       ]
+    },
+    {
+      "reason": "Deciding a second-person approval (ADR-136) needs a signed-in browser session with a recently verified second factor; API keys and CLI tokens can request a change and follow or cancel it (`temps approvals`), but are refused as approvers by design.",
+      "entries": [
+        "POST /approvals/requests/{id}/approve",
+        "POST /approvals/requests/{id}/reject"
+      ]
     }
   ]
 }

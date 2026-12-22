@@ -10,6 +10,7 @@ import {
   parseListStatus,
   parseNonNegativeInt,
   parsePositiveInt,
+  requestFieldLines,
   settingsUpdate,
 } from './index.js'
 
@@ -96,6 +97,26 @@ describe('formatPerson', () => {
     expect(formatPerson({ id: 1, name: 'Ada', email: 'ada@example.com' })).toBe('Ada')
     expect(formatPerson({ id: 1, name: '', email: 'ada@example.com' })).toBe('ada@example.com')
     expect(formatPerson(null)).toBe('-')
+  })
+})
+
+describe('requestFieldLines', () => {
+  test('lists every field whole and marks the hidden ones', () => {
+    expect(
+      requestFieldLines({
+        request_fields: [
+          { name: 'command', value: '["sh","-c","x"]', masked: false },
+          { name: 'environment.TOKEN', value: '***', masked: true },
+        ],
+      }),
+    ).toEqual([
+      ['command', '["sh","-c","x"]'],
+      ['environment.TOKEN', '*** (secret, hidden)'],
+    ])
+  })
+
+  test('is empty for someone who cannot decide', () => {
+    expect(requestFieldLines({})).toEqual([])
   })
 })
 

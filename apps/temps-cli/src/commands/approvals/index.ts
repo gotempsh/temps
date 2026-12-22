@@ -112,7 +112,7 @@ export function registerApprovalsCommands(program: Command): void {
       'Change the approval settings; while approvals are on, the change itself waits for approval',
     )
     .option('--enabled <bool>', 'true or false')
-    .option('--approver-mfa-min-age-hours <n>', 'How long an approver must have had a second factor')
+    .option('--approver-mfa-min-age-hours <n>', 'How long an approver must have had a second factor and the administrator role')
     .option('--request-ttl-hours <n>', 'How long a request waits before it expires')
     .option('--json', 'Output in JSON format')
     .action(settingsSetAction)
@@ -135,6 +135,19 @@ export function decisionHint(request: {
   return request.can_approve
     ? 'Approve or reject it in the console: Settings → Approvals'
     : 'It cannot be approved (the credential that asked no longer stands); reject it in the console: Settings → Approvals'
+}
+
+/**
+ * Every field the held request sets, which the server lists only for someone
+ * who can decide it. Secrets keep their name and hide their value.
+ */
+export function requestFieldLines(
+  request: Pick<ApprovalRequestResponse, 'request_fields'>,
+): Array<[string, string]> {
+  return (request.request_fields ?? []).map((field) => [
+    field.name,
+    field.masked ? `${field.value} (secret, hidden)` : field.value,
+  ])
 }
 
 /** A positive whole number from a flag, or an error naming the flag. */
@@ -386,6 +399,12 @@ function printRequest(request: ApprovalRequestResponse): void {
   if (request.error) keyValue('Error', request.error)
   for (const detail of request.details) {
     keyValue(detail.label, detail.value)
+  }
+  const fields = requestFieldLines(request)
+  if (fields.length > 0) {
+    newline()
+    header('What the request sets')
+    for (const [name, value] of fields) keyValue(name, value)
   }
   const hint = decisionHint(request)
   if (hint) info(hint)
