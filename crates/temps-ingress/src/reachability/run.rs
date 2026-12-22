@@ -139,6 +139,14 @@ impl ServiceEntryHost {
     }
 }
 
+/// The Serve entry a worker serves an address with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServingEntry {
+    pub address_id: String,
+    /// The `svc:` name, for an address at a Service.
+    pub service: Option<String>,
+}
+
 /// What a confirmed Service delete did (ADR 065 D4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceDeletion {
@@ -490,8 +498,8 @@ pub trait ProviderRun: Send + Sync {
     async fn last_to_use(&self, _run_id: i32, _resource: &RunResource) -> Result<bool, String> {
         Ok(false)
     }
-    /// Whether the address `resource` serves still answers through it though
-    /// it left this run's environment, or took another hostname.
+    /// Whether the address `resource` serves still answers through it, by the
+    /// same hostname, though it left this run's environment.
     async fn serves_moved_address(&self, _resource: &RunResource) -> Result<bool, String> {
         Ok(false)
     }
@@ -2988,8 +2996,9 @@ async fn last_entry(
     })
 }
 
-/// Why undo keeps the Serve entry of an address that moved away since.
-pub const SERVES_MOVED_ADDRESS: &str = "the address was moved or renamed since this run set it up, and still answers through this entry";
+/// Why undo keeps the Serve entry of an address that moved away since. Taking
+/// it off later is `serve_entries::retire_unused`'s.
+pub const SERVES_MOVED_ADDRESS: &str = "the address was moved to another project or environment since this run set it up, and still answers through this entry; Temps takes the entry off once the address no longer uses it";
 
 /// Why undo keeps an address that moved away since the run attached it.
 pub const ADDRESS_MOVED: &str = "it was moved to another project or environment since this run attached it, so it is no longer this run's to remove";
@@ -4225,6 +4234,10 @@ mod tests {
         credential_kept: Option<String>,
         /// Workers with no active Serve entry for the address.
         not_serving: Vec<i32>,
+        /// The Service the workers serve the address at, if it is one's.
+        serving_service: Option<String>,
+        /// An address signs people in through the run's Access app.
+        access_app_in_use: bool,
         /// Another setup uses the run's Serve entry too.
         serve_shared: bool,
         /// The address left the run's environment, bound to its worker still.
@@ -4701,16 +4714,30 @@ mod tests {
             self.log(format!("only_serve_reference {node_id} {address_id}"));
             Ok(!self.serve_shared)
         }
-        async fn address_on(&self, node_id: i32, address_id: &str) -> Result<bool, String> {
-            self.log(format!("address_on {node_id} {address_id}"));
+        async fn address_on(
+            &self,
+            node_id: i32,
+            address_id: &str,
+            hostname: &str,
+        ) -> Result<bool, String> {
+            self.log(format!("address_on {node_id} {address_id} {hostname}"));
             Ok(self.serves_moved)
         }
-        async fn node_serves(&self, node_id: i32, hostname: &str) -> Result<bool, String> {
-            self.log(format!("node_serves {node_id} {hostname}"));
-            if self.fail.contains(&"node_serves") {
-                return Err("node_serves broke".into());
+        async fn serving_entry(
+            &self,
+            node_id: i32,
+            hostname: &str,
+        ) -> Result<Option<ServingEntry>, String> {
+            self.log(format!("serving_entry {node_id} {hostname}"));
+            if self.fail.contains(&"serving_entry") {
+                return Err("serving_entry broke".into());
             }
-            Ok(!self.not_serving.contains(&node_id))
+            Ok(
+                (!self.not_serving.contains(&node_id)).then(|| ServingEntry {
+                    address_id: "custom:50".into(),
+                    service: self.serving_service.clone(),
+                }),
+            )
         }
         async fn nodes_serving(
             &self,
@@ -4870,6 +4897,10 @@ mod tests {
                 .expect("lock")
                 .retain(|a| a.id != id);
             Ok(())
+        }
+        async fn access_app_in_use(&self, _provider_id: i32, _id: &str) -> Result<bool, String> {
+            self.result("access_app_in_use")?;
+            Ok(self.access_app_in_use)
         }
         async fn check_token(&self, _token: &str, _zone: &str) -> TokenCheckResult {
             self.log("check_token");
@@ -5272,6 +5303,58 @@ mod tests {
             .calls()
             .contains(&"delete_access_app 7 app-1".to_string()));
         assert_eq!(journal[0].state, JournalState::Absent);
+    }
+
+    /// An address that moved to another environment still signs people in
+    /// through the app: without it nobody could, so undo leaves it and says
+    /// so, even one the user said to delete. When Temps cannot tell, undo
+    /// stops there.
+    #[tokio::test]
+    async fn undo_never_deletes_an_access_app_an_address_still_uses() {
+        let ops = |in_use: bool, fail: Vec<&'static str>| {
+            let ops = Fake {
+                access_app_in_use: in_use,
+                fail,
+                ..Default::default()
+            };
+            ops.access_apps.lock().expect("lock").push(access_app_named(
+                "app-1",
+                "temps-myapp.example.com-abcd",
+                "myapp.example.com",
+                "policy-v1",
+            ));
+            ops
+        };
+        let deleted = |ops: &Fake| {
+            ops.calls()
+                .iter()
+                .any(|c| c.starts_with("delete_access_app"))
+        };
+        for decision in [None, Some(Decision::Overwrite)] {
+            let ops = ops(true, vec![]);
+            let mut journal = access_journal();
+            journal[0].undo_decision = decision;
+            let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
+            assert!(outcome.stopped.is_none(), "{outcome:?}");
+            assert!(!deleted(&ops));
+            assert!(
+                outcome.results[0]
+                    .kept
+                    .as_deref()
+                    .is_some_and(|why| why.contains("still signs people in through it")),
+                "{outcome:?}"
+            );
+        }
+
+        let ops = ops(false, vec!["access_app_in_use"]);
+        let mut journal = access_journal();
+        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
+        assert!(
+            matches!(&outcome.stopped, Some(Stop::Failed(why)) if why.contains("Undo again to retry")),
+            "{outcome:?}"
+        );
+        assert!(!deleted(&ops));
+        assert_eq!(journal[0].state, JournalState::Done);
     }
 
     #[tokio::test]
@@ -5844,6 +5927,69 @@ mod tests {
         ]
     }
 
+    /// ADR 065 D4: a worker serves a Service's address only once the
+    /// tailnet's admin approved it as the Service's host. Undoing a move
+    /// goes back to an approved worker, never to one waiting for approval,
+    /// one that is not a host, or one Temps cannot tell about.
+    #[tokio::test]
+    async fn undo_goes_back_to_a_service_host_only_once_it_is_approved() {
+        let entry = |node_id: i32, id: &str| ServiceEntryHost {
+            node_id,
+            tailscale_node_id: Some(id.into()),
+            dns_name: None,
+            ..homelab_entry()
+        };
+        let ops = |hosts: Vec<ServiceHost>, fail: Vec<&'static str>| Fake {
+            serving_service: Some("svc:myapp".into()),
+            service_entries: Mutex::new(vec![entry(1, "nONE"), entry(2, "nTWO")]),
+            service_hosts: Mutex::new(hosts),
+            fail,
+            ..Default::default()
+        };
+        let two = || host("nTWO", "two.example.ts.net", Some(false));
+        let one = |approved| host("nONE", "one.example.ts.net", approved);
+        for (ops, stops_with) in [
+            (ops(vec![one(Some(true)), two()], vec![]), None),
+            (
+                ops(vec![one(Some(false)), two()], vec![]),
+                Some("no worker serves"),
+            ),
+            (
+                ops(vec![one(None), two()], vec![]),
+                Some("no worker serves"),
+            ),
+            (ops(vec![two()], vec![]), Some("no worker serves")),
+            (
+                ops(vec![one(Some(true)), two()], vec!["service_entries"]),
+                Some("database is down"),
+            ),
+        ] {
+            let mut journal = moved_between_workers();
+            let RunResource::AddressAudience { before, after, .. } =
+                journal[1].resource.clone().expect("resource")
+            else {
+                panic!("an audience");
+            };
+            *ops.audience.lock().expect("lock") = Some(after.clone());
+            *ops.dns.lock().expect("lock") = Some(record("203.0.113.5", Some(9), "written"));
+            let outcome = undo(&mut journal, &ops, 9, &Journaled::default()).await;
+            let now = ops.audience.lock().expect("lock").clone();
+            match stops_with {
+                None => {
+                    assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
+                    assert_eq!(now, Some(before));
+                }
+                Some(why) => {
+                    assert!(
+                        matches!(&outcome.stopped, Some(Stop::Failed(e)) if e.contains(why)),
+                        "{outcome:?}"
+                    );
+                    assert_eq!(now, Some(after));
+                }
+            }
+        }
+    }
+
     /// Undo never binds an address to a worker without asking: when no
     /// worker serves it now, or Temps cannot tell, it stops there. Nothing
     /// is written, the entry stays to retry, and nothing older is undone.
@@ -5854,12 +6000,12 @@ mod tests {
             ..Default::default()
         };
         let unknown = Fake {
-            fail: vec!["node_serves"],
+            fail: vec!["serving_entry"],
             ..Default::default()
         };
         for (ops, why) in [
             (nowhere, "no worker serves myapp.example.com now"),
-            (unknown, "node_serves broke"),
+            (unknown, "serving_entry broke"),
         ] {
             let journal = moved_between_workers();
             let RunResource::AddressAudience { after, .. } =
@@ -5974,7 +6120,7 @@ mod tests {
 
         // Not being able to tell stops there too.
         let unknown = Fake {
-            fail: vec!["node_serves"],
+            fail: vec!["serving_entry"],
             ..stranded(Some(on(2)))
         };
         let outcome = undo(&mut journal(), &unknown, 9, &Journaled::default()).await;

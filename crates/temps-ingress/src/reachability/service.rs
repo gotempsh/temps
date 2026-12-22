@@ -369,7 +369,8 @@ impl ReachabilityService {
     /// A run no task of this process is carrying (Temps restarted during
     /// it) cannot finish by itself: mark it `recovering`, resolve every
     /// pending journal entry by lookup, then mark it `interrupted` so it can
-    /// be resumed or undone. Also purges expired plans.
+    /// be resumed or undone. Also purges expired plans, and Serve entries an
+    /// undo left to an address that no longer uses them.
     pub async fn reconcile(&self) {
         let db = self.deps.db.as_ref();
         match reachability_plans::Entity::delete_many()
@@ -385,6 +386,14 @@ impl ReachabilityService {
             }
             Ok(_) => {}
             Err(error) => warn!(%error, "could not purge expired reachability plans"),
+        }
+        match super::serve_entries::retire_unused(db).await {
+            Ok(retired) if retired > 0 => info!(
+                retired,
+                "taking Serve entries no address uses any more off their workers"
+            ),
+            Ok(_) => {}
+            Err(error) => warn!(%error, "could not retire unused Serve entries"),
         }
         let orphans = match reachability_runs::Entity::find()
             .filter(reachability_runs::Column::State.is_in(UNFINISHED))
@@ -6813,6 +6822,8 @@ mod tests {
         let (project_id, environment_id) = seed_environment(db, "undo-move").await;
         let first = seed_worker(db, "worker-1", "10.100.0.11").await;
         let second = seed_worker(db, "worker-2", "10.100.0.12").await;
+        worker_says(db, first.id, &able_to_serve(), 0).await;
+        worker_says(db, second.id, &able_to_serve(), 0).await;
         let domain = seed_custom_domain(db, project_id, environment_id, "myapp.example.com").await;
         let address_id = format!("custom:{}", domain.id);
         seed_earlier_setup(
@@ -6902,6 +6913,8 @@ mod tests {
         let (project_id, environment_id) = seed_environment(db, "undo-resumed").await;
         let first = seed_worker(db, "worker-1", "10.100.0.11").await;
         let second = seed_worker(db, "worker-2", "10.100.0.12").await;
+        worker_says(db, first.id, &able_to_serve(), 0).await;
+        worker_says(db, second.id, &able_to_serve(), 0).await;
         let domain = seed_custom_domain(db, project_id, environment_id, "myapp.example.com").await;
         let address_id = format!("custom:{}", domain.id);
         let on_first = seed_earlier_setup(
@@ -7259,6 +7272,47 @@ mod tests {
         .expect("worker")
     }
 
+    /// What the agent of a worker that can serve reports of its Tailscale.
+    fn able_to_serve() -> temps_core::tailnet::TailscaleReport {
+        temps_core::tailnet::TailscaleReport {
+            consent: true,
+            root: true,
+            state: temps_core::tailnet::TailscaleState::Ready,
+            backend_state: Some("Running".into()),
+            dns_name: Some("worker.example.ts.net".into()),
+            magic_dns: true,
+            cert_domains: vec!["worker.example.ts.net".into()],
+            ..Default::default()
+        }
+    }
+
+    /// Worker `node_id`'s last report, received `minutes_ago`.
+    async fn worker_says(
+        db: &sea_orm::DatabaseConnection,
+        node_id: i32,
+        report: &temps_core::tailnet::TailscaleReport,
+        minutes_ago: i64,
+    ) {
+        use sea_orm::{ActiveModelTrait, Set};
+        node_public_ingress::Entity::delete_by_id(node_id)
+            .exec(db)
+            .await
+            .expect("the report before");
+        let at = Utc::now() - chrono::Duration::minutes(minutes_ago);
+        node_public_ingress::ActiveModel {
+            node_id: Set(node_id),
+            http_port: Set(80),
+            https_port: Set(443),
+            tailscale: Set(Some(serde_json::to_value(report).expect("report"))),
+            created_at: Set(at),
+            updated_at: Set(at),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("report");
+    }
+
     /// ADR 065 D4: a Serve address moved from worker A to B, then back to A.
     /// Undoing the move to B first takes B's entry away; undoing the move
     /// back then keeps the address on A, which still serves it, instead of
@@ -7275,6 +7329,8 @@ mod tests {
         let (project_id, environment_id) = seed_environment(db, "undo-move-back").await;
         let a = seed_worker(db, "worker-a", "10.100.0.21").await;
         let b = seed_worker(db, "worker-b", "10.100.0.22").await;
+        worker_says(db, a.id, &able_to_serve(), 0).await;
+        worker_says(db, b.id, &able_to_serve(), 0).await;
         let host = "myapp.example.com";
         let domain = seed_custom_domain(db, project_id, environment_id, host).await;
         let address_id = format!("custom:{}", domain.id);
@@ -7588,6 +7644,8 @@ mod tests {
         use sea_orm::{ActiveModelTrait, Set};
         let a = seed_worker(db, "worker-a", "10.100.0.31").await;
         let b = seed_worker(db, "worker-b", "10.100.0.32").await;
+        worker_says(db, a.id, &able_to_serve(), 0).await;
+        worker_says(db, b.id, &able_to_serve(), 0).await;
         let domain = seed_custom_domain(db, project_id, environment_id, host).await;
         let address_id = format!("custom:{}", domain.id);
         let on = |node: i32| AddressAudience {
@@ -7744,9 +7802,10 @@ mod tests {
 
     /// Worker A still has an active Serve entry for an address moved to B,
     /// but does not serve it: its agent reported a conflict or an error, or
-    /// has not reported, or its last report says Serve is not ready, or A
-    /// left the cluster. Undoing the move never counts on it, so B keeps the
-    /// only working entry. Applied on a worker still there, it does count.
+    /// has not reported, or its last report says Serve is not ready or is too
+    /// old to tell, or A is offline or left the cluster. Undoing the move
+    /// never counts on it, so B keeps the only working entry. Applied on a
+    /// worker that is up and able to serve, it does count.
     #[tokio::test]
     async fn undo_counts_only_a_worker_that_really_serves_the_address() {
         use sea_orm::{ActiveModelTrait, Set};
@@ -7770,9 +7829,10 @@ mod tests {
         };
         let (run, entry) = (&seeded.run, &seeded.entry);
         let serves = || async {
-            super::super::serve_entries::serves_on(db, seeded.a.id, host)
+            super::super::serve_entries::serving_entry(db, seeded.a.id, host, Utc::now())
                 .await
                 .expect("read")
+                .is_some()
         };
 
         for said in [
@@ -7791,36 +7851,37 @@ mod tests {
             .expect("applied");
         assert!(serves().await);
 
-        // What A's agent last said about the machine's Tailscale.
-        let mut facts = temps_core::tailnet::TailscaleReport {
-            consent: true,
-            root: true,
-            state: temps_core::tailnet::TailscaleState::Ready,
+        // What A's agent last said of the machine's Tailscale, and when.
+        let stopped = temps_core::tailnet::TailscaleReport {
             backend_state: Some("Stopped".into()),
-            dns_name: Some("worker-a.example.ts.net".into()),
-            magic_dns: true,
-            cert_domains: vec!["worker-a.example.ts.net".into()],
-            ..Default::default()
+            ..able_to_serve()
         };
-        let now = Utc::now();
-        let said = node_public_ingress::ActiveModel {
-            node_id: Set(seeded.a.id),
-            http_port: Set(80),
-            https_port: Set(443),
-            tailscale: Set(Some(serde_json::to_value(&facts).expect("facts"))),
-            created_at: Set(now),
-            updated_at: Set(now),
-            ..Default::default()
+        for (facts, minutes_ago, why) in [
+            (stopped, 0, "Tailscale is stopped there"),
+            (able_to_serve(), 21, "the report is too old to tell"),
+        ] {
+            worker_says(db, seeded.a.id, &facts, minutes_ago).await;
+            assert!(!serves().await, "{why}");
+            undo_leaves_the_entry(db, &service, run, entry.id, seeded.domain.id, seeded.b.id).await;
         }
-        .insert(db)
-        .await
-        .expect("A's report");
-        assert!(!serves().await, "Tailscale is stopped there");
+        node_public_ingress::Entity::delete_by_id(seeded.a.id)
+            .exec(db)
+            .await
+            .expect("no report");
+        assert!(!serves().await, "it never said it can serve");
+        worker_says(db, seeded.a.id, &able_to_serve(), 0).await;
+        assert!(serves().await);
+
+        // Offline at once, long before its last report is too old.
+        let with_status = |status: &str| {
+            let mut row: nodes::ActiveModel = seeded.a.clone().into();
+            row.status = Set(status.into());
+            row
+        };
+        with_status("offline").update(db).await.expect("offline");
+        assert!(!serves().await, "A is offline");
         undo_leaves_the_entry(db, &service, run, entry.id, seeded.domain.id, seeded.b.id).await;
-        facts.backend_state = Some("Running".into());
-        let mut said: node_public_ingress::ActiveModel = said.into();
-        said.tailscale = Set(Some(serde_json::to_value(&facts).expect("facts")));
-        said.update(db).await.expect("running again");
+        with_status("active").update(db).await.expect("back");
         assert!(serves().await);
 
         nodes::Entity::delete_by_id(seeded.a.id)
@@ -7970,6 +8031,194 @@ mod tests {
             .expect("read")
             .expect("address");
         assert_eq!(now.private_node_id, Some(seeded.b.id));
+    }
+
+    /// Attach `domain_id` to another project, which keeps its worker.
+    async fn move_to_project(
+        db: &sea_orm::DatabaseConnection,
+        domain_id: i32,
+        project_id: i32,
+        environment_id: i32,
+    ) {
+        use sea_orm::{ActiveModelTrait, Set};
+        project_custom_domains::ActiveModel {
+            id: Set(domain_id),
+            project_id: Set(project_id),
+            environment_id: Set(environment_id),
+            ..Default::default()
+        }
+        .update(db)
+        .await
+        .expect("moved");
+    }
+
+    /// The entry undo left to an address that moved to another project goes
+    /// once that project removes the address, though its own setup never made
+    /// the entry; until then, and while anything else needs one, every entry
+    /// stays.
+    #[tokio::test]
+    async fn an_entry_left_to_a_moved_address_goes_once_the_address_does() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let Some((test_db, service)) = reachability_service("an_entry_left_to_a_moved").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let (project_id, environment_id) = seed_environment(db, "left-from").await;
+        let (other_project, other_environment) = seed_environment(db, "left-to").await;
+        let seeded = seed_move_to_b(db, project_id, environment_id, "myapp.example.com").await;
+        move_to_project(db, seeded.domain.id, other_project, other_environment).await;
+        let attempt = service
+            .undo(project_id, environment_id, seeded.run.id)
+            .await
+            .expect("undo");
+        assert_eq!(attempt.run.state, RunState::Undone);
+
+        // Another address's entry, whose setup stands though the address is
+        // not bound to the worker (yet), and one of an environment's own.
+        let neighbour = seed_serve_entry(db, "custom:900001", "other.example.com").await;
+        let standing = seed_run_in(
+            db,
+            other_project,
+            other_environment,
+            RunState::Succeeded,
+            &[],
+            None,
+        )
+        .await;
+        seed_serve_ref(db, neighbour.id, standing.id).await;
+        let environments = seed_serve_entry(db, "environment:900001", "env.example.com").await;
+        let stay = || async {
+            for id in [neighbour.id, environments.id] {
+                assert_eq!(
+                    serve_entry_state(db, id).await.as_deref(),
+                    Some(tailnet_serve_entries::STATE_ACTIVE),
+                    "an entry something needs went"
+                );
+            }
+        };
+
+        service.reconcile().await;
+        assert_eq!(
+            serve_entry_state(db, seeded.entry.id).await.as_deref(),
+            Some(tailnet_serve_entries::STATE_ACTIVE),
+            "the moved address still answers through it"
+        );
+        stay().await;
+
+        project_custom_domains::Entity::delete_by_id(seeded.domain.id)
+            .exec(db)
+            .await
+            .expect("the other project removes it");
+        service.reconcile().await;
+        // On its way out: its agent takes it off the worker.
+        agent_removes(db, seeded.entry.id).await;
+        stay().await;
+
+        // One whose setups are gone with their project counts as unused too.
+        let orphan = seed_serve_entry(db, "custom:900002", "gone.example.com").await;
+        let mut conflicted: tailnet_serve_entries::ActiveModel =
+            seed_serve_entry(db, "custom:900003", "taken.example.com")
+                .await
+                .into();
+        conflicted.report = Set(Some(tailnet_serve_entries::REPORT_CONFLICT.into()));
+        let conflicted = conflicted.update(db).await.expect("conflict");
+        service.reconcile().await;
+        agent_removes(db, orphan.id).await;
+        assert_eq!(
+            serve_entry_state(db, conflicted.id).await,
+            None,
+            "its agent wrote nothing, so there is nothing to wait for"
+        );
+        stay().await;
+    }
+
+    /// Renaming an address leaves the entry serving a name nobody has, so
+    /// undo takes it off instead of keeping it for the address.
+    #[tokio::test]
+    async fn undo_takes_off_the_entry_of_an_address_renamed_since() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let Some((test_db, service)) = reachability_service("undo_takes_off_a_renamed").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let (project_id, environment_id) = seed_environment(db, "undo-renamed").await;
+        let seeded = seed_move_to_b(db, project_id, environment_id, "myapp.example.com").await;
+        let named = |name: &str| project_custom_domains::ActiveModel {
+            id: Set(seeded.domain.id),
+            domain: Set(name.into()),
+            ..Default::default()
+        };
+        let still_there = || async {
+            super::super::serve_entries::address_on(
+                db,
+                seeded.b.id,
+                &seeded.address_id,
+                "myapp.example.com",
+            )
+            .await
+            .expect("read")
+        };
+        // The same name written otherwise is not a rename.
+        named("MyApp.example.com.").update(db).await.expect("case");
+        assert!(still_there().await);
+        named("shop.example.com").update(db).await.expect("renamed");
+        assert!(!still_there().await);
+
+        service
+            .undo(project_id, environment_id, seeded.run.id)
+            .await
+            .expect("undo");
+        agent_removes(db, seeded.entry.id).await;
+    }
+
+    /// An Access app counts as in use while an address of any project or
+    /// environment signs people in through it, and not for another app's.
+    #[tokio::test]
+    async fn an_access_app_is_in_use_while_any_address_signs_in_through_it() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let Some((test_db, service)) = reachability_service("an_access_app_is_in_use").await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let (project_id, environment_id) = seed_environment(db, "access-in-use").await;
+        let provider = |name: &str| {
+            let now = Utc::now();
+            temps_entities::cloudflare_access_providers::ActiveModel {
+                name: Set(name.into()),
+                account_id: Set(name.into()),
+                team_domain: Set("team.cloudflareaccess.com".into()),
+                api_token_encrypted: Set("sealed".into()),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+        };
+        let one = provider("one").insert(db).await.expect("provider");
+        let two = provider("two").insert(db).await.expect("provider");
+        let in_use = |provider_id: i32, app: &'static str| {
+            let access = service.deps.access.clone();
+            async move { access.app_in_use(provider_id, app).await.expect("read") }
+        };
+        assert!(!in_use(one.id, "app-1").await);
+
+        let domain = seed_custom_domain(db, project_id, environment_id, "myapp.example.com").await;
+        let gate = |app: Option<&str>| project_custom_domains::ActiveModel {
+            id: Set(domain.id),
+            audience: Set(if app.is_some() { "signed_in" } else { "public" }.into()),
+            gate: Set(app.map(|_| "cloudflare_access".to_string())),
+            gate_access_provider_id: Set(app.map(|_| one.id)),
+            gate_access_app_id: Set(app.map(str::to_string)),
+            gate_access_aud: Set(app.map(|a| format!("aud-{a}"))),
+            ..Default::default()
+        };
+        gate(Some("app-1")).update(db).await.expect("gated");
+        assert!(in_use(one.id, "app-1").await);
+        assert!(!in_use(one.id, "app-2").await);
+        assert!(!in_use(two.id, "app-1").await);
+        gate(None).update(db).await.expect("public again");
+        assert!(!in_use(one.id, "app-1").await);
     }
 
     /// A removal that failed, then was found already settled by a retry

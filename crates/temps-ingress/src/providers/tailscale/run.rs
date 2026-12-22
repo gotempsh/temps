@@ -18,9 +18,10 @@ use crate::reachability::model::{
     Decision, Intent, JournalEntry, JournalState, RunResource, StepKind, UndoResult,
 };
 use crate::reachability::run::{
-    pause, tailscale_addrs, unrecorded_hosts, unrecorded_message, Begin, Found, Outcome,
-    ProviderRun, ProviderUndo, ServeClaim, ServeEntryStatus, ServeRelease, ServeTarget, ServeWish,
-    ServiceDeletion, ServiceEntryHost, ServicePlan, StepRun, Stop, UndoCheck, WriteError,
+    pause, tailscale_addrs, unrecorded_hosts, unrecorded_message, worker_approval, Begin, Found,
+    Outcome, ProviderRun, ProviderUndo, ServeClaim, ServeEntryStatus, ServeRelease, ServeTarget,
+    ServeWish, ServiceDeletion, ServiceEntryHost, ServicePlan, ServingEntry, StepRun, Stop,
+    UndoCheck, WriteError,
 };
 use temps_core::tailnet::messages as tailnet_messages;
 use temps_entities::tailnet_serve_entries::{REPORT_APPLIED, REPORT_CONFLICT, REPORT_ERROR};
@@ -89,12 +90,21 @@ pub trait TailscaleOps: Send + Sync {
         node_id: i32,
         address_id: &str,
     ) -> Result<bool, String>;
-    /// Whether the address `address_id` names answers through worker
-    /// `node_id`'s Serve entry now, whichever project has it.
-    async fn address_on(&self, node_id: i32, address_id: &str) -> Result<bool, String>;
-    /// Whether worker `node_id` serves `hostname`: its agent applied the
-    /// entry, and it is still in the cluster and able to.
-    async fn node_serves(&self, node_id: i32, hostname: &str) -> Result<bool, String>;
+    /// Whether the address `address_id` names is still `hostname` and answers
+    /// through worker `node_id`'s Serve entry now, whichever project has it.
+    async fn address_on(
+        &self,
+        node_id: i32,
+        address_id: &str,
+        hostname: &str,
+    ) -> Result<bool, String>;
+    /// The entry worker `node_id` serves `hostname` with: its agent applied
+    /// it, and the worker is online and able to serve.
+    async fn serving_entry(
+        &self,
+        node_id: i32,
+        hostname: &str,
+    ) -> Result<Option<ServingEntry>, String>;
     /// The workers with an active Serve entry for `hostname`, on any node,
     /// that a later setup references: one made after `changed_at`, when run
     /// `run_id` changed the address. Only entries for the run's own
@@ -1160,9 +1170,19 @@ impl ProviderRun for TailscaleRun<'_> {
     }
 
     /// ADR 065 D4: an address bound to a worker answers there only through
-    /// that worker's Serve entry.
+    /// that worker's Serve entry, and at a Service only once the tailnet's
+    /// admin approved the worker as its host.
     async fn serves_on(&self, node_id: i32, hostname: &str) -> Result<Option<bool>, String> {
-        self.ops.node_serves(node_id, hostname).await.map(Some)
+        let Some(entry) = self.ops.serving_entry(node_id, hostname).await? else {
+            return Ok(Some(false));
+        };
+        let Some(service) = entry.service else {
+            return Ok(Some(true));
+        };
+        let hosts = self.ops.service_hosts(&service).await?;
+        let entries = self.ops.service_entries(&service).await?;
+        let approved = worker_approval(&hosts, &entries, node_id, &entry.address_id);
+        Ok(Some(approved == Some(true)))
     }
 
     async fn last_to_use(&self, run_id: i32, resource: &RunResource) -> Result<bool, String> {
@@ -1185,8 +1205,9 @@ impl ProviderRun for TailscaleRun<'_> {
             RunResource::TailscaleServe {
                 node_id,
                 address_id,
+                hostname,
                 ..
-            } => self.ops.address_on(*node_id, address_id).await,
+            } => self.ops.address_on(*node_id, address_id, hostname).await,
             _ => Ok(false),
         }
     }

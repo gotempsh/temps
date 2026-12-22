@@ -184,6 +184,14 @@ impl CloudflareOps for LiveOps {
         self.deps.access.delete_app(provider_id, id).await
     }
 
+    async fn access_app_in_use(&self, provider_id: i32, id: &str) -> Result<bool, String> {
+        self.deps
+            .access
+            .app_in_use(provider_id, id)
+            .await
+            .map_err(text)
+    }
+
     async fn check_token(&self, token: &str, zone: &str) -> TokenCheckResult {
         check_token(&self.http, token, Some(zone)).await
     }

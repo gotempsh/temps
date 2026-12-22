@@ -118,6 +118,9 @@ pub trait CloudflareOps: Send + Sync {
         policy: &AccessPolicyAnswer,
     ) -> Result<AccessApp, WriteError>;
     async fn delete_access_app(&self, provider_id: i32, id: &str) -> Result<(), String>;
+    /// Whether an address, of any project or environment, still signs people
+    /// in through Access application `id`.
+    async fn access_app_in_use(&self, provider_id: i32, id: &str) -> Result<bool, String>;
 }
 
 /// Cloudflare's steps for one run, over `ops`.
@@ -362,9 +365,12 @@ impl<'a> CloudflareRun<'a> {
         }
     }
 
-    /// An Access app goes only while it is still this address's app, and,
-    /// unless the user said to delete it anyway, while its policies are what
-    /// the run created (ADR 065 D9).
+    /// An Access app goes only while it is still this address's app, no
+    /// address signs people in through it any more, and, unless the user said
+    /// to delete it anyway, while its policies are what the run created (ADR
+    /// 065 D9). Undo has already put this run's address back by then, so one
+    /// that still uses it moved to another environment since, or belongs to a
+    /// later setup: without the app nobody could sign in to it.
     async fn check_access_app_undo(&self, resource: &RunResource, checked: bool) -> UndoCheck {
         let RunResource::AccessApp {
             provider_id,
@@ -390,10 +396,21 @@ impl<'a> CloudflareRun<'a> {
                     app.domain
                 ))
             }
-            Ok(Some(app)) if !checked && app.policies != *policies => {
-                UndoCheck::Changed("its policies were changed".to_string())
-            }
-            Ok(Some(_)) => UndoCheck::Remove,
+            Ok(Some(app)) => match self.ops.access_app_in_use(*provider_id, id).await {
+                Ok(true) => UndoCheck::Left(format!(
+                    "Left Access app {name}: an address still signs people in through it. Delete \
+                     it in Cloudflare (Zero Trust → Access → Applications) once none does"
+                )),
+                Ok(false) if !checked && app.policies != *policies => {
+                    UndoCheck::Changed("its policies were changed".to_string())
+                }
+                Ok(false) => UndoCheck::Remove,
+                Err(error) => UndoCheck::Unreadable(format!(
+                    "Temps could not tell whether an address still signs people in through \
+                     Access app {name}, so it touched nothing from there on: {error} Undo again \
+                     to retry."
+                )),
+            },
             Err(error) => UndoCheck::Unreadable(format!(
                 "Temps could not read Access app {name} to check it is still the one this \
                  run created, so it touched nothing from there on: {error} Undo again to \

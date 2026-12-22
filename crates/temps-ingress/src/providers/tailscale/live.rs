@@ -17,7 +17,7 @@ use crate::providers::tailscale;
 use crate::reachability::model::RunResource;
 use crate::reachability::run::{
     unrecorded_hosts, ServeClaim, ServeEntryStatus, ServeRelease, ServeWish, ServiceDeletion,
-    ServiceEntryHost, WriteError,
+    ServiceEntryHost, ServingEntry, WriteError,
 };
 use crate::reachability::serve_entries;
 use crate::reachability::service::{record_of, LiveOps};
@@ -181,16 +181,32 @@ impl TailscaleOps for LiveOps {
             .map_err(text)
     }
 
-    async fn address_on(&self, node_id: i32, address_id: &str) -> Result<bool, String> {
-        serve_entries::address_on(self.deps.db.as_ref(), node_id, address_id)
+    async fn address_on(
+        &self,
+        node_id: i32,
+        address_id: &str,
+        hostname: &str,
+    ) -> Result<bool, String> {
+        serve_entries::address_on(self.deps.db.as_ref(), node_id, address_id, hostname)
             .await
             .map_err(text)
     }
 
-    async fn node_serves(&self, node_id: i32, hostname: &str) -> Result<bool, String> {
-        serve_entries::serves_on(self.deps.db.as_ref(), node_id, hostname)
-            .await
-            .map_err(text)
+    async fn serving_entry(
+        &self,
+        node_id: i32,
+        hostname: &str,
+    ) -> Result<Option<ServingEntry>, String> {
+        let db = self.deps.db.as_ref();
+        Ok(
+            serve_entries::serving_entry(db, node_id, hostname, chrono::Utc::now())
+                .await
+                .map_err(text)?
+                .map(|entry| ServingEntry {
+                    address_id: entry.address_id,
+                    service: entry.service_name,
+                }),
+        )
     }
 
     async fn nodes_serving(

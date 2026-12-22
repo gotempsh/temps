@@ -26,7 +26,7 @@
 use sea_orm::sea_query::{Expr, Func};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, Set, Statement, TransactionTrait,
+    FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, Set, Statement, TransactionTrait,
 };
 use temps_core::tailnet::TailscaleReport;
 use temps_entities::{
@@ -34,7 +34,9 @@ use temps_entities::{
 };
 use thiserror::Error;
 
+use super::compute::tailnet_worker_problem;
 use super::run::{ServeClaim, ServeEntryStatus, ServeRelease, ServeWish, ServiceEntryHost};
+use super::service::tailscale_report_of;
 
 #[derive(Debug, Error)]
 pub enum ServeEntryError {
@@ -45,6 +47,8 @@ pub enum ServeEntryError {
         address_id: String,
         source: DbErr,
     },
+    #[error("Database error while looking for Serve entries nothing uses any more: {source}")]
+    Unused { source: DbErr },
     #[error("Database error while forgetting Serve entry {entry_id}: {source}")]
     Forget { entry_id: i32, source: DbErr },
 }
@@ -379,19 +383,24 @@ pub async fn only_reference<C: ConnectionTrait>(
     Ok(!references.is_empty() && references.iter().all(|r| r.run_id == run_id))
 }
 
-/// Whether worker `node_id` serves `hostname` (in any letter case), whoever
-/// set it up: an address bound to that worker answers there. An active entry
-/// is only what Temps asked for, and outlives a worker removed from the
-/// cluster, so it counts once the worker's agent reported it applied, while
-/// the worker is still in the cluster and its last report does not say it
-/// cannot serve.
-pub async fn serves_on<C: ConnectionTrait>(
+/// The entry worker `node_id` serves `hostname` (in any letter case) with,
+/// whoever set it up: an address bound to that worker answers there. An active
+/// entry is only what Temps asked for, and outlives a worker that stopped or
+/// left the cluster, so it counts once the worker's agent reported it applied,
+/// and while the reachability page would say the same of the worker
+/// ([`tailnet_worker_problem`]): not offline, and with a recent report that
+/// says it can serve.
+///
+/// An entry for a Service answers only once the tailnet's admin approved the
+/// worker, which only the tailnet knows: the caller asks.
+pub async fn serving_entry<C: ConnectionTrait>(
     conn: &C,
     node_id: i32,
     hostname: &str,
-) -> Result<bool, DbErr> {
+    now: temps_core::DBDateTime,
+) -> Result<Option<tailnet_serve_entries::Model>, DbErr> {
     let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
-    let applied = tailnet_serve_entries::Entity::find()
+    let Some(entry) = tailnet_serve_entries::Entity::find()
         .filter(tailnet_serve_entries::Column::NodeId.eq(node_id))
         .filter(
             Expr::expr(Func::lower(Expr::col(
@@ -401,31 +410,37 @@ pub async fn serves_on<C: ConnectionTrait>(
         )
         .filter(tailnet_serve_entries::Column::State.eq(tailnet_serve_entries::STATE_ACTIVE))
         .filter(tailnet_serve_entries::Column::Report.eq(tailnet_serve_entries::REPORT_APPLIED))
-        .count(conn)
-        .await?
-        > 0;
-    if !applied
-        || nodes::Entity::find_by_id(node_id)
-            .one(conn)
-            .await?
-            .is_none()
-    {
-        return Ok(false);
-    }
-    let report: Option<TailscaleReport> = node_public_ingress::Entity::find_by_id(node_id)
+        .order_by_desc(tailnet_serve_entries::Column::Id)
         .one(conn)
         .await?
-        .and_then(|row| row.tailscale)
-        .and_then(|value| serde_json::from_value(value).ok());
-    Ok(report.is_none_or(|report| report.serve_ready()))
+    else {
+        return Ok(None);
+    };
+    let Some(node) = nodes::Entity::find_by_id(node_id)
+        .one(conn)
+        .await?
+        .filter(|node| node.status != "offline")
+    else {
+        return Ok(None);
+    };
+    let works = node_public_ingress::Entity::find_by_id(node_id)
+        .one(conn)
+        .await?
+        .and_then(|row| tailscale_report_of(&row, now))
+        .is_some_and(|(report, minutes_ago)| {
+            tailnet_worker_problem(&node.name, &report, minutes_ago).is_none()
+        });
+    Ok(works.then_some(entry))
 }
 
-/// Whether the address `address_id` names answers through `node_id`'s Serve
-/// entry now, whichever project has it and whatever it is called.
+/// Whether the address `address_id` names is still `hostname` and answers
+/// through `node_id`'s Serve entry now, whichever project has it. Not once it
+/// was renamed: the entry serves the old name, which is nobody's any more.
 pub async fn address_on<C: ConnectionTrait>(
     conn: &C,
     node_id: i32,
     address_id: &str,
+    hostname: &str,
 ) -> Result<bool, DbErr> {
     let id = address_id
         .split_once(':')
@@ -443,7 +458,108 @@ pub async fn address_on<C: ConnectionTrait>(
                     row.private_via.as_deref(),
                     Some("tailscale_serve" | "tailscale_service")
                 )
+                && row
+                    .domain
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(hostname.trim_end_matches('.'))
         }))
+}
+
+/// How many entries [`retire_unused`] retires in one pass; the rest wait for
+/// the next.
+const RETIRE_PER_PASS: i32 = 100;
+
+/// Active entries for a custom domain that nothing needs any more (`$1`, or
+/// any): no setup that is not undone references it, and no address answers
+/// through it. Undo leaves one behind on purpose when its address moved to
+/// another project and still answers through it; it is left alone until that
+/// project removes, renames or rebinds the address.
+const UNUSED: &str = r#"
+SELECT e.id, e.node_id, e.address_id
+FROM tailnet_serve_entries e
+WHERE e.state = 'active'
+  AND e.address_id LIKE 'custom:%'
+  AND ($1::INTEGER IS NULL OR e.id = $1)
+  AND NOT EXISTS (
+      SELECT 1 FROM tailnet_serve_refs r
+      JOIN reachability_runs run ON run.id = r.run_id
+      WHERE r.entry_id = e.id AND run.state <> 'undone')
+  AND NOT EXISTS (
+      SELECT 1 FROM project_custom_domains d
+      WHERE 'custom:' || d.id = e.address_id
+        AND d.private_node_id = e.node_id
+        AND d.private_via IN ('tailscale_serve', 'tailscale_service')
+        AND LOWER(RTRIM(d.domain, '.')) = LOWER(RTRIM(e.hostname, '.')))
+ORDER BY e.id
+LIMIT $2
+"#;
+
+#[derive(Debug, FromQueryResult)]
+struct Unused {
+    id: i32,
+    node_id: i32,
+    address_id: String,
+}
+
+async fn unused<C: ConnectionTrait>(
+    conn: &C,
+    entry_id: Option<i32>,
+    limit: i32,
+) -> Result<Vec<Unused>, DbErr> {
+    Unused::find_by_statement(Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        UNUSED,
+        [entry_id.into(), limit.into()],
+    ))
+    .all(conn)
+    .await
+}
+
+/// Take the entries nothing needs any more (see [`UNUSED`]) off their
+/// workers. Returns how many. Checked again under each entry's lock, so one a
+/// setup claims meanwhile stays.
+pub async fn retire_unused(db: &DatabaseConnection) -> Result<usize, ServeEntryError> {
+    let found = unused(db, None, RETIRE_PER_PASS)
+        .await
+        .map_err(|source| ServeEntryError::Unused { source })?;
+    let mut retired = 0;
+    for Unused {
+        id,
+        node_id,
+        address_id,
+    } in found
+    {
+        let wrap = |operation: &'static str| {
+            let address_id = address_id.clone();
+            move |source: DbErr| ServeEntryError::Database {
+                operation,
+                node_id,
+                address_id,
+                source,
+            }
+        };
+        let txn = db.begin().await.map_err(wrap("retiring"))?;
+        let Some(row) = lock_row(&txn, node_id, &address_id, &wrap).await? else {
+            continue;
+        };
+        let still = unused(&txn, Some(id), 1)
+            .await
+            .map_err(wrap("checking what uses"))?;
+        if row.id != id || still.is_empty() {
+            continue;
+        }
+        tailnet_serve_refs::Entity::delete_many()
+            .filter(tailnet_serve_refs::Column::EntryId.eq(id))
+            .exec(&txn)
+            .await
+            .map_err(wrap("dropping the undone references to"))?;
+        retire(&txn, &row)
+            .await
+            .map_err(|(operation, source)| wrap(operation)(source))?;
+        txn.commit().await.map_err(wrap("retiring"))?;
+        retired += 1;
+    }
+    Ok(retired)
 }
 
 /// Every entry naming the Service `service`, on any node, with what
@@ -534,6 +650,78 @@ pub fn last_reference(report: Option<&str>) -> LastReference {
     }
 }
 
+/// Take the entry's lock (its Service's first) and read it, as it is under
+/// that lock: what was read before may be stale.
+async fn lock_row<C, W, E>(
+    txn: &C,
+    node_id: i32,
+    address_id: &str,
+    wrap: &W,
+) -> Result<Option<tailnet_serve_entries::Model>, ServeEntryError>
+where
+    C: ConnectionTrait,
+    W: Fn(&'static str) -> E,
+    E: FnOnce(DbErr) -> ServeEntryError,
+{
+    let read = || {
+        tailnet_serve_entries::Entity::find()
+            .filter(tailnet_serve_entries::Column::NodeId.eq(node_id))
+            .filter(tailnet_serve_entries::Column::AddressId.eq(address_id))
+            .one(txn)
+    };
+    let service = read()
+        .await
+        .map_err(wrap("reading"))?
+        .and_then(|r| Some((r.tailnet?, r.service_name?)));
+    if let Some((tailnet, service)) = service {
+        lock_service(txn, &tailnet, &service)
+            .await
+            .map_err(wrap("locking the Service of"))?;
+    }
+    lock_entry(txn, node_id, address_id)
+        .await
+        .map_err(wrap("locking"))?;
+    read().await.map_err(wrap("reading"))
+}
+
+/// Retire an entry with no reference left, by its last report. The error says
+/// what was being done.
+async fn retire<C: ConnectionTrait>(
+    txn: &C,
+    row: &tailnet_serve_entries::Model,
+) -> Result<ServeRelease, (&'static str, DbErr)> {
+    let how = last_reference(row.report.as_deref());
+    if how == LastReference::Delete {
+        tailnet_serve_entries::Entity::delete_by_id(row.id)
+            .exec(txn)
+            .await
+            .map_err(|source| ("deleting", source))?;
+        return Ok(ServeRelease::Deleted);
+    }
+    let mut update = tailnet_serve_entries::Entity::update_many()
+        .col_expr(
+            tailnet_serve_entries::Column::State,
+            Expr::value(tailnet_serve_entries::STATE_REMOVING),
+        )
+        .col_expr(
+            tailnet_serve_entries::Column::UpdatedAt,
+            Expr::value(chrono::Utc::now()),
+        );
+    if how == LastReference::RemoveUnknown {
+        update = update.col_expr(
+            tailnet_serve_entries::Column::AppliedEtag,
+            Expr::value(Option::<String>::None),
+        );
+    }
+    update
+        .filter(tailnet_serve_entries::Column::Id.eq(row.id))
+        .exec(txn)
+        .await
+        .map_err(|source| ("marking for removal", source))?;
+    notify(txn).await.map_err(|source| ("announcing", source))?;
+    Ok(ServeRelease::Removing)
+}
+
 /// Drop this run's reference under the entry's lock; the last one retires
 /// the entry by its last report. `changed_at` is when the run put the entry
 /// to use (see [`is_later`]).
@@ -553,31 +741,7 @@ pub async fn release(
         }
     };
     let txn = db.begin().await.map_err(wrap("releasing"))?;
-    let row = tailnet_serve_entries::Entity::find()
-        .filter(tailnet_serve_entries::Column::NodeId.eq(node_id))
-        .filter(tailnet_serve_entries::Column::AddressId.eq(address_id))
-        .one(&txn)
-        .await
-        .map_err(wrap("reading"))?;
-    if let Some((tailnet, service)) = row
-        .as_ref()
-        .and_then(|r| Some((r.tailnet.clone()?, r.service_name.clone()?)))
-    {
-        lock_service(&txn, &tailnet, &service)
-            .await
-            .map_err(wrap("locking the Service of"))?;
-    }
-    lock_entry(&txn, node_id, address_id)
-        .await
-        .map_err(wrap("locking"))?;
-    // Read again under the lock: what was read before it may be stale.
-    let Some(row) = tailnet_serve_entries::Entity::find()
-        .filter(tailnet_serve_entries::Column::NodeId.eq(node_id))
-        .filter(tailnet_serve_entries::Column::AddressId.eq(address_id))
-        .one(&txn)
-        .await
-        .map_err(wrap("reading"))?
-    else {
+    let Some(row) = lock_row(&txn, node_id, address_id, &wrap).await? else {
         txn.commit().await.map_err(wrap("releasing"))?;
         return Ok(ServeRelease::Gone);
     };
@@ -619,39 +783,9 @@ pub async fn release(
             ServeRelease::Gone
         }
     } else {
-        match last_reference(row.report.as_deref()) {
-            LastReference::Delete => {
-                tailnet_serve_entries::Entity::delete_by_id(row.id)
-                    .exec(&txn)
-                    .await
-                    .map_err(wrap("deleting"))?;
-                ServeRelease::Deleted
-            }
-            how @ (LastReference::RemoveApplied | LastReference::RemoveUnknown) => {
-                let mut update = tailnet_serve_entries::Entity::update_many()
-                    .col_expr(
-                        tailnet_serve_entries::Column::State,
-                        Expr::value(tailnet_serve_entries::STATE_REMOVING),
-                    )
-                    .col_expr(
-                        tailnet_serve_entries::Column::UpdatedAt,
-                        Expr::value(chrono::Utc::now()),
-                    );
-                if how == LastReference::RemoveUnknown {
-                    update = update.col_expr(
-                        tailnet_serve_entries::Column::AppliedEtag,
-                        Expr::value(Option::<String>::None),
-                    );
-                }
-                update
-                    .filter(tailnet_serve_entries::Column::Id.eq(row.id))
-                    .exec(&txn)
-                    .await
-                    .map_err(wrap("marking for removal"))?;
-                notify(&txn).await.map_err(wrap("announcing"))?;
-                ServeRelease::Removing
-            }
-        }
+        retire(&txn, &row)
+            .await
+            .map_err(|(operation, source)| wrap(operation)(source))?
     };
     txn.commit().await.map_err(wrap("releasing"))?;
     Ok(outcome)

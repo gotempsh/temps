@@ -193,6 +193,32 @@ impl AccessProviderService {
         Ok(custom + environment)
     }
 
+    /// Whether an address of any project or environment signs people in
+    /// through Access application `app_id` of `provider_id`'s account.
+    pub async fn app_in_use(
+        &self,
+        provider_id: i32,
+        app_id: &str,
+    ) -> Result<bool, AccessProviderError> {
+        let find = || db("find the addresses that use an Access app");
+        let custom = project_custom_domains::Entity::find()
+            .filter(project_custom_domains::Column::GateAccessProviderId.eq(provider_id))
+            .filter(project_custom_domains::Column::GateAccessAppId.eq(app_id))
+            .count(self.db.as_ref())
+            .await
+            .map_err(find())?;
+        if custom > 0 {
+            return Ok(true);
+        }
+        let environment = environment_domains::Entity::find()
+            .filter(environment_domains::Column::GateAccessProviderId.eq(provider_id))
+            .filter(environment_domains::Column::GateAccessAppId.eq(app_id))
+            .count(self.db.as_ref())
+            .await
+            .map_err(find())?;
+        Ok(environment > 0)
+    }
+
     /// The runs whose undo still needs the token to delete an Access app
     /// they created. Only journals mentioning an app of this token are
     /// read (a `jsonb` containment on the intent), so this is bounded by

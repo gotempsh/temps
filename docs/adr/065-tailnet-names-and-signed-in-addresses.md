@@ -1030,6 +1030,15 @@ or depart from their letter. Phase 3a:
   the entry `removing` and undo stops "pending" until the agent reports
   `removed` or `absent`; the user undoes again to carry on (the run passes
   through `recovering` then `interrupted` like any pending entry).
+- **Undo never leaves an address answering nowhere.** The last entry an
+  address answers through goes only when the address goes too, stops using
+  it, or returns to a worker that serves it: online, with a recent report
+  that it can, the entry applied, and, for a Service, approved as its host.
+  Otherwise undo stops and says why. An address that moved to another project
+  or environment keeps the entry; the reconciler takes the entry off once the
+  address is removed, renamed or bound elsewhere, and also takes off a custom
+  domain's entry whose runs are all deleted. An Access app stays while any
+  address still signs people in through it.
 - **A conflict with nothing to decide.** A slot held by something Temps did
   not write, or Funnel on the name, stops the run in `conflict` with no
   journal entry in conflict: the worker's owner fixes it on the worker and
@@ -1043,8 +1052,9 @@ or depart from their letter. Phase 3a:
 
 Open, found while implementing 3a:
 
-- An entry whose runs are all deleted, or whose custom domain is detached
-  while another run still references it, is not cleaned up by itself yet.
+- An entry whose custom domain is detached while a run that was not undone
+  still references it is not cleaned up by itself: undoing that run takes it
+  off.
 
 3b (the Service way in):
 
