@@ -248,9 +248,8 @@ impl ComposeExecutor {
             }
         };
         let restored = self.try_restore(project_name, &stack).await;
-        if restored.kept() {
-            self.put_back_stop_model(project_name, generation).await;
-        }
+        self.settle_stop_model(project_name, generation, restored.kept())
+            .await;
         match &restored {
             PreviousStack::StartedAgain => {
                 info!(project = %project_name, generation = %generation, "The previous Compose stack was started again")

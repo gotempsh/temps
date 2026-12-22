@@ -373,6 +373,8 @@ impl ComposeExecutor {
         }
         // Nothing loads them again, and they hold the project's variables.
         drop(inputs);
+        self.settle_stop_model(&project_name, &secret_generation, false)
+            .await;
         self.remove_rest_of_previous_stack(&project_name, &secret_generation)
             .await;
 

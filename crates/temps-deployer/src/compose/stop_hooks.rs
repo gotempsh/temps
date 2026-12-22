@@ -131,23 +131,39 @@ impl ComposeExecutor {
         .await
     }
 
-    /// The stack `generation` was to replace is kept, and so are its hooks.
-    pub(super) async fn put_back_stop_model(&self, project_name: &str, generation: &str) {
-        let put_back = async {
+    /// Whether the stack `generation` was to replace is kept, or `generation`
+    /// took its place, is decided. Only the hooks of the one that stays are
+    /// kept.
+    pub(super) async fn settle_stop_model(
+        &self,
+        project_name: &str,
+        generation: &str,
+        previous_kept: bool,
+    ) {
+        let settle = async {
             match self.read_stop_record(project_name).await? {
                 Some(record) if record.generation == generation => {
-                    let record = StopRecord {
-                        model: record.previous.clone(),
-                        ..record
+                    let record = if previous_kept {
+                        // No longer this deployment's, so repeating it is safe.
+                        StopRecord {
+                            generation: String::new(),
+                            model: record.previous,
+                            previous: None,
+                        }
+                    } else {
+                        StopRecord {
+                            previous: None,
+                            ..record
+                        }
                     };
                     self.write_stop_record(project_name, &record).await
                 }
                 _ => Ok(()),
             }
         };
-        let put_back: Result<(), ComposeError> = put_back.await;
-        if let Err(error) = put_back {
-            warn!(project = %project_name, %error, "Could not put back the pre_stop hooks of the previous Compose stack");
+        let settled: Result<(), ComposeError> = settle.await;
+        if let Err(error) = settled {
+            warn!(project = %project_name, %error, "Could not update the recorded pre_stop hooks of a Compose stack");
         }
     }
 
@@ -337,10 +353,10 @@ mod tests {
             .unwrap();
         assert_eq!(current(&executor).await, None);
         // Another deployment's failure changes nothing.
-        executor.put_back_stop_model(PROJECT, "one").await;
+        executor.settle_stop_model(PROJECT, "one", true).await;
         assert_eq!(current(&executor).await, None);
         for _ in 0..2 {
-            executor.put_back_stop_model(PROJECT, "two").await;
+            executor.settle_stop_model(PROJECT, "two", true).await;
             assert_eq!(current(&executor).await, hook("first"));
         }
 
@@ -351,6 +367,30 @@ mod tests {
         assert_eq!(current(&executor).await, hook("third"));
         executor.forget_stop_model(PROJECT).await.unwrap();
         assert!(!executor.has_stop_model(PROJECT).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_hooks_of_a_replaced_stack_are_deleted() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let executor = disabled_executor(data_dir.path().to_path_buf());
+        let path = executor.stop_record_path(PROJECT);
+        for (generation, model) in [("one", hook("first")), ("two", hook("second"))] {
+            executor
+                .record_stop_model(PROJECT, generation, model)
+                .await
+                .unwrap();
+        }
+        assert!(std::fs::read_to_string(&path).unwrap().contains("first"));
+        executor.settle_stop_model(PROJECT, "two", false).await;
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("first"));
+        assert_eq!(current(&executor).await, hook("second"));
+
+        executor
+            .record_stop_model(PROJECT, "three", None)
+            .await
+            .unwrap();
+        executor.settle_stop_model(PROJECT, "three", false).await;
+        assert!(!path.exists());
     }
 
     #[cfg(unix)]

@@ -2145,7 +2145,13 @@ async fn stopping_or_removing_a_stack_runs_its_pre_stop_hooks() {
     assert!(stack.containers("app").is_empty());
     assert_eq!(farewells(), "one\n");
 
+    stack.deploy(&with_farewell("replaced"), &files).await;
     stack.deploy(&with_farewell("two"), &files).await;
+    let records = stack.data_dir.path().join("compose-files/.stop-hooks");
+    let record = records.join(format!("{}.json", stack.project));
+    assert!(!std::fs::read_to_string(record)
+        .unwrap()
+        .contains("replaced"));
     executor
         .teardown_at(&stack.project, None, &HashMap::new(), true)
         .await
