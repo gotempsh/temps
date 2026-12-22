@@ -1153,6 +1153,7 @@ mod tests {
             allowed_cidrs: None,
             project_id: None,
             environment_id: None,
+            bundle_id: None,
             id: 9,
             name: "CLI login".to_string(),
             key_hash: "hash".to_string(),

@@ -19,7 +19,7 @@
 //!   whoever may read or write the project's environments, which the
 //!   handlers check.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use sea_orm::{
@@ -52,19 +52,150 @@ pub fn workload_delivery(mode: EnvironmentCredentialDelivery) -> CredentialDeliv
     }
 }
 
+/// The variables somebody marked as secret: the project's and its group's
+/// secret variables, and everything a secrets manager supplied. Kept while a
+/// deployment's variables are resolved, with the value that was marked, so a
+/// name a later layer replaced with something else is not taken for a secret.
+#[derive(Clone, Default)]
+pub struct SecretVariables(HashMap<String, String>);
+
+impl std::fmt::Debug for SecretVariables {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
+impl SecretVariables {
+    pub fn mark(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        self.0.insert(name.into(), value.into());
+    }
+
+    /// Mark the secret ones among the group's variables that will apply:
+    /// those the project does not define itself.
+    pub fn mark_inherited(
+        &mut self,
+        project_variables: &HashMap<String, String>,
+        inherited: &HashMap<String, super::group_env::InheritedGroupVariable>,
+    ) {
+        for (name, variable) in inherited {
+            if variable.is_secret && !project_variables.contains_key(name) {
+                self.mark(name.clone(), variable.value.clone());
+            }
+        }
+    }
+
+    /// The names in `variables` that still hold the value that was marked.
+    /// `PORT` never is one: the platform sets it to the port it publishes,
+    /// and a container that is not told its port does not start.
+    pub fn names_in(&self, variables: &HashMap<String, String>) -> BTreeSet<String> {
+        self.0
+            .iter()
+            .filter(|(name, value)| *name != "PORT" && variables.get(*name) == Some(*value))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+}
+
+/// What a container that no job was planned for receives: a job run beside a
+/// deployment's container, or a promoted or rolled-back image. Carries secret
+/// values: never log them.
+#[derive(Default)]
+pub(crate) struct RuntimeVariables {
+    pub(crate) values: HashMap<String, String>,
+    /// The ones marked secret.
+    pub(crate) secret_names: BTreeSet<String>,
+}
+
+/// Secrets resolved for one deployment: plaintext values, plus which Compose
+/// services each one may be read by.
+///
+/// The scope sits beside the values rather than inside them because service
+/// names are not sensitive. Only `values` is sealed into `job_config`, so the
+/// scope stays readable for debugging without widening what the encrypted
+/// envelope has to carry.
+///
+/// A key absent from `compose_services` is delivered to every service. Only
+/// the Compose preset consults this map; every other preset deploys a single
+/// container, which receives all of `values`.
+#[derive(Debug, Default, Clone)]
+pub struct GatheredSecrets {
+    pub values: HashMap<String, String>,
+    pub compose_services: HashMap<String, Vec<String>>,
+}
+
+/// Why `WorkflowPlanner::gather_secrets` could not read the declared
+/// secrets of a project. Never carries a secret's value: a decryption
+/// failure names the secret by key and id only.
+#[derive(Debug, thiserror::Error)]
+pub enum GatherSecretsError {
+    #[error(
+        "Failed to read the declared secrets of project {project_id} for environment \
+         {environment_id} from the database: {source}"
+    )]
+    Database {
+        project_id: i32,
+        environment_id: i32,
+        #[source]
+        source: sea_orm::DbErr,
+    },
+
+    #[error("Failed to decrypt secret '{key}' (id={secret_id}) of project {project_id}: {source}")]
+    Decrypt {
+        project_id: i32,
+        secret_id: i32,
+        key: String,
+        #[source]
+        source: temps_core::EncryptionError,
+    },
+}
+
+/// Job-config key naming the variables whose owner marked them secret. Names
+/// only, like the `*_keys` lists beside it.
+const SECRET_VARIABLES_KEY: &str = "secret_variables";
+
+/// Record which variables were marked secret, for the deploy job to deliver
+/// as files under `credential_delivery: file`. Omitted when there are none.
+pub(crate) fn insert_secret_variables(
+    config: &mut serde_json::Map<String, serde_json::Value>,
+    names: &BTreeSet<String>,
+) {
+    if !names.is_empty() {
+        config.insert(
+            SECRET_VARIABLES_KEY.to_string(),
+            names.iter().cloned().collect(),
+        );
+    }
+}
+
+/// Read them back out of a deploy job's config. A job planned before the key
+/// existed names none.
+pub fn read_secret_variables(config: &serde_json::Value) -> BTreeSet<String> {
+    config
+        .get(SECRET_VARIABLES_KEY)
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str().map(str::to_string))
+        .collect()
+}
+
 /// Split a deployment container's variables and declared secrets into its
-/// configured environment and its secret files. Carries secret values:
+/// configured environment and its secret files. `marked_secret` names the
+/// variables their owner marked as secret, which always move, whatever they
+/// are called ([`SecretVariables::names_in`]). Carries secret values:
 /// never log the result (its `Debug` prints names only).
 pub fn deliver(
     mode: CredentialDelivery,
     variables: HashMap<String, String>,
     declared_secrets: HashMap<String, String>,
+    marked_secret: &BTreeSet<String>,
 ) -> Result<Delivered, EnvError> {
     temps_workload_env::deliver_credentials(
         mode,
         variables,
         declared_secrets,
         &is_public_platform_variable,
+        marked_secret,
     )
 }
 
@@ -425,8 +556,13 @@ mod tests {
         assert!(secret_names.contains(&"TEMPS_API_TOKEN"));
         assert!(secret_names.contains(&"OTEL_EXPORTER_OTLP_HEADERS"));
 
-        let unchanged = deliver(CredentialDelivery::Env, variables.clone(), HashMap::new())
-            .expect("env delivery");
+        let unchanged = deliver(
+            CredentialDelivery::Env,
+            variables.clone(),
+            HashMap::new(),
+            &BTreeSet::new(),
+        )
+        .expect("env delivery");
         assert_eq!(
             unchanged.env,
             variables.clone().into_iter().collect(),
@@ -434,8 +570,13 @@ mod tests {
         );
         assert!(unchanged.secret_files.is_empty());
 
-        let delivered =
-            deliver(CredentialDelivery::File, variables, HashMap::new()).expect("file delivery");
+        let delivered = deliver(
+            CredentialDelivery::File,
+            variables,
+            HashMap::new(),
+            &BTreeSet::new(),
+        )
+        .expect("file delivery");
         for name in &secret_names {
             assert!(
                 !delivered.env.contains_key(*name),
@@ -656,6 +797,53 @@ mod tests {
         );
     }
 
+    /// A marked name counts only while it holds the marked value: a later
+    /// layer that replaced it set something else. The group's secrets are
+    /// marked where the project does not define the name itself.
+    #[test]
+    fn only_values_that_were_marked_secret_are_named() {
+        let variables = |entries: &[(&str, &str)]| -> HashMap<String, String> {
+            entries
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        let inherited =
+            |value: &str, is_secret| crate::services::group_env::InheritedGroupVariable {
+                value: value.to_string(),
+                is_secret,
+            };
+        let mut secrets = SecretVariables::default();
+        secrets.mark("SMTP_PASS", "hunter2-smtp");
+        secrets.mark("REPLACED", "old");
+        secrets.mark("PORT", "3000");
+        secrets.mark_inherited(
+            &variables(&[("OVERRIDDEN", "project")]),
+            &HashMap::from([
+                ("GROUP_PIN".to_string(), inherited("42", true)),
+                ("GROUP_NAME".to_string(), inherited("shop", false)),
+                ("OVERRIDDEN".to_string(), inherited("project", true)),
+            ]),
+        );
+        let resolved = variables(&[
+            ("SMTP_PASS", "hunter2-smtp"),
+            ("REPLACED", "platform"),
+            ("PORT", "3000"),
+            ("GROUP_PIN", "42"),
+            ("GROUP_NAME", "shop"),
+            ("OVERRIDDEN", "project"),
+        ]);
+        assert_eq!(
+            secrets.names_in(&resolved),
+            ["GROUP_PIN".to_string(), "SMTP_PASS".to_string()].into()
+        );
+        let printed = format!("{secrets:?}");
+        assert!(
+            printed.contains("SMTP_PASS") && !printed.contains("hunter2"),
+            "{printed}"
+        );
+    }
+
     #[test]
     fn file_is_unsupported_for_a_compose_stack_or_a_micro_vm_environment() {
         let mut project = crate::jobs::temps_yaml::test_support::uploaded_source_project(3);
@@ -685,6 +873,22 @@ mod tests {
             error.to_string(),
             "Failed to read the credential delivery of environment 5 in project 3: Custom \
              Error: connection reset"
+        );
+    }
+
+    /// The deploy job names the secret variables; a job planned before the
+    /// key existed names none.
+    #[test]
+    fn secret_variable_names_round_trip_through_the_job_config() {
+        let names = BTreeSet::from(["SMTP_PASS".to_string()]);
+        let mut config = serde_json::Map::new();
+        insert_secret_variables(&mut config, &BTreeSet::new());
+        assert!(config.is_empty(), "an unmarked plan is as it was before");
+        assert!(read_secret_variables(&serde_json::json!({ "port": 3000 })).is_empty());
+        insert_secret_variables(&mut config, &names);
+        assert_eq!(
+            read_secret_variables(&serde_json::Value::Object(config)),
+            names
         );
     }
 }

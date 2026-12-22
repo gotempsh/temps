@@ -70,7 +70,7 @@ mod tests {
             .collect();
         assert!(names
             .iter()
-            .any(|n| n == "m20261221_000002_environment_credential_delivery"));
+            .any(|n| n == "m20261222_000004_environment_credential_delivery"));
     }
 
     #[tokio::test]

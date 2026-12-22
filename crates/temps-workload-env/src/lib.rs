@@ -254,15 +254,17 @@ impl fmt::Debug for Delivered {
 /// Under [`CredentialDelivery::File`] a variable becomes the file
 /// `SECRETS_DIR/<NAME>` when any of these holds:
 ///
+/// 0. it is in `marked_secret`: whoever set it said it is a secret, whatever
+///    it is called;
 /// 1. its name is credential-like ([`is_credential_variable`]) and
 ///    `is_public` does not vouch for it (the caller's list of variables it
 ///    set itself and knows to be public, such as the platform's API URL);
 /// 2. its value embeds a credential ([`value_embeds_credential`]);
-/// 3. its value contains the value of a variable moved by 1 or 2, or of a
+/// 3. its value contains the value of a variable moved by 0, 1 or 2, or of a
 ///    declared secret (a header built from a token, a connection string
 ///    built from a password).
 ///
-/// Rules 2 and 3 apply whatever `is_public` says. For every moved variable
+/// Rules 0, 2 and 3 apply whatever `is_public` says. For every moved variable
 /// `<NAME>_FILE` is set to the file's path unless the workload sets that
 /// name itself, so an application or an image entrypoint that follows the
 /// `*_FILE` convention finds it. Nothing of a moved value stays in the
@@ -272,6 +274,7 @@ pub fn deliver_credentials(
     vars: impl IntoIterator<Item = (String, String)>,
     declared_secrets: impl IntoIterator<Item = (String, String)>,
     is_public: &dyn Fn(&str) -> bool,
+    marked_secret: &BTreeSet<String>,
 ) -> Result<Delivered, EnvError> {
     let mut env: BTreeMap<String, String> = vars.into_iter().collect();
     let mut secret_files: BTreeMap<String, String> = declared_secrets.into_iter().collect();
@@ -286,7 +289,9 @@ pub fn deliver_credentials(
     let mut moved: BTreeSet<String> = env
         .iter()
         .filter(|(name, value)| {
-            (is_credential_variable(name) && !is_public(name)) || value_embeds_credential(value)
+            marked_secret.contains(*name)
+                || (is_credential_variable(name) && !is_public(name))
+                || value_embeds_credential(value)
         })
         .map(|(name, _)| name.clone())
         .collect();
@@ -835,6 +840,7 @@ mod tests {
             input.clone(),
             vars(&[("TLS_CERT", "declared-secret-1")]),
             &nothing_public,
+            &BTreeSet::new(),
         )
         .unwrap();
         assert_eq!(delivered.env, input.into_iter().collect());
@@ -848,6 +854,54 @@ mod tests {
         assert!(delivered.shadowed.is_empty());
     }
 
+    /// A name no rule recognises is a credential when it was marked secret.
+    #[test]
+    fn a_variable_marked_secret_is_a_file_whatever_it_is_called() {
+        let source = vars(&[
+            ("SMTP_PASS", "hunter2-smtp"),
+            ("SMTP_URL_LINE", "user hunter2-smtp at mail"),
+            ("PIN", "42"),
+            ("SMTP_HOST", "mail.example.test"),
+        ]);
+        let marked = BTreeSet::from(["SMTP_PASS".to_string(), "PIN".to_string()]);
+        // Vouching for a name does not outweigh its owner marking it.
+        let all_public = |_: &str| true;
+        let delivered = deliver_credentials(
+            CredentialDelivery::File,
+            source.clone(),
+            [],
+            &all_public,
+            &marked,
+        )
+        .unwrap();
+        assert_eq!(delivered.moved, ["PIN", "SMTP_PASS", "SMTP_URL_LINE"]);
+        assert_eq!(delivered.secret_files["SMTP_PASS"], "hunter2-smtp");
+        assert_eq!(delivered.env["SMTP_PASS_FILE"], "/run/secrets/SMTP_PASS");
+        assert_eq!(delivered.env["SMTP_HOST"], "mail.example.test");
+        assert!(!delivered.env.contains_key("SMTP_PASS"));
+
+        // Marked but not set: nothing to move, and no pointer to nothing.
+        let absent = deliver_credentials(
+            CredentialDelivery::File,
+            vars(&[("PORT", "3000")]),
+            [],
+            &nothing_public,
+            &marked,
+        )
+        .unwrap();
+        assert!(absent.moved.is_empty() && absent.env.len() == 1);
+
+        let as_variables = deliver_credentials(
+            CredentialDelivery::Env,
+            source,
+            [],
+            &nothing_public,
+            &marked,
+        )
+        .unwrap();
+        assert_eq!(as_variables.env["SMTP_PASS"], "hunter2-smtp");
+    }
+
     #[test]
     fn an_environment_produced_by_file_delivery_is_recognised() {
         let source = vars(&[
@@ -859,13 +913,20 @@ mod tests {
             source.clone(),
             [],
             &nothing_public,
+            &BTreeSet::new(),
         )
         .unwrap();
         let as_files: Vec<_> = as_files.env.into_iter().collect();
         assert!(holds_moved_credentials(&as_files));
 
-        let in_env =
-            deliver_credentials(CredentialDelivery::Env, source, [], &nothing_public).unwrap();
+        let in_env = deliver_credentials(
+            CredentialDelivery::Env,
+            source,
+            [],
+            &nothing_public,
+            &BTreeSet::new(),
+        )
+        .unwrap();
         let in_env: Vec<_> = in_env.env.into_iter().collect();
         assert!(!holds_moved_credentials(&in_env));
 
@@ -902,6 +963,7 @@ mod tests {
             ]),
             vars(&[("TLS_CERT", "declared-secret-1")]),
             &nothing_public,
+            &BTreeSet::new(),
         )
         .unwrap();
         assert_eq!(
@@ -951,6 +1013,7 @@ mod tests {
             ]),
             vars(&[("DB_PASSWORD", "declared-secret-1")]),
             &nothing_public,
+            &BTreeSet::new(),
         )
         .unwrap();
         assert_eq!(
@@ -992,6 +1055,7 @@ mod tests {
             ]),
             Vec::new(),
             &platform,
+            &BTreeSet::new(),
         )
         .unwrap();
         assert_eq!(delivered.moved, ["NEXT_PUBLIC_API_URL"]);
@@ -1004,6 +1068,7 @@ mod tests {
             vars(&[("TEMPS_API_URL", "https://temps.internal/api")]),
             Vec::new(),
             &nothing_public,
+            &BTreeSet::new(),
         )
         .unwrap();
         assert_eq!(delivered.moved, ["TEMPS_API_URL"]);
@@ -1019,6 +1084,7 @@ mod tests {
             ]),
             vars(&[("API_TOKEN", "declared-value-1")]),
             &nothing_public,
+            &BTreeSet::new(),
         )
         .unwrap();
         assert_eq!(delivered.secret_files["API_TOKEN"], "declared-value-1");
@@ -1034,6 +1100,7 @@ mod tests {
             vars(&[("../API_TOKEN", "tok-abcdef123")]),
             Vec::new(),
             &nothing_public,
+            &BTreeSet::new(),
         )
         .unwrap_err();
         assert_eq!(
@@ -1048,6 +1115,7 @@ mod tests {
             vars(&[("../API_TOKEN", "tok-abcdef123")]),
             Vec::new(),
             &nothing_public,
+            &BTreeSet::new()
         )
         .is_ok());
     }
@@ -1059,6 +1127,7 @@ mod tests {
             vars(&[("API_TOKEN", "tok-abcdef123")]),
             Vec::new(),
             &nothing_public,
+            &BTreeSet::new(),
         )
         .unwrap();
         let printed = format!("{delivered:?}");

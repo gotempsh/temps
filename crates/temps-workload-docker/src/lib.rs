@@ -371,10 +371,42 @@ impl DockerDriver {
         let owner = secrets::image_owner(&self.docker, &spec.image)
             .await
             .map_err(|e| secrets_error(e.to_string()))?;
-        secrets::write_secrets_to_host_dir(&dir, &files, Some(owner))
-            .map_err(|e| secrets_error(format!("write host dir {}: {e}", dir.display())))?;
+        if let Err(e) = secrets::write_secrets_to_host_dir(&dir, &files, Some(owner)) {
+            self.remove_secrets_without_container(&spec.name, &dir)
+                .await;
+            return Err(secrets_error(format!(
+                "write host dir {}: {e}",
+                dir.display()
+            )));
+        }
         let bind = secrets::secrets_bind(&dir);
         Ok(Some((dir, bind)))
+    }
+
+    /// After a create that failed: remove `dir`, the secret files written for
+    /// container `name`, unless a container of that name exists. The create
+    /// may have failed because the name was taken, and then the directory is
+    /// mounted in that container. When Docker cannot say, the files stay: the
+    /// next create of the same name replaces them, and its removal deletes
+    /// them.
+    pub async fn remove_secrets_without_container(&self, name: &str, dir: &std::path::Path) {
+        match self
+            .docker
+            .inspect_container(name, None::<InspectContainerOptions>)
+            .await
+        {
+            Err(e) if is_not_found(&e) => secrets::remove_secrets_dir(dir),
+            Ok(_) => tracing::debug!(
+                container = %name,
+                "keeping the secret files of the container that already has this name"
+            ),
+            Err(e) => tracing::warn!(
+                container = %name,
+                error = %e,
+                "keeping the secret files of a failed create: Docker did not say whether the \
+                 container exists"
+            ),
+        }
     }
 
     /// The secrets directory of instance `name`, when this driver has one.
@@ -620,7 +652,7 @@ impl RuntimeDriver for DockerDriver {
             Ok(handle) => handle,
             Err(error) => {
                 if let Some((dir, _)) = &secrets {
-                    secrets::remove_secrets_dir(dir);
+                    self.remove_secrets_without_container(&spec.name, dir).await;
                 }
                 return Err(error);
             }

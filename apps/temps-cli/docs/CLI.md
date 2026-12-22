@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-20
+> Generated on: 2026-12-22
 
 ## Installation
 
@@ -3777,7 +3777,7 @@ Manage API keys for programmatic access
 - `remove` (`rm`) - Delete an API key
 - `activate` - Activate a deactivated API key
 - `deactivate` - Deactivate an API key
-- `networks` - Set or clear the source networks an API key is accepted from
+- `networks` - Narrow the source networks an API key is accepted from (widen or clear them in the console)
 - `permissions` - List available API key permissions
 
 ### `apikeys list` (alias: `ls`)
@@ -3803,7 +3803,7 @@ Create a new API key
 | `-n, --name <name>` | API key name | - | No |
 | `-r, --role <role>` | Role type (admin, platform_admin, user, reader, api_reader, custom, metrics_ingest) | - | No |
 | `-e, --expires-in <days>` | Expires in N days (default: 90) | - | No |
-| `--allowed-cidrs <cidrs>` | Comma-separated IP addresses or CIDRs the key is accepted from (default: any address) | - | No |
+| `--allowed-cidrs <cidrs>` | Comma-separated IP addresses or CIDRs the key is accepted from (default: those of the key you sign in with, or any address) | - | No |
 | `-p, --permissions <permissions>` | Comma-separated list of the key's exact permissions (the key uses the custom role) | - | No |
 | `--owner-user-id <id>` | Issue for another active user (instance admin and explicit permissions required) | - | No |
 | `--project-id <id>` | Confine to one project’s deployment and environment APIs | - | No |
@@ -3855,15 +3855,14 @@ Deactivate an API key
 
 ### `apikeys networks`
 
-Set or clear the source networks an API key is accepted from
+Narrow the source networks an API key is accepted from (widen or clear them in the console)
 
 **Options:**
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--id <id>` | API key ID | - | Yes |
-| `--set <cidrs>` | Comma-separated IP addresses or CIDRs the key is accepted from | - | No |
-| `--clear` | Accept the key from any address | - | No |
+| `--set <cidrs>` | Comma-separated IP addresses or CIDRs, all within the ones it has now | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 ### `apikeys permissions`

@@ -361,6 +361,7 @@ fn load_balancer() -> LoadBalancer {
             env.deployment_config = security(SecurityConfig {
                 enabled: Some(true),
                 rate_limiting: Some(RateLimitConfig {
+                    enabled: None,
                     max_requests_per_minute: Some(1),
                     max_requests_per_hour: Some(1),
                     whitelist_ips: Vec::new(),

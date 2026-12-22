@@ -36,6 +36,9 @@ pub struct Model {
     /// empty.
     #[serde(default)]
     pub allowed_cidrs: Option<Vec<String>>,
+    /// Vault bundle an agent key (`tkv_`, role `vault_launcher`) may start
+    /// access sessions from (ADR-132). Exclusive with every other scope.
+    pub bundle_id: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

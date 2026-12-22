@@ -215,6 +215,9 @@ impl FromJobRecord for DeployImageJob {
         // The environment's own choice, read now so it applies to this
         // deployment's replicas whichever host or runtime creates them.
         .credential_delivery(environment.credential_delivery)
+        .secret_variables(crate::services::credential_delivery::read_secret_variables(
+            config,
+        ))
         .secrets(secrets)
         .resources(resources)
         .log_id(db_job.log_id.clone())

@@ -144,8 +144,7 @@ interface CreateOptions {
 
 interface NetworksOptions {
   id: string
-  set?: string
-  clear?: boolean
+  set: string
   json?: boolean
 }
 
@@ -184,7 +183,7 @@ export function registerApiKeysCommands(program: Command): void {
     .option('-n, --name <name>', 'API key name')
     .option('-r, --role <role>', 'Role type (admin, platform_admin, user, reader, api_reader, custom, metrics_ingest)')
     .option('-e, --expires-in <days>', 'Expires in N days (default: 90)')
-    .option('--allowed-cidrs <cidrs>', 'Comma-separated IP addresses or CIDRs the key is accepted from (default: any address)')
+    .option('--allowed-cidrs <cidrs>', 'Comma-separated IP addresses or CIDRs the key is accepted from (default: those of the key you sign in with, or any address)')
     .option('-p, --permissions <permissions>', 'Comma-separated list of the key\'s exact permissions (the key uses the custom role)')
     .option('--owner-user-id <id>', 'Issue for another active user (instance admin and explicit permissions required)')
     .option('--project-id <id>', 'Confine to one project’s deployment and environment APIs')
@@ -222,10 +221,9 @@ export function registerApiKeysCommands(program: Command): void {
 
   apikeys
     .command('networks')
-    .description('Set or clear the source networks an API key is accepted from')
+    .description('Narrow the source networks an API key is accepted from (widen or clear them in the console)')
     .requiredOption('--id <id>', 'API key ID')
-    .option('--set <cidrs>', 'Comma-separated IP addresses or CIDRs the key is accepted from')
-    .option('--clear', 'Accept the key from any address')
+    .requiredOption('--set <cidrs>', 'Comma-separated IP addresses or CIDRs, all within the ones it has now')
     .option('--json', 'Output in JSON format')
     .action(setApiKeyNetworks)
 
@@ -491,20 +489,11 @@ async function setApiKeyNetworks(options: NetworksOptions): Promise<void> {
     process.exitCode = 1
     return
   }
-  if ((options.set === undefined) === (options.clear !== true)) {
-    failure('Pass exactly one of --set <cidrs> or --clear')
+  const parsed = parseAllowedCidrsFlag(options.set, '--set')
+  if (!parsed.ok) {
+    failure(parsed.error)
     process.exitCode = 1
     return
-  }
-  let allowedCidrs: string[] = []
-  if (options.set !== undefined) {
-    const parsed = parseAllowedCidrsFlag(options.set, '--set')
-    if (!parsed.ok) {
-      failure(parsed.error)
-      process.exitCode = 1
-      return
-    }
-    allowedCidrs = parsed.value
   }
   await requireAuth()
   await setupClient()
@@ -513,8 +502,9 @@ async function setApiKeyNetworks(options: NetworksOptions): Promise<void> {
     const { data, error } = await updateApiKey({
       client,
       path: { id },
-      // An empty list removes the restriction.
-      body: { allowed_cidrs: allowedCidrs },
+      // The CLI signs in with an API key, which may only narrow a list: the
+      // server refuses a wider one, and an empty one, which would clear it.
+      body: { allowed_cidrs: parsed.value },
     })
     if (error || !data) {
       throw new Error(getErrorMessage(error) ?? `API key ${options.id} not found`)
@@ -526,11 +516,7 @@ async function setApiKeyNetworks(options: NetworksOptions): Promise<void> {
     json(key)
     return
   }
-  success(
-    key.allowed_cidrs && key.allowed_cidrs.length > 0
-      ? `API key "${key.name}" is now accepted only from ${key.allowed_cidrs.join(', ')}`
-      : `API key "${key.name}" is now accepted from any address`
-  )
+  success(`API key "${key.name}" is now accepted only from ${(key.allowed_cidrs ?? parsed.value).join(', ')}`)
 }
 
 async function showApiKey(options: ShowOptions): Promise<void> {

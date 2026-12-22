@@ -6216,7 +6216,7 @@ fn planner_for_test(
 #[tokio::test]
 async fn an_unreadable_declared_secret_under_file_delivery_keeps_its_cause(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use crate::services::workflow_planner::GatherSecretsError;
+    use crate::services::credential_delivery::GatherSecretsError;
     use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
 
     if !database_integration_tests_available().await {
@@ -6406,6 +6406,113 @@ async fn a_job_run_under_file_delivery_keeps_a_variable_containing_a_declared_se
     Ok(())
 }
 
+/// A variable its owner marked secret is a file under file delivery although
+/// neither its name nor its value says so: a planned deployment names it to
+/// its deploy job, a job run beside a container gets it as a file, and a
+/// promotion's or rollback's resolver marks it. One not marked stays a
+/// variable on each.
+#[tokio::test]
+async fn a_variable_marked_secret_is_a_file_on_every_delivery_path(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use temps_entities::{env_var_environments, env_vars};
+
+    const MARKED: &str = "correct horse battery";
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping the marked secret delivery test");
+        return Ok(());
+    }
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, deployment, container) = setup_test_deployment(&db).await?;
+    for (key, value, is_secret) in [
+        ("SMTP_PASS", MARKED, true),
+        ("SMTP_HOST", "mail.example.test", false),
+    ] {
+        let variable = env_vars::ActiveModel {
+            project_id: Set(project.id),
+            environment_id: Set(Some(environment.id)),
+            key: Set(key.to_string()),
+            value: Set(value.to_string()),
+            is_secret: Set(is_secret),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await?;
+        env_var_environments::ActiveModel {
+            env_var_id: Set(variable.id),
+            environment_id: Set(environment.id),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await?;
+    }
+    let mut active: environments::ActiveModel = environment.clone().into();
+    active.credential_delivery =
+        Set(temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery::File);
+    let environment = active.update(db.as_ref()).await?;
+
+    // A planned deployment.
+    let jobs = planner_for_test(&db)?
+        .create_deployment_jobs(
+            deployment.id,
+            temps_core::docker_socket_grant::DeployCaller::Platform,
+        )
+        .await?;
+    let config = jobs
+        .iter()
+        .find(|job| job.job_type == "DeployImageJob")
+        .and_then(|job| job.job_config.as_ref())
+        .ok_or("the deployment has a deploy job")?;
+    assert_eq!(
+        crate::services::credential_delivery::read_secret_variables(config),
+        std::collections::BTreeSet::from(["SMTP_PASS".to_string()])
+    );
+    assert!(!config.to_string().contains(MARKED), "names only");
+
+    // A job run beside the container.
+    let service = create_deployment_service_for_test(db.clone());
+    service.set_workflow_planner(Arc::new(planner_for_test(&db)?));
+    let imported = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await?;
+    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
+    assert!(!vars.contains_key("SMTP_PASS"));
+    assert_eq!(
+        vars.get("SMTP_HOST").map(String::as_str),
+        Some("mail.example.test")
+    );
+    assert!(imported
+        .secret_files
+        .iter()
+        .any(|file| file.name == "SMTP_PASS" && file.value == MARKED));
+
+    // What a promotion or rollback resolves.
+    let encryption_service = service.encryption_service.clone();
+    let resolved = crate::services::env_resolver::DeploymentEnvResolver {
+        db: db.clone(),
+        encryption_service: encryption_service.clone(),
+        config_service: service.config_service.clone(),
+        external_service_manager: create_test_external_service_manager(db.clone()),
+        dsn_service: Arc::new(temps_error_tracking::DSNService::new(db.clone())),
+        deployment_token_service: Arc::new(
+            crate::services::deployment_token_service::DeploymentTokenService::new(
+                db.clone(),
+                encryption_service,
+            ),
+        ),
+        secrets_resolver: Arc::new(tokio::sync::RwLock::new(None)),
+    }
+    .resolve(&project, &environment, &deployment)
+    .await?;
+    assert_eq!(
+        resolved.secrets.names_in(&resolved.values),
+        std::collections::BTreeSet::from(["SMTP_PASS".to_string()])
+    );
+    Ok(())
+}
+
 /// A promotion or rollback builds its deploy job without a fresh plan.
 /// Under file delivery it is given the environment's declared secrets, as a
 /// fresh deployment's job is, so its replicas' delivery moves a variable
@@ -6447,7 +6554,10 @@ async fn a_reused_image_deploy_under_file_delivery_gets_the_declared_secrets(
                     project,
                     &environment,
                     "nginx:latest",
-                    &HashMap::new(),
+                    &crate::services::credential_delivery::RuntimeVariables {
+                        values: HashMap::from([("SMTP_PASS".to_string(), "marked".to_string())]),
+                        secret_names: ["SMTP_PASS".to_string()].into(),
+                    },
                 )
                 .await
         }
@@ -6476,6 +6586,10 @@ async fn a_reused_image_deploy_under_file_delivery_gets_the_declared_secrets(
             .get("SIGNING_SECRET")
             .map(String::as_str),
         Some(DECLARED)
+    );
+    assert!(
+        job.config().secret_variables.contains("SMTP_PASS"),
+        "a variable marked secret is named to the replicas' delivery"
     );
 
     let job = configure(environment)
@@ -7759,7 +7873,7 @@ async fn a_reused_image_deploy_keeps_its_environments_recording() {
                     project,
                     &environment,
                     "nginx:latest",
-                    &std::collections::HashMap::new(),
+                    &Default::default(),
                 )
                 .await
                 .expect("an env environment needs no declared secrets")

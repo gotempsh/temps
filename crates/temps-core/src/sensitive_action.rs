@@ -28,6 +28,12 @@ pub enum SensitiveAction {
     RotateApiKey {
         api_key_id: i32,
     },
+    /// Widen or clear the networks an API key may be used from (ADR-137): a
+    /// copy of the key taken earlier starts working from more places.
+    /// Narrowing them is not sensitive and is never challenged.
+    WidenApiKeyNetworks {
+        api_key_id: i32,
+    },
     DeleteEnvironment {
         project_id: i32,
         environment_id: i32,
@@ -195,6 +201,7 @@ impl SensitiveAction {
             Self::ChangeExternalPluginGrants { .. } => "change_external_plugin_grants",
             Self::UninstallExternalPlugin { .. } => "uninstall_external_plugin",
             Self::RotateApiKey { .. } => "rotate_api_key",
+            Self::WidenApiKeyNetworks { .. } => "widen_api_key_networks",
             Self::DeleteEnvironment { .. } => "delete_environment",
             Self::DrainNode { .. } => "drain_node",
             Self::RemoveNode { .. } => "remove_node",

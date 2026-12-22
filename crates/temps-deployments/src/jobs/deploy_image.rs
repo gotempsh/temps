@@ -621,6 +621,9 @@ pub struct DeploymentJobConfig {
     /// container's configured environment into `/run/secrets`, whichever
     /// host or runtime creates the container.
     pub credential_delivery: temps_workload_env::CredentialDelivery,
+    /// The variables whose owner marked them secret. Under `File` they are
+    /// delivered as files whatever they are called. Names only.
+    pub secret_variables: std::collections::BTreeSet<String>,
     /// Anti-affinity: avoid placing two replicas on the same node.
     /// When true, the scheduler spreads replicas across different nodes.
     pub anti_affinity: bool,
@@ -698,6 +701,7 @@ impl Default for DeploymentJobConfig {
             cluster_dns_hosts: Default::default(),
             recorded_egress: Default::default(),
             credential_delivery: Default::default(),
+            secret_variables: Default::default(),
             anti_affinity: true,
             exclude_node_ids: Vec::new(),
             workload_mode: Default::default(),
@@ -5278,6 +5282,12 @@ impl DeployImageJobBuilder {
     ) -> Self {
         self.config.credential_delivery =
             crate::services::credential_delivery::workload_delivery(delivery);
+        self
+    }
+
+    /// Name the variables whose owner marked them secret.
+    pub fn secret_variables(mut self, names: std::collections::BTreeSet<String>) -> Self {
+        self.config.secret_variables = names;
         self
     }
 

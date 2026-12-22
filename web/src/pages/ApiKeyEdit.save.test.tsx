@@ -262,3 +262,114 @@ test('a key already in the cache fills the form, so a rename keeps its networks 
   expect(sent!.allowed_cidrs).toBeUndefined()
   api.restore()
 })
+
+test('a save that saved nothing keeps the edits even if the key changed meanwhile', async () => {
+  let reads = 0
+  const api = mockApi({
+    // Each read differs, as when the key is used while the form is open.
+    'GET /api-keys/1': () =>
+      jsonResponse({ ...KEY, last_used_at: `2026-02-0${++reads}T00:00:00Z` }),
+    'PATCH /api-keys/1': () =>
+      jsonResponse(
+        {
+          title: 'Bad Request',
+          status: 400,
+          detail: 'API key name ci-deploy-key is already in use',
+        },
+        400
+      ),
+  })
+  const view = renderPage()
+  await rename(view, 'taken-name')
+
+  expect(await view.findByText('Failed to update API key')).toBeTruthy()
+  // Give a refetch, if any were started, the time to land.
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  expect((view.getByLabelText('Name') as HTMLInputElement).value).toBe(
+    'taken-name'
+  )
+  api.restore()
+})
+
+test('an update saved before the agent proxy confirmed its cut shows the stored key', async () => {
+  let saved = false
+  const api = mockApi({
+    'GET /api-keys/1': () =>
+      jsonResponse(saved ? { ...KEY, name: 'renamed-key' } : KEY),
+    'PATCH /api-keys/1': () => {
+      saved = true
+      return jsonResponse(
+        {
+          type: 'https://temps.sh/probs/agent-key-sessions-not-cut',
+          title: 'Agent key change saved, sessions not yet cut',
+          status: 503,
+          detail:
+            'API key 1 was updated, and that change is saved. The agent proxy has not confirmed that the sessions it ended are cut.',
+          api_key_id: 1,
+          change_saved: true,
+        },
+        503
+      )
+    },
+  })
+  const view = renderPage()
+  await rename(view, 'renamed-key')
+
+  expect(await view.findByText('Failed to update API key')).toBeTruthy()
+  const reads = () =>
+    api.calls.filter((c) => c.method === 'GET' && c.path === '/api-keys/1')
+      .length
+  await waitFor(() => expect(reads()).toBeGreaterThan(1))
+  expect((view.getByLabelText('Name') as HTMLInputElement).value).toBe(
+    'renamed-key'
+  )
+  api.restore()
+})
+
+test('widening the allowed networks asks for verification, then saves the same change', async () => {
+  const sent: Record<string, unknown>[] = []
+  let verified = false
+  const stored = { ...KEY, allowed_cidrs: ['203.0.113.0/24'] }
+  const api = mockApi({
+    'GET /api-keys/1': () => jsonResponse(stored),
+    'POST /auth/step-up': () => {
+      verified = true
+      return jsonResponse({ verified: true })
+    },
+    'PATCH /api-keys/1': async (request) => {
+      sent.push((await request.json()) as Record<string, unknown>)
+      if (!verified)
+        return jsonResponse(
+          {
+            status: 428,
+            title: 'Verification required',
+            detail: 'Verify this sensitive action',
+            error_code: 'STEP_UP_REQUIRED',
+          },
+          428
+        )
+      return jsonResponse({ ...stored, allowed_cidrs: null })
+    },
+  })
+  const view = renderPage()
+  const networks = await view.findByLabelText(/Allowed networks/)
+  await act(async () => {
+    fireEvent.change(networks, { target: { value: '' } })
+  })
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: 'Save' }))
+  })
+
+  const code = await view.findByLabelText('TOTP or recovery code')
+  expect(view.queryByText('API key updated successfully')).toBeNull()
+  await act(async () => {
+    fireEvent.change(code, { target: { value: '123456' } })
+  })
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: 'Verify and continue' }))
+  })
+
+  expect(await view.findByText('API key updated successfully')).toBeTruthy()
+  expect(sent.map((body) => body.allowed_cidrs)).toEqual([[], []])
+  api.restore()
+})

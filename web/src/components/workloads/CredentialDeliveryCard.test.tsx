@@ -89,6 +89,54 @@ test('choosing files only and saving sends the mode and shows it selected', asyn
   api.restore()
 })
 
+test('a failed save says why beside Save until it succeeds or the choice changes', async () => {
+  let failing = true
+  let stored = status({})
+  const api = mockApi({
+    [`GET ${ROUTE}`]: () => jsonResponse(stored),
+    [`PUT ${ROUTE}`]: () => {
+      if (failing) {
+        return jsonResponse(
+          {
+            title: 'File Delivery Unavailable',
+            detail: "This environment's deployments run in microVMs",
+          },
+          422
+        )
+      }
+      stored = status({ mode: 'file' })
+      return jsonResponse(stored)
+    },
+  })
+  const card = view(<CredentialDeliveryCard projectId={7} environmentId={11} />)
+  await settle()
+
+  fireEvent.click(card.getByRole('radio', { name: 'Files only' }))
+  fireEvent.click(card.getByRole('button', { name: 'Save' }))
+  await settle()
+  expect(card.getByRole('alert').textContent).toBe(
+    "This environment's deployments run in microVMs"
+  )
+  expect(
+    card.getByRole('button', { name: 'Save' }).hasAttribute('disabled'),
+    'the unsaved choice can be tried again'
+  ).toBe(false)
+
+  fireEvent.click(card.getByRole('radio', { name: 'Environment variables' }))
+  await settle()
+  expect(card.queryByRole('alert'), 'another choice clears it').toBeNull()
+
+  fireEvent.click(card.getByRole('radio', { name: 'Files only' }))
+  fireEvent.click(card.getByRole('button', { name: 'Save' }))
+  await settle()
+  expect(card.queryByRole('alert')).not.toBeNull()
+  failing = false
+  fireEvent.click(card.getByRole('button', { name: 'Save' }))
+  await settle()
+  expect(card.queryByRole('alert'), 'a save that works clears it').toBeNull()
+  api.restore()
+})
+
 test('an environment that cannot use files says why instead of hiding the option', async () => {
   const api = mockApi({
     [`GET ${ROUTE}`]: () =>

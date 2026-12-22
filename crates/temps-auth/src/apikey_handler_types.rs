@@ -28,7 +28,8 @@ pub struct CreateApiKeyRequest {
     #[schema(example = json!(["projects:read", "deployments:read"]))]
     pub permissions: Option<Vec<String>>,
     /// When the key stops working. Must be in the future. Defaults to 90
-    /// days after creation when left out: API keys always expire.
+    /// days after creation when left out: API keys always expire. An API key
+    /// cannot create one that outlives it.
     #[schema(value_type = Option<String>, format = "date-time", example = "2030-12-31T23:59:59Z")]
     pub expires_at: Option<UtcDateTime>,
     /// Optional user ID to own the key. Defaults to the caller. Only instance
@@ -43,7 +44,8 @@ pub struct CreateApiKeyRequest {
     /// Source networks the key may be used from: IP addresses or IPv4/IPv6
     /// CIDRs, at most 32. A request presenting the key from any other
     /// address is refused with 401. Left out or empty, the key works from
-    /// any address.
+    /// any address. When an API key with such a list creates the key, a list
+    /// left out is that key's own, and one given must lie within it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(example = json!(["203.0.113.0/24", "2001:db8::/32"]))]
     pub allowed_cidrs: Option<Vec<String>>,
@@ -74,7 +76,9 @@ pub struct UpdateApiKeyRequest {
     pub expires_at: Option<Option<UtcDateTime>>,
     /// Replaces the source networks the key may be used from (IP addresses
     /// or CIDRs, at most 32). An empty list removes the restriction; leave
-    /// the field out to keep the stored one.
+    /// the field out to keep the stored one. An API key can only narrow the
+    /// list; widening or clearing it takes a person signed in to the console,
+    /// who may be asked to verify themselves (428).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(example = json!(["203.0.113.0/24"]))]
     pub allowed_cidrs: Option<Vec<String>>,

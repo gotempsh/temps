@@ -118,6 +118,15 @@ export function CredentialDeliveryCard({
           key={status.data.mode}
           status={status.data}
           saving={save.isPending}
+          saveError={
+            save.isError
+              ? problemDetail(
+                  save.error,
+                  'The credential delivery was not changed.'
+                )
+              : null
+          }
+          onEdit={save.reset}
           onSave={(mode) => save.mutate(mode)}
         />
       )}
@@ -128,10 +137,16 @@ export function CredentialDeliveryCard({
 function DeliveryBody({
   status,
   saving,
+  saveError,
+  onEdit,
   onSave,
 }: {
   status: CredentialDeliveryStatus
   saving: boolean
+  /** Why the last save failed, shown beside Save. */
+  saveError: string | null
+  /** Told when the choice changes, to clear `saveError`. */
+  onEdit: () => void
   onSave: (mode: EnvironmentCredentialDelivery) => void
 }) {
   const [selected, setSelected] = useState(status.mode)
@@ -142,7 +157,10 @@ function DeliveryBody({
         <ChoiceList
           label="Credential delivery"
           value={selected}
-          onValueChange={setSelected}
+          onValueChange={(mode) => {
+            setSelected(mode)
+            onEdit()
+          }}
           choices={deliveryChoices(status.secrets_dir)}
           disabled={saving || !canChangeDelivery(status)}
         />
@@ -175,9 +193,18 @@ function DeliveryBody({
         </div>
       </CardContent>
       <CardFooter className="flex items-center justify-between gap-3">
-        <p className="text-xs text-muted-foreground">
-          {changed ? 'Applies to the next deployment.' : null}
-        </p>
+        {saveError ? (
+          <p
+            role="alert"
+            className="min-w-0 text-xs text-destructive [overflow-wrap:anywhere]"
+          >
+            {saveError}
+          </p>
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            {changed ? 'Applies to the next deployment.' : null}
+          </p>
+        )}
         <Button
           size="sm"
           onClick={() => onSave(selected)}

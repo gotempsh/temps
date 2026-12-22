@@ -10,6 +10,7 @@ import {
   type AvailablePermissions,
   type CreateApiKeyRequest,
   type CreateApiKeyResponse,
+  type IssuedAgentKeyResponse,
 } from '@/api/client'
 import {
   createApiKeyMutation,
@@ -18,6 +19,11 @@ import {
 } from '@/api/client/@tanstack/react-query.gen'
 import { PermissionPicker } from '@/components/api-keys/PermissionPicker'
 import { PageHeader } from '@/components/layout/PageContainer'
+import {
+  AgentKeyForm,
+  type AgentKeyIssuedContext,
+} from '@/components/service-access/AgentKeyForm'
+import { AgentKeyIssued } from '@/components/service-access/AgentKeyIssued'
 import { ProjectSelect } from '@/components/project/ProjectSelect'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -780,6 +786,73 @@ function CreatedKey({
   )
 }
 
+type KeyType = 'api' | 'agent'
+
+const KEY_TYPES: Array<{ value: KeyType; title: string; description: string }> =
+  [
+    {
+      value: 'api',
+      title: 'Temps API',
+      description: 'For the CLI, CI and scripts',
+    },
+    {
+      value: 'agent',
+      title: 'Agent vault access',
+      description:
+        'Let a coding agent on your laptop call the Anthropic API without holding the key',
+    },
+  ]
+
+/** Which kind of key the page creates. */
+function KeyTypePicker({
+  value,
+  onChange,
+}: {
+  value: KeyType
+  onChange: (value: KeyType) => void
+}) {
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">Key type</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <div
+          role="radiogroup"
+          aria-label="Key type"
+          className="grid grid-cols-1 gap-2 md:grid-cols-2"
+        >
+          {KEY_TYPES.map((type) => (
+            <button
+              key={type.value}
+              type="button"
+              role="radio"
+              aria-checked={value === type.value}
+              onClick={() => onChange(type.value)}
+              className={cn(
+                'rounded-md border p-3 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                value === type.value
+                  ? 'border-primary bg-primary/5'
+                  : 'hover:border-primary/50'
+              )}
+            >
+              <span className="flex items-center justify-between gap-2 font-medium">
+                {type.title}
+                {value === type.value && (
+                  <Check aria-hidden="true" className="size-4" />
+                )}
+              </span>
+              <span className="block text-xs text-muted-foreground">
+                {type.description}
+              </span>
+            </button>
+          ))}
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
 function FormSkeleton() {
   return (
     <div className="space-y-6" aria-hidden>
@@ -804,15 +877,24 @@ export default function ApiKeyCreate() {
   const location = useLocation()
   // Read once: the link that opened the page. After creation the query is
   // cleared from history, and the form must not re-read it.
-  const [opened] = useState(() => ({
-    search: location.search,
-    returnTo: safeReturnTo(
-      new URLSearchParams(location.search).get('returnTo')
-    ),
-  }))
+  const [opened] = useState(() => {
+    const params = new URLSearchParams(location.search)
+    return {
+      search: location.search,
+      returnTo: safeReturnTo(params.get('returnTo')),
+      type: (params.get('type') === 'agent' ? 'agent' : 'api') as KeyType,
+      vault: params.get('vault') ?? undefined,
+      bundle: params.get('bundle') ?? undefined,
+    }
+  })
+  const [keyType, setKeyType] = useState<KeyType>(opened.type)
   const [createdKey, setCreatedKey] = useState<CreateApiKeyResponse | null>(
     null
   )
+  const [agentKey, setAgentKey] = useState<{
+    key: IssuedAgentKeyResponse
+    context: AgentKeyIssuedContext
+  } | null>(null)
   const catalogQuery = useQuery(getApiKeyPermissionsOptions({}))
   const userRole = useCurrentUserRole()
   const catalog = catalogQuery.data
@@ -852,25 +934,63 @@ export default function ApiKeyCreate() {
       </div>
       {createdKey ? (
         <CreatedKey createdKey={createdKey} returnTo={opened.returnTo} />
-      ) : catalogQuery.isError && !catalog ? (
-        <ReadFailure
-          resource="API key permissions"
-          error={catalogQuery.error}
-          onRetry={() => void catalogQuery.refetch()}
-          retrying={catalogQuery.isFetching}
+      ) : agentKey ? (
+        <AgentKeyIssued
+          issued={agentKey.key}
+          context={agentKey.context}
+          done={
+            <Button onClick={() => navigate(opened.returnTo)}>
+              All API keys
+            </Button>
+          }
         />
-      ) : !catalog || !prefill ? (
-        <FormSkeleton />
       ) : (
-        <ApiKeyCreateForm
-          key={opened.search}
-          catalog={catalog}
-          ceiling={ceiling}
-          userRole={userRole}
-          prefill={prefill}
-          returnTo={opened.returnTo}
-          onCreated={handleCreated}
-        />
+        <>
+          <KeyTypePicker value={keyType} onChange={setKeyType} />
+          {/* Both forms stay mounted so switching back keeps what was typed. */}
+          <div hidden={keyType !== 'api'}>
+            {catalogQuery.isError && !catalog ? (
+              <ReadFailure
+                resource="API key permissions"
+                error={catalogQuery.error}
+                onRetry={() => void catalogQuery.refetch()}
+                retrying={catalogQuery.isFetching}
+              />
+            ) : !catalog || !prefill ? (
+              <FormSkeleton />
+            ) : (
+              <ApiKeyCreateForm
+                key={opened.search}
+                catalog={catalog}
+                ceiling={ceiling}
+                userRole={userRole}
+                prefill={prefill}
+                returnTo={opened.returnTo}
+                onCreated={handleCreated}
+              />
+            )}
+          </div>
+          <div hidden={keyType !== 'agent'}>
+            <AgentKeyForm
+              active={keyType === 'agent'}
+              initialVaultId={opened.vault}
+              initialBundleId={opened.bundle}
+              cancel={
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => navigate(opened.returnTo)}
+                >
+                  Cancel
+                </Button>
+              }
+              onIssued={(key, context) => {
+                setAgentKey({ key, context })
+                navigate(location.pathname, { replace: true })
+              }}
+            />
+          </div>
+        </>
       )}
     </div>
   )

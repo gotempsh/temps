@@ -142,6 +142,50 @@ impl AllowedSources {
         networks.iter().any(|network| network.contains(&source))
     }
 
+    /// Whether every address `other` allows is allowed here too, so `other`
+    /// widens nothing. An unrestricted `other` is covered only by an
+    /// unrestricted list. Networks are compared by containment, in canonical
+    /// form, and adjacent ones count together: two halves cover their whole.
+    pub fn covers(&self, other: &Self) -> bool {
+        let Some(own) = &self.0 else {
+            return true;
+        };
+        let Some(other) = &other.0 else {
+            return false;
+        };
+        let own = IpNet::aggregate(&own.to_vec());
+        other
+            .iter()
+            .all(|network| own.iter().any(|allowed| allowed.contains(network)))
+    }
+
+    /// The networks both lists allow, in canonical form; empty when they
+    /// share none, `None` when neither is restricted.
+    pub fn intersection(&self, other: &Self) -> Option<Vec<String>> {
+        let mut shared: Vec<IpNet> = match (&self.0, &other.0) {
+            (None, None) => return None,
+            (Some(only), None) | (None, Some(only)) => only.to_vec(),
+            // Two CIDR networks are nested or disjoint, never partly shared.
+            (Some(own), Some(other)) => own
+                .iter()
+                .flat_map(|a| {
+                    other.iter().filter_map(move |b| {
+                        if a.contains(b) {
+                            Some(*b)
+                        } else if b.contains(a) {
+                            Some(*a)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect(),
+        };
+        shared.sort();
+        shared.dedup();
+        Some(shared.iter().map(IpNet::to_string).collect())
+    }
+
     /// Whether the key carries a list at all.
     pub fn is_restricted(&self) -> bool {
         self.0.is_some()
@@ -289,6 +333,71 @@ mod tests {
         let allowed = list(&["0.0.0.0/0", "::/0"]);
         assert!(!source_allowed(Some(allowed.as_slice()), None));
         assert!(source_allowed(Some(allowed.as_slice()), ip("198.51.100.4")));
+    }
+
+    #[test]
+    fn a_list_covers_another_only_by_containment() {
+        let sources = |entries: &[&str]| AllowedSources::from_stored(Some(&list(entries)));
+        let office = sources(&["203.0.113.0/24", "2001:db8::/32"]);
+        for inside in [
+            &["203.0.113.0/24"][..],
+            &["203.0.113.9/32", "203.0.113.128/25"],
+            &["2001:db8:7::/48"],
+            // The IPv4-mapped spelling of a network it contains.
+            &["::ffff:203.0.113.0/121"],
+            // Nothing allowed is no more than anything.
+            &[],
+        ] {
+            assert!(office.covers(&sources(inside)), "{inside:?}");
+        }
+        for outside in [
+            &["203.0.112.0/23"][..],
+            &["203.0.113.9/32", "198.51.100.4/32"],
+            &["0.0.0.0/0"],
+            &["::/0"],
+            // As text these start like an allowed entry.
+            &["203.0.113.0/2"],
+            &["2001:db8::/31"],
+            &["::ffff:203.0.112.0/119"],
+        ] {
+            assert!(!office.covers(&sources(outside)), "{outside:?}");
+        }
+        assert!(!office.covers(&AllowedSources::ANYWHERE));
+        assert!(AllowedSources::ANYWHERE.covers(&office));
+        assert!(AllowedSources::ANYWHERE.covers(&AllowedSources::ANYWHERE));
+        // Every address listed is still not "no list": a request from an
+        // unknown address is refused by one and not by the other.
+        assert!(!sources(&["0.0.0.0/0", "::/0"]).covers(&AllowedSources::ANYWHERE));
+        // Two halves cover their whole; all of IPv6 covers no IPv4 client.
+        assert!(
+            sources(&["203.0.113.0/25", "203.0.113.128/25"]).covers(&sources(&["203.0.113.0/24"]))
+        );
+        assert!(!sources(&["::/0"]).covers(&sources(&["::ffff:203.0.113.0/120"])));
+    }
+
+    #[test]
+    fn an_intersection_keeps_what_both_lists_allow() {
+        let sources = |entries: &[&str]| AllowedSources::from_stored(Some(&list(entries)));
+        assert_eq!(
+            sources(&["203.0.113.0/24", "10.0.0.0/8", "2001:db8::/32"]).intersection(&sources(&[
+                "203.0.112.0/23",
+                "10.1.0.0/16",
+                "2001:db9::/32"
+            ])),
+            Some(list(&["10.1.0.0/16", "203.0.113.0/24"]))
+        );
+        assert_eq!(
+            sources(&["10.0.0.0/8"]).intersection(&sources(&["203.0.113.0/24"])),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            AllowedSources::ANYWHERE.intersection(&sources(&["10.0.0.0/8"])),
+            Some(list(&["10.0.0.0/8"]))
+        );
+        assert_eq!(
+            AllowedSources::ANYWHERE.intersection(&AllowedSources::ANYWHERE),
+            None
+        );
     }
 
     #[test]

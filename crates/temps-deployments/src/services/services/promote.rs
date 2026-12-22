@@ -434,20 +434,23 @@ impl DeploymentService {
                     .resolve(&project, &target_env, &promoted_deployment)
                     .await?;
                 crate::services::env_resolver::apply_deployment_owned_variables(
-                    &mut resolved,
+                    &mut resolved.values,
                     project.preset,
                     &promotion_asset_origin.slug,
                     (project.preset != temps_entities::preset::Preset::DockerCompose)
                         .then_some(exposed_port),
                 );
-                resolved
+                crate::services::credential_delivery::RuntimeVariables {
+                    secret_names: resolved.secrets.names_in(&resolved.values),
+                    values: resolved.values,
+                }
             } else {
                 tracing::warn!(
                     "Promotion: env resolver not wired — promoted container starts with no resolved env vars"
                 );
-                std::collections::HashMap::new()
+                Default::default()
             };
-            deploy_builder = deploy_builder.environment_variables(resolved_env.clone());
+            deploy_builder = deploy_builder.environment_variables(resolved_env.values.clone());
 
             deploy_builder = self
                 .configure_reuse_deploy_builder(
@@ -509,7 +512,7 @@ impl DeploymentService {
 
                     let mut active_job: deployment_jobs::ActiveModel = deploy_job_model.into();
                     active_job.job_config =
-                        Set(self.sealed_reuse_variables(promoted_id, &resolved_env));
+                        Set(self.sealed_reuse_variables(promoted_id, &resolved_env.values));
                     active_job.status = Set(temps_entities::types::JobStatus::Success);
                     active_job.finished_at = Set(Some(chrono::Utc::now()));
                     let _ = active_job.update(self.db.as_ref()).await;

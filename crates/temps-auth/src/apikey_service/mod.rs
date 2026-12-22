@@ -24,7 +24,11 @@ use serde::{Deserialize, Serialize};
 
 use utoipa::ToSchema;
 
+mod caller;
 pub mod source;
+
+use caller::CallerBounds;
+pub use caller::{CallerCredential, KeyCaller};
 
 pub use source::MAX_ALLOWED_CIDRS;
 
@@ -36,6 +40,36 @@ pub const API_KEY_EXPIRING_SOON_DAYS: i64 = 30;
 /// creator who wants longer says so with an explicit `expires_at`, and keys
 /// created before the change keep the expiry they were given.
 pub const DEFAULT_API_KEY_LIFETIME_DAYS: i64 = 90;
+
+/// Prefix of an agent key: an API key scoped to one vault bundle (ADR-132).
+pub const AGENT_KEY_PREFIX: &str = "tkv_";
+
+/// The longest an agent key may live, counted from its creation.
+pub const AGENT_KEY_MAX_DAYS: i64 = 90;
+
+/// What [`AgentKeyChangeListener::agent_key_changed`] returns.
+pub type AgentKeyCutFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AgentKeyCutError>> + Send + 'a>>;
+
+/// Told when an agent key changed through the API keys endpoints (rotated,
+/// deactivated, deleted, its expiry moved). The database already ended or cut
+/// the key's sessions in the same transaction; this asks whoever serves them
+/// (the agent proxy) to stop serving the ended ones now rather than at its
+/// next pass, and resolves once it has, or fails if it could not confirm
+/// that within its own bounded deadline.
+pub trait AgentKeyChangeListener: Send + Sync {
+    fn agent_key_changed(&self, api_key_id: i32) -> AgentKeyCutFuture<'_>;
+}
+
+/// The agent proxy did not confirm that an agent key's ended sessions are
+/// cut. The key change itself is committed.
+#[derive(Debug, thiserror::Error)]
+#[error("The agent proxy has not confirmed that agent key {api_key_id}'s ended sessions are cut: {source}")]
+pub struct AgentKeyCutError {
+    pub api_key_id: i32,
+    #[source]
+    pub source: Box<dyn std::error::Error + Send + Sync>,
+}
 
 /// A key's enabled and expiry state at the time of the response, computed by
 /// the service so every client classifies a key the same way. `active` does
@@ -166,6 +200,12 @@ pub struct CreateApiKeyResponse {
     /// canonical CIDRs. `null`: the key works from any address.
     #[schema(example = json!(["203.0.113.0/24"]))]
     pub allowed_cidrs: Option<Vec<String>>,
+    /// Set only when rotating: the key took on the stricter networks or
+    /// expiry of the API key that rotated it, or the agent proxy has not
+    /// confirmed that an agent key's ended sessions are cut. The rotation
+    /// stands (this response carries its new secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// Counts over all of the caller's keys, not just the returned page. Every key
@@ -223,13 +263,14 @@ pub struct CreateApiKeyRequest {
     pub environment_id: Option<i32>,
     /// Source networks the key may be used from (IP addresses or IPv4/IPv6
     /// CIDRs, at most 32). Left out or empty, the key works from any
-    /// address.
+    /// address. When an API key that has a list itself issues the key, a
+    /// list left out is that key's own, and one given must lie within it.
     #[serde(default)]
     #[schema(example = json!(["203.0.113.0/24", "2001:db8::/32"]))]
     pub allowed_cidrs: Option<Vec<String>>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct UpdateApiKeyRequest {
     pub name: Option<String>,
     pub is_active: Option<bool>,
@@ -247,6 +288,7 @@ pub struct UpdateApiKeyRequest {
     pub expires_at: Option<Option<UtcDateTime>>,
     /// Replaces the source networks the key may be used from. An empty list
     /// removes the restriction; leaving the field out keeps the stored one.
+    /// An API key can only narrow the list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(example = json!(["203.0.113.0/24"]))]
     pub allowed_cidrs: Option<Vec<String>>,
@@ -397,6 +439,71 @@ pub enum ApiKeyServiceError {
         owner_user_id: i32,
         permission: Permission,
     },
+
+    #[error(
+        "API key '{name}' cannot use role {role_type}: agent keys are issued from a vault \
+         (POST /api/vaults/{{vault_id}}/agent-keys), never through the API keys endpoint"
+    )]
+    AgentKeyIssuedFromVault { name: String, role_type: String },
+
+    #[error(
+        "agent key {api_key_id} must expire within {AGENT_KEY_MAX_DAYS} days of its creation \
+         ({latest}); issue a new key instead of extending this one"
+    )]
+    AgentKeyExpiryTooLate {
+        api_key_id: i32,
+        latest: chrono::DateTime<Utc>,
+    },
+
+    #[error(
+        "agent key '{name}' must expire within {AGENT_KEY_MAX_DAYS} days ({latest} at the latest)"
+    )]
+    AgentKeyLifetimeTooLong {
+        name: String,
+        latest: chrono::DateTime<Utc>,
+    },
+
+    #[error(
+        "agent key {api_key_id} was revoked, which ended its vault link and sessions; \
+         issue a new key instead of reactivating it"
+    )]
+    AgentKeyRevoked { api_key_id: i32 },
+
+    #[error(
+        "only an instance administrator can {action} agent key {api_key_id}; agent keys \
+         are issued and managed by administrators"
+    )]
+    AgentKeyAdminOnly {
+        api_key_id: i32,
+        action: &'static str,
+    },
+
+    #[error(
+        "an API key can only narrow the networks API key {api_key_id} may be used from; \
+         widening or clearing them needs a person signed in to the console"
+    )]
+    NetworksWidenedByMachine { api_key_id: i32 },
+
+    #[error(
+        "widening or clearing the networks API key {api_key_id} may be used from needs a \
+         recent verification of the person making the change"
+    )]
+    NetworksWideningUnconfirmed { api_key_id: i32 },
+
+    #[error(
+        "API key {caller_key_id} may only be used from {allowed}, so a key it issues or \
+         rotates must be limited to those networks or a part of them"
+    )]
+    NetworksExceedCaller { caller_key_id: i32, allowed: String },
+
+    #[error(
+        "API key {caller_key_id} expires at {latest}, so it can neither extend a key past \
+         that nor issue one that lives longer"
+    )]
+    ExpiryExceedsCaller {
+        caller_key_id: i32,
+        latest: chrono::DateTime<Utc>,
+    },
 }
 
 impl ApiKeyServiceError {
@@ -481,6 +588,45 @@ impl ApiKeyServiceError {
                     .detail(self.to_string())
                     .build()
             }
+            ApiKeyServiceError::AgentKeyIssuedFromVault { .. }
+            | ApiKeyServiceError::AgentKeyExpiryTooLate { .. }
+            | ApiKeyServiceError::AgentKeyLifetimeTooLong { .. } => {
+                ErrorBuilder::new(StatusCode::BAD_REQUEST)
+                    .type_("https://temps.sh/probs/agent-key-invalid")
+                    .title("Invalid Agent Key Change")
+                    .detail(self.to_string())
+                    .build()
+            }
+            ApiKeyServiceError::AgentKeyRevoked { .. } => ErrorBuilder::new(StatusCode::CONFLICT)
+                .type_("https://temps.sh/probs/agent-key-revoked")
+                .title("Agent Key Revoked")
+                .detail(self.to_string())
+                .build(),
+            ApiKeyServiceError::AgentKeyAdminOnly { .. } => {
+                ErrorBuilder::new(StatusCode::FORBIDDEN)
+                    .type_("https://temps.sh/probs/agent-key-admin-only")
+                    .title("Agent Keys Are Managed By Administrators")
+                    .detail(self.to_string())
+                    .build()
+            }
+            ApiKeyServiceError::NetworksWidenedByMachine { .. }
+            | ApiKeyServiceError::NetworksExceedCaller { .. }
+            | ApiKeyServiceError::ExpiryExceedsCaller { .. } => {
+                ErrorBuilder::new(StatusCode::FORBIDDEN)
+                    .type_("https://temps.sh/probs/api-key-exceeds-caller")
+                    .title("API Key Exceeds Its Caller")
+                    .detail(self.to_string())
+                    .value("error_code", "API_KEY_EXCEEDS_CALLER")
+                    .build()
+            }
+            ApiKeyServiceError::NetworksWideningUnconfirmed { .. } => {
+                ErrorBuilder::new(StatusCode::PRECONDITION_REQUIRED)
+                    .type_("https://temps.sh/probs/step-up-required")
+                    .title("Verification Required")
+                    .detail(self.to_string())
+                    .value("error_code", "STEP_UP_REQUIRED")
+                    .build()
+            }
             ApiKeyServiceError::OwnerPermissionExceeded { .. } => {
                 ErrorBuilder::new(StatusCode::FORBIDDEN)
                     .type_("https://temps.sh/probs/permission-ceiling-exceeded")
@@ -515,6 +661,12 @@ pub struct ValidatedApiKey {
     pub name: String,
     pub id: i32,
     pub scope: Option<temps_authz::ApiKeyScope>,
+    /// The vault bundle of an agent key (`tkv_`).
+    pub bundle_id: Option<String>,
+    /// Which secret of an agent key authenticated, for its session starts.
+    pub credential: Option<temps_authz::AgentKeyCredential>,
+    /// The address the key was presented from.
+    pub source_ip: Option<std::net::IpAddr>,
 }
 
 impl ValidatedApiKey {
@@ -527,6 +679,9 @@ impl ValidatedApiKey {
             self.id,
         )
         .with_api_key_scope(self.scope)
+        .with_api_key_bundle(self.bundle_id)
+        .with_agent_key_credential(self.credential)
+        .with_api_key_source(self.source_ip)
     }
 }
 
@@ -589,12 +744,27 @@ impl ApiKeyService {
         Ok(())
     }
 
+    /// Create a key for `user_id`, asked for by a person or by Temps itself.
+    /// A request an API key made goes through
+    /// [`Self::create_api_key_as`], which holds the new key to that one.
     pub async fn create_api_key(
         &self,
         user_id: i32,
         request: CreateApiKeyRequest,
     ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
-        self.create_key(user_id, None, request).await
+        self.create_key(user_id, None, request, None).await
+    }
+
+    /// Create a key for `user_id` on `caller`'s request. An API key issues
+    /// only keys limited to its own networks and lifetime.
+    pub(crate) async fn create_api_key_as(
+        &self,
+        user_id: i32,
+        request: CreateApiKeyRequest,
+        caller: KeyCaller,
+    ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
+        self.create_key(user_id, None, request, caller.api_key_id())
+            .await
     }
 
     /// Issue a custom key for another user after the caller passes the instance admin guard.
@@ -603,12 +773,18 @@ impl ApiKeyService {
         owner_user_id: i32,
         creator_user_id: i32,
         request: CreateApiKeyRequest,
+        caller: KeyCaller,
     ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
         if request.role_type != "custom" {
             return Err(ApiKeyServiceError::OwnerRequiresCustomRole { owner_user_id });
         }
-        self.create_key(owner_user_id, Some(creator_user_id), request)
-            .await
+        self.create_key(
+            owner_user_id,
+            Some(creator_user_id),
+            request,
+            caller.api_key_id(),
+        )
+        .await
     }
 
     async fn create_key(
@@ -616,9 +792,16 @@ impl ApiKeyService {
         user_id: i32,
         created_by_user_id: Option<i32>,
         request: CreateApiKeyRequest,
+        caller_key_id: Option<i32>,
     ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
         let name = normalize_key_name(&request.name)?;
         let request = CreateApiKeyRequest { name, ..request };
+        if request.role_type == Role::VaultLauncher.to_string() {
+            return Err(ApiKeyServiceError::AgentKeyIssuedFromVault {
+                name: request.name,
+                role_type: request.role_type,
+            });
+        }
         // Validate role type and permissions
         let permissions_json = if request.role_type == "custom" {
             // For custom role, validate that permissions are provided
@@ -668,16 +851,25 @@ impl ApiKeyService {
         if let Some(expires_at) = request.expires_at {
             require_future_expiry(&request.name, expires_at)?;
         }
-        let allowed_cidrs = match request.allowed_cidrs.as_deref() {
-            Some(requested) => normalize_sources(&request.name, requested)?,
-            None => None,
-        };
+        let requested_cidrs = request
+            .allowed_cidrs
+            .as_deref()
+            .map(|requested| normalize_sources(&request.name, requested))
+            .transpose()?;
         temps_authz::ApiKeyScope::from_ids(request.project_id, request.environment_id).map_err(
             |error| {
                 ApiKeyServiceError::ValidationError(format!("API key '{}': {error}", request.name))
             },
         )?;
         let txn = self.db.begin().await?;
+        let caller = CallerBounds::load(&txn, caller_key_id).await?;
+        let allowed_cidrs = match &caller {
+            Some(caller) => caller.networks_for_issued(requested_cidrs)?,
+            None => requested_cidrs.flatten(),
+        };
+        if let (Some(caller), Some(expires_at)) = (&caller, request.expires_at) {
+            caller.check_expiry(expires_at)?;
+        }
         if created_by_user_id.is_some() {
             let owner = users::Entity::find_by_id(user_id)
                 .lock_shared()
@@ -733,9 +925,15 @@ impl ApiKeyService {
         let key_prefix = api_key.chars().take(8).collect::<String>();
 
         let now = Utc::now();
-        let expires_at = request
-            .expires_at
-            .or_else(|| Some(now + chrono::Duration::days(DEFAULT_API_KEY_LIFETIME_DAYS)));
+        // An asked-for expiry was checked above; the default one is brought
+        // forward to the calling key's own.
+        let expires_at = request.expires_at.or_else(|| {
+            let default = Some(now + chrono::Duration::days(DEFAULT_API_KEY_LIFETIME_DAYS));
+            match &caller {
+                Some(caller) => caller.capped_expiry(default),
+                None => default,
+            }
+        });
 
         let new_api_key = ApiKeyActiveModel {
             project_id: Set(request.project_id),
@@ -774,6 +972,7 @@ impl ApiKeyService {
             expires_at: api_key_model.expires_at,
             created_at: api_key_model.created_at,
             allowed_cidrs: api_key_model.allowed_cidrs,
+            warning: None,
         })
     }
 
@@ -864,15 +1063,23 @@ impl ApiKeyService {
         Ok(ApiKeyResponse::from(api_key))
     }
 
+    /// Update one of `user_id`'s keys. What `caller` may change (an agent
+    /// key's expiry or networks, an expiry past its own, a wider list of
+    /// networks) is decided against the row this transaction locks and
+    /// writes, so a concurrent change cannot turn an unchanged value into an
+    /// unauthorized one.
     pub async fn update_api_key(
         &self,
         user_id: i32,
         api_key_id: i32,
         request: UpdateApiKeyRequest,
+        caller: KeyCaller,
     ) -> Result<ApiKeyResponse, ApiKeyServiceError> {
+        let txn = self.db.begin().await?;
         let api_key = ApiKeyEntity::find_by_id(api_key_id)
             .filter(temps_entities::api_keys::Column::UserId.eq(user_id))
-            .one(self.db.as_ref())
+            .lock_exclusive()
+            .one(&txn)
             .await?
             .ok_or_else(|| {
                 ApiKeyServiceError::NotFound(format!(
@@ -897,13 +1104,45 @@ impl ApiKeyService {
                 return Err(ApiKeyServiceError::PermissionsImmutable { api_key_id });
             }
         }
+        if api_key.bundle_id.is_some() {
+            if request.is_active == Some(true) && !api_key.is_active {
+                return Err(ApiKeyServiceError::AgentKeyRevoked { api_key_id });
+            }
+            // Only an administrator moves an agent key's expiry. Sending the
+            // stored value back unchanged is allowed for anyone who may edit
+            // the key, so a rename does not need an administrator.
+            let changes_expiry = match request.expires_at {
+                Some(Some(expires_at)) => api_key.expires_at != Some(expires_at),
+                Some(None) => api_key.expires_at.is_some(),
+                None => false,
+            };
+            if changes_expiry && !caller.is_admin {
+                return Err(ApiKeyServiceError::AgentKeyAdminOnly {
+                    api_key_id,
+                    action: "change the expiry of",
+                });
+            }
+            if let Some(Some(expires_at)) = request.expires_at {
+                let latest = api_key.created_at + chrono::Duration::days(AGENT_KEY_MAX_DAYS);
+                if expires_at > latest {
+                    return Err(ApiKeyServiceError::AgentKeyExpiryTooLate { api_key_id, latest });
+                }
+            }
+        }
         match request.expires_at {
             // The console's edit form sends the stored expiry back unchanged,
             // even one that has passed; renaming or deactivating an expired key
             // must not require extending it. Only a new expiry must be future.
             Some(Some(expires_at)) if api_key.expires_at == Some(expires_at) => {}
             Some(Some(expires_at)) => {
-                require_future_expiry(name.as_deref().unwrap_or(&api_key.name), expires_at)?
+                require_future_expiry(name.as_deref().unwrap_or(&api_key.name), expires_at)?;
+                // Later than now: an API key extends nothing past its own
+                // expiry, and so never itself.
+                if api_key.expires_at.is_some_and(|stored| expires_at > stored) {
+                    if let Some(bounds) = CallerBounds::load(&txn, caller.api_key_id()).await? {
+                        bounds.check_expiry(expires_at)?;
+                    }
+                }
             }
             // Removing an expiry would make the key never expire, which
             // creation does not allow either. `null` for a key without one
@@ -921,6 +1160,28 @@ impl ApiKeyService {
             .map(|requested| normalize_sources(name.as_deref().unwrap_or(&api_key.name), requested))
             .transpose()?;
 
+        // Where an agent key may be used from is its issuer's decision, like
+        // its expiry; resending the stored list needs no administrator.
+        if api_key.bundle_id.is_some()
+            && !caller.is_admin
+            && allowed_cidrs
+                .as_ref()
+                .is_some_and(|requested| *requested != api_key.allowed_cidrs)
+        {
+            return Err(ApiKeyServiceError::AgentKeyAdminOnly {
+                api_key_id,
+                action: "change the allowed networks of",
+            });
+        }
+
+        if let Some(requested) = &allowed_cidrs {
+            caller.check_networks(
+                api_key_id,
+                api_key.allowed_cidrs.as_deref(),
+                requested.as_deref(),
+            )?;
+        }
+
         // Check if new name conflicts with existing keys
         if let Some(ref new_name) = name {
             if new_name != &api_key.name {
@@ -928,7 +1189,7 @@ impl ApiKeyService {
                     .filter(temps_entities::api_keys::Column::UserId.eq(user_id))
                     .filter(temps_entities::api_keys::Column::Name.eq(new_name))
                     .filter(temps_entities::api_keys::Column::Id.ne(api_key_id))
-                    .one(self.db.as_ref())
+                    .one(&txn)
                     .await?;
 
                 if existing_key.is_some() {
@@ -964,7 +1225,8 @@ impl ApiKeyService {
         }
         api_key_active.updated_at = Set(Utc::now());
 
-        let updated_api_key = api_key_active.update(self.db.as_ref()).await?;
+        let updated_api_key = api_key_active.update(&txn).await?;
+        txn.commit().await?;
 
         Ok(ApiKeyResponse::from(updated_api_key))
     }
@@ -1008,7 +1270,7 @@ impl ApiKeyService {
     > {
         // No source address: a key that lists allowed networks is refused.
         let validated = self.validate_api_key_with_scope(api_key, None).await?;
-        if validated.scope.is_some() {
+        if validated.scope.is_some() || validated.bundle_id.is_some() {
             return Err(ApiKeyServiceError::Unauthorized(
                 "Scoped API keys require a scope-aware authentication adapter".into(),
             ));
@@ -1053,7 +1315,11 @@ impl ApiKeyService {
         .map_err(|error| {
             ApiKeyServiceError::Unauthorized(format!("API key {}: {error}", api_key_model.id))
         })?;
-        if api_key.starts_with("tkp_") != scope.is_some() {
+        if api_key.starts_with("tkp_") != scope.is_some()
+            || api_key.starts_with(AGENT_KEY_PREFIX) != api_key_model.bundle_id.is_some()
+            || api_key_model.bundle_id.is_some()
+                != (api_key_model.role_type == Role::VaultLauncher.to_string())
+        {
             return Err(ApiKeyServiceError::Unauthorized(format!(
                 "API key {} has an incompatible scope prefix",
                 api_key_model.id
@@ -1134,9 +1400,25 @@ impl ApiKeyService {
         // Bound the stored grant by what the owner holds now, not what they
         // held when the key was minted.
         let owner_role = current_owner_role(self.db.as_ref(), user.id).await?;
-        let (role, permissions) = cap_api_key_grant(role, permissions, &owner_role);
+        let (role, permissions) = if role == Some(Role::VaultLauncher) {
+            // Vault management is admin-only (ADR-103), so an agent key
+            // speaks for its issuer only while that issuer is still an admin.
+            if owner_role != Role::Admin {
+                return Err(ApiKeyServiceError::Unauthorized(format!(
+                    "Agent key {} was issued by user {}, who is no longer an admin",
+                    api_key_model.id, user.id
+                )));
+            }
+            (role, permissions)
+        } else {
+            cap_api_key_grant(role, permissions, &owner_role)
+        };
 
         self.record_last_used(&api_key_model).await;
+        let credential = api_key_model
+            .bundle_id
+            .as_ref()
+            .map(|_| temps_authz::AgentKeyCredential::new(api_key_model.key_hash.clone()));
 
         Ok(ValidatedApiKey {
             user,
@@ -1145,6 +1427,9 @@ impl ApiKeyService {
             name: api_key_model.name,
             id: api_key_model.id,
             scope,
+            bundle_id: api_key_model.bundle_id,
+            credential,
+            source_ip: source,
         })
     }
 
@@ -1266,7 +1551,13 @@ impl ApiKeyService {
             permissions: None,
             expires_at: None,
         };
-        self.update_api_key(user_id, api_key_id, request).await
+        // Neither the networks nor the expiry change here.
+        let caller = KeyCaller {
+            is_admin: false,
+            credential: CallerCredential::Machine,
+        };
+        self.update_api_key(user_id, api_key_id, request, caller)
+            .await
     }
 
     pub async fn activate_api_key(
@@ -1281,7 +1572,13 @@ impl ApiKeyService {
             permissions: None,
             expires_at: None,
         };
-        self.update_api_key(user_id, api_key_id, request).await
+        // Neither the networks nor the expiry change here.
+        let caller = KeyCaller {
+            is_admin: false,
+            credential: CallerCredential::Machine,
+        };
+        self.update_api_key(user_id, api_key_id, request, caller)
+            .await
     }
 
     /// Rotate an API key's secret in place.
@@ -1291,24 +1588,83 @@ impl ApiKeyService {
     /// hash so the old secret stops authenticating immediately, and returns
     /// the new plaintext secret exactly once -- mirroring `create_api_key`'s
     /// "only shown at creation/rotation time" contract.
+    ///
+    /// For a person's request; one an API key made goes through
+    /// [`Self::rotate_api_key_as`].
     pub async fn rotate_api_key(
         &self,
         user_id: i32,
         api_key_id: i32,
     ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
+        self.rotate_key(user_id, api_key_id, None).await
+    }
+
+    /// [`Self::rotate_api_key`] on `caller`'s request. An API key receives
+    /// the new secret, so the rotated key is held to the caller's networks
+    /// and expiry; `warning` says so when that changed them.
+    pub(crate) async fn rotate_api_key_as(
+        &self,
+        user_id: i32,
+        api_key_id: i32,
+        caller: KeyCaller,
+    ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
+        self.rotate_key(user_id, api_key_id, caller.api_key_id())
+            .await
+    }
+
+    async fn rotate_key(
+        &self,
+        user_id: i32,
+        api_key_id: i32,
+        caller_key_id: Option<i32>,
+    ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
+        // Locked, so the limits computed below hold for the row written.
+        let txn = self.db.begin().await?;
         let api_key = ApiKeyEntity::find_by_id(api_key_id)
             .filter(temps_entities::api_keys::Column::UserId.eq(user_id))
-            .one(self.db.as_ref())
+            .lock_exclusive()
+            .one(&txn)
             .await?
             .ok_or_else(|| {
                 ApiKeyServiceError::NotFound(format!("API key {} not found", api_key_id))
             })?;
 
-        let new_secret = self.generate_api_key_for_scope(api_key.project_id);
+        // An agent key keeps its bundle and gets a new tkv_ secret. Its
+        // sessions run on the old secret's authority, so the hash change ends
+        // them and their grants in this transaction (the
+        // access_api_key_change trigger), like a revocation.
+        let new_secret = if api_key.bundle_id.is_some() {
+            generate_secret(AGENT_KEY_PREFIX)
+        } else {
+            self.generate_api_key_for_scope(api_key.project_id)
+        };
         let key_hash = self.hash_api_key(&new_secret);
         let key_prefix = new_secret.chars().take(8).collect::<String>();
+        let bounds = CallerBounds::load(&txn, caller_key_id).await?;
+        let (allowed_cidrs, expires_at) = match &bounds {
+            Some(bounds) => (
+                bounds.networks_for_rotated(api_key.allowed_cidrs.as_deref())?,
+                bounds.capped_expiry(api_key.expires_at),
+            ),
+            None => (api_key.allowed_cidrs.clone(), api_key.expires_at),
+        };
+        let limited = allowed_cidrs != api_key.allowed_cidrs || expires_at != api_key.expires_at;
+        let warning = limited.then(|| {
+            format!(
+                "API key {api_key_id} was rotated by an API key with stricter limits and now \
+                 has those: it may be used from {}, and expires {}.",
+                allowed_cidrs
+                    .as_ref()
+                    .map_or_else(|| "any address".to_string(), |list| list.join(", ")),
+                expires_at.map_or_else(|| "never".to_string(), |at| at.to_rfc3339()),
+            )
+        });
 
         let mut api_key_active: ApiKeyActiveModel = api_key.into();
+        if limited {
+            api_key_active.allowed_cidrs = Set(allowed_cidrs);
+            api_key_active.expires_at = Set(expires_at);
+        }
         api_key_active.key_hash = Set(key_hash);
         api_key_active.key_prefix = Set(key_prefix.clone());
         // The old secret is gone, so any "last used" timestamp recorded
@@ -1316,7 +1672,8 @@ impl ApiKeyService {
         api_key_active.last_used_at = Set(None);
         api_key_active.updated_at = Set(Utc::now());
 
-        let updated = api_key_active.update(self.db.as_ref()).await?;
+        let updated = api_key_active.update(&txn).await?;
+        txn.commit().await?;
 
         Ok(CreateApiKeyResponse {
             id: updated.id,
@@ -1332,8 +1689,8 @@ impl ApiKeyService {
             api_key: new_secret, // Only returned on rotation
             expires_at: updated.expires_at,
             created_at: updated.created_at,
-            // Rotation replaces the secret, not where it may be used from.
             allowed_cidrs: updated.allowed_cidrs,
+            warning,
         })
     }
 
@@ -1403,25 +1760,103 @@ impl ApiKeyService {
     }
 
     fn generate_api_key(&self) -> String {
-        const CHARSET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-        let mut rng = rand::rng();
-
-        let prefix = "tk_";
-        let random_part: String = (0..40)
-            .map(|_| {
-                let idx = rng.random_range(0..CHARSET.len());
-                CHARSET[idx] as char
-            })
-            .collect();
-
-        format!("{}{}", prefix, random_part)
+        generate_secret("tk_")
     }
 
     pub(crate) fn hash_api_key(&self, api_key: &str) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(api_key.as_bytes());
-        hex::encode(hasher.finalize())
+        hash_secret(api_key)
     }
+
+    /// Insert an agent key (ADR-132) inside the caller's transaction, which
+    /// also creates the key's consumer and its vault link: issuing all three
+    /// commits or fails together. The caller has checked that the issuer is
+    /// an admin and that the bundle is live. Issued by an API key
+    /// (`caller_key_id`), the agent key gets that key's networks and may not
+    /// outlive it. Returns the stored row and the secret, which is shown once
+    /// and never stored.
+    pub async fn insert_agent_key<C: sea_orm::ConnectionTrait>(
+        db: &C,
+        issuer_user_id: i32,
+        name: &str,
+        bundle_id: &str,
+        expires_at: chrono::DateTime<Utc>,
+        caller_key_id: Option<i32>,
+    ) -> Result<
+        (
+            temps_entities::api_keys::Model,
+            temps_core::secret_string::SecretString,
+        ),
+        ApiKeyServiceError,
+    > {
+        let name = normalize_key_name(name)?;
+        require_future_expiry(&name, expires_at)?;
+        let now = Utc::now();
+        let latest = now + chrono::Duration::days(AGENT_KEY_MAX_DAYS);
+        if expires_at > latest {
+            return Err(ApiKeyServiceError::AgentKeyLifetimeTooLong { name, latest });
+        }
+        let allowed_cidrs = match CallerBounds::load(db, caller_key_id).await? {
+            Some(caller) => {
+                caller.check_expiry(expires_at)?;
+                caller.networks_for_issued(None)?
+            }
+            None => None,
+        };
+        let taken = ApiKeyEntity::find()
+            .filter(temps_entities::api_keys::Column::UserId.eq(issuer_user_id))
+            .filter(temps_entities::api_keys::Column::Name.eq(&name))
+            .one(db)
+            .await?;
+        if taken.is_some() {
+            return Err(ApiKeyServiceError::Conflict(format!(
+                "API key with name '{name}' already exists for user {issuer_user_id}"
+            )));
+        }
+        let secret = generate_secret(AGENT_KEY_PREFIX);
+        let row = ApiKeyActiveModel {
+            name: Set(name),
+            key_hash: Set(hash_secret(&secret)),
+            key_prefix: Set(secret.chars().take(8).collect()),
+            user_id: Set(issuer_user_id),
+            created_by_user_id: Set(None),
+            role_type: Set(Role::VaultLauncher.to_string()),
+            permissions: Set(None),
+            is_active: Set(true),
+            expires_at: Set(Some(expires_at)),
+            last_used_at: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+            service_id: Set(None),
+            project_id: Set(None),
+            environment_id: Set(None),
+            bundle_id: Set(Some(bundle_id.to_owned())),
+            allowed_cidrs: Set(allowed_cidrs),
+            ..Default::default()
+        }
+        .insert(db)
+        .await?;
+        Ok((row, temps_core::secret_string::SecretString::new(secret)))
+    }
+}
+
+/// A new API key secret: `prefix` and 40 random alphanumerics.
+fn generate_secret(prefix: &str) -> String {
+    const CHARSET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut rng = rand::rng();
+    let random_part: String = (0..40)
+        .map(|_| {
+            let idx = rng.random_range(0..CHARSET.len());
+            CHARSET[idx] as char
+        })
+        .collect();
+    format!("{prefix}{random_part}")
+}
+
+/// The stored form of an API key secret.
+fn hash_secret(api_key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(api_key.as_bytes());
+    hex::encode(hasher.finalize())
 }
 
 /// The role a user holds *right now*, resolved from `user_roles` on every
@@ -1493,5 +1928,7 @@ pub fn cap_api_key_grant(
     }
 }
 
+#[cfg(test)]
+mod agent_key_tests;
 #[cfg(test)]
 mod tests;

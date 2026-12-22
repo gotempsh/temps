@@ -25,6 +25,7 @@ use temps_entities::{
 use thiserror::Error;
 use tracing::{debug, info};
 
+use super::credential_delivery::SecretVariables;
 use super::deployment_token_service::DeploymentTokenService;
 use super::managed_environment_variables::{public_sentry_dsn_var, public_sentry_tunnel_var};
 use super::workflow_planner::SecretsResolverSlot;
@@ -139,6 +140,7 @@ pub enum DeploymentEnvResolutionError {
 
 async fn apply_secrets_manager_layer(
     resolved: &mut HashMap<String, String>,
+    secrets: &mut SecretVariables,
     resolver: Option<Arc<dyn SecretsManagerResolver>>,
     project_id: i32,
     environment_id: i32,
@@ -177,7 +179,10 @@ async fn apply_secrets_manager_layer(
             );
         }
     }
-    resolved.extend(secret_bindings);
+    for (key, value) in secret_bindings {
+        secrets.mark(key.clone(), value.clone());
+        resolved.insert(key, value);
+    }
     Ok(())
 }
 
@@ -430,6 +435,15 @@ pub(super) fn apply_plugin_secret(
     );
 }
 
+/// What [`DeploymentEnvResolver::resolve`] gives a container. Carries secret
+/// values: never log them.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedVariables {
+    pub values: HashMap<String, String>,
+    /// Which of them were marked secret.
+    pub secrets: SecretVariables,
+}
+
 /// Resolves the full environment-variable map for a `(project, environment,
 /// deployment)`. Holds the six services the resolution needs; cheap to clone
 /// (every field is an `Arc`).
@@ -459,11 +473,12 @@ impl DeploymentEnvResolver {
         project: &projects::Model,
         environment: &environments::Model,
         deployment: &deployments::Model,
-    ) -> Result<HashMap<String, String>, DeploymentEnvResolutionError> {
+    ) -> Result<ResolvedVariables, DeploymentEnvResolutionError> {
         use temps_entities::project_services;
 
         let mut env_vars_map = HashMap::new();
         let mut explicit_project_vars = HashMap::new();
+        let mut secrets = SecretVariables::default();
 
         // Add default HOST environment variable
         // This ensures containers bind to all network interfaces (0.0.0.0)
@@ -529,6 +544,9 @@ impl DeploymentEnvResolver {
             } else {
                 env_var.value
             };
+            if env_var.is_secret {
+                secrets.mark(env_var.key.clone(), value.clone());
+            }
             explicit_project_vars.insert(env_var.key, value);
         }
 
@@ -546,6 +564,7 @@ impl DeploymentEnvResolver {
             environment,
         )
         .await?;
+        secrets.mark_inherited(&explicit_project_vars, &inherited);
         // Promotion and rollback run no build, so which values are public
         // is of no use here.
         crate::services::group_env::merge_inherited_beneath(&mut explicit_project_vars, inherited);
@@ -662,6 +681,7 @@ impl DeploymentEnvResolver {
         };
         apply_secrets_manager_layer(
             &mut env_vars_map,
+            &mut secrets,
             maybe_secrets_resolver,
             project.id,
             environment.id,
@@ -878,7 +898,10 @@ impl DeploymentEnvResolver {
             env_vars_map.len(),
             env_vars_map.keys().cloned().collect::<Vec<_>>().join(", ")
         );
-        Ok(env_vars_map)
+        Ok(ResolvedVariables {
+            values: env_vars_map,
+            secrets,
+        })
     }
 }
 
@@ -891,6 +914,7 @@ mod tests {
     use temps_core::SecretsManagerResolver;
     use temps_entities::preset::Preset;
 
+    use super::super::credential_delivery::SecretVariables;
     use super::{
         apply_deployment_owned_variables, apply_managed_service_bindings,
         apply_secrets_manager_layer, merge_environment_variable_layers,
@@ -1363,9 +1387,15 @@ services:
             ])),
         });
 
-        apply_secrets_manager_layer(&mut resolved, Some(resolver), 41, 52)
+        let mut secrets = SecretVariables::default();
+        apply_secrets_manager_layer(&mut resolved, &mut secrets, Some(resolver), 41, 52)
             .await
             .expect("the test secrets resolver should succeed");
+        // Everything a secrets manager supplies is a secret, whatever its name.
+        assert_eq!(
+            secrets.names_in(&resolved),
+            ["API_KEY".to_string(), "DATABASE_URL".to_string()].into()
+        );
 
         assert_eq!(
             resolved.get("DATABASE_URL").map(String::as_str),
@@ -1380,9 +1410,15 @@ services:
             result: Err("provider unavailable".to_string()),
         });
 
-        let error = apply_secrets_manager_layer(&mut HashMap::new(), Some(resolver), 41, 52)
-            .await
-            .expect_err("secret resolution must fail closed");
+        let error = apply_secrets_manager_layer(
+            &mut HashMap::new(),
+            &mut SecretVariables::default(),
+            Some(resolver),
+            41,
+            52,
+        )
+        .await
+        .expect_err("secret resolution must fail closed");
 
         assert!(matches!(
             error,
@@ -1399,7 +1435,7 @@ services:
     async fn missing_secrets_manager_is_a_no_op() {
         let mut resolved = HashMap::from([("DATABASE_URL".to_string(), "tenant".to_string())]);
 
-        apply_secrets_manager_layer(&mut resolved, None, 41, 52)
+        apply_secrets_manager_layer(&mut resolved, &mut SecretVariables::default(), None, 41, 52)
             .await
             .expect("an unconfigured optional secrets manager should be a no-op");
 

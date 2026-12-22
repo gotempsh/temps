@@ -424,6 +424,7 @@ impl DeployImageJob {
             self.config.credential_delivery,
             environment_vars,
             self.config.secrets.clone(),
+            &self.config.secret_variables,
         )
         .map_err(|error| {
             WorkflowError::JobValidationFailed(format!(
@@ -2088,6 +2089,45 @@ mod tests {
                 HashMap::from([("TLS_KEY".to_string(), TLS_KEY.to_string())]),
                 "only the declared secret is a file"
             );
+        }
+    }
+
+    /// A variable marked secret is a file on this host and on a worker,
+    /// although nothing about it looks like a credential. Under `env` it is
+    /// the variable it always was.
+    #[tokio::test]
+    async fn file_delivery_moves_a_variable_marked_secret_whatever_it_is_called() {
+        use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
+        let deployer = Arc::new(ScriptedDeployer::default());
+        let variables = HashMap::from([
+            ("SMTP_PASS".to_string(), "correct horse".to_string()),
+            ("SMTP_HOST".to_string(), "mail.example.test".to_string()),
+        ]);
+        for assignment in [NodeAssignment::Local, remote_on("10.0.0.9")] {
+            for (delivery, as_file) in [
+                (EnvironmentCredentialDelivery::File, true),
+                (EnvironmentCredentialDelivery::Env, false),
+            ] {
+                let request = builder()
+                    .environment_variables(variables.clone())
+                    .remote_environment_variables(Some(variables.clone()))
+                    .secret_variables(["SMTP_PASS".to_string()].into())
+                    .credential_delivery(delivery)
+                    .build(deployer.clone())
+                    .unwrap()
+                    .prepare_replica(
+                        "app:1",
+                        &context_writing_to(&Arc::default()),
+                        0,
+                        &assignment,
+                    )
+                    .await
+                    .unwrap()
+                    .request;
+                assert_eq!(request.environment_vars.contains_key("SMTP_PASS"), !as_file);
+                assert_eq!(request.secrets.contains_key("SMTP_PASS"), as_file);
+                assert_eq!(request.environment_vars["SMTP_HOST"], "mail.example.test");
+            }
         }
     }
 

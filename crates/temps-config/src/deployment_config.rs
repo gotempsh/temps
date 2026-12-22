@@ -81,20 +81,36 @@ pub trait SecurityConfigExt {
 
 impl SecurityConfigExt for SecurityConfig {
     fn merge(&self, other: &SecurityConfig) -> SecurityConfig {
+        let mut headers = match (&self.headers, &other.headers) {
+            (Some(base), Some(override_headers)) => Some(merge_headers(base, override_headers)),
+            (Some(base), None) => Some(base.clone()),
+            (None, Some(override_headers)) => Some(override_headers.clone()),
+            (None, None) => None,
+        };
+        if let Some(headers) = &mut headers {
+            headers.enabled = merge_feature_switch(
+                self.headers.as_ref().and_then(|headers| headers.enabled),
+                other.headers.as_ref().and_then(|headers| headers.enabled),
+                other.enabled,
+            );
+        }
+        let mut rate_limiting = match (&self.rate_limiting, &other.rate_limiting) {
+            (Some(base), Some(override_rl)) => Some(merge_rate_limit(base, override_rl)),
+            (Some(base), None) => Some(base.clone()),
+            (None, Some(override_rl)) => Some(override_rl.clone()),
+            (None, None) => None,
+        };
+        if let Some(rate_limiting) = &mut rate_limiting {
+            rate_limiting.enabled = merge_feature_switch(
+                self.rate_limiting.as_ref().and_then(|rl| rl.enabled),
+                other.rate_limiting.as_ref().and_then(|rl| rl.enabled),
+                other.enabled,
+            );
+        }
         SecurityConfig {
             enabled: other.enabled.or(self.enabled),
-            headers: match (&self.headers, &other.headers) {
-                (Some(base), Some(override_headers)) => Some(merge_headers(base, override_headers)),
-                (Some(base), None) => Some(base.clone()),
-                (None, Some(override_headers)) => Some(override_headers.clone()),
-                (None, None) => None,
-            },
-            rate_limiting: match (&self.rate_limiting, &other.rate_limiting) {
-                (Some(base), Some(override_rl)) => Some(merge_rate_limit(base, override_rl)),
-                (Some(base), None) => Some(base.clone()),
-                (None, Some(override_rl)) => Some(override_rl.clone()),
-                (None, None) => None,
-            },
+            headers,
+            rate_limiting,
             attack_mode: other
                 .attack_mode
                 .clone()
@@ -115,12 +131,34 @@ impl SecurityConfigExt for SecurityConfig {
     }
 }
 
+/// One feature's own switch after a merge, where `other_shared` is the older
+/// switch `other` may carry for both features.
+///
+/// Each level is read on its own first. A configuration saved before the
+/// switches were split answers for the feature through its shared switch, so
+/// that answer outranks `base`'s own switch exactly as `other`'s own would. A
+/// shared `false` is left to the merged [`SecurityConfig::enabled`], because
+/// it does not mean the same as a feature's own `false`
+/// ([`SecurityConfig::rate_limit_feature`]).
+fn merge_feature_switch(
+    base: Option<bool>,
+    other: Option<bool>,
+    other_shared: Option<bool>,
+) -> Option<bool> {
+    other.or(match other_shared {
+        None => base,
+        Some(true) => base.map(|_| true),
+        Some(false) => None,
+    })
+}
+
 /// Merge headers config, preferring values from `other`
 fn merge_headers(
     base: &SecurityHeadersConfig,
     other: &SecurityHeadersConfig,
 ) -> SecurityHeadersConfig {
     SecurityHeadersConfig {
+        enabled: other.enabled.or(base.enabled),
         preset: other.preset.clone().or_else(|| base.preset.clone()),
         content_security_policy: other
             .content_security_policy
@@ -154,6 +192,7 @@ fn merge_rate_limit(base: &RateLimitConfig, other: &RateLimitConfig) -> RateLimi
     merged_blacklist.dedup();
 
     RateLimitConfig {
+        enabled: other.enabled.or(base.enabled),
         max_requests_per_minute: other
             .max_requests_per_minute
             .or(base.max_requests_per_minute),
@@ -625,7 +664,11 @@ impl EnvironmentDeploymentConfigExt for environments::Model {
 
 #[cfg(test)]
 mod tests {
-    use temps_entities::deployment_config::{LoadBalancingConfig, LoadBalancingStrategy};
+    use serde_json::json;
+    use temps_entities::deployment_config::{
+        LoadBalancingConfig, LoadBalancingStrategy, SecurityFeature,
+    };
+
     #[test]
     fn load_balancing_inherits_overrides_and_validates() {
         let parent = DeploymentConfig {
@@ -1342,6 +1385,7 @@ mod tests {
             security: Some(SecurityConfig {
                 attack_mode: Some("on".into()),
                 rate_limiting: Some(RateLimitConfig {
+                    enabled: None,
                     max_requests_per_minute: Some(10),
                     max_requests_per_hour: None,
                     whitelist_ips: vec!["10.0.0.2".into(), "10.0.0.1".into()],
@@ -1354,6 +1398,7 @@ mod tests {
         let env = environment_model(Some(DeploymentConfig {
             security: Some(SecurityConfig {
                 rate_limiting: Some(RateLimitConfig {
+                    enabled: None,
                     max_requests_per_minute: Some(5),
                     max_requests_per_hour: None,
                     whitelist_ips: vec!["10.0.0.1".into()],
@@ -1380,6 +1425,7 @@ mod tests {
     fn security_merge_keeps_either_side_and_prefers_other_headers() {
         let base = SecurityConfig {
             headers: Some(SecurityHeadersConfig {
+                enabled: None,
                 preset: Some("strict".into()),
                 content_security_policy: None,
                 x_frame_options: Some("DENY".into()),
@@ -1390,6 +1436,7 @@ mod tests {
         };
         let other = SecurityConfig {
             headers: Some(SecurityHeadersConfig {
+                enabled: None,
                 preset: None,
                 content_security_policy: None,
                 x_frame_options: Some("SAMEORIGIN".into()),
@@ -1403,6 +1450,105 @@ mod tests {
         assert_eq!(merged.x_frame_options.as_deref(), Some("SAMEORIGIN"));
         assert_eq!(base.merge(&SecurityConfig::default()).headers, base.headers);
         assert_eq!(SecurityConfig::default().merge(&base).headers, base.headers);
+    }
+
+    /// "on", "off" or "inherit" for (headers, rate limiting) after merging a
+    /// project's security configuration with an environment's.
+    fn merged_switches(
+        project: serde_json::Value,
+        environment: serde_json::Value,
+    ) -> (&'static str, &'static str) {
+        fn name<T>(feature: SecurityFeature<'_, T>) -> &'static str {
+            match feature {
+                SecurityFeature::Inherit => "inherit",
+                SecurityFeature::On(_) => "on",
+                SecurityFeature::Off => "off",
+            }
+        }
+        let read = |json| serde_json::from_value::<SecurityConfig>(json).expect("security config");
+        let merged = read(project).merge(&read(environment));
+        (
+            name(merged.headers_feature()),
+            name(merged.rate_limit_feature()),
+        )
+    }
+
+    #[test]
+    fn each_level_is_read_before_project_and_environment_switches_are_merged() {
+        let split = |headers: bool, rate_limiting: bool| {
+            json!({
+                "headers": { "enabled": headers }, "rateLimiting": { "enabled": rate_limiting }
+            })
+        };
+        let shared = |enabled: bool| {
+            json!({
+                "enabled": enabled,
+                "headers": { "preset": "strict" },
+                "rateLimiting": { "maxRequestsPerMinute": 5 }
+            })
+        };
+
+        // An environment that says nothing follows the project, split or not.
+        assert_eq!(
+            merged_switches(split(true, false), json!({})),
+            ("on", "off")
+        );
+        assert_eq!(
+            merged_switches(split(false, true), json!({})),
+            ("off", "on")
+        );
+        assert_eq!(merged_switches(shared(true), json!({})), ("on", "on"));
+        assert_eq!(
+            merged_switches(shared(false), json!({})),
+            ("off", "inherit")
+        );
+
+        // New on the environment, old on the project: only what is set moves.
+        assert_eq!(
+            merged_switches(
+                shared(true),
+                json!({ "rateLimiting": { "enabled": false } })
+            ),
+            ("on", "off")
+        );
+        assert_eq!(
+            merged_switches(
+                shared(false),
+                json!({ "rateLimiting": { "enabled": true } })
+            ),
+            ("off", "on")
+        );
+
+        // Old on the environment, new on the project: the environment's answer
+        // still wins, for both features, as it did before.
+        assert_eq!(
+            merged_switches(split(true, true), shared(false)),
+            ("off", "inherit")
+        );
+        assert_eq!(
+            merged_switches(split(false, false), shared(true)),
+            ("on", "on")
+        );
+        assert_eq!(
+            merged_switches(split(false, false), json!({ "enabled": true })),
+            ("on", "on")
+        );
+
+        // Old on both levels.
+        assert_eq!(merged_switches(shared(false), shared(true)), ("on", "on"));
+        assert_eq!(
+            merged_switches(shared(true), shared(false)),
+            ("off", "inherit")
+        );
+
+        // An environment with only a password changes neither switch.
+        assert_eq!(
+            merged_switches(
+                split(true, false),
+                json!({ "passwordProtection": { "enabled": true, "passwordHash": "hash" } })
+            ),
+            ("on", "off")
+        );
     }
 
     #[test]

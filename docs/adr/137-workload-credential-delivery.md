@@ -106,6 +106,11 @@ any of these holds:
    characters or more), so `API_BASE=https://user:pw@host` or a
    composed connection string does not keep a copy. This is applied to
    a fixed point.
+4. **Its owner marked it secret**: a project or group variable saved as a
+   secret, and every value a secrets manager supplies, whatever the name
+   (`SMTP_PASS`) or the value looks like. The planner records the names
+   beside the sealed variables. `PORT` is the exception: the platform sets
+   it to the port it publishes.
 
 A variable the platform sets and vouches for as public (`TEMPS_API_URL`)
 stays. For each variable that moves, `<NAME>_FILE=/run/secrets/<NAME>`
@@ -117,14 +122,15 @@ in the environment.
 
 The classifier is a heuristic about names. It errs towards moving: a
 harmless value in a file costs the application a file read, a
-credential left in the environment defeats the mode. Rules 2 and 3
+credential left in the environment defeats the mode. Rules 2 to 4
 catch what a name hides.
 
 The files are the existing channel: one host directory per container
 (`0700`), one file per value (`0400`), owned by the image's user, bound
 read-only at `/run/secrets`. Nothing new is written to disk compared
 with a declared secret file, and the values no longer appear in the
-container's configuration.
+container's configuration. They go when the container is removed, when
+its creation fails, and when the container is found to have disappeared.
 
 ### 4. What is covered
 
@@ -150,8 +156,11 @@ environment:
   a compose project is a `422` naming the reason, and a stack whose
   environment is on `file` fails its deployment with the same message.
 - **MicroVM isolation under `enforce`.** That runtime does not deliver
-  secret files yet and refuses a request that carries them, so the
-  deployment fails with that runtime's existing message.
+  secret files yet and refuses a request that carries them. The two
+  settings exclude each other in both directions: `file` is refused for a
+  microVM environment (`422`), and microVM isolation for an environment on
+  `file` (`409`). Both are columns of the environment's row and each write
+  locks it, so concurrent changes cannot leave both set.
 
 Sandboxes are not environments and are not governed by this column;
 their credentials already arrive per exec (ADR-052) or through the
@@ -311,16 +320,20 @@ supports it, so Temps stores no long-lived cloud secret at all).
   The list is validated and stored in canonical form (network address,
   sorted, deduplicated), so what the API returns is what is enforced.
   It is set at creation and changed by update (an empty list removes
-  it); rotation keeps it.
+  it); rotation by a person keeps it.
 - **Enforcement is where the key is verified**, not in a handler, so
   every route that accepts a key is covered: the API and console
   middleware (`ApiKeyService::validate_api_key_with_scope`) and
   telemetry ingest, which verifies API keys and service ingest tokens
-  (also `api_keys` rows) on its own cached path. Both decide with one
-  rule, `temps_core::source_networks::AllowedSources`. The source is the address
+  (also `api_keys` rows) on its own cached path. Vault agent keys
+  (ADR-132) and project-scoped keys are API keys and go through the first.
+  All decide with one rule, `temps_core::source_networks::AllowedSources`. The source is the address
   audit logging already records: the connection's peer, or the client a
   trusted proxy forwarded for. A key with a list is refused from an
-  address outside it and from a request whose address is unknown. The
+  address outside it and from a request whose address is unknown. A
+  request that was forwarded and still resolves to loopback counts as
+  unknown: behind a proxy on the same host whose forwarded address is not
+  trusted, every visitor looks like `127.0.0.1`. The
   refusal is the same `401` an unknown key gets and says nothing about
   the key or its networks; it is logged server-side with the key's id,
   and it does not stamp the key as used.
@@ -333,8 +346,37 @@ supports it, so Temps stores no long-lived cloud secret at all).
   a request costs the comparisons only, with no allocation. A refused
   request is logged at `warn` with the key's id and does no write.
 
-Changing a key's networks needs `ApiKeysWrite`, like extending its
-expiry, and is audit-logged with the resulting list.
+- **A credential derived from a key keeps the key's list.** Where work
+  goes on without presenting the key again, the list is read again and
+  compared with the address the key was presented from:
+  - an agent session's token is served by the agent proxy only to an
+    address its key allows, compared with the connection's own peer (the
+    proxy is a direct TLS listener and reads no forwarded header). A
+    changed list holds for the next connection. A tunnel already open
+    stays open until its session ends; revoking or rotating the key cuts
+    it.
+  - a plugin's actor token carries that address, and each platform call
+    the plugin makes with it is refused once the key's list excludes it.
+  - an AI chat turn checks it before every tool call.
+- **A key cannot shed its own limits.** `ApiKeysWrite` is not enough to
+  loosen a key. What the caller is decides, against the locked row:
+  - An API key may narrow a list, on itself or on another key of its
+    owner. It may never widen or clear one (`403`).
+  - A key that an API key creates, and an agent key it issues, gets the
+    caller's list when none is asked for; a list asked for must lie within
+    the caller's. A key it rotates, whose new secret it receives, keeps
+    only the networks both lists share, or is refused when they share none.
+  - An API key may not move an expiry later than its own, so never extends
+    itself, and a key it creates, issues or rotates does not outlive it.
+  - A person signed in to the console may widen or clear a list after the
+    step-up verification other sensitive actions ask for
+    (`widen_api_key_networks`). Narrowing asks for nothing. Only an
+    administrator changes an agent key's list, as with its expiry.
+
+  "Within" is containment of the networks, not a comparison of text:
+  IPv4-mapped IPv6 spellings count as the IPv4 network they map, and
+  adjacent networks count together. Every change is audit-logged with the
+  resulting list.
 
 ## Consequences
 

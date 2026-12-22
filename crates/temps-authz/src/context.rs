@@ -10,6 +10,31 @@ use temps_entities::deployment_tokens::DeploymentTokenPermission;
 use temps_entities::users;
 use utoipa::ToSchema;
 
+/// The stored hash of the secret an agent key's request authenticated
+/// with. A session start compares it with the key's row, under the row's
+/// lock, so a request authenticated before a rotation cannot open a session
+/// after it. Never serialized or printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AgentKeyCredential(String);
+
+impl AgentKeyCredential {
+    pub fn new(stored_hash: impl Into<String>) -> Self {
+        Self(stored_hash.into())
+    }
+
+    /// Whether `stored_hash`, read from the key's row, is still the secret
+    /// this request authenticated with.
+    pub fn is_current(&self, stored_hash: &str) -> bool {
+        self.0 == stored_hash
+    }
+}
+
+impl std::fmt::Debug for AgentKeyCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AgentKeyCredential(***)")
+    }
+}
+
 /// Info extracted from a deployment token auth source.
 #[derive(Debug, Clone)]
 pub struct DeploymentTokenInfo {
@@ -80,6 +105,20 @@ pub enum AuthSource {
         key_id: i32,
         #[serde(default)]
         scope: Option<ApiKeyScope>,
+        /// The vault bundle an agent key (`tkv_`) is confined to (ADR-132).
+        /// Such a key reaches only the agent session API of that bundle.
+        #[serde(default)]
+        bundle_id: Option<String>,
+        /// Which secret of an agent key authenticated this request, so a
+        /// session start can refuse one a rotation replaced meanwhile.
+        #[serde(skip)]
+        credential: Option<AgentKeyCredential>,
+        /// The address the key was presented from, so work that outlives the
+        /// request can hold the key to its allowed networks again (ADR-137).
+        /// `None` when it was not recorded, which a restricted key is
+        /// refused for.
+        #[serde(skip)]
+        source_ip: Option<std::net::IpAddr>,
     },
     /// Deployment token for machine-to-machine API access
     /// Used by deployed applications to access Temps APIs
@@ -204,6 +243,9 @@ impl AuthContext {
                 key_name,
                 key_id,
                 scope: None,
+                bundle_id: None,
+                credential: None,
+                source_ip: None,
             },
             effective_role: role.unwrap_or(Role::Custom),
             custom_permissions: permissions,
@@ -246,6 +288,74 @@ impl AuthContext {
             *scope = resource_scope;
         }
         self
+    }
+
+    /// Confines an API-key context to one vault bundle (an agent key).
+    pub fn with_api_key_bundle(mut self, bundle: Option<String>) -> Self {
+        if let AuthSource::ApiKey { bundle_id, .. } = &mut self.source {
+            *bundle_id = bundle;
+        }
+        self
+    }
+
+    /// Records which secret of an agent key authenticated this request.
+    pub fn with_agent_key_credential(mut self, presented: Option<AgentKeyCredential>) -> Self {
+        if let AuthSource::ApiKey { credential, .. } = &mut self.source {
+            *credential = presented;
+        }
+        self
+    }
+
+    /// Records the address an API key was presented from.
+    pub fn with_api_key_source(mut self, source: Option<std::net::IpAddr>) -> Self {
+        if let AuthSource::ApiKey { source_ip, .. } = &mut self.source {
+            *source_ip = source;
+        }
+        self
+    }
+
+    /// The address this request's API key was presented from, when known.
+    pub fn api_key_source(&self) -> Option<std::net::IpAddr> {
+        match &self.source {
+            AuthSource::ApiKey { source_ip, .. } => *source_ip,
+            _ => None,
+        }
+    }
+
+    /// The id of the API key behind this request, if one is.
+    pub fn api_key_id(&self) -> Option<i32> {
+        match &self.source {
+            AuthSource::ApiKey { key_id, .. } => Some(*key_id),
+            _ => None,
+        }
+    }
+
+    /// Which secret of an agent key authenticated this request, when known.
+    pub fn agent_key_credential(&self) -> Option<&AgentKeyCredential> {
+        match &self.source {
+            AuthSource::ApiKey { credential, .. } => credential.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The vault bundle an agent key is confined to, if this is one.
+    pub fn api_key_bundle(&self) -> Option<&str> {
+        match &self.source {
+            AuthSource::ApiKey { bundle_id, .. } => bundle_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The key ID and bundle of an agent key (`tkv_`), if this is one.
+    pub fn agent_key(&self) -> Option<(i32, &str)> {
+        match &self.source {
+            AuthSource::ApiKey {
+                key_id,
+                bundle_id: Some(bundle_id),
+                ..
+            } => Some((*key_id, bundle_id.as_str())),
+            _ => None,
+        }
     }
 
     pub fn api_key_scope(&self) -> Option<&ApiKeyScope> {

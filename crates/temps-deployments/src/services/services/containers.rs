@@ -1071,8 +1071,9 @@ impl DeploymentService {
             .await?;
         let delivered = crate::services::credential_delivery::deliver(
             crate::services::credential_delivery::workload_delivery(delivery),
-            vars,
+            vars.values,
             declared,
+            &vars.secret_names,
         )
         .map_err(|e| {
             DeploymentError::Other(format!(

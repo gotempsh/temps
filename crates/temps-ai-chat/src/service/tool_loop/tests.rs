@@ -235,6 +235,7 @@ fn api_key_row() -> temps_entities::api_keys::Model {
         allowed_cidrs: None,
         project_id: None,
         environment_id: None,
+        bundle_id: None,
         id: 73,
         name: "tool-loop".to_string(),
         key_hash: "hash".to_string(),

@@ -1387,4 +1387,205 @@ mod api_key_source {
             assert_eq!(status, StatusCode::OK, "{source:?}: {body}");
         }
     }
+
+    /// Every kind of key the middleware accepts, on a route its scope allows:
+    /// the new project reads (`tkp_`) and the agent session routes (`tkv_`).
+    /// The probe routes answer 200 to any request the middleware lets by.
+    async fn request_from(
+        router: &axum::Router,
+        method: &str,
+        path: &str,
+        api_key: &str,
+        forwarded_for: &str,
+    ) -> StatusCode {
+        use tower::ServiceExt;
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {api_key}"))
+            .header("x-forwarded-for", forwarded_for)
+            .body(axum::body::Body::empty())
+            .expect("build request");
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                40000,
+            ))));
+        router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("route")
+            .status()
+    }
+
+    /// Answers 200 only when the middleware authenticated the caller, so an
+    /// anonymous pass-through cannot look like an accepted key.
+    fn probed(state: std::sync::Arc<crate::AuthState>, db: &TestDatabase) -> axum::Router {
+        async fn probe(auth: Option<axum::Extension<temps_authz::AuthContext>>) -> StatusCode {
+            if auth.is_some() {
+                StatusCode::OK
+            } else {
+                StatusCode::UNAUTHORIZED
+            }
+        }
+        let routes = axum::Router::new().fallback(probe);
+        crate::http_test_support::behind_middleware(routes, state, db.connection_arc(), false)
+    }
+
+    #[tokio::test]
+    async fn a_restricted_project_key_reads_its_project_only_from_its_networks() {
+        use sea_orm::ConnectionTrait;
+        let Some(db) = test_db().await else { return };
+        let connection = db.connection_arc();
+        connection
+            .execute_unprepared(
+                "INSERT INTO projects(id,name,slug,repo_name,repo_owner,directory,main_branch,\
+                 preset,created_at,updated_at) VALUES\
+                 (7001,'scoped','scoped','app','example','.','main','static',now(),now()),\
+                 (7003,'other','other','app','example','.','main','static',now(),now())",
+            )
+            .await
+            .expect("insert projects");
+        let state = auth_state(connection.clone());
+        let user = insert_user(connection.as_ref(), "project-key-source@example.com").await;
+        state.user_service.initialize_roles().await.expect("roles");
+        state
+            .user_service
+            .assign_role_by_type(user.id, temps_entities::types::RoleType::Admin)
+            .await
+            .expect("make the owner an admin");
+        let created = state
+            .api_key_service
+            .create_api_key(
+                user.id,
+                CreateApiKeyRequest {
+                    allowed_cidrs: Some(vec!["203.0.113.0/24".to_string()]),
+                    project_id: Some(7001),
+                    environment_id: None,
+                    name: "project reads".to_string(),
+                    role_type: "admin".to_string(),
+                    permissions: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .expect("create project key");
+        assert!(created.api_key.starts_with("tkp_"));
+        let router = probed(state, &db);
+        let key = created.api_key.as_str();
+        let (inside, outside) = ("203.0.113.9", "198.51.100.7");
+
+        for path in [
+            "/projects/7001/error-groups",
+            "/projects/7001/cron-monitors",
+            "/projects/7001/monitors",
+            "/otel/logs",
+            "/monitors/5",
+            "/projects/7001/deployments",
+            "/user/me",
+        ] {
+            assert_eq!(
+                request_from(&router, "GET", path, key, outside).await,
+                StatusCode::UNAUTHORIZED,
+                "{path} from outside"
+            );
+            assert_eq!(
+                request_from(&router, "GET", path, key, inside).await,
+                StatusCode::OK,
+                "{path} from inside"
+            );
+        }
+        // An allowed network widens nothing: another project, a write to a
+        // read-only route and instance-wide routes stay refused.
+        for (method, path) in [
+            ("GET", "/projects/7003/error-groups"),
+            ("GET", "/projects/7003/monitors"),
+            ("GET", "/projects"),
+            ("GET", "/api-keys"),
+            ("PATCH", "/projects/7001/error-groups/3"),
+            ("POST", "/vault-agent/sessions"),
+        ] {
+            assert_eq!(
+                request_from(&router, method, path, key, inside).await,
+                StatusCode::FORBIDDEN,
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restricted_agent_key_starts_sessions_only_from_its_networks() {
+        use sea_orm::ConnectionTrait;
+        let Some(db) = test_db().await else { return };
+        let connection = db.connection_arc();
+        connection
+            .execute_unprepared(
+                "INSERT INTO access_services(id,name,policy,max_ttl_seconds,enabled,version)\
+                 VALUES('svc_src','Agents','{}',3600,true,1);\
+                 INSERT INTO access_vaults(id,name,service_ids)\
+                 VALUES('vault_src','Agents',ARRAY['svc_src']);\
+                 INSERT INTO access_bundles(id,vault_id,name,service_ids,ttl_seconds,version)\
+                 VALUES('bundle_src','vault_src','Agents',ARRAY['svc_src'],3600,1)",
+            )
+            .await
+            .expect("insert a bundle");
+        let state = auth_state(connection.clone());
+        let user = insert_user(connection.as_ref(), "agent-key-source@example.com").await;
+        state.user_service.initialize_roles().await.expect("roles");
+        state
+            .user_service
+            .assign_role_by_type(user.id, temps_entities::types::RoleType::Admin)
+            .await
+            .expect("make the issuer an admin");
+        let (row, secret) = crate::ApiKeyService::insert_agent_key(
+            connection.as_ref(),
+            user.id,
+            "laptop agent",
+            "bundle_src",
+            chrono::Utc::now() + chrono::Duration::days(30),
+            None,
+        )
+        .await
+        .expect("issue an agent key");
+        state
+            .api_key_service
+            .update_api_key(
+                user.id,
+                row.id,
+                crate::UpdateApiKeyRequest {
+                    name: None,
+                    is_active: None,
+                    permissions: None,
+                    expires_at: None,
+                    allowed_cidrs: Some(vec!["203.0.113.0/24".to_string()]),
+                },
+                crate::KeyCaller::confirmed_session(true),
+            )
+            .await
+            .expect("restrict the agent key");
+        let router = probed(state, &db);
+        for (method, path) in [
+            ("POST", "/vault-agent/sessions"),
+            ("POST", "/vault-agent/sessions/session_abc/renew"),
+            ("DELETE", "/vault-agent/sessions/session_abc"),
+        ] {
+            assert_eq!(
+                request_from(&router, method, path, secret.expose(), "198.51.100.7").await,
+                StatusCode::UNAUTHORIZED,
+                "{method} {path} from outside"
+            );
+            assert_eq!(
+                request_from(&router, method, path, secret.expose(), "203.0.113.9").await,
+                StatusCode::OK,
+                "{method} {path} from inside"
+            );
+        }
+        assert_eq!(
+            request_from(&router, "GET", "/user/me", secret.expose(), "203.0.113.9").await,
+            StatusCode::FORBIDDEN,
+            "still confined to its session routes"
+        );
+    }
 }

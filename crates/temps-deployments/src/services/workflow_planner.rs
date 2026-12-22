@@ -16,6 +16,9 @@ use temps_providers::ExternalServiceError;
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
+use super::credential_delivery::{
+    insert_secret_variables, GatherSecretsError, GatheredSecrets, RuntimeVariables, SecretVariables,
+};
 use super::env_resolver::merge_managed_service_environment;
 use super::linked_service_addresses::{plan_linked_service_addresses, LinkedServiceAddressPlan};
 use super::managed_environment_variables::{public_sentry_dsn_var, public_sentry_tunnel_var};
@@ -400,6 +403,8 @@ impl PublicBuildValues {
 struct DeploymentVariables {
     values: std::collections::HashMap<String, String>,
     public: PublicBuildValues,
+    /// The ones marked secret.
+    secret_names: std::collections::BTreeSet<String>,
 }
 
 /// Derive an opaque, stable namespace for BuildKit cache mounts.
@@ -418,49 +423,6 @@ fn buildkit_cache_mount_namespace(
         "temps-buildkit-cache-v1:project={project_id}:environment={environment_id}:ref={cache_ref}"
     );
     hex::encode(encryption_service.derive_subkey(&domain))
-}
-
-/// Secrets resolved for one deployment: plaintext values, plus which Compose
-/// services each one may be read by.
-///
-/// The scope sits beside the values rather than inside them because service
-/// names are not sensitive. Only `values` is sealed into `job_config`, so the
-/// scope stays readable for debugging without widening what the encrypted
-/// envelope has to carry.
-///
-/// A key absent from `compose_services` is delivered to every service. Only
-/// the Compose preset consults this map; every other preset deploys a single
-/// container, which receives all of `values`.
-#[derive(Debug, Default, Clone)]
-pub struct GatheredSecrets {
-    pub values: std::collections::HashMap<String, String>,
-    pub compose_services: std::collections::HashMap<String, Vec<String>>,
-}
-
-/// Why [`WorkflowPlanner::gather_secrets`] could not read the declared
-/// secrets of a project. Never carries a secret's value: a decryption
-/// failure names the secret by key and id only.
-#[derive(Debug, Error)]
-pub enum GatherSecretsError {
-    #[error(
-        "Failed to read the declared secrets of project {project_id} for environment \
-         {environment_id} from the database: {source}"
-    )]
-    Database {
-        project_id: i32,
-        environment_id: i32,
-        #[source]
-        source: sea_orm::DbErr,
-    },
-
-    #[error("Failed to decrypt secret '{key}' (id={secret_id}) of project {project_id}: {source}")]
-    Decrypt {
-        project_id: i32,
-        secret_id: i32,
-        key: String,
-        #[source]
-        source: temps_core::EncryptionError,
-    },
 }
 
 /// Plans and creates workflow jobs based on project configuration
@@ -600,13 +562,18 @@ impl WorkflowPlanner {
         project: &projects::Model,
         environment: &environments::Model,
         deployment: &deployments::Model,
-    ) -> anyhow::Result<(std::collections::HashMap<String, String>, PublicBuildValues)> {
+    ) -> anyhow::Result<(
+        std::collections::HashMap<String, String>,
+        PublicBuildValues,
+        SecretVariables,
+    )> {
         use std::collections::{BTreeMap, HashMap};
         use temps_entities::{env_var_environments, env_vars, project_services};
 
         let mut env_vars_map = HashMap::new();
         let mut explicit_project_vars = HashMap::new();
         let mut public_values = PublicBuildValues::default();
+        let mut secrets = SecretVariables::default();
 
         // Add default HOST environment variable
         // This ensures containers bind to all network interfaces (0.0.0.0)
@@ -648,7 +615,9 @@ impl WorkflowPlanner {
                 } else {
                     env_var.value
                 };
-                if !env_var.is_secret {
+                if env_var.is_secret {
+                    secrets.mark(env_var.key.clone(), value.clone());
+                } else {
                     public_values.record(env_var.key.clone(), value.clone());
                 }
                 explicit_project_vars.insert(env_var.key, value);
@@ -671,6 +640,7 @@ impl WorkflowPlanner {
             environment,
         )
         .await?;
+        secrets.mark_inherited(&explicit_project_vars, &inherited);
         // The winning non-secret inherited values are public build values,
         // exactly as the project's own non-secret variables are above: a
         // remote builder may receive them. A value the project overrode, a
@@ -843,7 +813,10 @@ impl WorkflowPlanner {
                                 );
                             }
                         }
-                        env_vars_map.extend(secrets_map);
+                        for (key, value) in secrets_map {
+                            secrets.mark(key.clone(), value.clone());
+                            env_vars_map.insert(key, value);
+                        }
                     }
                     Err(e) => {
                         // Fail-closed: abort the entire deployment. This is the same
@@ -1090,7 +1063,7 @@ impl WorkflowPlanner {
             env_vars_map.len(),
             env_vars_map.keys().cloned().collect::<Vec<_>>().join(", ")
         );
-        Ok((env_vars_map, public_values))
+        Ok((env_vars_map, public_values, secrets))
     }
 
     /// Gathers secrets visible to this deployment, decrypted and keyed by name.
@@ -1666,8 +1639,8 @@ impl WorkflowPlanner {
         environment: &environments::Model,
         deployment: &deployments::Model,
         on_worker: bool,
-    ) -> anyhow::Result<std::collections::HashMap<String, String>> {
-        let (mut env_vars, _) = self
+    ) -> anyhow::Result<RuntimeVariables> {
+        let (mut env_vars, _, secrets) = self
             .gather_environment_variables(project, environment, deployment)
             .await?;
         env_vars.remove(BUILDKIT_CACHE_MOUNT_NAMESPACE_ARG);
@@ -1694,7 +1667,12 @@ impl WorkflowPlanner {
         } else {
             plan.control_plane_variables
         };
-        Ok(placed.unwrap_or(env_vars))
+        // Named before the rewrite, which may change a marked value.
+        let secret_names = secrets.names_in(&env_vars);
+        Ok(RuntimeVariables {
+            values: placed.unwrap_or(env_vars),
+            secret_names,
+        })
     }
 
     /// Plan jobs based on project configuration and source type
@@ -1729,7 +1707,7 @@ impl WorkflowPlanner {
         );
 
         // Gather environment variables for the deployment
-        let (mut env_vars, mut public_values) = self
+        let (mut env_vars, mut public_values, secret_variables) = self
             .gather_environment_variables(project, environment, deployment)
             .await?;
 
@@ -1779,6 +1757,8 @@ impl WorkflowPlanner {
             deployment_owned.push("NEXT_PUBLIC_TEMPS_ASSET_PREFIX");
         }
         public_values.record_present(&env_vars, &deployment_owned);
+        // Named before the cross-node rewrite, which may change a marked value.
+        let secret_names = secret_variables.names_in(&env_vars);
 
         debug!(
             "📦 Gathered {} environment variables for deployment",
@@ -1839,7 +1819,11 @@ impl WorkflowPlanner {
                     project,
                     environment,
                     deployment,
-                    env_vars,
+                    DeploymentVariables {
+                        values: env_vars,
+                        public: public_values,
+                        secret_names,
+                    },
                     remote_env_plan,
                     secrets,
                 )
@@ -1857,6 +1841,7 @@ impl WorkflowPlanner {
                     DeploymentVariables {
                         values: env_vars,
                         public: public_values,
+                        secret_names,
                     },
                     remote_env_plan,
                     secrets,
@@ -1897,6 +1882,7 @@ impl WorkflowPlanner {
         let DeploymentVariables {
             values: mut env_vars,
             public: mut public_values,
+            secret_names,
         } = variables;
         let mut jobs = Vec::new();
 
@@ -2317,6 +2303,7 @@ impl WorkflowPlanner {
                 insert_cross_node_blockers(obj, &remote_env_plan.blockers)?;
                 // Host names only, no credentials.
                 insert_cluster_dns_hosts(obj, &remote_env_plan.cluster_dns_hosts)?;
+                insert_secret_variables(obj, &secret_names);
             }
 
             jobs.push(JobDefinition {
@@ -2819,10 +2806,16 @@ impl WorkflowPlanner {
         project: &projects::Model,
         environment: &environments::Model,
         deployment: &deployments::Model,
-        env_vars: std::collections::HashMap<String, String>,
+        variables: DeploymentVariables,
         remote_env_plan: RemoteEnvironmentPlan,
         secrets: std::collections::HashMap<String, String>,
     ) -> anyhow::Result<Vec<JobDefinition>> {
+        // No build runs, so which values are public is of no use here.
+        let DeploymentVariables {
+            values: env_vars,
+            public: _,
+            secret_names,
+        } = variables;
         let mut jobs = Vec::new();
 
         // Get external image reference from deployment metadata
@@ -2998,6 +2991,7 @@ impl WorkflowPlanner {
             // deploy job only when the replica is actually scheduled remotely.
             insert_cross_node_blockers(obj, &remote_env_plan.blockers)?;
             insert_cluster_dns_hosts(obj, &remote_env_plan.cluster_dns_hosts)?;
+            insert_secret_variables(obj, &secret_names);
         }
 
         jobs.push(JobDefinition {

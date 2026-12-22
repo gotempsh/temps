@@ -255,6 +255,63 @@ async fn a_deployment_with_secrets_whose_image_cannot_be_inspected_is_refused() 
     assert!(!root.path().join("infra-agent-production-8").exists());
 }
 
+/// A create that fails leaves no secret file behind: no container exists
+/// whose removal would delete them. When the name turned out to be taken, the
+/// directory is mounted in the container that has it, and stays.
+#[tokio::test]
+async fn a_failed_create_removes_its_secret_files_unless_the_name_is_taken() {
+    data_dir();
+    const NAME: &str = "infra-agent-production-9";
+    for (inspect_status, inspect_body, kept) in [
+        (404, json!({ "message": "No such container" }), false),
+        (
+            200,
+            json!({ "Id": "c0ffee", "Name": format!("/{NAME}") }),
+            true,
+        ),
+    ] {
+        let root = secrets_root();
+        let fake = FakeDocker::start()
+            .await
+            .expect("start the fake Engine API");
+        fake.respond(
+            Method::GET,
+            "/images/",
+            200,
+            json!({ "Id": "sha256:4f2a9c1", "Config": { "User": "1000" } }),
+        );
+        fake.respond(Method::GET, "/networks", 200, json!([{ "Name": NETWORK }]));
+        fake.respond(
+            Method::GET,
+            "/networks/bridge",
+            200,
+            json!({ "Name": "bridge" }),
+        );
+        fake.respond(
+            Method::GET,
+            &format!("/containers/{NAME}/json"),
+            inspect_status,
+            inspect_body,
+        );
+        let runtime = DockerRuntime::new(Arc::new(fake.docker()), false, NETWORK.to_string())
+            .with_secrets_root(root.path().to_path_buf());
+        let mut req = request(NAME);
+        req.secrets = HashMap::from([("API_TOKEN".to_string(), "seeded".to_string())]);
+        let error = runtime
+            .deploy_container(req)
+            .await
+            .expect_err("the fake fails every create");
+        assert!(error.to_string().contains(CAPTURED_MESSAGE), "{error}");
+        assert_eq!(fake.creates().len(), 1, "{:?}", fake.calls());
+        assert_eq!(
+            root.path().join(NAME).join("API_TOKEN").exists(),
+            kept,
+            "container inspect answered {inspect_status}"
+        );
+        assert_eq!(root.path().join(NAME).exists(), kept);
+    }
+}
+
 #[tokio::test]
 async fn golden_deployment_uncapped_with_command() {
     data_dir();

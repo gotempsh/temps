@@ -293,24 +293,24 @@ describe('apikeys networks', () => {
     expect(printed.join('\n')).toContain('accepted only from 203.0.113.0/24, 2001:db8::/32')
   })
 
-  test('--clear sends an empty list, which removes the restriction', async () => {
-    await networks('--id', '7', '--clear')
-    expect(requests).toHaveLength(1)
-    expect(requests[0]!.body).toEqual({ allowed_cidrs: [] })
-    expect(printed.join('\n')).toContain('accepted from any address')
-  })
-
-  test('neither or both of --set and --clear changes nothing', async () => {
+  test('an empty --set is refused here and clears nothing', async () => {
     const previous = process.exitCode ?? 0
     try {
-      await networks('--id', '7')
-      await networks('--id', '7', '--set', '203.0.113.0/24', '--clear')
+      await networks('--id', '7', '--set', ' , ')
       expect(requests).toEqual([])
       expect(process.exitCode).toBe(1)
-      expect(printed.join('\n')).toContain('Pass exactly one of --set <cidrs> or --clear')
     } finally {
       process.exitCode = previous
     }
+  })
+
+  test('a refused widening shows why, with where it can be done', async () => {
+    const detail = 'API key 7 cannot be given wider networks by an API key. Sign in to the console to change them.'
+    globalThis.fetch = (async () => new Response(
+      JSON.stringify({ title: 'Forbidden', status: 403, detail }),
+      { status: 403, headers: { 'Content-Type': 'application/problem+json' } },
+    )) as unknown as typeof fetch
+    await expect(networks('--id', '7', '--set', '0.0.0.0/0')).rejects.toThrow(detail)
   })
 })
 

@@ -393,7 +393,7 @@ impl DeploymentService {
         project: &projects::Model,
         environment: &environments::Model,
         image_name: &str,
-        local_environment_variables: &HashMap<String, String>,
+        variables: &crate::services::credential_delivery::RuntimeVariables,
     ) -> Result<crate::jobs::DeployImageJobBuilder, DeploymentError> {
         if let Some(scheduler) = self.node_scheduler.get() {
             builder = builder.node_scheduler(scheduler.clone());
@@ -413,7 +413,9 @@ impl DeploymentService {
         // contains one moves into a file only when the delivery rule is
         // given what to search for, and they are files beside it. Under
         // `env` a reused image's replicas get none, as before.
-        builder = builder.credential_delivery(environment.credential_delivery);
+        builder = builder
+            .credential_delivery(environment.credential_delivery)
+            .secret_variables(variables.secret_names.clone());
         let declared = self
             .file_delivery_secrets(
                 project,
@@ -466,7 +468,7 @@ impl DeploymentService {
 
         if let Some(planner) = self.workflow_planner.get() {
             let remote_plan = planner
-                .build_remote_environment_variables(project, local_environment_variables)
+                .build_remote_environment_variables(project, &variables.values)
                 .await;
             // A replica on the control plane reaches a linked service on a
             // worker by its internal DNS name, not its container name.

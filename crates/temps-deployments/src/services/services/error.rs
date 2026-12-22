@@ -195,7 +195,7 @@ pub enum DeploymentError {
         environment_id: i32,
         what: String,
         #[source]
-        source: crate::services::workflow_planner::GatherSecretsError,
+        source: crate::services::credential_delivery::GatherSecretsError,
     },
 
     /// The same read, refused because the workflow planner that gathers

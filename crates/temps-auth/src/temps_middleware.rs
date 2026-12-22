@@ -137,7 +137,10 @@ impl AuthMiddleware {
                     let token = auth_str.trim_start_matches("Bearer ");
 
                     // Try API key first (they have a specific format: tk_...)
-                    if token.starts_with("tk_") || token.starts_with("tkp_") {
+                    if token.starts_with("tk_")
+                        || token.starts_with("tkp_")
+                        || token.starts_with(crate::apikey_service::AGENT_KEY_PREFIX)
+                    {
                         let source = request_source(&req);
                         let lookup = bounded_lookup(
                             self.api_key_service
@@ -310,7 +313,9 @@ impl AuthMiddleware {
         // unauthenticated callers. Issue an authenticated reader API key
         // if you want read-only programmatic access.
         if let Some(auth) = &auth_context {
-            if let Err(problem) = temps_authz::enforce_api_key_path(auth, req.uri().path()) {
+            if let Err(problem) =
+                temps_authz::enforce_api_key_request(auth, req.method(), req.uri().path())
+            {
                 return Ok(problem.into_response());
             }
         }
@@ -502,7 +507,16 @@ fn classify_api_key_lookup<T>(
             | E::OwnerNotFound { .. }
             | E::OwnerInactive { .. }
             | E::OwnerRequiresCustomRole { .. }
-            | E::OwnerPermissionExceeded { .. },
+            | E::OwnerPermissionExceeded { .. }
+            | E::AgentKeyIssuedFromVault { .. }
+            | E::AgentKeyExpiryTooLate { .. }
+            | E::AgentKeyLifetimeTooLong { .. }
+            | E::AgentKeyRevoked { .. }
+            | E::AgentKeyAdminOnly { .. }
+            | E::NetworksWidenedByMachine { .. }
+            | E::NetworksWideningUnconfirmed { .. }
+            | E::NetworksExceedCaller { .. }
+            | E::ExpiryExceedsCaller { .. },
         )) => CredentialLookup::Rejected,
         Err(LookupTimedOut) => CredentialLookup::Unavailable(timed_out_reason()),
     }
