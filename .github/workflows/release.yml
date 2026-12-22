@@ -1416,6 +1416,32 @@ jobs:
           echo ""
           echo "View release at: https://github.com/${{ github.repository }}/releases/tag/$RELEASE_TAG"
 
+  # Tests the ARM64 binary users just got, in a separate run, so its result
+  # cannot reach this one. An explicit dispatch because it is an event
+  # GITHUB_TOKEN may start a workflow with; `on: release` is not.
+  # `continue-on-error`: nightly-release.yml publishes a tag again when its
+  # release run failed, and a missed test run is no reason for that.
+  test-nightly-linux-arm64:
+    name: Start Linux ARM64 nightly tests
+    needs: create-release
+    if: inputs.dry_run != true && contains(github.ref_name, '-nightly.')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch the tests for the published nightly
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh workflow run linux-arm64-nightly.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "$DEFAULT_BRANCH" \
+            --field tag="$RELEASE_TAG"
+
   build-and-push-docker:
     name: Build and Push Docker Image (${{ matrix.platform }})
     needs: [build-linux-amd64, build-linux-arm64, build-darwin-amd64, build-darwin-arm64, create-release]

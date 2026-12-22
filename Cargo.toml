@@ -513,7 +513,7 @@ dirs = "7.0"
 downcast-rs = "2.0"
 env_logger = "0.11"
 gethostname = "1.1"
-git2 = { version = "0.21.0", features = ["https", "ssh"] }
+git2 = { version = "0.22.0", features = ["https", "ssh"] }
 glob = "0.3"
 globset = "0.4"
 headless_chrome = { version = "1.0.18", features = ["offline"] }

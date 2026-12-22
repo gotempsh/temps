@@ -506,6 +506,7 @@ services:
         &["web".to_string()],
         &HashSet::new(),
         &overrides,
+        &RestartDefaults::default(),
     );
     let parsed: YamlValue = yaml_serde::from_str(&override_yaml).unwrap();
     assert_eq!(parsed["services"]["web"].get("privileged"), None);
@@ -636,6 +637,7 @@ services:
         &[],
         &detected,
         &HashMap::new(),
+        &RestartDefaults::default(),
     );
     let override_value: Value = yaml_serde::from_str(&override_yaml).unwrap();
     let image_init = override_value["services"]["image-init"]
