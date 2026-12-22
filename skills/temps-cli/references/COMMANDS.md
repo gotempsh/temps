@@ -3590,6 +3590,7 @@ Manage Git provider connections
 - `sync` - Sync repositories for a Git connection
 - `update-token` - Update access token for a Git connection
 - `validate` - Validate a Git connection
+- `update` - Change who may use a git connection: only its owner, or everyone on this Temps
 - `run-health-check` - Run an on-demand health check for a git connection
 - `create-repository` - Create an empty repository through one of your git connections
 - `commit-repository-files` - Commit files to a repository through one of your git connections
@@ -3701,6 +3702,21 @@ Validate a Git connection
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--id <id>` | Connection ID | - | Yes |
+| `--json` | Output in JSON format | - | No |
+
+#### `providers connections update`
+
+Change who may use a git connection: only its owner, or everyone on this Temps
+
+**Usage:** `providers connections update <connection-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--scope <value>` | `team` lets everyone act with this connection's credential; only its owner may share it. An administrator may set it back to `personal` (one of: personal, team) | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `providers connections run-health-check`
