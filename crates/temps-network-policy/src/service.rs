@@ -419,6 +419,15 @@ impl NetworkPolicyService {
         }
     }
 
+    /// Drops what `node_id` confirmed: a node set back to `enforce` counts
+    /// once it confirms again, not by what it had in force before.
+    fn forget_applied(&self, node_id: i32) {
+        self.applied
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&node_id);
+    }
+
     /// What `node_id` confirmed within [`ENFORCER_REPORT_TTL`].
     fn applied_policy(&self, node_id: i32) -> Option<AppliedPolicy> {
         let applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
@@ -1074,6 +1083,9 @@ impl NetworkPolicyService {
             if mode == NodeMode::Off {
                 self.forget_observed(node_id);
             }
+            if mode != NodeMode::Enforce {
+                self.forget_applied(node_id);
+            }
             let entry = self
                 .node_modes()
                 .await?
@@ -1105,6 +1117,9 @@ impl NetworkPolicyService {
         let stored = parse_mode(node.id, &node.network_policy_mode)?;
         if stored == NodeMode::Off {
             self.forget_observed(node.id);
+        }
+        if stored != NodeMode::Enforce {
+            self.forget_applied(node.id);
         }
         Ok((
             previous,
@@ -1153,9 +1168,13 @@ impl NetworkPolicyService {
     ) -> Result<NodePolicy, NetworkPolicyError> {
         let (mode, revision) = self.mode_and_revision(node_id).await?;
         self.record_enforcer_report(node_id, &report.backend);
+        // Only `enforce` puts a revision in force: a node that has yet to
+        // read another mode still reports the one it is about to remove.
         self.record_applied(
             node_id,
-            report.applied_revision,
+            report
+                .applied_revision
+                .filter(|_| mode == NodeMode::Enforce),
             revision,
             report.unenforceable,
         );

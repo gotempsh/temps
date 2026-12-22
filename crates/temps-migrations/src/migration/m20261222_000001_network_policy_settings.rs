@@ -33,6 +33,8 @@
 //! that confirmed this one or a later one is reported as enforcing. The
 //! shared revision alone would not do: it also moves with every sandbox,
 //! service member and name record, so a busy instance would never catch up.
+//! A link counts for both of its ends: it is one rule on its subject and also
+//! what lets that subject reach the service.
 //! The row trigger takes its number while holding the state row's lock, so
 //! revisions are ordered as they commit and a node that read an earlier one
 //! cannot pass for having seen the change.
@@ -69,15 +71,43 @@ pub fn up_sql() -> Vec<&'static str> {
         "CREATE TABLE IF NOT EXISTS network_policy_kind_revisions ( \
              subject_kind TEXT PRIMARY KEY, \
              revision BIGINT NOT NULL)",
+        // A link is one rule on its subject and compiles into an ingress rule on
+        // its peer as well, so it changes the policy of both kinds.
+        "CREATE OR REPLACE FUNCTION network_policy_link_peer_kind( \
+             origin TEXT, peer_kind TEXT, peer_ref TEXT) RETURNS TEXT AS $$ \
+             SELECT CASE \
+                 WHEN origin <> 'link' THEN NULL \
+                 WHEN peer_kind = 'service' THEN 'service' \
+                 WHEN peer_kind = 'workload' THEN split_part(peer_ref, '/', 1) \
+             END \
+         $$ LANGUAGE sql IMMUTABLE",
         "CREATE OR REPLACE FUNCTION network_policy_bump_kind_revision() RETURNS trigger AS $$ \
          DECLARE \
              changed BIGINT; \
+             kinds TEXT[] := '{}'; \
          BEGIN \
+             IF TG_OP <> 'DELETE' THEN \
+                 kinds := array_append(kinds, NEW.subject_kind); \
+             END IF; \
+             IF TG_OP <> 'INSERT' THEN \
+                 kinds := array_append(kinds, OLD.subject_kind); \
+             END IF; \
+             IF TG_TABLE_NAME = 'network_policy_rules' THEN \
+                 IF TG_OP <> 'DELETE' THEN \
+                     kinds := array_append(kinds, \
+                         network_policy_link_peer_kind(NEW.origin, NEW.peer_kind, NEW.peer_ref)); \
+                 END IF; \
+                 IF TG_OP <> 'INSERT' THEN \
+                     kinds := array_append(kinds, \
+                         network_policy_link_peer_kind(OLD.origin, OLD.peer_kind, OLD.peer_ref)); \
+                 END IF; \
+             END IF; \
              INSERT INTO network_policy_state AS s (id, revision) VALUES (0, 1) \
              ON CONFLICT (id) DO UPDATE SET revision = s.revision + 1, updated_at = now() \
              RETURNING s.revision INTO changed; \
              INSERT INTO network_policy_kind_revisions AS k (subject_kind, revision) \
-             VALUES (CASE WHEN TG_OP = 'DELETE' THEN OLD.subject_kind ELSE NEW.subject_kind END, changed) \
+             SELECT DISTINCT touched.kind, changed FROM unnest(kinds) AS touched(kind) \
+             WHERE touched.kind IS NOT NULL \
              ON CONFLICT (subject_kind) DO UPDATE SET revision = EXCLUDED.revision; \
              RETURN NULL; \
          END $$ LANGUAGE plpgsql",
@@ -100,6 +130,7 @@ pub fn down_sql() -> Vec<&'static str> {
         "DROP TRIGGER IF EXISTS network_policy_profiles_kind_revision ON network_policy_profiles",
         "DROP TRIGGER IF EXISTS network_policy_rules_kind_revision ON network_policy_rules",
         "DROP FUNCTION IF EXISTS network_policy_bump_kind_revision()",
+        "DROP FUNCTION IF EXISTS network_policy_link_peer_kind(TEXT, TEXT, TEXT)",
         "DROP TABLE IF EXISTS network_policy_kind_revisions",
         "DROP TRIGGER IF EXISTS environments_network_policy_default_profile ON environments",
         "DROP FUNCTION IF EXISTS network_policy_environment_default_profile()",

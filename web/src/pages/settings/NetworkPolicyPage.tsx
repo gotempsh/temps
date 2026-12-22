@@ -42,7 +42,6 @@ import {
   deleteNetworkPolicyRule,
   describePorts,
   describeSubject,
-  ENFORCEMENT_LIMITS,
   listNetworkPolicyRules,
   listNodeNetworkPolicyModes,
   networkPolicyKeys,
@@ -98,7 +97,6 @@ function NodeModesSummary() {
         logs the policy without applying it. Change a node&apos;s mode on its
         page.
       </p>
-      <p className="text-sm text-muted-foreground">{ENFORCEMENT_LIMITS}</p>
       {query.isPending ? (
         <Skeleton className="h-6 w-2/3" />
       ) : query.isError ? (

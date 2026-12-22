@@ -121,6 +121,8 @@ describe('NetworkPolicyPage', () => {
 
     expect(html).toContain('Network policy')
     expect(html).toContain('Where it applies')
+    // The limits are stated once, with the default egress they qualify.
+    expect(html).not.toContain('15 seconds after it starts')
     expect(html).toContain('control-plane')
     expect(html).toContain('#7')
     expect(html).toContain('Delete rule #7')

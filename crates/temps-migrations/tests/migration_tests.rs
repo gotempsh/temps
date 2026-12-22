@@ -15201,6 +15201,28 @@ async fn test_network_policy_settings_migration_keeps_existing_environments_open
     let after_delete = kind_revision("deployment").await?;
     assert!(after_delete > after_rule, "a deleted rule");
     assert!(after_delete <= network_policy_revision(&db).await?);
+
+    // A link also decides what may reach the service, so linking and
+    // unlinking change the policy of both kinds.
+    assert_eq!(
+        kind_revision("service").await?,
+        0,
+        "an operator's rule belongs to its subject alone"
+    );
+    db.execute_unprepared(&format!(
+        "INSERT INTO external_services (id, name, service_type, status, created_at, updated_at) \
+             VALUES (8301, 'shop-db', 'postgres', 'running', now(), now()); \
+         INSERT INTO project_services (project_id, service_id) VALUES ({project}, 8301)"
+    ))
+    .await?;
+    let linked = kind_revision("service").await?;
+    assert!(linked > after_delete, "a link changes the service's policy");
+    assert_eq!(kind_revision("deployment").await?, linked);
+    db.execute_unprepared("DELETE FROM project_services WHERE service_id = 8301")
+        .await?;
+    let unlinked = kind_revision("service").await?;
+    assert!(unlinked > linked, "so does removing it");
+    assert_eq!(kind_revision("deployment").await?, unlinked);
     assert_eq!(kind_revision("sandbox").await?, 0);
 
     Migrator::down(&db, Some(1)).await?;

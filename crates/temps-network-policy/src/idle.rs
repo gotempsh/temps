@@ -821,6 +821,29 @@ mod tests {
             assert_eq!(node.unenforceable.contains(&on_host), reported);
         }
 
+        // Leaving `enforce` drops the confirmation, and a report that still
+        // names the revision being removed does not bring it back.
+        assert!(confirmed(worker, WorkloadKind::Sandbox).await);
+        for left_for in [NodeMode::Off, NodeMode::Shadow] {
+            let held = service.revision().await.unwrap();
+            for late_report in [false, true] {
+                service.set_node_mode(worker, left_for).await.unwrap();
+                if late_report {
+                    pass(Some(held)).await;
+                }
+                service
+                    .set_node_mode(worker, NodeMode::Enforce)
+                    .await
+                    .unwrap();
+                assert!(
+                    !confirmed(worker, WorkloadKind::Sandbox).await,
+                    "{left_for:?}, late report: {late_report}"
+                );
+                pass(Some(held)).await;
+                assert!(confirmed(worker, WorkloadKind::Sandbox).await);
+            }
+        }
+
         // Node 0 confirms through its own source, after the pass succeeded.
         service
             .set_node_mode(CONTROL_PLANE_NODE_ID, NodeMode::Enforce)
