@@ -7,6 +7,7 @@
 
 use super::*;
 use temps_config::deployment_config::DeploymentConfigExt;
+use temps_entities::deployment_jobs;
 
 fn resolve_reused_health(
     build_outputs: Option<&serde_json::Value>,
