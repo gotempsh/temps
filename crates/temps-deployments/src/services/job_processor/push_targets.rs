@@ -10,6 +10,41 @@ use temps_database::DbConnection;
 use temps_entities::environments;
 use tracing::{info, warn};
 
+/// Why the environments of a git push job could not be resolved.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum PushTargetError {
+    #[error("Database error finding target environment {environment_id} of project {project_id}: {source}")]
+    TargetLookup {
+        project_id: i32,
+        environment_id: i32,
+        source: sea_orm::DbErr,
+    },
+    #[error(
+        "Target environment {environment_id} not found or does not belong to project {project_id}"
+    )]
+    TargetNotFound {
+        project_id: i32,
+        environment_id: i32,
+    },
+    #[error(
+        "Failed to find the environments of branch '{branch}' in project {project_id}: {reason}"
+    )]
+    BranchLookup {
+        project_id: i32,
+        branch: String,
+        reason: String,
+    },
+    #[error("Database error finding an environment for a push without a branch in project {project_id}: {source}")]
+    BranchlessLookup {
+        project_id: i32,
+        source: sea_orm::DbErr,
+    },
+    #[error(
+        "No environment found for a manual deployment without a branch in project {project_id}"
+    )]
+    NoEnvironment { project_id: i32 },
+}
+
 /// Resolve which environment(s) a `GitPushEvent` should deploy to.
 ///
 /// When the job carries an explicit `target_environment_id` (a manual trigger
@@ -26,19 +61,21 @@ pub(super) async fn resolve_target_environments(
     db: Arc<DbConnection>,
     project: &temps_entities::projects::Model,
     job: &temps_core::GitPushEventJob,
-) -> Result<Vec<temps_entities::environments::Model>, String> {
+) -> Result<Vec<environments::Model>, PushTargetError> {
     if let Some(target_id) = job.target_environment_id {
         let env = environments::Entity::find_by_id(target_id)
             .filter(environments::Column::ProjectId.eq(project.id))
             .filter(environments::Column::DeletedAt.is_null())
             .one(db.as_ref())
             .await
-            .map_err(|e| format!("Database error finding target environment {target_id}: {e}"))?
-            .ok_or_else(|| {
-                format!(
-                    "Target environment {} not found or does not belong to project {}",
-                    target_id, project.id
-                )
+            .map_err(|source| PushTargetError::TargetLookup {
+                project_id: project.id,
+                environment_id: target_id,
+                source,
+            })?
+            .ok_or(PushTargetError::TargetNotFound {
+                project_id: project.id,
+                environment_id: target_id,
             })?;
         info!(
             "Manual trigger targets environment {} ({}) directly — bypassing branch matching",
@@ -48,7 +85,13 @@ pub(super) async fn resolve_target_environments(
     }
 
     match job.branch.as_deref() {
-        Some(branch) => find_environments_for_branch(db, project, branch).await,
+        Some(branch) => find_environments_for_branch(db, project, branch)
+            .await
+            .map_err(|reason| PushTargetError::BranchLookup {
+                project_id: project.id,
+                branch: branch.to_string(),
+                reason,
+            }),
         None => find_environment_without_branch(db.as_ref(), project, job).await,
     }
 }
@@ -64,7 +107,7 @@ async fn find_environment_without_branch(
     db: &DbConnection,
     project: &temps_entities::projects::Model,
     job: &temps_core::GitPushEventJob,
-) -> Result<Vec<temps_entities::environments::Model>, String> {
+) -> Result<Vec<environments::Model>, PushTargetError> {
     let mut query = environments::Entity::find()
         .filter(environments::Column::ProjectId.eq(project.id))
         .filter(environments::Column::DeletedAt.is_null());
@@ -77,18 +120,16 @@ async fn find_environment_without_branch(
         .order_by_asc(environments::Column::Id)
         .one(db)
         .await
-        .map_err(|e| {
-            format!(
-                "Database error finding an environment for a push without a branch in project {}: {e}",
-                project.id
-            )
+        .map_err(|source| PushTargetError::BranchlessLookup {
+            project_id: project.id,
+            source,
         })?;
 
     match environment {
         Some(environment) => Ok(vec![environment]),
-        None if job.manual_trigger => {
-            Err(format!("No environment found for project {}", project.id))
-        }
+        None if job.manual_trigger => Err(PushTargetError::NoEnvironment {
+            project_id: project.id,
+        }),
         None => {
             warn!(
                 "Not deploying push without a branch (tag: {:?}, commit: {}) of project {} ({}): it has no environment that is neither protected nor a preview. Promote a deployment to a protected environment, or deploy to it manually.",
@@ -250,6 +291,17 @@ mod tests {
             found.iter().map(|env| &env.name).collect::<Vec<_>>()
         );
 
+        // A person's deploy still reports a project without environments.
+        let empty = insert_push_test_project(db.as_ref(), "no-environments").await?;
+        let error =
+            resolve_target_environments(db.clone(), &empty, &branchless_job(empty.id, true))
+                .await
+                .expect_err("a manual deploy needs an environment");
+        assert!(
+            matches!(error, PushTargetError::NoEnvironment { project_id } if project_id == empty.id),
+            "unexpected error: {error}"
+        );
+
         Ok(())
     }
 
@@ -283,6 +335,35 @@ mod tests {
             .count(db.as_ref())
             .await?;
         assert_eq!(environments, 2, "no replacement preview is created");
+
+        Ok(())
+    }
+
+    /// Protection applies per preview: with a protected and an unprotected
+    /// preview on one branch, the push goes to the unprotected one.
+    #[tokio::test]
+    async fn test_branch_push_prefers_the_unprotected_preview_of_a_branch(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(test_db) = database_or_skip().await? else {
+            return Ok(());
+        };
+        let db = test_db.connection_arc();
+        let project = insert_push_test_project(db.as_ref(), "two-previews").await?;
+
+        insert_push_test_environment(db.as_ref(), &project, "feature-x", true, true).await?;
+        let open =
+            insert_push_test_environment(db.as_ref(), &project, "feature-x-open", true, false)
+                .await?;
+        let mut same_branch: environments::ActiveModel = open.into();
+        same_branch.branch = Set(Some("feature-x".to_string()));
+        let open = same_branch.update(db.as_ref()).await?;
+
+        let found = find_environments_for_branch(db.clone(), &project, "feature-x").await?;
+        assert_eq!(
+            found.iter().map(|env| env.id).collect::<Vec<_>>(),
+            vec![open.id],
+            "the unprotected preview must receive the push"
+        );
 
         Ok(())
     }
