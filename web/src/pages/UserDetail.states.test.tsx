@@ -228,3 +228,17 @@ test('failed login reads are unknown, not never or none', () => {
   expect(failedLoginsCard(html)).toContain('—')
   client.clear()
 })
+
+test('the audit table shows its header and cells at the same widths', () => {
+  const client = busyUserClient()
+  client.setQueryData(auditLogsKey(20), auditLogs(1, 'LOGIN_SUCCESS', DAY_MS))
+  const html = render(client)
+  const widths = (tag: string) =>
+    [...html.matchAll(new RegExp(`<${tag}[^>]*class="([^"]*)"`, 'g'))]
+      .map(([, classes]) => classes.match(/\S+:table-cell/)?.[0])
+      .filter(Boolean)
+  expect(widths('th')).toEqual(['@2xl:table-cell', '@4xl:table-cell'])
+  expect(widths('td')).toEqual(widths('th'))
+  expect(html).toContain('@container')
+  client.clear()
+})

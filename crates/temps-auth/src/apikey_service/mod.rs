@@ -5,8 +5,8 @@ use crate::permissions::{Permission, Role};
 use chrono::Utc;
 use rand::RngExt;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseTransaction, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -616,6 +616,20 @@ impl ApiKeyService {
         self.create_key(user_id, None, request).await
     }
 
+    /// [`Self::create_api_key`] inside the caller's transaction, for a caller
+    /// that commits something else with the key, such as its audit record.
+    /// The key does not exist until `txn` commits.
+    pub async fn create_api_key_in(
+        &self,
+        txn: &DatabaseTransaction,
+        user_id: i32,
+        request: CreateApiKeyRequest,
+    ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
+        let (request, permissions_json) = Self::validate_new_key(user_id, request)?;
+        self.insert_key(txn, user_id, None, request, permissions_json)
+            .await
+    }
+
     /// Issue a custom key for another user after the caller passes the instance admin guard.
     pub(crate) async fn create_api_key_for_user(
         &self,
@@ -636,6 +650,22 @@ impl ApiKeyService {
         created_by_user_id: Option<i32>,
         request: CreateApiKeyRequest,
     ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
+        let (request, permissions_json) = Self::validate_new_key(user_id, request)?;
+        let txn = self.db.begin().await?;
+        let created = self
+            .insert_key(&txn, user_id, created_by_user_id, request, permissions_json)
+            .await?;
+        txn.commit().await?;
+        Ok(created)
+    }
+
+    /// The checks on a new key that need no database. Returns the request
+    /// with its name normalized, and the permissions of a custom key as
+    /// stored.
+    fn validate_new_key(
+        user_id: i32,
+        request: CreateApiKeyRequest,
+    ) -> Result<(CreateApiKeyRequest, Option<String>), ApiKeyServiceError> {
         let name = normalize_key_name(&request.name)?;
         let request = CreateApiKeyRequest { name, ..request };
         if request.role_type == Role::VaultLauncher.to_string() {
@@ -698,11 +728,21 @@ impl ApiKeyService {
                 ApiKeyServiceError::ValidationError(format!("API key '{}': {error}", request.name))
             },
         )?;
-        let txn = self.db.begin().await?;
+        Ok((request, permissions_json))
+    }
+
+    async fn insert_key(
+        &self,
+        txn: &DatabaseTransaction,
+        user_id: i32,
+        created_by_user_id: Option<i32>,
+        request: CreateApiKeyRequest,
+        permissions_json: Option<String>,
+    ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
         if created_by_user_id.is_some() {
             let owner = users::Entity::find_by_id(user_id)
                 .lock_shared()
-                .one(&txn)
+                .one(txn)
                 .await?
                 .ok_or(ApiKeyServiceError::OwnerNotFound {
                     owner_user_id: user_id,
@@ -712,7 +752,7 @@ impl ApiKeyService {
                     owner_user_id: user_id,
                 });
             }
-            let owner_role = current_owner_role(&txn, user_id).await?;
+            let owner_role = current_owner_role(txn, user_id).await?;
             for permission in request
                 .permissions
                 .iter()
@@ -728,7 +768,7 @@ impl ApiKeyService {
             }
         }
         Self::validate_scope(
-            &txn,
+            txn,
             &request.name,
             request.project_id,
             request.environment_id,
@@ -739,7 +779,7 @@ impl ApiKeyService {
         let existing_key = ApiKeyEntity::find()
             .filter(temps_entities::api_keys::Column::UserId.eq(user_id))
             .filter(temps_entities::api_keys::Column::Name.eq(&request.name))
-            .one(&txn)
+            .one(txn)
             .await?;
 
         if existing_key.is_some() {
@@ -777,8 +817,7 @@ impl ApiKeyService {
             ..Default::default()
         };
 
-        let api_key_model = new_api_key.insert(&txn).await?;
-        txn.commit().await?;
+        let api_key_model = new_api_key.insert(txn).await?;
 
         Ok(CreateApiKeyResponse {
             id: api_key_model.id,

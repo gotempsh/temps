@@ -263,7 +263,7 @@ mod tests {
                 .update_acme_order_authorizations(order_url, expected, authorizations)
                 .await
         }
-        async fn delete_acme_order(&self, order_url: &str) -> Result<(), RepositoryError> {
+        async fn delete_acme_order(&self, order_url: &str) -> Result<bool, RepositoryError> {
             self.inner.delete_acme_order(order_url).await
         }
         async fn delete_acme_order_if_unchanged(

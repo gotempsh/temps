@@ -14,13 +14,19 @@ use clap::Args;
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 use rand::RngExt;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
+};
 use std::fs;
 use std::io::{self, Write};
+mod acme_audit;
 mod eager_dns;
 mod generated_hostname;
+mod git_provider;
+use acme_audit::AcmeAudit;
 use eager_dns::issuance_contact;
 use generated_hostname::{embedded_ipv4_from_zone, generated_domain_for, is_loopback_zone};
+use git_provider::create_git_provider;
 use std::path::{Path, PathBuf};
 use temps_auth::UserService;
 use temps_config::AppSettings;
@@ -35,12 +41,11 @@ use temps_domains::dns_provider::{
 use temps_domains::tls::providers::LetsEncryptProvider;
 use temps_domains::tls::repository::DefaultCertificateRepository;
 use temps_domains::DomainService;
-use temps_entities::{
-    dns_providers, domains, git_provider_connections, git_providers, roles, settings, user_roles,
-    users,
-};
+use temps_entities::{dns_providers, domains, roles, settings, user_roles, users};
 use tracing::{debug, warn};
 use x509_parser::prelude::*;
+
+use crate::host_audit::{self, operations as audit};
 
 /// Supported DNS providers
 #[derive(Debug, Clone, clap::ValueEnum)]
@@ -430,7 +435,6 @@ async fn create_admin_user(
         ..Default::default()
     };
 
-    use sea_orm::TransactionTrait;
     let txn = conn.begin().await?;
     let user = new_user.insert(&txn).await?;
 
@@ -457,7 +461,18 @@ async fn create_admin_user(
     };
 
     user_role.insert(&txn).await?;
+    let audited = host_audit::insert(
+        &txn,
+        &audit::UserCreatedAudit {
+            actor: audit::SETUP,
+            target_user_id: user.id,
+            username: user.name.clone(),
+            assigned_roles: vec![admin_role.name],
+        },
+    )
+    .await;
     txn.commit().await?;
+    audited.report();
 
     debug!("Created admin user: {}", email_lower);
     Ok(AdminUserResult::Created(user, password))
@@ -504,120 +519,22 @@ async fn create_dns_provider(
         ..Default::default()
     };
 
-    let provider = new_provider.insert(conn).await?;
+    let txn = conn.begin().await?;
+    let provider = new_provider.insert(&txn).await?;
+    let audited = host_audit::insert(
+        &txn,
+        &audit::DnsProviderCreatedAudit {
+            actor: audit::SETUP,
+            provider_id: provider.id,
+            provider_name: provider.name.clone(),
+            provider_type: provider.provider_type.clone(),
+        },
+    )
+    .await;
+    txn.commit().await?;
+    audited.report();
     debug!("Created DNS provider: {}", provider_type_str);
     Ok(provider)
-}
-
-/// Result of git provider creation
-pub struct GitProviderCreationResult {
-    pub provider: git_providers::Model,
-    pub connection: git_provider_connections::Model,
-}
-
-async fn create_git_provider(
-    conn: &sea_orm::DatabaseConnection,
-    encryption_service: &EncryptionService,
-    token: &str,
-    github_username: &str,
-    admin_user_id: i32,
-) -> anyhow::Result<GitProviderCreationResult> {
-    // Check if GitHub provider already exists
-    let existing = git_providers::Entity::find()
-        .filter(git_providers::Column::ProviderType.eq("github"))
-        .filter(git_providers::Column::AuthMethod.eq("pat"))
-        .one(conn)
-        .await?;
-
-    let provider = if let Some(provider) = existing {
-        debug!("GitHub provider already exists");
-        provider
-    } else {
-        // Encrypt the token in auth_config
-        let auth_config = serde_json::json!({
-            "token": encryption_service.encrypt_string(token)
-                .map_err(|e| anyhow::anyhow!("Failed to encrypt token: {}", e))?
-        });
-
-        // Generate webhook secret
-        let mut webhook_secret_bytes = [0u8; 32];
-        rand::rng().fill(&mut webhook_secret_bytes);
-        let webhook_secret = hex::encode(webhook_secret_bytes);
-
-        // Create provider
-        let new_provider = git_providers::ActiveModel {
-            name: Set("GitHub".to_string()),
-            provider_type: Set("github".to_string()),
-            base_url: Set(Some("https://github.com".to_string())),
-            api_url: Set(Some("https://api.github.com".to_string())),
-            auth_method: Set("pat".to_string()),
-            auth_config: Set(auth_config),
-            webhook_secret: Set(Some(webhook_secret)),
-            is_active: Set(true),
-            is_default: Set(true),
-            ..Default::default()
-        };
-
-        let provider = new_provider.insert(conn).await?;
-        debug!("Created GitHub provider with PAT authentication");
-        provider
-    };
-
-    // Check if connection for this username already exists
-    let existing_connection = git_provider_connections::Entity::find()
-        .filter(git_provider_connections::Column::ProviderId.eq(provider.id))
-        .filter(git_provider_connections::Column::AccountName.eq(github_username))
-        .one(conn)
-        .await?;
-
-    let connection = if let Some(connection) = existing_connection {
-        if connection.user_id != Some(admin_user_id) {
-            let mut active: git_provider_connections::ActiveModel = connection.into();
-            active.user_id = Set(Some(admin_user_id));
-            let connection = active.update(conn).await?;
-            debug!(
-                "Assigned existing GitHub connection for '{}' to admin user {}",
-                github_username, admin_user_id
-            );
-            connection
-        } else {
-            debug!("GitHub connection for '{}' already exists", github_username);
-            connection
-        }
-    } else {
-        // Encrypt the PAT token for the connection
-        let encrypted_token = encryption_service
-            .encrypt_string(token)
-            .map_err(|e| anyhow::anyhow!("Failed to encrypt token for connection: {}", e))?;
-
-        // Create connection
-        let new_connection = git_provider_connections::ActiveModel {
-            provider_id: Set(provider.id),
-            user_id: Set(Some(admin_user_id)),
-            account_name: Set(github_username.to_string()),
-            account_type: Set("User".to_string()),
-            access_token: Set(Some(encrypted_token)),
-            refresh_token: Set(None),
-            token_expires_at: Set(None),
-            refresh_token_expires_at: Set(None),
-            installation_id: Set(None),
-            metadata: Set(None),
-            is_active: Set(true),
-            is_expired: Set(false),
-            syncing: Set(false),
-            last_synced_at: Set(None),
-            ..Default::default()
-        };
-
-        let connection = new_connection.insert(conn).await?;
-        debug!("Created GitHub connection for user '{}'", github_username);
-        connection
-    };
-
-    Ok(GitProviderCreationResult {
-        provider,
-        connection,
-    })
 }
 
 async fn verify_cloudflare_token(token: &str) -> anyhow::Result<bool> {
@@ -1308,55 +1225,24 @@ async fn import_external_certificate(
     private_key_pem: &str,
     expiration_time: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<domains::Model> {
-    use chrono::Utc;
-
-    let is_wildcard = domain.starts_with("*.");
-
     // Encrypt the private key
     let encrypted_private_key = encryption_service
         .encrypt_string(private_key_pem)
         .map_err(|e| anyhow::anyhow!("Failed to encrypt private key: {}", e))?;
 
-    // Check if domain already exists
-    let existing = domains::Entity::find()
-        .filter(domains::Column::Domain.eq(domain))
-        .one(db)
-        .await?;
-
-    if let Some(existing_domain) = existing {
-        // Update existing domain
-        let mut domain_update: domains::ActiveModel = existing_domain.into();
-        domain_update.certificate = Set(Some(certificate_pem.to_string()));
-        domain_update.private_key = Set(Some(encrypted_private_key));
-        domain_update.expiration_time = Set(Some(expiration_time));
-        domain_update.status = Set("active".to_string());
-        domain_update.last_renewed = Set(Some(Utc::now()));
-        // An imported certificate ends any failed ACME or on-demand streak.
-        domain_update.clear_certificate_failure();
-        domain_update.verification_method = Set("manual".to_string());
-        domain_update.updated_at = Set(Utc::now());
-
-        let updated = domain_update.update(db).await?;
-        Ok(updated)
-    } else {
-        // Create new domain
-        let new_domain = domains::ActiveModel {
-            domain: Set(domain.to_string()),
-            certificate: Set(Some(certificate_pem.to_string())),
-            private_key: Set(Some(encrypted_private_key)),
-            expiration_time: Set(Some(expiration_time)),
-            status: Set("active".to_string()),
-            is_wildcard: Set(is_wildcard),
-            verification_method: Set("manual".to_string()),
-            last_renewed: Set(Some(Utc::now())),
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
-            ..Default::default()
-        };
-
-        let created = new_domain.insert(db).await?;
-        Ok(created)
-    }
+    let (domain, _) = super::certificate_import::store(
+        db,
+        audit::SETUP,
+        super::certificate_import::ImportedCertificate {
+            domain,
+            certificate_pem,
+            encrypted_private_key,
+            expiration_time,
+        },
+        true,
+    )
+    .await?;
+    Ok(domain)
 }
 
 /// Update application settings with preview domain and external URL
@@ -1370,12 +1256,25 @@ async fn update_app_settings(
     use chrono::Utc;
 
     // Get existing settings or create default
-    let existing = settings::Entity::find_by_id(1).one(db).await?;
+    let txn = db.begin().await?;
+    // Locked: a change saved meanwhile must be neither lost nor left out of
+    // the audit record.
+    let existing = settings::Entity::find_by_id(1)
+        .lock_exclusive()
+        .one(&txn)
+        .await?;
 
     let mut app_settings = existing
         .as_ref()
         .map(|r| AppSettings::from_json(r.data.clone()))
         .unwrap_or_default();
+
+    // What the row says before this run, with defaults filled in, so the
+    // audit record names what changed and not every setting left alone.
+    let settings_before = existing
+        .as_ref()
+        .map(|r| app_settings.to_json_merged(&r.data))
+        .unwrap_or_else(|| app_settings.to_json());
 
     // Update preview_domain
     app_settings.preview_domain = preview_domain.to_string();
@@ -1413,6 +1312,7 @@ async fn update_app_settings(
     // Its merged writes preserve this decision; both proxy entry points load
     // it once at startup, so external TLS adds no request-time settings reads.
     settings_json["external_tls"] = serde_json::json!(tls_mode == TlsMode::External);
+    let changed_settings = audit::changed_settings(&settings_before, &settings_json);
 
     if let Some(existing_model) = existing {
         // Update existing settings. Merge, don't replace — re-running `temps
@@ -1421,7 +1321,7 @@ async fn update_app_settings(
         let mut active_model: settings::ActiveModel = existing_model.into();
         active_model.data = Set(settings_json);
         active_model.updated_at = Set(now);
-        active_model.update(db).await?;
+        active_model.update(&txn).await?;
     } else {
         // Create new settings
         let new_settings = settings::ActiveModel {
@@ -1430,7 +1330,26 @@ async fn update_app_settings(
             created_at: Set(now),
             updated_at: Set(now),
         };
-        new_settings.insert(db).await?;
+        new_settings.insert(&txn).await?;
+    }
+
+    let audited = if changed_settings.is_empty() {
+        None
+    } else {
+        Some(
+            host_audit::insert(
+                &txn,
+                &audit::SettingsUpdatedAudit {
+                    actor: audit::SETUP,
+                    changed_settings,
+                },
+            )
+            .await,
+        )
+    };
+    txn.commit().await?;
+    if let Some(audited) = audited {
+        audited.report();
     }
 
     Ok(())
@@ -2066,7 +1985,7 @@ impl SetupCommand {
                 print_warning(warning);
             }
 
-            let git_result = rt.block_on(create_git_provider(
+            let git_connection = rt.block_on(create_git_provider(
                 db.as_ref(),
                 &encryption_service,
                 github_token,
@@ -2076,7 +1995,7 @@ impl SetupCommand {
             print_success("GitHub provider configured");
             print_success(&format!(
                 "GitHub connection created for '{}'",
-                git_result.connection.account_name
+                git_connection.account_name
             ));
         } else {
             print_section("Git Provider Setup");
@@ -2551,12 +2470,13 @@ impl SetupCommand {
                     },
                 ),
             );
-        let domain_service = DomainService::new(
+        let acme_audit = AcmeAudit::new(db.as_ref(), &wildcard_domain);
+        let domain_service = acme_audit.watch(DomainService::new(
             db.clone(),
             cert_provider,
             repository,
             encryption_service_arc,
-        );
+        ));
         print_substep(&format!("{} Services ready", "✓".bright_green()));
         println!();
 
@@ -2569,6 +2489,7 @@ impl SetupCommand {
                     "✓".bright_green(),
                     wildcard_domain
                 ));
+                rt.block_on(acme_audit.record(audit::DomainChange::Created));
                 d
             }
             Err(e) => {
@@ -2637,8 +2558,10 @@ impl SetupCommand {
         // Step 4: Request DNS-01 challenge from Let's Encrypt
         print_step(4, 8, "Requesting Let's Encrypt DNS-01 challenge");
         print_spinner_step("Contacting Let's Encrypt ACME server");
-        let challenge_data =
-            rt.block_on(domain_service.request_challenge(&wildcard_domain, acme_email))?;
+        let challenge_data = rt.block_on(acme_audit.observe(
+            audit::DomainChange::Provisioned,
+            domain_service.request_challenge(&wildcard_domain, acme_email),
+        ))?;
         print_spinner_done();
 
         if challenge_data.status == "completed" {
@@ -2841,12 +2764,18 @@ impl SetupCommand {
                 // CRITICAL: On retry, we need to cancel the old order and create a new one
                 // ACME orders move to 'invalid' state after validation failure and cannot be reused
                 print_substep("Canceling previous order and requesting fresh challenge...");
-                if let Err(e) = rt.block_on(domain_service.cancel_order(&wildcard_domain)) {
+                if let Err(e) = rt.block_on(acme_audit.observe(
+                    audit::DomainChange::Provisioned,
+                    domain_service.cancel_order(&wildcard_domain),
+                )) {
                     warn!("Failed to cancel previous order (may not exist): {}", e);
                 }
 
                 // Request a new challenge (this creates a new ACME order)
-                match rt.block_on(domain_service.request_challenge(&wildcard_domain, acme_email)) {
+                match rt.block_on(acme_audit.observe(
+                    audit::DomainChange::Provisioned,
+                    domain_service.request_challenge(&wildcard_domain, acme_email),
+                )) {
                     Ok(new_challenge) => {
                         if new_challenge.status == "completed" {
                             // Certificate was issued immediately (unlikely but possible)
@@ -2945,7 +2874,10 @@ impl SetupCommand {
                 "Requesting certificate issuance (attempt {}/{})",
                 attempt, max_retries
             ));
-            match rt.block_on(domain_service.complete_challenge(&wildcard_domain, acme_email)) {
+            match rt.block_on(acme_audit.observe(
+                audit::DomainChange::OrderFinalized,
+                domain_service.complete_challenge(&wildcard_domain, acme_email),
+            )) {
                 Ok(completed_domain) => {
                     print_spinner_done();
                     // Success means a cert is being served. "active_renewal_failed" also
@@ -3326,6 +3258,7 @@ mod tests {
             "{message}"
         );
     }
+    use crate::host_audit::tests::{host_rows, test_db};
     use clap::Parser;
 
     #[tokio::test]
@@ -3379,6 +3312,165 @@ mod tests {
             assert_eq!(existing.password_hash, first.password_hash);
             assert_eq!(existing.updated_at, first.updated_at);
         }
+        let rows = host_rows(db, "temps setup").await;
+        assert_eq!(
+            rows.len(),
+            1,
+            "neither the rolled-back attempt nor a rerun is a new account: {rows:?}"
+        );
+        assert_eq!(rows[0].0, "USER_CREATED");
+        assert_eq!(rows[0].1["target_user_id"], first.id);
+        assert_eq!(rows[0].1["username"], "Admin");
+        assert_eq!(rows[0].1["assigned_roles"], serde_json::json!(["admin"]));
+        let hash = first.password_hash.as_deref().unwrap();
+        assert!(!rows[0].1.to_string().contains(hash), "{}", rows[0].1);
+    }
+
+    #[tokio::test]
+    async fn stored_provider_credentials_are_recorded_without_the_credential() {
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let encryption = std::sync::Arc::new(EncryptionService::new_from_password("test"));
+        UserService::new(test_db.db.clone(), encryption.clone())
+            .initialize_roles()
+            .await
+            .unwrap();
+        let mut owners = Vec::new();
+        for email in ["first@example.com", "second@example.com"] {
+            let AdminUserResult::Created(user, _) =
+                create_admin_user(db, email, "Admin", None).await.unwrap()
+            else {
+                panic!("expected a fresh administrator")
+            };
+            owners.push(user.id);
+        }
+
+        let dns = create_dns_provider(
+            db,
+            &encryption,
+            &DnsProviderType::Cloudflare,
+            ProviderCredentials::Cloudflare(CloudflareCredentials {
+                api_token: "dns-token-value".to_string(),
+                account_id: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let mut connection = None;
+        // The same owner twice, then another one: only changes are recorded.
+        for owner in [owners[0], owners[0], owners[1]] {
+            connection = Some(
+                create_git_provider(db, &encryption, "git-token-value", "octo", owner)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let connection = connection.unwrap();
+
+        let rows: Vec<_> = host_rows(db, "temps setup")
+            .await
+            .into_iter()
+            .filter(|(operation, _)| operation != "USER_CREATED")
+            .collect();
+        let operations: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            operations,
+            [
+                "DNS_PROVIDER_CREATED",
+                "GIT_PROVIDER_CREATED",
+                "GIT_CONNECTION_CREATED",
+                "GIT_CONNECTION_OWNER_CHANGED",
+            ]
+        );
+        assert_eq!(rows[0].1["provider_id"], dns.id);
+        assert_eq!(rows[0].1["provider_type"], "cloudflare");
+        assert_eq!(rows[1].1["auth_method"], "pat");
+        assert_eq!(rows[2].1["account_name"], "octo");
+        assert_eq!(rows[2].1["owner_user_id"], owners[0]);
+        assert_eq!(rows[3].1["connection_id"], connection.id);
+        assert_eq!(rows[3].1["owner_user_id"], owners[1]);
+        for (_, data) in &rows {
+            let text = data.to_string();
+            assert!(!text.contains("token-value"), "{text}");
+            assert!(!text.contains(&dns.credentials), "{text}");
+        }
+    }
+
+    /// Another setup makes the same change while this one waits.
+    #[tokio::test]
+    async fn an_owner_already_changed_meanwhile_is_not_recorded_again() {
+        use sea_orm::TransactionTrait;
+        use temps_entities::git_provider_connections;
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let encryption = std::sync::Arc::new(EncryptionService::new_from_password("test"));
+        UserService::new(test_db.db.clone(), encryption.clone())
+            .initialize_roles()
+            .await
+            .unwrap();
+        let mut owners = Vec::new();
+        for email in ["first@example.com", "second@example.com"] {
+            let AdminUserResult::Created(user, _) =
+                create_admin_user(db, email, "Admin", None).await.unwrap()
+            else {
+                panic!("expected a fresh administrator")
+            };
+            owners.push(user.id);
+        }
+        let setup = |owner| create_git_provider(db, &encryption, "git-token-value", "octo", owner);
+        let connection = setup(owners[0]).await.unwrap();
+
+        let other = db.begin().await.unwrap();
+        let mut changed: git_provider_connections::ActiveModel = connection.into();
+        changed.user_id = Set(Some(owners[1]));
+        changed.update(&other).await.unwrap();
+        let (connection, ()) = tokio::join!(setup(owners[1]), async {
+            crate::host_audit::tests::wait_for_lock_wait(db).await;
+            other.commit().await.unwrap();
+        });
+        assert_eq!(connection.unwrap().user_id, Some(owners[1]));
+        let rows = host_rows(db, "temps setup").await;
+        assert!(
+            rows.iter()
+                .all(|(operation, _)| operation != "GIT_CONNECTION_OWNER_CHANGED"),
+            "{rows:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_settings_setup_changed_are_recorded() {
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        for _ in 0..2 {
+            update_app_settings(
+                db,
+                "apps.example.com",
+                Some("https://manager.example.com"),
+                None,
+                TlsMode::External,
+            )
+            .await
+            .unwrap();
+        }
+        let rows = host_rows(db, "temps setup").await;
+        assert_eq!(rows.len(), 1, "a rerun that changes nothing: {rows:?}");
+        assert_eq!(rows[0].0, "SETTINGS_UPDATED");
+        assert_eq!(
+            rows[0].1["changed_settings"],
+            serde_json::json!([
+                "external_tls",
+                "external_url",
+                "on_demand_tls",
+                "preview_domain",
+                "setup_complete"
+            ])
+        );
     }
 
     /// Importing a certificate over a domain whose ACME or on-demand attempts
@@ -3439,6 +3531,12 @@ mod tests {
         assert_eq!(imported.on_demand_backoff_until, None);
         assert_eq!(imported.on_demand_failure_streak, 0);
         assert_eq!(imported.on_demand_last_failure_at, None);
+
+        let rows = host_rows(db, "temps setup").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "DOMAIN_CERTIFICATE_IMPORTED");
+        assert_eq!(rows[0].1["domain"], "imported.example.com");
+        assert_eq!(rows[0].1["replaced"], false, "it had none yet");
     }
 
     fn parse_setup(extra_args: &[&str]) -> Box<SetupCommand> {

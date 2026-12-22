@@ -11,6 +11,8 @@ use std::path::PathBuf;
 use temps_entities::users;
 use tracing::{debug, info};
 
+use crate::host_audit::{self, operations as audit};
+
 #[derive(Args)]
 pub struct ResetPasswordCommand {
     /// Database connection URL. Prefer TEMPS_DATABASE_URL (or TEMPS_DATABASE_URL_FILE / the systemd credential temps_database_url): the flag form puts the password in the process command line
@@ -81,7 +83,7 @@ async fn disable_admin_mfa_requirement<C: sea_orm::ConnectionTrait>(
 }
 
 /// Set `user_id`'s password hash and, with `clear_mfa`, remove their second
-/// factor, in one transaction.
+/// factor, in one transaction with the audit records of both.
 async fn apply_admin_reset(
     conn: &sea_orm::DatabaseConnection,
     user_id: i32,
@@ -99,11 +101,48 @@ async fn apply_admin_reset(
     let mut user_update: users::ActiveModel = user.into();
     user_update.password_hash = Set(Some(password_hash));
     let user = user_update.update(&transaction).await?;
+    let username = user.name.clone();
+    let mut audited = vec![
+        host_audit::insert(
+            &transaction,
+            &audit::AdminPasswordResetAudit {
+                actor: audit::RESET_ADMIN_PASSWORD,
+                target_user_id: user_id,
+                username: username.clone(),
+            },
+        )
+        .await,
+    ];
 
     let outcome = if clear_mfa {
         let had_mfa = user.mfa_enabled;
         let cleared = temps_auth::clear_mfa_enrollment(&transaction, user).await?;
+        audited.push(
+            host_audit::insert(
+                &transaction,
+                &audit::AdminMfaResetAudit {
+                    actor: audit::RESET_ADMIN_PASSWORD,
+                    target_user_id: user_id,
+                    username,
+                    had_mfa,
+                    sessions_revoked: cleared.sessions_revoked,
+                },
+            )
+            .await,
+        );
         let admin_mfa_requirement_disabled = disable_admin_mfa_requirement(&transaction).await?;
+        if admin_mfa_requirement_disabled {
+            audited.push(
+                host_audit::insert(
+                    &transaction,
+                    &audit::SettingsUpdatedAudit {
+                        actor: audit::RESET_ADMIN_PASSWORD,
+                        changed_settings: vec!["require_mfa_for_admins".to_string()],
+                    },
+                )
+                .await,
+            );
+        }
         Some(MfaClearOutcome {
             had_mfa,
             sessions_revoked: cleared.sessions_revoked,
@@ -114,6 +153,9 @@ async fn apply_admin_reset(
     };
 
     transaction.commit().await?;
+    for audit in audited {
+        audit.report();
+    }
     Ok(outcome)
 }
 
@@ -349,21 +391,9 @@ impl ResetPasswordCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host_audit::tests::{drop_audit_table, host_rows, test_db};
     use chrono::Utc;
     use sea_orm::DatabaseConnection;
-
-    async fn test_db() -> Option<temps_test_utils::TestDatabase> {
-        match temps_test_utils::TestDatabase::with_migrations().await {
-            Ok(db) => Some(db),
-            Err(error)
-                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
-            {
-                println!("Docker not available, skipping test: {error}");
-                None
-            }
-            Err(error) => panic!("test database setup failed: {error}"),
-        }
-    }
 
     /// An admin with MFA enrolled, one signed-in session, a second-factor
     /// lockout, and an instance that requires MFA for admins.
@@ -473,6 +503,54 @@ mod tests {
             settings["external_url"], "https://temps.example.com",
             "other settings are kept"
         );
+
+        let rows = host_rows(db, "temps reset-admin-password").await;
+        let operations: Vec<&str> = rows
+            .iter()
+            .map(|(operation, _)| operation.as_str())
+            .collect();
+        assert_eq!(
+            operations,
+            [
+                "ADMIN_PASSWORD_RESET",
+                "ADMIN_MFA_RESET",
+                "SETTINGS_UPDATED"
+            ]
+        );
+        assert_eq!(rows[0].1["target_user_id"], admin.id);
+        assert_eq!(rows[0].1["username"], admin.name.as_str());
+        assert_eq!(rows[1].1["sessions_revoked"], 1);
+        assert_eq!(
+            rows[2].1["changed_settings"],
+            serde_json::json!(["require_mfa_for_admins"])
+        );
+        for (_, data) in &rows {
+            assert!(!data.to_string().contains("new-hash"), "{data}");
+        }
+    }
+
+    /// An installation whose audit table is missing must still be able to
+    /// let its administrator back in.
+    #[tokio::test]
+    async fn a_reset_succeeds_without_an_audit_table() {
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let admin = locked_out_admin(db).await;
+        drop_audit_table(db).await;
+
+        apply_admin_reset(db, admin.id, "new-hash".to_string(), true)
+            .await
+            .unwrap();
+
+        let stored = users::Entity::find_by_id(admin.id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.password_hash.as_deref(), Some("new-hash"));
+        assert!(!stored.mfa_enabled);
     }
 
     #[tokio::test]
@@ -505,5 +583,8 @@ mod tests {
             1
         );
         assert_eq!(settings_data(db).await["require_mfa_for_admins"], true);
+        let rows = host_rows(db, "temps reset-admin-password").await;
+        assert_eq!(rows.len(), 1, "only the password changed: {rows:?}");
+        assert_eq!(rows[0].0, "ADMIN_PASSWORD_RESET");
     }
 }

@@ -18,6 +18,7 @@ pub mod backup;
 mod backup_restore_sql;
 mod backup_restore_summary;
 pub mod build;
+mod certificate_import;
 pub mod ch_backfill_domains;
 pub mod cloud_telemetry_backfill;
 pub mod control_plane_tls;

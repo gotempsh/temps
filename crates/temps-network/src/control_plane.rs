@@ -22,7 +22,9 @@ use temps_entities::network_config;
 use thiserror::Error;
 use tracing::{error, info, warn};
 
-use crate::allocator::{AllocatorError, PostgresAllocator};
+use crate::allocator::{
+    AllocatorError, ControlPlaneReservation, NodeAllocPersisted, PostgresAllocator,
+};
 use crate::overlay_routes::RouteSweep;
 use crate::{NetworkConfig, NetworkError, NetworkManager, NodeAlloc, Peer, Transport};
 
@@ -584,7 +586,12 @@ async fn reconcile_mesh_peers(db: &DatabaseConnection) -> Result<(), ControlPlan
 /// changed while it was being set up (turned off, or on again with another
 /// pool or port), nothing is published: the reconciler notices the change
 /// and sets the end up again for the new settings.
-async fn publish_end(db: &DatabaseConnection, end: &MeshEnd) -> Result<(), ControlPlaneSetupError> {
+///
+/// Returns whether it was published.
+async fn publish_end(
+    db: &DatabaseConnection,
+    end: &MeshEnd,
+) -> Result<bool, ControlPlaneSetupError> {
     let published =
         crate::mesh::publish_control_plane(db, end.key.public_key(), end.endpoint, &end.settings)
             .await?;
@@ -596,7 +603,7 @@ async fn publish_end(db: &DatabaseConnection, end: &MeshEnd) -> Result<(), Contr
              not publishing it, the end is set up again for the current settings"
         );
     }
-    Ok(())
+    Ok(published)
 }
 
 async fn setup_mesh(
@@ -680,12 +687,50 @@ async fn setup_mesh(
     Ok(end)
 }
 
-/// `mesh_key_dir` holds the control plane's WireGuard private key; it is only
-/// read when `network_config.wireguard_enabled` is set.
-/// `underlay_address` is the operator's `--private-address` (or the persisted
-/// underlay); it may only be absent while the mesh is on, whose address is
-/// then the underlay. `advertised_endpoint` is its `--wg-endpoint`, the
-/// WireGuard endpoint published for workers when set (see [`setup_mesh`]).
+/// What one [`setup_reporting`] run saved in the database and left there,
+/// also when it then failed. Unlike the stored configuration, it never shows
+/// what another setup saved meanwhile.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SavedControlPlane {
+    /// The addresses it reserved.
+    pub reserved: Option<NodeAllocPersisted>,
+    /// The WireGuard endpoint it published for workers.
+    pub published_endpoint: Option<SocketAddr>,
+}
+
+/// Settle the reservation of a setup that failed: release it, unless the host
+/// may already have been changed for it or it was serving before.
+///
+/// Public for the database test only.
+#[doc(hidden)]
+pub async fn settle_failed_setup(
+    allocator: &PostgresAllocator,
+    reservation: &ControlPlaneReservation,
+    privileged_setup_started: bool,
+    saved: &mut SavedControlPlane,
+) -> Result<(), AllocatorError> {
+    if reservation.was_ready || privileged_setup_started {
+        return Ok(());
+    }
+    // Route/Docker collision checks happen before privileged mutation. Their
+    // failure can safely release this exact unpublished generation so the
+    // operator may choose a corrected pool. Once mutation starts, retain the
+    // reservation and rely on idempotent retry: teardown here could destroy a
+    // newer concurrent attempt's healthy overlay.
+    match allocator
+        .release_unready_control_plane_reservation(reservation)
+        .await
+    {
+        // Released, or replaced by a newer setup: nothing of it is left.
+        Ok(()) | Err(AllocatorError::SupersededControlPlaneSetup { .. }) => {
+            saved.reserved = None;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// [`setup_reporting`] for a caller that does not need to know what was saved.
 pub async fn setup(
     db: Arc<DatabaseConnection>,
     docker: &Docker,
@@ -693,6 +738,35 @@ pub async fn setup(
     advertised_endpoint: Option<&str>,
     underlay_device: Option<&str>,
     mesh_key_dir: Option<&Path>,
+) -> Result<ControlPlaneOverlay, ControlPlaneSetupError> {
+    setup_reporting(
+        db,
+        docker,
+        underlay_address,
+        advertised_endpoint,
+        underlay_device,
+        mesh_key_dir,
+        &mut SavedControlPlane::default(),
+    )
+    .await
+}
+
+/// `mesh_key_dir` holds the control plane's WireGuard private key; it is only
+/// read when `network_config.wireguard_enabled` is set.
+/// `underlay_address` is the operator's `--private-address` (or the persisted
+/// underlay); it may only be absent while the mesh is on, whose address is
+/// then the underlay. `advertised_endpoint` is its `--wg-endpoint`, the
+/// WireGuard endpoint published for workers when set (see [`setup_mesh`]).
+/// `saved` is kept up to date with what this run stored, so it is right on
+/// failure too.
+pub async fn setup_reporting(
+    db: Arc<DatabaseConnection>,
+    docker: &Docker,
+    underlay_address: Option<&str>,
+    advertised_endpoint: Option<&str>,
+    underlay_device: Option<&str>,
+    mesh_key_dir: Option<&Path>,
+    saved: &mut SavedControlPlane,
 ) -> Result<ControlPlaneOverlay, ControlPlaneSetupError> {
     let mesh_settings = crate::mesh::load_settings(db.as_ref()).await?;
     let mut mesh_end = None;
@@ -750,6 +824,7 @@ pub async fn setup(
     let reservation = allocator
         .ensure_control_plane_reservation(underlay_address)
         .await?;
+    saved.reserved = Some(reservation.alloc.clone());
     // Release the advisory lock and the connection-pool slot before the slow
     // privileged I/O begins. The generation counter in the reservation now
     // acts as the serialization backstop.
@@ -858,26 +933,14 @@ pub async fn setup(
             // Only now tell workers the mesh has a hub: a setup that failed
             // above must never move them onto it.
             if let Some(end) = &mesh_end {
-                publish_end(db.as_ref(), end).await?;
+                if publish_end(db.as_ref(), end).await? {
+                    saved.published_endpoint = end.endpoint;
+                }
             }
             Ok(overlay)
         }
         Err(setup_error) => {
-            if !reservation.was_ready && !privileged_setup_started {
-                // Route/Docker collision checks happen before privileged
-                // mutation. Their failure can safely release this exact
-                // unpublished generation so the operator may choose a
-                // corrected pool. Once mutation starts, retain the
-                // reservation and rely on idempotent retry: teardown here
-                // could destroy a newer concurrent attempt's healthy overlay.
-                match allocator
-                    .release_unready_control_plane_reservation(&reservation)
-                    .await
-                {
-                    Ok(()) | Err(AllocatorError::SupersededControlPlaneSetup { .. }) => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
+            settle_failed_setup(&allocator, &reservation, privileged_setup_started, saved).await?;
             Err(setup_error)
         }
     };

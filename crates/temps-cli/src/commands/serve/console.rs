@@ -587,6 +587,16 @@ async fn create_initial_admin_user(
             source,
         }
     })?;
+    let audited = crate::host_audit::insert(
+        &transaction,
+        &crate::host_audit::operations::UserCreatedAudit {
+            actor: crate::host_audit::operations::SERVE,
+            target_user_id: user.id,
+            username: user.name.clone(),
+            assigned_roles: vec![admin_role.name],
+        },
+    )
+    .await;
     transaction
         .commit()
         .await
@@ -594,6 +604,7 @@ async fn create_initial_admin_user(
             email: email_lower.clone(),
             source,
         })?;
+    audited.report();
 
     println!();
     println!(
@@ -3009,6 +3020,46 @@ mod initial_admin_tests {
             Err(InitialAdminBootstrapError::AdminRoleNotFound { email })
                 if email == "admin@example.com"
         ));
+    }
+
+    #[tokio::test]
+    async fn the_first_administrator_is_recorded_once() {
+        use crate::host_audit::tests::{host_rows, test_db};
+        use sea_orm::{ActiveModelTrait, ColumnTrait, QueryFilter};
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let now = chrono::Utc::now();
+        if temps_entities::roles::Entity::find()
+            .filter(temps_entities::roles::Column::Name.eq("admin"))
+            .one(db)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            temps_entities::roles::ActiveModel {
+                name: sea_orm::Set("admin".to_string()),
+                created_at: sea_orm::Set(now),
+                updated_at: sea_orm::Set(now),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .unwrap();
+        }
+
+        for _ in 0..2 {
+            create_initial_admin_user(db, "admin@example.com", Some("tT3!0123456789abcdef"))
+                .await
+                .unwrap();
+        }
+
+        let rows = host_rows(db, "temps serve").await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0, "USER_CREATED");
+        assert_eq!(rows[0].1["assigned_roles"], serde_json::json!(["admin"]));
+        assert!(!rows[0].1.to_string().contains("tT3!"), "{}", rows[0].1);
     }
 
     #[tokio::test]

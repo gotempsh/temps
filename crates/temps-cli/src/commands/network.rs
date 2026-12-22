@@ -25,8 +25,10 @@ use clap::{Args, Subcommand};
 use colored::Colorize;
 use sea_orm::EntityTrait;
 use serde::Deserialize;
+use temps_network::control_plane::SavedControlPlane;
 
 use super::api_url::management_api_url;
+use crate::host_audit::{self, operations as audit};
 
 /// Inspect the multi-host overlay on this node and across the cluster.
 #[derive(Args)]
@@ -264,6 +266,54 @@ impl NetworkCommand {
     }
 }
 
+/// The record of a compute pool change, or `None` when the pool was already
+/// the requested one.
+fn pool_change_audit(
+    change: &temps_network::allocator::PoolChange,
+) -> Option<audit::ClusterComputePoolChangedAudit> {
+    if change.previous == change.config {
+        return None;
+    }
+    let named = |config: &temps_network::allocator::ClusterNetworkConfig| {
+        format!("{}/{}", config.compute_pool_cidr, config.subnet_prefix_len)
+    };
+    Some(audit::ClusterComputePoolChangedAudit {
+        actor: audit::SETUP_MULTI_NODE,
+        from: named(&change.previous),
+        to: named(&change.config),
+        reassigned: change
+            .reassigned
+            .iter()
+            .map(|moved| format!("{}: {} -> {}", moved.node_name, moved.from, moved.to))
+            .collect(),
+    })
+}
+
+/// The record of a control-plane setup that saved this. A failed one that
+/// saved nothing has none.
+fn control_plane_audit(
+    saved: SavedControlPlane,
+    completed: bool,
+) -> Option<audit::ControlPlaneNetworkConfiguredAudit> {
+    (completed || saved != SavedControlPlane::default()).then(|| {
+        audit::ControlPlaneNetworkConfiguredAudit {
+            actor: audit::SETUP_MULTI_NODE,
+            underlay_address: saved
+                .reserved
+                .as_ref()
+                .map(|reserved| reserved.underlay_address.to_string()),
+            compute_cidr: saved
+                .reserved
+                .as_ref()
+                .map(|reserved| reserved.compute_cidr.to_string()),
+            wireguard_endpoint: saved
+                .published_endpoint
+                .map(|endpoint| endpoint.to_string()),
+            completed,
+        }
+    })
+}
+
 async fn execute_setup_multi_node(cmd: SetupMultiNodeCommand) -> anyhow::Result<()> {
     let cmd_wireguard = cmd.wireguard;
     // Environment-only (never a flag), then the installed service: run with
@@ -323,6 +373,9 @@ async fn execute_setup_multi_node(cmd: SetupMultiNodeCommand) -> anyhow::Result<
             moved.node_name, moved.from, moved.to
         );
     }
+    if let Some(changed) = pool_change_audit(&pool_change) {
+        host_audit::record(db.as_ref(), &changed).await;
+    }
     let cluster_network = pool_change.config;
 
     let settings = temps_entities::settings::Entity::find_by_id(1)
@@ -354,6 +407,16 @@ async fn execute_setup_multi_node(cmd: SetupMultiNodeCommand) -> anyhow::Result<
         )
         .await
         .map_err(|error| anyhow::anyhow!("could not enable the WireGuard mesh: {error}"))?;
+        host_audit::record(
+            db.as_ref(),
+            &audit::WireguardMeshEnabledAudit {
+                actor: audit::SETUP_MULTI_NODE,
+                cidr: mesh.cidr.to_string(),
+                listen_port: mesh.port,
+                node_api_port: mesh.node_api_port,
+            },
+        )
+        .await;
         println!(
             "  {} WireGuard mesh {} on UDP {} (control plane {})",
             "MESH".bright_green(),
@@ -372,16 +435,23 @@ async fn execute_setup_multi_node(cmd: SetupMultiNodeCommand) -> anyhow::Result<
             .map_err(|error| anyhow::anyhow!("could not connect to Docker: {error}"))?,
     );
     let mesh_key_dir = temps_network::mesh::key_dir(&data_dir);
-    let overlay = temps_network::control_plane::setup(
+    let mut saved = SavedControlPlane::default();
+    let overlay = temps_network::control_plane::setup_reporting(
         db.clone(),
         docker.as_ref(),
         Some(private_address.trim()),
         advertised_wg_endpoint.as_deref(),
         cmd.underlay_dev.as_deref(),
         Some(&mesh_key_dir),
+        &mut saved,
     )
-    .await
-    .map_err(|error| anyhow::anyhow!("multi-node control-plane setup failed: {error}"))?;
+    .await;
+    // It saves its addresses before it changes the host, and can fail after.
+    if let Some(configured) = control_plane_audit(saved, overlay.is_ok()) {
+        host_audit::record(db.as_ref(), &configured).await;
+    }
+    let overlay = overlay
+        .map_err(|error| anyhow::anyhow!("multi-node control-plane setup failed: {error}"))?;
     let dns_registry = Arc::new(temps_dns::DnsRegistry::new(db.clone()));
     let services =
         temps_providers::ExternalServiceManager::new(db.clone(), encryption, docker, dns_registry);
@@ -776,6 +846,90 @@ async fn fetch_peers(auth: &ResolvedAuth) -> anyhow::Result<WirePeerListResponse
 mod tests {
     use super::*;
     use clap::Parser;
+    use temps_core::AuditOperation;
+
+    fn payload(operation: &dyn AuditOperation) -> serde_json::Value {
+        assert_eq!(operation.user_id(), None);
+        let payload: serde_json::Value =
+            serde_json::from_str(&operation.serialize().unwrap()).unwrap();
+        assert_eq!(
+            payload["actor"]["command"],
+            "temps network setup-multi-node"
+        );
+        payload
+    }
+
+    #[test]
+    fn a_pool_change_is_recorded_and_a_confirmed_pool_is_not() {
+        let pool = |cidr: &str| temps_network::allocator::ClusterNetworkConfig {
+            compute_pool_cidr: cidr.parse().unwrap(),
+            subnet_prefix_len: 24,
+        };
+        let mut change = temps_network::allocator::PoolChange {
+            previous: pool("10.200.0.0/16"),
+            config: pool("10.200.0.0/16"),
+            reassigned: Vec::new(),
+        };
+        assert!(pool_change_audit(&change).is_none());
+
+        change.config = pool("10.210.0.0/16");
+        change.reassigned = vec![temps_network::allocator::Reassignment {
+            node_id: 3,
+            node_name: "worker-1".to_string(),
+            from: "10.200.1.0/24".to_string(),
+            to: "10.210.1.0/24".parse().unwrap(),
+        }];
+        let changed = pool_change_audit(&change).expect("the pool changed");
+        assert_eq!(changed.operation_type(), "CLUSTER_COMPUTE_POOL_CHANGED");
+        let payload = payload(&changed);
+        assert_eq!(payload["from"], "10.200.0.0/16/24");
+        assert_eq!(payload["to"], "10.210.0.0/16/24");
+        assert_eq!(
+            payload["reassigned"],
+            serde_json::json!(["worker-1: 10.200.1.0/24 -> 10.210.1.0/24"])
+        );
+    }
+
+    /// Setup saves the addresses first; what is recorded is what it saved,
+    /// also when it then fails, and nothing when it saved nothing.
+    #[tokio::test]
+    async fn control_plane_setup_is_recorded_for_what_it_saved() {
+        use crate::host_audit::tests::{host_rows, test_db};
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let addresses = SavedControlPlane {
+            reserved: Some(temps_network::allocator::NodeAllocPersisted {
+                node_id: 0,
+                external_id: uuid::Uuid::nil(),
+                compute_cidr: "10.200.0.0/24".parse().unwrap(),
+                bridge_address: "10.200.0.1".parse().unwrap(),
+                underlay_address: "10.201.0.1".parse().unwrap(),
+            }),
+            published_endpoint: None,
+        };
+        let published = SavedControlPlane {
+            published_endpoint: Some("203.0.113.7:4000".parse().unwrap()),
+            ..addresses.clone()
+        };
+        assert!(control_plane_audit(SavedControlPlane::default(), false).is_none());
+        for (saved, completed) in [(addresses, false), (published, true)] {
+            let configured = control_plane_audit(saved, completed).unwrap();
+            host_audit::record(db, &configured).await;
+        }
+
+        let rows = host_rows(db, "temps network setup-multi-node").await;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for ((operation, data), completed) in rows.iter().zip([false, true]) {
+            assert_eq!(operation, "CONTROL_PLANE_NETWORK_CONFIGURED");
+            assert_eq!(data["underlay_address"], "10.201.0.1");
+            assert_eq!(data["compute_cidr"], "10.200.0.0/24");
+            assert_eq!(data["completed"], completed);
+        }
+        assert!(rows[0].1["wireguard_endpoint"].is_null());
+        assert_eq!(rows[1].1["wireguard_endpoint"], "203.0.113.7:4000");
+    }
 
     #[test]
     fn setup_multi_node_command_is_explicitly_scoped() {

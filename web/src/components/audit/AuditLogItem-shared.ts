@@ -90,6 +90,8 @@ export function categorize(op: string): Category {
     op === 'PERMISSION_DENIED'
   )
     return 'auth'
+  if (op === 'ADMIN_MFA_RESET') return 'mfa'
+  if (op === 'ADMIN_PASSWORD_RESET') return 'user'
   if (op.startsWith('USER_') || op.startsWith('ROLE_')) return 'user'
   if (op.startsWith('MFA_')) return 'mfa'
   if (
@@ -118,7 +120,8 @@ export function categorize(op: string): Category {
   if (
     op.startsWith('S3_SOURCE_') ||
     op.startsWith('BACKUP_') ||
-    op === 'BACKUP_RUN'
+    op === 'BACKUP_RUN' ||
+    op === 'CONTROL_PLANE_RESTORE_RUN'
   )
     return 'backup'
   if (op.startsWith('PIPELINE_')) return 'pipeline'
@@ -139,7 +142,15 @@ export function categorize(op: string): Category {
     op === 'SETTINGS_UPDATED' ||
     op === 'JOIN_TOKEN_GENERATED' ||
     op === 'JOIN_TOKEN_REVOKED' ||
-    op === 'LOGS_PURGED'
+    op === 'LOGS_PURGED' ||
+    op === 'API_KEY_CREATED' ||
+    op === 'DNS_PROVIDER_CREATED' ||
+    op === 'GIT_PROVIDER_CREATED' ||
+    op.startsWith('GIT_CONNECTION_') ||
+    op === 'CLUSTER_COMPUTE_POOL_CHANGED' ||
+    op === 'WIREGUARD_MESH_ENABLED' ||
+    op === 'CONTROL_PLANE_NETWORK_CONFIGURED' ||
+    op === 'STATELESS_CONTROL_PLANE_BOUND'
   )
     return 'platform'
   return 'other'

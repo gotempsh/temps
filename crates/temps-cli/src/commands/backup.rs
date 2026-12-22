@@ -12,6 +12,7 @@ use tracing::info;
 
 use super::backup_restore_sql::{self, BackupRowCheck, RestoreTarget};
 use super::backup_restore_summary;
+use crate::host_audit::{self, operations as audit};
 
 /// `server_config_encryption` written by servers before F-009: AES-256-GCM keyed by
 /// an unsalted SHA-256 of the S3 secret. Still accepted so old recovery sets restore.
@@ -82,6 +83,8 @@ struct ExternalServiceMetadata {
 }
 
 struct ExternalServiceRestoreInput<'a> {
+    /// The command that runs the restore, for its audit record.
+    actor: temps_core::host_actor::HostCommandActor,
     manager: &'a temps_providers::ExternalServiceManager,
     s3_client: &'a aws_sdk_s3::Client,
     s3_credentials: &'a temps_providers::S3Credentials,
@@ -674,7 +677,20 @@ impl BackupCommand {
 
         println!("{}", "Restoring PostgreSQL database...".bright_white());
         let is_plain_sql = backup_key.ends_with(".sql.gz") || backup_key.ends_with(".sql");
-        Self::restore_postgres(&rt, &database_url, &final_backup_path, is_plain_sql)?;
+        // The verified manifest, not the index, says which backup this is.
+        let restored_from = audit::ControlPlaneRestoreAudit {
+            actor: audit::BACKUP_RESTORE,
+            status: audit::RestoreStatus::Started,
+            backup_id: metadata.backup_id.clone(),
+            backup_created_at: metadata.created_at.clone(),
+        };
+        Self::restore_postgres(
+            &rt,
+            &database_url,
+            &final_backup_path,
+            is_plain_sql,
+            restored_from,
+        )?;
         drop(decompressed_backup);
 
         // The PostgreSQL restore is the primary mutation the operator
@@ -1392,6 +1408,7 @@ impl BackupCommand {
         database_url: &str,
         backup_file: &Path,
         is_plain_sql: bool,
+        restored_from: audit::ControlPlaneRestoreAudit,
     ) -> anyhow::Result<()> {
         let target = RestoreTarget::from_database_url(database_url)?;
         let server_major = rt.block_on(Self::begin_restoring_mode(database_url))?;
@@ -1400,20 +1417,55 @@ impl BackupCommand {
         // Whatever happened, the database doesn't stay in restoring mode: its
         // background jobs are stopped there.
         let ended = rt.block_on(Self::end_restoring_mode(database_url));
-        match (restored, ended) {
-            (Ok(()), Ok(())) => {}
-            (Ok(()), Err(error)) => return Err(error),
-            (Err(error), Ok(())) => return Err(error),
-            (Err(error), Err(ended_error)) => {
-                return Err(anyhow::anyhow!("{}. In addition, {}", error, ended_error));
-            }
-        }
+        let outcome = Self::database_restore_outcome(restored, ended);
+        rt.block_on(Self::record_control_plane_restore(
+            database_url,
+            restored_from,
+            outcome.is_ok(),
+        ));
+        outcome?;
 
         println!(
             "{}",
             "✓ PostgreSQL database restored successfully".bright_green()
         );
         Ok(())
+    }
+
+    /// The database is restored once the backup is replayed and it left
+    /// restoring mode, where its background jobs are stopped.
+    fn database_restore_outcome(
+        replayed: anyhow::Result<()>,
+        ended: anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        match (replayed, ended) {
+            (Err(error), Err(ended_error)) => {
+                Err(anyhow::anyhow!("{}. In addition, {}", error, ended_error))
+            }
+            (replayed, ended) => replayed.and(ended),
+        }
+    }
+
+    /// Record a restore that replayed a backup, whatever its outcome: a replay
+    /// replaces the database, audit log included, piece by piece, so this is
+    /// the first moment a record of it survives. It speaks for the database
+    /// only; services restored next have records of their own.
+    async fn record_control_plane_restore(
+        database_url: &str,
+        mut restored_from: audit::ControlPlaneRestoreAudit,
+        completed: bool,
+    ) {
+        restored_from.status = if completed {
+            audit::RestoreStatus::Completed
+        } else {
+            audit::RestoreStatus::Failed
+        };
+        match sea_orm::Database::connect(temps_database::connect_options(database_url)).await {
+            Ok(db) => host_audit::record(&db, &restored_from).await,
+            Err(error) => {
+                host_audit::not_written(audit::CONTROL_PLANE_RESTORE_RUN, error).report();
+            }
+        }
     }
 
     /// Prepare the target and return its major version. The connection is closed
@@ -2011,6 +2063,7 @@ impl BackupCommand {
 
             // Restore using the ExternalService trait method
             Self::restore_service_from_s3(ExternalServiceRestoreInput {
+                actor: audit::BACKUP_RESTORE,
                 manager: &manager,
                 s3_client,
                 s3_credentials,
@@ -2028,10 +2081,36 @@ impl BackupCommand {
         Ok(())
     }
 
+    /// Overwrite a service with its backup, recorded before the data is
+    /// touched and again with the outcome.
     async fn restore_service_from_s3(input: ExternalServiceRestoreInput<'_>) -> anyhow::Result<()> {
+        let database = input.database;
+        let mut audited = audit::ServiceRestoreAudit {
+            actor: input.actor.clone(),
+            status: audit::RestoreStatus::Started,
+            source_service_id: input.service_model.id,
+            source_service_name: input.service_model.name.clone(),
+            service_type: input.service_model.service_type.clone(),
+            source_backup_id: input.backup_model.id,
+        };
+        host_audit::record(database, &audited).await;
+        let restored = Self::overwrite_service_from_s3(input).await;
+        audited.status = if restored.is_ok() {
+            audit::RestoreStatus::Completed
+        } else {
+            audit::RestoreStatus::Failed
+        };
+        host_audit::record(database, &audited).await;
+        restored
+    }
+
+    async fn overwrite_service_from_s3(
+        input: ExternalServiceRestoreInput<'_>,
+    ) -> anyhow::Result<()> {
         use temps_providers::externalsvc::{RestoreContext, ServiceConfig, ServiceType};
 
         let ExternalServiceRestoreInput {
+            actor: _,
             manager,
             s3_client,
             s3_credentials,
@@ -2388,6 +2467,7 @@ impl BackupCommand {
         println!();
 
         rt.block_on(Self::restore_service_from_s3(ExternalServiceRestoreInput {
+            actor: audit::BACKUP_RESTORE_SERVICE,
             manager: &manager,
             s3_client: &s3_client,
             s3_credentials: &s3_credentials,
@@ -2452,6 +2532,163 @@ mod tests {
                     service_name: "postgres-test".to_string(),
                 },
             }],
+        }
+    }
+
+    #[test]
+    fn a_database_left_in_restoring_mode_is_not_restored() {
+        let outcome = |replayed: bool, ended: bool| {
+            let step = |ok: bool, error: &'static str| ok.then_some(()).ok_or(error);
+            BackupCommand::database_restore_outcome(
+                step(replayed, "replay failed").map_err(anyhow::Error::msg),
+                step(ended, "still restoring").map_err(anyhow::Error::msg),
+            )
+            .map_err(|error| error.to_string())
+        };
+        assert_eq!(outcome(true, true), Ok(()));
+        assert_eq!(outcome(true, false), Err("still restoring".to_string()));
+        assert_eq!(outcome(false, true), Err("replay failed".to_string()));
+        assert_eq!(
+            outcome(false, false),
+            Err("replay failed. In addition, still restoring".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_control_plane_restore_is_recorded_in_the_restored_database() {
+        use crate::host_audit::tests::{host_rows, test_db};
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let restored_from = audit::ControlPlaneRestoreAudit {
+            actor: audit::BACKUP_RESTORE,
+            status: audit::RestoreStatus::Started,
+            backup_id: "backup-uuid".to_string(),
+            backup_created_at: "2026-09-02T12:00:00Z".to_string(),
+        };
+        for replayed in [false, true] {
+            BackupCommand::record_control_plane_restore(
+                &test_db.database_url,
+                restored_from.clone(),
+                replayed,
+            )
+            .await;
+        }
+        let rows = host_rows(test_db.db.as_ref(), "temps backup restore").await;
+        assert_eq!(rows.len(), 2);
+        for ((operation, data), status) in rows.iter().zip(["failed", "completed"]) {
+            assert_eq!(operation, "CONTROL_PLANE_RESTORE_RUN");
+            assert_eq!(data["status"], status);
+            assert_eq!(data["backup_id"], "backup-uuid");
+            assert_eq!(data["backup_created_at"], "2026-09-02T12:00:00Z");
+        }
+    }
+
+    /// The restore itself needs S3 and a running service; one that fails
+    /// before touching either still leaves both records.
+    #[tokio::test]
+    async fn a_failed_service_restore_is_recorded_from_start_to_outcome() {
+        use crate::host_audit::tests::{host_rows, test_db};
+        use sea_orm::{ActiveModelTrait, Set};
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let now = chrono::Utc::now();
+        let service = temps_entities::external_services::ActiveModel {
+            name: Set("orders-db".to_string()),
+            service_type: Set("postgres".to_string()),
+            status: Set("running".to_string()),
+            topology: Set("standalone".to_string()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+        let backup = temps_entities::backups::Model {
+            id: 12,
+            name: "Backup".to_string(),
+            backup_id: "backup-uuid".to_string(),
+            schedule_id: None,
+            backup_type: "full".to_string(),
+            state: "completed".to_string(),
+            started_at: now,
+            finished_at: None,
+            size_bytes: None,
+            file_count: None,
+            s3_source_id: 1,
+            s3_location: "backups/12".to_string(),
+            error_message: None,
+            metadata: "{}".to_string(),
+            checksum: None,
+            compression_type: "gzip".to_string(),
+            created_by: 1,
+            expires_at: None,
+            tags: "[]".to_string(),
+            schedule_run_id: None,
+        };
+        let credentials = temps_providers::S3Credentials {
+            access_key_id: "access-key-value".to_string(),
+            secret_key: "secret-key-value".to_string(),
+            session_token: None,
+            region: "us-east-1".to_string(),
+            endpoint: None,
+            bucket_name: "backups".to_string(),
+            bucket_path: String::new(),
+            force_path_style: true,
+        };
+        let s3_client = BackupCommand::create_s3_client(
+            &credentials.access_key_id,
+            &credentials.secret_key,
+            None,
+            &credentials.region,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        let manager = temps_providers::ExternalServiceManager::new(
+            test_db.db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password("test")),
+            Arc::new(
+                bollard::Docker::connect_with_http(
+                    "http://127.0.0.1:9",
+                    1,
+                    bollard::API_DEFAULT_VERSION,
+                )
+                .unwrap(),
+            ),
+            Arc::new(temps_providers::DnsRegistry::new(test_db.db.clone())),
+        );
+        let mut external_backup = metadata().external_service_backups.remove(0);
+        external_backup.metadata.service_type = "no-such-engine".to_string();
+
+        let error = BackupCommand::restore_service_from_s3(ExternalServiceRestoreInput {
+            actor: audit::BACKUP_RESTORE_SERVICE,
+            manager: &manager,
+            s3_client: &s3_client,
+            s3_credentials: &credentials,
+            external_backup: &external_backup,
+            backup_model: &backup,
+            service_model: &service,
+            database: test_db.db.as_ref(),
+            decrypted_config: r#"{"password":"service-password-value"}"#,
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no-such-engine"), "{error}");
+
+        let rows = host_rows(test_db.db.as_ref(), "temps backup restore-service").await;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for ((operation, data), status) in rows.iter().zip(["started", "failed"]) {
+            assert_eq!(operation, "EXTERNAL_SERVICE_RESTORE_RUN");
+            assert_eq!(data["status"], status);
+            assert_eq!(data["source_service_id"], service.id);
+            assert_eq!(data["source_service_name"], "orders-db");
+            assert_eq!(data["source_backup_id"], 12);
+            assert!(!data.to_string().contains("-value"), "{data}");
         }
     }
 

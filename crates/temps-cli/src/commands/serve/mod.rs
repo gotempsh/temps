@@ -559,6 +559,42 @@ fn ingress_listener_clash(
     }
 }
 
+/// Record a setting that a `temps serve` flag changed.
+async fn audit_serve_setting(db: &sea_orm::DatabaseConnection, setting: &str) {
+    crate::host_audit::record(
+        db,
+        &crate::host_audit::operations::SettingsUpdatedAudit {
+            actor: crate::host_audit::operations::SERVE,
+            changed_settings: vec![setting.to_string()],
+        },
+    )
+    .await;
+}
+
+/// Save the value a start was given for a multi-node setting. A flag is saved
+/// on every start; only one that changes the stored value, read under the lock
+/// it is written with, is audited.
+async fn save_multi_node_flag(
+    config: &temps_config::ConfigService,
+    db: &sea_orm::DatabaseConnection,
+    setting: &str,
+    field: fn(&mut temps_config::MultiNodeSettings) -> &mut Option<String>,
+    value: Option<String>,
+) -> Result<(), temps_config::ConfigServiceError> {
+    let mut changed = false;
+    config
+        .update_multi_node_settings(|multi_node| {
+            let stored = field(multi_node);
+            changed = *stored != value;
+            *stored = value;
+        })
+        .await?;
+    if changed {
+        audit_serve_setting(db, setting).await;
+    }
+    Ok(())
+}
+
 /// `--wg-endpoint` / `TEMPS_WG_ENDPOINT`: a literal `ip:port` other machines
 /// can dial, held to the rules a node's endpoint is (no hostnames, no
 /// loopback, link-local, multicast or metadata addresses, no port 0).
@@ -886,13 +922,18 @@ impl ServeCommand {
             let private_addr = private_address.clone();
             let serve_config_for_addr = serve_config.clone();
             rt.block_on(async move {
-                let config_service =
-                    temps_config::ConfigService::new(serve_config_for_addr, db_for_settings);
-                if let Err(e) = config_service
-                    .update_setting_field(|settings| {
-                        settings.multi_node.private_address = Some(private_addr);
-                    })
-                    .await
+                let config_service = temps_config::ConfigService::new(
+                    serve_config_for_addr,
+                    db_for_settings.clone(),
+                );
+                if let Err(e) = save_multi_node_flag(
+                    &config_service,
+                    db_for_settings.as_ref(),
+                    "multi_node.private_address",
+                    |multi_node| &mut multi_node.private_address,
+                    Some(private_addr),
+                )
+                .await
                 {
                     tracing::error!("Failed to update private address setting: {}", e);
                 }
@@ -912,15 +953,19 @@ impl ServeCommand {
                 );
             }
             let config_service = temps_config::ConfigService::new(serve_config.clone(), db.clone());
+            let db_for_audit = db.clone();
             rt.block_on(async move {
                 match config_service.get_settings().await {
                     Ok(settings) if settings.multi_node.wg_endpoint == wg_endpoint => {}
                     Ok(_) => {
-                        if let Err(e) = config_service
-                            .update_setting_field(|settings| {
-                                settings.multi_node.wg_endpoint = wg_endpoint;
-                            })
-                            .await
+                        if let Err(e) = save_multi_node_flag(
+                            &config_service,
+                            db_for_audit.as_ref(),
+                            "multi_node.wg_endpoint",
+                            |multi_node| &mut multi_node.wg_endpoint,
+                            wg_endpoint,
+                        )
+                        .await
                         {
                             tracing::error!(
                                 "Failed to record the --wg-endpoint setting: {}; workers keep \
@@ -2623,6 +2668,67 @@ mod serve_profile_tests {
             ServeProfile::ControlPlane.as_str(),
             temps_core::PROFILE_CONTROL_PLANE
         );
+    }
+}
+
+#[cfg(test)]
+mod multi_node_flag_tests {
+    use super::*;
+    use crate::host_audit::tests::{host_rows, test_db};
+
+    /// The start's own view of the settings is cached; what is recorded is
+    /// what its write changed in the row.
+    #[tokio::test]
+    async fn a_flag_is_recorded_when_it_changes_what_is_stored_by_then() {
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            test_db.database_url.clone(),
+            None,
+            None,
+        )
+        .unwrap();
+        config.data_dir = directory.path().to_path_buf();
+        let config = Arc::new(config);
+        let service = || temps_config::ConfigService::new(config.clone(), test_db.db.clone());
+        let (start, admin) = (service(), service());
+        let save = |service, address: &str| {
+            save_multi_node_flag(
+                service,
+                test_db.db.as_ref(),
+                "multi_node.private_address",
+                |multi_node| &mut multi_node.private_address,
+                Some(address.to_string()),
+            )
+        };
+
+        save(&start, "10.0.0.1").await.unwrap();
+        save(&start, "10.0.0.1").await.unwrap();
+        start.get_settings().await.unwrap();
+        admin
+            .update_multi_node_settings(|multi_node| {
+                multi_node.private_address = Some("10.0.0.2".to_string());
+                multi_node.join_token_hash = Some("saved-meanwhile".to_string());
+            })
+            .await
+            .unwrap();
+        save(&start, "10.0.0.1").await.unwrap();
+
+        let stored = service().get_settings().await.unwrap().multi_node;
+        assert_eq!(stored.private_address.as_deref(), Some("10.0.0.1"));
+        assert_eq!(stored.join_token_hash.as_deref(), Some("saved-meanwhile"));
+        let rows = host_rows(test_db.db.as_ref(), "temps serve").await;
+        assert_eq!(rows.len(), 2, "the first save and the overwrite: {rows:?}");
+        for (operation, data) in &rows {
+            assert_eq!(operation, "SETTINGS_UPDATED");
+            assert_eq!(
+                data["changed_settings"],
+                serde_json::json!(["multi_node.private_address"])
+            );
+        }
     }
 }
 
