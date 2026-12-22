@@ -156,8 +156,8 @@ impl NotificationService {
                     send_through_cloudflare(provider.id, &cloudflare, notification, within).await
                 }
                 (Some(provider), _) => {
-                    let sender = self.load_provider(provider).await?;
-                    sent_within(within, sender.send(notification)).await
+                    self.send_through_provider(provider, notification, within)
+                        .await
                 }
                 (None, Some(cloud)) => sent_within(within, cloud.send(notification)).await,
                 // Never listed without its sender.
@@ -183,6 +183,20 @@ impl NotificationService {
                 Sent::Refused
             }
         }
+    }
+
+    /// Send through `provider` as it is configured, `within` a limit that
+    /// covers loading it too: a webhook looks its host up in DNS to load.
+    pub(super) async fn send_through_provider(
+        &self,
+        provider: &notification_providers::Model,
+        notification: &Notification,
+        within: std::time::Duration,
+    ) -> Result<Sent> {
+        sent_within(within, async {
+            self.load_provider(provider).await?.send(notification).await
+        })
+        .await
     }
 
     /// Send through an email provider to its recipients and the
@@ -491,7 +505,7 @@ where
     }
 }
 
-pub(super) async fn sent_within(
+async fn sent_within(
     within: std::time::Duration,
     send: impl std::future::Future<Output = Result<()>>,
 ) -> Result<Sent> {
@@ -580,6 +594,27 @@ mod tests {
             approved_by: Some(1),
             approved_at: Utc::now(),
         }
+    }
+
+    /// The lookup of a webhook's host counts against the time limit, so one
+    /// that hangs does not hold up the destinations behind it.
+    #[tokio::test]
+    async fn loading_a_webhook_counts_against_its_time_limit() {
+        let encryption = encryption();
+        let mut webhook = email_provider(&encryption, 1, 1, "ops@example.test");
+        webhook.provider_type = "webhook".to_string();
+        webhook.config = encryption
+            .encrypt_string(r#"{"url": "https://hooks.example.invalid/alerts"}"#)
+            .unwrap();
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection();
+        let service = NotificationService::new(Arc::new(db), encryption);
+
+        // No lookup answers in no time at all.
+        let sent = service
+            .send_through_provider(&webhook, &notice(), std::time::Duration::ZERO)
+            .await;
+
+        assert!(matches!(sent, Ok(Sent::TimedOut)), "{:?}", sent.err());
     }
 
     /// The approvals of `providers`, each read with its provider.

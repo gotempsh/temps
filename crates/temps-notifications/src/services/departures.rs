@@ -475,12 +475,8 @@ impl NotificationService {
                 Ok(encrypted) => {
                     let mut model = provider.clone();
                     model.config = encrypted;
-                    match self.load_provider(&model).await {
-                        Ok(loaded) => {
-                            security_delivery::sent_within(within, loaded.send(notification)).await
-                        }
-                        Err(error) => Err(error),
-                    }
+                    self.send_through_provider(&model, notification, within)
+                        .await
                 }
                 Err(error) => Err(NotificationError::ConfigDecryption {
                     provider_id: Some(provider.id),
