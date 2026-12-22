@@ -5158,6 +5158,14 @@ mod tests {
                 return;
             };
             let db = test_db.db.clone();
+            let state = auth_state(db.clone());
+            let app = router(state.clone(), db.clone());
+
+            let (admin, _) = mfa_user(&db, false, &[]).await;
+            make_admin(&state, &db, admin.id).await;
+            let admin_cookie = session_cookie(&state, admin.id).await;
+            // Turned on while the administrator without a second factor is
+            // signed in: it would refuse them a new session.
             temps_entities::settings::ActiveModel {
                 id: Set(1),
                 data: Set(serde_json::json!({ "require_mfa_for_admins": true })),
@@ -5166,12 +5174,6 @@ mod tests {
             .insert(db.as_ref())
             .await
             .unwrap();
-            let state = auth_state(db.clone());
-            let app = router(state.clone(), db.clone());
-
-            let (admin, _) = mfa_user(&db, false, &[]).await;
-            make_admin(&state, &db, admin.id).await;
-            let admin_cookie = session_cookie(&state, admin.id).await;
             let (other_admin, _) = mfa_user(&db, true, &[]).await;
             make_admin(&state, &db, other_admin.id).await;
 
