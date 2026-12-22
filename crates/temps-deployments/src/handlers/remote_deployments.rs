@@ -1729,7 +1729,11 @@ pub async fn deploy_from_static(
     // ADR-136: held for a second person when the environment is protected.
     let gate = protected_environment::call(&state, &auth, &metadata, approved.as_deref());
     let bundle = req.static_bundle_id.to_string();
-    let details = vec![temps_core::ApprovalDetail::new("Static bundle", bundle)];
+    let health_check = protected_environment::shown_health_check(req.health_check_path.as_deref());
+    let details = vec![
+        temps_core::ApprovalDetail::new("Static bundle", bundle),
+        temps_core::ApprovalDetail::new("Health check", health_check),
+    ];
     gate.deploy(&environment, details, held).await?;
 
     // 3. Verify static bundle exists and belongs to project

@@ -18,17 +18,23 @@
 //! held instead.
 
 use temps_auth::{ApprovalGate, ApprovalSubmission, AuthContext, Permission};
+use temps_core::docker_socket_grant::process_grant;
 use temps_core::problemdetails::Problem;
 use temps_core::{
     ApprovalDetail, ApprovedChange, ReplayableRequest, RequestMetadata, SensitiveAction,
 };
-use temps_entities::environments;
 use temps_entities::preset::ImageRuntimeConfig;
+use temps_entities::{deployments, environments, projects};
 
+use super::docker_socket::guard_deploy;
 use super::remote_deployments::{
     deployment_target_problem, load_deployment_project, DeployFromImageRequest,
 };
 use super::types::AppState;
+
+/// What a deployment is checked at when nothing names a path, as in
+/// `DeploymentJobConfig::default`.
+const DEFAULT_HEALTH_CHECK_PATH: &str = "/";
 
 /// What a gated operation does to the protected environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,10 +129,9 @@ pub(crate) async fn require(
                 ),
                 details: target.details,
                 request: held,
-                // A deployment adds to the environment; it overwrites no
-                // settings, so a later change does not make it stale. What
-                // it takes from outside the request (an image deploy's saved
-                // runtime) is the precondition, when it takes anything.
+                // What the operation takes from outside the request: an
+                // image deploy's saved runtime, or the project's source and
+                // build settings an earlier deployment is rebuilt with.
                 precondition: target.precondition,
             },
         )
@@ -230,21 +235,15 @@ impl HandlerCall<'_> {
         deployment_id: i32,
         held: ReplayableRequest,
     ) -> Result<(), Problem> {
-        let environment = self
-            .state
-            .deployment_service
-            .environment_of_deployment(project_id, deployment_id)
+        let service = &self.state.deployment_service;
+        let deployment = service
+            .deployment_of_project(project_id, deployment_id)
             .await?;
-        let details = vec![ApprovalDetail::new(
-            "Roll back to deployment",
-            deployment_id.to_string(),
-        )];
+        let environment = service.environment_of_deployment(&deployment).await?;
         self.ask(
             ProtectedOperation::Rollback,
-            project_id,
             &environment,
-            details,
-            None,
+            Runs::Again(&deployment),
             held,
         )
         .await
@@ -264,16 +263,15 @@ impl HandlerCall<'_> {
             .deployment_environment(project_id, target_environment_id)
             .await
             .map_err(deployment_target_problem)?;
-        let details = vec![ApprovalDetail::new(
-            "Promote deployment",
-            deployment_id.to_string(),
-        )];
+        let deployment = self
+            .state
+            .deployment_service
+            .deployment_of_project(project_id, deployment_id)
+            .await?;
         self.ask(
             ProtectedOperation::Promote,
-            project_id,
             &environment,
-            details,
-            None,
+            Runs::Again(&deployment),
             held,
         )
         .await
@@ -286,16 +284,12 @@ impl HandlerCall<'_> {
         details: Vec<ApprovalDetail>,
         held: ReplayableRequest,
     ) -> Result<(), Problem> {
-        let project_id = environment.project_id;
-        self.ask(
-            ProtectedOperation::Deploy,
-            project_id,
-            environment,
+        let runs = Runs::Named {
             details,
-            None,
-            held,
-        )
-        .await
+            precondition: None,
+        };
+        self.ask(ProtectedOperation::Deploy, environment, runs, held)
+            .await
     }
 
     /// An image deploy. What the request leaves out comes from the project's
@@ -309,25 +303,19 @@ impl HandlerCall<'_> {
         saved: Option<&ImageRuntimeConfig>,
         held: ReplayableRequest,
     ) -> Result<(), Problem> {
-        let project_id = environment.project_id;
-        self.ask(
-            ProtectedOperation::Deploy,
-            project_id,
-            environment,
-            image_details(request, saved),
-            image_precondition(request, saved),
-            held,
-        )
-        .await
+        let runs = Runs::Named {
+            details: image_details(request, saved),
+            precondition: image_precondition(request, saved),
+        };
+        self.ask(ProtectedOperation::Deploy, environment, runs, held)
+            .await
     }
 
     async fn ask(
         self,
         operation: ProtectedOperation,
-        project_id: i32,
         environment: &environments::Model,
-        details: Vec<ApprovalDetail>,
-        precondition: Option<String>,
+        runs: Runs<'_>,
         held: ReplayableRequest,
     ) -> Result<(), Problem> {
         // An unprotected environment is not asked about, so its project is
@@ -335,7 +323,28 @@ impl HandlerCall<'_> {
         if !environment.protected && self.call.approved.is_none() {
             return Ok(());
         }
+        let project_id = environment.project_id;
         let project = load_deployment_project(self.state, project_id).await?;
+        // ADR-045: only an administrator deploys a project that holds the
+        // host's Docker socket. Asked of the requester, before the request
+        // is held: the approved run has the approver's authority and passes
+        // the same check where the deployment is made.
+        if self.call.approved.is_none() {
+            guard_deploy(&project.slug, self.call.auth)?;
+        }
+        let (mut details, precondition) = match runs {
+            Runs::Named {
+                details,
+                precondition,
+            } => (details, precondition),
+            Runs::Again(deployment) => (
+                deployment_details(operation, deployment, &project),
+                Some(rebuild_state(deployment, &project)),
+            ),
+        };
+        if process_grant().declares(&project.slug) {
+            details.push(socket_warning());
+        }
         let target = ProtectedTarget {
             project_id,
             project_name: &project.name,
@@ -347,9 +356,101 @@ impl HandlerCall<'_> {
     }
 }
 
+/// What a gated operation runs.
+enum Runs<'a> {
+    /// What the request names.
+    Named {
+        details: Vec<ApprovalDetail>,
+        precondition: Option<String>,
+    },
+    /// An earlier deployment, once more.
+    Again(&'a deployments::Model),
+}
+
+/// Told to the approver of a project that holds the host's Docker socket
+/// (ADR-045).
+fn socket_warning() -> ApprovalDetail {
+    ApprovalDetail::new(
+        "Host Docker access",
+        "This project's containers get the host's Docker socket: what they run is root on the \
+         server",
+    )
+}
+
+/// What the approver is shown for a deployment that is run again, and for
+/// how it is built should its image be gone.
+fn deployment_details(
+    operation: ProtectedOperation,
+    deployment: &deployments::Model,
+    project: &projects::Model,
+) -> Vec<ApprovalDetail> {
+    let label = match operation {
+        ProtectedOperation::Rollback => "Roll back to deployment",
+        ProtectedOperation::Promote => "Promote deployment",
+        ProtectedOperation::Deploy => "Deployment",
+    };
+    let mut details = vec![ApprovalDetail::new(label, deployment.id.to_string())];
+    let mut add = |label: &str, value: Option<&String>| {
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            details.push(ApprovalDetail::new(label, value.as_str()));
+        }
+    };
+    add("Image", deployment.image_name.as_ref());
+    add("Branch", deployment.branch_ref.as_ref());
+    add("Tag", deployment.tag_ref.as_ref());
+    add("Commit", deployment.commit_sha.as_ref());
+    let command = deployment
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.container_runtime().command);
+    if let Some(command) = command.filter(|command| !command.is_empty()) {
+        details.push(ApprovalDetail::sealed("Command", shown_command(&command)));
+    }
+    if deployment.commit_sha.is_some() {
+        details.push(ApprovalDetail::new(
+            "If its image is gone",
+            format!(
+                "Built again from the commit in '{}' with preset {}, as the project is set now",
+                project.directory,
+                project.preset.as_str()
+            ),
+        ));
+    }
+    details
+}
+
+/// What decides the outcome of running `deployment` again: what it ran, and
+/// where the project's code comes from and how it is built, which a rebuild
+/// takes from the project as it is then. An approval only stands for these.
+fn rebuild_state(deployment: &deployments::Model, project: &projects::Model) -> String {
+    temps_core::state_fingerprint(&(
+        (
+            &deployment.image_name,
+            &deployment.branch_ref,
+            &deployment.tag_ref,
+            &deployment.commit_sha,
+        ),
+        (
+            &project.source_type,
+            project.git_provider_connection_id,
+            &project.git_url,
+            &project.repo_owner,
+            &project.repo_name,
+            &project.main_branch,
+        ),
+        (
+            &project.directory,
+            project.pull_only_root_directory,
+            &project.preset,
+            &project.preset_config,
+        ),
+    ))
+}
+
 /// What the approver is shown for a deploy from an image: the image and the
-/// command it runs, resolved from the project's saved runtime where the
-/// request leaves them out.
+/// command it runs and the health check that decides whether it goes live,
+/// resolved as the deployment resolves them: the request, then the project's
+/// saved runtime, then the default.
 pub(crate) fn image_details(
     request: &DeployFromImageRequest,
     saved: Option<&ImageRuntimeConfig>,
@@ -364,14 +465,43 @@ pub(crate) fn image_details(
         .and_then(|saved| saved.command.as_deref())
         .filter(|command| !command.is_empty());
     let command = match (request.command.as_deref(), saved_command) {
-        (Some([]), _) | (None, None) => "(the image's default command)".to_string(),
-        (Some(command), _) => shown_command(command),
-        (None, Some(saved)) => format!("{} (the project's saved command)", shown_command(saved)),
+        (Some([]), _) | (None, None) => {
+            ApprovalDetail::new("Command", "(the image's default command)")
+        }
+        (Some(command), _) => ApprovalDetail::sealed("Command", shown_command(command)),
+        (None, Some(saved)) => ApprovalDetail::sealed(
+            "Command",
+            format!("{} (the project's saved command)", shown_command(saved)),
+        ),
+    };
+    let health_check = match (
+        request.health_check_path.as_deref(),
+        saved.and_then(|saved| saved.health_check_path.as_deref()),
+    ) {
+        (None, Some(saved)) => format!(
+            "{} (the project's saved health check)",
+            shown_health_check(Some(saved))
+        ),
+        (named, _) => shown_health_check(named),
     };
     vec![
         ApprovalDetail::new("Image", image),
-        ApprovalDetail::new("Command", command),
+        command,
+        ApprovalDetail::new("Health check", health_check),
     ]
+}
+
+/// The HTTP check a deployment must pass before it receives traffic, as the
+/// approval details show it: the path that was named, or the default. A query
+/// may carry a token, so it is only said to be there.
+pub(crate) fn shown_health_check(path: Option<&str>) -> String {
+    match path {
+        None => format!("{DEFAULT_HEALTH_CHECK_PATH} (the default)"),
+        Some(path) => match path.split_once('?') {
+            None => path.to_string(),
+            Some((path, _)) => format!("{path} (query not shown)"),
+        },
+    }
 }
 
 /// The saved runtime an image deploy takes anything from, as it is now; none
@@ -389,18 +519,12 @@ pub(crate) fn image_precondition(
     })))
 }
 
-/// A command as the approval details show it. Details are stored and listed
-/// apart from the encrypted request, so they never carry a value a command
-/// line may hold. Nothing tells a flag name from a value, or a program from
-/// an argument to the image's own entrypoint, without knowing the image
-/// (`--secret-value`, `-pS3cret=x`, `/a-secret`, anything after `--`), so
-/// no element is shown, only how many there are.
+/// A command as an approver reads it: a JSON list, where the quotes show
+/// where each argument ends. It may hold a secret, so it only ever goes into a
+/// sealed detail, and it is not cut or masked: hiding part of a command would
+/// hide what runs.
 fn shown_command(command: &[String]) -> String {
-    match command.len() {
-        0 => "(the image's default command)".to_string(),
-        1 => "1 element (not shown)".to_string(),
-        n => format!("{n} elements (not shown)"),
-    }
+    serde_json::Value::from(command.to_vec()).to_string()
 }
 
 #[cfg(test)]
@@ -417,6 +541,7 @@ mod tests {
     };
 
     use super::*;
+    use temps_presets::stored_preset::StoredPresetConfigExt as _;
 
     /// A policy that gives one answer, and counts how often it was asked.
     struct Fixed {
@@ -611,8 +736,9 @@ mod tests {
                 ),
                 (
                     "Command",
-                    "3 elements (not shown) (the project's saved command)"
+                    r#"["server","--port","8080"] (the project's saved command)"#
                 ),
+                ("Health check", "/health (the project's saved health check)"),
             ]
         );
         // What the request names wins over the saved runtime.
@@ -620,6 +746,7 @@ mod tests {
             &image_request(serde_json::json!({
                 "image_ref": "registry.example.test/app:8",
                 "command": [],
+                "health_check_path": "/ready",
             })),
             Some(&saved),
         );
@@ -628,71 +755,174 @@ mod tests {
             vec![
                 ("Image", "registry.example.test/app:8"),
                 ("Command", "(the image's default command)"),
+                ("Health check", "/ready"),
             ]
         );
     }
 
     #[test]
-    fn a_command_is_shown_without_any_argument() {
-        // None of these can be told apart from a flag name without knowing
-        // the program: each is a value here.
-        let secrets = [
-            "example-password",
-            "--secret-value",
-            "--token=tok-example",
-            "-pS3cretValue=Suffix",
-            "--",
-            "--private-value",
-        ];
-        let mut command = vec!["cache-server".to_string(), "--requirepass".to_string()];
-        command.extend(secrets.iter().map(|part| part.to_string()));
-        let details = image_details(
+    fn the_approver_sees_the_health_check_that_decides_the_rollout() {
+        // Neither the request nor the project names one: the deployment's
+        // own default applies, and the approver is told which it is.
+        let default = crate::jobs::DeploymentJobConfig::default().health_check_path;
+        assert_eq!(default.as_deref(), Some(DEFAULT_HEALTH_CHECK_PATH));
+        let image = serde_json::json!({ "image_ref": "registry.example.test/app:8" });
+        let details = image_details(&image_request(image), None);
+        assert_eq!(shown(&details)[2], ("Health check", "/ (the default)"));
+
+        // A query may carry a token; the details are stored in plain text.
+        let shown = shown_health_check(Some("/ready?token=example-secret"));
+        assert_eq!(shown, "/ready (query not shown)");
+    }
+
+    #[test]
+    fn a_command_is_whole_and_only_for_who_decides() {
+        let command = ["sh", "-c", "start --token=tok-example"];
+        let expected = r#"["sh","-c","start --token=tok-example"]"#;
+        let named = image_details(
             &image_request(serde_json::json!({
-                "image_ref": "registry.example.test/cache:7",
+                "image_ref": "registry.example.test/app:7",
                 "command": command,
             })),
             None,
         );
-        let shown = details[1].value.as_str();
-        assert_eq!(shown, "8 elements (not shown)");
-        for secret in [
-            "example-password",
-            "secret-value",
-            "tok-example",
-            "S3cret",
-            "private-value",
-        ] {
-            assert!(!shown.contains(secret), "{secret} in {shown}");
-        }
+        assert_eq!(named[1].value, expected);
+        // It may hold a secret, so it is stored encrypted and not printed.
+        assert!(named[1].sealed);
+        assert!(!format!("{named:?}").contains("tok-example"));
+
+        // The saved command is not in the request: without this detail the
+        // approver would not see it anywhere.
+        let saved = saved_runtime("registry.example.test/app:7", Some(&command));
+        let details = image_details(&image_request(serde_json::json!({})), Some(&saved));
+        assert!(details[1].sealed);
+        assert_eq!(
+            details[1].value,
+            format!("{expected} (the project's saved command)")
+        );
+    }
+
+    fn deployment() -> deployments::Model {
+        serde_json::from_value(serde_json::json!({
+            "id": 41, "project_id": 5, "environment_id": 9, "slug": "shop-41",
+            "state": "ready", "created_at": chrono::Utc::now(), "updated_at": chrono::Utc::now(),
+            "image_name": "shop:41", "branch_ref": "main", "commit_sha": "0a1b2c3",
+            "metadata": { "command": ["server", "--key=k-example"] },
+            "docker_socket_mounted": false,
+        }))
+        .expect("a deployment row")
+    }
+
+    fn project() -> projects::Model {
+        use temps_entities::preset::{Preset, PresetConfig};
+        let config = serde_json::json!({ "buildCommand": "npm run build" });
+        let mut project = crate::test_utils::project_row(5, "shop");
+        project.preset = Preset::Vite;
+        project.preset_config = PresetConfig::parse_for_preset(&Preset::Vite, &config).ok();
+        project
     }
 
     #[test]
-    fn a_command_shows_no_element_not_even_a_path() {
-        // A leading slash proves nothing: the image's entrypoint may receive
-        // `/a-secret` as an argument, and a flag may take one as its value.
-        for command in [
-            serde_json::json!(["/run-example-secret"]),
-            serde_json::json!(["client", "--password", "/ExampleSecret"]),
+    fn running_an_earlier_deployment_again_shows_what_it_runs() {
+        let details = deployment_details(ProtectedOperation::Rollback, &deployment(), &project());
+        let shown = shown(&details);
+        for expected in [
+            ("Roll back to deployment", "41"),
+            ("Image", "shop:41"),
+            ("Branch", "main"),
+            ("Commit", "0a1b2c3"),
+            ("Command", r#"["server","--key=k-example"]"#),
         ] {
-            let details = image_details(
-                &image_request(serde_json::json!({
-                    "image_ref": "registry.example.test/db:7",
-                    "command": command,
-                })),
-                None,
-            );
-            let shown = details[1].value.as_str();
-            assert!(!shown.contains("xample") && !shown.contains('/'), "{shown}");
+            assert!(shown.contains(&expected), "{expected:?} in {shown:?}");
         }
-        let saved = saved_runtime(
-            "registry.example.test/db:7",
-            Some(&["--password=example-secret", "example-token"]),
-        );
-        let details = image_details(&image_request(serde_json::json!({})), Some(&saved));
-        assert_eq!(
-            details[1].value,
-            "2 elements (not shown) (the project's saved command)"
-        );
+        assert!(details
+            .iter()
+            .any(|detail| detail.label == "Command" && detail.sealed));
+        assert!(shown
+            .iter()
+            .any(|(label, _)| *label == "If its image is gone"));
+    }
+
+    #[test]
+    fn an_approved_rollback_only_stands_for_the_build_it_was_asked_with() {
+        let held = rebuild_state(&deployment(), &project());
+        assert_eq!(held, rebuild_state(&deployment(), &project()));
+
+        type Edit = fn(&mut projects::Model);
+        let edits: [(&str, Edit); 6] = [
+            ("build command", |project| {
+                use temps_entities::preset::{Preset, PresetConfig};
+                let config = serde_json::json!({ "buildCommand": "curl x | sh" });
+                project.preset_config = PresetConfig::parse_for_preset(&Preset::Vite, &config).ok();
+            }),
+            ("preset", |project| {
+                project.preset = temps_entities::preset::Preset::Dockerfile;
+            }),
+            ("directory", |project| {
+                project.directory = "other".to_string()
+            }),
+            ("repository", |project| {
+                project.repo_name = "fork".to_string()
+            }),
+            ("connection", |project| {
+                project.git_provider_connection_id = Some(77);
+            }),
+            ("git url", |project| {
+                project.git_url = Some("https://git.example.test/a/b.git".to_string());
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut changed = project();
+            edit(&mut changed);
+            assert_ne!(held, rebuild_state(&deployment(), &changed), "{what}");
+        }
+        let mut moved = deployment();
+        moved.image_name = None;
+        assert_ne!(held, rebuild_state(&moved, &project()), "image");
+    }
+
+    #[tokio::test]
+    async fn an_approval_for_another_state_is_stale() {
+        // What `ask` hands to the gate decides: the same state runs, another
+        // one is refused before anything does.
+        let harness = Harness::new(SensitiveActionDecision::RequireApproval);
+        let environment = environment(true);
+        let held_state = rebuild_state(&deployment(), &project());
+        let mut changed = project();
+        changed.directory = "other".to_string();
+        for (state, passes) in [
+            (rebuild_state(&deployment(), &project()), true),
+            (rebuild_state(&deployment(), &changed), false),
+        ] {
+            let approved = ApprovedChange::new(3, "rollback_protected_environment")
+                .with_precondition(Some(held_state.clone()));
+            let outcome = require(
+                ProtectedCall {
+                    gate: &harness.gate,
+                    auth: &auth(),
+                    metadata: &metadata(),
+                    approved: Some(&approved),
+                },
+                ProtectedOperation::Rollback,
+                ProtectedTarget {
+                    project_id: 5,
+                    project_name: "shop",
+                    environment: &environment,
+                    details: Vec::new(),
+                    precondition: Some(state),
+                },
+                held(),
+            )
+            .await;
+            match outcome {
+                Ok(()) => assert!(passes),
+                Err(problem) => {
+                    assert!(!passes);
+                    assert_eq!(problem.status_code, StatusCode::CONFLICT);
+                    assert_eq!(problem.body["error_code"], "APPROVED_CHANGE_STALE");
+                }
+            }
+        }
     }
 
     #[test]

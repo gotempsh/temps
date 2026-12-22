@@ -367,15 +367,14 @@ impl DeploymentService {
         ))
     }
 
-    /// The environment deployment `deployment_id` of project `project_id`
-    /// ran in: the one a rollback to it changes. Both reads are scoped by the
-    /// project, so a deployment of another project is not found.
-    pub async fn environment_of_deployment(
+    /// Deployment `deployment_id` of project `project_id`; one of another
+    /// project is not found.
+    pub async fn deployment_of_project(
         &self,
         project_id: i32,
         deployment_id: i32,
-    ) -> Result<environments::Model, DeploymentError> {
-        let deployment = deployments::Entity::find()
+    ) -> Result<deployments::Model, DeploymentError> {
+        deployments::Entity::find()
             .filter(deployments::Column::ProjectId.eq(project_id))
             .filter(deployments::Column::Id.eq(deployment_id))
             .one(self.db.as_ref())
@@ -384,7 +383,15 @@ impl DeploymentService {
                 DeploymentError::NotFound(format!(
                     "deployment {deployment_id} for project {project_id} not found"
                 ))
-            })?;
+            })
+    }
+
+    /// The environment `deployment` ran in: the one a rollback to it changes.
+    pub async fn environment_of_deployment(
+        &self,
+        deployment: &deployments::Model,
+    ) -> Result<environments::Model, DeploymentError> {
+        let (deployment_id, project_id) = (deployment.id, deployment.project_id);
         environments::Entity::find_by_id(deployment.environment_id)
             .filter(environments::Column::ProjectId.eq(project_id))
             .filter(environments::Column::DeletedAt.is_null())
@@ -1017,7 +1024,7 @@ mod source_upload_request_tests {
     /// back to. The lookup is scoped by the project: the same deployment id
     /// asked for under another project is not found.
     #[tokio::test]
-    async fn environment_of_deployment_is_scoped_by_the_project() {
+    async fn a_deployment_and_its_environment_are_scoped_by_the_project() {
         let Some(test_db) = test_database().await else {
             return;
         };
@@ -1025,15 +1032,19 @@ mod source_upload_request_tests {
         let (project, environment, deployment) = setup_test_data(&db).await.expect("fixtures");
         let service = create_deployment_service_for_test(db.clone());
 
+        let row = service
+            .deployment_of_project(project.id, deployment.id)
+            .await
+            .expect("the project's deployment");
         let found = service
-            .environment_of_deployment(project.id, deployment.id)
+            .environment_of_deployment(&row)
             .await
             .expect("the deployment's environment");
         assert_eq!(found.id, environment.id);
         assert_eq!(found.protected, environment.protected);
 
         let error = service
-            .environment_of_deployment(project.id + 1000, deployment.id)
+            .deployment_of_project(project.id + 1000, deployment.id)
             .await
             .expect_err("another project's deployment is not found");
         assert!(

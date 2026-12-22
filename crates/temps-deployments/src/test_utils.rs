@@ -48,3 +48,16 @@ pub fn create_test_context(
         log_writer,
     )
 }
+
+/// A stored project with nothing but its id and slug set.
+#[cfg(test)]
+pub(crate) fn project_row(id: i32, slug: &str) -> temps_entities::projects::Model {
+    temps_entities::projects::Model {
+        name: slug.to_string(),
+        slug: slug.to_string(),
+        repo_owner: "example-owner".to_string(),
+        repo_name: "example-repository".to_string(),
+        source_type: temps_entities::source_type::SourceType::Git,
+        ..crate::jobs::temps_yaml::test_support::uploaded_source_project(id)
+    }
+}
