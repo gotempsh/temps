@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use temps_database::DbConnection;
+use temps_deployer::image_admission::ImageAdmission;
 use temps_deployer::{
     ContainerDeployer, ContainerLogConfig, ContainerStatus as DeployerContainerStatus,
     DeployRequest, ImageBuilder, PortMapping, Protocol, ResourceLimits, RestartPolicy,
@@ -734,6 +735,8 @@ pub struct DeployImageJob {
     /// This host's egress recorder, told about a steered replica as soon as
     /// it is created so its first connection already finds it.
     egress_recorder: Option<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
+    /// The optional last check on the image, asked before every create.
+    image_admission: Option<Arc<dyn ImageAdmission>>,
     /// ADR-055: set for `shadow`/`enforce` environments only.
     workload_plane: Option<WorkloadPlaneDeploy>,
     log_id: Option<String>,
@@ -1605,6 +1608,7 @@ impl DeployImageJob {
             container_deployer,
             node_scheduler: None,
             egress_recorder: None,
+            image_admission: None,
             workload_plane: None,
             log_id: None,
             log_service: None,
@@ -1690,6 +1694,11 @@ impl DeployImageJob {
         recorder: Option<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
     ) -> Self {
         self.egress_recorder = recorder;
+        self
+    }
+
+    pub fn with_image_admission(mut self, admission: Option<Arc<dyn ImageAdmission>>) -> Self {
+        self.image_admission = admission;
         self
     }
 
@@ -4877,6 +4886,8 @@ pub struct DeployImageJobBuilder {
     config: DeploymentJobConfig,
     node_scheduler: Option<Arc<crate::services::NodeScheduler>>,
     egress_recorder: Option<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
+    /// The optional last check on the image, asked before every create.
+    image_admission: Option<Arc<dyn ImageAdmission>>,
     workload_plane: Option<WorkloadPlaneDeploy>,
     log_id: Option<String>,
     log_service: Option<Arc<LogService>>,
@@ -4973,6 +4984,7 @@ impl DeployImageJobBuilder {
             },
             node_scheduler: None,
             egress_recorder: None,
+            image_admission: None,
             workload_plane: None,
             log_id: None,
             log_service: None,
@@ -5273,6 +5285,13 @@ impl DeployImageJobBuilder {
         self
     }
 
+    /// Set the plugin asked before a container is created, when one is
+    /// registered. See [`ImageAdmission`].
+    pub fn image_admission(mut self, admission: Option<Arc<dyn ImageAdmission>>) -> Self {
+        self.image_admission = admission;
+        self
+    }
+
     /// Set the encryption service for decrypting node tokens during remote deployments
     pub fn encryption_service(mut self, service: Arc<temps_core::EncryptionService>) -> Self {
         self.encryption_service = Some(service);
@@ -5338,7 +5357,9 @@ impl DeployImageJobBuilder {
         if let Some(scheduler) = self.node_scheduler {
             job = job.with_node_scheduler(scheduler);
         }
-        job = job.with_egress_recorder(self.egress_recorder);
+        job = job
+            .with_egress_recorder(self.egress_recorder)
+            .with_image_admission(self.image_admission);
         if let Some(workload_plane) = self.workload_plane {
             job = job.with_workload_plane(workload_plane);
         }

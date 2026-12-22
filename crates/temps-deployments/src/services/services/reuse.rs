@@ -406,7 +406,8 @@ impl DeploymentService {
                 environment,
                 self.egress_recorder.get().map(Arc::as_ref),
             ))
-            .egress_recorder(self.egress_recorder.get().cloned());
+            .egress_recorder(self.egress_recorder.get().cloned())
+            .image_admission(self.image_admission.get().cloned());
         builder = builder
             .encryption_service(self.encryption_service.clone())
             .config_service(self.config_service.clone())

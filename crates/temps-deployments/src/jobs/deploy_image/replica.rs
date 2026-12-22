@@ -15,7 +15,12 @@ use temps_core::repo_config::HealthCheckConfig;
 use temps_deployer::DeployResult;
 use temps_providers::externalsvc::port_util::is_port_conflict_error;
 
+use crate::services::image_check::{check_image, ImageUse};
 use crate::services::NodeAssignment;
+
+/// How long a check on the image may take before the deployment's log says what
+/// it is waiting for.
+const QUIET_IMAGE_CHECK: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What the create call needs, decided before anything exists on a host.
 struct PreparedReplica {
@@ -246,6 +251,9 @@ impl DeployImageJob {
             node_name,
         } = self
             .prepare_replica(image_tag, context, replica_index, assignment)
+            .await?;
+        let request = self
+            .admit_replica_image(request, context, assignment)
             .await?;
 
         let replica = CreatedReplica {
@@ -775,6 +783,78 @@ impl DeployImageJob {
             format!("{}-{}", self.config.service_name, replica_index + 1)
         } else {
             self.config.service_name.clone()
+        }
+    }
+
+    /// Ask the registered [`ImageAdmission`], if any, whether this replica may
+    /// run the image its host holds. An admitted replica is created from the
+    /// image ID that was checked. Nothing has been created yet.
+    async fn admit_replica_image(
+        &self,
+        mut request: DeployRequest,
+        context: &WorkflowContext,
+        assignment: &NodeAssignment,
+    ) -> Result<DeployRequest, WorkflowError> {
+        let Some(admission) = &self.image_admission else {
+            return Ok(request);
+        };
+        let host: Result<Arc<dyn temps_deployer::ImageBuilder>, String> = match assignment {
+            NodeAssignment::Local => self
+                .image_builder
+                .clone()
+                .ok_or_else(|| "this process has no image store".to_string()),
+            NodeAssignment::Remote { node_id, .. } => {
+                match self.remote_deployer_for_node_id(*node_id).await {
+                    Ok(remote) => Ok(remote),
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+        };
+        let image = request.image_name.clone();
+        let check = check_image(
+            admission.as_ref(),
+            host,
+            self.image_builder.as_deref(),
+            &image,
+            ImageUse {
+                project_id: context.project_id,
+                environment_id: context.environment_id,
+                deployment_id: context.deployment_id,
+                node_id: assignment.node_id(),
+            },
+        );
+        tokio::pin!(check);
+        // Some checks look inside the image, which takes minutes.
+        let checked = match tokio::time::timeout(QUIET_IMAGE_CHECK, &mut check).await {
+            Ok(checked) => checked,
+            Err(_) => {
+                self.log(
+                    context,
+                    format!(
+                        "Image '{image}' is being checked before it starts. This can take \
+                         several minutes."
+                    ),
+                )
+                .await?;
+                check.await
+            }
+        };
+        match checked {
+            Ok(None) => Ok(request),
+            Ok(Some(image_id)) => {
+                self.log(context, format!("Image '{image}' was checked: {image_id}"))
+                    .await?;
+                request.image_name = image_id;
+                Ok(request)
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    deployment_id = context.deployment_id,
+                    %reason,
+                    "Refused to create a container from an image"
+                );
+                Err(WorkflowError::JobExecutionFailed(reason))
+            }
         }
     }
 
@@ -1500,6 +1580,9 @@ mod tests {
     use async_trait::async_trait;
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicBool;
+    use temps_deployer::image_admission::{
+        AdmissionSubject, ImageAdmissionDecision, ImageAdmissionRequest,
+    };
     use temps_deployer::{ContainerInfo, ContainerStats, DeployerError, ExecResult};
 
     const CONTAINER_ID: &str = "replica-container";
@@ -1580,6 +1663,17 @@ mod tests {
                     env,
                     entrypoint: Vec::new(),
                 }),
+                repo_digests: Vec::new(),
+            })
+        }
+
+        async fn image_identity(
+            &self,
+            image_name: &str,
+        ) -> Result<temps_deployer::LocalImageIdentity, temps_deployer::BuilderError> {
+            Ok(temps_deployer::LocalImageIdentity {
+                id: format!("sha256:{image_name}"),
+                repo_digests: vec!["registry.example.test/app@sha256:abc".to_string()],
             })
         }
 
@@ -1838,6 +1932,181 @@ mod tests {
             },
         )
         .await
+    }
+
+    /// Answers every question the same way and keeps what it was asked.
+    struct ScriptedAdmission {
+        answer: Result<ImageAdmissionDecision, &'static str>,
+        takes: std::time::Duration,
+        asked: Mutex<Vec<ImageAdmissionRequest>>,
+    }
+
+    impl ScriptedAdmission {
+        fn answering(answer: Result<ImageAdmissionDecision, &'static str>) -> Arc<Self> {
+            Self::answering_after(std::time::Duration::ZERO, answer)
+        }
+
+        fn answering_after(
+            takes: std::time::Duration,
+            answer: Result<ImageAdmissionDecision, &'static str>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                answer,
+                takes,
+                asked: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ImageAdmission for ScriptedAdmission {
+        async fn admit(
+            &self,
+            request: &ImageAdmissionRequest,
+        ) -> Result<ImageAdmissionDecision, Box<dyn std::error::Error + Send + Sync>> {
+            self.asked.lock().unwrap().push(request.clone());
+            tokio::time::sleep(self.takes).await;
+            self.answer.clone().map_err(Into::into)
+        }
+    }
+
+    fn checked_job(
+        admission: &Arc<ScriptedAdmission>,
+        deployer: &Arc<ScriptedDeployer>,
+    ) -> DeployImageJob {
+        builder()
+            .image_builder(Arc::new(ImageWithEnv(Some(Vec::new()))))
+            .image_admission(Some(admission.clone()))
+            .build(deployer.clone())
+            .expect("deploy job builds")
+    }
+
+    #[tokio::test]
+    async fn an_admitted_replica_runs_the_image_that_was_checked_not_its_tag() {
+        let admission = ScriptedAdmission::answering(Ok(ImageAdmissionDecision::Admit));
+        let deployer = Arc::new(ScriptedDeployer::default());
+        let job = checked_job(&admission, &deployer);
+        let context = context_writing_to(&Arc::default());
+
+        let _ = deploy(&job, &context, &deployer, &NodeAssignment::Local, false).await;
+
+        let created = deployer.requests.lock().unwrap();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].image_name, "sha256:app:1");
+        let asked = admission.asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(
+            (
+                asked[0].deployment_id,
+                asked[0].project_id,
+                asked[0].environment_id,
+                asked[0].node_id
+            ),
+            (
+                context.deployment_id,
+                context.project_id,
+                context.environment_id,
+                None
+            )
+        );
+        match &asked[0].subject {
+            AdmissionSubject::Image {
+                reference,
+                identity,
+                ..
+            } => {
+                assert_eq!(reference, "app:1");
+                assert_eq!(identity.id, "sha256:app:1");
+                assert_eq!(
+                    identity.repo_digests,
+                    ["registry.example.test/app@sha256:abc"]
+                );
+            }
+            _ => panic!("asked about something other than the image"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_or_failed_check_creates_nothing() {
+        for (answer, reason) in [
+            (
+                Ok(ImageAdmissionDecision::Refuse {
+                    reason: "not signed".to_string(),
+                }),
+                "not signed",
+            ),
+            (Err("the check broke"), "the check broke"),
+        ] {
+            let admission = ScriptedAdmission::answering(answer);
+            let deployer = Arc::new(ScriptedDeployer::default());
+            let job = checked_job(&admission, &deployer);
+            let context = context_writing_to(&Arc::default());
+
+            let error = deploy(&job, &context, &deployer, &NodeAssignment::Local, false)
+                .await
+                .expect_err("the replica must be refused");
+
+            assert!(execution_message(error).contains(reason));
+            assert_nothing_created(&job, &deployer);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_check_says_what_the_deployment_is_waiting_for() {
+        for (seconds, said) in [(1, false), (60, true)] {
+            let admission = ScriptedAdmission::answering_after(
+                std::time::Duration::from_secs(seconds),
+                Err("refused in the end"),
+            );
+            let deployer = Arc::new(ScriptedDeployer::default());
+            let job = checked_job(&admission, &deployer);
+            let writer: Arc<RecordingLogWriter> = Arc::default();
+            let context = context_writing_to(&writer);
+
+            let error = deploy(&job, &context, &deployer, &NodeAssignment::Local, false)
+                .await
+                .expect_err("the replica must be refused");
+
+            assert!(execution_message(error).contains("refused in the end"));
+            let lines = writer.lines.lock().unwrap();
+            assert_eq!(
+                lines.iter().any(|l| l.contains("is being checked before")),
+                said
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_image_that_cannot_be_read_is_refused() {
+        let admission = ScriptedAdmission::answering(Ok(ImageAdmissionDecision::Admit));
+        let deployer = Arc::new(ScriptedDeployer::default());
+        let job = builder()
+            .image_admission(Some(admission.clone()))
+            .build(deployer.clone())
+            .expect("deploy job builds");
+        let context = context_writing_to(&Arc::default());
+
+        // This process has no image store, and the worker cannot be reached.
+        for assignment in [NodeAssignment::Local, remote_on("10.0.0.9")] {
+            let error = deploy(&job, &context, &deployer, &assignment, false)
+                .await
+                .expect_err("the replica must be refused");
+            assert!(execution_message(error).contains("could not be read"));
+        }
+
+        assert_nothing_created(&job, &deployer);
+    }
+
+    #[tokio::test]
+    async fn without_a_rule_the_replica_is_created_from_its_tag() {
+        let admission = ScriptedAdmission::answering(Ok(ImageAdmissionDecision::NotApplicable));
+        let deployer = Arc::new(ScriptedDeployer::default());
+        let job = checked_job(&admission, &deployer);
+        let context = context_writing_to(&Arc::default());
+
+        let _ = deploy(&job, &context, &deployer, &NodeAssignment::Local, false).await;
+
+        assert_eq!(deployer.requests.lock().unwrap()[0].image_name, "app:1");
     }
 
     /// Nothing was created, so nothing may be tracked or retained.

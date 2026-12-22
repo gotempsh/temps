@@ -212,6 +212,7 @@ impl FromJobRecord for DeployImageJob {
             service.egress_recorder.get().map(std::sync::Arc::as_ref),
         ))
         .egress_recorder(service.egress_recorder.get().cloned())
+        .image_admission(service.image_admission.get().cloned())
         .secrets(secrets)
         .resources(resources)
         .log_id(db_job.log_id.clone())

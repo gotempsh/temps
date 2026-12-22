@@ -221,6 +221,9 @@ pub struct DeploymentService {
     /// replacement replicas would start unrecorded in an environment that
     /// records its outbound connections.
     egress_recorder: std::sync::OnceLock<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
+    /// The optional last check on images, shared with the workflow path: a
+    /// promotion or rollback starts containers without a workflow.
+    image_admission: std::sync::OnceLock<Arc<dyn temps_deployer::image_admission::ImageAdmission>>,
 }
 
 impl DeploymentService {
@@ -255,6 +258,7 @@ impl DeploymentService {
             workflow_planner: std::sync::OnceLock::new(),
             workload_plane: std::sync::OnceLock::new(),
             egress_recorder: std::sync::OnceLock::new(),
+            image_admission: std::sync::OnceLock::new(),
         }
     }
 
@@ -264,6 +268,44 @@ impl DeploymentService {
         recorder: Arc<temps_workload_egress::local::LocalEgressRecorder>,
     ) {
         let _ = self.egress_recorder.set(recorder);
+    }
+
+    /// Set the plugin asked before a container is created from an image.
+    pub fn set_image_admission(
+        &self,
+        admission: Arc<dyn temps_deployer::image_admission::ImageAdmission>,
+    ) {
+        let _ = self.image_admission.set(admission);
+    }
+
+    /// [`crate::services::image_check::check_image`] on the host a container
+    /// is about to run on.
+    pub async fn check_image_on_node(
+        &self,
+        image: &str,
+        image_use: crate::services::image_check::ImageUse,
+    ) -> Result<Option<String>, String> {
+        let Some(admission) = self.image_admission.get() else {
+            return Ok(None);
+        };
+        let host: Result<Arc<dyn temps_deployer::ImageBuilder>, String> = match image_use.node_id {
+            None => Ok(self.image_builder.clone()),
+            Some(node_id) => match self.container_operations_for_node(Some(node_id)).await {
+                Ok(operations) => match operations.runtime_health_remote() {
+                    Some(remote) => Ok(remote),
+                    None => Err(format!("node {node_id} has no agent")),
+                },
+                Err(error) => Err(error.to_string()),
+            },
+        };
+        crate::services::image_check::check_image(
+            admission.as_ref(),
+            host,
+            Some(self.image_builder.as_ref()),
+            image,
+            image_use,
+        )
+        .await
     }
 
     /// Late-bind the environment-variable resolver (see the field docs). Called

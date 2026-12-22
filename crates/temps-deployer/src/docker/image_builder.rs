@@ -1421,6 +1421,7 @@ impl ImageBuilder for DockerRuntime {
             created,
             working_dir,
             config,
+            repo_digests: inspect.repo_digests.unwrap_or_default(),
         })
     }
 

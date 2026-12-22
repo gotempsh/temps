@@ -847,6 +847,7 @@ impl temps_deployer::ImageBuilder for PlatformOnlyImageBuilder {
             created: None,
             working_dir: None,
             config: None,
+            repo_digests: Vec::new(),
         })
     }
 
@@ -3186,6 +3187,7 @@ impl temps_deployer::ImageBuilder for RecordingImageBuilder {
                 created: None,
                 working_dir: None,
                 config: None,
+                repo_digests: Vec::new(),
             });
         }
         // Reported as not found so `verify_image_platform_for_node` takes
@@ -4095,6 +4097,7 @@ impl temps_deployer::ImageBuilder for RepullImageBuilder {
             created: None,
             working_dir: None,
             config: None,
+            repo_digests: Vec::new(),
         })
     }
 

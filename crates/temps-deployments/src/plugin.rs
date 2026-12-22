@@ -1068,6 +1068,24 @@ impl TempsPlugin for DeploymentsPlugin {
                 }
             }
 
+            // An optional last check on images (e.g. from a plugin verifying
+            // signatures). These start containers from a project's image: the
+            // workflow for ordinary deploys, DeploymentService for rollback
+            // and promotion, the cron scheduler for `job` runs.
+            if let Some(admission) =
+                context.get_service::<dyn temps_deployer::image_admission::ImageAdmission>()
+            {
+                context
+                    .require_service::<WorkflowExecutionService>()
+                    .set_image_admission(admission.clone());
+                let deployments = context.require_service::<DeploymentService>();
+                deployments.set_image_admission(admission);
+                context
+                    .require_service::<crate::services::DatabaseCronConfigService>()
+                    .set_image_check(deployments);
+                tracing::debug!("Image admission wired into deployments");
+            }
+
             // Wire the optional EE-provided SecretsManagerResolver into the
             // WorkflowPlanner.  Uses get_service (not require_service) so that
             // OSS-only builds — where no EE plugin registers the resolver —

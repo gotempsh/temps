@@ -1165,6 +1165,7 @@ mod tests {
                 created: None,
                 working_dir: Some("/app".to_string()),
                 config: None,
+                repo_digests: Vec::new(),
             })
         }
         async fn save_image(

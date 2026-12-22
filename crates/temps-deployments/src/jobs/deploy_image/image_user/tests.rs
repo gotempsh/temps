@@ -141,6 +141,7 @@ impl ImageBuilder for FakeImageStore {
                 .get(image_name)
                 .cloned()
                 .or_else(|| self.config.clone()),
+            repo_digests: Vec::new(),
         })
     }
 
