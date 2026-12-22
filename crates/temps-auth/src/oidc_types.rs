@@ -168,6 +168,11 @@ pub struct UpdateOidcProviderRequest {
     pub trust_idp_email: Option<bool>,
     /// See `CreateOidcProviderRequest::confirm_privileged_roles`.
     pub confirm_privileged_roles: Option<bool>,
+    /// Accept that this change unlinks every user of the provider: they are
+    /// signed out and link again at their next sign-in. Without it, a change
+    /// that would do that while users are linked is refused (409) with their
+    /// number in `linked_users`, and nothing is saved.
+    pub unlink_users: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -176,7 +181,7 @@ pub struct OidcTestConnectionResponse {
     pub message: String,
 }
 
-/// A user that has logged in via a given OIDC provider. Used by the
+/// A user linked to an identity at a given OIDC provider. Used by the
 /// admin "Users for provider" panel — the `oidc_subject` is the
 /// IdP-side identifier we matched on, useful when diagnosing why a
 /// user can or can't log in.
@@ -194,14 +199,19 @@ pub struct OidcProviderUserResponse {
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
-pub fn provider_user_to_response(user: &temps_entities::users::Model) -> OidcProviderUserResponse {
+/// `subject` is the user's identity at the provider being listed, which is
+/// not always the one they signed in with last (`users.oidc_subject`).
+pub fn provider_user_to_response(
+    user: temps_entities::users::Model,
+    subject: String,
+) -> OidcProviderUserResponse {
     OidcProviderUserResponse {
         id: user.id,
-        name: user.name.clone(),
-        email: user.email.clone(),
+        name: user.name,
+        email: user.email,
         email_verified: user.email_verified,
         mfa_enabled: user.mfa_enabled,
-        oidc_subject: user.oidc_subject.clone(),
+        oidc_subject: Some(subject),
         created_at: user.created_at,
         updated_at: user.updated_at,
     }

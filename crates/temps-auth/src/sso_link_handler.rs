@@ -17,7 +17,7 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use temps_core::problemdetails::{new as problem_new, Problem};
 use temps_core::{AuditContext, RequestMetadata, SensitiveAction, UtcDateTime};
 use tracing::{error, info};
@@ -45,36 +45,62 @@ pub struct SsoLinkedIdentity {
 pub struct SsoLinkStatusResponse {
     /// The identities linked to the account, one per provider at most.
     pub identities: Vec<SsoLinkedIdentity>,
-    /// Set while the next sign-in may link an identity to the account.
-    #[schema(value_type = Option<String>, format = DateTime, example = "2026-01-15T11:30:00Z")]
-    pub link_allowed_until: Option<UtcDateTime>,
-    /// True when the account holds a privileged role and an enabled provider
-    /// that confirms admin access (`confirm_privileged_roles`) has no
-    /// identity linked to it: signing in through that provider links an
-    /// identity only after `POST /users/me/sso-link/allow`, or an
-    /// administrator's reset.
-    pub link_requires_permission: bool,
+    /// When the account holds a privileged role: the enabled providers that
+    /// confirm admin access (`confirm_privileged_roles`) and have no identity
+    /// linked to it. Signing in through one links an identity only after
+    /// `POST /users/me/sso-link/allow` for that provider, or an
+    /// administrator's reset of the link there.
+    pub withheld: Vec<SsoWithheldLink>,
 }
 
-/// Returned when the caller allows their next sign-in to link an identity.
+/// A provider whose sign-in does not link to the caller's account by itself.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SsoWithheldLink {
+    pub provider_id: i32,
+    #[schema(example = "Contractor directory")]
+    pub provider_name: String,
+    /// Set while the next sign-in through this provider may link an identity.
+    #[schema(value_type = Option<String>, format = DateTime, example = "2026-01-15T11:30:00Z")]
+    pub link_allowed_until: Option<UtcDateTime>,
+}
+
+/// Which provider may link an identity to the caller's account.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AllowSsoLinkRequest {
+    #[schema(example = 3)]
+    pub provider_id: i32,
+}
+
+/// Returned when the caller allows their next sign-in through a provider to
+/// link an identity.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AllowSsoLinkResponse {
+    pub provider_id: i32,
+    #[schema(example = "Contractor directory")]
+    pub provider_name: String,
     /// The sign-in must complete before this instant.
     #[schema(value_type = String, format = DateTime, example = "2026-01-15T11:30:00Z")]
     pub link_allowed_until: UtcDateTime,
 }
 
-/// Returned when an administrator resets another user's single sign-on link.
+/// Returned when an administrator resets another user's single sign-on link
+/// at one provider.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ResetUserSsoLinkResponse {
-    /// How many identities were unlinked from the user.
+    /// How many identities were unlinked from the user: one, or none when
+    /// they had no link at that provider.
     #[schema(example = 1)]
     pub identities_removed: u64,
     /// How many of the user's sessions were signed out by the reset.
     #[schema(example = 2)]
     pub sessions_revoked: u64,
-    /// The user's next sign-in links an identity again if it completes
-    /// before this instant (an hour after the reset). After it, a sign-in
+    /// Whether a role the user was waiting to have confirmed was withdrawn.
+    /// Their next sign-in asks for it again if the claims still name it.
+    #[schema(example = false)]
+    pub role_request_withdrawn: bool,
+    /// The user's next sign-in through the provider links an identity again
+    /// if it completes before this instant (an hour after the reset). After it, a sign-in
     /// still links by email, except into an account with a privileged role
     /// through a provider that confirms admin access
     /// (`confirm_privileged_roles`, other than the Temps Cloud one): that one
@@ -133,30 +159,40 @@ pub(crate) async fn get_own_sso_link(
                 linked_at: identity.linked_at,
             })
             .collect(),
-        link_allowed_until: status.link_allowed_until,
-        link_requires_permission: status.link_requires_permission,
+        withheld: status
+            .withheld
+            .into_iter()
+            .map(|link| SsoWithheldLink {
+                provider_id: link.provider_id,
+                provider_name: link.provider_name,
+                link_allowed_until: link.link_allowed_until,
+            })
+            .collect(),
     }))
 }
 
-/// Allow the caller's next single sign-on to link an identity to their
-/// account.
+/// Allow the caller's next single sign-on through one provider to link an
+/// identity to their account.
 ///
 /// Signing in through a provider links an identity to an account that has the
 /// same email. The exception is an account that holds a privileged role,
 /// signing in through a provider that confirms admin access
 /// (`confirm_privileged_roles`; the Temps Cloud provider is exempt): then the
 /// account holder decides first, here, from a session they are already signed
-/// in to. The decision stays open for an hour and is spent by the first link,
-/// through any provider. It removes nothing and ends no session.
+/// in to. The decision is for the provider it names and no other, stays open for an
+/// hour and is spent by the first link there. It removes nothing and ends no session.
 #[utoipa::path(
     tag = "Users",
     post,
     path = "/users/me/sso-link/allow",
     operation_id = "allow_own_sso_link",
+    request_body = AllowSsoLinkRequest,
     responses(
-        (status = 200, description = "The next sign-in may link an identity", body = AllowSsoLinkResponse),
+        (status = 200, description = "The next sign-in through the provider may link an identity", body = AllowSsoLinkResponse),
+        (status = 422, description = "The body does not name a provider"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Caller is not a signed-in user session"),
+        (status = 404, description = "Provider not found"),
         (status = 428, description = "Recent identity verification (step-up) required"),
         (status = 500, description = "Internal server error")
     ),
@@ -166,6 +202,7 @@ pub(crate) async fn allow_own_sso_link(
     State(app_state): State<Arc<AuthState>>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
+    Json(request): Json<AllowSsoLinkRequest>,
 ) -> Result<Json<AllowSsoLinkResponse>, Problem> {
     let user = require_session_user(&auth)?;
     crate::require_sensitive_action(
@@ -182,31 +219,42 @@ pub(crate) async fn allow_own_sso_link(
     };
     let username = user.name.clone();
     let user_id = user.id;
+    let provider_id = request.provider_id;
     // The permit and its audit entry run to the end even if the client leaves.
-    let link_allowed_until =
+    let (provider_name, link_allowed_until) =
         crate::handler_task::run_to_completion("allow a single sign-on link", async move {
-            let link_allowed_until = app_state.oidc_service.allow_sso_link(user_id).await?;
+            let (provider_name, link_allowed_until) = app_state
+                .oidc_service
+                .allow_sso_link(user_id, provider_id)
+                .await?;
             let audit = SsoLinkAllowedAudit {
                 context,
                 username,
+                provider_id,
+                provider_name: provider_name.clone(),
                 link_allowed_until,
             };
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!(user_id, "Failed to create audit log: {e}");
             }
-            Ok(link_allowed_until)
+            Ok((provider_name, link_allowed_until))
         })
         .await?;
 
-    Ok(Json(AllowSsoLinkResponse { link_allowed_until }))
+    Ok(Json(AllowSsoLinkResponse {
+        provider_id,
+        provider_name,
+        link_allowed_until,
+    }))
 }
 
-/// Reset another user's single sign-on link (admin only).
+/// Reset another user's single sign-on link at one provider (admin only).
 ///
-/// For a user whose identity at the provider was replaced: the identities
-/// linked to their account are removed, every session they have is revoked,
-/// a pending first-login password change is cancelled, and their next
-/// sign-in links an identity again if it completes within the hour. Their
+/// For a user whose identity at the provider was replaced: the identity
+/// linked to their account there is removed, every session they have is
+/// revoked, a pending first-login password change and a role request are
+/// cancelled, and their next sign-in through that provider links an identity
+/// again if it completes within the hour. Their links at other providers,
 /// password, second factor, roles and API keys are left alone.
 ///
 /// Gated exactly like `DELETE /users/{user_id}/mfa`: `users:manage`, not on
@@ -214,25 +262,28 @@ pub(crate) async fn allow_own_sso_link(
 #[utoipa::path(
     tag = "Users",
     delete,
-    path = "/users/{user_id}/sso-link",
+    path = "/users/{user_id}/sso-link/{provider_id}",
     operation_id = "reset_user_sso_link",
     responses(
-        (status = 200, description = "Identities unlinked and the user's sessions revoked", body = ResetUserSsoLinkResponse),
+        (status = 200, description = "Identity unlinked and the user's sessions revoked", body = ResetUserSsoLinkResponse),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "users:manage required, or attempted to reset your own link"),
-        (status = 404, description = "User not found"),
+        (status = 404, description = "User or provider not found"),
         (status = 409, description = "User is deleted"),
         (status = 428, description = "Recent identity verification (step-up) required"),
         (status = 500, description = "Internal server error")
     ),
-    params(("user_id" = i32, Path, description = "User ID")),
+    params(
+        ("user_id" = i32, Path, description = "User ID"),
+        ("provider_id" = i32, Path, description = "The provider whose link is reset")
+    ),
     security(("bearer_auth" = []))
 )]
 pub(crate) async fn reset_user_sso_link(
     State(app_state): State<Arc<AuthState>>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
-    Path(user_id): Path<i32>,
+    Path((user_id, provider_id)): Path<(i32, i32)>,
 ) -> Result<Json<ResetUserSsoLinkResponse>, Problem> {
     // `users:manage` gate (+ no self-target) lives in authorize_admin_target.
     if let Err(denied) = authorize_admin_target(&auth, user_id) {
@@ -262,9 +313,12 @@ pub(crate) async fn reset_user_sso_link(
     let reset = crate::handler_task::run_to_completion(
         "reset a single sign-on link",
         async move {
-            let reset = app_state.oidc_service.reset_user_sso_link(user_id).await?;
+            let reset = app_state
+                .oidc_service
+                .reset_user_sso_link(user_id, provider_id)
+                .await?;
             info!(
-                "Admin {admin_id} reset the single sign-on link of user {user_id} ({} identity(ies) removed, {} session(s) revoked)",
+                "Admin {admin_id} reset the single sign-on link of user {user_id} at provider {provider_id} ({} identity(ies) removed, {} session(s) revoked)",
                 reset.identities_removed,
                 reset.sessions_revoked
             );
@@ -272,7 +326,10 @@ pub(crate) async fn reset_user_sso_link(
                 context,
                 target_user_id: user_id,
                 username: reset.user.name.clone(),
+                provider_id,
+                provider_name: reset.provider_name.clone(),
                 identities_removed: reset.identities_removed,
+                role_request_withdrawn: reset.role_request_withdrawn,
                 sessions_revoked: reset.sessions_revoked,
                 link_allowed_until: reset.link_allowed_until,
             };
@@ -286,6 +343,7 @@ pub(crate) async fn reset_user_sso_link(
 
     Ok(Json(ResetUserSsoLinkResponse {
         identities_removed: reset.identities_removed,
+        role_request_withdrawn: reset.role_request_withdrawn,
         sessions_revoked: reset.sessions_revoked,
         link_allowed_until: reset.link_allowed_until,
     }))
@@ -358,8 +416,8 @@ mod tests {
     }
 
     impl Fixture {
-        /// `link_requires_permission` as the signed-in user reads it.
-        async fn link_requires_permission(&self, cookie: &str) -> serde_json::Value {
+        /// The providers the signed-in user has to allow a link for.
+        async fn withheld(&self, cookie: &str) -> Vec<String> {
             let (status, body) = send(
                 &self.app,
                 "GET",
@@ -369,7 +427,17 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::OK, "{body}");
-            body["link_requires_permission"].clone()
+            body["withheld"]
+                .as_array()
+                .expect("a list")
+                .iter()
+                .map(|link| {
+                    link["provider_name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .collect()
         }
 
         /// Another provider, one that confirms admin access.
@@ -447,7 +515,8 @@ mod tests {
         }
 
         async fn permit(&self, user_id: i32) -> Option<user_sso_link_permits::Model> {
-            user_sso_link_permits::Entity::find_by_id(user_id)
+            user_sso_link_permits::Entity::find()
+                .filter(user_sso_link_permits::Column::UserId.eq(user_id))
                 .one(self.db.as_ref())
                 .await
                 .unwrap()
@@ -470,7 +539,10 @@ mod tests {
         for (method, uri) in [
             ("GET", "/users/me/sso-link".to_string()),
             ("POST", "/users/me/sso-link/allow".to_string()),
-            ("DELETE", format!("/users/{}/sso-link", target.id)),
+            (
+                "DELETE",
+                format!("/users/{}/sso-link/{}", target.id, fx.provider.id),
+            ),
         ] {
             let (status, body) = send(&fx.app, method, &uri, None, None).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}: {body}");
@@ -495,7 +567,7 @@ mod tests {
         let (status, body) = send(
             &fx.app,
             "DELETE",
-            &format!("/users/{}/sso-link", target.id),
+            &format!("/users/{}/sso-link/{}", target.id, fx.provider.id),
             Some(("cookie", &admin_cookie)),
             None,
         )
@@ -550,6 +622,8 @@ mod tests {
         assert_eq!(events[0].operation_type, "SSO_LINK_RESET");
         assert_eq!(events[0].user_id, Some(admin.id));
         assert_eq!(events[0].data["target_user_id"], target.id);
+        assert_eq!(events[0].data["provider_id"], fx.provider.id);
+        assert_eq!(events[0].data["provider_name"], "Company directory");
         assert_eq!(events[0].data["identities_removed"], 1);
         assert_eq!(events[0].data["sessions_revoked"], 1);
     }
@@ -566,13 +640,14 @@ mod tests {
         let target = fx.user("target", false).await;
         fx.link(&target, "subject-target").await;
 
+        let provider_id = fx.provider.id;
         let reset = |cookie: String, id: i32| {
             let app = fx.app.clone();
             async move {
                 send(
                     &app,
                     "DELETE",
-                    &format!("/users/{id}/sso-link"),
+                    &format!("/users/{id}/sso-link/{provider_id}"),
                     Some(("cookie", &cookie)),
                     None,
                 )
@@ -635,7 +710,7 @@ mod tests {
         let (status, body) = send(
             &fx.app,
             "DELETE",
-            &format!("/users/{}/sso-link", target.id),
+            &format!("/users/{}/sso-link/{}", target.id, fx.provider.id),
             Some(("cookie", &admin_cookie)),
             None,
         )
@@ -659,7 +734,7 @@ mod tests {
         fx.link(&admin, "subject-admin").await;
         // Linked where it is, the account still needs permission for a
         // provider that confirms admin access and has no identity of its.
-        fx.confirming_provider("Contractor directory").await;
+        let contractors = fx.confirming_provider("Contractor directory").await;
         let cookie = session_cookie(&fx.state, admin.id).await;
         let neighbour = fx.user("neighbour", true).await;
 
@@ -672,8 +747,12 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["link_requires_permission"], true, "{body}");
-        assert!(body["link_allowed_until"].is_null(), "{body}");
+        assert_eq!(body["withheld"].as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(body["withheld"][0]["provider_id"], contractors.id);
+        assert!(
+            body["withheld"][0]["link_allowed_until"].is_null(),
+            "{body}"
+        );
         assert_eq!(body["identities"].as_array().unwrap().len(), 1, "{body}");
         assert_eq!(body["identities"][0]["provider_id"], fx.provider.id);
         assert_eq!(body["identities"][0]["provider_name"], "Company directory");
@@ -687,17 +766,19 @@ mod tests {
             "POST",
             "/users/me/sso-link/allow",
             Some(("cookie", &cookie)),
-            None,
+            Some(serde_json::json!({ "provider_id": contractors.id })),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["provider_name"], "Contractor directory", "{body}");
         let allowed_until = body["link_allowed_until"].as_str().expect("a timestamp");
         assert!(
             allowed_until.ends_with('Z'),
             "ISO 8601 with Z: {allowed_until}"
         );
 
-        assert!(fx.permit(admin.id).await.is_some());
+        let permit = fx.permit(admin.id).await.expect("the decision is open");
+        assert_eq!(permit.provider_id, contractors.id);
         assert!(
             fx.permit(neighbour.id).await.is_none(),
             "only the caller's own account is opened"
@@ -716,11 +797,15 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "the session is kept: {body}");
-        assert_eq!(body["link_allowed_until"], allowed_until, "{body}");
+        assert_eq!(
+            body["withheld"][0]["link_allowed_until"], allowed_until,
+            "{body}"
+        );
 
         let events = fx.audit.events();
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].operation_type, "SSO_LINK_ALLOWED");
+        assert_eq!(events[0].data["provider_id"], contractors.id);
         assert_eq!(events[0].user_id, Some(admin.id));
     }
 
@@ -742,7 +827,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["link_requires_permission"], false, "{body}");
+        assert_eq!(body["withheld"].as_array().unwrap().len(), 0, "{body}");
         assert_eq!(body["identities"].as_array().unwrap().len(), 0, "{body}");
     }
 
@@ -756,16 +841,15 @@ mod tests {
         };
         let admin = fx.user("admin", true).await;
         let cookie = session_cookie(&fx.state, admin.id).await;
-        assert_eq!(
-            fx.link_requires_permission(&cookie).await,
-            false,
+        assert!(
+            fx.withheld(&cookie).await.is_empty(),
             "the only provider does not confirm"
         );
 
         let confirming = fx.confirming_provider("Contractor directory").await;
         assert_eq!(
-            fx.link_requires_permission(&cookie).await,
-            true,
+            fx.withheld(&cookie).await,
+            vec!["Contractor directory".to_string()],
             "an unlinked confirming provider asks"
         );
 
@@ -778,9 +862,8 @@ mod tests {
         .insert(fx.db.as_ref())
         .await
         .unwrap();
-        assert_eq!(
-            fx.link_requires_permission(&cookie).await,
-            false,
+        assert!(
+            fx.withheld(&cookie).await.is_empty(),
             "already linked there"
         );
 
@@ -788,9 +871,8 @@ mod tests {
         let mut active: oidc_providers::ActiveModel = disabled.into();
         active.enabled = Set(false);
         active.update(fx.db.as_ref()).await.unwrap();
-        assert_eq!(
-            fx.link_requires_permission(&cookie).await,
-            false,
+        assert!(
+            fx.withheld(&cookie).await.is_empty(),
             "a disabled provider signs nobody in"
         );
     }
@@ -825,8 +907,10 @@ mod tests {
             ("GET", "/users/me/sso-link"),
             ("POST", "/users/me/sso-link/allow"),
         ] {
+            let body =
+                (method == "POST").then(|| serde_json::json!({ "provider_id": fx.provider.id }));
             let (status, body) =
-                send(&fx.app, method, uri, Some(("authorization", &bearer)), None).await;
+                send(&fx.app, method, uri, Some(("authorization", &bearer)), body).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
             assert_problem(&body);
             assert_eq!(body["title"], "Interactive Session Required", "{body}");

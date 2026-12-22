@@ -89,8 +89,9 @@ impl AuditOperation for SsoLinkRefusedAudit {
 }
 
 /// A sign-in linked an identity to an existing account matched by email.
-/// `permit_used` is true when the account holds a privileged role and the
-/// link spent a decision that allowed it.
+/// `permit_used` is true when the link spent an open decision to allow one,
+/// and `permit_required` when it would have been refused without it (the
+/// account holds a privileged role and the provider confirms such access).
 #[derive(Debug, Clone, Serialize)]
 pub struct SsoIdentityLinkedAudit {
     pub context: AuditContext,
@@ -98,6 +99,7 @@ pub struct SsoIdentityLinkedAudit {
     pub provider_name: String,
     pub subject: String,
     pub permit_used: bool,
+    pub permit_required: bool,
 }
 
 impl AuditOperation for SsoIdentityLinkedAudit {
@@ -122,13 +124,17 @@ impl AuditOperation for SsoIdentityLinkedAudit {
     }
 }
 
-/// An administrator removed the identities another user signs in with.
+/// An administrator removed the identity another user signs in with at a
+/// provider.
 #[derive(Debug, Clone, Serialize)]
 pub struct SsoLinkResetAudit {
     pub context: AuditContext,
     pub target_user_id: i32,
     pub username: String,
+    pub provider_id: i32,
+    pub provider_name: String,
     pub identities_removed: u64,
+    pub role_request_withdrawn: bool,
     pub sessions_revoked: u64,
     pub link_allowed_until: chrono::DateTime<chrono::Utc>,
 }
@@ -155,11 +161,14 @@ impl AuditOperation for SsoLinkResetAudit {
     }
 }
 
-/// The account holder allowed their own next sign-in to link an identity.
+/// The account holder allowed their own next sign-in through a provider to
+/// link an identity.
 #[derive(Debug, Clone, Serialize)]
 pub struct SsoLinkAllowedAudit {
     pub context: AuditContext,
     pub username: String,
+    pub provider_id: i32,
+    pub provider_name: String,
     pub link_allowed_until: chrono::DateTime<chrono::Utc>,
 }
 
@@ -276,7 +285,11 @@ pub(crate) async fn record_linked_sign_in(
     provider: &temps_entities::oidc_providers::Model,
     resolved: &OidcResolvedUser,
 ) {
-    let OidcResolution::Linked { permit_used } = resolved.resolution else {
+    let OidcResolution::Linked {
+        permit_used,
+        permit_required,
+    } = resolved.resolution
+    else {
         return;
     };
     let audit = SsoIdentityLinkedAudit {
@@ -289,6 +302,7 @@ pub(crate) async fn record_linked_sign_in(
         provider_name: provider.name.clone(),
         subject: resolved.user.oidc_subject.clone().unwrap_or_default(),
         permit_used,
+        permit_required,
     };
     if let Err(audit_error) = state.audit_service.create_audit_log(&audit).await {
         error!(
@@ -348,6 +362,8 @@ pub struct SsoRoleElevationConfirmedAudit {
     pub context: AuditContext,
     pub target_user_id: i32,
     pub username: String,
+    /// The request that was decided, as the administrator was shown it.
+    pub request_id: uuid::Uuid,
     pub provider_id: i32,
     pub role: String,
     /// The user's sessions the newly granted role ended.
@@ -364,6 +380,8 @@ pub struct SsoRoleElevationDismissedAudit {
     pub context: AuditContext,
     pub target_user_id: i32,
     pub username: String,
+    /// The request that was decided, as the administrator was shown it.
+    pub request_id: uuid::Uuid,
     pub provider_id: i32,
     pub role: String,
 }
@@ -371,6 +389,49 @@ actor_audit_operation!(
     SsoRoleElevationDismissedAudit,
     "SSO_ROLE_ELEVATION_DISMISSED"
 );
+
+/// A sign-in's claims no longer resolved to `admin`, but the user is the last
+/// active administrator, so the role sync left their roles alone. The actor
+/// is the signed-in user.
+#[derive(Debug, Clone, Serialize)]
+pub struct SsoLastAdminKeptAudit {
+    pub context: AuditContext,
+    pub provider_id: i32,
+    pub provider_name: String,
+    /// The role the claims resolved to, which was not applied.
+    pub claimed_role: String,
+}
+actor_audit_operation!(SsoLastAdminKeptAudit, "SSO_LAST_ADMIN_ROLE_KEPT");
+
+/// Record that a sign-in did not take the last administrator's role away.
+pub(crate) async fn record_last_admin_kept(
+    state: &AuthState,
+    metadata: &RequestMetadata,
+    provider: &temps_entities::oidc_providers::Model,
+    resolved: &OidcResolvedUser,
+) {
+    let Some(claimed) = &resolved.last_admin_kept else {
+        return;
+    };
+    let audit = SsoLastAdminKeptAudit {
+        context: AuditContext {
+            user_id: resolved.user.id,
+            ip_address: Some(metadata.ip_address.to_string()),
+            user_agent: metadata.user_agent.as_str().to_string(),
+        },
+        provider_id: provider.id,
+        provider_name: provider.name.clone(),
+        claimed_role: claimed.as_str().to_string(),
+    };
+    if let Err(audit_error) = state.audit_service.create_audit_log(&audit).await {
+        error!(
+            user_id = resolved.user.id,
+            provider_id = provider.id,
+            %audit_error,
+            "Failed to create the audit log of a kept administrator role"
+        );
+    }
+}
 
 /// Record that a sign-in left a privileged role for an administrator.
 pub(crate) async fn record_pending_elevation(

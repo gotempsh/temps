@@ -24,6 +24,17 @@ use crate::user_service::UserService;
 
 const ISSUER: &str = "https://idp.example.test";
 
+/// A first link that needed no decision and found none open.
+const LINKED: OidcResolution = OidcResolution::Linked {
+    permit_used: false,
+    permit_required: false,
+};
+
+mod last_admin;
+mod link_permits;
+mod provider_edits;
+mod role_requests;
+
 struct Fixture {
     db: temps_test_utils::TestDatabase,
     service: OidcService,
@@ -213,10 +224,7 @@ async fn the_first_sign_in_links_an_account_matched_by_email() {
         .unwrap();
 
     assert_eq!(resolved.user.id, account.id);
-    assert_eq!(
-        resolved.resolution,
-        OidcResolution::Linked { permit_used: false }
-    );
+    assert_eq!(resolved.resolution, LINKED);
     assert_eq!(
         fx.identities(account.id).await,
         vec![(provider.id, "subject-1".to_string())]
@@ -354,10 +362,7 @@ async fn an_account_holds_one_identity_per_provider() {
             .await
             .unwrap();
         assert_eq!(resolved.user.id, account.id);
-        assert_eq!(
-            resolved.resolution,
-            OidcResolution::Linked { permit_used: false }
-        );
+        assert_eq!(resolved.resolution, LINKED);
     }
     let mut expected = vec![
         (first.id, "subject-first".to_string()),
@@ -521,7 +526,11 @@ async fn a_privileged_account_links_once_its_holder_allows_it() {
     let provider = fx.confirming_provider("directory").await;
     let admin = fx.user("admin@example.test", RoleType::Admin).await;
 
-    let allowed_until = fx.service.allow_sso_link(admin.id).await.unwrap();
+    let (_, allowed_until) = fx
+        .service
+        .allow_sso_link(admin.id, provider.id)
+        .await
+        .unwrap();
     assert!(allowed_until > Utc::now());
     assert!(allowed_until <= Utc::now() + ChronoDuration::minutes(SSO_LINK_PERMIT_MINUTES));
 
@@ -537,14 +546,17 @@ async fn a_privileged_account_links_once_its_holder_allows_it() {
     assert_eq!(linked.user.id, admin.id);
     assert_eq!(
         linked.resolution,
-        OidcResolution::Linked { permit_used: true }
+        OidcResolution::Linked {
+            permit_used: true,
+            permit_required: true
+        }
     );
     assert_eq!(
         fx.identities(admin.id).await,
         vec![(provider.id, "subject-admin".to_string())]
     );
     assert!(
-        user_sso_link_permits::Entity::find_by_id(admin.id)
+        user_sso_link_permits::Entity::find_by_id((admin.id, provider.id))
             .one(fx.db.db.as_ref())
             .await
             .unwrap()
@@ -585,6 +597,7 @@ async fn an_expired_decision_does_not_allow_the_link() {
     let admin = fx.user("admin@example.test", RoleType::Admin).await;
     user_sso_link_permits::ActiveModel {
         user_id: Set(admin.id),
+        provider_id: Set(provider.id),
         allowed_until: Set(Utc::now() - ChronoDuration::seconds(1)),
         ..Default::default()
     }
@@ -639,10 +652,7 @@ async fn a_provider_without_the_switch_links_a_privileged_account_as_before() {
         .unwrap();
 
     assert_eq!(linked.user.id, admin.id);
-    assert_eq!(
-        linked.resolution,
-        OidcResolution::Linked { permit_used: false }
-    );
+    assert_eq!(linked.resolution, LINKED);
     let mut expected = vec![
         (first.id, "subject-first".to_string()),
         (second.id, "subject-second".to_string()),
@@ -680,10 +690,7 @@ async fn the_cloud_managed_provider_still_links_a_privileged_account() {
         .unwrap();
 
     assert_eq!(linked.user.id, admin.id);
-    assert_eq!(
-        linked.resolution,
-        OidcResolution::Linked { permit_used: false }
-    );
+    assert_eq!(linked.resolution, LINKED);
 }
 
 /// The reset is selected by the user's primary key: it removes that user's
@@ -696,7 +703,10 @@ async fn resetting_the_link_unbinds_the_user_ends_their_sessions_and_lets_them_l
     let provider = fx.confirming_provider("directory").await;
     let account = fx.user("admin@example.test", RoleType::Admin).await;
     let neighbour = fx.user("neighbour@example.test", RoleType::User).await;
-    fx.service.allow_sso_link(account.id).await.unwrap();
+    fx.service
+        .allow_sso_link(account.id, provider.id)
+        .await
+        .unwrap();
     for (subject, email) in [
         ("subject-old", "admin@example.test"),
         ("subject-neighbour", "neighbour@example.test"),
@@ -710,15 +720,15 @@ async fn resetting_the_link_unbinds_the_user_ends_their_sessions_and_lets_them_l
     fx.session(account.id, Some(&origin)).await;
     fx.session(account.id, None).await;
     let neighbour_session = fx.session(neighbour.id, Some(&origin)).await;
-    // The role sync of the sign-in above followed the claims; put the
-    // privileged role back so the relink below needs the reset's decision.
-    fx.service
-        .user_service
-        .assign_role_by_type(account.id, RoleType::Admin)
+    // The sign-in above claimed no role, and the only administrator keeps
+    // theirs, so the relink below needs the reset's decision.
+    assert_eq!(fx.role_names(account.id).await, vec!["admin".to_string()]);
+
+    let reset = fx
+        .service
+        .reset_user_sso_link(account.id, provider.id)
         .await
         .unwrap();
-
-    let reset = fx.service.reset_user_sso_link(account.id).await.unwrap();
 
     assert_eq!(reset.identities_removed, 1);
     assert_eq!(reset.sessions_revoked, 2);
@@ -760,7 +770,10 @@ async fn resetting_the_link_unbinds_the_user_ends_their_sessions_and_lets_them_l
     assert_eq!(relinked.user.id, account.id);
     assert_eq!(
         relinked.resolution,
-        OidcResolution::Linked { permit_used: true }
+        OidcResolution::Linked {
+            permit_used: true,
+            permit_required: true
+        }
     );
     // The identity that was removed no longer signs the account in.
     assert!(matches!(
@@ -776,10 +789,12 @@ async fn resetting_the_link_unbinds_the_user_ends_their_sessions_and_lets_them_l
 }
 
 #[tokio::test]
-async fn link_decisions_refuse_a_missing_or_deleted_user() {
+async fn link_decisions_refuse_a_missing_or_deleted_user_or_provider() {
     let Some(fx) = fixture().await else {
         return;
     };
+    let provider = fx.confirming_provider("directory").await;
+    let active = fx.user("active@example.test", RoleType::User).await;
     let account = fx.user("person@example.test", RoleType::User).await;
     fx.service
         .user_service
@@ -788,20 +803,28 @@ async fn link_decisions_refuse_a_missing_or_deleted_user() {
         .unwrap();
 
     assert!(matches!(
-        fx.service.reset_user_sso_link(i32::MAX).await,
+        fx.service.reset_user_sso_link(i32::MAX, provider.id).await,
         Err(OidcError::UserNotFound { user_id }) if user_id == i32::MAX
     ));
     assert!(matches!(
-        fx.service.allow_sso_link(i32::MAX).await,
+        fx.service.allow_sso_link(i32::MAX, provider.id).await,
         Err(OidcError::UserNotFound { user_id }) if user_id == i32::MAX
     ));
     assert!(matches!(
-        fx.service.reset_user_sso_link(account.id).await,
+        fx.service.reset_user_sso_link(account.id, provider.id).await,
         Err(OidcError::UserDeleted { user_id }) if user_id == account.id
     ));
     assert!(matches!(
-        fx.service.allow_sso_link(account.id).await,
+        fx.service.allow_sso_link(account.id, provider.id).await,
         Err(OidcError::UserDeleted { user_id }) if user_id == account.id
+    ));
+    assert!(matches!(
+        fx.service.reset_user_sso_link(active.id, i32::MAX).await,
+        Err(OidcError::ProviderNotFound { provider_id }) if provider_id == i32::MAX
+    ));
+    assert!(matches!(
+        fx.service.allow_sso_link(active.id, i32::MAX).await,
+        Err(OidcError::ProviderNotFound { provider_id }) if provider_id == i32::MAX
     ));
     assert_eq!(
         user_sso_link_permits::Entity::find()
@@ -817,6 +840,14 @@ async fn open_elevation(fx: &Fixture, user_id: i32) -> Option<sso_role_elevation
         .one(fx.db.db.as_ref())
         .await
         .unwrap()
+}
+
+/// The id of the request `user_id` has open.
+async fn first_request_id(fx: &Fixture, user_id: i32) -> uuid::Uuid {
+    open_elevation(fx, user_id)
+        .await
+        .expect("a request is open")
+        .request_id
 }
 
 /// A provider that confirms privileged roles provisions an account whose
@@ -914,7 +945,12 @@ async fn role_sync_does_not_raise_an_existing_user_until_an_admin_confirms() {
     // granted: confirming ends it, and the neighbour's session stays.
     fx.session(account.id, None).await;
     fx.session(neighbour.id, None).await;
-    let confirmed = fx.service.confirm_role_elevation(account.id).await.unwrap();
+    let request_id = first_request_id(&fx, account.id).await;
+    let confirmed = fx
+        .service
+        .confirm_role_elevation(account.id, request_id)
+        .await
+        .unwrap();
     assert_eq!(confirmed.sessions_revoked, 1);
     assert_eq!(fx.session_count(account.id).await, 0);
     assert_eq!(fx.session_count(neighbour.id).await, 1);
@@ -939,7 +975,9 @@ async fn role_sync_does_not_raise_an_existing_user_until_an_admin_confirms() {
     assert!(again.pending_elevation.is_none());
     assert_eq!(fx.role_names(account.id).await, vec!["admin".to_string()]);
 
-    // Claims that drop the role still demote, as they always have.
+    // Claims that drop the role still demote, as they always have, while
+    // someone else administers the instance.
+    fx.user("another-admin@example.test", RoleType::Admin).await;
     fx.service
         .resolve_user(
             provider.id,
@@ -1046,8 +1084,8 @@ impl Fixture {
 }
 
 /// A sign-in that resolved its account before an administrator reset the
-/// link must not keep the session it creates after the reset, even once a
-/// replacement identity is bound; a sign-in whose identity is still bound
+/// link must not keep the session it creates after the reset, even once the
+/// same identity is bound again; a sign-in whose identity is still bound
 /// keeps its session.
 #[tokio::test]
 async fn a_sign_in_racing_a_link_reset_keeps_no_session() {
@@ -1056,33 +1094,39 @@ async fn a_sign_in_racing_a_link_reset_keeps_no_session() {
     };
     let provider = fx.provider("directory").await;
     let account = fx.user("person@example.test", RoleType::User).await;
-    fx.service
+    let old = fx
+        .service
         .resolve_user(
             provider.id,
             &claims("subject-old", "person@example.test"),
             &no_groups(),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .identity_id;
 
     fx.session_for_token(account.id, "bound-token").await;
     fx.service
         .assert_identity_bound_for_credential(
             account.id,
             provider.id,
-            "subject-old",
+            old,
             SignInCredential::Session("bound-token"),
         )
         .await
         .expect("a sign-in whose identity is still bound keeps its session");
     assert!(fx.token_exists("bound-token").await);
 
-    fx.service.reset_user_sso_link(account.id).await.unwrap();
-    // A replacement identity links under the decision the reset opened.
+    fx.service
+        .reset_user_sso_link(account.id, provider.id)
+        .await
+        .unwrap();
+    // The very same identity links again under the decision the reset
+    // opened: a new link, which did not earn the old sign-in's session.
     fx.service
         .resolve_user(
             provider.id,
-            &claims("subject-new", "person@example.test"),
+            &claims("subject-old", "person@example.test"),
             &no_groups(),
         )
         .await
@@ -1096,7 +1140,7 @@ async fn a_sign_in_racing_a_link_reset_keeps_no_session() {
         .assert_identity_bound_for_credential(
             account.id,
             provider.id,
-            "subject-old",
+            old,
             SignInCredential::Session("raced-token"),
         )
         .await
@@ -1123,6 +1167,7 @@ async fn a_sign_in_racing_a_confirmation_syncs_from_the_confirmed_roles() {
         return;
     };
     let provider = fx.provider_with("directory", true, "user").await;
+    fx.user("another-admin@example.test", RoleType::Admin).await;
     let account = fx.user("person@example.test", RoleType::User).await;
     fx.service
         .resolve_user(
@@ -1227,14 +1272,16 @@ async fn a_password_change_racing_a_link_reset_does_not_survive_it() {
     };
     let provider = fx.provider("directory").await;
     let account = fx.user("temporary@example.test", RoleType::User).await;
-    fx.service
+    let old = fx
+        .service
         .resolve_user(
             provider.id,
             &claims("subject-old", "temporary@example.test"),
             &no_groups(),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .identity_id;
 
     // Still bound: the credential is kept.
     fx.set_password_token(account.id, FirstLogin, "checked-first")
@@ -1243,7 +1290,7 @@ async fn a_password_change_racing_a_link_reset_does_not_survive_it() {
         .assert_identity_bound_for_credential(
             account.id,
             provider.id,
-            "subject-old",
+            old,
             SignInCredential::RequiredPasswordChange("checked-first"),
         )
         .await
@@ -1254,7 +1301,10 @@ async fn a_password_change_racing_a_link_reset_does_not_survive_it() {
     );
 
     // The check committed first: the reset clears what it let through.
-    fx.service.reset_user_sso_link(account.id).await.unwrap();
+    fx.service
+        .reset_user_sso_link(account.id, provider.id)
+        .await
+        .unwrap();
     let after_reset = fx.reload(account.id).await;
     assert_eq!(after_reset.password_reset_token, None);
     assert_eq!(after_reset.password_reset_expires, None);
@@ -1277,7 +1327,7 @@ async fn a_password_change_racing_a_link_reset_does_not_survive_it() {
         .assert_identity_bound_for_credential(
             account.id,
             provider.id,
-            "subject-old",
+            old,
             SignInCredential::RequiredPasswordChange("issued-after"),
         )
         .await
@@ -1316,7 +1366,10 @@ async fn a_link_reset_leaves_other_password_tokens_alone() {
     fx.set_password_token(neighbour.id, FirstLogin, "neighbour")
         .await;
 
-    fx.service.reset_user_sso_link(account.id).await.unwrap();
+    fx.service
+        .reset_user_sso_link(account.id, provider.id)
+        .await
+        .unwrap();
 
     assert_eq!(
         fx.password_token(account.id).await,
@@ -1339,7 +1392,7 @@ async fn a_concurrent_first_sign_in_that_finds_the_binding_is_returning() {
     let provider = fx.provider("directory").await;
     let account = fx.user("person@example.test", RoleType::User).await;
 
-    let (_, first, _) = fx
+    let first = fx
         .service
         .link_identity(
             &provider,
@@ -1351,11 +1404,11 @@ async fn a_concurrent_first_sign_in_that_finds_the_binding_is_returning() {
         )
         .await
         .unwrap();
-    assert_eq!(first, OidcResolution::Linked { permit_used: false });
+    assert_eq!(first.resolution, LINKED);
 
     // The second request matched the account by email before the first one
     // committed, so it reaches the link step with the binding already there.
-    let (_, second, _) = fx
+    let second = fx
         .service
         .link_identity(
             &provider,
@@ -1367,7 +1420,8 @@ async fn a_concurrent_first_sign_in_that_finds_the_binding_is_returning() {
         )
         .await
         .unwrap();
-    assert_eq!(second, OidcResolution::Returning);
+    assert_eq!(second.resolution, OidcResolution::Returning);
+    assert_eq!(second.identity_id, first.identity_id);
     assert_eq!(
         fx.identities(account.id).await,
         vec![(provider.id, "subject-1".to_string())]

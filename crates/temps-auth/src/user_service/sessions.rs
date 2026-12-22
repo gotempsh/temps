@@ -139,7 +139,8 @@ impl UserService {
 
     /// Sign out every session of `user_id` except `keep` (the caller's own,
     /// for "sign out everywhere else"), or all of them when `keep` is `None`
-    /// (an administrator ending another user's access).
+    /// (an administrator ending another user's access, which also withdraws
+    /// a role request waiting for that user).
     pub async fn revoke_user_sessions(
         &self,
         user_id: i32,
@@ -162,9 +163,17 @@ impl UserService {
             )));
         }
         let revoked = revoke_sessions_except(&txn, user_id, keep).await?;
+        // An administrator who signs a user out does not leave the role
+        // that user's sign-in asked for one click away; signing in again
+        // asks again. The user's own "sign out elsewhere" changes nothing.
+        let role_request_withdrawn = match keep {
+            None => crate::oidc_service::withdraw_role_request(&txn, user_id).await?,
+            Some(_) => false,
+        };
         txn.commit().await?;
         tracing::info!(
             user_id,
+            role_request_withdrawn,
             kept_session = ?keep,
             sessions = revoked.sessions,
             ingress_grants = revoked.ingress_grants,

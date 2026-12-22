@@ -19,16 +19,23 @@
 //!
 //! `users.oidc_provider_id` / `users.oidc_subject` keep the identity the user
 //! signed in with last. Provider teardown and the Cloud session re-check read
-//! that pair; no decision here does.
+//! that pair. One decision here does too: a pair with no binding was written
+//! by a release that had no bindings (it can still run against the migrated
+//! database until it is restarted, or after a rollback), and the migration
+//! would have copied it, so the sign-in that presents it is bound then.
+//!
+//! Every transaction here locks the provider before the user
+//! ([`super::provider_change`]).
 
 use chrono::{Duration as ChronoDuration, Utc};
 use openidconnect::core::CoreIdTokenClaims;
 use sea_orm::{
     sea_query::Expr, ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use temps_entities::{oidc_providers, user_oidc_identities, user_sso_link_permits, users};
 
+use super::provider_change::lock_verified_provider;
 use super::{
     claim_name_or_default, enforce_admin_only_role, evaluate_role, strict_string_claim,
     string_slice_claim, OidcService,
@@ -106,16 +113,27 @@ pub enum OidcResolution {
     /// The subject was already bound to the account.
     Returning,
     /// The identity was linked to an existing account matched by email.
-    /// `permit_used` is true when the link needed, and spent, a deliberate
-    /// decision to allow it.
-    Linked { permit_used: bool },
+    Linked {
+        /// An open decision to allow a link was spent by this one.
+        permit_used: bool,
+        /// The link would have been refused without that decision: the
+        /// account is privileged and the provider confirms such access.
+        permit_required: bool,
+    },
     /// The account was created for this identity.
     Provisioned,
 }
 
 pub struct OidcResolvedUser {
     pub user: users::Model,
+    /// The `user_oidc_identities` row the sign-in resolved through. The
+    /// credential it earns is kept only while this very row exists: a link
+    /// removed and made again for the same subject is another row.
+    pub identity_id: i32,
     pub resolution: OidcResolution,
+    /// The role the claims resolved to, when applying it would have removed
+    /// the last active administrator; that role was kept.
+    pub last_admin_kept: Option<temps_entities::types::RoleType>,
     /// A privileged role the sign-in's claims asked for and did not grant,
     /// left for an administrator to confirm.
     pub pending_elevation: Option<super::role_elevation::PendingElevation>,
@@ -127,6 +145,11 @@ pub struct SsoLinkReset {
     pub user: users::Model,
     /// Identities that were bound to the user and no longer are.
     pub identities_removed: u64,
+    /// The provider whose link was reset.
+    pub provider_name: String,
+    /// True when a role the user's sign-in had asked for was still waiting
+    /// for an administrator, and was withdrawn.
+    pub role_request_withdrawn: bool,
     /// Console sessions (full or pending) that ended with them.
     pub sessions_revoked: u64,
     /// Until when the user's next sign-in may link an identity again.
@@ -146,15 +169,25 @@ pub struct LinkedIdentity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SsoLinkStatus {
     pub identities: Vec<LinkedIdentity>,
-    /// Set while a decision to let the next sign-in link an identity is open.
+    /// The enabled providers that confirm privileged access and have no
+    /// identity bound to this privileged account: a sign-in through one links
+    /// only while a decision for that provider is open. Empty for an
+    /// account without a privileged role.
+    pub withheld: Vec<WithheldLink>,
+}
+
+/// A provider whose sign-in does not link to the account by itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WithheldLink {
+    pub provider_id: i32,
+    pub provider_name: String,
+    /// Set while the next sign-in through it may link an identity.
     pub link_allowed_until: Option<chrono::DateTime<Utc>>,
-    /// True when the account holds a privileged role and an enabled provider
-    /// that confirms privileged access has no identity bound to it, so a
-    /// sign-in through that provider links only under such a decision.
-    pub link_requires_permission: bool,
 }
 
 impl OidcService {
+    /// [`Self::resolve_verified_user`] against the provider as it is now.
+    #[cfg(test)]
     pub async fn resolve_user(
         &self,
         provider_id: i32,
@@ -162,6 +195,23 @@ impl OidcService {
         raw_claims: &serde_json::Value,
     ) -> Result<OidcResolvedUser, OidcError> {
         let provider = self.get_provider(provider_id).await?;
+        self.resolve_verified_user(&provider, claims, raw_claims)
+            .await
+    }
+
+    /// The account a verified ID token signs in, linked or provisioned when
+    /// the module's rules allow it, with its roles synced to the claims.
+    ///
+    /// `provider` is the row the token was verified against. If the provider
+    /// was disabled, removed or pointed at another issuer since, nothing is
+    /// written and the sign-in is refused.
+    pub async fn resolve_verified_user(
+        &self,
+        provider: &oidc_providers::Model,
+        claims: &CoreIdTokenClaims,
+        raw_claims: &serde_json::Value,
+    ) -> Result<OidcResolvedUser, OidcError> {
+        let provider_id = provider.id;
         // A persisted older managed row may still carry the former trust
         // exception until reconnect. Enforce this at use, before the bound
         // subject path, role mutation, linking or JIT provisioning.
@@ -182,7 +232,7 @@ impl OidcService {
         } else {
             string_slice_claim(raw_claims, group_claim_name)
         };
-        let role = evaluate_role(&provider, &mappings, &groups, raw_claims);
+        let role = evaluate_role(provider, &mappings, &groups, raw_claims);
         enforce_admin_only_role(provider_id, provider.admin_only_role_required, &role)?;
 
         let sub = claims.subject().as_str();
@@ -196,13 +246,7 @@ impl OidcService {
         // The subject, not the email, is what identifies a returning user:
         // an email can be reassigned or edited at the provider, a subject
         // cannot.
-        if let Some((_, Some(user))) = user_oidc_identities::Entity::find()
-            .filter(user_oidc_identities::Column::ProviderId.eq(provider_id))
-            .filter(user_oidc_identities::Column::Subject.eq(sub))
-            .find_also_related(users::Entity)
-            .one(self.db.as_ref())
-            .await?
-        {
+        if let Some(user) = self.account_of_identity(provider_id, sub).await? {
             // Deleting an account does not free its identity: the same
             // person signing in again must not get a second account while
             // the first can still be restored.
@@ -218,44 +262,12 @@ impl OidcService {
                     provider_id,
                 });
             }
-            // The lookup above took no lock. Under the user's row lock (the
-            // one a link reset holds) the binding is checked again before
-            // the identity pair on `users` is written: a reset that landed
-            // since cleared that pair, and the same identity may already
-            // be bound to another account whose copy this must not clear.
-            let txn = self.db.begin().await?;
-            let user = users::Entity::find_by_id(user.id)
-                .lock_exclusive()
-                .one(&txn)
+            if let Some(resolved) = self
+                .sign_in_known_identity(provider, user.id, sub, role.clone())
                 .await?
-                .ok_or(OidcError::UserNotFound { user_id: user.id })?;
-            let still_bound = user_oidc_identities::Entity::find()
-                .filter(user_oidc_identities::Column::UserId.eq(user.id))
-                .filter(user_oidc_identities::Column::ProviderId.eq(provider_id))
-                .filter(user_oidc_identities::Column::Subject.eq(sub))
-                .one(&txn)
-                .await?
-                .is_some();
-            if !still_bound || user.deleted_at.is_some() {
-                return Err(OidcError::LinkResetDuringLogin {
-                    user_id: user.id,
-                    provider_id,
-                });
+            {
+                return Ok(resolved);
             }
-            let user = record_latest_identity(&txn, user, provider_id, sub).await?;
-            let pending_elevation =
-                super::role_elevation::apply_sso_role_on(&txn, &provider, user.id, role).await?;
-            txn.commit().await?;
-            super::role_elevation::log_pending_elevation(
-                provider_id,
-                user.id,
-                pending_elevation.as_ref(),
-            );
-            return Ok(OidcResolvedUser {
-                user,
-                resolution: OidcResolution::Returning,
-                pending_elevation,
-            });
         }
 
         if let Some(user) = users::Entity::find()
@@ -309,14 +321,9 @@ impl OidcService {
             // `email_verified` untouched so the DB still records the
             // truth as we observed it from the IdP.
             let idp_verified = claims.email_verified() == Some(true);
-            let (linked, resolution, pending_elevation) = self
-                .link_identity(&provider, user.id, &email, sub, idp_verified, role)
-                .await?;
-            return Ok(OidcResolvedUser {
-                user: linked,
-                resolution,
-                pending_elevation,
-            });
+            return self
+                .link_identity(provider, user.id, &email, sub, idp_verified, role)
+                .await;
         }
 
         if !provider.jit_provisioning {
@@ -361,8 +368,8 @@ impl OidcService {
         // A role that needs an administrator's confirmation is not granted
         // at creation either: the account starts with the unprivileged one
         // and `apply_sso_role` below records the request.
-        let initial_role = if super::role_elevation::needs_confirmation(&provider, &role) {
-            super::role_elevation::unprivileged_role(&provider)
+        let initial_role = if super::role_elevation::needs_confirmation(provider, &role) {
+            super::role_elevation::unprivileged_role(provider)
         } else {
             role.clone()
         };
@@ -381,6 +388,7 @@ impl OidcService {
         // local state should still reflect what the IdP said.
         let idp_verified = claims.email_verified() == Some(true);
         let txn = self.db.begin().await?;
+        let provider = lock_verified_provider(&txn, provider).await?;
         let user = users::Entity::find_by_id(created.user.id)
             .lock_exclusive()
             .one(&txn)
@@ -389,34 +397,118 @@ impl OidcService {
                 issuer: provider.issuer_url.clone(),
                 reason: format!("JIT user {} not found after creation", created.user.id),
             })?;
-        user_oidc_identities::ActiveModel {
-            user_id: Set(user.id),
-            provider_id: Set(provider_id),
-            subject: Set(sub.to_string()),
-            ..Default::default()
-        }
-        .insert(&txn)
-        .await?;
+        let identity_id = bind_identity(&txn, user.id, provider_id, sub).await?;
         let mut user = record_latest_identity(&txn, user, provider_id, sub).await?;
         if idp_verified && !user.email_verified {
             let mut active: users::ActiveModel = user.into();
             active.email_verified = Set(true);
             user = active.update(&txn).await?;
         }
-        let pending_elevation =
+        let applied =
             super::role_elevation::apply_sso_role_on(&txn, &provider, user.id, role).await?;
         txn.commit().await?;
-        super::role_elevation::log_pending_elevation(
-            provider_id,
-            user.id,
-            pending_elevation.as_ref(),
-        );
+        applied.log(provider_id, user.id);
 
         Ok(OidcResolvedUser {
             user,
+            identity_id,
             resolution: OidcResolution::Provisioned,
-            pending_elevation,
+            last_admin_kept: applied.last_admin_kept,
+            pending_elevation: applied.pending,
         })
+    }
+
+    /// The account `sub` at `provider_id` belongs to: the one it is bound to,
+    /// or else the one whose last sign-in it was. Read without a lock, so
+    /// [`Self::sign_in_known_identity`] decides again under one.
+    async fn account_of_identity(
+        &self,
+        provider_id: i32,
+        sub: &str,
+    ) -> Result<Option<users::Model>, OidcError> {
+        let bound = user_oidc_identities::Entity::find()
+            .filter(user_oidc_identities::Column::ProviderId.eq(provider_id))
+            .filter(user_oidc_identities::Column::Subject.eq(sub))
+            .find_also_related(users::Entity)
+            .one(self.db.as_ref())
+            .await?;
+        if let Some((_, Some(user))) = bound {
+            return Ok(Some(user));
+        }
+        Ok(users::Entity::find()
+            .filter(users::Column::OidcProviderId.eq(provider_id))
+            .filter(users::Column::OidcSubject.eq(sub))
+            .one(self.db.as_ref())
+            .await?)
+    }
+
+    /// Sign `user_id` in with `sub`, an identity already known to be theirs.
+    ///
+    /// Under the provider's and the user's row locks (a link reset holds the
+    /// user's, a provider edit the provider's) it is checked again before
+    /// anything is written:
+    /// - bound to this subject: signs in;
+    /// - bound to no subject here, with `sub` as the user's last sign-in: a
+    ///   release without bindings recorded it, so it is bound now, as the
+    ///   migration would have;
+    /// - bound to another subject here: `None`. The stale last sign-in says
+    ///   nothing, and the caller goes on as for an unknown identity;
+    /// - neither: the link was reset meanwhile, and the sign-in is refused.
+    async fn sign_in_known_identity(
+        &self,
+        provider: &oidc_providers::Model,
+        user_id: i32,
+        sub: &str,
+        role: temps_entities::types::RoleType,
+    ) -> Result<Option<OidcResolvedUser>, OidcError> {
+        let provider_id = provider.id;
+        let txn = self.db.begin().await?;
+        let provider = lock_verified_provider(&txn, provider).await?;
+        let user = users::Entity::find_by_id(user_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or(OidcError::UserNotFound { user_id })?;
+        let link_reset = OidcError::LinkResetDuringLogin {
+            user_id,
+            provider_id,
+        };
+        if user.deleted_at.is_some() {
+            return Err(link_reset);
+        }
+        let bound = user_oidc_identities::Entity::find()
+            .filter(user_oidc_identities::Column::UserId.eq(user_id))
+            .filter(user_oidc_identities::Column::ProviderId.eq(provider_id))
+            .one(&txn)
+            .await?;
+        let identity_id = match bound {
+            Some(identity) if identity.subject == sub => identity.id,
+            Some(_) => return Ok(None),
+            None if user.oidc_provider_id == Some(provider_id)
+                && user.oidc_subject.as_deref() == Some(sub) =>
+            {
+                tracing::info!(
+                    target: "temps_auth::oidc",
+                    provider_id,
+                    user_id,
+                    "Bound the identity an earlier release recorded as the user's last sign-in"
+                );
+                bind_identity(&txn, user_id, provider_id, sub).await?
+            }
+            None => return Err(link_reset),
+        };
+        let user = record_latest_identity(&txn, user, provider_id, sub).await?;
+        let applied =
+            super::role_elevation::apply_sso_role_on(&txn, &provider, user_id, role).await?;
+        txn.commit().await?;
+        applied.log(provider_id, user_id);
+        Ok(Some(OidcResolvedUser {
+            user,
+            identity_id,
+            resolution: OidcResolution::Returning,
+            last_admin_kept: applied.last_admin_kept,
+            pending_elevation: applied.pending,
+        }))
     }
 
     /// Bind `sub` at `provider` to the account `user_id`, which was matched
@@ -434,15 +526,9 @@ impl OidcService {
         sub: &str,
         idp_verified: bool,
         role: temps_entities::types::RoleType,
-    ) -> Result<
-        (
-            users::Model,
-            OidcResolution,
-            Option<super::role_elevation::PendingElevation>,
-        ),
-        OidcError,
-    > {
+    ) -> Result<OidcResolvedUser, OidcError> {
         let txn = self.db.begin().await?;
+        let provider = &lock_verified_provider(&txn, provider).await?;
         // Re-read under the lock: the account the caller matched may have
         // been deleted or given another address since.
         let user = users::Entity::find_by_id(user_id)
@@ -464,10 +550,9 @@ impl OidcService {
         // `Linked` only when this transaction binds the identity: a concurrent
         // first sign-in by the same identity that bound it first makes this
         // one a returning sign-in, so the link is recorded (and audited) once.
-        let mut resolution = OidcResolution::Returning;
-        match bound {
+        let (identity_id, resolution) = match bound {
             // A concurrent sign-in by the same identity linked it first.
-            Some(identity) if identity.subject == sub => {}
+            Some(identity) if identity.subject == sub => (identity.id, OidcResolution::Returning),
             Some(identity) => {
                 tracing::warn!(
                     target: "temps_auth::oidc::abuse",
@@ -486,9 +571,10 @@ impl OidcService {
             }
             None => {
                 // A decision to allow the link is spent by the link it
-                // allows, whoever needed it. Read under the user lock the
-                // writers of this row also take.
-                let permit = user_sso_link_permits::Entity::find_by_id(user.id)
+                // allows, whoever needed it, and only at the provider it
+                // names. Read under the user lock the writers of this row
+                // also take.
+                let permit = user_sso_link_permits::Entity::find_by_id((user.id, provider.id))
                     .one(&txn)
                     .await?;
                 let permitted = permit
@@ -504,42 +590,35 @@ impl OidcService {
                 // identity Temps Cloud itself asserts is an owner or admin of
                 // this instance, with a verified email, so the link adds
                 // nothing that identity would not get from provisioning.
-                if provider.confirm_privileged_roles
+                let permit_required = provider.confirm_privileged_roles
                     && !provider.managed_by_cloud
-                    && crate::user_service::holds_privileged_role(&txn, user.id).await?
-                {
-                    if !permitted {
-                        tracing::warn!(
-                            target: "temps_auth::oidc::abuse",
-                            provider_id = provider.id,
-                            user_id = user.id,
-                            "Refusing to link an OIDC identity to an account that holds a privileged role: the link has not been allowed"
-                        );
-                        return Err(OidcError::PrivilegedLinkNotAllowed {
-                            user_id: user.id,
-                            provider_id: provider.id,
-                        });
-                    }
-                    resolution = OidcResolution::Linked { permit_used: true };
+                    && crate::user_service::holds_privileged_role(&txn, user.id).await?;
+                if permit_required && !permitted {
+                    tracing::warn!(
+                        target: "temps_auth::oidc::abuse",
+                        provider_id = provider.id,
+                        user_id = user.id,
+                        "Refusing to link an OIDC identity to an account that holds a privileged role: the link has not been allowed"
+                    );
+                    return Err(OidcError::PrivilegedLinkNotAllowed {
+                        user_id: user.id,
+                        provider_id: provider.id,
+                    });
                 }
                 if permit.is_some() {
-                    user_sso_link_permits::Entity::delete_by_id(user.id)
+                    user_sso_link_permits::Entity::delete_by_id((user.id, provider.id))
                         .exec(&txn)
                         .await?;
                 }
-                user_oidc_identities::ActiveModel {
-                    user_id: Set(user.id),
-                    provider_id: Set(provider.id),
-                    subject: Set(sub.to_string()),
-                    ..Default::default()
-                }
-                .insert(&txn)
-                .await?;
-                if resolution == OidcResolution::Returning {
-                    resolution = OidcResolution::Linked { permit_used: false };
-                }
+                (
+                    bind_identity(&txn, user.id, provider.id, sub).await?,
+                    OidcResolution::Linked {
+                        permit_used: permitted,
+                        permit_required,
+                    },
+                )
             }
-        }
+        };
 
         let mut linked = record_latest_identity(&txn, user, provider.id, sub).await?;
         if idp_verified && !linked.email_verified {
@@ -551,20 +630,24 @@ impl OidcService {
         // failed role sync leaves no link behind (one that would be
         // committed without its audit record, and read as a returning
         // sign-in by the retry).
-        let pending_elevation =
+        let applied =
             super::role_elevation::apply_sso_role_on(&txn, provider, linked.id, role).await?;
         txn.commit().await?;
-        super::role_elevation::log_pending_elevation(
-            provider.id,
-            linked.id,
-            pending_elevation.as_ref(),
-        );
-        Ok((linked, resolution, pending_elevation))
+        applied.log(provider.id, linked.id);
+        Ok(OidcResolvedUser {
+            user: linked,
+            identity_id,
+            resolution,
+            last_admin_kept: applied.last_admin_kept,
+            pending_elevation: applied.pending,
+        })
     }
 
-    /// Remove every identity bound to `user_id`, end all of the user's
-    /// sessions and any pending first-login password change, and let their
-    /// next sign-in link an identity again.
+    /// Remove the identity `user_id` signs in with at `provider_id`, end all
+    /// of the user's sessions, any pending first-login password change and
+    /// any role request waiting for an administrator, and let their next
+    /// sign-in through that provider link an identity again. Their links at
+    /// other providers stay, and no other provider may use the decision.
     ///
     /// For an administrator to use when a user's identity at the provider was
     /// replaced (a new directory account for the same person). The user's
@@ -572,8 +655,13 @@ impl OidcService {
     /// no longer signs them in. One transaction under the user's row lock: a
     /// sign-in in flight either linked before it and is undone here, or runs
     /// after it and links under the decision this opens.
-    pub async fn reset_user_sso_link(&self, user_id: i32) -> Result<SsoLinkReset, OidcError> {
+    pub async fn reset_user_sso_link(
+        &self,
+        user_id: i32,
+        provider_id: i32,
+    ) -> Result<SsoLinkReset, OidcError> {
         let txn = self.db.begin().await?;
+        let provider = lock_provider(&txn, provider_id).await?;
         let user = users::Entity::find_by_id(user_id)
             .lock_exclusive()
             .one(&txn)
@@ -585,9 +673,12 @@ impl OidcService {
 
         let identities_removed = user_oidc_identities::Entity::delete_many()
             .filter(user_oidc_identities::Column::UserId.eq(user_id))
+            .filter(user_oidc_identities::Column::ProviderId.eq(provider_id))
             .exec(&txn)
             .await?
             .rows_affected;
+        let role_request_withdrawn =
+            super::role_elevation::withdraw_role_request(&txn, user_id).await?;
         // A first-login password-change credential is a sign-in in progress
         // like a pending session: one an SSO callback issued before this
         // reset would otherwise still set the account's password after it.
@@ -595,9 +686,12 @@ impl OidcService {
         let password_change_revoked = user.password_reset_token.as_deref().is_some_and(|stored| {
             crate::auth_service::PasswordTokenPurpose::FirstLogin.is_stored(stored)
         });
+        let last_signed_in_there = user.oidc_provider_id == Some(provider_id);
         let mut active: users::ActiveModel = user.into();
-        active.oidc_provider_id = Set(None);
-        active.oidc_subject = Set(None);
+        if last_signed_in_there {
+            active.oidc_provider_id = Set(None);
+            active.oidc_subject = Set(None);
+        }
         if password_change_revoked {
             active.password_reset_token = Set(None);
             active.password_reset_expires = Set(None);
@@ -605,13 +699,15 @@ impl OidcService {
         let user = active.update(&txn).await?;
 
         let revoked = crate::user_service::revoke_sessions_except(&txn, user_id, None).await?;
-        let link_allowed_until = open_link_permit(&txn, user_id).await?;
+        let link_allowed_until = open_link_permit(&txn, user_id, provider_id).await?;
         txn.commit().await?;
 
         tracing::info!(
             target: "temps_auth::oidc",
             user_id,
+            provider_id,
             identities_removed,
+            role_request_withdrawn,
             sessions_revoked = revoked.sessions,
             ingress_grants_revoked = revoked.ingress_grants,
             password_change_revoked,
@@ -620,6 +716,8 @@ impl OidcService {
         Ok(SsoLinkReset {
             user,
             identities_removed,
+            provider_name: provider.name,
+            role_request_withdrawn,
             sessions_revoked: revoked.sessions,
             link_allowed_until,
         })
@@ -640,11 +738,15 @@ impl OidcService {
     /// Sessions take the lock shared, so concurrent sign-ins do not queue
     /// behind each other. A password change takes it exclusively, because
     /// discarding it writes the user row this transaction already locked.
+    ///
+    /// The identity is named by its row, not its subject: after a reset the
+    /// same subject may already be bound again by a newer sign-in, and that
+    /// link did not earn this credential.
     pub async fn assert_identity_bound_for_credential(
         &self,
         user_id: i32,
         provider_id: i32,
-        subject: &str,
+        identity_id: i32,
         credential: SignInCredential<'_>,
     ) -> Result<(), OidcError> {
         let txn = self.db.begin().await?;
@@ -654,10 +756,9 @@ impl OidcService {
             SignInCredential::RequiredPasswordChange(_) => user.lock_exclusive(),
         };
         user.one(&txn).await?;
-        let bound = user_oidc_identities::Entity::find()
+        let bound = user_oidc_identities::Entity::find_by_id(identity_id)
             .filter(user_oidc_identities::Column::UserId.eq(user_id))
             .filter(user_oidc_identities::Column::ProviderId.eq(provider_id))
-            .filter(user_oidc_identities::Column::Subject.eq(subject))
             .one(&txn)
             .await?
             .is_some();
@@ -681,11 +782,17 @@ impl OidcService {
         })
     }
 
-    /// Let `user_id`'s next sign-in link an identity to their account, until
-    /// the returned instant. The account holder's own decision, taken from a
-    /// signed-in session: nothing is removed and no session ends.
-    pub async fn allow_sso_link(&self, user_id: i32) -> Result<chrono::DateTime<Utc>, OidcError> {
+    /// Let `user_id`'s next sign-in through `provider_id` link an identity to
+    /// their account, until the returned instant. The account holder's own
+    /// decision, taken from a signed-in session: nothing is removed and no
+    /// session ends. Returns the provider's name with the instant.
+    pub async fn allow_sso_link(
+        &self,
+        user_id: i32,
+        provider_id: i32,
+    ) -> Result<(String, chrono::DateTime<Utc>), OidcError> {
         let txn = self.db.begin().await?;
+        let provider = lock_provider(&txn, provider_id).await?;
         let user = users::Entity::find_by_id(user_id)
             .lock_exclusive()
             .one(&txn)
@@ -694,19 +801,19 @@ impl OidcService {
         if user.deleted_at.is_some() {
             return Err(OidcError::UserDeleted { user_id });
         }
-        let allowed_until = open_link_permit(&txn, user_id).await?;
+        let allowed_until = open_link_permit(&txn, user_id, provider_id).await?;
         txn.commit().await?;
         tracing::info!(
             target: "temps_auth::oidc",
             user_id,
-            "The account holder allowed their next single sign-on to link an identity"
+            provider_id,
+            "The account holder allowed their next single sign-on through the provider to link an identity"
         );
-        Ok(allowed_until)
+        Ok((provider.name, allowed_until))
     }
 
-    /// The identities bound to `user_id`, whether a decision to link another
-    /// is open, and whether the account needs one. One joined query for the
-    /// identities and their provider names.
+    /// The identities bound to `user_id`, and the providers whose sign-in
+    /// needs a decision to link another, with the decisions that are open.
     pub async fn sso_link_status(&self, user_id: i32) -> Result<SsoLinkStatus, OidcError> {
         let db = self.db.as_ref();
         let user = users::Entity::find_by_id(user_id)
@@ -730,53 +837,101 @@ impl OidcService {
                 })
             })
             .collect();
-        let link_allowed_until = user_sso_link_permits::Entity::find_by_id(user.id)
-            .one(db)
-            .await?
-            .map(|permit| permit.allowed_until)
-            .filter(|allowed_until| *allowed_until > Utc::now());
         // The same conditions `link_identity` refuses on: a privileged
         // account, and a provider that confirms privileged access, is not
         // the Cloud-managed one, and is not already bound to the account.
-        let link_requires_permission =
-            if crate::user_service::holds_privileged_role(db, user.id).await? {
-                let bound: Vec<i32> = identities
-                    .iter()
-                    .map(|identity| identity.provider_id)
-                    .collect();
-                oidc_providers::Entity::find()
-                    .filter(oidc_providers::Column::Enabled.eq(true))
-                    .filter(oidc_providers::Column::ConfirmPrivilegedRoles.eq(true))
-                    .filter(oidc_providers::Column::ManagedByCloud.eq(false))
-                    .filter(oidc_providers::Column::Id.is_not_in(bound))
-                    .count(db)
-                    .await?
-                    > 0
-            } else {
-                false
-            };
+        if !crate::user_service::holds_privileged_role(db, user.id).await? {
+            return Ok(SsoLinkStatus {
+                identities,
+                withheld: Vec::new(),
+            });
+        }
+        let bound: Vec<i32> = identities
+            .iter()
+            .map(|identity| identity.provider_id)
+            .collect();
+        let providers = oidc_providers::Entity::find()
+            .filter(oidc_providers::Column::Enabled.eq(true))
+            .filter(oidc_providers::Column::ConfirmPrivilegedRoles.eq(true))
+            .filter(oidc_providers::Column::ManagedByCloud.eq(false))
+            .filter(oidc_providers::Column::Id.is_not_in(bound))
+            .order_by_asc(oidc_providers::Column::Name)
+            .order_by_asc(oidc_providers::Column::Id)
+            .all(db)
+            .await?;
+        let open: std::collections::HashMap<i32, chrono::DateTime<Utc>> =
+            user_sso_link_permits::Entity::find()
+                .filter(user_sso_link_permits::Column::UserId.eq(user.id))
+                .filter(user_sso_link_permits::Column::AllowedUntil.gt(Utc::now()))
+                .all(db)
+                .await?
+                .into_iter()
+                .map(|permit| (permit.provider_id, permit.allowed_until))
+                .collect();
+        let withheld = providers
+            .into_iter()
+            .map(|provider| WithheldLink {
+                link_allowed_until: open.get(&provider.id).copied(),
+                provider_id: provider.id,
+                provider_name: provider.name,
+            })
+            .collect();
         Ok(SsoLinkStatus {
             identities,
-            link_allowed_until,
-            link_requires_permission,
+            withheld,
         })
     }
 }
 
-/// Open (or extend) the decision that lets `user_id`'s next sign-in link an
-/// identity. The caller holds the user's row lock.
+/// Lock the provider a link decision names, shared, before the user's row:
+/// the order a provider edit takes them in, which removes the decisions made
+/// for the provider as it was.
+async fn lock_provider<C: ConnectionTrait>(
+    txn: &C,
+    provider_id: i32,
+) -> Result<oidc_providers::Model, OidcError> {
+    oidc_providers::Entity::find_by_id(provider_id)
+        .lock_shared()
+        .one(txn)
+        .await?
+        .ok_or(OidcError::ProviderNotFound { provider_id })
+}
+
+/// Bind `sub` at `provider_id` to `user_id` and return the new row's id. The
+/// caller holds the user's row lock.
+async fn bind_identity<C: ConnectionTrait>(
+    txn: &C,
+    user_id: i32,
+    provider_id: i32,
+    sub: &str,
+) -> Result<i32, sea_orm::DbErr> {
+    Ok(user_oidc_identities::ActiveModel {
+        user_id: Set(user_id),
+        provider_id: Set(provider_id),
+        subject: Set(sub.to_string()),
+        ..Default::default()
+    }
+    .insert(txn)
+    .await?
+    .id)
+}
+
+/// Open (or extend) the decision that lets `user_id`'s next sign-in through
+/// `provider_id` link an identity. The caller holds the user's row lock.
 async fn open_link_permit<C: ConnectionTrait>(
     conn: &C,
     user_id: i32,
+    provider_id: i32,
 ) -> Result<chrono::DateTime<Utc>, sea_orm::DbErr> {
     let allowed_until = Utc::now() + ChronoDuration::minutes(SSO_LINK_PERMIT_MINUTES);
-    user_sso_link_permits::Entity::delete_by_id(user_id)
+    user_sso_link_permits::Entity::delete_by_id((user_id, provider_id))
         .exec(conn)
         .await?;
     // Answer with the instant as stored (Postgres keeps microseconds), so
     // the deadline this call reports is the one every later read reports.
     let permit = user_sso_link_permits::ActiveModel {
         user_id: Set(user_id),
+        provider_id: Set(provider_id),
         allowed_until: Set(allowed_until),
         ..Default::default()
     }

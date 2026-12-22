@@ -118,12 +118,14 @@ pub enum OidcError {
         issuer_url: String,
     },
 
-    /// SECURITY: the provider was revoked or disabled while this login was in
-    /// flight, so the credential it had just issued (session, MFA challenge
-    /// or required password change) was discarded again before the cookie
-    /// was written -- see `OidcService::assert_provider_live_for_credential`.
+    /// SECURITY: the provider was revoked, disabled or given another issuer
+    /// while this login was in flight, so nothing was linked
+    /// (`provider_change::lock_verified_provider`), or the credential it had
+    /// just issued (session, MFA challenge or required password change) was
+    /// discarded again before the cookie was written -- see
+    /// `OidcService::assert_provider_live_for_credential`.
     #[error(
-        "OIDC provider {provider_id} was revoked or disabled while this login was in progress; the credential it issued was discarded"
+        "OIDC provider {provider_id} was revoked, disabled or given another issuer while this login was in progress; it issued no credential"
     )]
     ProviderRevokedDuringLogin { provider_id: i32 },
 
@@ -191,9 +193,47 @@ pub enum OidcError {
     #[error("No single sign-on role elevation is waiting for user {user_id}")]
     RoleElevationNotFound { user_id: i32 },
 
+    /// The administrator decided a request that a later sign-in has since
+    /// replaced with another one. Nothing was decided; the list shows the
+    /// request that is open now.
+    #[error(
+        "Role request {request_id} of user {user_id} was replaced by a later sign-in; review the request that is open now"
+    )]
+    RoleElevationReplaced {
+        user_id: i32,
+        request_id: uuid::Uuid,
+    },
+
+    /// The provider that asked for the role is disabled, so its word is not
+    /// acted on.
+    #[error(
+        "OIDC provider {provider_id} is disabled, so the role it asked for on behalf of user {user_id} cannot be confirmed"
+    )]
+    RoleElevationProviderDisabled { user_id: i32, provider_id: i32 },
+
+    /// SECURITY: an edit that decides who can sign in or with what role
+    /// needs `users:manage`, as creating that user directly would.
+    #[error(
+        "Changing {fields} of OIDC provider {provider_id} decides who can sign in or with what role, which requires the users:manage permission"
+    )]
+    ProviderEditNeedsUsersManage { provider_id: i32, fields: String },
+
+    #[error(
+        "OIDC provider {provider_id} would sign in other people after this change, so its \
+         {linked_users} linked user(s) would be unlinked and signed out, and link again at their \
+         next sign-in. Nothing was saved. To accept that, set unlink_users (--unlink-users in \
+         the CLI)."
+    )]
+    ProviderEditUnlinksUsers { provider_id: i32, linked_users: u64 },
+
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
 }
+
+/// Problem type of [`OidcError::ProviderEditUnlinksUsers`], which clients
+/// recognise to ask before sending the change again.
+pub(crate) const PROVIDER_EDIT_UNLINKS_USERS: &str =
+    "https://temps.sh/probs/oidc-provider-change-unlinks-users";
 
 /// Detail returned to API clients when discovery fails. The specifics
 /// (upstream HTTP status, transport error, response-parse error) are logged
@@ -345,6 +385,32 @@ impl From<OidcError> for Problem {
             OidcError::RoleElevationNotFound { .. } => problem_new(StatusCode::NOT_FOUND)
                 .with_title("Role Elevation Not Found")
                 .with_detail(err.to_string()),
+            OidcError::RoleElevationReplaced { .. } => problem_new(StatusCode::CONFLICT)
+                .with_type("https://temps.sh/probs/role-request-replaced")
+                .with_title("Role Request Replaced")
+                .with_detail(err.to_string()),
+            OidcError::RoleElevationProviderDisabled { .. } => problem_new(StatusCode::CONFLICT)
+                .with_title("Provider Disabled")
+                .with_detail(err.to_string()),
+            OidcError::ProviderEditNeedsUsersManage { .. } => {
+                let required = temps_authz::permissions::Permission::UsersManage.to_string();
+                problem_new(StatusCode::FORBIDDEN)
+                    .with_type("https://temps.sh/probs/insufficient-permissions")
+                    .with_title("Insufficient Permissions")
+                    .with_detail(err.to_string())
+                    .with_value("required_permission", required.clone())
+                    .with_permission_denial(
+                        temps_core::problemdetails::PermissionDenialKind::InsufficientPermission,
+                        Some(required),
+                    )
+            }
+            OidcError::ProviderEditUnlinksUsers { linked_users, .. } => {
+                problem_new(StatusCode::CONFLICT)
+                    .with_type(PROVIDER_EDIT_UNLINKS_USERS)
+                    .with_title("Users Would Be Unlinked")
+                    .with_detail(err.to_string())
+                    .with_value("linked_users", linked_users)
+            }
             OidcError::UserDeleted { .. } => problem_new(StatusCode::CONFLICT)
                 .with_title("User Deleted")
                 .with_detail(err.to_string()),

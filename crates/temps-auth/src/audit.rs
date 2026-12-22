@@ -262,6 +262,13 @@ pub struct OidcProviderUpdatedAudit {
     /// reveals whether `client_secret` was rotated, which is the
     /// single most interesting forensic question.
     pub fields_changed: Vec<String>,
+    /// Users who must link again because the edit pointed the provider at
+    /// another issuer.
+    pub identities_unlinked: u64,
+    /// Role requests the edit withdrew (provider disabled or re-pointed).
+    pub role_requests_withdrawn: u64,
+    /// Sessions and sign-in challenges the edit ended, for the same reasons.
+    pub sessions_revoked: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]

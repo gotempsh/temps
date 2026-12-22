@@ -915,7 +915,7 @@ pub fn configure_routes() -> Router<Arc<AuthState>> {
             post(crate::sso_link_handler::allow_own_sso_link),
         )
         .route(
-            "/users/{user_id}/sso-link",
+            "/users/{user_id}/sso-link/{provider_id}",
             delete(crate::sso_link_handler::reset_user_sso_link),
         )
         .route(
@@ -939,11 +939,11 @@ pub fn configure_routes() -> Router<Arc<AuthState>> {
             get(crate::sso_role_elevation_handler::list_sso_role_elevations),
         )
         .route(
-            "/users/{user_id}/sso-role-elevation/confirm",
+            "/users/{user_id}/sso-role-elevation/{request_id}/confirm",
             post(crate::sso_role_elevation_handler::confirm_sso_role_elevation),
         )
         .route(
-            "/users/{user_id}/sso-role-elevation",
+            "/users/{user_id}/sso-role-elevation/{request_id}",
             delete(crate::sso_role_elevation_handler::dismiss_sso_role_elevation),
         )
         .route("/users/{user_id}/roles", post(assign_role))
@@ -1460,6 +1460,26 @@ pub async fn login(
                                 "Two-factor authentication was just enabled for this account. Sign in again to complete the verification step.",
                             ))
                     }
+                    Err(crate::auth_service::AuthError::MfaEnrolmentRequired { .. }) => {
+                        // The user was granted the admin role after this
+                        // request checked the password, and
+                        // `require_mfa_for_admins` keeps an administrator
+                        // without a second factor from a session. Answered
+                        // like `MfaRequiredForRole` below, which the next
+                        // attempt gets.
+                        record_login_failure(
+                            state.as_ref(),
+                            &metadata,
+                            Some(user.id),
+                            &login_email,
+                            "password",
+                            "mfa_required_for_role",
+                        )
+                        .await;
+                        Err(problem_new(StatusCode::UNAUTHORIZED)
+                            .with_title("Invalid Credentials")
+                            .with_detail("Invalid email or password."))
+                    }
                     Err(crate::auth_service::AuthError::PasswordChangeRequired { .. }) => {
                         // An admin reset flagged the account after this
                         // request verified the (now replaced) password.
@@ -1921,7 +1941,7 @@ pub async fn verify_email(
         disable_mfa
     ),
     components(
-        schemas(RouteUser, RouteRole, RouteUserWithRoles, AssignRoleRequest, CreateUserRequest, UpdateUserRequest, UpdateSelfRequest, ResetUserPasswordResponse, ResetUserMfaResponse, SetupMfaRequest, VerifyMfaRequest, MfaSetupResponse, DisableMfaRequest, crate::sso_link_handler::SsoLinkStatusResponse, crate::sso_link_handler::SsoLinkedIdentity, crate::sso_link_handler::AllowSsoLinkResponse, crate::sso_link_handler::ResetUserSsoLinkResponse, crate::sso_role_elevation_handler::SsoRoleElevationResponse, crate::sso_role_elevation_handler::SsoRoleElevationListResponse, crate::sso_role_elevation_handler::SsoRoleElevationResolvedResponse, crate::session_handler::UserSessionResponse, crate::session_handler::UserSessionListResponse, crate::session_handler::SessionsRevokedResponse)
+        schemas(RouteUser, RouteRole, RouteUserWithRoles, AssignRoleRequest, CreateUserRequest, UpdateUserRequest, UpdateSelfRequest, ResetUserPasswordResponse, ResetUserMfaResponse, SetupMfaRequest, VerifyMfaRequest, MfaSetupResponse, DisableMfaRequest, crate::sso_link_handler::SsoLinkStatusResponse, crate::sso_link_handler::SsoLinkedIdentity, crate::sso_link_handler::SsoWithheldLink, crate::sso_link_handler::AllowSsoLinkRequest, crate::sso_link_handler::AllowSsoLinkResponse, crate::sso_link_handler::ResetUserSsoLinkResponse, crate::sso_role_elevation_handler::SsoRoleElevationResponse, crate::sso_role_elevation_handler::SsoRoleElevationListResponse, crate::sso_role_elevation_handler::SsoRoleElevationResolvedResponse, crate::session_handler::UserSessionResponse, crate::session_handler::UserSessionListResponse, crate::session_handler::SessionsRevokedResponse)
     ),
     tags(
         (name = "Users", description = "User management API")

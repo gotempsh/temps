@@ -8,8 +8,8 @@ use axum::http::HeaderMap;
 use chrono::{Duration, Utc};
 use rand::RngExt;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, JoinType, PaginatorTrait,
-    QueryFilter, QuerySelect, RelationTrait, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    QuerySelect, Set, TransactionTrait,
 };
 use serde::Serialize;
 use std::sync::Arc;
@@ -88,7 +88,7 @@ pub enum AuthError {
     )]
     MfaRequired { user_id: i32 },
     #[error(
-        "User {user_id} holds the admin role without a second factor and require_mfa_for_admins is on; a single sign-on session needs an enrolment first"
+        "User {user_id} holds the admin role without a second factor and require_mfa_for_admins is on; a session needs an enrolment first"
     )]
     MfaEnrolmentRequired { user_id: i32 },
 }
@@ -342,13 +342,13 @@ impl AuthService {
         if second_factor == SecondFactor::NotPresented && user.mfa_enabled {
             return Err(AuthError::MfaRequired { user_id });
         }
-        // A single sign-on decided whether `require_mfa_for_admins` applies
-        // before it asked for this session. A role confirmation that granted
-        // admin in the meantime ended the user's sessions under the exclusive
-        // lock this shared lock waits for, but this one did not exist yet, so
-        // the policy is checked again here against the roles as they are now.
-        if issuer.is_some()
-            && second_factor == SecondFactor::NotPresented
+        // The sign-in, by password or single sign-on, decided whether
+        // `require_mfa_for_admins` applies before it asked for this session.
+        // A role confirmation that granted admin in the meantime ended the
+        // user's sessions under the exclusive lock this shared lock waits
+        // for, but this one did not exist yet, so the policy is checked again
+        // here against the roles as they are now.
+        if second_factor == SecondFactor::NotPresented
             && admin_needs_second_factor_on(transaction, &user).await?
         {
             return Err(AuthError::MfaEnrolmentRequired { user_id });
@@ -359,7 +359,7 @@ impl AuthService {
         // Read through this transaction's connection: asking the pool for a
         // second one while this transaction holds one would wait out the
         // acquire timeout on a one-connection pool.
-        let expires_at = now + session_lifetime_on(transaction).await;
+        let expires_at = now + session_lifetime_on(transaction).await?;
 
         let new_session = temps_entities::sessions::ActiveModel {
             user_id: Set(user_id),
@@ -1383,26 +1383,11 @@ impl AuthService {
     }
 
     pub async fn requires_mfa_enrollment(&self, user_id: i32) -> Result<bool, UserAuthError> {
-        let settings = self.get_settings().await?;
-        if !settings.require_mfa_for_admins {
-            return Ok(false);
-        }
-
         let user = temps_entities::users::Entity::find_by_id(user_id)
             .one(self.db.as_ref())
             .await?
             .ok_or(UserAuthError::UserNotFound)?;
-        if user.mfa_enabled {
-            return Ok(false);
-        }
-
-        self.user_service()
-            .is_admin(user_id)
-            .await
-            .map_err(|error| UserAuthError::RoleLookup {
-                user_id,
-                reason: error.to_string(),
-            })
+        Ok(admin_needs_second_factor_on(self.db.as_ref(), &user).await?)
     }
 
     /// In-app password change for an authenticated user.
@@ -1931,23 +1916,16 @@ async fn admin_needs_second_factor_on<C: sea_orm::ConnectionTrait>(
     conn: &C,
     user: &temps_entities::users::Model,
 ) -> Result<bool, sea_orm::DbErr> {
-    if user.mfa_enabled || !get_settings_on(conn).await?.require_mfa_for_admins {
+    if user.mfa_enabled {
         return Ok(false);
     }
-    let admin = temps_entities::user_roles::Entity::find()
-        .join(
-            JoinType::InnerJoin,
-            temps_entities::user_roles::Relation::Role.def(),
-        )
-        .filter(temps_entities::user_roles::Column::UserId.eq(user.id))
-        .filter(
-            temps_entities::roles::Column::Name.eq(temps_entities::types::RoleType::Admin
-                .as_str()
-                .to_lowercase()),
-        )
-        .one(conn)
-        .await?;
-    Ok(admin.is_some())
+    // The role before the setting: only an administrator's sign-in depends
+    // on the settings being readable.
+    let role = crate::user_service::current_session_role(conn, user.id).await?;
+    if role != crate::permissions::Role::Admin {
+        return Ok(false);
+    }
+    Ok(get_settings_on(conn).await?.require_mfa_for_admins)
 }
 
 /// The application settings, read through `conn`.
@@ -1971,7 +1949,11 @@ async fn get_settings_on<C: sea_orm::ConnectionTrait>(
 /// administrator can configure: falling back to the default could hand out a
 /// session that outlives a shorter limit the administrator set, and a stored
 /// expiry cannot be shortened later.
-async fn session_lifetime_on<C>(conn: &C) -> Duration
+///
+/// Failing to open the savepoint is an error: the transaction it belongs to
+/// is then unusable (a lost connection, or an earlier statement aborted it),
+/// so there is no session to give a lifetime to.
+async fn session_lifetime_on<C>(conn: &C) -> Result<Duration, sea_orm::DbErr>
 where
     C: sea_orm::ConnectionTrait + TransactionTrait,
 {
@@ -1979,16 +1961,7 @@ where
     // (a missing table, a permission error) aborts the whole enclosing
     // transaction, and the session insert after it would fail too. Rolling
     // back to the savepoint leaves the caller's transaction usable.
-    let savepoint = match conn.begin().await {
-        Ok(savepoint) => savepoint,
-        Err(error) => {
-            warn!(
-                %error,
-                "Could not open a savepoint to read the session lifetime setting; issuing the shortest allowed lifetime"
-            );
-            return Duration::hours(i64::from(temps_config::SESSION_LIFETIME_HOURS_MIN));
-        }
-    };
+    let savepoint = conn.begin().await?;
     let hours = match get_settings_on(&savepoint).await {
         Ok(settings) => {
             if let Err(error) = savepoint.commit().await {
@@ -2007,7 +1980,7 @@ where
             temps_config::SESSION_LIFETIME_HOURS_MIN
         }
     };
-    Duration::hours(i64::from(hours))
+    Ok(Duration::hours(i64::from(hours)))
 }
 
 /// An Argon2 hash of a random secret nobody knows, produced with the same
@@ -2173,8 +2146,6 @@ pub enum UserAuthError {
     CredentialsChanged { user_id: i32 },
     #[error("New password must differ from the temporary password")]
     SamePassword,
-    #[error("Failed to determine roles for user {user_id}: {reason}")]
-    RoleLookup { user_id: i32, reason: String },
 }
 
 /// Detect a Postgres unique-constraint violation regardless of the specific
@@ -2456,7 +2427,7 @@ mod tests {
             .append_query_errors([sea_orm::DbErr::Custom("settings unavailable".into())])
             .into_connection();
         assert_eq!(
-            session_lifetime_on(&failing).await,
+            session_lifetime_on(&failing).await.unwrap(),
             Duration::hours(i64::from(temps_config::SESSION_LIFETIME_HOURS_MIN))
         );
 
@@ -2468,7 +2439,10 @@ mod tests {
                 updated_at: Utc::now(),
             }]])
             .into_connection();
-        assert_eq!(session_lifetime_on(&configured).await, Duration::hours(12));
+        assert_eq!(
+            session_lifetime_on(&configured).await.unwrap(),
+            Duration::hours(12)
+        );
     }
 
     /// On Postgres a failed statement aborts its transaction. A settings
@@ -2662,6 +2636,92 @@ mod tests {
             0,
             "no session outlives the revocation"
         );
+    }
+
+    /// The same for a password sign-in: a single sign-on role confirmation
+    /// that grants admin between the password check and the session leaves no
+    /// admin session without a second factor.
+    #[tokio::test]
+    async fn a_password_session_rechecks_the_admin_second_factor_rule_under_the_user_lock() {
+        let Some((db, auth)) = setup_test_env_with_mfa_setting(true).await else {
+            return;
+        };
+        let users_service = crate::user_service::UserService::new(
+            db.db.clone(),
+            crate::mfa_guard::test_support::encryption(),
+        );
+        users_service.initialize_roles().await.unwrap();
+        let admin_role = temps_entities::roles::Entity::find()
+            .filter(temps_entities::roles::Column::Name.eq(RoleType::Admin.as_str()))
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .expect("the admin role is seeded");
+        let user =
+            create_test_user_with_mfa(&db.db, "password-member@example.com", "Password123!", false)
+                .await;
+        let session_count = || async {
+            sessions::Entity::find()
+                .filter(sessions::Column::UserId.eq(user.id))
+                .count(db.db.as_ref())
+                .await
+                .unwrap()
+        };
+
+        // Not an admin: the rule does not apply.
+        auth.create_session(user.id)
+            .await
+            .expect("a member without a second factor signs in");
+        assert_eq!(session_count().await, 1);
+
+        let confirmation = db.db.begin().await.unwrap();
+        users::Entity::find_by_id(user.id)
+            .lock_exclusive()
+            .one(&confirmation)
+            .await
+            .unwrap();
+        let now = Utc::now();
+        temps_entities::user_roles::ActiveModel {
+            user_id: Set(user.id),
+            role_id: Set(admin_role.id),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&confirmation)
+        .await
+        .unwrap();
+        let confirmation_pid = crate::test_locks::backend_pid(&confirmation).await;
+        let (signed_in, ()) = tokio::join!(auth.create_session(user.id), async {
+            crate::test_locks::wait_until_blocked_by(
+                db.db.as_ref(),
+                confirmation_pid,
+                crate::test_locks::REACHES_LOCK_WITHIN,
+            )
+            .await;
+            confirmation.commit().await.unwrap();
+        });
+        assert!(
+            matches!(signed_in, Err(AuthError::MfaEnrolmentRequired { user_id }) if user_id == user.id),
+            "{signed_in:?}"
+        );
+        assert_eq!(session_count().await, 1, "no admin session was issued");
+    }
+
+    /// A connection that cannot open the savepoint is no reason to hand out
+    /// the default seven days: the sign-in fails instead.
+    #[tokio::test]
+    async fn an_unusable_transaction_issues_no_session_lifetime() {
+        let Some((db, _auth)) = setup_test_env_with_mfa_setting(false).await else {
+            return;
+        };
+        let aborted = db.db.begin().await.unwrap();
+        sea_orm::ConnectionTrait::execute_unprepared(&aborted, "SELECT 1/0")
+            .await
+            .expect_err("the failed statement aborts the transaction");
+        session_lifetime_on(&aborted)
+            .await
+            .expect_err("no lifetime is made up for it");
     }
 
     /// A single sign-on that decided no second factor was needed checks

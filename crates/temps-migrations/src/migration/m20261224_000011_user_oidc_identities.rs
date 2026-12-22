@@ -15,22 +15,25 @@
 //!
 //! `user_sso_link_permits` holds a deliberate "allow the next sign-in to link"
 //! decision (taken by the account holder from a signed-in session, or by an
-//! administrator resetting the link) and its deadline: at most one row per
-//! user, removed by the sign-in that uses it. No row, the state of every
-//! existing user, means no such decision is open. A table of its own so the
-//! decision is a row that can be deleted in the statement that spends it.
+//! administrator resetting the link), the provider it is for and its deadline:
+//! at most one row per user and provider, removed by the sign-in that uses it.
+//! No row, the state of every existing user, means no such decision is open. A
+//! table of its own so the decision is a row that can be deleted in the
+//! statement that spends it.
 //!
 //! Existing links are copied once, inside the migration: `users` is a small
 //! table (one row per console account) and the copy is a single
 //! `INSERT ... SELECT` with no table rewrite. A link to a provider that no
 //! longer exists is not copied; it could not sign anyone in. Nothing existing
-//! is altered, so the previous binary keeps working against this schema; a
-//! link it writes afterwards is picked up by the first sign-in under the newer
-//! binary (see `OidcService::resolve_user`).
+//! is altered, so the previous binary starts against this schema, but it does
+//! not enforce it: it links by email and replaces the pair on `users` without
+//! reading a binding. A link it writes for an account with no binding at that
+//! provider is picked up by the first sign-in under the newer binary (see
+//! `OidcService::resolve_user`); an existing binding wins over it.
 //!
-//! `down` drops both tables. The pair on `users` is untouched by both
-//! directions, so the previous binary finds every user's latest link
-//! where it left it.
+//! `down` loses data: it drops every binding except the pair `users` still
+//! holds (the identity used last), and every open permit. Temps never runs it;
+//! ADR-138 "Rolling back" says what an operator does instead.
 
 use sea_orm_migration::prelude::*;
 
@@ -50,9 +53,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS user_oidc_identities_provider_subject
 CREATE UNIQUE INDEX IF NOT EXISTS user_oidc_identities_user_provider
     ON user_oidc_identities (user_id, provider_id);
 CREATE TABLE IF NOT EXISTS user_sso_link_permits (
-    user_id integer PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    user_id integer NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider_id integer NOT NULL REFERENCES oidc_providers(id) ON DELETE CASCADE,
     allowed_until timestamptz NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT now()
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, provider_id)
 );
 INSERT INTO user_oidc_identities (user_id, provider_id, subject)
 SELECT u.id, u.oidc_provider_id, u.oidc_subject

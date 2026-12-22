@@ -369,6 +369,51 @@ pub(crate) async fn holds_privileged_role<C: sea_orm::ConnectionTrait>(
     Ok(grants > 0)
 }
 
+/// Hold off every other change that takes an administrator away until this
+/// transaction ends: an SSO role sync, an administrator removing the role,
+/// or deleting a user. Without it two administrators losing the role at the
+/// same moment would each see the other still holding it.
+///
+/// Taken on the `admin` role's row, after the user's row, by all of them. The
+/// weaker `NO KEY UPDATE` strength does not hold up granting the role, whose
+/// foreign key check only needs the key to stay.
+pub(crate) async fn lock_admin_removals<C: sea_orm::ConnectionTrait>(
+    txn: &C,
+) -> Result<(), sea_orm::DbErr> {
+    temps_entities::roles::Entity::find()
+        .filter(temps_entities::roles::Column::Name.eq(RoleType::Admin.as_str()))
+        .lock(sea_orm::sea_query::LockType::NoKeyUpdate)
+        .one(txn)
+        .await?;
+    Ok(())
+}
+
+/// Whether anyone other than `user_id` is an active administrator: holds the
+/// `admin` role and is not deleted. Takes [`lock_admin_removals`] first, so
+/// the answer holds until the transaction ends.
+pub(crate) async fn another_active_admin<C: sea_orm::ConnectionTrait>(
+    txn: &C,
+    user_id: i32,
+) -> Result<bool, sea_orm::DbErr> {
+    use sea_orm::{JoinType, PaginatorTrait, RelationTrait};
+    lock_admin_removals(txn).await?;
+    let others = temps_entities::user_roles::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            temps_entities::user_roles::Relation::Role.def(),
+        )
+        .join(
+            JoinType::InnerJoin,
+            temps_entities::user_roles::Relation::User.def(),
+        )
+        .filter(temps_entities::roles::Column::Name.eq(RoleType::Admin.as_str()))
+        .filter(temps_entities::user_roles::Column::UserId.ne(user_id))
+        .filter(temps_entities::users::Column::DeletedAt.is_null())
+        .count(txn)
+        .await?;
+    Ok(others > 0)
+}
+
 /// What re-authenticates the caller of an MFA enrolment.
 #[derive(Clone, Copy)]
 enum MfaSetupReauth<'a> {
@@ -743,8 +788,10 @@ impl UserService {
         user_with_roles_in(self.db.as_ref(), user_id).await
     }
 
-    /// Grant `role_type` to `user_id` and return the user with every role
-    /// they now hold. The grant and the read-back are one transaction: when
+    /// An administrator's grant of `role_type` to `user_id`: returns the user
+    /// with every role they now hold. A role request from single sign-on that
+    /// was waiting is withdrawn: confirming it later would replace the roles
+    /// just decided. The grant and the read-back are one transaction: when
     /// the read fails the grant is rolled back, so a caller is never told an
     /// assignment failed while it is in fact stored.
     pub async fn assign_role_returning_user(
@@ -759,7 +806,10 @@ impl UserService {
                 UserServiceError::RoleNotFound(format!("Role {} not found", role_type.as_str()))
             })?;
         let txn = self.db.begin().await?;
+        // The lock a sign-in recording a role request and a confirmation
+        // take, so neither lands between the grant and the withdrawal.
         temps_entities::users::Entity::find_by_id(user_id)
+            .lock_exclusive()
             .one(&txn)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
@@ -773,6 +823,7 @@ impl UserService {
         }
         .insert(&txn)
         .await?;
+        crate::oidc_service::withdraw_role_request(&txn, user_id).await?;
         let updated = user_with_roles_in(&txn, user_id).await?;
         txn.commit().await?;
         info!("Assigned role {} to user {}", role.id, user_id);
@@ -1099,6 +1150,8 @@ impl UserService {
             return Err(UserServiceError::AlreadyDeleted(user_id));
         }
 
+        lock_admin_removals(&transaction).await?;
+
         // Soft delete the user by setting deleted_at and changing email to prevent duplicates
         let now = Utc::now();
         let deleted_email = deleted_user_email(now.timestamp(), &user.email);
@@ -1108,6 +1161,9 @@ impl UserService {
         user_update.email = Set(deleted_email);
 
         let deleted_user = user_update.update(&transaction).await?;
+        // A role the user's sign-in asked for does not wait for them to be
+        // restored.
+        crate::oidc_service::withdraw_role_request(&transaction, user_id).await?;
         let revoked = crate::ingress_grants::revoke_for_user(&transaction, user_id)
             .await
             .map_err(|e| UserServiceError::IngressGrantRevocation {
@@ -1140,8 +1196,21 @@ impl UserService {
 
         // Delete the user_role entry. Losing a role can take away the
         // permission a Temps-login ingress grant was minted on, so the
-        // user's grants are revoked in the same transaction.
+        // user's grants are revoked in the same transaction. So is a role
+        // request from single sign-on that was waiting: confirming it later
+        // would undo this decision. The user's row lock, which a sign-in
+        // recording a request and a confirmation take, orders the three.
         let transaction = self.db.begin().await?;
+        temps_entities::users::Entity::find_by_id(user_id_val)
+            .select_only()
+            .column(temps_entities::users::Column::Id)
+            .lock_exclusive()
+            .into_tuple::<i32>()
+            .one(&transaction)
+            .await?;
+        if role_type == RoleType::Admin {
+            lock_admin_removals(&transaction).await?;
+        }
         let delete_result = temps_entities::user_roles::Entity::delete_many()
             .filter(temps_entities::user_roles::Column::UserId.eq(user_id_val))
             .filter(temps_entities::user_roles::Column::RoleId.eq(role.id))
@@ -1156,6 +1225,7 @@ impl UserService {
             )));
         }
 
+        crate::oidc_service::withdraw_role_request(&transaction, user_id_val).await?;
         let revoked = crate::ingress_grants::revoke_for_user(&transaction, user_id_val)
             .await
             .map_err(|e| UserServiceError::IngressGrantRevocation {
@@ -2018,6 +2088,7 @@ mod tests {
                 created_at: now,
                 updated_at: now,
             }]])
+            .append_exec_results([sea_orm::MockExecResult::default()])
             .append_query_errors([DbErr::Custom("connection reset".to_string())])
             .into_connection();
         let db = Arc::new(db);
@@ -2053,6 +2124,7 @@ mod tests {
             .append_query_results([vec![role(RoleType::Admin)]])
             .append_query_results([vec![user(false, None)]])
             .append_query_results([vec![grant.clone()]])
+            .append_exec_results([sea_orm::MockExecResult::default()])
             .append_query_results([vec![user(false, None)]])
             .append_query_results([vec![grant]])
             .append_query_results([vec![role(RoleType::Admin)]])

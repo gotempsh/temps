@@ -28,6 +28,11 @@ use crate::{permission_guard, RequireAuth};
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SsoRoleElevationResponse {
     pub user_id: i32,
+    /// Names this request when confirming or dismissing it. A later sign-in
+    /// that asks for something else replaces the request under a new id, and
+    /// a decision sent with the old one is refused with 409.
+    #[schema(value_type = String, format = "uuid", example = "3f0c2f6e-5a0b-4c57-9d53-0d6b1f1d7a11")]
+    pub request_id: uuid::Uuid,
     pub user_name: String,
     pub user_email: String,
     /// The provider whose sign-in asked for the role, most recently.
@@ -47,6 +52,7 @@ impl From<RoleElevationView> for SsoRoleElevationResponse {
     fn from(view: RoleElevationView) -> Self {
         Self {
             user_id: view.user_id,
+            request_id: view.request_id,
             user_name: view.user_name,
             user_email: view.user_email,
             provider_id: view.provider_id,
@@ -136,19 +142,24 @@ fn audit_context(auth: &crate::context::AuthContext, metadata: &RequestMetadata)
 /// Grant the privileged role a user's single sign-on asked for (admin only).
 ///
 /// Gated like `POST /users/{user_id}/roles`: `users:manage`, not on yourself,
-/// and a recent step-up for an MFA-enrolled administrator.
+/// and a recent step-up for an MFA-enrolled administrator. The decision is
+/// for the request named by `request_id`; if a later sign-in replaced it,
+/// nothing is granted and the call answers 409.
 #[utoipa::path(
     tag = "Users",
     post,
-    path = "/users/{user_id}/sso-role-elevation/confirm",
+    path = "/users/{user_id}/sso-role-elevation/{request_id}/confirm",
     operation_id = "confirm_sso_role_elevation",
-    params(("user_id" = i32, Path, description = "User ID")),
+    params(
+        ("user_id" = i32, Path, description = "User ID"),
+        ("request_id" = String, Path, format = "uuid", description = "The `request_id` of the request being decided, from the list")
+    ),
     responses(
         (status = 200, description = "The role was granted", body = SsoRoleElevationResolvedResponse),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "users:manage required, or attempted on yourself"),
         (status = 404, description = "User not found, or no request is waiting for them"),
-        (status = 409, description = "User is deleted"),
+        (status = 409, description = "The request was replaced by a later sign-in, its provider is disabled, or the user is deleted"),
         (status = 428, description = "Recent identity verification (step-up) required"),
         (status = 500, description = "Internal server error")
     ),
@@ -158,7 +169,7 @@ pub(crate) async fn confirm_sso_role_elevation(
     State(app_state): State<Arc<AuthState>>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
-    Path(user_id): Path<i32>,
+    Path((user_id, request_id)): Path<(i32, uuid::Uuid)>,
 ) -> Result<Json<SsoRoleElevationResolvedResponse>, Problem> {
     admin_gate(&auth, user_id, "confirmation")?;
     crate::require_sensitive_action(
@@ -180,7 +191,7 @@ pub(crate) async fn confirm_sso_role_elevation(
                 sessions_revoked,
             } = app_state
                 .oidc_service
-                .confirm_role_elevation(user_id)
+                .confirm_role_elevation(user_id, request_id)
                 .await?;
             info!(
                 "Admin {admin_id} confirmed the SSO role elevation of user {user_id} to {requested_role} ({sessions_revoked} session(s) ended)"
@@ -189,6 +200,7 @@ pub(crate) async fn confirm_sso_role_elevation(
                 context,
                 target_user_id: user_id,
                 username: user.name,
+                request_id,
                 provider_id,
                 role: requested_role.clone(),
                 sessions_revoked,
@@ -213,14 +225,18 @@ pub(crate) async fn confirm_sso_role_elevation(
 #[utoipa::path(
     tag = "Users",
     delete,
-    path = "/users/{user_id}/sso-role-elevation",
+    path = "/users/{user_id}/sso-role-elevation/{request_id}",
     operation_id = "dismiss_sso_role_elevation",
-    params(("user_id" = i32, Path, description = "User ID")),
+    params(
+        ("user_id" = i32, Path, description = "User ID"),
+        ("request_id" = String, Path, format = "uuid", description = "The `request_id` of the request being decided, from the list")
+    ),
     responses(
         (status = 200, description = "The request was dismissed", body = SsoRoleElevationResolvedResponse),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "users:manage required, or attempted on yourself"),
         (status = 404, description = "User not found, or no request is waiting for them"),
+        (status = 409, description = "The request was replaced by a later sign-in"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -229,7 +245,7 @@ pub(crate) async fn dismiss_sso_role_elevation(
     State(app_state): State<Arc<AuthState>>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
-    Path(user_id): Path<i32>,
+    Path((user_id, request_id)): Path<(i32, uuid::Uuid)>,
 ) -> Result<(StatusCode, Json<SsoRoleElevationResolvedResponse>), Problem> {
     permission_guard!(auth, UsersManage);
     admin_gate(&auth, user_id, "dismissal")?;
@@ -244,12 +260,13 @@ pub(crate) async fn dismiss_sso_role_elevation(
                 ..
             } = app_state
                 .oidc_service
-                .dismiss_role_elevation(user_id)
+                .dismiss_role_elevation(user_id, request_id)
                 .await?;
             let audit = SsoRoleElevationDismissedAudit {
                 context,
                 target_user_id: user_id,
                 username: user.name,
+                request_id,
                 provider_id,
                 role: requested_role.clone(),
             };
@@ -352,9 +369,11 @@ mod tests {
             user
         }
 
-        async fn pending(&self, user: &users::Model) {
+        /// Record a request for `user` and return its id.
+        async fn pending(&self, user: &users::Model) -> uuid::Uuid {
             sso_role_elevations::ActiveModel {
                 user_id: Set(user.id),
+                request_id: Set(uuid::Uuid::new_v4()),
                 provider_id: Set(self.provider.id),
                 requested_role: Set("admin".to_string()),
                 granted_role: Set("user".to_string()),
@@ -362,7 +381,8 @@ mod tests {
             }
             .insert(self.db.as_ref())
             .await
-            .unwrap();
+            .unwrap()
+            .request_id
         }
 
         async fn is_admin(&self, user_id: i32) -> bool {
@@ -391,14 +411,20 @@ mod tests {
             return;
         };
         let target = fx.user("target", RoleType::User).await;
-        fx.pending(&target).await;
+        let request_id = fx.pending(&target).await;
         for (method, uri) in [
             ("GET", "/users/sso-role-elevations".to_string()),
             (
                 "POST",
-                format!("/users/{}/sso-role-elevation/confirm", target.id),
+                format!(
+                    "/users/{}/sso-role-elevation/{request_id}/confirm",
+                    target.id
+                ),
             ),
-            ("DELETE", format!("/users/{}/sso-role-elevation", target.id)),
+            (
+                "DELETE",
+                format!("/users/{}/sso-role-elevation/{request_id}", target.id),
+            ),
         ] {
             let (status, body) = send(&fx.app, method, &uri, None, None).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}: {body}");
@@ -415,14 +441,20 @@ mod tests {
         let plain = fx.user("plain", RoleType::User).await;
         let cookie = session_cookie(&fx.state, plain.id).await;
         let target = fx.user("target", RoleType::User).await;
-        fx.pending(&target).await;
+        let request_id = fx.pending(&target).await;
         for (method, uri) in [
             ("GET", "/users/sso-role-elevations".to_string()),
             (
                 "POST",
-                format!("/users/{}/sso-role-elevation/confirm", target.id),
+                format!(
+                    "/users/{}/sso-role-elevation/{request_id}/confirm",
+                    target.id
+                ),
             ),
-            ("DELETE", format!("/users/{}/sso-role-elevation", target.id)),
+            (
+                "DELETE",
+                format!("/users/{}/sso-role-elevation/{request_id}", target.id),
+            ),
         ] {
             let (status, body) = send(&fx.app, method, &uri, Some(("cookie", &cookie)), None).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
@@ -441,7 +473,7 @@ mod tests {
         let admin = fx.user("admin", RoleType::Admin).await;
         let cookie = session_cookie(&fx.state, admin.id).await;
         let target = fx.user("target", RoleType::User).await;
-        fx.pending(&target).await;
+        let request_id = fx.pending(&target).await;
         let neighbour = fx.user("neighbour", RoleType::User).await;
         fx.pending(&neighbour).await;
 
@@ -455,6 +487,13 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["total"], 2, "{body}");
+        assert!(
+            body["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["user_id"] == target.id
+                    && item["request_id"] == request_id.to_string())),
+            "the list names each request: {body}"
+        );
         let item = &body["items"][0];
         assert_eq!(item["provider_name"], "Company directory", "{body}");
         assert_eq!(item["requested_role"], "admin", "{body}");
@@ -469,7 +508,10 @@ mod tests {
         let (status, body) = send(
             &fx.app,
             "POST",
-            &format!("/users/{}/sso-role-elevation/confirm", target.id),
+            &format!(
+                "/users/{}/sso-role-elevation/{request_id}/confirm",
+                target.id
+            ),
             Some(("cookie", &cookie)),
             None,
         )
@@ -489,13 +531,17 @@ mod tests {
         assert_eq!(events[0].operation_type, "SSO_ROLE_ELEVATION_CONFIRMED");
         assert_eq!(events[0].user_id, Some(admin.id));
         assert_eq!(events[0].data["target_user_id"], target.id);
+        assert_eq!(events[0].data["request_id"], request_id.to_string());
         assert_eq!(events[0].data["role"], "admin");
 
         // Spent: a second confirmation finds nothing.
         let (status, body) = send(
             &fx.app,
             "POST",
-            &format!("/users/{}/sso-role-elevation/confirm", target.id),
+            &format!(
+                "/users/{}/sso-role-elevation/{request_id}/confirm",
+                target.id
+            ),
             Some(("cookie", &cookie)),
             None,
         )
@@ -519,12 +565,12 @@ mod tests {
         let admin = fx.user("admin", RoleType::Admin).await;
         let cookie = session_cookie(&fx.state, admin.id).await;
         let target = fx.user("target", RoleType::User).await;
-        fx.pending(&target).await;
+        let request_id = fx.pending(&target).await;
 
         let (status, body) = send(
             &fx.app,
             "DELETE",
-            &format!("/users/{}/sso-role-elevation", target.id),
+            &format!("/users/{}/sso-role-elevation/{request_id}", target.id),
             Some(("cookie", &cookie)),
             None,
         )
@@ -538,6 +584,54 @@ mod tests {
         assert_eq!(events[0].operation_type, "SSO_ROLE_ELEVATION_DISMISSED");
     }
 
+    /// A decision is for the request the administrator saw. One sent for a
+    /// request a later sign-in replaced answers 409 and leaves the new one
+    /// open, and nothing is audited.
+    #[tokio::test]
+    async fn a_decision_on_a_replaced_request_is_refused() {
+        let Some(fx) = fixture().await else {
+            return;
+        };
+        let admin = fx.user("admin", RoleType::Admin).await;
+        let cookie = session_cookie(&fx.state, admin.id).await;
+        let target = fx.user("target", RoleType::User).await;
+        let request_id = fx.pending(&target).await;
+        let mut replaced: sso_role_elevations::ActiveModel =
+            sso_role_elevations::Entity::find_by_id(target.id)
+                .one(fx.db.as_ref())
+                .await
+                .unwrap()
+                .unwrap()
+                .into();
+        replaced.request_id = Set(uuid::Uuid::new_v4());
+        replaced.update(fx.db.as_ref()).await.unwrap();
+
+        for (method, uri) in [
+            (
+                "POST",
+                format!(
+                    "/users/{}/sso-role-elevation/{request_id}/confirm",
+                    target.id
+                ),
+            ),
+            (
+                "DELETE",
+                format!("/users/{}/sso-role-elevation/{request_id}", target.id),
+            ),
+        ] {
+            let (status, body) = send(&fx.app, method, &uri, Some(("cookie", &cookie)), None).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{method} {uri}: {body}");
+            assert_eq!(
+                body["type"], "https://temps.sh/probs/role-request-replaced",
+                "{body}"
+            );
+            assert_problem(&body);
+        }
+        assert!(fx.open(target.id).await, "the new request still waits");
+        assert!(!fx.is_admin(target.id).await);
+        assert!(fx.audit.events().is_empty());
+    }
+
     #[tokio::test]
     async fn an_admin_cannot_confirm_their_own_request() {
         let Some(fx) = fixture().await else {
@@ -545,11 +639,14 @@ mod tests {
         };
         let admin = fx.user("admin", RoleType::Admin).await;
         let cookie = session_cookie(&fx.state, admin.id).await;
-        fx.pending(&admin).await;
+        let request_id = fx.pending(&admin).await;
         let (status, body) = send(
             &fx.app,
             "POST",
-            &format!("/users/{}/sso-role-elevation/confirm", admin.id),
+            &format!(
+                "/users/{}/sso-role-elevation/{request_id}/confirm",
+                admin.id
+            ),
             Some(("cookie", &cookie)),
             None,
         )
@@ -570,12 +667,15 @@ mod tests {
         enrolled.mfa_enabled = Set(true);
         enrolled.update(fx.db.as_ref()).await.unwrap();
         let target = fx.user("target", RoleType::User).await;
-        fx.pending(&target).await;
+        let request_id = fx.pending(&target).await;
 
         let (status, body) = send(
             &fx.app,
             "POST",
-            &format!("/users/{}/sso-role-elevation/confirm", target.id),
+            &format!(
+                "/users/{}/sso-role-elevation/{request_id}/confirm",
+                target.id
+            ),
             Some(("cookie", &cookie)),
             None,
         )

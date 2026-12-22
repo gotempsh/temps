@@ -8573,7 +8573,9 @@ mod tests {
     #[tokio::test]
     async fn the_session_lifetime_is_saved_in_range_and_refused_outside_it() {
         use tower::ServiceExt;
-        if !temps_test_utils::docker_available().await {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
             eprintln!("Skipping session lifetime settings test: Docker unavailable");
             return;
         }

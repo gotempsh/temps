@@ -7,7 +7,8 @@
 //! Nullable and without a default: adding it is a catalog-only change that
 //! neither rewrites nor scans `sessions`, and the sessions that already exist
 //! honestly have no known issue time. New sessions set it in code. `down`
-//! drops it; the previous binary never reads it.
+//! drops it and with it the recorded issue times; the previous binary neither
+//! reads nor writes the column, so the sessions it issues have none.
 
 use sea_orm_migration::prelude::*;
 

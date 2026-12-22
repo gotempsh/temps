@@ -27,7 +27,10 @@ use crate::audit::{
     OidcRoleMappingCreatedAudit, OidcRoleMappingDeletedAudit,
 };
 use crate::oidc_errors::OidcError;
-use crate::oidc_service::{OidcLoginStart, OidcService, SignInCredential, LOGIN_STATE_TTL_MINUTES};
+use crate::oidc_service::{
+    OidcLoginStart, OidcService, ProviderEditAuthority, ProviderUpdate, SignInCredential,
+    LOGIN_STATE_TTL_MINUTES,
+};
 use crate::oidc_types::{
     provider_to_response, provider_user_to_response, CreateOidcProviderRequest,
     CreateOidcRoleMappingRequest, OidcProviderResponse, OidcProviderSummary,
@@ -679,6 +682,11 @@ fn login_error_code_for(err: &OidcError) -> &'static str {
         OidcError::UserNotFound { .. }
         | OidcError::UserDeleted { .. }
         | OidcError::RoleElevationNotFound { .. } => "user_unavailable",
+        // Answers to an administrator's request, never to a sign-in.
+        OidcError::RoleElevationReplaced { .. }
+        | OidcError::RoleElevationProviderDisabled { .. } => "role_request_unavailable",
+        OidcError::ProviderEditUnlinksUsers { .. } => "provider_conflict",
+        OidcError::ProviderEditNeedsUsersManage { .. } => "insufficient_role",
         OidcError::Database(_) => "internal_error",
     }
 }
@@ -691,7 +699,7 @@ async fn keep_credential(
     state: &AuthState,
     provider_id: i32,
     user_id: i32,
-    subject: &str,
+    identity_id: i32,
     credential: SignInCredential<'_>,
 ) -> Result<(), OidcError> {
     state
@@ -700,7 +708,7 @@ async fn keep_credential(
         .await?;
     state
         .oidc_service
-        .assert_identity_bound_for_credential(user_id, provider_id, subject, credential)
+        .assert_identity_bound_for_credential(user_id, provider_id, identity_id, credential)
         .await
 }
 
@@ -739,18 +747,19 @@ async fn complete_oidc_login(
         .await?;
     let resolved = state
         .oidc_service
-        .resolve_user(login_state.provider_id, &claims.claims, &claims.raw_claims)
+        .resolve_verified_user(&provider, &claims.claims, &claims.raw_claims)
         .await?;
     crate::sso_audit::record_linked_sign_in(state, metadata, &provider, &resolved).await;
     crate::sso_audit::record_pending_elevation(state, metadata, &provider, &resolved).await;
-    let user = resolved.user;
+    crate::sso_audit::record_last_admin_kept(state, metadata, &provider, &resolved).await;
     // The identity this sign-in resolved the account through. Each of the
     // three credentials this callback can issue (the required password
     // change, the pending MFA challenge and the session) goes through
     // `keep_credential`, which keeps it only while the provider is live and
     // this identity is still bound to the account, so a provider revocation
     // or a link reset that lands while this request runs ends it too.
-    let subject = claims.claims.subject().as_str().to_owned();
+    let identity_id = resolved.identity_id;
+    let user = resolved.user;
 
     let return_to = OidcService::sanitize_return_to(login_state.return_to);
 
@@ -777,7 +786,7 @@ async fn complete_oidc_login(
             state,
             provider.id,
             user.id,
-            &subject,
+            identity_id,
             SignInCredential::RequiredPasswordChange(&reset_token),
         )
         .await?;
@@ -865,7 +874,7 @@ async fn complete_oidc_login(
             state,
             provider.id,
             user.id,
-            &subject,
+            identity_id,
             SignInCredential::Session(&mfa_token),
         )
         .await?;
@@ -962,7 +971,7 @@ async fn complete_oidc_login(
         state,
         provider.id,
         user.id,
-        &subject,
+        identity_id,
         SignInCredential::Session(&session_token),
     )
     .await?;
@@ -1012,6 +1021,8 @@ fn redirect_login_error(reason: &str) -> Response {
     request_body = CreateOidcProviderRequest,
     responses(
         (status = 201, description = "OIDC provider created", body = OidcProviderResponse),
+        (status = 401, description = "Unauthorized", body = temps_core::problemdetails::ProblemDetails),
+        (status = 403, description = "settings:write and users:manage required: a provider decides who can sign in and with what role", body = temps_core::problemdetails::ProblemDetails),
         (status = 409, description = "Another OIDC provider already uses that name")
     ),
     tag = "Authentication",
@@ -1024,6 +1035,10 @@ pub async fn create_oidc_provider(
     Json(request): Json<CreateOidcProviderRequest>,
 ) -> Result<(StatusCode, Json<OidcProviderResponse>), Problem> {
     permission_guard!(auth, SettingsWrite);
+    // SECURITY: a provider decides who can sign in and with what role, so
+    // adding one can create an administrator: the permission that creating
+    // that user directly takes. API keys are not asked for a step-up.
+    permission_guard!(auth, UsersManage);
     crate::require_sensitive_action(
         state.sensitive_action_authorizer.as_ref(),
         &auth,
@@ -1116,12 +1131,28 @@ pub async fn get_oidc_provider(
     Ok(Json(provider_to_response(&provider)))
 }
 
+/// Change an OIDC provider.
+///
+/// `settings:write` changes the name and template and can turn the provider
+/// off. Every other field, and turning it on, decides who can sign in or with
+/// what role and also takes `users:manage`.
+///
+/// Turning the provider off ends the sessions and role requests it is
+/// responsible for. Changing `issuer_url` to another issuer (or, for Microsoft
+/// Entra ID, `client_id`) does the same and unlinks every user, who then
+/// links again at their next sign-in: the new issuer's subjects are not the
+/// old one's. While users are linked, such a change is refused until it is
+/// sent with `unlink_users: true`.
 #[utoipa::path(
     patch,
     path = "/admin/oidc/providers/{provider_id}",
     request_body = UpdateOidcProviderRequest,
     responses(
-        (status = 200, description = "OIDC provider updated", body = OidcProviderResponse)
+        (status = 200, description = "OIDC provider updated", body = OidcProviderResponse),
+        (status = 401, description = "Unauthorized", body = temps_core::problemdetails::ProblemDetails),
+        (status = 403, description = "settings:write required, and users:manage for a change that decides who can sign in or with what role", body = temps_core::problemdetails::ProblemDetails),
+        (status = 404, description = "OIDC provider not found", body = temps_core::problemdetails::ProblemDetails),
+        (status = 409, description = "The change would unlink users and unlink_users is not set, or the provider or its new issuer is managed by Temps Cloud", body = temps_core::problemdetails::ProblemDetails)
     ),
     tag = "Authentication",
     security(("bearer_auth" = []))
@@ -1187,27 +1218,43 @@ pub async fn update_oidc_provider(
         fields_changed.push("confirm_privileged_roles".to_string());
     }
 
-    let provider = state
-        .oidc_service
-        .update_provider(provider_id, request)
-        .await?;
-
-    if let Err(e) = state
-        .audit_service
-        .create_audit_log(&OidcProviderUpdatedAudit {
-            context: AuditContext {
-                user_id: auth.user_id(),
-                ip_address: Some(metadata.ip_address.to_string()),
-                user_agent: metadata.user_agent.as_str().to_string(),
-            },
+    // SECURITY: `settings:write` alone changes labels and turns a provider
+    // off. Anything that decides who can sign in or with what role takes
+    // `users:manage`; the service tells the two apart on the stored row.
+    let authority = if auth.has_permission(&crate::permissions::Permission::UsersManage) {
+        ProviderEditAuthority::SignInRules
+    } else {
+        ProviderEditAuthority::LabelsOnly
+    };
+    let context = AuditContext {
+        user_id: auth.user_id(),
+        ip_address: Some(metadata.ip_address.to_string()),
+        user_agent: metadata.user_agent.as_str().to_string(),
+    };
+    // The edit and its audit entry run to the end even if the client leaves.
+    let provider = crate::handler_task::run_to_completion("update an OIDC provider", async move {
+        let ProviderUpdate { provider, ended } = state
+            .oidc_service
+            .update_provider(provider_id, request, authority)
+            .await?;
+        let audit = OidcProviderUpdatedAudit {
+            context,
             provider_id: provider.id,
             name: provider.name.clone(),
             fields_changed,
-        })
-        .await
-    {
-        error!("Failed to create OIDC provider update audit log: {}", e);
-    }
+            identities_unlinked: ended.identities_unlinked,
+            role_requests_withdrawn: ended.role_requests_withdrawn,
+            sessions_revoked: ended.sessions_revoked,
+        };
+        if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+            error!(
+                provider_id,
+                "Failed to create OIDC provider update audit log: {e}"
+            );
+        }
+        Ok(provider)
+    })
+    .await?;
 
     Ok(Json(provider_to_response(&provider)))
 }
@@ -1232,25 +1279,29 @@ pub async fn delete_oidc_provider(
     // tolerate a 404 here only by letting it propagate through the
     // delete call itself.
     let provider = state.oidc_service.get_provider(provider_id).await?;
-
-    state.oidc_service.delete_provider(provider_id).await?;
-
-    if let Err(e) = state
-        .audit_service
-        .create_audit_log(&OidcProviderDeletedAudit {
-            context: AuditContext {
-                user_id: auth.user_id(),
-                ip_address: Some(metadata.ip_address.to_string()),
-                user_agent: metadata.user_agent.as_str().to_string(),
-            },
-            provider_id: provider.id,
-            name: provider.name,
-            issuer_url: provider.issuer_url,
-        })
-        .await
-    {
-        error!("Failed to create OIDC provider delete audit log: {}", e);
-    }
+    let audit = OidcProviderDeletedAudit {
+        context: AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.to_string()),
+            user_agent: metadata.user_agent.as_str().to_string(),
+        },
+        provider_id: provider.id,
+        name: provider.name,
+        issuer_url: provider.issuer_url,
+    };
+    // The deletion and its audit entry run to the end even if the client
+    // leaves.
+    crate::handler_task::run_to_completion("delete an OIDC provider", async move {
+        state.oidc_service.delete_provider(provider_id).await?;
+        if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+            error!(
+                provider_id,
+                "Failed to create OIDC provider delete audit log: {e}"
+            );
+        }
+        Ok(())
+    })
+    .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1300,7 +1351,7 @@ pub async fn test_oidc_provider(
         temps_core::PageQuery
     ),
     responses(
-        (status = 200, description = "One page of the users who sign in through this OIDC provider, newest first", body = OidcProviderUserList),
+        (status = 200, description = "One page of the users linked to an identity at this OIDC provider, newest first", body = OidcProviderUserList),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Provider not found")
@@ -1320,15 +1371,18 @@ pub async fn list_oidc_provider_users(
         .list_users_for_provider(provider_id, page)
         .await?;
     Ok(Json(OidcProviderUserList::new(
-        users.iter().map(provider_user_to_response).collect(),
+        users
+            .into_iter()
+            .map(|(user, subject)| provider_user_to_response(user, subject))
+            .collect(),
         total,
         page,
     )))
 }
 
 temps_core::paginated_response!(
-    /// One page of the users who sign in through an OIDC provider, newest
-    /// first.
+    /// One page of the users linked to an identity at an OIDC provider,
+    /// newest first.
     OidcProviderUserList,
     OidcProviderUserResponse
 );
@@ -1357,7 +1411,9 @@ pub async fn list_oidc_role_mappings(
     path = "/admin/oidc/providers/{provider_id}/role-mappings",
     request_body = CreateOidcRoleMappingRequest,
     responses(
-        (status = 201, description = "Role mapping created", body = OidcRoleMappingResponse)
+        (status = 201, description = "Role mapping created", body = OidcRoleMappingResponse),
+        (status = 401, description = "Unauthorized", body = temps_core::problemdetails::ProblemDetails),
+        (status = 403, description = "settings:write and users:manage required", body = temps_core::problemdetails::ProblemDetails)
     ),
     tag = "Authentication",
     security(("bearer_auth" = []))
@@ -1370,6 +1426,8 @@ pub async fn create_oidc_role_mapping(
     Json(request): Json<CreateOidcRoleMappingRequest>,
 ) -> Result<(StatusCode, Json<OidcRoleMappingResponse>), Problem> {
     permission_guard!(auth, SettingsWrite);
+    // SECURITY: a mapping grants a role to everyone in a directory group.
+    permission_guard!(auth, UsersManage);
     crate::require_sensitive_action(
         state.sensitive_action_authorizer.as_ref(),
         &auth,
@@ -1406,7 +1464,11 @@ pub async fn create_oidc_role_mapping(
 #[utoipa::path(
     delete,
     path = "/admin/oidc/role-mappings/{mapping_id}",
-    responses((status = 204, description = "Role mapping deleted")),
+    responses(
+        (status = 204, description = "Role mapping deleted"),
+        (status = 401, description = "Unauthorized", body = temps_core::problemdetails::ProblemDetails),
+        (status = 403, description = "settings:write and users:manage required", body = temps_core::problemdetails::ProblemDetails)
+    ),
     tag = "Authentication",
     security(("bearer_auth" = []))
 )]
@@ -1417,6 +1479,9 @@ pub async fn delete_oidc_role_mapping(
     Path(mapping_id): Path<i32>,
 ) -> Result<StatusCode, Problem> {
     permission_guard!(auth, SettingsWrite);
+    // SECURITY: removing a mapping changes roles too, down or, when it was
+    // shadowing one with a lower priority, up.
+    permission_guard!(auth, UsersManage);
     crate::require_sensitive_action(
         state.sensitive_action_authorizer.as_ref(),
         &auth,
@@ -2284,7 +2349,7 @@ mod login_binding_http_tests {
         }
     }
 
-    /// A user who signs in through `provider_id`, created `offset` minutes
+    /// A user linked at `provider_id`, created `offset` minutes
     /// after a fixed point so the order is deterministic.
     async fn oidc_provider_user(
         db: &sea_orm::DatabaseConnection,
@@ -2294,7 +2359,7 @@ mod login_binding_http_tests {
     ) {
         let at = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap()
             + chrono::Duration::minutes(offset);
-        temps_entities::users::ActiveModel {
+        let user = temps_entities::users::ActiveModel {
             email: Set(email.to_string()),
             name: Set(email.to_string()),
             email_verified: Set(true),
@@ -2308,6 +2373,225 @@ mod login_binding_http_tests {
         .insert(db)
         .await
         .expect("insert provider user");
+        temps_entities::user_oidc_identities::ActiveModel {
+            user_id: Set(user.id),
+            provider_id: Set(provider_id),
+            subject: Set(format!("subject-{email}")),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("link provider user");
+    }
+
+    /// A provider decides who can sign in and with what role, so creating
+    /// one, changing any such rule and writing its role mappings take
+    /// `users:manage`, as creating an administrator directly does. A key that
+    /// holds `settings:write` alone changes labels and turns it off.
+    #[tokio::test]
+    async fn sign_in_rules_take_users_manage_and_labels_do_not() {
+        let Some(db) = test_db().await else {
+            return;
+        };
+        let state = auth_state(db.db.clone());
+        let provider = state
+            .oidc_service
+            .create_provider(provider_request(
+                "Directory",
+                "https://issuer.example.com",
+                true,
+            ))
+            .await
+            .expect("create provider");
+        let mapping = state
+            .oidc_service
+            .create_role_mapping(
+                provider.id,
+                CreateOidcRoleMappingRequest {
+                    priority: 1,
+                    idp_group: "staff".to_string(),
+                    role: "user".to_string(),
+                },
+            )
+            .await
+            .expect("create mapping");
+        let owner =
+            crate::http_test_support::insert_user(db.db.as_ref(), "key-owner@example.test").await;
+        let app = configure_oidc_routes()
+            .layer(axum::middleware::from_fn(
+                crate::http_test_support::insert_request_metadata,
+            ))
+            .with_state(state.clone());
+        let key = |permissions: Vec<crate::permissions::Permission>| {
+            crate::AuthContext::new_api_key(
+                owner.clone(),
+                None,
+                Some(permissions),
+                "automation".to_string(),
+                7,
+            )
+        };
+        let settings_only = || key(vec![crate::permissions::Permission::SettingsWrite]);
+        let both = || {
+            key(vec![
+                crate::permissions::Permission::SettingsWrite,
+                crate::permissions::Permission::UsersManage,
+            ])
+        };
+        let send =
+            |method: &str, uri: String, auth: crate::AuthContext, body: serde_json::Value| {
+                let app = app.clone();
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                request.extensions_mut().insert(auth);
+                async move {
+                    let response = app.oneshot(request).await.unwrap();
+                    let status = response.status();
+                    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    (
+                        status,
+                        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default(),
+                    )
+                }
+            };
+        let one = format!("/admin/oidc/providers/{}", provider.id);
+        let mappings = format!("{one}/role-mappings");
+        let new_provider = serde_json::json!({
+            "name": "Second",
+            "issuer_url": "https://second.example.com",
+            "client_id": "client",
+            "client_secret": "secret",
+        });
+        let new_mapping = serde_json::json!({
+            "priority": 2, "idp_group": "everyone", "role": "admin"
+        });
+
+        // The takeover: point the provider at one's own issuer, or loosen a
+        // rule, then sign in as a new administrator.
+        for edit in [
+            serde_json::json!({ "issuer_url": "https://attacker.example.net" }),
+            serde_json::json!({ "client_id": "other" }),
+            serde_json::json!({ "client_secret": "other" }),
+            serde_json::json!({ "scopes": "openid groups" }),
+            serde_json::json!({ "group_claim": "other" }),
+            serde_json::json!({ "role_claim": "other" }),
+            serde_json::json!({ "default_role": "admin" }),
+            serde_json::json!({ "jit_provisioning": !provider.jit_provisioning }),
+            serde_json::json!({ "trust_idp_email": !provider.trust_idp_email }),
+            serde_json::json!({
+                "confirm_privileged_roles": !provider.confirm_privileged_roles
+            }),
+            // A label in the same request does not carry the rule through.
+            serde_json::json!({ "name": "Renamed", "default_role": "admin" }),
+        ] {
+            let (status, body) = send("PATCH", one.clone(), settings_only(), edit.clone()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{edit}: {body}");
+            assert!(
+                body["detail"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("users:manage"),
+                "{edit}: {body}"
+            );
+            assert_eq!(body["required_permission"], "users:manage", "{body}");
+        }
+        assert_eq!(
+            state.oidc_service.get_provider(provider.id).await.unwrap(),
+            provider,
+            "a refused edit changes nothing"
+        );
+        for (method, uri, body) in [
+            (
+                "POST",
+                "/admin/oidc/providers".to_string(),
+                new_provider.clone(),
+            ),
+            ("POST", mappings.clone(), new_mapping.clone()),
+            (
+                "DELETE",
+                format!("/admin/oidc/role-mappings/{}", mapping.id),
+                serde_json::Value::Null,
+            ),
+        ] {
+            let (status, answer) = send(method, uri.clone(), settings_only(), body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {answer}");
+        }
+        assert_eq!(
+            state
+                .oidc_service
+                .list_role_mappings(provider.id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Labels, with unchanged rules sent along as a form does, and
+        // turning the provider off.
+        let (status, body) = send(
+            "PATCH",
+            one.clone(),
+            settings_only(),
+            serde_json::json!({
+                "name": "Company directory",
+                "template": "okta",
+                "issuer_url": "https://issuer.example.com",
+                "default_role": provider.default_role,
+                "enabled": true,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["name"], "Company directory", "{body}");
+        let (status, body) = send(
+            "PATCH",
+            one.clone(),
+            settings_only(),
+            serde_json::json!({ "enabled": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // Turning it back on lets people sign in.
+        let on = serde_json::json!({ "enabled": true });
+        let (status, body) = send("PATCH", one.clone(), settings_only(), on.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        // With both permissions every one of these goes through, and
+        // `users:manage` alone does not replace `settings:write`.
+        let (status, body) = send(
+            "PATCH",
+            one.clone(),
+            key(vec![crate::permissions::Permission::UsersManage]),
+            on.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = send("PATCH", one, both(), on).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = send(
+            "POST",
+            "/admin/oidc/providers".to_string(),
+            both(),
+            new_provider,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, body) = send("POST", mappings, both(), new_mapping).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, body) = send(
+            "DELETE",
+            format!("/admin/oidc/role-mappings/{}", mapping.id),
+            both(),
+            serde_json::Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     }
 
     /// An admin reads one provider with its secret masked; a missing one is

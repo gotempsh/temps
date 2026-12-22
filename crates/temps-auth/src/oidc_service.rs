@@ -29,11 +29,11 @@ use crate::oidc_errors::OidcError;
 
 mod cloud_sessions;
 mod identity;
+mod provider_change;
 mod role_elevation;
 use crate::oidc_types::{
     derive_provider_slug, role_mapping_to_response, CreateOidcProviderRequest,
     CreateOidcRoleMappingRequest, OidcProviderSummary, OidcRoleMappingResponse,
-    UpdateOidcProviderRequest,
 };
 use crate::user_service::UserService;
 pub use cloud_sessions::{
@@ -42,15 +42,17 @@ pub use cloud_sessions::{
 };
 pub use identity::{
     LinkedIdentity, OidcResolution, OidcResolvedUser, SignInCredential, SsoLinkReset,
-    SsoLinkStatus, SSO_LINK_PERMIT_MINUTES,
+    SsoLinkStatus, WithheldLink, SSO_LINK_PERMIT_MINUTES,
 };
+pub use provider_change::{ProviderAccessEnded, ProviderEditAuthority, ProviderUpdate};
+pub(crate) use role_elevation::withdraw_role_request;
 pub use role_elevation::{PendingElevation, ResolvedElevation, RoleElevationView};
 use temps_core::EncryptionService;
 use temps_entities::oidc_login_states;
 use temps_entities::oidc_providers;
 use temps_entities::oidc_role_mappings;
 use temps_entities::types::RoleType;
-use temps_entities::users;
+use temps_entities::{user_oidc_identities, users};
 
 pub(crate) const LOGIN_STATE_TTL_MINUTES: i64 = 10;
 const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(3600);
@@ -423,7 +425,7 @@ impl OidcService {
         // pair, but logins through it skip the role gate entirely. Only
         // `upsert_managed_cloud_provider` may ever create or touch the row
         // for this issuer.
-        self.assert_issuer_not_shadowing_managed_cloud_provider(&issuer_url)
+        Self::assert_issuer_not_shadowing_managed_cloud_provider(self.db.as_ref(), &issuer_url)
             .await?;
         let encrypted_secret = self
             .encryption_service
@@ -456,99 +458,6 @@ impl OidcService {
         Ok(provider)
     }
 
-    pub async fn update_provider(
-        &self,
-        provider_id: i32,
-        request: UpdateOidcProviderRequest,
-    ) -> Result<oidc_providers::Model, OidcError> {
-        let provider = self.get_provider(provider_id).await?;
-        // ADR-045 §4: the Cloud-managed console-access provider's credentials
-        // are rotated by Cloud's own provisioning path
-        // (`ConsoleOidcConfig`/`upsert_managed_cloud_provider`), not by an
-        // operator editing this row by hand — mirrors
-        // `s3_sources.managed_by_cloud`'s edit guard in `temps-backup`.
-        if provider.managed_by_cloud {
-            return Err(OidcError::ManagedByCloudEdit {
-                provider_id: provider.id,
-                name: provider.name,
-            });
-        }
-        let mut active: oidc_providers::ActiveModel = provider.into();
-
-        if let Some(name) = request.name {
-            active.name = Set(name.trim().to_string());
-        }
-        if let Some(issuer_url) = request.issuer_url {
-            let issuer_url = normalize_issuer_url(&issuer_url)?;
-            // SECURITY: same guard as `create_provider` -- an ordinary
-            // provider's issuer must never be edited to shadow the
-            // Cloud-managed provider's issuer either.
-            self.assert_issuer_not_shadowing_managed_cloud_provider(&issuer_url)
-                .await?;
-            active.issuer_url = Set(issuer_url);
-        }
-        if let Some(client_id) = request.client_id {
-            active.client_id = Set(client_id.trim().to_string());
-        }
-        if let Some(client_secret) = request.client_secret {
-            let encrypted_secret = self
-                .encryption_service
-                .encrypt_string(client_secret.expose())
-                .map_err(|e| OidcError::DiscoveryFailed {
-                    issuer: "local".into(),
-                    reason: format!("failed to encrypt client secret: {e}"),
-                })?;
-            active.client_secret_encrypted = Set(encrypted_secret);
-        }
-        if let Some(scopes) = request.scopes {
-            // Mirror create_provider: a PATCH that sets scopes to "" or
-            // whitespace gets the OIDC-minimum default instead of silently
-            // persisting an empty string (which then makes start_login send
-            // an empty scopes vector and breaks login on strict IdPs).
-            active.scopes = Set(normalize_scopes(&scopes));
-        }
-        if let Some(jit_provisioning) = request.jit_provisioning {
-            active.jit_provisioning = Set(jit_provisioning);
-        }
-        // Track whether this PATCH is *disabling* a previously-enabled
-        // provider so we can revoke active sessions after the update.
-        // Same reasoning as `delete_provider`: an admin disabling a
-        // provider in an incident expects the SSO-linked users to
-        // lose access right away, not at session-cookie expiry.
-        let was_enabled = matches!(active.enabled, sea_orm::ActiveValue::Unchanged(true));
-        let disabling = matches!(request.enabled, Some(false)) && was_enabled;
-        if let Some(enabled) = request.enabled {
-            active.enabled = Set(enabled);
-        }
-        if let Some(template) = request.template {
-            active.template = Set(normalize_template(&template));
-        }
-        if let Some(group_claim) = request.group_claim {
-            active.group_claim = Set(normalize_claim_name(&group_claim, "groups"));
-        }
-        if let Some(role_claim) = request.role_claim {
-            active.role_claim = Set(normalize_claim_name(&role_claim, "roles"));
-        }
-        if let Some(default_role) = request.default_role {
-            active.default_role = Set(parse_sso_role(&default_role)?.as_str().to_string());
-        }
-        if let Some(trust_idp_email) = request.trust_idp_email {
-            active.trust_idp_email = Set(trust_idp_email);
-        }
-        if let Some(confirm_privileged_roles) = request.confirm_privileged_roles {
-            active.confirm_privileged_roles = Set(confirm_privileged_roles);
-        }
-
-        let updated = active.update(self.db.as_ref()).await?;
-        self.discovery_cache.lock().await.remove(&provider_id);
-
-        if disabling {
-            Self::revoke_sessions_for_provider(self.db.as_ref(), provider_id).await?;
-        }
-
-        Ok(updated)
-    }
-
     /// Delete every active `sessions` row owned by a user linked to
     /// `provider_id`. Used when a provider is deleted or disabled so
     /// SSO-linked users lose access immediately rather than at
@@ -564,7 +473,7 @@ impl OidcService {
     async fn revoke_sessions_for_provider<C: ConnectionTrait>(
         conn: &C,
         provider_id: i32,
-    ) -> Result<(), OidcError> {
+    ) -> Result<u64, OidcError> {
         // Single-statement: DELETE … WHERE user_id IN (SELECT …).
         // Sea-ORM has no first-class subquery DELETE; raw SQL is
         // both safer (one round-trip, one lock) and clearer here.
@@ -596,30 +505,34 @@ impl OidcService {
             "Revoked SSO sessions and ingress login grants for provider"
         );
 
-        Ok(())
+        Ok(result.rows_affected())
     }
 
-    /// Users that have logged in via this provider (matched by
-    /// `users.oidc_provider_id`). Returns soft-deleted users filtered out.
-    /// One page of the active users who sign in through a provider, newest
-    /// first, with the total.
+    /// One page of the active users linked to an identity at a provider,
+    /// newest first, each with their subject there, and the total: the users
+    /// who would link again if the provider changed to another issuer.
     pub async fn list_users_for_provider(
         &self,
         provider_id: i32,
         page: temps_core::PageQuery,
-    ) -> Result<(Vec<users::Model>, u64), OidcError> {
-        use sea_orm::PaginatorTrait;
-
+    ) -> Result<(Vec<(users::Model, String)>, u64), OidcError> {
         self.get_provider(provider_id).await?;
         let (_, page_size) = page.normalize();
-        let paginator = users::Entity::find()
-            .filter(users::Column::OidcProviderId.eq(provider_id))
+        let paginator = user_oidc_identities::Entity::find()
+            .find_also_related(users::Entity)
+            .filter(user_oidc_identities::Column::ProviderId.eq(provider_id))
             .filter(users::Column::DeletedAt.is_null())
             .order_by_desc(users::Column::CreatedAt)
             .order_by_desc(users::Column::Id)
             .paginate(self.db.as_ref(), page_size);
         let total = paginator.num_items().await?;
-        Ok((paginator.fetch_page(page.page_index()).await?, total))
+        let users = paginator
+            .fetch_page(page.page_index())
+            .await?
+            .into_iter()
+            .filter_map(|(identity, user)| Some((user?, identity.subject)))
+            .collect();
+        Ok((users, total))
     }
 
     pub async fn delete_provider(&self, provider_id: i32) -> Result<(), OidcError> {
@@ -650,8 +563,8 @@ impl OidcService {
         // of that handshake.
         let txn = self.db.begin().await?;
         Self::lock_provider_for_write(&txn, provider_id).await?;
-        Self::purge_provider_login_states(&txn, provider_id).await?;
-        Self::revoke_sessions_for_provider(&txn, provider_id).await?;
+        // The row's own dependants (identities, role mappings) go with it.
+        provider_change::end_provider_access(&txn, provider_id).await?;
         oidc_providers::Entity::delete_by_id(provider.id)
             .exec(&txn)
             .await?;
@@ -787,11 +700,11 @@ impl OidcService {
     /// issuer conservatively without a trailing slash closes that gap
     /// regardless of the provider name or template. OIDC discovery still
     /// preserves the exact issuer required for metadata verification.
-    async fn assert_issuer_not_shadowing_managed_cloud_provider(
-        &self,
+    async fn assert_issuer_not_shadowing_managed_cloud_provider<C: ConnectionTrait>(
+        conn: &C,
         issuer_url: &str,
     ) -> Result<(), OidcError> {
-        if let Some(managed) = self.managed_cloud_provider().await? {
+        if let Some(managed) = Self::managed_cloud_provider_on(conn).await? {
             if managed.issuer_url.trim_end_matches('/') == issuer_url.trim_end_matches('/') {
                 return Err(OidcError::IssuerMatchesManagedCloudProvider {
                     issuer_url: issuer_url.to_string(),
@@ -869,6 +782,7 @@ impl OidcService {
         let provider = match existing {
             Some(existing) => {
                 let provider_id = existing.id;
+                let previous = existing.clone();
                 // SECURITY: only ever converges the row that is *already*
                 // `managed_by_cloud` — an ordinary provider is never adopted
                 // into managed status (that would silently take an operator's
@@ -881,6 +795,12 @@ impl OidcService {
                 active.enabled = Set(true);
                 active.trust_idp_email = Set(false);
                 let updated = active.update(&txn).await?;
+                // Cloud moved console access to another issuer: a subject
+                // bound at the old one is not the same person at the new
+                // one. Rotating the client or its secret changes nobody.
+                if !provider_change::vouches_for_same_people(&previous, &updated) {
+                    provider_change::unlink_provider(&txn, provider_id).await?;
+                }
                 self.discovery_cache.lock().await.remove(&provider_id);
                 updated
             }
@@ -991,11 +911,10 @@ impl OidcService {
         // In-flight login attempts die with the provider: a state row that
         // outlived its provider would let a callback already redirected to
         // the IdP come back and complete after revocation.
-        Self::purge_provider_login_states(&txn, provider.id).await?;
         // Session revocation before the row delete, same ordering
         // `delete_provider` uses and for the same reason: an admin account
         // whose provider just disappeared must not keep a live session.
-        Self::revoke_sessions_for_provider(&txn, provider.id).await?;
+        provider_change::end_provider_access(&txn, provider.id).await?;
         oidc_role_mappings::Entity::delete_many()
             .filter(oidc_role_mappings::Column::ProviderId.eq(provider.id))
             .exec(&txn)
@@ -1900,6 +1819,7 @@ fn enforce_admin_only_role(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oidc_types::UpdateOidcProviderRequest;
 
     #[test]
     fn sanitize_return_to_rejects_open_redirect() {
@@ -2869,7 +2789,9 @@ mod tests {
                     default_role: None,
                     trust_idp_email: None,
                     confirm_privileged_roles: None,
+                    unlink_users: None,
                 },
+                ProviderEditAuthority::SignInRules,
             )
             .await
             .expect_err("editing the Cloud-managed provider manually must be refused");
@@ -3003,7 +2925,9 @@ mod tests {
                     default_role: None,
                     trust_idp_email: None,
                     confirm_privileged_roles: None,
+                    unlink_users: None,
                 },
+                ProviderEditAuthority::SignInRules,
             )
             .await
             .expect_err(

@@ -19,6 +19,11 @@ use temps_core::DBDateTime;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub user_id: i32,
+    /// Names this request to an administrator deciding it. A sign-in that
+    /// asks for something else (another role, another provider) replaces the
+    /// row with a new id, so a decision taken on the old request does not
+    /// apply to the new one; one that asks for the same again keeps it.
+    pub request_id: Uuid,
     /// The provider whose sign-in asked for the role, most recently.
     pub provider_id: i32,
     /// The role the sign-in's claims resolved to.

@@ -15,12 +15,16 @@
 //!
 //! `sso_role_elevations` holds at most one open request per user, replaced by
 //! the user's next sign-in and removed when it is confirmed, dismissed, or a
-//! sign-in no longer asks for it. Both tables it references are small (one
+//! sign-in no longer asks for it. `request_id` names the request to the
+//! administrator deciding it, so a decision never applies to a request that
+//! replaced the one they saw. Both tables it references are small (one
 //! row per console account, one per provider), so the foreign keys and the
 //! primary key are built inline.
 //!
-//! `down` drops the table and the column. The previous binary never reads
-//! either.
+//! The previous binary reads neither, so while it runs against this schema it
+//! grants a privileged role straight from the claims, whatever the column says.
+//! `down` drops both, losing the open requests and which providers had the
+//! switch on. Temps never runs it; see ADR-138 "Rolling back".
 
 use sea_orm_migration::prelude::*;
 
@@ -32,6 +36,7 @@ ALTER TABLE oidc_providers
     ADD COLUMN IF NOT EXISTS confirm_privileged_roles boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS sso_role_elevations (
     user_id integer PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    request_id uuid NOT NULL DEFAULT gen_random_uuid(),
     provider_id integer NOT NULL REFERENCES oidc_providers(id) ON DELETE CASCADE,
     requested_role text NOT NULL,
     granted_role text NOT NULL,
@@ -108,6 +113,16 @@ mod tests {
         )
         .await
         .unwrap();
+        // Every request is named, so a decision can say which one it is for.
+        let named = db
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT count(request_id) AS named FROM sso_role_elevations",
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(named.try_get::<i64>("", "named").unwrap(), 1);
         // One open request per user.
         assert!(db
             .execute_unprepared(
