@@ -584,6 +584,8 @@ function describe(
       return 'Revoked join token'
     case 'LOGS_PURGED':
       return 'Purged logs'
+    case 'AUDIT_LOG_EXPORTED':
+      return 'Exported the audit log'
 
     default: {
       // Graceful fallback: turn UNKNOWN_OP into "Unknown Op"

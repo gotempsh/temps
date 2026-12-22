@@ -139,7 +139,8 @@ export function categorize(op: string): Category {
     op === 'SETTINGS_UPDATED' ||
     op === 'JOIN_TOKEN_GENERATED' ||
     op === 'JOIN_TOKEN_REVOKED' ||
-    op === 'LOGS_PURGED'
+    op === 'LOGS_PURGED' ||
+    op === 'AUDIT_LOG_EXPORTED'
   )
     return 'platform'
   return 'other'

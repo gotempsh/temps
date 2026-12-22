@@ -59,6 +59,13 @@ describe('audit operation filters', () => {
       )?.label
     ).toBe('Service added to project')
   })
+  test('offers audit log exports, so taking a copy can be found', () => {
+    expect(
+      buildOperationOptions().find(
+        (option) => option.value === 'AUDIT_LOG_EXPORTED'
+      )
+    ).toMatchObject({ label: 'Audit log exported', group: 'Platform' })
+  })
   test('offers permission denials in the authentication group', () => {
     expect(
       buildOperationOptions().find(
