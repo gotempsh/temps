@@ -167910,10 +167910,13 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden, or choosing another repository while the project is on a git connection that is someone else's and not shared (`code: connection_not_shared`)"
           },
           "404": {
             "description": "Project not found"
+          },
+          "409": {
+            "description": "The project's git connection or repository changed while the request was being saved; reload it and try again"
           },
           "500": {
             "description": "Internal server error"
@@ -197829,10 +197832,13 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Forbidden, or switching to a git connection that is someone else's and not shared (`code: connection_not_shared`)"
+            "description": "Forbidden, or choosing a git connection that is someone else's and not shared, or another repository through it, (`code: connection_not_shared`)"
           },
           "404": {
             "description": "Project not found"
+          },
+          "409": {
+            "description": "The project's git connection or repository changed while the request was being saved; reload it and try again"
           },
           "500": {
             "description": "Internal server error"
@@ -206676,10 +206682,13 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Forbidden; switching to a git connection that is someone else's and not shared (`code: connection_not_shared`); or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)"
+            "description": "Forbidden; choosing a git connection that is someone else's and not shared, or another repository through it, (`code: connection_not_shared`); or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)"
           },
           "404": {
             "description": "Project not found"
+          },
+          "409": {
+            "description": "The project's git connection or repository changed while the request was being saved; reload it and try again"
           },
           "428": {
             "description": "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"

@@ -87298,13 +87298,17 @@ export type UpdateProjectErrors = {
      */
     401: unknown;
     /**
-     * Forbidden
+     * Forbidden, or choosing another repository while the project is on a git connection that is someone else's and not shared (`code: connection_not_shared`)
      */
     403: unknown;
     /**
      * Project not found
      */
     404: unknown;
+    /**
+     * The project's git connection or repository changed while the request was being saved; reload it and try again
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -106001,13 +106005,17 @@ export type UpdateGitSettingsErrors = {
      */
     401: unknown;
     /**
-     * Forbidden, or switching to a git connection that is someone else's and not shared (`code: connection_not_shared`)
+     * Forbidden, or choosing a git connection that is someone else's and not shared, or another repository through it, (`code: connection_not_shared`)
      */
     403: unknown;
     /**
      * Project not found
      */
     404: unknown;
+    /**
+     * The project's git connection or repository changed while the request was being saved; reload it and try again
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -111389,13 +111397,17 @@ export type UpdateProjectSettingsErrors = {
      */
     401: unknown;
     /**
-     * Forbidden; switching to a git connection that is someone else's and not shared (`code: connection_not_shared`); or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)
+     * Forbidden; choosing a git connection that is someone else's and not shared, or another repository through it, (`code: connection_not_shared`); or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)
      */
     403: unknown;
     /**
      * Project not found
      */
     404: unknown;
+    /**
+     * The project's git connection or repository changed while the request was being saved; reload it and try again
+     */
+    409: unknown;
     /**
      * The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)
      */
