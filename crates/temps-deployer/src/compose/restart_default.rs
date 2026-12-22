@@ -18,7 +18,8 @@
 //! a finished migration again and again. So it goes only to the services
 //! [`ComposeExecutor::readiness_expectations`] already requires to keep running: a
 //! clean exit of one of those fails the deployment with or without a policy, so
-//! no task that used to complete can start looping.
+//! no task that used to complete can start looping. A plain database counts
+//! because of its image, see [`super::database_server`].
 //!
 //! The rest keep Compose's default. Nothing in the file tells a worker from a
 //! task that takes a while, so the ones still running once the stack is ready
@@ -36,11 +37,11 @@ pub(crate) const DEFAULT_RESTART_POLICY: &str = "unless-stopped";
 
 /// What Temps does about the services whose Compose files set no restart policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RestartDefaults {
+pub(crate) struct RestartDefaults {
     /// Long-running services, which get [`DEFAULT_RESTART_POLICY`].
-    pub applied: BTreeSet<String>,
+    pub(crate) applied: BTreeSet<String>,
     /// Services that may be workers or one-shot tasks, left as they are.
-    pub undecided: BTreeSet<String>,
+    pub(crate) undecided: BTreeSet<String>,
 }
 
 impl RestartDefaults {
@@ -80,49 +81,18 @@ impl ComposeExecutor {
         compose_override: Option<&str>,
         routed_services: &[String],
     ) -> RestartDefaults {
+        let Some(documents) = Self::merged_documents(compose_content, compose_override) else {
+            return RestartDefaults::default();
+        };
+        // Tasks others wait on to complete, whatever else they declare.
+        let mut decided = completion_dependencies(&documents);
         let mut names = BTreeSet::new();
-        // Services left alone without a word: their author decided.
-        let mut decided = BTreeSet::new();
-        // Whether a dependent waits for a dependency to complete. A later
-        // document replaces the condition of the same pair.
-        let mut completes: BTreeMap<(String, String), bool> = BTreeMap::new();
-        for document in std::iter::once(compose_content).chain(compose_override) {
-            let Ok(mut root) = yaml_serde::from_str::<YamlValue>(document) else {
-                return RestartDefaults::default();
-            };
-            if root.apply_merge().is_err() {
-                return RestartDefaults::default();
-            }
-            let Some(services) = root.get("services").and_then(YamlValue::as_mapping) else {
-                continue;
-            };
-            for (name, definition) in services {
-                let Some(name) = name.as_str() else {
-                    continue;
-                };
-                names.insert(name.to_string());
-                if sets_restart_policy(definition) {
-                    decided.insert(name.to_string());
-                }
-                let dependencies = definition.get("depends_on").and_then(YamlValue::as_mapping);
-                for (dependency, settings) in dependencies.into_iter().flatten() {
-                    let condition = settings.get("condition").and_then(YamlValue::as_str);
-                    if let (Some(dependency), Some(condition)) = (dependency.as_str(), condition) {
-                        completes.insert(
-                            (name.to_string(), dependency.to_string()),
-                            condition == "service_completed_successfully",
-                        );
-                    }
-                }
+        for (name, definition) in services_of(&documents) {
+            names.insert(name.to_string());
+            if sets_restart_policy(definition) {
+                decided.insert(name.to_string());
             }
         }
-        // A service others wait on to complete is a one-shot task, whatever
-        // else it declares.
-        decided.extend(
-            completes
-                .into_iter()
-                .filter_map(|((_, dependency), completes)| completes.then_some(dependency)),
-        );
 
         let expectations =
             Self::readiness_expectations(compose_content, compose_override, routed_services);
@@ -132,6 +102,54 @@ impl ComposeExecutor {
             .partition(|name| expectations.why_long_running(name).is_some());
         RestartDefaults { applied, undecided }
     }
+
+    /// The Compose file and the inline override with their YAML merge keys
+    /// expanded, or `None` when one cannot be read.
+    pub(super) fn merged_documents(
+        compose_content: &str,
+        compose_override: Option<&str>,
+    ) -> Option<Vec<YamlValue>> {
+        std::iter::once(compose_content)
+            .chain(compose_override)
+            .map(|document| {
+                let mut root = yaml_serde::from_str::<YamlValue>(document).ok()?;
+                root.apply_merge().ok()?;
+                Some(root)
+            })
+            .collect()
+    }
+}
+
+/// Every service definition, in document order.
+pub(super) fn services_of(documents: &[YamlValue]) -> impl Iterator<Item = (&str, &YamlValue)> {
+    documents
+        .iter()
+        .filter_map(|root| root.get("services").and_then(YamlValue::as_mapping))
+        .flatten()
+        .filter_map(|(name, definition)| Some((name.as_str()?, definition)))
+}
+
+/// Services another one waits on with `service_completed_successfully`. A later
+/// document replaces the condition of the same pair.
+pub(super) fn completion_dependencies(documents: &[YamlValue]) -> BTreeSet<String> {
+    let mut completes: BTreeMap<(&str, &str), bool> = BTreeMap::new();
+    for (name, definition) in services_of(documents) {
+        let dependencies = definition.get("depends_on").and_then(YamlValue::as_mapping);
+        for (dependency, settings) in dependencies.into_iter().flatten() {
+            let condition = settings.get("condition").and_then(YamlValue::as_str);
+            if let (Some(dependency), Some(condition)) = (dependency.as_str(), condition) {
+                completes.insert(
+                    (name, dependency),
+                    condition == "service_completed_successfully",
+                );
+            }
+        }
+    }
+    completes
+        .into_iter()
+        .filter(|(_, completes)| *completes)
+        .map(|((_, dependency), _)| dependency.to_string())
+        .collect()
 }
 
 /// Whether a service definition says anything about restarts. Compose reads

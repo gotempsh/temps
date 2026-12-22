@@ -7,12 +7,14 @@
 use bollard::query_parameters::{LogsOptions, RemoveContainerOptions};
 use futures::{StreamExt, TryStreamExt};
 use serde::Deserialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
+use super::database_server::ServiceProcess;
 use super::diagnostics::{
     looks_like_capability_denial, quote_service_list, sanitize_compose_diagnostic,
 };
+use super::restart_default::{completion_dependencies, services_of, RestartDefaults};
 use super::{
     ComposeDeployFailure, ComposeDeployRequest, ComposeError, ComposeExecutor, ComposePortBinding,
     ComposeServiceResult, PreviousStack, COMPOSE_READY_POLL_INTERVAL,
@@ -280,7 +282,7 @@ impl ComposeExecutor {
     ) -> Vec<String> {
         let mut reasons = Vec::new();
         for entry in entries {
-            if !expectations.default_restart.contains(&entry.service)
+            if !expectations.restart.applied.contains(&entry.service)
                 || !matches!(entry.state.as_str(), "running" | "restarting")
                 || self.restart_count(&entry.id).await == 0
             {
@@ -338,8 +340,8 @@ impl ComposeExecutor {
     ///
     /// A service that exited with status 0 is a completed one-shot task — a
     /// migration, seed or init container — unless `expectations` says it
-    /// must keep running (it is routed, publishes ports, has a healthcheck,
-    /// or another service waits for it to be healthy). A stack in which
+    /// must keep running (it is routed, publishes ports, has a healthcheck, runs
+    /// a database server, or another service waits for it to be healthy). A stack in which
     /// nothing is left running is still a failure.
     fn classify_readiness_with(
         entries: &[ComposePsEntry],
@@ -408,14 +410,10 @@ impl ComposeExecutor {
         for service in routed_services {
             reasons.insert(service.clone(), "receives the deployment's public traffic");
         }
-        for document in std::iter::once(compose_content).chain(compose_override) {
-            let mut root: YamlValue = match yaml_serde::from_str(document) {
-                Ok(root) => root,
-                Err(_) => return ReadinessExpectations::all_long_running(),
-            };
-            if root.apply_merge().is_err() {
-                return ReadinessExpectations::all_long_running();
-            }
+        let Some(documents) = Self::merged_documents(compose_content, compose_override) else {
+            return ReadinessExpectations::all_long_running();
+        };
+        for root in &documents {
             let Some(services) = root.get("services").and_then(YamlValue::as_mapping) else {
                 continue;
             };
@@ -462,10 +460,34 @@ impl ComposeExecutor {
                 }
             }
         }
+        let mut processes: BTreeMap<&str, ServiceProcess> = BTreeMap::new();
+        for (name, definition) in services_of(&documents) {
+            processes.entry(name).or_default().apply(definition);
+        }
+        let tasks = completion_dependencies(&documents);
+        for (name, process) in processes {
+            if process.runs_database_server() && !tasks.contains(name) {
+                reasons
+                    .entry(name.to_string())
+                    .or_insert("runs a database or cache server");
+            }
+        }
         ReadinessExpectations {
             all_long_running: false,
             long_running: reasons,
             ..Default::default()
+        }
+    }
+
+    /// [`Self::readiness_expectations`] with the restart policies Temps adds.
+    pub(super) fn deployment_expectations(request: &ComposeDeployRequest) -> ReadinessExpectations {
+        let (content, inline) = (
+            &request.compose_content,
+            request.compose_override.as_deref(),
+        );
+        ReadinessExpectations {
+            restart: Self::restart_defaults(content, inline, &request.routed_services),
+            ..Self::readiness_expectations(content, inline, &request.routed_services)
         }
     }
 
@@ -852,14 +874,14 @@ impl ComposeExecutor {
 
 /// Which services a Compose deployment needs running to be ready.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ReadinessExpectations {
+pub struct ReadinessExpectations {
     /// Every service must keep running (no service may exit, even with 0).
     all_long_running: bool,
     /// Services that must keep running, with the reason shown when one exits.
     long_running: HashMap<String, &'static str>,
-    /// Services whose restart policy Temps added (see
-    /// [`super::restart_default`]): Docker restarting one means it exited.
-    default_restart: BTreeSet<String>,
+    /// The restart policies Temps added (see [`super::restart_default`]):
+    /// Docker restarting one of those services means it exited.
+    pub(super) restart: RestartDefaults,
 }
 
 impl ReadinessExpectations {
@@ -868,11 +890,6 @@ impl ReadinessExpectations {
             all_long_running: true,
             ..Self::default()
         }
-    }
-
-    pub(super) fn with_default_restart(mut self, services: BTreeSet<String>) -> Self {
-        self.default_restart = services;
-        self
     }
 
     /// Why `service` must keep running, or `None` when a clean exit is a

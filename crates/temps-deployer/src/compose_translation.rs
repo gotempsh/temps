@@ -2412,14 +2412,15 @@ mod tests {
     fn shadow_diff_expects_the_default_restart_policy() {
         let translation = Case::new(
             "services:\n  web:\n    image: a\n    ports: [\"127.0.0.1::80\"]\n  pinned:\n    \
-             image: a\n    ports: [\"127.0.0.1::81\"]\n    restart: \"no\"\n  task:\n    image: a\n",
+             image: a\n    ports: [\"127.0.0.1::81\"]\n    restart: \"no\"\n  task:\n    image: a\n  \
+             db:\n    image: postgres:18\n  dump:\n    image: postgres:18\n    command: pg_dump app\n",
         )
         .translate()
         .unwrap();
         let mut observed = observed_from(&translation);
         for service in &mut observed {
             let docker_reports = match service.service.as_str() {
-                "web" => "unless-stopped",
+                "web" | "db" => "unless-stopped",
                 _ => "no",
             };
             service.restart = Some(docker_reports.to_string());
@@ -2430,11 +2431,10 @@ mod tests {
             service.restart = Some("no".to_string());
         }
         let differences = shadow_diff(&translation, &observed);
-        assert_eq!(differences.len(), 1, "{differences:?}");
-        assert_eq!(
-            (differences[0].service.as_str(), differences[0].field),
-            ("web", "restart")
-        );
+        let mut services: Vec<&str> = differences.iter().map(|d| d.service.as_str()).collect();
+        services.sort_unstable();
+        assert_eq!(services, ["db", "web"], "{differences:?}");
+        assert!(differences.iter().all(|d| d.field == "restart"));
     }
 
     #[test]

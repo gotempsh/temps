@@ -282,11 +282,7 @@ impl ComposeExecutor {
             redact_values,
             secret_generation: generation.to_string(),
             has_materialized_secrets: !request.secrets.is_empty(),
-            restart_defaults: Self::restart_defaults(
-                &request.compose_content,
-                request.compose_override.as_deref(),
-                &request.routed_services,
-            ),
+            expectations: Self::deployment_expectations(request),
         })
     }
 
@@ -309,7 +305,7 @@ impl ComposeExecutor {
             redact_values,
             secret_generation,
             has_materialized_secrets,
-            restart_defaults,
+            expectations,
         } = prepared;
 
         // The previous stack has stopped, so its writable volumes can take
@@ -386,12 +382,6 @@ impl ComposeExecutor {
         // `running` (and `healthy`, for services that define a healthcheck)
         // so a crash-looping or slow-starting service surfaces as a failed
         // deployment instead of a false "success".
-        let expectations = Self::readiness_expectations(
-            &request.compose_content,
-            request.compose_override.as_deref(),
-            &request.routed_services,
-        )
-        .with_default_restart(restart_defaults.applied.clone());
         if let Err(error) = self
             .wait_for_services_ready(
                 &effective_dir,
@@ -443,7 +433,7 @@ impl ComposeExecutor {
             .iter()
             .filter(|container| container.status == "running")
             .map(|container| container.service_name.as_str());
-        if let Some(warning) = restart_defaults.undecided_warning(running) {
+        if let Some(warning) = expectations.restart.undecided_warning(running) {
             Self::report_bind_warnings(request, &[warning]).await;
         }
 

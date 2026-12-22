@@ -572,7 +572,7 @@ services:
         redact_values: Vec::new(),
         secret_generation: "failed-test".to_string(),
         has_materialized_secrets: false,
-        restart_defaults: Default::default(),
+        expectations: Default::default(),
     };
 
     let failure = executor
@@ -701,7 +701,7 @@ services:
         redact_values: Vec::new(),
         secret_generation: "quick-exit".to_string(),
         has_materialized_secrets: false,
-        restart_defaults: Default::default(),
+        expectations: Default::default(),
     };
 
     let failure = executor
@@ -813,7 +813,7 @@ services:
         redact_values: Vec::new(),
         secret_generation: "failed-public-port".to_string(),
         has_materialized_secrets: false,
-        restart_defaults: Default::default(),
+        expectations: Default::default(),
     };
 
     let failure = executor
@@ -1363,6 +1363,49 @@ services:
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("service(s) 'worker',"), "{warnings:?}");
     }
+
+    executor.stop(&project_name).await.expect("stop");
+    for (service, (policy, status, _)) in restart_states(&docker, &project_name).await {
+        assert_eq!(
+            (policy.as_str(), status.as_str()),
+            ("no", "exited"),
+            "{service}"
+        );
+    }
+}
+
+/// A plain database, with nothing but its image to say it is a server, next to a
+/// task that uses the same image.
+#[tokio::test]
+async fn a_plain_database_gets_a_restart_policy_and_a_task_on_its_image_runs_once() {
+    let Some(docker) = compose_runtime().await else {
+        return;
+    };
+    let data_dir = tempfile::tempdir().unwrap();
+    let project_name = format!("temps-it-database-{}", uuid::Uuid::new_v4().simple());
+    let _cleanup = ComposeStackCleanup::new(&project_name, data_dir.path());
+    let executor = ComposeExecutor::new(Arc::new(docker.clone()), data_dir.path().to_path_buf());
+
+    let compose = r#"
+services:
+  db: { image: "redis:7-alpine" }
+  tuned: { image: "redis:7-alpine", command: --appendonly yes }
+  pinned: { image: "redis:7-alpine", restart: "no" }
+  task:
+    image: redis:7-alpine
+    command: redis-cli --version
+    depends_on: [db]
+"#;
+    let mut request = secrets_test_request(&project_name, compose, HashMap::new());
+    request.labels = HashMap::from([("sh.temps.managed".to_string(), "true".to_string())]);
+    executor.deploy(request).await.expect("deploy");
+
+    let state = |policy: &str, status: &str| (policy.to_string(), status.to_string(), 0);
+    let states = restart_states(&docker, &project_name).await;
+    assert_eq!(states["db"], state("unless-stopped", "running"));
+    assert_eq!(states["tuned"], state("unless-stopped", "running"));
+    assert_eq!(states["pinned"], state("no", "running"));
+    assert_eq!(states["task"], state("no", "exited"));
 
     executor.stop(&project_name).await.expect("stop");
     for (service, (policy, status, _)) in restart_states(&docker, &project_name).await {

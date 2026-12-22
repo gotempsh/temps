@@ -40,6 +40,81 @@ services:
 }
 
 #[test]
+fn a_plain_database_gets_the_default_and_its_one_shot_tasks_do_not() {
+    let compose = r#"
+services:
+  web:
+    image: example/web
+    ports: ["127.0.0.1::8080"]
+    depends_on: [db, cache]
+  db: { image: "postgres:18", environment: { POSTGRES_PASSWORD: example } }
+  cache: { image: "redis:8", command: redis-server --appendonly yes }
+  dump: { image: "postgres:18", command: pg_dump -h db -f /backup/all.sql }
+  flush: { image: "redis:8", command: [redis-cli, -h, cache, FLUSHALL] }
+"#;
+    let defaults = defaults(compose);
+    assert_eq!(defaults.applied, set(&["cache", "db", "web"]));
+    assert_eq!(defaults.undecided, set(&["dump", "flush"]));
+
+    // The inline override can turn the service into a task.
+    let inline = "services: { db: { command: pg_dump app } }\n";
+    let changed = ComposeExecutor::restart_defaults(compose, Some(inline), &[]);
+    assert_eq!(changed.applied, set(&["cache", "web"]));
+}
+
+#[test]
+fn a_database_keeps_its_own_policy_and_can_be_waited_on_as_a_task() {
+    for policy in [
+        "restart: \"no\"",
+        "restart: on-failure",
+        "deploy: { restart_policy: { condition: none } }",
+    ] {
+        let compose = format!("services:\n  db:\n    image: postgres:18\n    {policy}\n");
+        assert_eq!(defaults(&compose), RestartDefaults::default(), "{policy}");
+        let plain = "services: { db: { image: \"postgres:18\" } }\n";
+        let inline = format!("services:\n  db:\n    {policy}\n");
+        assert_eq!(
+            ComposeExecutor::restart_defaults(plain, Some(&inline), &[]),
+            RestartDefaults::default(),
+            "{policy}"
+        );
+    }
+    let waited_on = r#"
+services:
+  init: { image: "postgres:18" }
+  web:
+    image: example/web
+    depends_on: { init: { condition: service_completed_successfully } }
+"#;
+    assert!(!defaults(waited_on).applied.contains("init"));
+    // Nor does readiness start to refuse its clean exit.
+    let expectations = ComposeExecutor::readiness_expectations(waited_on, None, &[]);
+    assert_eq!(expectations.why_long_running("init"), None);
+}
+
+/// The rule that keeps finished tasks from looping: whatever gets the default
+/// already fails the deployment when it exits cleanly.
+#[test]
+fn every_service_with_the_default_must_keep_running() {
+    let compose = r#"
+services:
+  web: { image: example/web, ports: ["8080"] }
+  db: { image: "mariadb:11", command: --character-set-server=utf8mb4 }
+  seed: { image: "mariadb:11", command: mariadb -h db app }
+"#;
+    let expectations = ComposeExecutor::readiness_expectations(compose, None, &[]);
+    let defaults = defaults(compose);
+    assert_eq!(defaults.applied, set(&["db", "web"]));
+    for service in &defaults.applied {
+        assert!(
+            expectations.why_long_running(service).is_some(),
+            "{service}"
+        );
+    }
+    assert_eq!(expectations.why_long_running("seed"), None);
+}
+
+#[test]
 fn a_policy_in_the_compose_file_is_kept() {
     for policy in [
         "restart: \"no\"",

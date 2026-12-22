@@ -1438,7 +1438,7 @@ mod tests {
                 redact_values: Vec::new(),
                 secret_generation: generation.to_string(),
                 has_materialized_secrets: false,
-                restart_defaults: Default::default(),
+                expectations: Default::default(),
             },
             spec,
             repo_dir: None,
