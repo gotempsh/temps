@@ -64838,6 +64838,10 @@ export type EnrollCloudErrors = {
      * Missing permission, or `APPROVAL_NOT_AVAILABLE`: Cloud console access is on and approvals are on, so linking another organization would let its administrators in without a second person's approval
      */
     403: unknown;
+    /**
+     * Cloud console access was turned on while this installation was being linked; the link was left as it was
+     */
+    409: unknown;
 };
 
 export type EnrollCloudResponses = {
