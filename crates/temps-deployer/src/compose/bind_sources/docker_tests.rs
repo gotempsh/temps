@@ -2294,9 +2294,9 @@ async fn hooks_are_not_read_from_a_file_the_stack_can_write() {
 const TEST_PROVIDER: &str = "tempstestprovider";
 
 /// Only does something in the process
-/// [`a_provider_is_stopped_with_a_candidate_that_is_removed`] starts.
+/// [`a_failed_deployment_stops_its_providers`] starts.
 #[tokio::test]
-async fn a_failed_candidate_with_a_provider_is_removed() {
+async fn deployments_with_a_provider_fail() {
     let plugins = std::process::Command::new("docker")
         .args([
             "info",
@@ -2313,28 +2313,32 @@ async fn a_failed_candidate_with_a_provider_is_removed() {
         return;
     };
     stack.disabled_checks = vec![PolicyCheck::Provider];
-    let compose = format!(
-        "services:\n  app:\n    image: {IMAGE}\n    command: [\"sleep\", \"300\"]\n    \
-         depends_on: [model]\n  model:\n    provider:\n      type: {TEST_PROVIDER}\n      \
-         options:\n        size: small\n"
-    );
-    let candidate = stack.prepare(&compose, &[]).await.expect("prepare");
-    let executor = stack.executor();
-    let started = executor
-        .deploy_prepared(candidate.prepared, &candidate.request)
-        .await;
-    let services = started.expect("start");
-    assert_eq!(services.len(), 1);
-    executor
-        .remove_verified_containers(&services, &candidate.request.labels)
-        .await
-        .expect("remove");
-    assert!(stack.containers("app").is_empty());
+    // Docker does not create a container with more CPUs than there are, so in
+    // the first case there is no container that would know of the provider.
+    for (name, app, containers) in [
+        ("uncreated", "    cpus: 9999\n", 0),
+        ("exits", "    command: [\"false\"]\n", 1),
+    ] {
+        let compose = format!(
+            "services:\n  app:\n    image: {IMAGE}\n{app}    depends_on: [{name}]\n  \
+             {name}:\n    provider:\n      type: {TEST_PROVIDER}\n      \
+             options:\n        size: small\n"
+        );
+        let candidate = stack.prepare(&compose, &[]).await.expect("prepare");
+        let failure = stack
+            .executor()
+            .deploy_prepared(candidate.prepared, &candidate.request)
+            .await
+            .expect_err("the app does not run");
+        // They are still there to look at.
+        assert_eq!(failure.containers.len(), containers, "{}", failure.error);
+        assert_eq!(stack.containers("app").len(), containers);
+    }
 }
 
-/// Removing the containers directly takes away the only record of a provider.
+/// Whether or not it got as far as creating a container.
 #[tokio::test]
-async fn a_provider_is_stopped_with_a_candidate_that_is_removed() {
+async fn a_failed_deployment_stops_its_providers() {
     use std::os::unix::fs::PermissionsExt;
     let compose_plugin = std::process::Command::new("docker")
         .args([
@@ -2368,16 +2372,22 @@ async fn a_provider_is_stopped_with_a_candidate_that_is_removed() {
         .args(["--exact", "--nocapture"])
         .arg(concat!(
             "compose::bind_sources::docker_tests::",
-            "a_failed_candidate_with_a_provider_is_removed"
+            "deployments_with_a_provider_fail"
         ))
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let log = std::fs::read_to_string(provider.with_extension("log")).unwrap_or_default();
-    assert!(
-        log.contains(" up ") && log.contains(" down "),
-        "{log}\n{output:?}"
-    );
+    let ran = |command: &str, service: &str| {
+        log.lines()
+            .any(|line| line.contains(command) && line.ends_with(service))
+    };
+    for service in ["uncreated", "exits"] {
+        assert!(
+            ran(" up ", service) && ran(" down ", service),
+            "{service}: {log}\n{output:?}"
+        );
+    }
 }
 
 /// The stack that runs decides which hooks run, not the one that failed.

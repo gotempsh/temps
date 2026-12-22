@@ -13,7 +13,7 @@ use super::bind_sources::previous::StackState;
 use super::diagnostics::collect_redactable_values;
 use super::exec::isolated_docker_command;
 use super::resolve::ComposeCheckInput;
-use super::stop_hooks::on_stop_labels;
+use super::stop_hooks::{on_stop_labels, providers};
 use super::{
     ComposeDeployFailure, ComposeDeployRequest, ComposeError, ComposeExecutor,
     ComposeServiceResult, PreparedComposeDeploy, COMPOSE_LIFECYCLE_LOCKS, COMPOSE_PROJECT_LABEL,
@@ -272,6 +272,7 @@ impl ComposeExecutor {
             .await?;
         self.write_labels_override(&mut inputs, request, &on_stop_labels(&resolved_model)?)
             .await?;
+        inputs.providers = providers(&resolved_model)?;
 
         self.recheck_old_places(&project_name, generation, &StackState::Running)
             .await?;
@@ -298,7 +299,7 @@ impl ComposeExecutor {
         request: &ComposeDeployRequest,
     ) -> Result<Vec<ComposeServiceResult>, Box<ComposeDeployFailure>> {
         let PreparedComposeDeploy {
-            inputs,
+            mut inputs,
             project_name,
             redact_values,
             secret_generation,
@@ -331,6 +332,7 @@ impl ComposeExecutor {
                 .await);
         }
         self.remove_outdated_networks(&project_name).await;
+        let providers = std::mem::take(&mut inputs.providers);
 
         // 4. Run docker compose up. Images are already pulled (step 3) or built
         // (step 2), so `--pull never` would also work, but omitting `--pull`
@@ -358,10 +360,9 @@ impl ComposeExecutor {
                     ..ComposeDeployFailure::without_containers(error)
                 }));
             }
-            return Err(Box::new(
-                self.failure_with_discovered_containers(&project_name, request, error)
-                    .await,
-            ));
+            return Err(self
+                .failed_after_starting(&project_name, request, providers, error)
+                .await);
         }
         // Nothing loads them again, and they hold the project's variables.
         drop(inputs);
@@ -387,10 +388,9 @@ impl ComposeExecutor {
             )
             .await
         {
-            return Err(Box::new(
-                self.failure_with_discovered_containers(&project_name, request, error)
-                    .await,
-            ));
+            return Err(self
+                .failed_after_starting(&project_name, request, providers, error)
+                .await);
         }
 
         // 5. Discover running containers. One-shot tasks that completed
@@ -472,6 +472,23 @@ impl ComposeExecutor {
             previous_stack,
             ..ComposeDeployFailure::without_containers(error)
         })
+    }
+
+    /// The containers are left for the caller to keep or remove. Providers are
+    /// stopped here, while nothing else can start in the project: they may have
+    /// started before any container that would say so was created.
+    async fn failed_after_starting(
+        &self,
+        project_name: &str,
+        request: &ComposeDeployRequest,
+        providers: serde_json::Map<String, serde_json::Value>,
+        error: ComposeError,
+    ) -> Box<ComposeDeployFailure> {
+        let failure = self
+            .failure_with_discovered_containers(project_name, request, error)
+            .await;
+        self.stop_providers(project_name, providers).await;
+        Box::new(failure)
     }
 
     /// Networks only follow the Compose file through `docker compose up` when

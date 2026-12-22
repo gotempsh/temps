@@ -14,6 +14,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use serde_json::{Map, Value};
+
 use super::exec::isolated_docker_command;
 use super::files::RESERVED_GENERATED_COMPOSE_FILES;
 use super::{ComposeError, ComposeExecutor};
@@ -36,6 +38,8 @@ pub struct ComposeInputs {
     overrides: BTreeMap<&'static str, PathBuf>,
     has_temps_env: bool,
     env_files: usize,
+    /// The services of the resolved model that are no containers.
+    pub(super) providers: Map<String, Value>,
 }
 
 impl ComposeInputs {
@@ -68,6 +72,7 @@ impl ComposeInputs {
             overrides: BTreeMap::new(),
             has_temps_env: false,
             env_files: 0,
+            providers: Map::new(),
         })
     }
 

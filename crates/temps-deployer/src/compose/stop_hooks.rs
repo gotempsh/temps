@@ -51,11 +51,13 @@ struct OnStop {
     providers: Map<String, Value>,
 }
 
-/// By service. Empty when stopping the stack runs nothing.
-fn on_stop(model: &YamlValue) -> Result<BTreeMap<String, OnStop>, ComposeError> {
+type Services = BTreeMap<String, Map<String, Value>>;
+
+/// What stopping each service takes: those that are containers, then those that
+/// are providers.
+fn split_services(model: &YamlValue) -> Result<(Services, Map<String, Value>), ComposeError> {
     let mut services = BTreeMap::new();
     let mut providers = Map::new();
-    let mut hooks = false;
     for (name, definition) in model
         .get("services")
         .and_then(YamlValue::as_mapping)
@@ -75,14 +77,24 @@ fn on_stop(model: &YamlValue) -> Result<BTreeMap<String, OnStop>, ComposeError> 
                 service.insert(key.to_string(), value);
             }
         }
-        hooks |= service.contains_key(HOOKS);
         if service.contains_key(PROVIDER) {
             providers.insert(name.to_string(), Value::Object(service));
         } else {
             services.insert(name.to_string(), service);
         }
     }
-    if !hooks && providers.is_empty() {
+    Ok((services, providers))
+}
+
+/// The services of a resolved model that Compose runs a provider for.
+pub(super) fn providers(resolved: &YamlValue) -> Result<Map<String, Value>, ComposeError> {
+    split_services(resolved).map(|(_, providers)| providers)
+}
+
+/// By service. Empty when stopping the stack runs nothing.
+fn on_stop(model: &YamlValue) -> Result<BTreeMap<String, OnStop>, ComposeError> {
+    let (services, providers) = split_services(model)?;
+    if providers.is_empty() && !services.values().any(|service| service.contains_key(HOOKS)) {
         return Ok(BTreeMap::new());
     }
     Ok(services
@@ -215,20 +227,7 @@ impl ComposeExecutor {
         self.compose_on_model(project_name, args, &model).await
     }
 
-    /// The providers of a service with these labels, which `docker compose
-    /// down` stops and which are nowhere else once its container is removed.
-    pub(super) fn providers_of(labels: &HashMap<String, String>) -> Map<String, Value> {
-        match started_from(labels) {
-            StartedFrom::Prepared => labels
-                .get(ON_STOP_LABEL)
-                .and_then(|value| serde_json::from_str::<OnStop>(value).ok())
-                .map(|on_stop| on_stop.providers)
-                .unwrap_or_default(),
-            StartedFrom::ProjectFile { .. } | StartedFrom::Unknown => Map::new(),
-        }
-    }
-
-    /// Stop providers whose containers were removed without Compose.
+    /// Stop the providers of a stack and nothing else of it.
     pub(super) async fn stop_providers(&self, project_name: &str, providers: Map<String, Value>) {
         let Some(model) = stop_model(Vec::new(), providers) else {
             return;
