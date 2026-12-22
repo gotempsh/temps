@@ -6320,6 +6320,10 @@
             },
             "type": "array"
           },
+          "policy": {
+            "$ref": "#/components/schemas/CredentialPolicy",
+            "description": "What a new key has to meet, and when one counts as unused."
+          },
           "summary": {
             "$ref": "#/components/schemas/ApiKeySummary"
           },
@@ -6333,7 +6337,8 @@
         "required": [
           "api_keys",
           "total",
-          "summary"
+          "summary",
+          "policy"
         ],
         "type": "object"
       },
@@ -6393,6 +6398,10 @@
           "name": {
             "type": "string"
           },
+          "outside_policy": {
+            "description": "It never expires although new keys have to, or has longer to live than\none made now could. It keeps working. Set in the list of keys only.",
+            "type": "boolean"
+          },
           "permissions": {
             "items": {
               "type": "string"
@@ -6415,6 +6424,10 @@
           },
           "status": {
             "$ref": "#/components/schemas/ApiKeyStatus"
+          },
+          "unused": {
+            "description": "Active and not used for the policy's `unused_warning_days`. Set in the\nlist of keys only.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -6911,6 +6924,15 @@
               "system_reserved_memory_mb": null
             },
             "description": "The control plane's (node 0's) scheduling settings, the counterpart\nof `nodes.resource_policy` / `nodes.system_reserved` on worker rows\n(ADR-055 §5). Stored here because node 0 is not a `nodes` row; changed\nthrough `PUT /nodes/0/resources`."
+          },
+          "credential_policy": {
+            "$ref": "#/components/schemas/CredentialPolicy",
+            "default": {
+              "max_lifetime_days": null,
+              "require_expiry": false,
+              "unused_warning_days": 90
+            },
+            "description": "How long API keys and project tokens may live, and after how long\nwithout use one is pointed out. Owned by `PUT /api-keys/policy`; the\ngeneric settings update preserves the stored value. Whoever issues a\ncredential reads it with [`CredentialPolicy::load`], never from here."
           },
           "disk_space_alert": {
             "$ref": "#/components/schemas/DiskSpaceAlertSettings",
@@ -24317,6 +24339,82 @@
         },
         "required": [
           "notes"
+        ],
+        "type": "object"
+      },
+      "CredentialKind": {
+        "description": "Which kind of credential a report row is.",
+        "enum": [
+          "api_key",
+          "project_token"
+        ],
+        "type": "string"
+      },
+      "CredentialPolicy": {
+        "description": "Server-wide limits for API keys and project tokens made by hand.",
+        "properties": {
+          "max_lifetime_days": {
+            "default": null,
+            "description": "The most days a credential may live, counted from its creation.\n`null` for no limit. Implies `require_expiry`.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "require_expiry": {
+            "default": false,
+            "description": "Refuse a credential that would never expire.",
+            "type": "boolean"
+          },
+          "unused_warning_days": {
+            "default": 90,
+            "description": "Point out credentials that were not used for this many days. `null`\nto not point any out. It stops nothing.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CredentialPolicyReport": {
+        "description": "Live credentials of every user and project that the policy points out.",
+        "properties": {
+          "credentials": {
+            "description": "This page, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/ReportedCredential"
+            },
+            "type": "array"
+          },
+          "outside_policy": {
+            "description": "Those outside the policy, across all pages.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "description": "Every credential pointed out, across all pages.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unused": {
+            "description": "Those not used for a long time, across all pages.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "credentials",
+          "total",
+          "outside_policy",
+          "unused"
         ],
         "type": "object"
       },
@@ -76616,6 +76714,91 @@
         ],
         "type": "object"
       },
+      "ReportedCredential": {
+        "description": "A live credential the policy points out.",
+        "properties": {
+          "created_at": {
+            "example": "2024-01-01T00:00:00Z",
+            "format": "date-time",
+            "type": "string"
+          },
+          "expires_at": {
+            "example": "2030-12-31T23:59:59Z",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/CredentialKind"
+          },
+          "last_used_at": {
+            "example": "2024-01-01T00:00:00Z",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "outside_policy": {
+            "description": "It never expires although it has to, or has longer to live than one\nmade now could. It keeps working until someone changes it.",
+            "type": "boolean"
+          },
+          "prefix": {
+            "description": "The first characters of the secret.",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "project_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unused": {
+            "description": "Not used for `unused_warning_days`.",
+            "type": "boolean"
+          },
+          "user_email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user_id": {
+            "description": "The user the key belongs to, or who made the token.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "id",
+          "name",
+          "prefix",
+          "created_at",
+          "outside_policy",
+          "unused"
+        ],
+        "type": "object"
+      },
       "RepositoryComposeServicesResponse": {
         "properties": {
           "path": {
@@ -98572,6 +98755,38 @@
         "required": [
           "allowed_capabilities",
           "expected_allowed_capabilities"
+        ],
+        "type": "object"
+      },
+      "UpdateCredentialPolicyRequest": {
+        "additionalProperties": false,
+        "description": "The policy to store, replacing the one there is.",
+        "properties": {
+          "max_lifetime_days": {
+            "description": "The most days a new credential may live, 1 to 3650, or `null` for no\nlimit. Setting it also requires an expiry.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "require_expiry": {
+            "description": "Refuse a new credential that would never expire.",
+            "type": "boolean"
+          },
+          "unused_warning_days": {
+            "description": "Point out credentials not used for this many days, 1 to 3650, or\n`null` for none.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "require_expiry"
         ],
         "type": "object"
       },
@@ -125888,6 +126103,147 @@
             "bearer_auth": []
           }
         ],
+        "tags": [
+          "API Keys"
+        ]
+      }
+    },
+    "/api-keys/policy": {
+      "get": {
+        "operationId": "get_credential_policy",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialPolicy"
+                }
+              }
+            },
+            "description": "The stored policy; without one, the default that limits nothing"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "The policy could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "The limits a new API key or project token has to meet.",
+        "tags": [
+          "API Keys"
+        ]
+      },
+      "put": {
+        "description": "It applies to the next credential that is created, extended or rotated.\nExisting ones keep working; `GET /api-keys/policy/report` lists those\noutside the policy.",
+        "operationId": "update_credential_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateCredentialPolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialPolicy"
+                }
+              }
+            },
+            "description": "The stored policy"
+          },
+          "400": {
+            "description": "A number of days outside 1 to 3650"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Only an instance administrator can change it"
+          },
+          "500": {
+            "description": "The policy could not be written"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Set how long new API keys and project tokens may live.",
+        "tags": [
+          "API Keys"
+        ]
+      }
+    },
+    "/api-keys/policy/report": {
+      "get": {
+        "operationId": "get_credential_policy_report",
+        "parameters": [
+          {
+            "description": "Page number (default: 1)",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Items per page (default: 20, max: 100)",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialPolicyReport"
+                }
+              }
+            },
+            "description": "What the policy points out"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Only an instance administrator sees every user's credentials"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "The live API keys and project tokens of the whole server that are outside\nthe policy or were not used for a long time. It never contains a secret.",
         "tags": [
           "API Keys"
         ]

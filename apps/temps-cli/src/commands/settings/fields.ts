@@ -28,6 +28,7 @@ export const SETTING_FIELDS = {
   console_version: 'Console binary version tag',
   container_logs: 'Docker log rotation for containers (max size and files)',
   control_plane_resources: "The control plane's own scheduling settings",
+  credential_policy: 'Lifetime rules for API keys (changed through /api-keys/policy)',
   disk_space_alert: 'Disk usage alerting',
   dns_provider: 'DNS provider used for certificates and records',
   docker_registry: 'Docker registry deployments push to',

@@ -20,6 +20,7 @@ export const SECTION_FIELDS: Readonly<Record<string, readonly string[]>> = {
   connection_limits: ['default_max_concurrent_connections'],
   container_logs: ['cache_mb', 'head_buffer_mb', 'ingest_kib_per_sec', 'ingest_lines_per_sec', 'max_file', 'max_size', 'service_max_file', 'service_max_size'],
   control_plane_resources: ['enforce_reservations', 'system_reserved_cpu_millis', 'system_reserved_memory_mb'],
+  credential_policy: ['max_lifetime_days', 'require_expiry', 'unused_warning_days'],
   disk_space_alert: ['check_interval_seconds', 'enabled', 'monitor_path', 'threshold_percent'],
   dns_provider: ['cloudflare_api_key', 'provider'],
   docker_registry: ['ca_certificate', 'enabled', 'password', 'registry_url', 'tls_verify', 'username'],

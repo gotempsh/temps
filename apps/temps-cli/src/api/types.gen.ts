@@ -2879,6 +2879,10 @@ export type ApiCallersResponse = {
 
 export type ApiKeyListResponse = {
     api_keys: Array<ApiKeyResponse>;
+    /**
+     * What a new key has to meet, and when one counts as unused.
+     */
+    policy: CredentialPolicy;
     summary: ApiKeySummary;
     /**
      * Every key the caller owns, across all pages.
@@ -2907,6 +2911,11 @@ export type ApiKeyResponse = {
     key_prefix: string;
     last_used_at?: string | null;
     name: string;
+    /**
+     * It never expires although new keys have to, or has longer to live than
+     * one made now could. It keeps working. Set in the list of keys only.
+     */
+    outside_policy?: boolean;
     permissions?: Array<string> | null;
     /**
      * Immutable optional deployment resource scope.
@@ -2914,6 +2923,11 @@ export type ApiKeyResponse = {
     project_id?: number | null;
     role_type: string;
     status: ApiKeyStatus;
+    /**
+     * Active and not used for the policy's `unused_warning_days`. Set in the
+     * list of keys only.
+     */
+    unused?: boolean;
 };
 
 /**
@@ -3248,6 +3262,13 @@ export type AppSettings = {
      * through `PUT /nodes/0/resources`.
      */
     control_plane_resources?: ControlPlaneResourceSettings;
+    /**
+     * How long API keys and project tokens may live, and after how long
+     * without use one is pointed out. Owned by `PUT /api-keys/policy`; the
+     * generic settings update preserves the stored value. Whoever issues a
+     * credential reads it with [`CredentialPolicy::load`], never from here.
+     */
+    credential_policy?: CredentialPolicy;
     disk_space_alert?: DiskSpaceAlertSettings;
     dns_provider?: DnsProviderSettings;
     docker_registry?: DockerRegistrySettings;
@@ -11968,6 +11989,53 @@ export type CredentialHelp = {
      * HTTPS page where this service's key or token is created.
      */
     url?: string | null;
+};
+
+/**
+ * Which kind of credential a report row is.
+ */
+export type CredentialKind = 'api_key' | 'project_token';
+
+/**
+ * Server-wide limits for API keys and project tokens made by hand.
+ */
+export type CredentialPolicy = {
+    /**
+     * The most days a credential may live, counted from its creation.
+     * `null` for no limit. Implies `require_expiry`.
+     */
+    max_lifetime_days?: number | null;
+    /**
+     * Refuse a credential that would never expire.
+     */
+    require_expiry?: boolean;
+    /**
+     * Point out credentials that were not used for this many days. `null`
+     * to not point any out. It stops nothing.
+     */
+    unused_warning_days?: number | null;
+};
+
+/**
+ * Live credentials of every user and project that the policy points out.
+ */
+export type CredentialPolicyReport = {
+    /**
+     * This page, newest first.
+     */
+    credentials: Array<ReportedCredential>;
+    /**
+     * Those outside the policy, across all pages.
+     */
+    outside_policy: number;
+    /**
+     * Every credential pointed out, across all pages.
+     */
+    total: number;
+    /**
+     * Those not used for a long time, across all pages.
+     */
+    unused: number;
 };
 
 export type CronExecutionInfo = {
@@ -36208,6 +36276,38 @@ export type ReportWireguardHandshakesRequest = {
     peers: Array<WireguardHandshakeReport>;
 };
 
+/**
+ * A live credential the policy points out.
+ */
+export type ReportedCredential = {
+    created_at: string;
+    expires_at?: string | null;
+    id: number;
+    kind: CredentialKind;
+    last_used_at?: string | null;
+    name: string;
+    /**
+     * It never expires although it has to, or has longer to live than one
+     * made now could. It keeps working until someone changes it.
+     */
+    outside_policy: boolean;
+    /**
+     * The first characters of the secret.
+     */
+    prefix: string;
+    project_id?: number | null;
+    project_name?: string | null;
+    /**
+     * Not used for `unused_warning_days`.
+     */
+    unused: boolean;
+    user_email?: string | null;
+    /**
+     * The user the key belongs to, or who made the token.
+     */
+    user_id?: number | null;
+};
+
 export type RepositoryComposeServicesResponse = {
     path: string;
     repositoryId: number;
@@ -46365,6 +46465,26 @@ export type UpdateContainerSecurityRequest = {
     expected_allowed_capabilities: Array<string>;
 };
 
+/**
+ * The policy to store, replacing the one there is.
+ */
+export type UpdateCredentialPolicyRequest = {
+    /**
+     * The most days a new credential may live, 1 to 3650, or `null` for no
+     * limit. Setting it also requires an expiry.
+     */
+    max_lifetime_days?: number | null;
+    /**
+     * Refuse a new credential that would never expire.
+     */
+    require_expiry: boolean;
+    /**
+     * Point out credentials not used for this many days, 1 to 3650, or
+     * `null` for none.
+     */
+    unused_warning_days?: number | null;
+};
+
 export type UpdateCronMonitor = {
     config?: MonitorConfigPatch | null;
     enabled?: boolean | null;
@@ -50727,6 +50847,13 @@ export type AppSettingsWritable = {
      * through `PUT /nodes/0/resources`.
      */
     control_plane_resources?: ControlPlaneResourceSettings;
+    /**
+     * How long API keys and project tokens may live, and after how long
+     * without use one is pointed out. Owned by `PUT /api-keys/policy`; the
+     * generic settings update preserves the stored value. Whoever issues a
+     * credential reads it with [`CredentialPolicy::load`], never from here.
+     */
+    credential_policy?: CredentialPolicy;
     disk_space_alert?: DiskSpaceAlertSettings;
     dns_provider?: DnsProviderSettings;
     docker_registry?: DockerRegistrySettings;
@@ -60483,6 +60610,112 @@ export type GetApiKeyPermissionsResponses = {
 };
 
 export type GetApiKeyPermissionsResponse = GetApiKeyPermissionsResponses[keyof GetApiKeyPermissionsResponses];
+
+export type GetCredentialPolicyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api-keys/policy';
+};
+
+export type GetCredentialPolicyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The policy could not be read
+     */
+    500: unknown;
+};
+
+export type GetCredentialPolicyResponses = {
+    /**
+     * The stored policy; without one, the default that limits nothing
+     */
+    200: CredentialPolicy;
+};
+
+export type GetCredentialPolicyResponse = GetCredentialPolicyResponses[keyof GetCredentialPolicyResponses];
+
+export type UpdateCredentialPolicyData = {
+    body: UpdateCredentialPolicyRequest;
+    path?: never;
+    query?: never;
+    url: '/api-keys/policy';
+};
+
+export type UpdateCredentialPolicyErrors = {
+    /**
+     * A number of days outside 1 to 3650
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Only an instance administrator can change it
+     */
+    403: unknown;
+    /**
+     * The policy could not be written
+     */
+    500: unknown;
+};
+
+export type UpdateCredentialPolicyResponses = {
+    /**
+     * The stored policy
+     */
+    200: CredentialPolicy;
+};
+
+export type UpdateCredentialPolicyResponse = UpdateCredentialPolicyResponses[keyof UpdateCredentialPolicyResponses];
+
+export type GetCredentialPolicyReportData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Page number (default: 1)
+         */
+        page?: number;
+        /**
+         * Items per page (default: 20, max: 100)
+         */
+        page_size?: number;
+    };
+    url: '/api-keys/policy/report';
+};
+
+export type GetCredentialPolicyReportErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Only an instance administrator sees every user's credentials
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetCredentialPolicyReportResponses = {
+    /**
+     * What the policy points out
+     */
+    200: CredentialPolicyReport;
+};
+
+export type GetCredentialPolicyReportResponse = GetCredentialPolicyReportResponses[keyof GetCredentialPolicyReportResponses];
 
 export type DeleteApiKeyData = {
     body?: never;
