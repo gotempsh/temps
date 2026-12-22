@@ -336,6 +336,31 @@ mod tests {
         assert!(matches!(err, EnrollmentError::Revoked));
     }
 
+    /// A repeated revoke is not a second one: it reports nothing revoked and
+    /// keeps the time of the first. Another token is left alone.
+    #[tokio::test]
+    async fn test_revoking_twice_keeps_the_first_revocation() {
+        let Some((db, svc)) = test_service().await else {
+            return;
+        };
+        let (_, minted) = svc.mint(mint_params(5, 3600)).await.unwrap();
+        let (_, other) = svc.mint(mint_params(5, 3600)).await.unwrap();
+
+        svc.revoke(minted.id).await.unwrap().expect("revoked now");
+        let stored = |id| node_enrollment_tokens::Entity::find_by_id(id).one(db.connection());
+        let first = stored(minted.id).await.unwrap().unwrap();
+        assert!(first.revoked_at.is_some());
+
+        assert!(svc.revoke(minted.id).await.unwrap().is_none());
+        assert_eq!(stored(minted.id).await.unwrap().unwrap(), first);
+        assert!(stored(other.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_none());
+    }
+
     #[tokio::test]
     async fn test_consume_expired_token_rejected() {
         let Some((db, svc)) = test_service().await else {
