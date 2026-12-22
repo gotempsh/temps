@@ -1312,6 +1312,8 @@ async fn import_external_certificate(
 ) -> anyhow::Result<domains::Model> {
     use chrono::Utc;
 
+    let domain = crate::commands::domain::storable_domain_name(domain)?;
+    let domain = domain.as_str();
     let is_wildcard = domain.starts_with("*.");
 
     // Encrypt the private key
@@ -1320,10 +1322,7 @@ async fn import_external_certificate(
         .map_err(|e| anyhow::anyhow!("Failed to encrypt private key: {}", e))?;
 
     // Check if domain already exists
-    let existing = domains::Entity::find()
-        .filter(domains::Column::Domain.eq(domain))
-        .one(db)
-        .await?;
+    let existing = domains::find_live(db, domain).await?;
 
     if let Some(existing_domain) = existing {
         // Update existing domain
@@ -1338,7 +1337,11 @@ async fn import_external_certificate(
         domain_update.verification_method = Set("manual".to_string());
         domain_update.updated_at = Set(Utc::now());
 
-        let updated = domain_update.update(db).await?;
+        // An order placed before this import is never finalized over it.
+        let txn = db.begin().await?;
+        let updated = domain_update.update(&txn).await?;
+        temps_entities::acme_orders::supersede_pending(&txn, updated.id).await?;
+        txn.commit().await?;
         Ok(updated)
     } else {
         // Create new domain
@@ -1872,11 +1875,13 @@ impl SetupCommand {
             println!();
         }
 
-        let wildcard_domain = self.wildcard_domain.clone().ok_or_else(|| {
-            anyhow::anyhow!(
-                "internal error: wildcard_domain must be set explicitly or defaulted to sslip.io"
-            )
-        })?;
+        let wildcard_domain = temps_domains::normalize_domain_name(
+            self.wildcard_domain.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "internal error: wildcard_domain must be set explicitly or defaulted to sslip.io"
+                )
+            })?,
+        );
 
         // Initialize roles (admin, user)
         print_section("Initializing Roles");
@@ -2570,13 +2575,8 @@ impl SetupCommand {
                         "{} Domain already exists, using existing record",
                         "ℹ".bright_blue()
                     ));
-                    rt.block_on(async {
-                        domains::Entity::find()
-                            .filter(domains::Column::Domain.eq(&wildcard_domain))
-                            .one(db.as_ref())
-                            .await
-                    })?
-                    .ok_or_else(|| anyhow::anyhow!("Domain not found after creation error"))?
+                    rt.block_on(domains::find_live(db.as_ref(), &wildcard_domain))?
+                        .ok_or_else(|| anyhow::anyhow!("Domain not found after creation error"))?
                 } else {
                     println!();
                     return Err(anyhow::anyhow!("Failed to create domain: {}", e));
@@ -3407,6 +3407,21 @@ mod tests {
         .insert(db)
         .await
         .expect("failed domain inserted");
+        let ordered = temps_entities::domains::find_live(db, "imported.example.com")
+            .await
+            .expect("lookup")
+            .expect("the domain");
+        temps_entities::acme_orders::ActiveModel {
+            order_url: Set("https://ca.example.test/order/1".to_string()),
+            domain_id: Set(ordered.id),
+            email: Set("ops@example.com".to_string()),
+            status: Set("pending".to_string()),
+            identifiers: Set(serde_json::json!([])),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("order inserted");
         let encryption = EncryptionService::new(
             "0000000000000000000000000000000000000000000000000000000000000000",
         )
@@ -3431,6 +3446,13 @@ mod tests {
         assert_eq!(imported.on_demand_backoff_until, None);
         assert_eq!(imported.on_demand_failure_streak, 0);
         assert_eq!(imported.on_demand_last_failure_at, None);
+        // The order placed before it can no longer be finalized over it.
+        let order = temps_entities::acme_orders::Entity::find()
+            .one(db)
+            .await
+            .expect("lookup")
+            .expect("the order stays");
+        assert_eq!(order.status, temps_entities::acme_orders::STATUS_INVALID);
     }
 
     fn parse_setup(extra_args: &[&str]) -> Box<SetupCommand> {
