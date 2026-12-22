@@ -197,6 +197,17 @@ services:
     let changed = ComposeExecutor::restart_defaults(compose, Some(inline), &[]);
     assert_eq!(changed.applied, set(&["db"]));
 
+    // The short form means `service_started`; an entry without a condition
+    // keeps the earlier one.
+    for (depends_on, undecided) in [
+        ("[db]", set(&["db"])),
+        ("{ db: { required: true } }", set(&[])),
+    ] {
+        let inline = format!("services: {{ web: {{ depends_on: {depends_on} }} }}\n");
+        let changed = ComposeExecutor::restart_defaults(compose, Some(&inline), &[]);
+        assert_eq!(changed.undecided, undecided, "{depends_on}");
+    }
+
     // Another service still waits for it to complete.
     let compose = format!(
         "{compose}  job:\n    image: example/job\n    restart: \"no\"\n    \

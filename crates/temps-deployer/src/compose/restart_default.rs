@@ -130,11 +130,17 @@ pub(super) fn services_of(documents: &[YamlValue]) -> impl Iterator<Item = (&str
 }
 
 /// Services another one waits on with `service_completed_successfully`. A later
-/// document replaces the condition of the same pair.
+/// document replaces the condition of the same pair, if it gives one: the short
+/// list form means `service_started`.
 pub(super) fn completion_dependencies(documents: &[YamlValue]) -> BTreeSet<String> {
     let mut completes: BTreeMap<(&str, &str), bool> = BTreeMap::new();
     for (name, definition) in services_of(documents) {
-        let dependencies = definition.get("depends_on").and_then(YamlValue::as_mapping);
+        let depends_on = definition.get("depends_on");
+        let started = depends_on.and_then(YamlValue::as_sequence);
+        for dependency in started.into_iter().flatten().filter_map(YamlValue::as_str) {
+            completes.insert((name, dependency), false);
+        }
+        let dependencies = depends_on.and_then(YamlValue::as_mapping);
         for (dependency, settings) in dependencies.into_iter().flatten() {
             let condition = settings.get("condition").and_then(YamlValue::as_str);
             if let (Some(dependency), Some(condition)) = (dependency.as_str(), condition) {

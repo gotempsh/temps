@@ -123,6 +123,8 @@ fn commands_that_start_the_server_are_recognised() {
             "command: --save 60 1",
             "command: redis-server /usr/local/etc/redis/redis.conf",
             "command: sh -c \"redis-server --requirepass $$REDIS_PASSWORD\"",
+            "command: sh -c \"redis-server --requirepass=$${REDIS_PASSWORD} --appendonly yes\"",
+            "command: sh -c \"redis-server /etc/$$NAME.conf\"",
         ],
     );
     assert_runs(
@@ -198,6 +200,9 @@ fn one_shot_commands_are_not_servers() {
             "command: mysqld --daemon",
             "command: mysqld -sD",
             "command: mysqld -I",
+            "command: mysqld --print-defaults",
+            "command: --print-defaults",
+            "command: mysqld --keyring-migration-source=a.so --keyring-migration-destination=b.so",
         ],
     );
     assert_runs(
@@ -240,6 +245,13 @@ fn a_shell_script_that_does_more_than_start_the_server_is_not_recognised() {
         "postgres | tee /log",
         "cd /data\npostgres",
         "PGPORT=1 postgres",
+        // The variable can hold an option such as `--version`.
+        "postgres $$MODE",
+        "postgres \"$${MODE}\" -c fsync=off",
+        "postgres --$$MODE",
+        "postgres -c fsync=off $$MODE",
+        "postgres -i $$MODE",
+        "$$SERVER",
         "exec",
         "",
     ] {

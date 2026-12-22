@@ -62,6 +62,9 @@ const SERVERS: &[Server] = &[
             "--initialize-insecure",
             "--bootstrap",
             "--validate-config",
+            "--print-defaults",
+            "--keyring-migration-source",
+            "--keyring-migration-destination",
             "--daemonize",
             "-D",
         ],
@@ -187,11 +190,41 @@ impl Server {
         }
         match (program, rest) {
             (ENTRYPOINT_SCRIPT, command) => self.is_started_by_image_command(command),
-            ("sh" | "bash" | "ash", [flag, script]) if flag == "-c" => {
-                single_command(script).is_some_and(|argv| self.is_started_by(&argv))
-            }
+            ("sh" | "bash" | "ash", [flag, script]) if flag == "-c" => single_command(script)
+                .is_some_and(|argv| self.expands_only_values(&argv) && self.is_started_by(&argv)),
             _ => false,
         }
+    }
+
+    /// Whether the shell variables in `argv` are all values, as in
+    /// `--requirepass $PASSWORD`. Anywhere else one could hold an option.
+    fn expands_only_values(&self, argv: &[String]) -> bool {
+        argv.iter().enumerate().all(|(index, argument)| {
+            let Some((before, _)) = argument.split_once('$') else {
+                return true;
+            };
+            if before.starts_with('-') {
+                return before.contains('=');
+            }
+            // The rest of a path, or the value of the option before it.
+            !before.is_empty()
+                || index
+                    .checked_sub(1)
+                    .and_then(|previous| argv.get(previous))
+                    .is_some_and(|option| self.takes_next_argument(option))
+        })
+    }
+
+    /// Whether `option` can take the argument after it as its value.
+    fn takes_next_argument(&self, option: &str) -> bool {
+        if option.starts_with("--") {
+            return !option.contains('=');
+        }
+        option.starts_with('-')
+            && option
+                .chars()
+                .last()
+                .is_some_and(|letter| self.short_with_value.contains(letter))
     }
 
     fn stays_running_with(&self, options: &[String]) -> bool {
