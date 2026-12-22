@@ -339,8 +339,9 @@ jobs:
           E2E_EMAIL: ${{ env.ADMIN_EMAIL }}
           E2E_BASE_URL: http://127.0.0.1:8761
           # The git step clones the Dockerfile sample app from this very
-          # commit's branch (the fork's, for a fork PR), or the release's tag.
-          FIRST_RUN_GIT_URL: https://github.com/${{ github.event.pull_request.head.repo.full_name || github.repository }}.git
+          # commit's branch (the fork's, for a fork PR), or a release's tag,
+          # which only this repository is sure to have.
+          FIRST_RUN_GIT_URL: https://github.com/${{ !inputs.release-tag && github.event.pull_request.head.repo.full_name || github.repository }}.git
           FIRST_RUN_GIT_BRANCH: ${{ inputs.release-tag || github.head_ref || github.ref_name }}
         run: scripts/first-run/run-first-run.sh
 

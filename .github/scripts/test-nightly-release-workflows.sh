@@ -418,6 +418,12 @@ abort "the ARM64 suites do not test the one resolved release" unless
       triggers.dig(event, "inputs", "arch", "default") == "amd64"
   end
 end
+# A fork's pull request has the release tag resolved here, not in the fork.
+suite_env = workflow.call("first-run.yml").dig("jobs", "first-run", "steps")
+  .find { |step| step["name"] == "Run the first-run suite" }.fetch("env")
+abort "a release's sample app must be cloned from this repository at the release tag" unless
+  suite_env["FIRST_RUN_GIT_URL"].include?("!inputs.release-tag && github.event.pull_request.head.repo.full_name || github.repository") &&
+  suite_env["FIRST_RUN_GIT_BRANCH"].start_with?("${{ inputs.release-tag ||")
 upgrade_call = rust_tests.fetch("jobs").values.find { |job| job["uses"] == "./.github/workflows/upgrade-tests.yml" }
 abort "pull requests must run the amd64 upgrade test on the binary they built" unless
   upgrade_call && upgrade_call.fetch("with").keys == ["binary-artifact"]
