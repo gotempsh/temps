@@ -900,6 +900,13 @@ describe('cancelling a folder deployment', () => {
       )
       const answered = () => written.split('\n').filter(Boolean).length
       const deadline = Date.now() + 10000
+      // Nothing is released until the limit is reached: on a busy machine the
+      // requests arrive a few at a time, and releasing early would keep them
+      // from ever filling it.
+      while (running < bridge.MAX_IN_FLIGHT && Date.now() < deadline) {
+        await Bun.sleep(5)
+      }
+      expect(running).toBe(bridge.MAX_IN_FLIGHT)
       while (answered() < total && Date.now() < deadline) {
         while (release.length > 0) release.shift()?.()
         await Bun.sleep(5)
