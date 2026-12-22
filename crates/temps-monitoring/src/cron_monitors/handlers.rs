@@ -221,14 +221,18 @@ pub async fn delete(
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
     // In a task of its own: a client that disconnects drops this handler, and
-    // a committed deletion must still be audited.
+    // a committed deletion must still be audited. A failure is logged in the
+    // task too, since by then nobody may be waiting for its result.
     let user_id = auth.user_id();
     let deletion = tokio::spawn(
         async move {
             state
                 .service
                 .delete_monitor(project_id, monitor_id, &state.alarms)
-                .await?;
+                .await
+                .inspect_err(|error| {
+                    tracing::error!(project_id, monitor_id, %error, "Failed to delete cron monitor");
+                })?;
             audit(
                 &state,
                 user_id,
@@ -860,8 +864,10 @@ mod tests {
         }
     }
     /// A monitor whose open alarm announced its failure, ready to delete.
+    /// The database refuses the deletion itself unless it is `deleted`.
     fn deletable(
         recovery: Recovery,
+        deleted: bool,
     ) -> (Arc<CronMonitorsState>, tokio::sync::mpsc::Receiver<String>) {
         use sea_orm::Value;
         use std::collections::BTreeMap;
@@ -909,14 +915,17 @@ mod tests {
             last_insert_id: 0,
             rows_affected: 1,
         };
-        let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![Row::from([("live", 1.into())])], vec![monitor]])
-                .append_query_results([[alarm.clone()], [alarm]])
-                .append_query_results([Vec::<Row>::new()])
-                .append_exec_results(vec![done; 2])
-                .into_connection(),
-        );
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![Row::from([("live", 1.into())])], vec![monitor]])
+            .append_query_results([[alarm.clone()], [alarm]])
+            .append_query_results([Vec::<Row>::new()])
+            .append_exec_results([done.clone()]);
+        let db = if deleted {
+            db.append_exec_results([done])
+        } else {
+            db.append_exec_errors([DbErr::Custom("synthetic refusal".into())])
+        };
+        let db = Arc::new(db.into_connection());
         let (audited, operations) = tokio::sync::mpsc::channel(4);
         let state = Arc::new(CronMonitorsState {
             service: Arc::new(CronMonitorService::new(db.clone())),
@@ -954,7 +963,7 @@ mod tests {
     /// closes cannot be sent.
     #[tokio::test]
     async fn a_deletion_is_audited_when_its_recovery_fails() {
-        let (state, mut audited) = deletable(Recovery::Fails);
+        let (state, mut audited) = deletable(Recovery::Fails, true);
         let status = delete_request(state).await;
         assert!(matches!(status, Ok(StatusCode::NO_CONTENT)));
         assert_eq!(audited.try_recv().as_deref(), Ok("CRON_MONITOR_DELETED"));
@@ -964,7 +973,7 @@ mod tests {
     #[tokio::test]
     async fn a_deletion_is_audited_when_its_client_disconnects() {
         let answer = Arc::new(tokio::sync::Notify::new());
-        let (state, mut audited) = deletable(Recovery::Waits(answer.clone()));
+        let (state, mut audited) = deletable(Recovery::Waits(answer.clone()), true);
         let mut request = Box::pin(delete_request(state));
         assert!(futures::poll!(&mut request).is_pending());
         drop(request);
@@ -974,5 +983,49 @@ mod tests {
             operation.await.expect("audited in time").as_deref(),
             Some("CRON_MONITOR_DELETED")
         );
+    }
+    /// Collects what the log writes, and tells when a line arrives.
+    #[derive(Clone)]
+    struct Logged(tokio::sync::mpsc::Sender<String>);
+    impl std::io::Write for Logged {
+        fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .try_send(String::from_utf8_lossy(line).into_owned())
+                .unwrap();
+            Ok(line.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    /// A deletion that fails once its client is gone says so in the log, with
+    /// the monitor it was for, and is not audited as done.
+    #[tokio::test]
+    async fn a_deletion_that_fails_after_its_client_disconnects_is_logged() {
+        let (lines, mut logged) = tokio::sync::mpsc::channel(64);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::ERROR)
+            .with_ansi(false)
+            .with_writer(move || Logged(lines.clone()))
+            .finish();
+        let _log = tracing::subscriber::set_default(subscriber);
+        let answer = Arc::new(tokio::sync::Notify::new());
+        let (state, mut audited) = deletable(Recovery::Waits(answer.clone()), false);
+        let mut request = Box::pin(delete_request(state));
+        assert!(futures::poll!(&mut request).is_pending());
+        drop(request);
+        answer.notify_one();
+        let line = tokio::time::timeout(std::time::Duration::from_secs(5), logged.recv());
+        let line = line.await.expect("logged in time").expect("a line");
+        for part in [
+            "ERROR",
+            "Failed to delete cron monitor",
+            "project_id=1",
+            "monitor_id=2",
+            "synthetic refusal",
+        ] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+        assert!(audited.recv().await.is_none(), "nothing was deleted");
     }
 }
