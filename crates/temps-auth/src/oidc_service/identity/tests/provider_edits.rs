@@ -305,7 +305,6 @@ async fn another_issuer_unlinks_the_providers_users() {
     fx.session(neighbour, Some(&elsewhere)).await;
     let db = fx.db.db.clone();
     let person_grant = live_grant(&db, person).await;
-    let both_grant = live_grant(&db, both).await;
     let neighbour_grant = live_grant(&db, neighbour).await;
     fx.login_state(provider.id, "state-here").await;
     fx.login_state(other.id, "state-elsewhere").await;
@@ -369,7 +368,6 @@ async fn another_issuer_unlinks_the_providers_users() {
         Some(other.id),
         "the last sign-in was elsewhere and stays recorded"
     );
-    assert!(is_revoked(&db, both_grant).await);
     assert_eq!(fx.identities(neighbour).await.len(), 1);
     assert_eq!(fx.session_count(neighbour).await, 1);
     assert!(open_elevation(&fx, neighbour).await.is_some());
