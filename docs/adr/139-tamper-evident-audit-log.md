@@ -36,8 +36,9 @@ shows the deletion.
 ### 2. Rows are queued by the writer and linked by one sealer
 
 A trigger adds each new row to `audit_chain_pending` in the writer's own
-transaction. A background task moves queued rows into the chain, in batches of
-500, holding the row lock on `audit_chain_state`.
+transaction, with the operation type and date that decide whether retention
+explains a row deleted before it was linked. A background task moves queued rows
+into the chain, in batches of 500, holding the row lock on `audit_chain_state`.
 
 - The chain cannot fork. Every process extends it under that one lock, and
   `seq` is the primary key.
@@ -114,10 +115,12 @@ position, so the break stays visible.
 head, then looks for rows written since the chain began that have no entry, then
 counts the rows that predate the chain. It returns the first problem, the number
 of problems, that count and how many rows are waiting. A page stops after 50,000
-items or 5 seconds and returns a cursor. The console and `temps audit verify`
-follow it. Memory is one batch of 1,000 entries without payloads. PostgreSQL ends
-any statement of a verification or an export after 30 s, and a page or batch is
-given up after 60 s, so a slow database cannot hold the few places there are.
+items or 5 seconds and returns a cursor. Each page names the last entry it
+checked, so the result covers the log up to that entry and not rows linked
+meanwhile. The console and `temps audit verify` follow it. Memory is one batch
+of 1,000 entries without payloads. PostgreSQL ends any statement of a
+verification or an export after 30 s, and a page or batch is given up after 60
+s, so a slow database cannot hold the few places there are.
 
 Rows older than the chain are counted and never judged. Linking them at upgrade
 would vouch for content nobody protected until then, and would read the whole
@@ -129,10 +132,14 @@ table.
 entry, every entry with its row, and a trailer with the last position and hash.
 A file without a trailer was cut short. The export ends at the entry that was
 last when it began, so a slow client does not follow a busy log for ever; rows
-written meanwhile are in the next export. Batches are bounded by rows (200) and
-payload (4 MB), no database connection is held between them, and two exports may
-run at once. An export is itself audited. If retention merges entries meanwhile,
-the merged run is exported whole and overlaps the lines above it.
+written meanwhile are in the next export. The trailer says how many rows were
+still waiting to be linked, and whether the chain ended at its sealed head:
+without that, an export of a log cut short would look like a good copy. Batches
+are bounded by rows (200) and payload (4 MB), no database connection is held
+between them, and two exports may run at once. An export is itself audited; as
+elsewhere, a failure to store that row is logged and does not stop the export.
+If retention merges entries meanwhile, the merged run is exported whole and
+overlaps the lines above it.
 
 `temps audit export` recomputes the chain while it writes the file.
 `temps audit verify --against <file>` also reads a fresh export and compares the

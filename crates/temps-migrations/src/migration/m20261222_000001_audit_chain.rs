@@ -71,6 +71,9 @@ CREATE INDEX IF NOT EXISTS audit_chain_links_expiring
 
 CREATE TABLE IF NOT EXISTS audit_chain_pending (
  audit_log_id integer PRIMARY KEY,
+ -- Kept here as well: retention may delete the row before it is linked.
+ operation_type text NOT NULL,
+ audit_date timestamptz NOT NULL,
  recorded_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -87,7 +90,8 @@ CREATE TABLE IF NOT EXISTS audit_chain_state (
 
 CREATE OR REPLACE FUNCTION audit_chain_enqueue() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN
- INSERT INTO audit_chain_pending(audit_log_id) VALUES (NEW.id) ON CONFLICT DO NOTHING;
+ INSERT INTO audit_chain_pending(audit_log_id, operation_type, audit_date)
+  VALUES (NEW.id, NEW.operation_type, NEW.audit_date) ON CONFLICT DO NOTHING;
  RETURN NULL;
 END $$;
 DROP TRIGGER IF EXISTS audit_chain_enqueue ON audit_logs;

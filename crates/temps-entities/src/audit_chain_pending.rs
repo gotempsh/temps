@@ -13,6 +13,9 @@ use temps_core::DBDateTime;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub audit_log_id: i32,
+    #[sea_orm(column_type = "Text")]
+    pub operation_type: String,
+    pub audit_date: DBDateTime,
     pub recorded_at: DBDateTime,
 }
 

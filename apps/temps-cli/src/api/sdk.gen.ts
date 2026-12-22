@@ -2473,7 +2473,11 @@ export const rotateApiKey = <ThrowOnError extends boolean = false>(options: Opti
  * Checks one bounded page. While `next_cursor` is not `null`, call again with
  * it; the log is intact only if every page is.
  */
-export const verifyAuditChain = <ThrowOnError extends boolean = false>(options?: Options<VerifyAuditChainData, ThrowOnError>): RequestResult<VerifyAuditChainResponses, VerifyAuditChainErrors, ThrowOnError> => (options?.client ?? client).get<VerifyAuditChainResponses, VerifyAuditChainErrors, ThrowOnError>({ url: '/audit/chain/verify', ...options });
+export const verifyAuditChain = <ThrowOnError extends boolean = false>(options?: Options<VerifyAuditChainData, ThrowOnError>): RequestResult<VerifyAuditChainResponses, VerifyAuditChainErrors, ThrowOnError> => (options?.client ?? client).get<VerifyAuditChainResponses, VerifyAuditChainErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/audit/chain/verify',
+    ...options
+});
 
 /**
  * List audit logs with optional filtering
@@ -2486,7 +2490,11 @@ export const listAuditLogs = <ThrowOnError extends boolean = false>(options?: Op
  * The last line is a `trailer`. A file without one was cut short. Kept
  * elsewhere, the file shows later whether this log was changed or truncated.
  */
-export const exportAuditLogs = <ThrowOnError extends boolean = false>(options?: Options<ExportAuditLogsData, ThrowOnError>): RequestResult<ExportAuditLogsResponses, ExportAuditLogsErrors, ThrowOnError> => (options?.client ?? client).get<ExportAuditLogsResponses, ExportAuditLogsErrors, ThrowOnError>({ url: '/audit/logs/export', ...options });
+export const exportAuditLogs = <ThrowOnError extends boolean = false>(options?: Options<ExportAuditLogsData, ThrowOnError>): RequestResult<ExportAuditLogsResponses, ExportAuditLogsErrors, ThrowOnError> => (options?.client ?? client).get<ExportAuditLogsResponses, ExportAuditLogsErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/audit/logs/export',
+    ...options
+});
 
 /**
  * Get a specific audit log entry by ID

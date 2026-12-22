@@ -77,8 +77,8 @@ export function AuditLogIntegrity() {
         </Button>
         <HelpPopover label="What this check shows">
           <p>
-            An audit row that was edited or removed after it was written. Each
-            row is chained to the one before it.
+            An audit row that was edited or removed after it was linked to the
+            row before it, normally within a second of being written.
           </p>
           <p>Compare an export kept on another machine with this log:</p>
           <p>

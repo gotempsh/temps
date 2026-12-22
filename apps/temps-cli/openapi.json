@@ -9269,14 +9269,14 @@
             ]
           },
           "head_hash": {
-            "description": "Hash of the last entry.",
+            "description": "Hash of that entry.",
             "type": [
               "string",
               "null"
             ]
           },
           "head_seq": {
-            "description": "Position of the last entry.",
+            "description": "Position of the last entry checked on this page. `null` when the page\nchecked none: keep the one before.",
             "format": "int64",
             "type": [
               "integer",
@@ -126408,7 +126408,7 @@
         },
         "security": [
           {
-            "api_key": []
+            "bearer_auth": []
           }
         ],
         "summary": "Check that audit log rows were not edited, removed or added",
@@ -126541,11 +126541,7 @@
         "responses": {
           "200": {
             "content": {
-              "application/x-ndjson": {
-                "schema": {
-                  "type": "string"
-                }
-              }
+              "application/x-ndjson": {}
             },
             "description": "The audit log, one JSON object per line"
           },
@@ -126564,7 +126560,7 @@
         },
         "security": [
           {
-            "api_key": []
+            "bearer_auth": []
           }
         ],
         "summary": "Export the whole audit log with its chain, as JSON Lines",

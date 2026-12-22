@@ -115,6 +115,7 @@ impl Fixture {
                     problem_count: before.problem_count + page.problem_count,
                     first_problem: before.first_problem.or(page.first_problem),
                     rows_before_chain: before.rows_before_chain + page.rows_before_chain,
+                    head: page.head.or(before.head),
                     ..page
                 },
             });
@@ -869,6 +870,27 @@ async fn retention_is_not_tampering_and_its_links_collapse() {
     fixture.done().await;
 }
 
+/// Linking stood still for longer than retention keeps a denial. The queue
+/// still knows what the deleted row was, so only the denial is explained.
+#[tokio::test]
+async fn a_row_retention_removes_before_it_is_linked_is_explained() {
+    let Some(fixture) = Fixture::with_rows(1).await else {
+        return;
+    };
+    fixture
+        .write_denials(2, PERMISSION_DENIED_RETENTION_DAYS + 1)
+        .await;
+    fixture.write(1).await;
+    fixture
+        .sql("DELETE FROM audit_logs WHERE operation_type = 'PERMISSION_DENIED'")
+        .await;
+    assert_eq!(fixture.chain.seal_pending().await.unwrap(), 3);
+    assert_eq!(fixture.assert_intact(4).await.entries_expired, 2);
+    assert_eq!(fixture.chain.collapse_expired().await.unwrap(), 2);
+    assert_eq!(fixture.assert_intact(4).await.entries_expired, 2);
+    fixture.done().await;
+}
+
 /// Runs that touch become one, so a flood of denials leaves one link.
 #[tokio::test]
 async fn neighbouring_expired_runs_are_merged() {
@@ -1167,6 +1189,74 @@ async fn an_export_does_not_follow_a_log_that_keeps_growing() {
 /// More than one batch of an export.
 const EXPORT_ROWS: i64 = 250;
 
+/// The rows and entries at the end are gone, and what is left joins. Only the
+/// sealed head shows it, so the export has to say it.
+#[tokio::test]
+async fn an_export_of_a_log_cut_short_says_so() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let said = |export: &[serde_json::Value]| export.last().unwrap()["ends_at_sealed_head"].clone();
+    assert_eq!(said(&fixture.export().await), true, "nothing to cut yet");
+    fixture.write(3).await;
+    assert_eq!(said(&fixture.export().await), true);
+    fixture
+        .sql(
+            "DELETE FROM audit_logs WHERE id = \
+             (SELECT audit_log_id FROM audit_chain_links WHERE seq = 3); \
+             DELETE FROM audit_chain_links WHERE seq = 3",
+        )
+        .await;
+    let export = fixture.export().await;
+    assert_eq!(export.last().unwrap()["head_seq"], 2);
+    assert_eq!(said(&export), false);
+    // Moving the record back as well breaks its seal.
+    fixture
+        .sql(
+            "UPDATE audit_chain_state SET head_seq = 2, \
+             head_hash = (SELECT hash FROM audit_chain_links WHERE seq = 2)",
+        )
+        .await;
+    assert_eq!(said(&fixture.export().await), false);
+    fixture.done().await;
+}
+
+/// Rows linked after a verification passed the entries are not vouched for: it
+/// reports the last entry it checked, not the newest one.
+#[tokio::test]
+async fn a_verification_reports_the_end_it_checked() {
+    let Some(fixture) = Fixture::with_rows(2).await else {
+        return;
+    };
+    let limits = PageLimits {
+        items: 2,
+        time: Duration::from_secs(60),
+    };
+    let first = fixture.chain.verify_within(None, limits).await.unwrap();
+    assert_eq!(first.head.as_ref().unwrap().seq, 2);
+    let mut cursor = first.next_cursor;
+    assert!(cursor.is_some());
+    fixture.write(1).await;
+    fixture.chain.seal_pending().await.unwrap();
+    let mut last = first.head;
+    while let Some(next) = cursor {
+        let page = fixture
+            .chain
+            .verify_within(Some(&next), limits)
+            .await
+            .unwrap();
+        // Entries found before the phase ended were checked, and are the end.
+        assert_eq!(page.head.is_some(), page.entries_checked > 0);
+        last = page.head.or(last);
+        cursor = page.next_cursor;
+    }
+    let row_phase = fixture.page(Some("row:0")).await;
+    assert_eq!(row_phase.status, ChainStatus::Intact);
+    assert_eq!(row_phase.head, None);
+    assert_eq!(last.unwrap().seq, 3);
+    fixture.done().await;
+}
+
 /// Retention merges the last entry of an export into a run that ends after it.
 /// The run is exported whole, because its seal covers all of it.
 #[tokio::test]
@@ -1233,8 +1323,8 @@ async fn a_long_log_is_stepped_through() {
     fixture
         .sql(
             "UPDATE audit_chain_state SET predates_max_id = 0; \
-             INSERT INTO audit_chain_pending(audit_log_id) \
-             SELECT id FROM audit_logs WHERE id < (SELECT max(id) FROM audit_logs)",
+             INSERT INTO audit_chain_pending(audit_log_id, operation_type, audit_date) \
+             SELECT id, operation_type, audit_date FROM audit_logs WHERE id < (SELECT max(id) FROM audit_logs)",
         )
         .await;
     let export = fixture.export().await;

@@ -62,6 +62,13 @@ describe('verifyAuditLog', () => {
     expect(verificationHeadline(result)).toBe('No change found in 18 rows')
   })
 
+  test('a chain that started during the check is not called intact', async () => {
+    const result = await verifyAuditLog(async ({ cursor }) =>
+      page({ entries_checked: 0, next_cursor: cursor ? null : 'before:5' })
+    )
+    expect(result.status).toBe('not_started')
+  })
+
   test('a problem on an early page is not hidden by later clean ones', async () => {
     const result = await verifyAuditLog(async ({ cursor }) =>
       cursor

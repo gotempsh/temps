@@ -57,9 +57,10 @@ pub struct AuditChainVerificationResponse {
     pub pending_rows: i64,
     /// When the oldest of them was written.
     pub oldest_pending_at: Option<DateTime<Utc>>,
-    /// Position of the last entry.
+    /// Position of the last entry checked on this page. `null` when the page
+    /// checked none: keep the one before.
     pub head_seq: Option<i64>,
-    /// Hash of the last entry.
+    /// Hash of that entry.
     pub head_hash: Option<String>,
 }
 
@@ -235,7 +236,7 @@ impl AuditOperation for AuditLogExportedAudit {
         (status = 429, description = "Too many verifications are running"),
         (status = 500, description = "Internal server error")
     ),
-    security(("api_key" = []))
+    security(("bearer_auth" = []))
 )]
 pub(super) async fn verify_audit_chain(
     State(app_state): State<Arc<AppState>>,
@@ -259,13 +260,13 @@ pub(super) async fn verify_audit_chain(
     get,
     path = "/audit/logs/export",
     responses(
-        (status = 200, description = "The audit log, one JSON object per line", body = String, content_type = "application/x-ndjson"),
+        (status = 200, description = "The audit log, one JSON object per line", content_type = "application/x-ndjson"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 429, description = "Too many exports are running"),
         (status = 500, description = "Internal server error")
     ),
-    security(("api_key" = []))
+    security(("bearer_auth" = []))
 )]
 pub(super) async fn export_audit_logs(
     State(app_state): State<Arc<AppState>>,

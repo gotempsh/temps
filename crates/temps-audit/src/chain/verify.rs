@@ -12,8 +12,8 @@
 
 use super::encoding::{Hash, SigningKey};
 use super::{
-    audit_chain_links, audit_chain_state, end_of, head_is_sealed, last_link, link_is_authentic,
-    retention, row_window, statement, ChainError, ChainService, StoredRow, GENESIS, KIND_EXPIRED,
+    audit_chain_links, audit_chain_state, head_is_sealed, last_link, link_is_authentic, retention,
+    row_window, statement, ChainError, ChainService, StoredRow, GENESIS, KIND_EXPIRED,
     STORED_ROW_COLUMNS,
 };
 use chrono::{DateTime, Utc};
@@ -105,6 +105,8 @@ pub struct VerificationPage {
     pub rows_before_chain: i64,
     /// Rows written and not linked yet.
     pub pending: PendingRows,
+    /// The last entry this page checked, or `None` if it checked none. Entries
+    /// linked after a verification passed this phase are not part of it.
     pub head: Option<ChainHead>,
 }
 
@@ -280,6 +282,8 @@ struct Walk {
     /// Its hash, or `None` when it is unknown: a page that resumes inside a
     /// run, or a link already reported as altered.
     hash: Option<Vec<u8>>,
+    /// The last entry this walk checked, with the hash it is stored with.
+    head: Option<(i64, Vec<u8>)>,
 }
 
 impl Walk {
@@ -354,6 +358,7 @@ impl Walk {
             link.seq.max(self.seq)
         };
         self.hash = authentic.then(|| link.hash.clone());
+        self.head = Some((self.seq, link.hash.clone()));
         self.position.advance(link);
         Ok(())
     }
@@ -452,11 +457,16 @@ impl ChainService {
             findings.checked + rows < limits.items && started.elapsed() < limits.time
         };
         let mut next = Some(cursor.unwrap_or(Cursor::Entry(0)));
+        let mut head = None;
         if let Some(Cursor::Entry(seq)) = next {
-            next = Some(
-                self.check_links(&txn, seq, key.as_ref(), &mut findings, &within)
-                    .await?,
-            );
+            let (cursor, checked) = self
+                .check_links(&txn, seq, key.as_ref(), &mut findings, &within)
+                .await?;
+            next = Some(cursor);
+            head = checked.map(|(seq, hash)| ChainHead {
+                seq,
+                hash: hex::encode(hash),
+            });
         }
         if let Some(Cursor::Row(id)) = next {
             // The first row to look at is the one after the boundary, which a
@@ -481,17 +491,10 @@ impl ChainService {
             ChainStatus::Broken
         } else if next.is_some() {
             ChainStatus::Incomplete
-        } else if last.is_none() && state.head_seq == 0 {
+        } else if head.is_none() && last.is_none() && state.head_seq == 0 {
             ChainStatus::NotStarted
         } else {
             ChainStatus::Intact
-        };
-        let head = match (&last, &key) {
-            (Some(link), Some(key)) => Some(ChainHead {
-                seq: end_of(link, key)?,
-                hash: hex::encode(&link.hash),
-            }),
-            (Some(_), None) | (None, _) => None,
         };
         Ok(VerificationPage {
             status,
@@ -507,7 +510,8 @@ impl ChainService {
         })
     }
 
-    /// Walk the links after `seq`, up to and including the sealed head.
+    /// Walk the links after `seq`, up to and including the sealed head. Returns
+    /// where to go on, and the last entry checked.
     async fn check_links(
         &self,
         txn: &DatabaseTransaction,
@@ -515,14 +519,15 @@ impl ChainService {
         key: Option<&SigningKey>,
         findings: &mut Findings,
         within: &impl Fn(&Findings, u64) -> bool,
-    ) -> Result<Cursor, ChainError> {
+    ) -> Result<(Cursor, Option<(i64, Vec<u8>)>), ChainError> {
         let Some(key) = key else {
-            return Ok(Cursor::Row(0));
+            return Ok((Cursor::Row(0), None));
         };
         let mut walk = Walk {
             seq,
             position: Position::at(seq),
             hash: (seq == 0).then(|| GENESIS.to_vec()),
+            head: None,
         };
         if let Some(link) = link_covering(txn, seq).await? {
             if link.last_seq == seq {
@@ -540,10 +545,10 @@ impl ChainService {
                 walk.check(linked, key, now, findings)?;
             }
             if links.is_empty() && check_head(txn, &walk, key, findings).await? {
-                return Ok(Cursor::Row(0));
+                return Ok((Cursor::Row(0), walk.head));
             }
             if !within(findings, 0) {
-                return Ok(Cursor::Entry(walk.seq));
+                return Ok((Cursor::Entry(walk.seq), walk.head));
             }
         }
     }

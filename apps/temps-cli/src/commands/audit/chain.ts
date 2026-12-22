@@ -5,7 +5,8 @@
 
 import { once } from 'node:events'
 import { createReadStream, createWriteStream, existsSync } from 'node:fs'
-import { rename, rm } from 'node:fs/promises'
+import { link, rename, rm } from 'node:fs/promises'
+import type { Writable } from 'node:stream'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import { exportAuditLogs, verifyAuditChain } from '../../api/sdk.gen.js'
@@ -80,10 +81,15 @@ export async function verifyAll(fetchPage: FetchPage): Promise<VerificationResul
     result.status = page.status
     result.pending_rows = page.pending_rows
     result.oldest_pending_at = page.oldest_pending_at ?? null
-    result.head_seq = page.head_seq ?? null
-    result.head_hash = page.head_hash ?? null
+    // The last entry that was checked, not one linked since.
+    if (page.head_seq != null) {
+      result.head_seq = page.head_seq
+      result.head_hash = page.head_hash ?? null
+    }
   }
   if (result.problem_count > 0) result.status = 'broken'
+  // The chain started after the entries were looked at.
+  else if (result.entries_checked === 0) result.status = 'not_started'
   return result
 }
 
@@ -122,6 +128,8 @@ export function describeResult(
     headline = 'The audit log is not the one in the copy.'
   } else if (count === 0 && result.copy?.problem) {
     headline = 'The copy does not add up, so it cannot show that the log is unchanged.'
+  } else if (result.status !== 'broken' && result.copy?.entries === 0) {
+    headline = 'The copy has no entry, so there is nothing to compare the log with.'
   } else if (result.status === 'broken') {
     headline = `The audit log was changed: ${count} problem${count === 1 ? '' : 's'} found.`
   } else if (result.status === 'not_started') {
@@ -148,7 +156,7 @@ export function describeResult(
     if (result.copy.difference) {
       warnings.push(result.copy.difference)
     } else if (result.copy.entries === 0) {
-      warnings.push('The copy has no entry to compare. Use a newer one.')
+      warnings.push('Use a newer copy: export the log again now that its rows are covered.')
     } else {
       notes.push(`The log still has every entry of the copy, up to entry ${result.copy.head_seq}.`)
     }
@@ -161,7 +169,7 @@ export function describeResult(
       'This cannot rule out a log rewritten by someone who also has the encryption key, or cut back to an earlier state. Keep an export elsewhere and compare it with --against.',
     )
   }
-  const ok = result.status !== 'broken' && !result.copy?.problem
+  const ok = result.status !== 'broken' && !result.copy?.problem && result.copy?.entries !== 0
   return { ok, headline, notes, warnings }
 }
 
@@ -213,8 +221,10 @@ async function openExport(): Promise<ReadableStream<Uint8Array>> {
   return data as unknown as ReadableStream<Uint8Array>
 }
 
-async function* chunksOf(stream: ReadableStream<Uint8Array>): AsyncGenerator<Uint8Array> {
-  const reader = stream.getReader()
+async function* chunksOf(
+  stream: ReadableStream<Uint8Array>,
+  reader = stream.getReader(),
+): AsyncGenerator<Uint8Array> {
   try {
     for (;;) {
       const { done, value } = await reader.read()
@@ -226,6 +236,10 @@ async function* chunksOf(stream: ReadableStream<Uint8Array>): AsyncGenerator<Uin
   }
 }
 
+const createPrivateFile = (path: string): Writable =>
+  // The log holds names, emails and addresses: readable by its owner only.
+  createWriteStream(path, { flags: 'wx', mode: 0o600 })
+
 /**
  * Write an export and check it while it is written. The file appears under its
  * name only once it is complete, so a cut connection leaves no half copy.
@@ -233,32 +247,67 @@ async function* chunksOf(stream: ReadableStream<Uint8Array>): AsyncGenerator<Uin
 export async function saveExport(
   stream: ReadableStream<Uint8Array>,
   path: string,
+  createFile = createPrivateFile,
 ): Promise<ExportReport> {
   const partial = `${path}.partial`
-  // The log holds names, emails and addresses: readable by its owner only.
-  const file = createWriteStream(partial, { flags: 'wx', mode: 0o600 })
+  const file = createFile(partial)
   await once(file, 'open')
-  const failed = once(file, 'error').then(([error]) => {
-    throw error
+  const reader = stream.getReader()
+  let fileError: Error | undefined
+  file.once('error', (error: Error) => {
+    fileError = error
+    // A write can fail while the next chunk is awaited: stop waiting for it.
+    void reader.cancel().catch(() => undefined)
   })
-  failed.catch(() => undefined)
   try {
     const written = async function* () {
-      for await (const chunk of chunksOf(stream)) {
-        if (!file.write(chunk)) await Promise.race([once(file, 'drain'), failed])
+      for await (const chunk of chunksOf(stream, reader)) {
+        // `once` rejects if the file fails meanwhile.
+        if (!file.write(chunk) && !fileError) await once(file, 'drain')
         yield chunk
       }
     }
     const report = await checkExport(splitLines(written()))
+    if (fileError) throw fileError
     file.end()
-    await Promise.race([once(file, 'close'), failed])
-    await rename(partial, path)
+    await once(file, 'close')
+    await publish(partial, path)
     return report
   } catch (error) {
     file.destroy()
     await rm(partial, { force: true })
-    throw error
+    throw fileError ?? error
   }
+}
+
+/** Give the file its name, unless something took that name meanwhile. */
+async function publish(partial: string, path: string): Promise<void> {
+  try {
+    // Unlike a rename, a link never replaces what is there.
+    await link(partial, path)
+  } catch (error) {
+    if (existsSync(path)) {
+      throw new Error(`${path} was created while the log was exported. Choose another name with --output.`)
+    }
+    // This file system has no hard links.
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw error
+    return rename(partial, path)
+  }
+  await rm(partial, { force: true })
+}
+
+/** What is not in a file that was exported completely. */
+export function exportWarnings(report: ExportReport): string[] {
+  const warnings: string[] = []
+  if (report.problem) {
+    warnings.push(`The exported log does not add up. ${report.problem} Run: temps audit verify`)
+  }
+  if (report.pending > 0) {
+    warnings.push(
+      `${report.pending} rows were still waiting to be covered and are not in the file. Export again later to include them.`,
+    )
+  }
+  return warnings
 }
 
 export async function exportAction(options: { output?: string }): Promise<void> {
@@ -275,9 +324,7 @@ export async function exportAction(options: { output?: string }): Promise<void> 
   )
   newline()
   success(`Exported ${report.entries + report.unchainedRows} audit rows to ${path}`)
-  if (report.problem) {
-    warning(`The exported log does not add up. ${report.problem} Run: temps audit verify`)
-  }
+  for (const line of exportWarnings(report)) warning(line)
   info(`Keep it on another machine. Compare later with: temps audit verify --against ${path}`)
   newline()
 }

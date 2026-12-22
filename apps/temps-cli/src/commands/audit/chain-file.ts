@@ -29,6 +29,8 @@ export interface ExportReport {
   exportedAt?: string
   /** The last entry in the export. */
   headSeq: number
+  /** Rows waiting to be linked when the export was made. They are not in it. */
+  pending: number
   /** The first thing that does not add up, in the export or in the log it is of. */
   problem?: string
 }
@@ -160,7 +162,7 @@ function mayExpire(operation: string, date: string, at: string | undefined): boo
 }
 
 function newReport(): ExportReport {
-  return { entries: 0, unchainedRows: 0, headSeq: 0 }
+  return { entries: 0, unchainedRows: 0, headSeq: 0, pending: 0 }
 }
 
 /**
@@ -261,6 +263,10 @@ async function* readExport(lines: AsyncIterable<string>, report: ExportReport): 
         if (line.lines !== number - 1 || line.head_seq !== seq || line.head_hash !== previous) {
           broken('the trailer does not match the lines before it.')
         }
+        if (!line.ends_at_sealed_head) {
+          broken('the server could not confirm where the log ends, so entries may be missing from its end.')
+        }
+        report.pending = line.pending
         complete = true
         break
       default:

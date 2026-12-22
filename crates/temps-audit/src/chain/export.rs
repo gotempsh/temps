@@ -23,7 +23,10 @@ use super::encoding::timestamp;
 use super::verify::{
     chain_state, linked_rows_sql, pending_rows, LinkedRow, Position, RowState, LINKS_AFTER_SQL,
 };
-use super::{last_link, row_window, statement, ChainError, ChainService, StoredRow, KIND_EXPIRED};
+use super::{
+    end_of, head, head_is_sealed, last_link, row_window, statement, ChainError, ChainService,
+    StoredRow, GENESIS, KIND_EXPIRED,
+};
 use bytes::Bytes;
 use chrono::Utc;
 use futures::Stream;
@@ -90,6 +93,10 @@ enum Line<'a> {
         lines: u64,
         head_seq: i64,
         head_hash: String,
+        /// Whether the chain ended at its sealed head when the export began.
+        /// `false` when entries were removed from its end, which the lines
+        /// above cannot show.
+        ends_at_sealed_head: bool,
         /// Rows written and not linked when the export began. They are not in
         /// this file, like any row written later; the next export has them.
         pending: i64,
@@ -160,6 +167,7 @@ struct End {
     seq: i64,
     /// The last audit row.
     row_id: i32,
+    at_sealed_head: bool,
     /// Rows waiting for a link.
     pending: i64,
 }
@@ -249,7 +257,7 @@ impl ChainService {
             }
 
             let mut position = Position::default();
-            let mut head = (0, hex::encode(super::GENESIS));
+            let mut head = (0, hex::encode(GENESIS));
             while position.seq < end.seq {
                 let batch = self.write_links(&mut position, end.seq, &mut lines);
                 let Some(last) = self.within_deadline("reading links to export", batch).await?
@@ -265,6 +273,7 @@ impl ChainService {
                 lines: written,
                 head_seq: head.0,
                 head_hash: head.1,
+                ends_at_sealed_head: end.at_sealed_head,
                 pending: end.pending,
             })?;
             yield lines.take();
@@ -273,6 +282,11 @@ impl ChainService {
 
     async fn export_end(&self) -> Result<End, ChainError> {
         let txn = self.begin_read().await?;
+        // One snapshot for all of it: a row linked in between would be neither
+        // before the end nor among those counted as left out.
+        txn.execute_unprepared("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .await
+            .map_err(ChainError::database("fix where the export ends"))?;
         let state = chain_state(&txn).await?.ok_or(ChainError::StateMissing)?;
         let last = last_link(&txn)
             .await
@@ -282,7 +296,23 @@ impl ChainService {
             .await
             .and_then(|row| row.map_or(Ok(None), |row| row.try_get::<Option<i32>>("", "id")))
             .map_err(ChainError::database("find the newest audit row"))?;
+        let at_sealed_head = match self.existing_key(&state, last.as_ref()) {
+            Ok(Some(key)) => {
+                let (seq, hash) = match &last {
+                    Some(link) => (end_of(link, &key)?, link.hash.as_slice()),
+                    None => (0, GENESIS.as_slice()),
+                };
+                head_is_sealed(&state, &key)? && state.head_seq == seq && head(&state).hash == hash
+            }
+            // Nothing was ever linked.
+            Ok(None) => true,
+            Err(error) => {
+                tracing::error!(error = %error, "exporting an audit log whose end cannot be checked");
+                false
+            }
+        };
         Ok(End {
+            at_sealed_head,
             state,
             seq: last.map_or(0, |link| link.seq),
             row_id: newest.unwrap_or(0),

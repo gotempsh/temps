@@ -53,8 +53,10 @@ export async function verifyAuditLog(
     rowsBeforeChain += page.rows_before_chain
     firstProblem ??= page.first_problem ?? null
   }
+  // Without an entry checked, the chain started after they were looked at.
+  const clean = checked > 0 ? page.status : 'not_started'
   return {
-    status: problems > 0 ? 'broken' : page.status,
+    status: problems > 0 ? 'broken' : clean,
     checked,
     expired,
     problems,

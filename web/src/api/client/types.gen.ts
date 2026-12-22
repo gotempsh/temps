@@ -4495,11 +4495,12 @@ export type AuditChainVerificationResponse = {
     entries_expired: number;
     first_problem?: AuditChainProblemResponse | null;
     /**
-     * Hash of the last entry.
+     * Hash of that entry.
      */
     head_hash?: string | null;
     /**
-     * Position of the last entry.
+     * Position of the last entry checked on this page. `null` when the page
+     * checked none: keep the one before.
      */
     head_seq?: number | null;
     /**
@@ -61788,10 +61789,8 @@ export type ExportAuditLogsResponses = {
     /**
      * The audit log, one JSON object per line
      */
-    200: string;
+    200: unknown;
 };
-
-export type ExportAuditLogsResponse = ExportAuditLogsResponses[keyof ExportAuditLogsResponses];
 
 export type GetAuditLogData = {
     body?: never;

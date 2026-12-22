@@ -20,12 +20,14 @@ const SEAL_BATCH_SIZE: i64 = 500;
 
 /// Stands in for the content of a row that was deleted before it was linked.
 const UNKNOWN_CONTENT: Hash = [0; 32];
-const DELETED_BEFORE_LINKING: &str = "(deleted before it was linked)";
 
 #[derive(FromQueryResult)]
 struct PendingRow {
     pending_id: i32,
-    recorded_at: DateTime<Utc>,
+    /// From the queue, for a row that was deleted before it was linked: what
+    /// decides whether retention explains that.
+    pending_operation_type: String,
+    pending_audit_date: DateTime<Utc>,
     #[sea_orm(nested)]
     row: StoredRow,
 }
@@ -156,8 +158,9 @@ impl ChainService {
         } = self.lock_chain(&txn).await?;
         let rows = PendingRow::find_by_statement(statement(
             &format!(
-                "SELECT p.audit_log_id AS pending_id, p.recorded_at, {STORED_ROW_COLUMNS} \
-                 FROM (SELECT audit_log_id, recorded_at FROM audit_chain_pending \
+                "SELECT p.audit_log_id AS pending_id, p.operation_type AS pending_operation_type, \
+                 p.audit_date AS pending_audit_date, {STORED_ROW_COLUMNS} \
+                 FROM (SELECT * FROM audit_chain_pending \
                        ORDER BY audit_log_id LIMIT $1) p \
                  LEFT JOIN audit_logs l ON l.id = p.audit_log_id \
                  LEFT JOIN ip_geolocations ip ON ip.id = l.ip_address_id \
@@ -191,8 +194,8 @@ impl ChainService {
                 operation_type: row
                     .row_operation_type
                     .as_deref()
-                    .unwrap_or(DELETED_BEFORE_LINKING),
-                audit_date: row.row_audit_date.unwrap_or(pending.recorded_at),
+                    .unwrap_or(&pending.pending_operation_type),
+                audit_date: row.row_audit_date.unwrap_or(pending.pending_audit_date),
                 content_hash: &content_hash,
                 sealed_at,
             };

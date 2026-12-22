@@ -30,8 +30,9 @@ use sea_orm::{
     FromQueryResult, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 
-/// Links examined per transaction, which bounds how long the sealer waits.
-const COLLAPSE_BATCH_SIZE: i64 = 200;
+/// Links examined per transaction. In the worst case each is a run of its own
+/// and costs five short statements, so this bounds how long the sealer waits.
+const COLLAPSE_BATCH_SIZE: i64 = 50;
 
 /// Whether retention explains that the row behind this link does not exist.
 pub(super) fn row_may_be_gone(link: &audit_chain_links::Model, now: DateTime<Utc>) -> bool {

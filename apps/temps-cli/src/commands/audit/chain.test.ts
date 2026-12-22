@@ -3,11 +3,12 @@
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Writable } from 'node:stream'
 import type { AuditChainVerificationResponse } from '../../api/types.gen.js'
-import { describeResult, saveExport, verifyAll, withComparison } from './chain.js'
+import { describeResult, exportWarnings, saveExport, verifyAll, withComparison } from './chain.js'
 import { checkExport, compareWithLog, contentHash, entryHash, splitLines, type ExportedEntry } from './chain-file.js'
 
 /** More than the 90 days retention keeps a denial, after `AT`. */
@@ -54,7 +55,14 @@ function exported(count: number, operation = 'FIXTURE'): Record<string, any>[] {
     previous = entry.hash
     lines.push(entry)
   }
-  lines.push({ type: 'trailer', lines: lines.length, head_seq: count, head_hash: previous, pending: 0 })
+  lines.push({
+    type: 'trailer',
+    lines: lines.length,
+    head_seq: count,
+    head_hash: previous,
+    ends_at_sealed_head: true,
+    pending: 0,
+  })
   return lines
 }
 
@@ -242,6 +250,54 @@ describe('saving an export', () => {
     expect(report.problem).toContain('already altered')
     expect(readdirSync(folder)).toEqual(['log.jsonl'])
   })
+
+  test('says when the end of the log is missing or rows are left out', async () => {
+    const lines = exported(3)
+    Object.assign(lines.at(-1)!, { ends_at_sealed_head: false, pending: 2 })
+    const warnings = exportWarnings(await check(lines))
+    expect(warnings).toHaveLength(2)
+    expect(warnings[0]).toContain('entries may be missing from its end')
+    expect(warnings[1]).toContain('2 rows were still waiting')
+    expect(exportWarnings(await check(exported(3)))).toEqual([])
+  })
+
+  test('a file created meanwhile is not replaced', async () => {
+    const path = join(folder, 'log.jsonl')
+    const data = bytes(exported(3))
+    let sent = false
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent) return controller.close()
+        sent = true
+        writeFileSync(path, 'someone else')
+        controller.enqueue(data)
+      },
+    })
+    await expect(saveExport(stream, path)).rejects.toThrow('was created while')
+    expect(readFileSync(path, 'utf8')).toBe('someone else')
+    expect(readdirSync(folder)).toEqual(['log.jsonl'])
+  })
+
+  test('a file that fails while the next chunk is awaited ends the export', async () => {
+    let cancelled = false
+    // One chunk, then nothing: a server that is still reading.
+    const stream = new ReadableStream<Uint8Array>({
+      start: (controller) => controller.enqueue(bytes(exported(1).slice(0, 1))),
+      cancel: () => {
+        cancelled = true
+      },
+    })
+    const failing = () => {
+      const file = new Writable({
+        write: (_chunk, _encoding, done) => void setTimeout(() => done(new Error('disk full')), 5),
+      })
+      setTimeout(() => file.emit('open'), 0)
+      return file
+    }
+    await expect(saveExport(stream, join(folder, 'log.jsonl'), failing)).rejects.toThrow('disk full')
+    expect(cancelled).toBe(true)
+    expect(readdirSync(folder)).toEqual([])
+  })
 })
 
 describe('comparing with a copy', () => {
@@ -361,7 +417,8 @@ describe('comparing with a copy', () => {
     expect(describeResult(damaged)).toMatchObject({ ok: false })
     expect(describeResult(damaged).headline).toContain('The copy does not add up')
     const empty = describeResult(withComparison(intact, await compare(exported(0), exported(3))))
-    expect(empty.warnings.join(' ')).toContain('no entry to compare')
+    expect(empty.ok).toBe(false)
+    expect(empty.headline).toContain('nothing to compare')
   })
 })
 
@@ -386,7 +443,7 @@ describe('verifying the log', () => {
     const pages = [
       page({ status: 'broken', next_cursor: 'entry:10', problem_count: 1, first_problem: problem, rows_before_chain: 4 }),
       page({ status: 'incomplete', next_cursor: 'row:5', entries_expired: 2 }),
-      page({ status: 'intact', entries_checked: 0, rows_before_chain: 3 }),
+      page({ status: 'intact', entries_checked: 0, rows_before_chain: 3, head_seq: null, head_hash: null }),
     ]
     const cursors: (string | undefined)[] = []
     const result = await verifyAll(async (query) => {
@@ -401,8 +458,18 @@ describe('verifying the log', () => {
       problem_count: 1,
       first_problem: problem,
       rows_before_chain: 7,
+      head_seq: 10,
+      head_hash: 'aa',
     })
     expect(describeResult(result).ok).toBe(false)
+  })
+
+  test('a chain that started during the check is not called intact', async () => {
+    const pages = [
+      page({ status: 'incomplete', next_cursor: 'before:5', entries_checked: 0, head_seq: null }),
+      page({ status: 'intact', entries_checked: 0, head_seq: null }),
+    ]
+    expect((await verifyAll(async () => pages.shift()!)).status).toBe('not_started')
   })
 
   test('a server that does not advance ends in an error', async () => {
