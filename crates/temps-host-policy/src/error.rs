@@ -64,6 +64,32 @@ pub enum HostPolicyError {
     )]
     WritableByOthers { path: PathBuf, mode: u32 },
 
+    #[error(
+        "Host policy file {path} cannot be trusted: {at} belongs to user {owner}, who could \
+         change or replace the file. It must belong to root or to the user this process runs \
+         as (user {expected})"
+    )]
+    UntrustedOwner {
+        path: PathBuf,
+        /// The file, or the link or directory on the way to it.
+        at: PathBuf,
+        owner: u32,
+        expected: u32,
+    },
+
+    #[error(
+        "Host policy file {path} cannot be trusted: directory {directory} has mode {mode:04o}, \
+         which lets group or others replace what is in it. Run `chmod go-w {directory}`"
+    )]
+    ReplaceableByOthers {
+        path: PathBuf,
+        directory: PathBuf,
+        mode: u32,
+    },
+
+    #[error("Host policy file {path} cannot be trusted: too many symbolic links lead to it")]
+    TooManyLinks { path: PathBuf },
+
     #[error("Host policy file {path} is not valid TOML: {reason}")]
     InvalidToml { path: PathBuf, reason: String },
 
@@ -84,6 +110,13 @@ pub enum HostPolicyError {
         "Host policy file {path} has no `version`. Add `version = {supported}` as its first line"
     )]
     MissingVersion { path: PathBuf, supported: u32 },
+
+    #[error(
+        "Host policy file {path} has no `{key}`. A file cut short looks like this, so nothing is \
+         assumed: write both lists under `[deny]`, `capabilities` and `compose_exceptions`, and \
+         leave one empty (`[]`) to deny nothing in it"
+    )]
+    MissingKey { path: PathBuf, key: &'static str },
 
     #[error(
         "Host policy file {path} is version {version}, and this binary understands up to \
@@ -141,6 +174,12 @@ pub struct HostPolicyDenied {
     pub node: String,
 }
 
+/// Response header in which a worker's agent repeats its
+/// [`HostPolicyDenialBody`]. A WebSocket client that is refused an upgrade
+/// receives the headers whole but only as much of the body as happened to
+/// arrive with them, so the terminal reads the refusal from here.
+pub const HOST_POLICY_DENIED_HEADER: &str = "x-temps-host-policy-denied";
+
 /// How a worker's agent reports a refusal by its own host policy to the
 /// control plane: the `host_policy_denied` field of its error response. The
 /// control plane turns it back into a [`HostPolicyDenied`], so the caller
@@ -163,6 +202,18 @@ impl From<&HostPolicyDenied> for HostPolicyDenialBody {
 }
 
 impl HostPolicyDenialBody {
+    /// The value of [`HOST_POLICY_DENIED_HEADER`] for this refusal. `None`
+    /// only for a node name no header can carry; the body still has it.
+    pub fn header_value(&self) -> Option<http::HeaderValue> {
+        http::HeaderValue::from_bytes(&serde_json::to_vec(self).ok()?).ok()
+    }
+
+    /// The refusal in a response's [`HOST_POLICY_DENIED_HEADER`], if it has
+    /// one that can be read.
+    pub fn from_headers(headers: &http::HeaderMap) -> Option<Self> {
+        serde_json::from_slice(headers.get(HOST_POLICY_DENIED_HEADER)?.as_bytes()).ok()
+    }
+
     /// The typed refusal, or `None` for a capability this binary does not
     /// know (a newer worker): the caller then keeps the agent's message.
     pub fn into_denied(self) -> Option<HostPolicyDenied> {
@@ -255,7 +306,24 @@ mod tests {
         };
         let wire = serde_json::to_value(HostPolicyDenialBody::from(&denied)).unwrap();
         let back: HostPolicyDenialBody = serde_json::from_value(wire).unwrap();
-        assert_eq!(back.into_denied(), Some(denied));
+        assert_eq!(back.into_denied(), Some(denied.clone()));
+        // The same in the header, including a name outside ASCII.
+        let named = HostPolicyDenied {
+            node: "trabajador-ñ".to_string(),
+            ..denied.clone()
+        };
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(HostPolicyDenialBody::from_headers(&headers), None);
+        headers.insert(
+            HOST_POLICY_DENIED_HEADER,
+            HostPolicyDenialBody::from(&named).header_value().unwrap(),
+        );
+        assert_eq!(
+            HostPolicyDenialBody::from_headers(&headers)
+                .unwrap()
+                .into_denied(),
+            Some(named)
+        );
         // A capability from a newer worker is not guessed at.
         assert_eq!(
             HostPolicyDenialBody {

@@ -386,8 +386,20 @@ async fn the_settings_report_pinned_checks_and_stored_exceptions_that_stopped_ap
         .iter()
         .filter_map(|v| v.as_str())
         .collect();
-    assert_eq!(pinned.len(), 2, "{pinned:?}");
-    assert!(pinned.contains(&"privileged") && pinned.contains(&"docker_socket"));
+    // The two the file lists, and the other ways to write the same thing.
+    assert_eq!(
+        pinned,
+        [
+            "privileged",
+            "docker_socket",
+            "provider",
+            "volume_drivers",
+            "volume_options",
+            "volumes_from",
+            "build_privileged",
+            "build_entitlements",
+        ]
+    );
     assert_eq!(
         body["inactive_exceptions"],
         serde_json::json!(["privileged"])

@@ -14500,6 +14500,7 @@ name = "temps-host-policy"
 version = "0.1.0-beta.68"
 dependencies = [
  "http 1.6.0",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -15259,6 +15260,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sysinfo",
+ "temps-audit",
  "temps-auth",
  "temps-config",
  "temps-core",
@@ -15266,6 +15268,7 @@ dependencies = [
  "temps-deployer",
  "temps-dns",
  "temps-entities",
+ "temps-geo",
  "temps-host-policy",
  "temps-log-aggregator",
  "temps-metrics",

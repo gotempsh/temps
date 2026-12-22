@@ -69,7 +69,10 @@ version = 1
 capabilities = ["container_exec", "self_update"]
 # Compose security checks no project may disable on this machine.
 # Names are the `ComposeSecurityCheck` values; "all" pins every check.
-compose_exceptions = ["privileged", "docker_socket", "host_network"]
+compose_exceptions = [
+  "privileged", "docker_socket", "capabilities", "devices",
+  "host_network", "host_pid", "host_ipc", "bind_mounts",
+]
 ```
 
 | Rule | Behaviour |
@@ -77,8 +80,10 @@ compose_exceptions = ["privileged", "docker_socket", "host_network"]
 | Who can change it | Someone with a shell on that machine. Temps never writes the file and no API or remote CLI command edits it. |
 | When a change applies | At the next restart of that process. |
 | No file at the default path | No restrictions, as on every install without one. |
-| `--host-policy` names a missing file, the file is unreadable, not valid TOML, has no `version` or a newer one, an unknown key, an unknown or not-yet-enforced capability, an unknown Compose check, or is writable by group or others | The process refuses to start and names the cause. |
+| `--host-policy` names a missing file, the file is unreadable, not valid TOML, has no `version` or a newer one, an unknown key, an unknown or not-yet-enforced capability, an unknown Compose check, or lacks `[deny]` or one of its two lists | The process refuses to start and names the cause. An empty list (`[]`) denies nothing in that group. |
+| The file is writable by group or others; or it, a directory or a link on the way to it belongs to neither root nor the user the process runs as; or such a directory is writable by group or others and not sticky | The process refuses to start and names the cause. |
 | Checking an edit first | `temps host-policy check [--host-policy <path>]` applies the same rules and prints the effective policy. |
+| Equivalents | A pinned Compose check also holds the other ways to write the same thing: `bind_mounts` covers a named volume of type `none`, for example. [ADR-135 §3](../adr/135-host-policy-file.md) has the table. |
 | Per host | Each worker reads its own file. A check a worker pins stays enforced there even if the control plane sends an exception for it. |
 
 What it does today: a pinned check cannot be disabled for a project on that

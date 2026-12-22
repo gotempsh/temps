@@ -142,12 +142,13 @@ pub async fn update(
         .map_err(|e| db_error(project_id, "read previous", e))?
         .map(|row| row.policy)
         .unwrap_or_default();
-    // ADR-135: an exception this server's own host policy file pins is never
-    // stored, whoever asks and whatever was stored before. Removing other
-    // exceptions stays possible: the request only has to leave the pinned
-    // ones out.
+    // ADR-135: no new exception is stored for a check this server's own host
+    // policy file pins, whoever asks. One stored before the pin may stay: it
+    // applies nowhere while the pin lasts, and only a request that leaves it
+    // out removes it. Compared with the row under this transaction's lock,
+    // not with what the editor says was stored.
     host_policy
-        .ensure_exceptions_storable(&policy)
+        .ensure_exceptions_storable(&policy, &previous)
         .map_err(|source| ComposeSecurityError::PinnedByHostPolicy { project_id, source })?;
     if previous != expected_policy {
         return Err(ComposeSecurityError::Conflict { project_id });
@@ -600,15 +601,94 @@ mod tests {
             ])
             .into_connection();
         let host = pinning(&[ComposeSecurityCheck::Privileged]);
-        // Keeping the pinned exception is refused...
-        assert!(host.ensure_exceptions_storable(&stored).is_err());
-        // ...and leaving it out saves the rest.
+        // Leaving the pinned exception out removes it.
         assert_eq!(
             update(&db, 7, 1, granted(), false, stored.clone(), false, &host)
                 .await
                 .unwrap(),
             stored
         );
+    }
+
+    /// An unrelated change must not cost the project an exception a host only
+    /// suspended: the request carries it along and it is stored again.
+    #[tokio::test]
+    async fn an_unrelated_save_keeps_the_stored_exception_a_pin_suspended() {
+        let stored = ComposeSecurityPolicy {
+            disabled_checks: [
+                ComposeSecurityCheck::Privileged,
+                ComposeSecurityCheck::Extends,
+            ]
+            .into(),
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[project("docker-compose")]])
+            .append_query_results([[row(stored.clone())]])
+            .append_exec_results([
+                MockExecResult {
+                    last_insert_id: 7,
+                    rows_affected: 1,
+                },
+                MockExecResult {
+                    last_insert_id: 1,
+                    rows_affected: 1,
+                },
+            ])
+            .into_connection();
+        let requested = ComposeSecurityPolicy {
+            disabled_checks: [ComposeSecurityCheck::Privileged].into(),
+        };
+        update(
+            &db,
+            7,
+            1,
+            requested,
+            false,
+            stored,
+            false,
+            &pinning(&[ComposeSecurityCheck::Privileged]),
+        )
+        .await
+        .unwrap();
+        let log = format!("{:?}", db.into_transaction_log());
+        assert!(log.contains("COMMIT"));
+        let saved = log
+            .split("INSERT INTO")
+            .skip(1)
+            .find(|statement| statement.contains("compose_security_policies"))
+            .expect("the policy is saved");
+        assert!(saved.contains("privileged"), "{saved}");
+        assert!(!saved.contains("extends"), "{saved}");
+    }
+
+    /// The editor's claim of what was stored does not let a pinned exception
+    /// in: only the stored row counts.
+    #[tokio::test]
+    async fn a_pinned_exception_is_refused_even_if_the_editor_claims_it_was_stored() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[project("docker-compose")]])
+            .append_query_results([Vec::<compose_security_policies::Model>::new()])
+            .into_connection();
+        let claimed = ComposeSecurityPolicy {
+            disabled_checks: [ComposeSecurityCheck::Privileged].into(),
+        };
+        let error = update(
+            &db,
+            7,
+            1,
+            claimed.clone(),
+            true,
+            claimed,
+            false,
+            &pinning(&[ComposeSecurityCheck::Privileged]),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ComposeSecurityError::PinnedByHostPolicy { project_id: 7, .. }
+        ));
+        assert!(!format!("{:?}", db.into_transaction_log()).contains("INSERT"));
     }
 
     #[test]

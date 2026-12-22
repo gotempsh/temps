@@ -9,6 +9,8 @@
 //! control plane reads here can grant anything. A node that advertises
 //! nothing (an older agent) is reported as such, not as unrestricted.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::policy::{HostCapability, HostPolicy};
@@ -17,6 +19,14 @@ use crate::policy::{HostCapability, HostPolicy};
 /// policy. Agent-derived and replaced on every heartbeat, like the Docker
 /// socket grant next to it (`temps_core::docker_socket_grant::NODE_CAPACITY_KEY`).
 pub const NODE_CAPACITY_KEY: &str = "host_policy";
+
+/// Key under the same `capacity` JSON for the advertisement last written to
+/// the audit log (ADR-135 §9). The control plane owns it: a value a worker
+/// sends is discarded, and the stored one outlives every heartbeat until
+/// [`HostPolicyAdvertisement`] is recorded again. Changes are measured from
+/// it, so one whose audit row could not be written is found again by the
+/// next heartbeat instead of being lost.
+pub const NODE_RECORDED_CAPACITY_KEY: &str = "host_policy_recorded";
 
 /// What one machine's host policy denies, in catalog names.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,21 +64,42 @@ impl HostPolicyAdvertisement {
     /// never reported one (an agent older than the host policy file) or what
     /// it reported cannot be read.
     pub fn from_capacity(capacity: &serde_json::Value) -> Option<Self> {
-        serde_json::from_value(capacity.get(NODE_CAPACITY_KEY)?.clone()).ok()
+        Self::read(capacity, NODE_CAPACITY_KEY)
+    }
+
+    /// The advertisement last recorded in the audit log for the node with
+    /// this stored `capacity`, or `None` when none ever was.
+    pub fn recorded_in_capacity(capacity: &serde_json::Value) -> Option<Self> {
+        Self::read(capacity, NODE_RECORDED_CAPACITY_KEY)
+    }
+
+    fn read(capacity: &serde_json::Value, key: &str) -> Option<Self> {
+        serde_json::from_value(capacity.get(key)?.clone()).ok()
+    }
+
+    /// Keep the recorded advertisement of the `stored` capacity in the one a
+    /// heartbeat is about to replace it with. Whatever the worker put under
+    /// that key is dropped.
+    pub fn carry_recorded(capacity: &mut serde_json::Value, stored: &serde_json::Value) {
+        let Some(fields) = capacity.as_object_mut() else {
+            return;
+        };
+        fields.remove(NODE_RECORDED_CAPACITY_KEY);
+        if let Some(recorded) = stored.get(NODE_RECORDED_CAPACITY_KEY) {
+            fields.insert(NODE_RECORDED_CAPACITY_KEY.to_string(), recorded.clone());
+        }
     }
 
     /// What changed from `previous` to `self`, for the policy-changed audit
-    /// event (ADR-135 §9). Every list is sorted.
+    /// event (ADR-135 §9). Every list is sorted. The names come from a
+    /// heartbeat, so the lists are compared as sets, not pairwise.
     pub fn changes_since(&self, previous: &Self) -> HostPolicyDiff {
         fn added(now: &[String], before: &[String]) -> Vec<String> {
-            let mut out: Vec<String> = now
-                .iter()
-                .filter(|name| !before.contains(name))
-                .cloned()
-                .collect();
-            out.sort();
-            out.dedup();
-            out
+            let before: BTreeSet<&String> = before.iter().collect();
+            let now: BTreeSet<&String> = now.iter().collect();
+            now.difference(&before)
+                .map(|name| (*name).clone())
+                .collect()
         }
         HostPolicyDiff {
             added_capabilities: added(&self.denied_capabilities, &previous.denied_capabilities),
@@ -126,7 +157,16 @@ mod tests {
         assert_eq!(capacity["cpu_cores"], 4);
         let read = HostPolicyAdvertisement::from_capacity(&capacity).unwrap();
         assert_eq!(read.denied_capabilities, vec!["container_exec"]);
-        assert_eq!(read.pinned_compose_checks, vec!["privileged"]);
+        // Every check in effect, not only the one the file lists.
+        assert_eq!(
+            read.pinned_compose_checks,
+            vec![
+                "privileged",
+                "provider",
+                "build_privileged",
+                "build_entitlements"
+            ]
+        );
         assert!(read.denies(HostCapability::ContainerExec));
         assert!(!read.denies(HostCapability::SelfUpdate));
     }
@@ -148,6 +188,49 @@ mod tests {
         assert_eq!(diff.removed_compose_pins, vec!["devices"]);
         assert!(!diff.is_empty());
         assert!(after.changes_since(&after).is_empty());
+    }
+
+    /// The names are heartbeat-supplied. Pairwise comparison of these lists
+    /// is 10^10 string comparisons per direction, minutes of work; as sets it
+    /// is instant, so a regression shows as a test timeout.
+    #[test]
+    fn long_heartbeat_supplied_lists_are_compared_as_sets() {
+        let names: Vec<String> = (0..100_000).map(|n| format!("name-{n:06}")).collect();
+        let before = HostPolicyAdvertisement {
+            denied_capabilities: names.clone(),
+            pinned_compose_checks: names.clone(),
+        };
+        let mut after = before.clone();
+        after.denied_capabilities.reverse();
+        assert!(after.changes_since(&before).is_empty());
+        // Names this binary does not know are still reported, once each.
+        after
+            .denied_capabilities
+            .extend(["newer".to_string(), "newer".to_string()]);
+        assert_eq!(
+            after.changes_since(&before).added_capabilities,
+            vec!["newer"]
+        );
+    }
+
+    #[test]
+    fn the_recorded_advertisement_is_the_control_planes_not_the_workers() {
+        let recorded = serde_json::json!({
+            "denied_capabilities": ["container_exec"], "pinned_compose_checks": []
+        });
+        let stored = serde_json::json!({ (NODE_RECORDED_CAPACITY_KEY): recorded.clone() });
+        // A heartbeat that says nothing keeps it; one that claims another is overruled.
+        for mut beat in [
+            serde_json::json!({ "cpu_cores": 4 }),
+            serde_json::json!({ (NODE_RECORDED_CAPACITY_KEY): { "denied_capabilities": ["self_update"] } }),
+        ] {
+            HostPolicyAdvertisement::carry_recorded(&mut beat, &stored);
+            assert_eq!(beat[NODE_RECORDED_CAPACITY_KEY], recorded);
+        }
+        // Nothing recorded yet: a worker cannot invent it.
+        let mut beat = serde_json::json!({ (NODE_RECORDED_CAPACITY_KEY): recorded });
+        HostPolicyAdvertisement::carry_recorded(&mut beat, &serde_json::json!({}));
+        assert_eq!(HostPolicyAdvertisement::recorded_in_capacity(&beat), None);
     }
 
     #[test]

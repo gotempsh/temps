@@ -138,12 +138,86 @@ impl std::fmt::Display for HostCapability {
 }
 
 /// The Compose security checks a host never lets a project disable.
+///
+/// The catalog has a check per Compose field, and several fields can say the
+/// same thing: a bind mount can also be written as a named volume with
+/// `type: none`. A pin therefore holds every check that would let a project
+/// write what it refuses another way ([`also_pinned`]). It does not hold
+/// checks that merely grant as much power: a host that pins `privileged`
+/// alone still lets a project have the Docker socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposePins {
     /// Every check, including ones a later release adds (`"all"`).
     All,
-    /// The listed checks. Empty pins nothing.
+    /// The checks the file lists. Empty pins nothing.
     Checks(BTreeSet<ComposeSecurityCheck>),
+}
+
+/// The checks that must hold for a pin on `check` to mean what it says: each
+/// guards another way to write the same thing.
+const fn also_pinned(check: ComposeSecurityCheck) -> &'static [ComposeSecurityCheck] {
+    use ComposeSecurityCheck as Check;
+    match check {
+        // A privileged build step, and a provider, which is a program Compose
+        // runs on the machine itself.
+        Check::Privileged => &[
+            Check::BuildPrivileged,
+            Check::BuildEntitlements,
+            Check::Provider,
+        ],
+        // A privileged container has every capability and every device.
+        Check::Capabilities => &[Check::Privileged],
+        Check::DropCapabilities => &[Check::Capabilities],
+        // `type: ext4` with a `device` mounts a disk of the machine.
+        Check::Devices => &[
+            Check::Privileged,
+            Check::DeviceRules,
+            Check::Gpu,
+            Check::VolumeOptions,
+        ],
+        // The socket behind a volume the check cannot see into, or inherited
+        // from a container that has it.
+        Check::DockerSocket => &[
+            Check::VolumesFrom,
+            Check::VolumeDrivers,
+            Check::VolumeOptions,
+        ],
+        // Every field that takes a path of the machine.
+        Check::BindMounts | Check::VolumeHostPaths => &[
+            Check::BindMounts,
+            Check::VolumeHostPaths,
+            Check::VolumeDrivers,
+            Check::VolumeOptions,
+            Check::VolumesFrom,
+            Check::ConfigPaths,
+            Check::SecretPaths,
+            Check::EnvFiles,
+            Check::LabelFiles,
+            Check::BuildContext,
+            Check::Dockerfile,
+            Check::BuildAdditionalContexts,
+            Check::BuildCacheFrom,
+            Check::BuildCacheTo,
+        ],
+        // The namespace of a container that is itself in the host's.
+        Check::HostNetwork => &[
+            Check::ContainerNamespace,
+            Check::BuildNetwork,
+            Check::BuildEntitlements,
+        ],
+        Check::HostPid | Check::HostIpc | Check::HostUts | Check::HostCgroup => {
+            &[Check::ContainerNamespace]
+        }
+        // `security_opt: [no-new-privileges:false]`.
+        Check::NoNewPrivileges => &[Check::SecurityOptions],
+        // An external object and one with a custom `name` are the same
+        // daemon-wide object.
+        Check::ExternalNetworks => &[Check::NetworkNames],
+        Check::NetworkNames => &[Check::ExternalNetworks],
+        Check::ExternalVolumes => &[Check::VolumeNames],
+        Check::VolumeNames => &[Check::ExternalVolumes],
+        _ => &[],
+    }
 }
 
 impl Default for ComposePins {
@@ -157,8 +231,24 @@ impl ComposePins {
     pub fn pins(&self, check: ComposeSecurityCheck) -> bool {
         match self {
             Self::All => true,
-            Self::Checks(checks) => checks.contains(&check),
+            Self::Checks(_) => self.held().contains(&check),
         }
+    }
+
+    /// The listed checks and all they hold with them. Empty for
+    /// [`Self::All`], which needs no list.
+    fn held(&self) -> BTreeSet<ComposeSecurityCheck> {
+        let Self::Checks(listed) = self else {
+            return BTreeSet::new();
+        };
+        let mut held = BTreeSet::new();
+        let mut pending: Vec<_> = listed.iter().copied().collect();
+        while let Some(check) = pending.pop() {
+            if held.insert(check) {
+                pending.extend(also_pinned(check));
+            }
+        }
+        held
     }
 
     /// Whether nothing is pinned.
@@ -166,11 +256,13 @@ impl ComposePins {
         matches!(self, Self::Checks(checks) if checks.is_empty())
     }
 
-    /// The names as the file writes them: `["all"]`, or the sorted check names.
+    /// The checks in effect, by the names the file uses: `["all"]`, or the
+    /// listed checks and those they hold with them, sorted.
     pub fn names(&self) -> Vec<String> {
         match self {
             Self::All => vec![ALL_COMPOSE_CHECKS.to_string()],
-            Self::Checks(checks) => checks
+            Self::Checks(_) => self
+                .held()
                 .iter()
                 .map(|check| check.as_str().to_string())
                 .collect(),
@@ -329,13 +421,20 @@ impl HostPolicy {
             .collect()
     }
 
-    /// Refuse to store a policy that carries an exception this host pins.
+    /// Refuse to store a policy that adds an exception this host pins.
+    ///
+    /// One already in `stored` may stay: it applies nowhere while the pin
+    /// lasts ([`Self::effective_compose_policy`]), and refusing it would make
+    /// every unrelated save delete a project's setting because of a file on
+    /// one machine.
     pub fn ensure_exceptions_storable(
         &self,
         requested: &ComposeSecurityPolicy,
+        stored: &ComposeSecurityPolicy,
         node: &str,
     ) -> Result<(), PinnedComposeException> {
-        let checks = self.pinned_exceptions(requested);
+        let mut checks = self.pinned_exceptions(requested);
+        checks.retain(|check| !stored.disabled_checks.contains(check));
         if checks.is_empty() {
             return Ok(());
         }
@@ -414,9 +513,14 @@ impl HostPolicy {
         match &self.compose_pins {
             ComposePins::All => out.push_str("  all checks\n"),
             ComposePins::Checks(checks) if checks.is_empty() => out.push_str("  (none)\n"),
-            ComposePins::Checks(checks) => {
-                for check in checks {
-                    out.push_str(&format!("  {}\n", check.as_str()));
+            ComposePins::Checks(listed) => {
+                for check in self.compose_pins.held() {
+                    let why = if listed.contains(&check) {
+                        ""
+                    } else {
+                        "  (another way to write a check the file lists)"
+                    };
+                    out.push_str(&format!("  {}{why}\n", check.as_str()));
                 }
             }
         }
@@ -477,13 +581,15 @@ impl LocalHostPolicy {
         self.policy.ensure_allowed(capability, &self.node)
     }
 
-    /// Refuse to store a Compose policy carrying an exception this machine pins.
+    /// Refuse to store a Compose policy that adds to `stored` an exception
+    /// this machine pins.
     pub fn ensure_exceptions_storable(
         &self,
         requested: &ComposeSecurityPolicy,
+        stored: &ComposeSecurityPolicy,
     ) -> Result<(), PinnedComposeException> {
         self.policy
-            .ensure_exceptions_storable(requested, &self.node)
+            .ensure_exceptions_storable(requested, stored, &self.node)
     }
 }
 
@@ -523,7 +629,7 @@ mod tests {
         assert_eq!(host.effective_compose_policy(&project), project);
         assert!(host.pinned_exceptions(&project).is_empty());
         assert!(host
-            .ensure_exceptions_storable(&project, "control-plane")
+            .ensure_exceptions_storable(&project, &policy(&[]), "control-plane")
             .is_ok());
     }
 
@@ -563,6 +669,59 @@ mod tests {
         );
     }
 
+    /// Each pair is another way to write what the pinned check refuses.
+    #[test]
+    fn a_pin_holds_every_other_way_to_write_the_same_thing() {
+        use ComposeSecurityCheck as Check;
+        for (pinned, held) in [
+            (Check::BindMounts, Check::VolumeHostPaths),
+            (Check::BindMounts, Check::VolumeOptions),
+            (Check::BindMounts, Check::ConfigPaths),
+            (Check::BindMounts, Check::SecretPaths),
+            (Check::BindMounts, Check::BuildContext),
+            (Check::VolumeHostPaths, Check::BindMounts),
+            (Check::Devices, Check::VolumeOptions),
+            (Check::Devices, Check::DeviceRules),
+            (Check::Devices, Check::Gpu),
+            (Check::Devices, Check::Privileged),
+            (Check::Capabilities, Check::Privileged),
+            // Through `privileged`, not listed for `devices` itself.
+            (Check::Devices, Check::BuildPrivileged),
+            (Check::Privileged, Check::BuildEntitlements),
+            (Check::Privileged, Check::Provider),
+            (Check::DockerSocket, Check::VolumesFrom),
+            (Check::HostNetwork, Check::ContainerNamespace),
+            (Check::HostNetwork, Check::BuildNetwork),
+            (Check::HostPid, Check::ContainerNamespace),
+        ] {
+            let host = HostPolicy::from_denials([], ComposePins::Checks(BTreeSet::from([pinned])));
+            let project = policy(&[held, Check::Extends]);
+            let pair = format!("{} -> {}", pinned.as_str(), held.as_str());
+            assert!(host.compose_pins().pins(held), "{pair}");
+            assert_eq!(host.pinned_exceptions(&project), vec![held], "{pair}");
+            assert!(
+                host.effective_compose_policy(&project).enforced(held),
+                "{pair}"
+            );
+            // What is in effect is what the machine reports.
+            let names = host.compose_pins().names();
+            assert!(names.contains(&held.as_str().to_string()), "{names:?}");
+        }
+    }
+
+    /// Something that grants as much power is a different entry.
+    #[test]
+    fn a_pin_leaves_checks_that_say_something_else_to_the_project() {
+        use ComposeSecurityCheck as Check;
+        let pinned = |check| ComposePins::Checks(BTreeSet::from([check]));
+        assert!(!pinned(Check::Privileged).pins(Check::DockerSocket));
+        assert!(!pinned(Check::Privileged).pins(Check::Capabilities));
+        assert!(!pinned(Check::DockerSocket).pins(Check::BindMounts));
+        assert!(!pinned(Check::BindMounts).pins(Check::Privileged));
+        assert_eq!(pinned(Check::Extends).names(), vec!["extends"]);
+        assert!(ComposePins::default().names().is_empty());
+    }
+
     #[test]
     fn pinning_all_leaves_a_project_no_exception() {
         let host = HostPolicy::from_denials([], ComposePins::All);
@@ -590,6 +749,7 @@ mod tests {
                     ComposeSecurityCheck::Privileged,
                     ComposeSecurityCheck::Extends,
                 ]),
+                &policy(&[]),
                 "control-plane",
             )
             .unwrap_err();
@@ -597,8 +757,36 @@ mod tests {
         assert_eq!(error.node, "control-plane");
         // An exception for a check the host does not pin is still storable.
         assert!(host
-            .ensure_exceptions_storable(&policy(&[ComposeSecurityCheck::Extends]), "control-plane")
+            .ensure_exceptions_storable(
+                &policy(&[ComposeSecurityCheck::Extends]),
+                &policy(&[]),
+                "control-plane"
+            )
             .is_ok());
+    }
+
+    #[test]
+    fn an_exception_stored_before_the_pin_may_stay_but_no_pinned_one_is_added() {
+        let host = HostPolicy::from_denials([], ComposePins::All);
+        let stored = policy(&[ComposeSecurityCheck::Privileged]);
+        assert!(host
+            .ensure_exceptions_storable(&stored, &stored, "control-plane")
+            .is_ok());
+        // Kept, not applied.
+        assert!(host
+            .effective_compose_policy(&stored)
+            .enforced(ComposeSecurityCheck::Privileged));
+        let error = host
+            .ensure_exceptions_storable(
+                &policy(&[
+                    ComposeSecurityCheck::Privileged,
+                    ComposeSecurityCheck::Extends,
+                ]),
+                &stored,
+                "control-plane",
+            )
+            .unwrap_err();
+        assert_eq!(error.checks, vec![ComposeSecurityCheck::Extends]);
     }
 
     #[test]
@@ -648,7 +836,10 @@ mod tests {
         assert_eq!(control_plane.node(), "control-plane");
         assert_eq!(
             control_plane
-                .ensure_exceptions_storable(&policy(&[ComposeSecurityCheck::Privileged]))
+                .ensure_exceptions_storable(
+                    &policy(&[ComposeSecurityCheck::Privileged]),
+                    &policy(&[])
+                )
                 .unwrap_err()
                 .node,
             "control-plane"

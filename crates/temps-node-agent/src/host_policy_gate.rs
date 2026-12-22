@@ -9,7 +9,8 @@
 //! holding the agent's token, cannot make this machine do what its operator
 //! denied. A refusal is a `403` whose body carries `host_policy_denied`,
 //! which the control plane turns back into the same typed refusal it gives
-//! for its own policy.
+//! for its own policy. A header repeats it for the terminal, whose refused
+//! handshake may lose the body.
 
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
@@ -17,7 +18,10 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Serialize;
-use temps_host_policy::{HostCapability, HostPolicyDenialBody, HostPolicyDenied, LocalHostPolicy};
+use temps_host_policy::{
+    HostCapability, HostPolicyDenialBody, HostPolicyDenied, LocalHostPolicy,
+    HOST_POLICY_DENIED_HEADER,
+};
 
 /// The capability a group of routes performs, on this worker's policy.
 #[derive(Clone)]
@@ -47,16 +51,24 @@ pub fn refusal(denied: &HostPolicyDenied, path: &str) -> Response {
         path = %path,
         "Refused by this worker's host policy"
     );
-    (
+    let denial = HostPolicyDenialBody::from(denied);
+    let header = denial.header_value();
+    let mut response = (
         StatusCode::FORBIDDEN,
         Json(DeniedResponse {
             success: false,
             data: None,
             error: denied.to_string(),
-            host_policy_denied: HostPolicyDenialBody::from(denied),
+            host_policy_denied: denial,
         }),
     )
-        .into_response()
+        .into_response();
+    if let Some(value) = header {
+        response
+            .headers_mut()
+            .insert(HOST_POLICY_DENIED_HEADER, value);
+    }
+    response
 }
 
 /// The agent's error envelope, with the refusal in a field of its own.
@@ -137,6 +149,17 @@ mod tests {
             )),
             "worker-1",
         );
+        let response = app(policy.clone())
+            .oneshot(
+                Request::post("/agent/containers/abc/exec")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let in_header = HostPolicyDenialBody::from_headers(response.headers())
+            .and_then(HostPolicyDenialBody::into_denied)
+            .expect("the refusal is in the header too");
         let (status, body) = call(app(policy)).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         let body: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -144,6 +167,7 @@ mod tests {
         let denial: HostPolicyDenialBody =
             serde_json::from_value(body["host_policy_denied"].clone()).unwrap();
         let denied = denial.into_denied().unwrap();
+        assert_eq!(denied, in_header);
         assert_eq!(denied.capability, HostCapability::ContainerExec);
         assert_eq!(denied.node, "worker-1");
         assert!(body["error"].as_str().unwrap().contains("worker-1"));

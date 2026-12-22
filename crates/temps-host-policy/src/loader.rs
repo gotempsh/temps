@@ -67,23 +67,25 @@ impl HostPolicy {
             })?;
 
         let mut version = None;
-        let mut denied = BTreeSet::new();
-        let mut compose_pins = ComposePins::default();
+        let mut deny_present = false;
+        let mut denied = None;
+        let mut compose_pins = None;
 
         for (key, value) in &table {
             match key.as_str() {
                 "version" => version = Some(parse_version(path, value)?),
                 "deny" => {
+                    deny_present = true;
                     let deny = value
                         .as_table()
                         .ok_or_else(|| invalid(path, "deny", "a table"))?;
                     for (deny_key, deny_value) in deny {
                         match deny_key.as_str() {
                             "capabilities" => {
-                                denied = parse_capabilities(path, deny_value)?;
+                                denied = Some(parse_capabilities(path, deny_value)?);
                             }
                             "compose_exceptions" => {
-                                compose_pins = parse_compose_pins(path, deny_value)?;
+                                compose_pins = Some(parse_compose_pins(path, deny_value)?);
                             }
                             other => {
                                 return Err(HostPolicyError::UnknownKey {
@@ -112,7 +114,21 @@ impl HostPolicy {
             });
         }
 
-        Ok(Self::from_file(path, denied, compose_pins))
+        // A file cut off after a complete line is still valid TOML. Every key
+        // is required, so one that lost its end never denies less than it was
+        // written to: an operator who wants an empty group writes `[]`.
+        let missing = |key| HostPolicyError::MissingKey {
+            path: path.to_path_buf(),
+            key,
+        };
+        if !deny_present {
+            return Err(missing("[deny]"));
+        }
+        Ok(Self::from_file(
+            path,
+            denied.ok_or_else(|| missing("deny.capabilities"))?,
+            compose_pins.ok_or_else(|| missing("deny.compose_exceptions"))?,
+        ))
     }
 }
 
@@ -166,6 +182,7 @@ fn read_policy(path: &Path, file: std::fs::File) -> Result<HostPolicy, HostPolic
         });
     }
     ensure_not_writable_by_others(path, &metadata)?;
+    crate::trusted_path::ensure_trusted(path)?;
     if metadata.len() > MAX_HOST_POLICY_FILE_BYTES {
         return Err(HostPolicyError::TooLarge {
             path: path.to_path_buf(),
@@ -409,7 +426,7 @@ compose_exceptions = ["privileged", "docker_socket", "capabilities", "devices", 
     #[test]
     fn explicit_path_wins_over_a_default_file() {
         let (_explicit_dir, explicit) = write_policy(
-            "version = 1\n[deny]\ncompose_exceptions = [\"extends\"]\n",
+            "version = 1\n[deny]\ncapabilities = []\ncompose_exceptions = [\"extends\"]\n",
             0o600,
         );
         let (_default_dir, default_path) = write_policy(FULL, 0o600);
@@ -482,7 +499,7 @@ compose_exceptions = ["privileged", "docker_socket", "capabilities", "devices", 
     #[test]
     fn a_symlink_to_a_valid_file_is_followed() {
         let (dir, target) = write_policy(
-            "version = 1\n[deny]\ncapabilities = [\"self_update\"]\n",
+            "version = 1\n[deny]\ncapabilities = [\"self_update\"]\ncompose_exceptions = []\n",
             0o600,
         );
         let link = dir.path().join("link.toml");
@@ -568,7 +585,7 @@ compose_exceptions = ["privileged", "docker_socket", "capabilities", "devices", 
     fn a_loaded_policy_only_ever_denies_enforced_capabilities() {
         for capability in HostCapability::ALL {
             let text = format!(
-                "version = 1\n[deny]\ncapabilities = [\"{}\"]\n",
+                "version = 1\n[deny]\ncapabilities = [\"{}\"]\ncompose_exceptions = []\n",
                 capability.as_str()
             );
             match parse(&text) {
@@ -641,6 +658,23 @@ compose_exceptions = ["privileged", "docker_socket", "capabilities", "devices", 
         }
     }
 
+    /// Mode bits on the file say nothing about who can swap it for another.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_in_a_directory_others_can_write_refuses_to_start() {
+        let (dir, path) = write_policy(FULL, 0o600);
+        set_mode(dir.path(), 0o777);
+        for loaded in [
+            HostPolicy::load_from(Some(&path), Path::new("/nonexistent")),
+            HostPolicy::load_from(None, &path),
+        ] {
+            assert!(matches!(
+                loaded,
+                Err(HostPolicyError::ReplaceableByOthers { .. })
+            ));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_file_writable_by_group_or_others_refuses_to_start_naming_the_mode() {
@@ -665,15 +699,17 @@ compose_exceptions = ["privileged", "docker_socket", "capabilities", "devices", 
 
     // --- Format ---
 
-    /// The example in ADR-135 §3 is what operators copy: it must load as
-    /// written.
-    #[test]
-    fn the_adr_format_example_loads_as_written() {
+    /// The example in ADR-135 §3 is what operators copy.
+    fn adr_example() -> &'static str {
         let adr = include_str!("../../../docs/adr/135-host-policy-file.md");
         let format = &adr[adr.find("### 3. Format").expect("ADR-135 has §3")..];
         let start = format.find("```toml\n").expect("§3 has a TOML example") + "```toml\n".len();
-        let example = &format[start..start + format[start..].find("```").unwrap()];
-        let policy = parse(example).unwrap();
+        &format[start..start + format[start..].find("```").unwrap()]
+    }
+
+    #[test]
+    fn the_adr_format_example_loads_as_written() {
+        let policy = parse(adr_example()).unwrap();
         assert!(policy.denies(crate::HostCapability::ContainerExec));
         assert!(policy.denies(crate::HostCapability::SelfUpdate));
         assert!(policy.compose_pins().pins(ComposeSecurityCheck::Privileged));
@@ -698,17 +734,63 @@ compose_exceptions = ["privileged", "docker_socket", "capabilities", "devices", 
         assert!(!policy.compose_pins().pins(ComposeSecurityCheck::Extends));
     }
 
+    /// A missing group is how a file cut short looks, so only an empty list
+    /// that is written down denies nothing.
     #[test]
-    fn an_empty_or_missing_list_denies_nothing_in_that_group() {
-        for text in [
-            "version = 1\n",
-            "version = 1\n[deny]\n",
-            "version = 1\n[deny]\ncapabilities = []\ncompose_exceptions = []\n",
+    fn a_missing_group_refuses_to_start_naming_the_key() {
+        for (text, missing) in [
+            ("version = 1\n", "[deny]"),
+            ("version = 1\n[deny]\n", "deny.capabilities"),
+            (
+                "version = 1\n[deny]\ncapabilities = [\"container_exec\"]\n",
+                "deny.compose_exceptions",
+            ),
+            (
+                "version = 1\n[deny]\ncompose_exceptions = [\"all\"]\n",
+                "deny.capabilities",
+            ),
         ] {
-            assert!(parse(text).unwrap().is_unrestricted(), "{text:?}");
+            let error = parse(text).unwrap_err();
+            assert!(
+                matches!(&error, HostPolicyError::MissingKey { key, .. } if *key == missing),
+                "{text:?}: {error}"
+            );
+            assert!(error.to_string().contains(missing), "{error}");
         }
-        let only_compose =
-            parse("version = 1\n[deny]\ncompose_exceptions = [\"privileged\"]\n").unwrap();
+    }
+
+    /// The example operators copy, cut off anywhere: it refuses to start, or
+    /// it denies exactly what the whole file does. Never less.
+    #[test]
+    fn no_truncation_of_the_documented_example_denies_less_than_it() {
+        let example = adr_example();
+        let whole = parse(example).unwrap();
+        let mut refused = 0;
+        for (end, _) in example.char_indices() {
+            match parse(&example[..end]) {
+                Ok(policy) => assert_eq!(
+                    policy,
+                    whole,
+                    "cut after {end} bytes: {:?}",
+                    &example[..end]
+                ),
+                Err(_) => refused += 1,
+            }
+        }
+        assert!(refused > example.len() / 2, "{refused}");
+    }
+
+    #[test]
+    fn an_empty_list_denies_nothing_in_that_group() {
+        assert!(
+            parse("version = 1\n[deny]\ncapabilities = []\ncompose_exceptions = []\n")
+                .unwrap()
+                .is_unrestricted()
+        );
+        let only_compose = parse(
+            "version = 1\n[deny]\ncapabilities = []\ncompose_exceptions = [\"privileged\"]\n",
+        )
+        .unwrap();
         assert_eq!(only_compose.denied_capabilities().count(), 0);
         assert!(only_compose
             .compose_pins()
@@ -717,7 +799,9 @@ compose_exceptions = ["privileged", "docker_socket", "capabilities", "devices", 
 
     #[test]
     fn all_pins_every_compose_check() {
-        let policy = parse("version = 1\n[deny]\ncompose_exceptions = [\"all\"]\n").unwrap();
+        let policy =
+            parse("version = 1\n[deny]\ncapabilities = []\ncompose_exceptions = [\"all\"]\n")
+                .unwrap();
         assert_eq!(policy.compose_pins(), &ComposePins::All);
         assert!(policy.compose_pins().pins(ComposeSecurityCheck::PullPolicy));
     }

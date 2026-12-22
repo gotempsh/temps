@@ -110,7 +110,7 @@ mod tests {
     #[test]
     fn check_prints_the_effective_policy_of_a_valid_file() {
         let (_dir, path) = write(
-            "version = 1\n[deny]\ncompose_exceptions = [\"privileged\", \"docker_socket\"]\n",
+            "version = 1\n[deny]\ncapabilities = []\ncompose_exceptions = [\"privileged\", \"docker_socket\"]\n",
         );
         let report = check_report(Some(&path)).unwrap();
         assert!(report.contains(&path.display().to_string()), "{report}");
@@ -140,7 +140,9 @@ mod tests {
 
     #[test]
     fn startup_loads_the_policy_it_was_pointed_at() {
-        let (_dir, path) = write("version = 1\n[deny]\ncompose_exceptions = [\"privileged\"]\n");
+        let (_dir, path) = write(
+            "version = 1\n[deny]\ncapabilities = []\ncompose_exceptions = [\"privileged\"]\n",
+        );
         let policy = load_for_process(Some(&path), "test").unwrap();
         assert!(policy
             .compose_pins()

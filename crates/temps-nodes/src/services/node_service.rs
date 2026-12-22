@@ -905,7 +905,8 @@ pub struct ArchitectureChange {
     pub to: String,
 }
 
-/// A worker's host policy changed between two heartbeats (ADR-135 §9): its
+/// A worker's host policy differs from the one last recorded for it in the
+/// audit log (ADR-135 §9): its
 /// operator edited the file and restarted the agent, or something else now
 /// speaks as the node. Reported for the audit log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -917,19 +918,19 @@ pub struct NodeHostPolicyChange {
     pub changes: temps_host_policy::HostPolicyDiff,
 }
 
-/// The change in a node's advertised host policy from `previous` to
-/// `current` capacity, or `None` when it did not change or the node does not
-/// report one. A node's first report counts as a change from "denies
-/// nothing" only when it denies something.
+/// The change from the host policy last recorded in the audit log (kept in
+/// the `stored` capacity) to the one in the `current` capacity, or `None`
+/// when they are the same or the node does not report one. With nothing
+/// recorded yet, the node's policy is compared with "denies nothing".
 pub fn host_policy_change(
     node_id: i32,
     node_name: &str,
-    previous: &serde_json::Value,
+    stored: &serde_json::Value,
     current: &serde_json::Value,
 ) -> Option<NodeHostPolicyChange> {
     let now = temps_host_policy::HostPolicyAdvertisement::from_capacity(current)?;
-    let before =
-        temps_host_policy::HostPolicyAdvertisement::from_capacity(previous).unwrap_or_default();
+    let before = temps_host_policy::HostPolicyAdvertisement::recorded_in_capacity(stored)
+        .unwrap_or_default();
     let changes = now.changes_since(&before);
     (!changes.is_empty()).then(|| NodeHostPolicyChange {
         node_id,
@@ -2228,6 +2229,10 @@ impl NodeService {
                 );
             }
         }
+        temps_host_policy::HostPolicyAdvertisement::carry_recorded(
+            &mut resolved_capacity,
+            &node.capacity,
+        );
         let host_policy_change =
             host_policy_change(node_id, &node.name, &node.capacity, &resolved_capacity);
         active.capacity = Set(resolved_capacity);
@@ -2440,6 +2445,35 @@ impl NodeService {
             labels_refused,
             compute_cidr,
         })
+    }
+
+    /// Remember that the audit log now holds `advertisement` for this node,
+    /// so later heartbeats are compared with it. Called only once the event
+    /// is stored: until then every heartbeat reports the change again, and a
+    /// failed or interrupted write is retried rather than lost.
+    pub async fn mark_host_policy_recorded(
+        &self,
+        node_id: i32,
+        advertisement: &temps_host_policy::HostPolicyAdvertisement,
+    ) -> Result<(), NodeError> {
+        // Only this key: a heartbeat may have replaced the rest meanwhile. No
+        // `ARRAY[..]` here: sea-query reads brackets as a quoted name and
+        // leaves a placeholder inside them unbound.
+        nodes::Entity::update_many()
+            .col_expr(
+                nodes::Column::Capacity,
+                Expr::cust_with_values(
+                    "capacity || jsonb_build_object($1::text, $2::jsonb)",
+                    [
+                        sea_orm::Value::from(temps_host_policy::NODE_RECORDED_CAPACITY_KEY),
+                        sea_orm::Value::from(serde_json::json!(advertisement)),
+                    ],
+                ),
+            )
+            .filter(nodes::Column::Id.eq(node_id))
+            .exec(self.db.as_ref())
+            .await?;
+        Ok(())
     }
 
     /// Give a node the labels it asks for. `labels` is what the operator
@@ -10140,11 +10174,19 @@ mod host_policy_change_tests {
         json!({ "cpu_cores": 2, "host_policy": { "denied_capabilities": denied, "pinned_compose_checks": [] } })
     }
 
-    /// ADR-135 §9: a first advertisement is compared with "denies nothing",
-    /// like the control plane's first start; later ones with the previous
-    /// heartbeat. A node that reports nothing is never a change.
+    /// A stored capacity: what the node last advertised, and what the audit
+    /// log last recorded for it.
+    fn stored(denied: &[&str], recorded: &[&str]) -> serde_json::Value {
+        let mut stored = capacity(denied);
+        stored["host_policy_recorded"] = capacity(recorded)["host_policy"].clone();
+        stored
+    }
+
+    /// ADR-135 §9: a worker's policy is compared with the last one recorded
+    /// in the audit log, and with "denies nothing" while there is none, like
+    /// the control plane's. A node that reports nothing is never a change.
     #[test]
-    fn a_policy_change_is_measured_from_the_previous_heartbeat_or_from_nothing() {
+    fn a_policy_change_is_measured_from_the_last_recorded_one_or_from_nothing() {
         let older_agent = json!({ "cpu_cores": 2 });
 
         let first = host_policy_change(4, "worker-1", &older_agent, &capacity(&["container_exec"]))
@@ -10153,12 +10195,49 @@ mod host_policy_change_tests {
         assert_eq!(first.node_name, "worker-1");
         assert!(host_policy_change(4, "worker-1", &older_agent, &capacity(&[])).is_none());
 
-        let same = capacity(&["container_exec"]);
-        assert!(host_policy_change(4, "worker-1", &same, &same).is_none());
+        let same = stored(&["container_exec"], &["container_exec"]);
+        assert!(host_policy_change(4, "worker-1", &same, &capacity(&["container_exec"])).is_none());
         let lifted = host_policy_change(4, "worker-1", &same, &capacity(&[]))
             .expect("lifting a denial is recorded");
         assert_eq!(lifted.changes.removed_capabilities, ["container_exec"]);
 
         assert!(host_policy_change(4, "worker-1", &same, &older_agent).is_none());
+    }
+
+    /// The advertisement is stored before its audit row is written. If that
+    /// write fails, the next identical heartbeat still reports the change.
+    #[test]
+    fn a_change_that_was_stored_but_never_recorded_is_reported_again() {
+        let unrecorded = capacity(&["container_exec"]);
+        assert_eq!(
+            host_policy_change(4, "worker-1", &unrecorded, &unrecorded)
+                .expect("still not recorded")
+                .changes
+                .added_capabilities,
+            ["container_exec"]
+        );
+        // The same for lifting one: the record says it was denied.
+        let lifted = stored(&[], &["container_exec"]);
+        assert_eq!(
+            host_policy_change(4, "worker-1", &lifted, &capacity(&[]))
+                .expect("still not recorded")
+                .changes
+                .removed_capabilities,
+            ["container_exec"]
+        );
+    }
+
+    /// An agent rolled back to a version without the file reports nothing for
+    /// a while. That neither clears the record nor makes the same policy new.
+    #[test]
+    fn a_silent_agent_does_not_make_the_same_policy_look_new() {
+        let mut silent = json!({ "cpu_cores": 2 });
+        temps_host_policy::HostPolicyAdvertisement::carry_recorded(
+            &mut silent,
+            &stored(&["container_exec"], &["container_exec"]),
+        );
+        assert!(
+            host_policy_change(4, "worker-1", &silent, &capacity(&["container_exec"])).is_none()
+        );
     }
 }

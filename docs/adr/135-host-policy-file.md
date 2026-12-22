@@ -95,11 +95,18 @@ is wired.
 | `--host-policy` given, file absent | Refuse to start, naming the path. |
 | File unreadable or not valid TOML | Refuse to start, naming the path and the parse error. |
 | Unknown key, unknown capability name, unknown Compose check | Refuse to start, naming the entry. A typo must never silently deny nothing. |
-| `version` missing, or not a whole number | Refuse to start. An empty or truncated file must not read as "deny nothing". |
+| `version` missing, or not a whole number | Refuse to start. An empty file must not read as "deny nothing". |
+| `[deny]`, `deny.capabilities` or `deny.compose_exceptions` missing | Refuse to start, naming the key. A file cut off after a complete line is still valid TOML, so a missing list is an error and only an empty one denies nothing. |
 | `version` newer than this binary understands | Refuse to start. A downgrade must not drop restrictions. |
 | A capability from the catalog that this binary does not check yet | Refuse to start, naming it. Accepting a line and not enforcing it would report a door shut while it stays open. |
 | File writable by group or others | Refuse to start, naming the mode. |
+| The file, or any directory or symbolic link on the way to it, belongs to someone other than root or the user the process runs as | Refuse to start, naming it and its owner. |
+| Any directory on the way to the file is writable by group or others, without the sticky bit | Refuse to start, naming the directory. Whoever can write it can put another file in its place. |
 | Not a regular file, or larger than 64 KiB | Refuse to start. |
+
+An absent default file is the one case that is not refused, so removing the
+file also removes the restrictions at the next start. A machine that must never
+run without them passes `--host-policy`, which makes the file required.
 
 The file is read once. A change takes effect at the next restart of that
 process. Temps never writes the file, and no API or remote CLI command edits
@@ -136,7 +143,28 @@ compose_exceptions = [
 ]
 ```
 
-An empty or missing list denies nothing in that group.
+Both lists are required. An empty one (`[]`) denies nothing in that group.
+
+A pin holds every other way a stack can write the same thing, because the
+catalog has a check per Compose field and several fields can mean one thing:
+
+| A pin on | Also holds |
+|---|---|
+| `bind_mounts` or `volume_host_paths` | each other, `volume_options`, `volume_drivers`, `volumes_from`, `config_paths`, `secret_paths`, `env_files`, `label_files`, `build_context`, `dockerfile`, `build_additional_contexts`, `build_cache_from`, `build_cache_to`: every field that takes a path of the machine |
+| `devices` | `device_rules`, `gpu`, `volume_options` (a named volume of type `ext4` mounts a disk), `privileged` |
+| `privileged` | `build_privileged`, `build_entitlements`, `provider` (a program Compose runs on the machine), and `privileged` inside `post_start` and `pre_stop` hooks |
+| `capabilities` | `privileged`; `drop_capabilities` in turn holds `capabilities` |
+| `docker_socket` | `volumes_from`, `volume_options`, `volume_drivers` |
+| `host_network` | `container_namespace`, `build_network`, `build_entitlements`, and an external network named `host` |
+| `host_pid`, `host_ipc`, `host_uts`, `host_cgroup` | `container_namespace` |
+| `no_new_privileges` | `security_options` |
+| `external_networks`, `external_volumes` | `network_names`, `volume_names`, and the reverse |
+
+`temps host-policy check`, the startup log, the heartbeat and the console list
+the checks in effect, these included. A pin does not hold a check that means
+something else and grants as much: a machine that pins only `privileged` still
+lets a project have the Docker socket, which is root by another road. Pin the
+eight checks of the example together, or `"all"`.
 
 ### 4. Deny only
 
@@ -174,11 +202,15 @@ project's `disabled_checks` minus every check its own host pins. On a worker
 that is the agent, at the point where it applies the policy today, so a
 control plane cannot make a worker honour an exception the worker's operator
 has pinned. On the control plane, `PUT /projects/{id}/compose-security`
-refuses to store an exception for a check the control plane's own file pins,
+refuses to add an exception for a check the control plane's own file pins,
 with a `400` naming the check (`code` `host_policy_compose_check_pinned`, and
-the refused `checks`). The refusal covers the whole requested policy, so a
-request that keeps an already-stored exception for a pinned check is refused
-too; leaving the pinned exception out saves the rest.
+the refused `checks`). The refusal covers the whole requested policy. An
+exception already stored when the check was pinned may stay in the request: it
+applies nowhere while the pin lasts, and refusing it would make every
+unrelated save delete a project's setting because of one machine's file. It is
+removed only by a request that leaves it out, which the console sends only for
+its own "Remove exception" action. What was stored is read under the write's
+lock, not taken from the caller.
 
 The control plane also removes the exceptions its own file pins from the
 policy it sends a worker. The worker then removes what its file pins on top,
@@ -209,6 +241,34 @@ is a managed service: a Compose file or an image can carry the same labels.
 Refusing the route outright would silently move WAL-G and physical backups to
 logical dumps and fail cluster operations on such a worker. See "Not
 implemented".
+
+A container the control plane describes to a worker mounts Docker volumes by
+name and joins the networks Temps manages on that machine. The worker accepts
+nothing else, with or without a file, because no caller asks for more: managed
+services, cluster members and database plans mount `<container>_data` on the
+Temps network, and deployment instances mount named volumes. One check
+(`AttachmentGuard` in `temps-workload`) runs before any Docker call for
+`POST /agent/services`, `POST /agent/services/workload` and the instances of
+the workload state stream. The host paths a worker does bind, a container's
+secret files and an ADR-079 socket grant, are its own and not part of a
+request.
+
+#### Agent routes no entry in the file covers
+
+The file narrows what a worker does to its own machine. It is not a permission
+model for its control plane, which runs the workloads there. These routes
+answer whatever the file says:
+
+| Agent routes | |
+|---|---|
+| `/agent/services/exec` | Not behind `container_exec` yet (see "Not implemented"). |
+| `/agent/containers/deploy`, `/agent/v2/containers/deploy`, `/agent/services`, `/agent/services/workload`, the state stream | Creating containers, with the attachments above. |
+| `/agent/containers/{id}` with its `start`, `stop`, `logs`, `stats` and `info` | Container lifecycle and logs. |
+| `/agent/services/{name}` and its sub-routes, and the backup, restore, archiving and credential routes under `/agent/services` | Managed-service lifecycle and data. |
+| `/agent/images/*`, `/agent/plugins/build` | Building and moving images. |
+| `/agent/sandboxes/*` | `sandboxes` is in the catalog and not enforced yet. |
+
+`/agent/compose/*` applies the pinned Compose checks and nothing else.
 
 ### 6. Per host, and placement only ever narrows
 
@@ -260,9 +320,12 @@ Each process logs its effective policy at `info!` on every start. The
 control plane also compares the policy with the one it last recorded for each
 machine and, when they differ, writes an audit event carrying the
 capabilities and Compose pins added and removed. For itself, the last record
-is its latest `control_plane_host_policy_changed` event, read at startup; for
-a worker, it is the advertisement in the previous heartbeat, and the event is
-`node_host_policy_changed`. A worker that has never advertised (older than the
+is its latest `CONTROL_PLANE_HOST_POLICY_CHANGED` event, read at startup; for
+a worker, it is the policy in its latest `NODE_HOST_POLICY_CHANGED` event,
+which the control plane keeps next to the node's advertised one and updates
+only after that event is stored. An event that could not be written is
+therefore written on the next start or heartbeat. A crash between the two
+writes can record a change twice, never zero times. A worker that has never advertised (older than the
 file) is reported as unknown, not as unrestricted. A first record, the control
 plane's or a worker's, is compared with "denies nothing", like an install
 without a file: one that denies or pins something writes the event, one that

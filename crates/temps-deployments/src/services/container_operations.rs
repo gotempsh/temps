@@ -404,31 +404,24 @@ impl ContainerOperations for RemoteContainerOperations {
     }
 }
 
-/// Shown when a worker refused the terminal but its reason was not received
-/// whole with the handshake (the client keeps only the bytes read with the
-/// headers). On the agent's terminal route a `403` comes only from its host
+/// Shown when a worker refused the terminal but its reason cannot be read
+/// (a capability this binary does not know). On the agent's terminal route a `403` comes only from its host
 /// policy gate (bad credentials are `401`), so the refusal is still shown.
 const WORKER_TERMINAL_REFUSED: &str = "The worker refused to open this terminal (403). If its \
      host policy denies container_exec, Settings → Nodes → Host policy shows which machines do.";
 
 /// The refusal of a worker's host policy (ADR-135) in a failed terminal
-/// handshake, as the sentence to show the operator.
+/// handshake, as the sentence to show the operator. It is read from a header:
+/// the client keeps only the body bytes that arrived with the headers.
 fn worker_host_policy_refusal(error: &tokio_tungstenite::tungstenite::Error) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Refused {
-        host_policy_denied: temps_host_policy::HostPolicyDenialBody,
-    }
     let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
         return None;
     };
     if response.status() != axum::http::StatusCode::FORBIDDEN {
         return None;
     }
-    let reason = response
-        .body()
-        .as_deref()
-        .and_then(|body| serde_json::from_slice::<Refused>(body).ok())
-        .and_then(|refused| refused.host_policy_denied.into_denied())
+    let reason = temps_host_policy::HostPolicyDenialBody::from_headers(response.headers())
+        .and_then(temps_host_policy::HostPolicyDenialBody::into_denied)
         .map(|denied| denied.to_string());
     Some(reason.unwrap_or_else(|| WORKER_TERMINAL_REFUSED.to_string()))
 }
@@ -679,45 +672,65 @@ mod tests {
     use super::*;
 
     /// ADR-135: a worker that refuses a terminal because of its host policy
-    /// is reported with its reason; any other failed handshake is not.
-    #[test]
-    fn a_worker_host_policy_refusal_is_read_from_the_terminal_handshake() {
-        let refusal = |status: u16, body: &str| {
-            let response = tokio_tungstenite::tungstenite::http::Response::builder()
-                .status(status)
-                .body(Some(body.as_bytes().to_vec()))
-                .unwrap();
-            worker_host_policy_refusal(&tokio_tungstenite::tungstenite::Error::Http(Box::new(
-                response,
-            )))
-        };
-        let body = r#"{"success":false,"error":"x","host_policy_denied":{"capability":"container_exec","node":"worker-1"}}"#;
-        let reason = refusal(403, body).expect("the refusal is reported");
+    /// is reported with its reason, however the response reaches the client:
+    /// here the body follows the headers in a later packet, so the handshake
+    /// error does not hold it. Any other failed handshake is not a refusal.
+    #[tokio::test]
+    async fn a_worker_host_policy_refusal_is_read_from_the_terminal_handshake() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn refused_with(status_line: &str, denial: Option<&str>) -> Option<String> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/", listener.local_addr().unwrap());
+            let body = r#"{"success":false,"error":"no"}"#;
+            let header = denial
+                .map(|denial| {
+                    format!(
+                        "{}: {denial}\r\n",
+                        temps_host_policy::HOST_POLICY_DENIED_HEADER
+                    )
+                })
+                .unwrap_or_default();
+            let head = format!(
+                "HTTP/1.1 {status_line}\r\n{header}content-length: {}\r\n\r\n",
+                body.len()
+            );
+            let (client_done, wait_for_client) = tokio::sync::oneshot::channel::<()>();
+            let worker = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request).await.unwrap();
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+                // The body leaves only once the client has given up on it.
+                let _ = wait_for_client.await;
+                let _ = socket.write_all(body.as_bytes()).await;
+            });
+            let error = tokio_tungstenite::connect_async(url).await.unwrap_err();
+            let _ = client_done.send(());
+            worker.await.unwrap();
+            worker_host_policy_refusal(&error)
+        }
+
+        let denial = r#"{"capability":"container_exec","node":"worker-1"}"#;
+        let reason = refused_with("403 Forbidden", Some(denial))
+            .await
+            .expect("the refusal is reported");
         assert!(reason.contains("worker-1"), "{reason}");
         assert!(reason.contains("container_exec"), "{reason}");
-        assert_eq!(refusal(401, body), None);
-        // The body arrived after the headers, in part or not at all: the
-        // refusal is still shown, without a reason it cannot know.
-        assert_eq!(refusal(403, "").as_deref(), Some(WORKER_TERMINAL_REFUSED));
-        assert_eq!(
-            refusal(403, r#"{"success":false,"error":"Host pol"#).as_deref(),
-            Some(WORKER_TERMINAL_REFUSED)
-        );
-        assert_eq!(
-            refusal(403, r#"{"success":false,"error":"no"}"#).as_deref(),
-            Some(WORKER_TERMINAL_REFUSED)
-        );
-        let without_body = tokio_tungstenite::tungstenite::http::Response::builder()
-            .status(403)
-            .body(None)
-            .unwrap();
-        assert_eq!(
-            worker_host_policy_refusal(&tokio_tungstenite::tungstenite::Error::Http(Box::new(
-                without_body
-            )))
-            .as_deref(),
-            Some(WORKER_TERMINAL_REFUSED)
-        );
+
+        // Bad credentials are not a policy refusal.
+        assert_eq!(refused_with("401 Unauthorized", None).await, None);
+
+        // A capability only a newer worker knows, or no reason at all: still
+        // a refusal, never a terminal that just closes.
+        let newer = r#"{"capability":"something_newer","node":"worker-1"}"#;
+        for unreadable in [Some(newer), Some("not json"), None] {
+            assert_eq!(
+                refused_with("403 Forbidden", unreadable).await.as_deref(),
+                Some(WORKER_TERMINAL_REFUSED)
+            );
+        }
     }
 
     fn local_operations(docker: bollard::Docker) -> LocalContainerOperations {

@@ -28,16 +28,19 @@ mod advertisement;
 mod error;
 mod loader;
 mod policy;
+mod trusted_path;
 
 // The Compose types a policy is computed against, so a crate that only
 // applies a host policy does not need its own dependency on the entities.
 pub use temps_entities::compose_security::{ComposeSecurityCheck, ComposeSecurityPolicy};
 
-pub use advertisement::{HostPolicyAdvertisement, HostPolicyDiff, NODE_CAPACITY_KEY};
+pub use advertisement::{
+    HostPolicyAdvertisement, HostPolicyDiff, NODE_CAPACITY_KEY, NODE_RECORDED_CAPACITY_KEY,
+};
 pub use error::{
     HostPolicyDenialBody, HostPolicyDenied, HostPolicyError, PinnedComposeException,
-    HOST_POLICY_DENIED_CODE, HOST_POLICY_DENIED_PROBLEM_TYPE, PINNED_COMPOSE_EXCEPTION_CODE,
-    PINNED_COMPOSE_EXCEPTION_PROBLEM_TYPE,
+    HOST_POLICY_DENIED_CODE, HOST_POLICY_DENIED_HEADER, HOST_POLICY_DENIED_PROBLEM_TYPE,
+    PINNED_COMPOSE_EXCEPTION_CODE, PINNED_COMPOSE_EXCEPTION_PROBLEM_TYPE,
 };
 pub use loader::{DEFAULT_HOST_POLICY_PATH, MAX_HOST_POLICY_FILE_BYTES, SUPPORTED_VERSION};
 pub use policy::{

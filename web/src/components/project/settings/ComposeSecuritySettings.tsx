@@ -168,7 +168,7 @@ export function ComposeSecuritySettings({
     enforce: boolean
   ) => {
     if (!query.data || !query.data.can_edit) return
-    const next = nextDisabledChecks(disabled, { id: check.id, enforce }, pinned)
+    const next = nextDisabledChecks(disabled, { id: check.id, enforce })
     mutation.mutate({
       path: { id: projectId },
       body: {
@@ -231,7 +231,8 @@ export function ComposeSecuritySettings({
           : this server’s host policy keeps{' '}
           {inactive.length === 1 ? 'that check' : 'those checks'} enforced, so a
           deployment that needs {inactive.length === 1 ? 'it' : 'them'} is
-          refused.
+          refused. {inactive.length === 1 ? 'It stays' : 'They stay'} saved and
+          would apply again without the pin, unless removed below.
         </p>
       )}
       <CollapsibleContent className="space-y-4 border-t p-4">
@@ -298,9 +299,10 @@ export function ComposeSecuritySettings({
                     mutation.mutate({
                       path: { id: projectId },
                       body: {
-                        // Inactive exceptions are dropped: the server refuses
-                        // to store one for a check the host policy pins.
-                        policy: { disabled_checks: effective },
+                        // The stored policy, exceptions the host policy
+                        // suspends included: this acknowledges the migration
+                        // and changes nothing else.
+                        policy: query.data.policy,
                         expected_policy: query.data.policy,
                         acknowledge_risks: false,
                         acknowledge_legacy_migration: true,
@@ -405,6 +407,19 @@ export function ComposeSecuritySettings({
                               >
                                 {checkStatusLabel(hostState, enforced)}
                               </span>
+                              {hostState === 'inactive_exception' &&
+                                canEdit && (
+                                  <Button
+                                    variant="link"
+                                    size="sm"
+                                    className="h-auto p-0 text-xs"
+                                    aria-label={`Remove the saved exception for ${check.label}`}
+                                    disabled={mutation.isPending}
+                                    onClick={() => saveCheck(check, true)}
+                                  >
+                                    Remove exception
+                                  </Button>
+                                )}
                             </TableCell>
                           </TableRow>
                         )

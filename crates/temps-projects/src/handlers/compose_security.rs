@@ -91,7 +91,7 @@ pub async fn get_compose_security(
 
 #[utoipa::path(put, path = "/projects/{id}/compose-security", tag = "Projects",
     params(("id" = i32, Path, description = "Project ID")), request_body = UpdateComposeSecurityRequest,
-    responses((status = 200, body = ComposeSecurityResponse), (status = 400, description = "Invalid settings, missing acknowledgement, or an exception for a check this server's host policy pins (`code`: `host_policy_compose_check_pinned`, with the `checks` refused)"), (status = 409, description = "Policy changed; refresh before retrying"), (status = 403, description = "Instance administrator required"), (status = 404, description = "Project not found")))]
+    responses((status = 200, body = ComposeSecurityResponse), (status = 400, description = "Invalid settings, missing acknowledgement, or a new exception for a check this server's host policy pins (`code`: `host_policy_compose_check_pinned`, with the `checks` refused)"), (status = 409, description = "Policy changed; refresh before retrying"), (status = 403, description = "Instance administrator required"), (status = 404, description = "Project not found")))]
 pub async fn update_compose_security(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i32>,

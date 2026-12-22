@@ -76,7 +76,7 @@ test('a check pinned by the host policy is locked on, and an inactive exception 
   expect(screen.queryByText(/disabled$/)).toBeNull()
 })
 
-test('saving drops the inactive exception so the server does not refuse it', async () => {
+test('an unrelated save keeps the exception the host policy suspends', async () => {
   const { sent } = renderWith({
     checks,
     policy: { disabled_checks: ['privileged', 'gpu'] },
@@ -96,14 +96,57 @@ test('saving drops the inactive exception so the server does not refuse it', asy
   }
   expect(sent).toEqual([
     {
-      policy: { disabled_checks: [] },
+      policy: { disabled_checks: ['privileged'] },
       expected_policy: { disabled_checks: ['privileged', 'gpu'] },
       acknowledge_risks: false,
     },
   ])
 })
 
-test('completing a legacy migration drops the inactive exception too', async () => {
+test('a suspended exception is removed only by asking for exactly that', async () => {
+  const { sent } = renderWith({
+    checks,
+    policy: { disabled_checks: ['privileged', 'gpu'] },
+    can_edit: true,
+    legacy_migration_pending: false,
+    host_pinned_checks: ['privileged'],
+    inactive_exceptions: ['privileged'],
+    host_policy_notice: 'Pinned by the host policy on control-plane.',
+  })
+
+  // Only the suspended one offers it; the others have their switch.
+  const remove = await screen.findByRole('button', {
+    name: 'Remove the saved exception for Block privileged containers',
+  })
+  expect(screen.getAllByText('Remove exception')).toHaveLength(1)
+  fireEvent.click(remove)
+  for (let i = 0; i < 20 && sent.length === 0; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  expect(sent).toEqual([
+    {
+      policy: { disabled_checks: ['gpu'] },
+      expected_policy: { disabled_checks: ['privileged', 'gpu'] },
+      acknowledge_risks: false,
+    },
+  ])
+})
+
+test('without edit rights a suspended exception cannot be removed', async () => {
+  renderWith({
+    checks,
+    policy: { disabled_checks: ['privileged'] },
+    can_edit: false,
+    legacy_migration_pending: false,
+    host_pinned_checks: ['privileged'],
+    inactive_exceptions: ['privileged'],
+    host_policy_notice: 'Pinned by the host policy on control-plane.',
+  })
+  expect(await screen.findByText('Pinned · exception inactive')).toBeTruthy()
+  expect(screen.queryByText('Remove exception')).toBeNull()
+})
+
+test('completing a legacy migration changes no exception', async () => {
   const { sent } = renderWith({
     checks,
     policy: { disabled_checks: ['privileged', 'gpu'] },
@@ -127,7 +170,7 @@ test('completing a legacy migration drops the inactive exception too', async () 
   }
   expect(sent).toEqual([
     {
-      policy: { disabled_checks: ['gpu'] },
+      policy: { disabled_checks: ['privileged', 'gpu'] },
       expected_policy: { disabled_checks: ['privileged', 'gpu'] },
       acknowledge_risks: false,
       acknowledge_legacy_migration: true,

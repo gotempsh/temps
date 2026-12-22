@@ -2948,7 +2948,9 @@ async fn node_heartbeat(
 
     // ADR-135 §9: a worker that refuses something different now. Not a
     // guarantee (whoever edits the file can edit this too), but it puts the
-    // change in front of the other administrators.
+    // change in front of the other administrators. Marked as recorded only
+    // once the row exists: a write that fails is retried by the next
+    // heartbeat. If only the mark fails, that heartbeat records it twice.
     if let Some(change) = changes.host_policy {
         info!(
             node_id,
@@ -2968,8 +2970,21 @@ async fn node_heartbeat(
             current: change.current,
             changes: change.changes,
         };
-        if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
-            error!("Failed to create audit log: {}", e);
+        match app_state.audit_service.create_audit_log(&audit).await {
+            Ok(()) => {
+                if let Err(error) = app_state
+                    .node_service
+                    .mark_host_policy_recorded(node_id, &audit.current)
+                    .await
+                {
+                    warn!(node_id, %error, "Could not mark the node's host policy change as recorded; its next heartbeat records it again");
+                }
+            }
+            Err(error) => error!(
+                node_id,
+                %error,
+                "Could not record the node's host policy change in the audit log; its next heartbeat retries"
+            ),
         }
     }
 
@@ -6413,7 +6428,7 @@ mod tests {
         config_service: Arc<temps_config::ConfigService>,
         encryption_service: Arc<temps_core::EncryptionService>,
         test_db_for_enrollment: Arc<sea_orm::DatabaseConnection>,
-        audit_service: Arc<RecordingAuditLogger>,
+        audit_service: Arc<dyn temps_core::AuditLogger>,
     ) -> axum::Router {
         let node_service = Arc::new(NodeService::new(db.clone()));
         let app_state = Arc::new(NodeAppState {

@@ -68,6 +68,9 @@ test-support = ["dep:tower"]
 [dev-dependencies]
 temps-test-utils = { path = "../temps-test-utils" }
 temps-migrations = { path = "../temps-migrations" }
+# The real audit writer, to check that events nobody caused become rows.
+temps-audit = { path = "../temps-audit" }
+temps-geo = { path = "../temps-geo" }
 mockall = { workspace = true }
 tower = { workspace = true }
 tracing-subscriber = { workspace = true }

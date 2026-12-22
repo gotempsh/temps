@@ -35,27 +35,29 @@ describe('effectiveDisabledChecks', () => {
 
 describe('nextDisabledChecks', () => {
   test('turning a free check off adds it once', () => {
-    expect(
-      nextDisabledChecks(['gpu'], { id: 'gpu', enforce: false }, [])
-    ).toEqual(['gpu'])
-    expect(
-      nextDisabledChecks([], { id: 'gpu', enforce: false }, ['privileged'])
-    ).toEqual(['gpu'])
+    expect(nextDisabledChecks(['gpu'], { id: 'gpu', enforce: false })).toEqual([
+      'gpu',
+    ])
+    expect(nextDisabledChecks([], { id: 'gpu', enforce: false })).toEqual([
+      'gpu',
+    ])
   })
 
   test('turning a check on removes it', () => {
     expect(
-      nextDisabledChecks(['gpu', 'sysctls'], { id: 'gpu', enforce: true }, [])
+      nextDisabledChecks(['gpu', 'sysctls'], { id: 'gpu', enforce: true })
     ).toEqual(['sysctls'])
   })
 
-  test('an inactive exception is never sent back, so the save is not refused', () => {
+  test('every other stored exception is sent back, so an unrelated save deletes none', () => {
     expect(
-      nextDisabledChecks(
-        ['privileged', 'gpu'],
-        { id: 'sysctls', enforce: false },
-        ['privileged']
-      )
-    ).toEqual(['gpu', 'sysctls'])
+      nextDisabledChecks(['privileged', 'gpu'], {
+        id: 'sysctls',
+        enforce: false,
+      })
+    ).toEqual(['privileged', 'gpu', 'sysctls'])
+    expect(
+      nextDisabledChecks(['privileged', 'gpu'], { id: 'gpu', enforce: true })
+    ).toEqual(['privileged'])
   })
 })
