@@ -1368,3 +1368,39 @@ async fn moving_a_connected_repository_needs_the_git_permissions() {
         );
     }
 }
+
+/// The permission check and the gate read the project separately. When it
+/// was connected, or moved, between the two reads, neither cleared the save.
+#[test]
+fn a_source_that_changed_between_the_two_checks_refuses_the_save() {
+    let checked = |source: &ProjectSource| crate::services::CheckedSource::from(source);
+    let connected = checked(&git_source("main"));
+    let unconnected = checked(&ProjectSource {
+        git_provider_connection_id: None,
+        ..git_source("main")
+    });
+    for (unmoved, gated) in [(&unconnected, &connected), (&connected, &unconnected)] {
+        let problem = one_checked_source(PROJECT, Some(unmoved.clone()), Some(gated.clone()))
+            .expect_err("the source changed in between");
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["error_code"], "PROJECT_SOURCE_CHANGED");
+    }
+
+    let held = crate::services::CheckedSource {
+        held_state: Some("v1".to_string()),
+        ..connected.clone()
+    };
+    for (unmoved, gated, bound) in [
+        (Some(&connected), Some(&held), Some(&held)),
+        (Some(&connected), None, Some(&connected)),
+        (None, Some(&held), Some(&held)),
+        (None, None, None),
+    ] {
+        assert_eq!(
+            one_checked_source(PROJECT, unmoved.cloned(), gated.cloned())
+                .expect("nothing changed in between")
+                .as_ref(),
+            bound
+        );
+    }
+}

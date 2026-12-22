@@ -575,6 +575,31 @@ pub(super) use crate::services::project::project_state;
 #[cfg(test)]
 pub(super) use crate::services::project::settings_state;
 
+/// The one source a save is bound to, from what [`check_repository_move`] and
+/// the approval gate each read. They read separately: a source that changed
+/// between the two was cleared by neither check as a whole, so the save is
+/// refused rather than bound to one of them.
+pub(super) fn one_checked_source(
+    project_id: i32,
+    unmoved: Option<crate::services::CheckedSource>,
+    gated: Option<crate::services::CheckedSource>,
+) -> Result<Option<crate::services::CheckedSource>, Problem> {
+    if let (Some(unmoved), Some(gated)) = (&unmoved, &gated) {
+        let same = crate::services::CheckedSource {
+            held_state: unmoved.held_state.clone(),
+            ..gated.clone()
+        } == *unmoved;
+        if !same {
+            return Err(
+                crate::services::types::ProjectError::SourceChangedWhileSaving { project_id }
+                    .into(),
+            );
+        }
+    }
+    // The gate's also carries the state a replayed approval was held against.
+    Ok(gated.or(unmoved))
+}
+
 /// The project's name, source and settings, for [`change_project_source`].
 pub(super) async fn current_source(
     projects: &crate::services::ProjectService,

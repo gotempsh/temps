@@ -1732,7 +1732,7 @@ pub async fn update_project(
     .await?;
     // This update rewrites the repository and the branch; when it changes
     // either, it is a change of source.
-    let checked_source = super::approval_gates::change_project_source(
+    let gated_source = super::approval_gates::change_project_source(
         super::approval_gates::GateCall {
             gate: &state.approval_gate,
             auth: &auth,
@@ -1744,8 +1744,9 @@ pub async fn update_project(
         || super::approval_gates::current_source(&state.project_service, id),
         wanted_source,
     )
-    .await?
-    .or(unmoved_source);
+    .await?;
+    let checked_source =
+        super::approval_gates::one_checked_source(id, unmoved_source, gated_source)?;
 
     let project_req = crate::services::types::CreateProjectRequest {
         cloudflare_enabled: None,
@@ -2370,7 +2371,7 @@ pub async fn update_project_settings(
     // A settings save that names a repository, a connection or a branch
     // other than the project's is a change of source; one that sets the
     // preview environments toggle is checked against the source it read.
-    let checked_source =
+    let gated_source =
         if super::approval_gates::settings_save_checks_source(&settings, approved.is_some()) {
             super::approval_gates::change_project_source(
                 super::approval_gates::GateCall {
@@ -2387,8 +2388,9 @@ pub async fn update_project_settings(
             .await?
         } else {
             None
-        }
-        .or(unmoved_source);
+        };
+    let checked_source =
+        super::approval_gates::one_checked_source(project_id, unmoved_source, gated_source)?;
 
     let saved = super::save_task::run_save(project_id, async move {
         // Capture the pre-update state only when a field that audits its previous

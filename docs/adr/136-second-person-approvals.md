@@ -177,9 +177,13 @@ settings changed. The webhook a save needs at the Git provider is created
 before that transaction, because no provider is called with one open, and is
 removed again when the save is refused; the one it replaces is removed only
 after the commit. A provider that refuses the new webhook does not refuse the
-save: a project whose repository did not change keeps the webhook it has, and
-one that moves is saved without a webhook until its Git settings are saved
-again. A replayed approval runs the same save. The preview
+save. A project that keeps its repository and its Git connection keeps the
+webhook it has. One that changes either, even the connection alone, is saved
+without a webhook, and the old one is removed. The save's answer does not say
+so: a saved change of source is not an installed webhook. Saving the Git
+settings again with the connection named asks the provider again, and it can
+refuse again; without the connection nothing is asked. A replayed approval runs
+the same save. The preview
 environments toggle decides what a branch push runs, so a save that sets it
 reads the source through the gate as a save naming a repository does, and the
 write compares the source under its lock. With approvals off the gate answers
