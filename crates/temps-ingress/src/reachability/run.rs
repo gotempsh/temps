@@ -350,8 +350,9 @@ pub trait RunOps: Send + Sync {
         listener: Listener,
     ) -> Result<CertificateState, String>;
     /// Creates the certificate's record, validated by `challenge`
-    /// (`http-01` or `dns-01`); issuing it is [`Self::finish_certificate`].
-    async fn start_certificate(&self, host: &str, challenge: &str) -> Result<(), String>;
+    /// (`http-01` or `dns-01`), and returns the id of its `domains` row;
+    /// issuing it is [`Self::finish_certificate`].
+    async fn start_certificate(&self, host: &str, challenge: &str) -> Result<i32, String>;
     /// Issues it over `challenge`: for `dns-01` Temps publishes the
     /// challenge record through the zone's DNS provider, waits until public
     /// resolvers see it, then has it validated and removes it again.
@@ -361,7 +362,15 @@ pub trait RunOps: Send + Sync {
         email: &str,
         challenge: &str,
     ) -> Result<(), String>;
-    async fn delete_certificate(&self, host: &str) -> Result<(), String>;
+    /// Undo of a certificate record the run created: the row with id
+    /// `domain_id` only, and only while it is still the run's. A journal
+    /// without the id proves nothing, so its record is
+    /// [`CertificateUndo::Kept`]: settled, never retried.
+    async fn delete_certificate(
+        &self,
+        host: &str,
+        domain_id: Option<i32>,
+    ) -> Result<CertificateUndo, String>;
     async fn resolve(&self, host: &str) -> Vec<IpAddr>;
     async fn reachability(&self, host: &str) -> AddressReachability;
     /// Who `host` is for now, on the environment it is attached to.
@@ -475,6 +484,16 @@ pub trait ProviderRun: Send + Sync {
     ) -> ProviderUndo {
         ProviderUndo::Engine
     }
+}
+
+/// What undoing a certificate record did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertificateUndo {
+    /// Deleted, or already gone.
+    Removed,
+    /// Left in place on purpose, for the reason given: Temps cannot show it
+    /// is still the record the run created. Retrying would decide the same.
+    Kept(String),
 }
 
 /// Where a provider's own undo of one entry left the undo.
@@ -985,6 +1004,15 @@ async fn look(ops: &dyn RunOps, run_id: i32, intent: &Intent) -> Result<Found, S
             None => Found::Missing,
             Some(current) => Found::Changed(policy_text(current)),
         }),
+        // Nothing in a `domains` row says which request created it, so a
+        // row found under the name proves nothing: another operator's
+        // request can create it between this run recording its intent and
+        // its own create being refused as a duplicate. Adopting that row
+        // would have undo delete someone else's record. A run whose create
+        // failed, or was interrupted before it could record the row's id,
+        // made nothing it can show; a row it did make is kept, and a resume
+        // renews it in place like any record the address already had.
+        Intent::Certificate { .. } => Ok(Found::Missing),
         other => Ok(match ops.find(other).await? {
             Some(resource) => Found::Made(Box::new(resource)),
             None => Found::Missing,
@@ -2335,16 +2363,19 @@ impl Runner<'_> {
                         Err(hold) => return hold.into(),
                         Ok(Begin::Have(_)) => {}
                         Ok(Begin::Go) => {
-                            if let Err(error) =
-                                self.ops.start_certificate(&address, challenge).await
-                            {
-                                self.finish_failed(&intent, true).await;
-                                return Outcome::Failed(error);
-                            }
+                            let domain_id =
+                                match self.ops.start_certificate(&address, challenge).await {
+                                    Ok(id) => id,
+                                    Err(error) => {
+                                        self.finish_failed(&intent, true).await;
+                                        return Outcome::Failed(error);
+                                    }
+                                };
                             self.finish(
                                 &intent.key(input.run_id),
                                 Some(RunResource::Certificate {
                                     domain: address.clone(),
+                                    domain_id: Some(domain_id),
                                 }),
                             )
                             .await;
@@ -3303,7 +3334,24 @@ pub async fn undo(
                 RunResource::HttpPolicy {
                     hostname, before, ..
                 } => ops.set_http_policy(hostname, *before).await,
-                RunResource::Certificate { domain } => ops.delete_certificate(domain).await,
+                RunResource::Certificate { domain, domain_id } => {
+                    match ops.delete_certificate(domain, *domain_id).await {
+                        Ok(CertificateUndo::Removed) => Ok(()),
+                        // Settled: trying again would decide the same.
+                        Ok(CertificateUndo::Kept(why)) => {
+                            entry.state = JournalState::Absent;
+                            entry.at = now;
+                            results.push(UndoResult {
+                                label: format!("Kept the certificate record for {domain}: {why}"),
+                                resource: resource.clone(),
+                                ok: true,
+                                error: None,
+                            });
+                            continue;
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
                 // Only a provider removes its own resources.
                 RunResource::TailscaleServe { .. }
                 | RunResource::TailscaleService { .. }
@@ -3441,6 +3489,12 @@ mod tests {
     use crate::providers::cloudflare::edge_rules::{same_rule, EdgeRuleError, EdgeRuleSeen};
     use crate::providers::cloudflare::run::{EdgeRuleAt, EdgeRuleMade};
     use crate::reachability::edge_rules::EdgeRulePurpose;
+
+    /// The id the fake gives the certificate record a run creates.
+    const FAKE_CERTIFICATE_ROW: i32 = 70;
+
+    /// Why the fake's undo keeps a certificate record without an id.
+    const LEGACY_CERTIFICATE_KEPT: &str = "it was recorded before Temps kept record ids";
 
     /// Records every call; fails the ones named in `fail`.
     #[derive(Default)]
@@ -3731,9 +3785,10 @@ mod tests {
             self.log(format!("certificate_state {listener:?}"));
             Ok(self.certificate)
         }
-        async fn start_certificate(&self, _host: &str, challenge: &str) -> Result<(), String> {
+        async fn start_certificate(&self, _host: &str, challenge: &str) -> Result<i32, String> {
             self.log(format!("challenge {challenge}"));
             self.result("start_certificate")
+                .map(|()| FAKE_CERTIFICATE_ROW)
         }
         async fn finish_certificate(
             &self,
@@ -3744,9 +3799,16 @@ mod tests {
             self.log(format!("issue over {challenge}"));
             self.result("finish_certificate")
         }
-        async fn delete_certificate(&self, host: &str) -> Result<(), String> {
-            self.log(format!("delete_certificate {host}"));
-            Ok(())
+        async fn delete_certificate(
+            &self,
+            host: &str,
+            domain_id: Option<i32>,
+        ) -> Result<CertificateUndo, String> {
+            self.log(format!("delete_certificate {host} {domain_id:?}"));
+            Ok(match domain_id {
+                Some(_) => CertificateUndo::Removed,
+                None => CertificateUndo::Kept(LEGACY_CERTIFICATE_KEPT.into()),
+            })
         }
         async fn resolve(&self, _host: &str) -> Vec<IpAddr> {
             self.log("resolve");
@@ -5711,7 +5773,8 @@ mod tests {
                     content: Some("203.0.113.5".into()),
                 },
                 RunResource::Certificate {
-                    domain: "myapp.example.com".into()
+                    domain: "myapp.example.com".into(),
+                    domain_id: Some(FAKE_CERTIFICATE_ROW),
                 },
             ]
         );
@@ -5732,6 +5795,131 @@ mod tests {
         assert!(ops
             .calls()
             .contains(&"remove_dns_record myapp.example.com myapp A".to_string()));
+    }
+
+    /// A certificate entry journaled before record ids were kept is kept, and
+    /// settled: undo says why, carries on with the older entries, and an undo
+    /// again has nothing left to do.
+    #[tokio::test]
+    async fn undo_keeps_a_legacy_certificate_entry_and_finishes() {
+        let ops = Fake::default();
+        let mut journal = vec![
+            done(
+                Intent::CustomDomain {
+                    domain: "myapp.example.com".into(),
+                    environment_id: 7,
+                },
+                RunResource::CustomDomain {
+                    id: 50,
+                    domain: "myapp.example.com".into(),
+                },
+            ),
+            done(
+                Intent::Certificate {
+                    domain: "myapp.example.com".into(),
+                },
+                RunResource::Certificate {
+                    domain: "myapp.example.com".into(),
+                    domain_id: None,
+                },
+            ),
+        ];
+
+        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
+        assert_eq!(outcome.stopped, None);
+        assert!(
+            outcome.results.iter().all(|r| r.ok),
+            "{:?}",
+            outcome.results
+        );
+        assert!(
+            outcome.results.iter().any(|r| r.label
+                == format!(
+                    "Kept the certificate record for myapp.example.com: {LEGACY_CERTIFICATE_KEPT}"
+                )),
+            "{:?}",
+            outcome.results
+        );
+        assert!(journal.iter().all(|e| e.state == JournalState::Absent));
+        assert!(ops.calls().contains(&"detach_domain 50".to_string()));
+
+        let again = undo(&mut journal, &ops, 0, &Journaled::default()).await;
+        assert!(again.results.is_empty(), "{:?}", again.results);
+        assert_eq!(again.stopped, None);
+    }
+
+    /// Between the run recording its intent and its own create, another
+    /// request creates the same name: the run's create is refused, and that
+    /// row stays the other request's, untouched by the rollback.
+    #[tokio::test]
+    async fn a_refused_certificate_create_never_adopts_a_competing_row() {
+        let ops = Fake {
+            reachable: true,
+            fail: vec!["start_certificate"],
+            ..Default::default()
+        };
+        let address = "myapp.example.com";
+        // What a lookup by name would find: the row another operator's
+        // request created after the run recorded its intent.
+        ops.exists(
+            &Intent::Certificate {
+                domain: address.into(),
+            },
+            RunResource::Certificate {
+                domain: address.into(),
+                domain_id: Some(91),
+            },
+        );
+        let input = RunInput {
+            option: PlanOptionKind::DirectManualDns,
+            steps: steps(&[StepKind::IssueCertificate]),
+            new_tunnel: None,
+            token: None,
+            direct: Some(("edge-1".into(), "203.0.113.5".parse().expect("ip"))),
+            direct_on_worker: Some(true),
+            acme_email: Some("ops@example.com".into()),
+            ..token_input()
+        };
+        let record = execute(&input, &ops, &Saved::default(), timing()).await;
+        assert_eq!(record.state, RunState::Failed, "{:?}", record.error);
+        assert!(
+            !record
+                .created()
+                .iter()
+                .any(|r| matches!(r, RunResource::Certificate { .. })),
+            "{:?}",
+            record.created()
+        );
+        assert!(
+            !ops.calls()
+                .iter()
+                .any(|c| c.starts_with("delete_certificate")),
+            "the failed run's undo deleted another request's row: {:?}",
+            ops.calls()
+        );
+    }
+
+    /// A run interrupted after its create, but before recording the row's id,
+    /// cannot show which row it made: it claims none.
+    #[tokio::test]
+    async fn a_pending_certificate_resolves_to_nothing_made() {
+        let ops = Fake::default();
+        let intent = Intent::Certificate {
+            domain: "myapp.example.com".into(),
+        };
+        ops.exists(
+            &intent,
+            RunResource::Certificate {
+                domain: "myapp.example.com".into(),
+                domain_id: Some(91),
+            },
+        );
+        let now = chrono::Utc::now();
+        let mut entry = JournalEntry::pending(intent.key(7), intent, now);
+        let resolution = resolve_pending(&mut entry, &ops, 7, now).await;
+        assert_eq!(resolution, Resolution::Absent);
+        assert_eq!(entry.state, JournalState::Absent);
+        assert_eq!(entry.resource, None);
     }
 
     #[tokio::test]

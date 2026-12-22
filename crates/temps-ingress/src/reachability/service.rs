@@ -86,8 +86,8 @@ use super::plan::{
 };
 use super::run::{
     created, decide, execute, reconcile_journal, resume, undo, AccessRun, CertificateState,
-    NewTunnel, ProviderRun, RunInput, RunOps, RunRecord, RunSink, ServeTarget, ServicePlan, Stop,
-    Timing, TunnelStatus, WriteError, ZoneState,
+    CertificateUndo, NewTunnel, ProviderRun, RunInput, RunOps, RunRecord, RunSink, ServeTarget,
+    ServicePlan, Stop, Timing, TunnelStatus, WriteError, ZoneState,
 };
 use super::token_check::{
     check_token, check_token_matching, TokenCheckRequest, TokenCheckResult, ZoneMatch,
@@ -3400,6 +3400,42 @@ impl LiveOps {
     }
 }
 
+/// Undo a run's certificate record: delete the `domains` row the run created,
+/// by its id, and its certificates; never a row created later under any
+/// spelling of the name, and never one whose certificate was replaced by an
+/// import since. Those are kept, a settled outcome undo does not retry:
+/// a journal written before the id was kept cannot say which row the run
+/// made (a name proves nothing: the row may have been deleted and
+/// re-created by someone else since), and a replaced row is no longer the
+/// run's. The reason tells the user they can delete it from Domains.
+pub(crate) async fn delete_run_certificate(
+    domains: &DomainService,
+    host: &str,
+    domain_id: Option<i32>,
+) -> Result<CertificateUndo, String> {
+    let Some(domain_id) = domain_id else {
+        return Ok(CertificateUndo::Kept(format!(
+            "this setup was recorded before Temps kept the id of the record it creates, so it \
+             cannot tell its own record for {host} from one created later under the same \
+             name. Delete it from Domains if you no longer need it."
+        )));
+    };
+    match domains
+        .delete_created_domain(domain_id, host)
+        .await
+        .map_err(text)?
+    {
+        temps_domains::CreatedDomainRemoval::Deleted { .. }
+        | temps_domains::CreatedDomainRemoval::AlreadyGone => Ok(CertificateUndo::Removed),
+        temps_domains::CreatedDomainRemoval::Replaced { domain_id, reason } => {
+            Ok(CertificateUndo::Kept(format!(
+                "domain {domain_id} is no longer the record this setup created: {reason}. \
+                 Delete it from Domains if you no longer need it."
+            )))
+        }
+    }
+}
+
 #[async_trait]
 impl RunOps for LiveOps {
     async fn find(&self, intent: &Intent) -> Result<Option<RunResource>, String> {
@@ -3496,14 +3532,11 @@ impl RunOps for LiveOps {
                     },
                     after: after.clone(),
                 }),
-            Intent::Certificate { domain } => domains::Entity::find()
-                .filter(domains::live_named([domain.as_str()]))
-                .one(db)
-                .await
-                .map_err(text)?
-                .map(|_| RunResource::Certificate {
-                    domain: domain.clone(),
-                }),
+            // Never looked up by name: only the id `start_certificate`
+            // returns proves which row a run made (run.rs `look`).
+            Intent::Certificate { .. } => {
+                return Err("A certificate record is known only by the id its run kept.".to_string())
+            }
             // Looked up in the provider's account (cloudflare/run.rs `look`).
             Intent::AccessApp { .. } => {
                 return Err("Access apps are looked up by Cloudflare.".to_string())
@@ -3932,13 +3965,13 @@ impl RunOps for LiveOps {
         ))
     }
 
-    async fn start_certificate(&self, host: &str, challenge: &str) -> Result<(), String> {
+    async fn start_certificate(&self, host: &str, challenge: &str) -> Result<i32, String> {
         let host = temps_domains::normalize_domain_name(host);
         self.deps
             .domains
             .create_domain(&host, challenge)
             .await
-            .map(|_| ())
+            .map(|row| row.id)
             .map_err(text)
     }
 
@@ -3971,8 +4004,12 @@ impl RunOps for LiveOps {
             })
     }
 
-    async fn delete_certificate(&self, host: &str) -> Result<(), String> {
-        self.deps.domains.delete_domain(host).await.map_err(text)
+    async fn delete_certificate(
+        &self,
+        host: &str,
+        domain_id: Option<i32>,
+    ) -> Result<CertificateUndo, String> {
+        delete_run_certificate(&self.deps.domains, host, domain_id).await
     }
 
     async fn resolve(&self, host: &str) -> Vec<IpAddr> {
@@ -4901,6 +4938,285 @@ fn active_rows_cover(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A migrated database and a `DomainService` over it; `None` when no
+    /// container runtime is available.
+    async fn domains_test_service(
+        test_name: &str,
+    ) -> Option<(temps_test_utils::TestDatabase, DomainService)> {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping {test_name}: {error}");
+                return None;
+            }
+            Err(error) => panic!("failed to create test database for {test_name}: {error}"),
+        };
+        let encryption = Arc::new(
+            temps_core::EncryptionService::new(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            )
+            .expect("encryption service"),
+        );
+        let repository = Arc::new(temps_domains::tls::DefaultCertificateRepository::new(
+            test_db.db.clone(),
+            encryption.clone(),
+        ));
+        let provider = Arc::new(temps_domains::tls::providers::LetsEncryptProvider::new(
+            repository.clone(),
+        ));
+        let service = DomainService::new(test_db.db.clone(), provider, repository, encryption);
+        Some((test_db, service))
+    }
+
+    fn domain_row(name: &str) -> temps_entities::domains::ActiveModel {
+        use sea_orm::ActiveValue::Set;
+        temps_entities::domains::ActiveModel {
+            domain: Set(name.to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// A legacy row of `name` the canonical-row migration set aside: a
+    /// spelling that differs from the live row's only in case.
+    fn superseded_row(name: &str) -> temps_entities::domains::ActiveModel {
+        use sea_orm::ActiveValue::Set;
+        temps_entities::domains::ActiveModel {
+            superseded_at: Set(Some(chrono::Utc::now())),
+            ..domain_row(name)
+        }
+    }
+
+    /// The certificate copy of `row`, linked to it as every writer links one.
+    fn acme_certificate(
+        row: &temps_entities::domains::Model,
+    ) -> temps_entities::tls_acme_certificates::ActiveModel {
+        use sea_orm::ActiveValue::Set;
+        let name = row.domain.as_str();
+        temps_entities::tls_acme_certificates::ActiveModel {
+            domain_id: Set(Some(row.id)),
+            domain: Set(name.to_string()),
+            certificate: Set(format!("cert for {name}")),
+            private_key: Set(format!("key for {name}")),
+            expires_at: Set(chrono::Utc::now() + chrono::Duration::days(60)),
+            issued_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+    }
+
+    async fn row_exists(db: &DatabaseConnection, id: i32) -> bool {
+        domains::Entity::find_by_id(id)
+            .one(db)
+            .await
+            .expect("query")
+            .is_some()
+    }
+
+    async fn certificate_names(db: &DatabaseConnection) -> Vec<String> {
+        let mut names: Vec<String> = temps_entities::tls_acme_certificates::Entity::find()
+            .all(db)
+            .await
+            .expect("query")
+            .into_iter()
+            .map(|c| c.domain)
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Why undo kept a certificate record, failing unless it kept it.
+    fn kept_reason(result: Result<CertificateUndo, String>) -> String {
+        match result {
+            Ok(CertificateUndo::Kept(reason)) => reason,
+            other => panic!("expected the record to be kept, got {other:?}"),
+        }
+    }
+
+    /// Undo deletes the row its run created, by id, with its certificate,
+    /// and nothing else: not a legacy row differing only in case, not a row
+    /// created later under the same name after the run's was deleted, and
+    /// not the run's row once an imported certificate replaced the one the
+    /// run ordered.
+    #[tokio::test]
+    async fn undo_deletes_only_the_row_its_run_created() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        let Some((test_db, domains_service)) = domains_test_service("reachability undo").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+
+        // The run's row and a legacy spelling of the same host, each with a
+        // certificate.
+        let created = domain_row("app.example.test").insert(db).await.unwrap();
+        acme_certificate(&created).insert(db).await.unwrap();
+        let legacy = superseded_row("App.Example.TEST").insert(db).await.unwrap();
+        acme_certificate(&legacy).insert(db).await.unwrap();
+
+        delete_run_certificate(&domains_service, "App.Example.TEST", Some(created.id))
+            .await
+            .expect("undo deletes the run's row");
+        assert!(!row_exists(db, created.id).await);
+        assert!(row_exists(db, legacy.id).await);
+        assert_eq!(certificate_names(db).await, vec!["App.Example.TEST"]);
+        // Undone again, as a resumed undo would: nothing of the run's is left.
+        delete_run_certificate(&domains_service, "App.Example.TEST", Some(created.id))
+            .await
+            .expect("an undo that already happened is done");
+        assert!(row_exists(db, legacy.id).await);
+
+        // A replacement created under the run's name after its row was
+        // deleted is not the run's.
+        let first = domain_row("shop.example.test").insert(db).await.unwrap();
+        domains::Entity::delete_by_id(first.id)
+            .exec(db)
+            .await
+            .unwrap();
+        let replacement = domain_row("shop.example.test").insert(db).await.unwrap();
+        acme_certificate(&replacement).insert(db).await.unwrap();
+        delete_run_certificate(&domains_service, "shop.example.test", Some(first.id))
+            .await
+            .expect("the run's row is gone already");
+        assert!(row_exists(db, replacement.id).await);
+        assert!(certificate_names(db)
+            .await
+            .contains(&"shop.example.test".to_string()));
+
+        // The run's row, its certificate since replaced by an import: kept,
+        // and undo says why.
+        let imported = domain_row("api.example.test").insert(db).await.unwrap();
+        let mut active: domains::ActiveModel = imported.clone().into();
+        active.verification_method = Set("manual".to_string());
+        active.update(db).await.unwrap();
+        let kept = kept_reason(
+            delete_run_certificate(&domains_service, "api.example.test", Some(imported.id)).await,
+        );
+        assert!(kept.contains("imported"), "{kept}");
+        assert!(row_exists(db, imported.id).await);
+
+        // A journal written before ids were kept cannot prove which row its
+        // run made: undo keeps it and says so.
+        let old = domain_row("old.example.test").insert(db).await.unwrap();
+        let kept =
+            kept_reason(delete_run_certificate(&domains_service, "Old.Example.TEST", None).await);
+        assert!(kept.contains("cannot tell"), "{kept}");
+        assert!(row_exists(db, old.id).await);
+    }
+
+    /// The neighbour of an undo without a recorded id: the run's row was
+    /// deleted, and an operator re-created the name (now stored in
+    /// lowercase). The old journal names the host exactly as the
+    /// replacement is stored, yet undo keeps the replacement and its
+    /// certificate.
+    #[tokio::test]
+    async fn undo_without_an_id_keeps_a_recreated_replacement() {
+        let Some((test_db, domains_service)) =
+            domains_test_service("reachability undo without an id").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let original = domain_row("app.example.test").insert(db).await.unwrap();
+        domains::Entity::delete_by_id(original.id)
+            .exec(db)
+            .await
+            .unwrap();
+        let replacement = domains_service
+            .create_domain("App.Example.TEST", "http-01")
+            .await
+            .expect("the name is free again");
+        assert_eq!(replacement.domain, "app.example.test");
+        acme_certificate(&replacement).insert(db).await.unwrap();
+
+        for spelling in ["App.Example.TEST", "app.example.test"] {
+            let kept = kept_reason(delete_run_certificate(&domains_service, spelling, None).await);
+            assert!(kept.contains("cannot tell"), "{kept}");
+        }
+        assert!(row_exists(db, replacement.id).await);
+        assert_eq!(certificate_names(db).await, vec!["app.example.test"]);
+    }
+
+    /// An import committing while undo removes the run's row: undo either
+    /// sees the imported certificate, or deletes nothing that changed since
+    /// it read the row. Here the import holds the row when undo starts, and
+    /// commits while undo waits for it; the imported certificate and key
+    /// survive and undo says why it kept them.
+    #[tokio::test]
+    async fn undo_never_deletes_a_certificate_imported_while_it_runs() {
+        use sea_orm::{
+            ActiveModelTrait, ActiveValue::Set, ConnectionTrait, Statement, TransactionTrait,
+        };
+
+        let Some((test_db, domains_service)) =
+            domains_test_service("reachability undo racing an import").await
+        else {
+            return;
+        };
+        let domains_service = Arc::new(domains_service);
+        let db = test_db.db.clone();
+        let created = domain_row("race.example.test")
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+
+        // The import, holding the row's lock until it commits.
+        let import = db.begin().await.unwrap();
+        let mut active: domains::ActiveModel = created.clone().into();
+        active.verification_method = Set("manual".to_string());
+        active.status = Set("active".to_string());
+        active.certificate = Set(Some("IMPORTED CERT".to_string()));
+        active.private_key = Set(Some("IMPORTED KEY".to_string()));
+        active.updated_at = Set(chrono::Utc::now());
+        active.update(&import).await.unwrap();
+
+        let undo = {
+            let domains_service = domains_service.clone();
+            let id = created.id;
+            tokio::spawn(async move {
+                delete_run_certificate(&domains_service, "race.example.test", Some(id)).await
+            })
+        };
+        // Wait until undo is blocked on the row the import holds, so the
+        // import commits between undo reading the row and deleting it.
+        let mut blocked = false;
+        for _ in 0..200 {
+            let waiting = db
+                .query_one(Statement::from_string(
+                    db.get_database_backend(),
+                    "SELECT count(*)::int4 AS n FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                     AND query ILIKE '%domains%'",
+                ))
+                .await
+                .unwrap()
+                .and_then(|row| row.try_get::<i32>("", "n").ok())
+                .unwrap_or(0);
+            if waiting > 0 {
+                blocked = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(blocked, "undo never waited for the importing transaction");
+        import.commit().await.unwrap();
+
+        let kept = kept_reason(undo.await.unwrap());
+        assert!(kept.contains("imported"), "{kept}");
+        let row = domains::Entity::find_by_id(created.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .expect("the imported row survives");
+        assert_eq!(row.verification_method, "manual");
+        assert_eq!(row.certificate.as_deref(), Some("IMPORTED CERT"));
+        assert_eq!(row.private_key.as_deref(), Some("IMPORTED KEY"));
+    }
 
     /// #2407: the reachability setup does not order a certificate for an apex
     /// the wildcard named after it already lists, and still orders one when

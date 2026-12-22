@@ -783,8 +783,15 @@ pub enum RunResource {
         before: AddressAudience,
         after: AddressAudience,
     },
+    /// The `domains` row the run created for `domain`. Undo deletes the row
+    /// with id `domain_id` and nothing else, so a row created later under
+    /// any spelling of the name is never removed. `None` only in journals
+    /// written before the id was kept; undo then keeps the row, since a name
+    /// alone cannot prove which row the run made.
     Certificate {
         domain: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        domain_id: Option<i32>,
     },
     /// A Cloudflare Access application the run created (ADR 065 D9). Undo
     /// deletes it only while its domain is still `hostname`, and asks
@@ -1043,7 +1050,7 @@ impl RunResource {
                 after.describe(),
                 before.describe()
             ),
-            RunResource::Certificate { domain } => format!("Certificate for {domain}"),
+            RunResource::Certificate { domain, .. } => format!("Certificate for {domain}"),
             RunResource::AccessApp { name, hostname, .. } => {
                 format!("Cloudflare Access app {name} for {hostname}")
             }
