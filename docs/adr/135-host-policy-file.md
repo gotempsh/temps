@@ -150,15 +150,26 @@ catalog has a check per Compose field and several fields can mean one thing:
 
 | A pin on | Also holds |
 |---|---|
-| `bind_mounts` or `volume_host_paths` | each other, `volume_options`, `volume_drivers`, `volumes_from`, `config_paths`, `secret_paths`, `env_files`, `label_files`, `build_context`, `dockerfile`, `build_additional_contexts`, `build_cache_from`, `build_cache_to`: every field that takes a path of the machine |
-| `devices` | `device_rules`, `gpu`, `volume_options` (a named volume of type `ext4` mounts a disk), `privileged` |
+| `bind_mounts`, `volume_host_paths`, `config_paths`, `secret_paths` | each other, `volume_options`, `volume_drivers`, `volumes_from`, `env_files`, `label_files`, `build_context`, `dockerfile`, `build_additional_contexts`, `build_cache_from`, `build_cache_to`: every field that takes a path of the machine |
+| `devices`, `device_rules`, `gpu` | each other, `runtime` (a vendor's runtime adds its GPUs), `volume_options` (a named volume of type `ext4` mounts a disk), `privileged` |
 | `privileged` | `build_privileged`, `build_entitlements`, `provider` (a program Compose runs on the machine), and `privileged` inside `post_start` and `pre_stop` hooks |
-| `capabilities` | `privileged`; `drop_capabilities` in turn holds `capabilities` |
+| `build_privileged`, `build_entitlements` | each other |
+| `capabilities`, `security_options` | `privileged` |
+| `drop_capabilities` | `capabilities` |
+| `no_new_privileges` | `security_options` |
 | `docker_socket` | `volumes_from`, `volume_options`, `volume_drivers` |
 | `host_network` | `container_namespace`, `build_network`, `build_entitlements`, and an external network named `host` |
 | `host_pid`, `host_ipc`, `host_uts`, `host_cgroup` | `container_namespace` |
-| `no_new_privileges` | `security_options` |
-| `external_networks`, `external_volumes` | `network_names`, `volume_names`, and the reverse |
+| `published_ports` | `host_network` |
+| `external_networks`, `network_names`, `network_mode` | each other, `container_namespace`, `build_network` |
+| `external_links` | `external_networks` |
+| `external_volumes`, `volume_names` | each other, `volumes_from` |
+| `volume_network_filesystems` | `volume_options`, `volume_drivers` |
+| `tmpfs` | `volume_options` |
+| `build_context`, `remote_build` | `build_additional_contexts` |
+| `build_image`, `build_tags` | each other |
+
+What a check holds brings what that one holds in turn.
 
 `temps host-policy check`, the startup log, the heartbeat and the console list
 the checks in effect, these included. A pin does not hold a check that means

@@ -165,8 +165,12 @@ const fn also_pinned(check: ComposeSecurityCheck) -> &'static [ComposeSecurityCh
             Check::BuildEntitlements,
             Check::Provider,
         ],
-        // A privileged container has every capability and every device.
-        Check::Capabilities => &[Check::Privileged],
+        // The `security.insecure` entitlement is what a privileged build uses.
+        Check::BuildPrivileged => &[Check::BuildEntitlements],
+        Check::BuildEntitlements => &[Check::BuildPrivileged],
+        // A privileged container has every capability and every device, and
+        // no seccomp or AppArmor profile.
+        Check::Capabilities | Check::SecurityOptions => &[Check::Privileged],
         Check::DropCapabilities => &[Check::Capabilities],
         // `type: ext4` with a `device` mounts a disk of the machine.
         Check::Devices => &[
@@ -175,6 +179,9 @@ const fn also_pinned(check: ComposeSecurityCheck) -> &'static [ComposeSecurityCh
             Check::Gpu,
             Check::VolumeOptions,
         ],
+        // A GPU is a device, and a vendor's runtime adds it without either.
+        Check::Gpu => &[Check::Devices, Check::Runtime],
+        Check::DeviceRules => &[Check::Devices],
         // The socket behind a volume the check cannot see into, or inherited
         // from a container that has it.
         Check::DockerSocket => &[
@@ -182,8 +189,9 @@ const fn also_pinned(check: ComposeSecurityCheck) -> &'static [ComposeSecurityCh
             Check::VolumeDrivers,
             Check::VolumeOptions,
         ],
-        // Every field that takes a path of the machine.
-        Check::BindMounts | Check::VolumeHostPaths => &[
+        // Every field that takes a path of the machine. A config or a secret
+        // with a `file` is a bind mount too.
+        Check::BindMounts | Check::VolumeHostPaths | Check::ConfigPaths | Check::SecretPaths => &[
             Check::BindMounts,
             Check::VolumeHostPaths,
             Check::VolumeDrivers,
@@ -199,6 +207,8 @@ const fn also_pinned(check: ComposeSecurityCheck) -> &'static [ComposeSecurityCh
             Check::BuildCacheFrom,
             Check::BuildCacheTo,
         ],
+        // An additional context is a context, local or remote.
+        Check::BuildContext | Check::RemoteBuild => &[Check::BuildAdditionalContexts],
         // The namespace of a container that is itself in the host's.
         Check::HostNetwork => &[
             Check::ContainerNamespace,
@@ -208,15 +218,85 @@ const fn also_pinned(check: ComposeSecurityCheck) -> &'static [ComposeSecurityCh
         Check::HostPid | Check::HostIpc | Check::HostUts | Check::HostCgroup => {
             &[Check::ContainerNamespace]
         }
+        // Every port of a container on the host's network is published.
+        Check::PublishedPorts => &[Check::HostNetwork],
         // `security_opt: [no-new-privileges:false]`.
         Check::NoNewPrivileges => &[Check::SecurityOptions],
-        // An external object and one with a custom `name` are the same
-        // daemon-wide object.
-        Check::ExternalNetworks => &[Check::NetworkNames],
-        Check::NetworkNames => &[Check::ExternalNetworks],
-        Check::ExternalVolumes => &[Check::VolumeNames],
-        Check::VolumeNames => &[Check::ExternalVolumes],
-        _ => &[],
+        // A network that exists already: declared as external, by its
+        // daemon-wide `name`, as a `network_mode`, for a build, or through a
+        // container that is on it.
+        Check::ExternalNetworks | Check::NetworkNames | Check::NetworkMode => &[
+            Check::ExternalNetworks,
+            Check::NetworkNames,
+            Check::NetworkMode,
+            Check::ContainerNamespace,
+            Check::BuildNetwork,
+        ],
+        // A container outside the project is reached over its network.
+        Check::ExternalLinks => &[Check::ExternalNetworks],
+        // A volume that exists already: declared as external, by its
+        // daemon-wide `name`, or through a container that mounts it.
+        Check::ExternalVolumes | Check::VolumeNames => &[
+            Check::ExternalVolumes,
+            Check::VolumeNames,
+            Check::VolumesFrom,
+        ],
+        // A filesystem type the check does not know, or a driver for one.
+        Check::VolumeNetworkFilesystems => &[Check::VolumeDrivers, Check::VolumeOptions],
+        // `type: tmpfs` among a volume's options.
+        Check::Tmpfs => &[Check::VolumeOptions],
+        // Both give the built image a name of the whole machine.
+        Check::BuildTags => &[Check::BuildImage],
+        Check::BuildImage => &[Check::BuildTags],
+        // Only one field writes what these refuse. Listed one by one, so a
+        // check added to the catalog has to be placed here.
+        Check::Extends
+        | Check::Include
+        | Check::Interpolation
+        | Check::InlineServices
+        | Check::InlineSections
+        | Check::InlineFields
+        | Check::Sysctls
+        | Check::Groups
+        | Check::CgroupParent
+        | Check::Runtime
+        | Check::LifecycleHooks
+        | Check::Provider
+        | Check::ContainerName
+        | Check::Init
+        | Check::HostUser
+        | Check::ContainerNamespace
+        | Check::NetworkDrivers
+        | Check::NetworkOptions
+        | Check::NetworkIpam
+        | Check::VolumeDrivers
+        | Check::VolumeOptions
+        | Check::VolumesFrom
+        | Check::ExternalConfigs
+        | Check::ExternalSecrets
+        | Check::EnvFiles
+        | Check::LabelFiles
+        | Check::StorageOptions
+        | Check::OomKiller
+        | Check::ServiceShm
+        | Check::AggregateShm
+        | Check::Ulimits
+        | Check::Pids
+        | Check::Memory
+        | Check::Logging
+        | Check::Blkio
+        | Check::Swap
+        | Check::Replicas
+        | Check::Dockerfile
+        | Check::BuildNetwork
+        | Check::BuildSsh
+        | Check::BuildShm
+        | Check::BuildUlimits
+        | Check::BuildAdditionalContexts
+        | Check::BuildCacheFrom
+        | Check::BuildCacheTo
+        | Check::ImageReferences
+        | Check::PullPolicy => &[],
     }
 }
 
@@ -693,6 +773,27 @@ mod tests {
             (Check::HostNetwork, Check::ContainerNamespace),
             (Check::HostNetwork, Check::BuildNetwork),
             (Check::HostPid, Check::ContainerNamespace),
+            (Check::ExternalNetworks, Check::NetworkMode),
+            (Check::ExternalNetworks, Check::ContainerNamespace),
+            (Check::NetworkNames, Check::NetworkMode),
+            (Check::NetworkMode, Check::ExternalNetworks),
+            (Check::ExternalLinks, Check::NetworkMode),
+            (Check::ExternalVolumes, Check::VolumesFrom),
+            (Check::VolumeNames, Check::VolumesFrom),
+            (Check::Gpu, Check::Devices),
+            (Check::Gpu, Check::Runtime),
+            (Check::DeviceRules, Check::Devices),
+            (Check::BuildPrivileged, Check::BuildEntitlements),
+            (Check::BuildEntitlements, Check::BuildPrivileged),
+            (Check::BuildContext, Check::BuildAdditionalContexts),
+            (Check::RemoteBuild, Check::BuildAdditionalContexts),
+            (Check::ConfigPaths, Check::BindMounts),
+            (Check::SecretPaths, Check::ConfigPaths),
+            (Check::SecurityOptions, Check::Privileged),
+            (Check::PublishedPorts, Check::HostNetwork),
+            (Check::VolumeNetworkFilesystems, Check::VolumeOptions),
+            (Check::Tmpfs, Check::VolumeOptions),
+            (Check::BuildImage, Check::BuildTags),
         ] {
             let host = HostPolicy::from_denials([], ComposePins::Checks(BTreeSet::from([pinned])));
             let project = policy(&[held, Check::Extends]);

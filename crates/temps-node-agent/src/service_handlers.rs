@@ -282,6 +282,7 @@ fn mounted_volume_names(
     request_body = ServiceCreateRequest,
     responses(
         (status = 200, description = "Service created", body = AgentResponse<ServiceCreateResponse>),
+        (status = 400, description = "A volume that is not a named volume, or a network Temps does not manage on this node"),
         (status = 401, description = "Unauthorized"),
         (status = 409, description = "A create for this service name is still running on this node"),
         (status = 500, description = "Service creation failed")

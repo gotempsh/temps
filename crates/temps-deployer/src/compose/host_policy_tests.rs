@@ -237,6 +237,35 @@ fn the_documented_example_closes_every_other_way_to_write_what_it_pins() {
     }
 }
 
+/// A pin on one field refuses the object that field names, also when another
+/// field names it.
+#[test]
+fn a_network_or_volume_of_another_project_is_refused_however_it_is_named() {
+    let service = |line: &str| format!("services:\n  web:\n    image: nginx\n    {line}\n");
+    let network = service("network_mode: other_default");
+    let volumes = service("volumes_from: ['container:other-db']");
+    for (pinned, stack) in [
+        (PolicyCheck::ExternalNetworks, &network),
+        (PolicyCheck::NetworkNames, &network),
+        (PolicyCheck::ExternalVolumes, &volumes),
+        (PolicyCheck::VolumeNames, &volumes),
+    ] {
+        let allowed = executor().with_security_policy(every_exception());
+        allowed
+            .preflight_validate(stack, None)
+            .unwrap_or_else(|error| panic!("{pinned:?} passes without a pin: {error}"));
+        let error = executor()
+            .with_host_policy(pinning(&[pinned]), "worker-1")
+            .with_security_policy(every_exception())
+            .preflight_validate(stack, None)
+            .expect_err("the pin holds the other field");
+        assert!(
+            error.to_string().contains("the host policy on worker-1"),
+            "{pinned:?}: {error}"
+        );
+    }
+}
+
 /// The checks added for a pin leave a project alone where nothing is pinned
 /// and leave ordinary stacks alone where something is.
 #[test]
