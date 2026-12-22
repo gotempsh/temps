@@ -135,6 +135,187 @@ fn a_pinned_inline_override_check_says_the_host_policy_refused_it() {
     );
 }
 
+/// The example of ADR-135 §3, exactly as printed there.
+fn documented_policy() -> Arc<HostPolicy> {
+    let adr = include_str!("../../../../docs/adr/135-host-policy-file.md");
+    let format = &adr[adr.find("### 3. Format").expect("ADR-135 has §3")..];
+    let start = format.find("```toml\n").expect("§3 has a TOML example") + "```toml\n".len();
+    let example = &format[start..start + format[start..].find("```").expect("closed")];
+    Arc::new(
+        HostPolicy::parse(std::path::Path::new("host-policy.toml"), example)
+            .expect("the documented example loads"),
+    )
+}
+
+/// Every exception the catalog has: the most an administrator can ask for.
+fn every_exception() -> ComposeSecurityPolicy {
+    use temps_presets::compose_security::ComposeSecurityCheckExt;
+    exceptions(
+        &PolicyCheck::catalog()
+            .iter()
+            .map(|definition| definition.id)
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Ways to reach the machine that the example's names do not spell out. Each
+/// passes for a project with every exception, and none on a machine with the
+/// documented file.
+#[test]
+fn the_documented_example_closes_every_other_way_to_write_what_it_pins() {
+    let volume = |options: &str| {
+        format!(
+            "services:\n  web:\n    image: nginx\n    volumes: ['data:/data']\n\
+             volumes:\n  data:\n    driver_opts: {options}\n"
+        )
+    };
+    let service = |line: &str| format!("services:\n  web:\n    image: nginx\n    {line}\n");
+    let stacks = [
+        ("a bind", volume("{type: none, device: /etc, o: bind}")),
+        ("type none alone", volume("{type: none, device: /etc}")),
+        ("a disk", volume("{type: ext4, device: /dev/sda1}")),
+        ("rbind", volume("{type: '', device: /etc, o: 'rbind,ro'}")),
+        (
+            "a bind called nfs",
+            volume("{type: nfs, device: /etc, o: bind}"),
+        ),
+        (
+            "an overlay of the root",
+            volume("{type: overlay, device: overlay, o: 'lowerdir=/'}"),
+        ),
+        (
+            "a privileged start hook",
+            service("post_start: [{command: ['true'], privileged: true}]"),
+        ),
+        (
+            "a privileged stop hook",
+            service("pre_stop: [{command: ['true'], privileged: true}]"),
+        ),
+        (
+            "a config that is a host file",
+            format!(
+                "{}configs:\n  shadow:\n    file: /etc/shadow\n",
+                service("configs: [shadow]")
+            ),
+        ),
+        (
+            "the network called host",
+            format!(
+                "{}networks:\n  shared:\n    external: true\n    name: host\n",
+                service("networks: [shared]")
+            ),
+        ),
+        (
+            "another container's namespace",
+            service("pid: 'container:other'"),
+        ),
+        (
+            "device rules",
+            service("device_cgroup_rules: ['a *:* rwm']"),
+        ),
+        ("a provider", service("provider: {type: sh}")),
+        (
+            "a privileged build",
+            service("build: {context: ., privileged: true}"),
+        ),
+    ];
+    for (what, stack) in stacks {
+        executor()
+            .with_security_policy(every_exception())
+            .preflight_validate(&stack, None)
+            .unwrap_or_else(|error| panic!("{what} passes without the file: {error}"));
+
+        let error = executor()
+            .with_host_policy(documented_policy(), "worker-1")
+            .with_security_policy(every_exception())
+            .preflight_validate(&stack, None)
+            .expect_err(what);
+        assert!(
+            error.to_string().contains("the host policy on worker-1"),
+            "{what}: {error}"
+        );
+    }
+}
+
+/// The checks added for a pin leave a project alone where nothing is pinned
+/// and leave ordinary stacks alone where something is.
+#[test]
+fn the_documented_example_leaves_an_ordinary_stack_alone() {
+    let stack = "services:\n  web:\n    image: nginx\n    volumes: ['data:/data']\n    \
+                 networks: [shared]\n    post_start: [{command: ['true'], privileged: false}]\n\
+                 volumes:\n  data: {}\nnetworks:\n  shared:\n    external: true\n    \
+                 name: databases\n";
+    executor()
+        .with_host_policy(documented_policy(), "worker-1")
+        .with_security_policy(every_exception())
+        .preflight_validate(stack, None)
+        .expect("nothing here reaches the machine");
+}
+
+/// `rbind` is a bind on any machine: an exception for other volume options
+/// does not cover it.
+#[test]
+fn rbind_needs_the_exception_for_host_paths() {
+    let stack = "services:\n  web:\n    image: nginx\n    volumes: ['data:/data']\n\
+                 volumes:\n  data:\n    driver_opts: {type: '', device: /etc, o: 'ro, rbind'}\n";
+    for allowed in [
+        PolicyCheck::VolumeOptions,
+        PolicyCheck::VolumeNetworkFilesystems,
+    ] {
+        let error = executor()
+            .with_security_policy(exceptions(&[allowed]))
+            .preflight_validate(stack, None)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ComposeError::SecurityPolicyViolation {
+                    check: Some(PolicyCheck::VolumeHostPaths),
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+    executor()
+        .with_security_policy(exceptions(&[PolicyCheck::VolumeHostPaths]))
+        .preflight_validate(stack, None)
+        .expect("the exception for host paths covers it");
+}
+
+/// Compose bind-mounts a config's file, so a config can be the socket. An
+/// exception for config paths is not one for the Docker socket.
+#[test]
+fn a_config_or_secret_cannot_be_the_docker_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    for (section, check) in [
+        ("configs", PolicyCheck::ConfigPaths),
+        ("secrets", PolicyCheck::SecretPaths),
+    ] {
+        let stack = format!(
+            "services:\n  web:\n    image: nginx\n    {section}: [api]\n{section}:\n  api:\n    \
+             file: /var/run/docker.sock\n"
+        );
+        let validate = |allowed: &[PolicyCheck]| {
+            executor()
+                .with_security_policy(exceptions(allowed))
+                .preflight_validate_filesystem(dir.path(), "compose.yaml", &stack, None)
+        };
+        let error = validate(&[check]).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ComposeError::SecurityPolicyViolation {
+                    check: Some(PolicyCheck::DockerSocket),
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        validate(&[check, PolicyCheck::DockerSocket]).expect("both exceptions were given");
+    }
+}
+
 #[test]
 fn a_rejection_the_host_policy_did_not_cause_is_left_as_it_was() {
     // No exception was asked for, so the ordinary message is the right one:

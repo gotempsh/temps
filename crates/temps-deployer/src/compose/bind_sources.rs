@@ -831,10 +831,9 @@ impl ComposeExecutor {
                 let Some(options) = definition.get("driver_opts") else {
                     continue;
                 };
-                let mount_options = options.get("o").and_then(YamlValue::as_str).unwrap_or("");
-                let mount_options: Vec<&str> = mount_options.split(',').collect();
-                let bind = options.get("type").and_then(YamlValue::as_str) == Some("none")
-                    || mount_options.contains(&"bind");
+                let bind = options
+                    .as_mapping()
+                    .is_some_and(ComposeExecutor::driver_opts_bind_a_path);
                 let (Some(name), Some(device), true) = (
                     name.as_str(),
                     options.get("device").and_then(YamlValue::as_str),

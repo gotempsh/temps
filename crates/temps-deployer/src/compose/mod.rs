@@ -707,6 +707,23 @@ impl ComposeExecutor {
         )
     }
 
+    /// Whether this machine's file pins `check`, whatever the project asked.
+    fn host_pins(&self, check: PolicyCheck) -> bool {
+        self.host_policy.compose_pins().pins(check)
+    }
+
+    /// The reason for refusing something `check` covers on this machine only
+    /// because its file pins `check`.
+    fn pinned_here(&self, check: PolicyCheck, what: &str) -> String {
+        format!(
+            "{what}, which `{}` refuses, and {HOST_POLICY_EXPLANATION_MARKER} {} pins that \
+             check. {}",
+            check.as_str(),
+            self.host_name,
+            temps_host_policy::HOST_POLICY_CHANGE_INSTRUCTIONS.trim_end_matches('.'),
+        )
+    }
+
     fn enforced(&self, check: PolicyCheck) -> bool {
         self.policy.enforced(check)
     }

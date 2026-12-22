@@ -121,13 +121,11 @@ impl ComposeExecutor {
             })?;
 
         for key in ["configs", "secrets"] {
-            if !policy.enforced(if key == "configs" {
+            let paths_enforced = policy.enforced(if key == "configs" {
                 PolicyCheck::ConfigPaths
             } else {
                 PolicyCheck::SecretPaths
-            }) {
-                continue;
-            }
+            });
             let Some(files) = root.get(key).and_then(YamlValue::as_mapping) else {
                 continue;
             };
@@ -140,6 +138,11 @@ impl ComposeExecutor {
                 else {
                     continue;
                 };
+                // Compose bind-mounts the file, so it can be the socket.
+                Self::validate_socket_mount(&compose_base, file, &format!("{key}.{name}"), policy)?;
+                if !paths_enforced {
+                    continue;
+                }
                 Self::canonicalize_confined_existing_path(
                     &canonical_root,
                     &compose_base,
@@ -163,15 +166,7 @@ impl ComposeExecutor {
                 else {
                     continue;
                 };
-                let is_bind = options
-                    .get(YamlValue::String("type".to_string()))
-                    .and_then(YamlValue::as_str)
-                    == Some("none")
-                    || options
-                        .get(YamlValue::String("o".to_string()))
-                        .and_then(YamlValue::as_str)
-                        .is_some_and(|value| value.split(',').any(|option| option == "bind"));
-                if !is_bind {
+                if !Self::driver_opts_bind_a_path(options) {
                     continue;
                 }
                 if let Some(device) = options

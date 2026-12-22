@@ -449,6 +449,7 @@ impl ComposeExecutor {
             ] {
                 self.reject_present(service, service_name, field, reason)?;
             }
+            self.reject_pinned_privileged_hooks(service, service_name)?;
             self.reject_present(
                 service,
                 service_name,
@@ -585,6 +586,21 @@ impl ComposeExecutor {
                     reason: "network configuration must be a mapping".to_string(),
                 });
             };
+            // Joining the daemon's network called `host` is
+            // `network_mode: host` written another way.
+            if self.host_pins(PolicyCheck::HostNetwork)
+                && Self::daemon_network_name(name, options) == Some("host")
+            {
+                return Err(ComposeError::SecurityPolicyViolation {
+                    check: Some(PolicyCheck::HostNetwork),
+                    service: "<top-level>".to_string(),
+                    field: format!("networks.{name}"),
+                    reason: self.pinned_here(
+                        PolicyCheck::HostNetwork,
+                        "this network is the machine's own",
+                    ),
+                });
+            }
 
             if self.enforced(PolicyCheck::NetworkNames)
                 && options.contains_key(YamlValue::String("name".to_string()))
@@ -653,6 +669,32 @@ impl ComposeExecutor {
         }
 
         Ok(())
+    }
+
+    /// The daemon-wide name a network definition refers to, or `None` for one
+    /// scoped to the project.
+    fn daemon_network_name<'a>(key: &'a str, options: &'a Mapping) -> Option<&'a str> {
+        if let Some(name) = options.get("name").and_then(Value::as_str) {
+            return Some(name.trim());
+        }
+        match options.get("external")? {
+            // The legacy form: `external: { name: ... }`.
+            Value::Mapping(external) => external.get("name").and_then(Value::as_str),
+            Value::Null | Value::Bool(false) => None,
+            _ => Some(key),
+        }
+    }
+
+    /// Whether a volume's `driver_opts` make the local driver bind a path of
+    /// the machine: `type: none`, or `bind` or `rbind` among the options. The
+    /// kernel ignores the type of a bind, so one written as `nfs` still is.
+    pub(super) fn driver_opts_bind_a_path(options: &Mapping) -> bool {
+        let text = |key: &str| options.get(key).and_then(Value::as_str).unwrap_or_default();
+        text("type").trim().eq_ignore_ascii_case("none")
+            || text("o").split(',').any(|option| {
+                let option = option.trim();
+                option.eq_ignore_ascii_case("bind") || option.eq_ignore_ascii_case("rbind")
+            })
     }
 
     /// Validate top-level named volumes and collect definitions whose driver
@@ -758,15 +800,10 @@ impl ComposeExecutor {
                 .unwrap_or_default();
             let network_fs = ["nfs", "nfs4", "cifs", "smb", "smbfs", "glusterfs", "ceph"]
                 .contains(&fs_type.to_ascii_lowercase().as_str());
-            let bind = fs_type == "none"
-                || options
-                    .get("o")
-                    .and_then(Value::as_str)
-                    .is_some_and(|o| o.split(',').any(|v| v == "bind"));
-            let check = if network_fs {
-                PolicyCheck::VolumeNetworkFilesystems
-            } else if bind {
+            let check = if Self::driver_opts_bind_a_path(options) {
                 PolicyCheck::VolumeHostPaths
+            } else if network_fs {
+                PolicyCheck::VolumeNetworkFilesystems
             } else {
                 PolicyCheck::VolumeOptions
             };
@@ -1556,6 +1593,39 @@ impl ComposeExecutor {
                     field: field.to_string(),
                     reason: format!(
                         "{field} must be a literal boolean; quoted values, interpolation, and other value types are not allowed"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// On a machine that pins `privileged`, a hook may not run privileged
+    /// either. A project's exception for lifecycle hooks allows such hooks
+    /// where the machine does not object, so nothing changes there.
+    fn reject_pinned_privileged_hooks(
+        &self,
+        service: &yaml_serde::Mapping,
+        service_name: &str,
+    ) -> Result<(), ComposeError> {
+        if !self.host_pins(PolicyCheck::Privileged) {
+            return Ok(());
+        }
+        for field in ["post_start", "pre_stop"] {
+            let hooks = service.get(field).and_then(YamlValue::as_sequence);
+            let privileged = hooks.into_iter().flatten().any(|hook| {
+                // Anything but a literal `false` may resolve to `true`.
+                hook.get("privileged")
+                    .is_some_and(|value| value.as_bool() != Some(false))
+            });
+            if privileged {
+                return Err(ComposeError::SecurityPolicyViolation {
+                    check: Some(PolicyCheck::Privileged),
+                    service: service_name.to_string(),
+                    field: format!("{field}.privileged"),
+                    reason: self.pinned_here(
+                        PolicyCheck::Privileged,
+                        "this hook runs with the privileges of the machine",
                     ),
                 });
             }
