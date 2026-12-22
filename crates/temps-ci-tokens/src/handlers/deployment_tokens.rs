@@ -346,8 +346,9 @@ async fn update_deployment_token(
                 error!("Failed to update deployment token: {}", e);
                 e.to_problem()
             })?;
-        let audit = DeploymentTokenUpdatedAudit::new(context, &update);
-        record_audit(&app_state, &audit, project_id, token_id).await;
+        if let Some(audit) = DeploymentTokenUpdatedAudit::new(context, &update) {
+            record_audit(&app_state, &audit, project_id, token_id).await;
+        }
         Ok(update.current)
     })
     .await?;

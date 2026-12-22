@@ -2135,16 +2135,19 @@ async fn set_default_s3_source(
             .set_default_s3_source(id)
             .await
             .map_err(Problem::from)?;
-        let audit = S3SourceDefaultChangedAudit {
-            context,
-            source_id: change.source.id,
-            name: change.source.name.clone(),
-            bucket_name: change.source.bucket_name.clone(),
-            previous_source_id: change.previous.as_ref().map(|previous| previous.id),
-            previous_source_name: change.previous.map(|previous| previous.name),
-        };
-        if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
-            error!(source_id = id, error = %e, "Failed to create audit log for a new default S3 source");
+        // Choosing the source that already is the default changes nothing.
+        if change.previous.as_ref().map(|previous| previous.id) != Some(change.source.id) {
+            let audit = S3SourceDefaultChangedAudit {
+                context,
+                source_id: change.source.id,
+                name: change.source.name.clone(),
+                bucket_name: change.source.bucket_name.clone(),
+                previous_source_id: change.previous.as_ref().map(|previous| previous.id),
+                previous_source_name: change.previous.map(|previous| previous.name),
+            };
+            if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+                error!(source_id = id, error = %e, "Failed to create audit log for a new default S3 source");
+            }
         }
         Ok(change.source)
     })

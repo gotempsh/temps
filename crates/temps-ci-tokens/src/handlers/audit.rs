@@ -61,9 +61,10 @@ pub struct DeploymentTokenUpdatedAudit {
 }
 
 impl DeploymentTokenUpdatedAudit {
-    pub fn new(context: AuditContext, update: &DeploymentTokenUpdate) -> Self {
+    /// `None` when the update left every field as it was.
+    pub fn new(context: AuditContext, update: &DeploymentTokenUpdate) -> Option<Self> {
         let DeploymentTokenUpdate { previous, current } = update;
-        Self {
+        let audit = Self {
             context,
             project_id: current.project_id,
             token_id: current.id,
@@ -75,7 +76,12 @@ impl DeploymentTokenUpdatedAudit {
                 current.permissions.clone(),
             ),
             expires_at: Changed::between(previous.expires_at, current.expires_at),
-        }
+        };
+        let changed = audit.name.is_some()
+            || audit.is_active.is_some()
+            || audit.permissions.is_some()
+            || audit.expires_at.is_some();
+        changed.then_some(audit)
     }
 }
 

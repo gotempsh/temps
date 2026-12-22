@@ -195,14 +195,12 @@ async fn changing_the_default_destination_records_the_old_and_the_new_one() {
     let second = fx.source("second").await;
     assert!(first.is_default, "the first source becomes the default");
 
-    let (status, body) = fx
-        .send(
-            "POST",
-            &format!("/backups/s3-sources/{}/set-default", second.id),
-            "",
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let uri = format!("/backups/s3-sources/{}/set-default", second.id);
+    // The second time it already is the default, so nothing changes.
+    for _ in 0..2 {
+        let (status, body) = fx.send("POST", &uri, "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
 
     let json = fx.only("S3_SOURCE_DEFAULT_CHANGED");
     assert_eq!(json["source_id"], second.id);

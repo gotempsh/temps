@@ -284,6 +284,26 @@ async fn updating_a_token_records_only_what_changed() {
     assert_no_stored_secret(&recorded.payload);
 }
 
+/// The console sends the whole form back: with the stored values, nothing
+/// changed and nothing is recorded.
+#[tokio::test]
+async fn an_update_that_changes_nothing_is_not_recorded() {
+    let audit = Arc::new(RecordingAudit::default());
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![row()], vec![row()]])
+        .into_connection();
+    let (status, body) = send(
+        db,
+        audit.clone(),
+        "PATCH",
+        &format!("/projects/{PROJECT}/deployment-tokens/{TOKEN}"),
+        r#"{"is_active":true,"permissions":["analytics:read"]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(audit.0.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn deleting_a_token_records_what_it_gave_access_to() {
     let audit = Arc::new(RecordingAudit::default());
