@@ -14,6 +14,7 @@ import {
   getHttpChallengeDebugOptions,
   getPublicIpOptions,
   listDnsProvidersOptions,
+  listRenewalAttemptsOptions,
 } from '@/api/client/@tanstack/react-query.gen'
 import { DomainDetail } from './DomainDetail'
 
@@ -362,6 +363,54 @@ test('a duplicate domain says which name it duplicates and offers no order', () 
   expect(startOrder?.[0]).toContain('disabled')
   expect(html).not.toContain('Create order')
   client.clear()
+})
+
+test("a duplicate never shows the live domain's renewal history", () => {
+  const attempts = {
+    attempts: [
+      {
+        id: 3,
+        stage: 'complete_challenge',
+        outcome: 'success',
+        verification_method: 'http-01',
+        error: null,
+        error_type: null,
+        created_at: '2026-01-03T00:00:00Z',
+      },
+    ],
+    total: 1,
+    page: 1,
+    page_size: 10,
+  }
+  for (const [duplicate, shown] of [
+    [{}, true],
+    [
+      {
+        duplicate_of: 'app.example.test',
+        superseded_at: '2026-01-02T00:00:00Z',
+      },
+      false,
+    ],
+  ] as const) {
+    const client = createClient()
+    client.setQueryData(domainKey, {
+      ...domain,
+      domain: 'App.example.test',
+      ...duplicate,
+    })
+    client.setQueryData(orderKey, { order: null, reason: 'None yet.' })
+    client.setQueryData(
+      listRenewalAttemptsOptions({
+        path: { domain: 'App.example.test' },
+        query: { page: 1, page_size: 10 },
+      }).queryKey,
+      attempts
+    )
+    const html = render(client)
+    expect(html.includes('Renewal history')).toBe(shown)
+    expect(html.includes('Succeeded')).toBe(shown)
+    client.clear()
+  }
 })
 
 test('a duplicate with a leftover open order offers no Verify or Cancel', () => {

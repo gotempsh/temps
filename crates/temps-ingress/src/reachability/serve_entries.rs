@@ -29,7 +29,9 @@ use sea_orm::{
     PaginatorTrait, QueryFilter, QueryOrder, Set, Statement, TransactionTrait,
 };
 use temps_core::tailnet::TailscaleReport;
-use temps_entities::{node_public_ingress, nodes, tailnet_serve_entries, tailnet_serve_refs};
+use temps_entities::{
+    node_public_ingress, nodes, project_custom_domains, tailnet_serve_entries, tailnet_serve_refs,
+};
 use thiserror::Error;
 
 use super::run::{ServeClaim, ServeEntryStatus, ServeRelease, ServeWish, ServiceEntryHost};
@@ -342,7 +344,8 @@ pub async fn nodes_serving<C: ConnectionTrait>(
 }
 
 /// Whether run `run_id` is the only one using the active entry `node_id` has
-/// for `address_id`: releasing it takes the entry off the worker.
+/// for `address_id`, so releasing it takes a handler off the worker. Not when
+/// the agent reported it wrote nothing (a conflict): there is none to lose.
 pub async fn only_reference<C: ConnectionTrait>(
     db: &C,
     run_id: i32,
@@ -365,6 +368,9 @@ pub async fn only_reference<C: ConnectionTrait>(
     else {
         return Ok(false);
     };
+    if entry.report.as_deref() == Some(tailnet_serve_entries::REPORT_CONFLICT) {
+        return Ok(false);
+    }
     let references = tailnet_serve_refs::Entity::find()
         .filter(tailnet_serve_refs::Column::EntryId.eq(entry.id))
         .all(db)
@@ -373,16 +379,19 @@ pub async fn only_reference<C: ConnectionTrait>(
     Ok(!references.is_empty() && references.iter().all(|r| r.run_id == run_id))
 }
 
-/// Whether worker `node_id` has an active entry serving `hostname` (in any
-/// letter case), whoever references it: an address bound to that worker
-/// still answers there.
+/// Whether worker `node_id` serves `hostname` (in any letter case), whoever
+/// set it up: an address bound to that worker answers there. An active entry
+/// is only what Temps asked for, and outlives a worker removed from the
+/// cluster, so it counts once the worker's agent reported it applied, while
+/// the worker is still in the cluster and its last report does not say it
+/// cannot serve.
 pub async fn serves_on<C: ConnectionTrait>(
     conn: &C,
     node_id: i32,
     hostname: &str,
 ) -> Result<bool, DbErr> {
     let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
-    Ok(tailnet_serve_entries::Entity::find()
+    let applied = tailnet_serve_entries::Entity::find()
         .filter(tailnet_serve_entries::Column::NodeId.eq(node_id))
         .filter(
             Expr::expr(Func::lower(Expr::col(
@@ -391,9 +400,50 @@ pub async fn serves_on<C: ConnectionTrait>(
             .eq(hostname),
         )
         .filter(tailnet_serve_entries::Column::State.eq(tailnet_serve_entries::STATE_ACTIVE))
+        .filter(tailnet_serve_entries::Column::Report.eq(tailnet_serve_entries::REPORT_APPLIED))
         .count(conn)
         .await?
-        > 0)
+        > 0;
+    if !applied
+        || nodes::Entity::find_by_id(node_id)
+            .one(conn)
+            .await?
+            .is_none()
+    {
+        return Ok(false);
+    }
+    let report: Option<TailscaleReport> = node_public_ingress::Entity::find_by_id(node_id)
+        .one(conn)
+        .await?
+        .and_then(|row| row.tailscale)
+        .and_then(|value| serde_json::from_value(value).ok());
+    Ok(report.is_none_or(|report| report.serve_ready()))
+}
+
+/// Whether the address `address_id` names answers through `node_id`'s Serve
+/// entry now, whichever project has it and whatever it is called.
+pub async fn address_on<C: ConnectionTrait>(
+    conn: &C,
+    node_id: i32,
+    address_id: &str,
+) -> Result<bool, DbErr> {
+    let id = address_id
+        .split_once(':')
+        .and_then(|(_, id)| id.parse::<i32>().ok())
+        .filter(|id| temps_core::worker_ingress::private_address_id(true, *id) == address_id);
+    let Some(id) = id else {
+        return Ok(false);
+    };
+    Ok(project_custom_domains::Entity::find_by_id(id)
+        .one(conn)
+        .await?
+        .is_some_and(|row| {
+            row.private_node_id == Some(node_id)
+                && matches!(
+                    row.private_via.as_deref(),
+                    Some("tailscale_serve" | "tailscale_service")
+                )
+        }))
 }
 
 /// Every entry naming the Service `service`, on any node, with what

@@ -1775,9 +1775,9 @@ impl DomainService {
     ///
     /// When a duplicate shares the name, the name does not say which row is
     /// meant: nothing is deleted and [`DomainServiceError::NameHasDuplicates`]
-    /// lists every row, to delete by id. Duplicates are only ever set aside
-    /// by the migration that introduced them, so none appears between this
-    /// check and the delete.
+    /// lists every row, to delete by id. The delete then goes to the id found
+    /// here, never to the name again: a domain created or imported under the
+    /// name since is another row, and stays.
     pub async fn delete_domain(&self, domain_name: &str) -> Result<(), DomainServiceError> {
         info!("Deleting domain: {}", domain_name);
 
@@ -1786,7 +1786,7 @@ impl DomainService {
             .order_by_asc(domains::Column::Id)
             .all(self.db.as_ref())
             .await?;
-        if rows.iter().any(|row| row.superseded_at.is_some()) {
+        if rows.len() > 1 || rows.iter().any(|row| row.superseded_at.is_some()) {
             return Err(DomainServiceError::NameHasDuplicates {
                 name: domain_name.to_string(),
                 rows: rows
@@ -1801,16 +1801,17 @@ impl DomainService {
             });
         }
 
-        let result = domains::Entity::delete_many()
-            .filter(domains::live_named([domain_name]))
+        let Some(row) = rows.into_iter().next() else {
+            return Err(DomainServiceError::NotFound(domain_name.to_string()));
+        };
+        let result = domains::Entity::delete_by_id(row.id)
             .exec(self.db.as_ref())
             .await?;
-
         if result.rows_affected == 0 {
             return Err(DomainServiceError::NotFound(domain_name.to_string()));
         }
 
-        info!("Domain deleted successfully: {}", domain_name);
+        info!(domain_id = row.id, domain = %row.domain, "Domain deleted by name");
         Ok(())
     }
 
@@ -3716,6 +3717,56 @@ mod tests {
             repository,
             encryption_service,
         )
+    }
+
+    /// Deleting by name goes to the row found, never to the name again: when
+    /// that row is gone by then and a replacement was imported under the name,
+    /// the replacement is another row, so nothing is deleted and the caller
+    /// hears the domain was not found.
+    #[tokio::test]
+    async fn deleting_by_name_never_reaches_a_replacement_imported_meanwhile() {
+        use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+        let now = Utc::now();
+        let found = serde_json::from_value::<domains::Model>(serde_json::json!({
+            "id": 41,
+            "domain": "app.example.test",
+            "status": "active",
+            "created_at": now,
+            "updated_at": now,
+            "is_wildcard": false,
+            "verification_method": "http-01",
+            "on_demand_attempts": 0,
+        }))
+        .expect("a row");
+        // Between the two statements row 41 went and the name got a new row:
+        // the delete by id matches nothing.
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![found]])
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 0,
+                }])
+                .into_connection(),
+        );
+        let service = on_demand_service_on(db.clone(), OnDemandMockMode::ImmediateCert);
+
+        let error = service
+            .delete_domain("App.example.test")
+            .await
+            .expect_err("nothing was deleted");
+        assert!(
+            matches!(&error, DomainServiceError::NotFound(name) if name == "App.example.test"),
+            "{error:?}"
+        );
+
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("only this test holds it")
+            .into_transaction_log();
+        let delete = format!("{:?}", log.last().expect("the delete"));
+        assert!(delete.contains(r#"\"domains\".\"id\" = $1"#), "{delete}");
+        assert!(delete.contains("Int(Some(41))"), "{delete}");
     }
 
     /// Move the stored backoff deadline of `hostname` into the past, as if the

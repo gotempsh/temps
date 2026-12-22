@@ -7577,23 +7577,17 @@ mod tests {
         (audience, conflict)
     }
 
-    /// Two setups undone oldest first: the first left the address to the move
-    /// to worker B, so B's is the last entry serving it. Undoing the move
-    /// leaves B serving it and says why; once the address is removed, undo
-    /// again finishes.
-    #[tokio::test]
-    async fn undoing_a_move_after_its_first_setup_never_strands_the_address() {
+    /// An address on worker B, moved there from worker A by a run whose
+    /// reference to B's Serve entry, which B's agent applied, is the last.
+    async fn seed_move_to_b(
+        db: &sea_orm::DatabaseConnection,
+        project_id: i32,
+        environment_id: i32,
+        host: &str,
+    ) -> SeededMove {
         use sea_orm::{ActiveModelTrait, Set};
-        let Some((test_db, service)) =
-            reachability_service("undoing_a_move_after_its_first_setup").await
-        else {
-            return;
-        };
-        let db = test_db.db.as_ref();
-        let (project_id, environment_id) = seed_environment(db, "undo-last-move").await;
         let a = seed_worker(db, "worker-a", "10.100.0.31").await;
         let b = seed_worker(db, "worker-b", "10.100.0.32").await;
-        let host = "myapp.example.com";
         let domain = seed_custom_domain(db, project_id, environment_id, host).await;
         let address_id = format!("custom:{}", domain.id);
         let on = |node: i32| AddressAudience {
@@ -7610,8 +7604,6 @@ mod tests {
         let mut entry: tailnet_serve_entries::ActiveModel =
             seed_serve_entry(db, &address_id, host).await.into();
         entry.node_id = Set(b.id);
-        // Its agent wrote nothing, so releasing it removes it at once.
-        entry.report = Set(Some(tailnet_serve_entries::REPORT_CONFLICT.into()));
         let entry = entry.update(db).await.expect("B's entry");
         let run = seed_run_in(
             db,
@@ -7637,36 +7629,297 @@ mod tests {
         )
         .await;
         seed_serve_ref(db, entry.id, run.id).await;
-        let active = || async {
-            tailnet_serve_entries::Entity::find_by_id(entry.id)
-                .one(db)
-                .await
-                .expect("read")
-                .is_some_and(|e| e.state == tailnet_serve_entries::STATE_ACTIVE)
-        };
+        SeededMove {
+            a,
+            b,
+            domain,
+            address_id,
+            entry,
+            run,
+        }
+    }
 
+    struct SeededMove {
+        a: nodes::Model,
+        b: nodes::Model,
+        domain: project_custom_domains::Model,
+        address_id: String,
+        entry: tailnet_serve_entries::Model,
+        run: reachability_runs::Model,
+    }
+
+    async fn serve_entry_state(db: &sea_orm::DatabaseConnection, id: i32) -> Option<String> {
+        tailnet_serve_entries::Entity::find_by_id(id)
+            .one(db)
+            .await
+            .expect("read")
+            .map(|entry| entry.state)
+    }
+
+    /// The agent took a `removing` entry off its worker and reported it.
+    async fn agent_removes(db: &sea_orm::DatabaseConnection, id: i32) {
+        assert_eq!(
+            serve_entry_state(db, id).await.as_deref(),
+            Some(tailnet_serve_entries::STATE_REMOVING)
+        );
+        tailnet_serve_entries::Entity::delete_by_id(id)
+            .exec(db)
+            .await
+            .expect("removed");
+    }
+
+    /// Undoing `run` stops before Serve entry `entry_id` goes, however often
+    /// it is tried, and leaves `domain_id` bound to worker `node_id`.
+    async fn undo_leaves_the_entry(
+        db: &sea_orm::DatabaseConnection,
+        service: &ReachabilityService,
+        run: &reachability_runs::Model,
+        entry_id: i32,
+        domain_id: i32,
+        node_id: i32,
+    ) {
         for _ in 0..2 {
             let attempt = service
-                .undo(project_id, environment_id, run.id)
+                .undo(
+                    run.project_id.expect("project"),
+                    run.environment_id.expect("environment"),
+                    run.id,
+                )
                 .await
                 .expect("undo answers");
             let error = attempt.run.error.expect("why it stopped");
-            assert!(error.contains("only worker serving"), "{error}");
-            assert!(active().await, "the last entry was taken off");
+            assert!(error.contains("it would answer nowhere"), "{error}");
+            assert_eq!(
+                serve_entry_state(db, entry_id).await.as_deref(),
+                Some(tailnet_serve_entries::STATE_ACTIVE),
+                "the last entry was taken off"
+            );
         }
-        let now = project_custom_domains::Entity::find_by_id(domain.id)
+        let now = project_custom_domains::Entity::find_by_id(domain_id)
             .one(db)
             .await
             .expect("read")
             .expect("address");
-        assert_eq!(now.private_node_id, Some(b.id));
+        assert_eq!(now.private_node_id, Some(node_id));
+    }
+
+    /// Two setups undone oldest first: the first left the address to the move
+    /// to worker B, so B's is the last entry serving it. Undoing the move
+    /// leaves B serving it and says why; once the address is removed, undo
+    /// again finishes.
+    #[tokio::test]
+    async fn undoing_a_move_after_its_first_setup_never_strands_the_address() {
+        let Some((test_db, service)) =
+            reachability_service("undoing_a_move_after_its_first_setup").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let (project_id, environment_id) = seed_environment(db, "undo-last-move").await;
+        let seeded = seed_move_to_b(db, project_id, environment_id, "myapp.example.com").await;
+        let (run, entry) = (&seeded.run, &seeded.entry);
+        undo_leaves_the_entry(db, &service, run, entry.id, seeded.domain.id, seeded.b.id).await;
+
+        project_custom_domains::Entity::delete_by_id(seeded.domain.id)
+            .exec(db)
+            .await
+            .expect("remove the address");
+        service
+            .undo(project_id, environment_id, run.id)
+            .await
+            .expect("undo");
+        agent_removes(db, entry.id).await;
+        service.reconcile().await;
+        let attempt = service
+            .undo(project_id, environment_id, run.id)
+            .await
+            .expect("undo the rest");
+        assert_eq!(
+            attempt.run.state,
+            RunState::Undone,
+            "{:?}",
+            attempt.run.error
+        );
+    }
+
+    /// Worker A still has an active Serve entry for an address moved to B,
+    /// but does not serve it: its agent reported a conflict or an error, or
+    /// has not reported, or its last report says Serve is not ready, or A
+    /// left the cluster. Undoing the move never counts on it, so B keeps the
+    /// only working entry. Applied on a worker still there, it does count.
+    #[tokio::test]
+    async fn undo_counts_only_a_worker_that_really_serves_the_address() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let Some((test_db, service)) =
+            reachability_service("undo_counts_only_a_worker_that_really_serves").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let (project_id, environment_id) = seed_environment(db, "undo-fallback").await;
+        let host = "myapp.example.com";
+        let seeded = seed_move_to_b(db, project_id, environment_id, host).await;
+        let mut on_a: tailnet_serve_entries::ActiveModel =
+            seed_serve_entry(db, &seeded.address_id, host).await.into();
+        on_a.node_id = Set(seeded.a.id);
+        let on_a = on_a.update(db).await.expect("A's entry");
+        let report = |report: Option<&str>| {
+            let mut row: tailnet_serve_entries::ActiveModel = on_a.clone().into();
+            row.report = Set(report.map(str::to_string));
+            row
+        };
+        let (run, entry) = (&seeded.run, &seeded.entry);
+        let serves = || async {
+            super::super::serve_entries::serves_on(db, seeded.a.id, host)
+                .await
+                .expect("read")
+        };
+
+        for said in [
+            Some(tailnet_serve_entries::REPORT_CONFLICT),
+            Some(tailnet_serve_entries::REPORT_ERROR),
+            None,
+        ] {
+            report(said).update(db).await.expect("report");
+            assert!(!serves().await, "{said:?}");
+            undo_leaves_the_entry(db, &service, run, entry.id, seeded.domain.id, seeded.b.id).await;
+        }
+
+        report(Some(tailnet_serve_entries::REPORT_APPLIED))
+            .update(db)
+            .await
+            .expect("applied");
+        assert!(serves().await);
+
+        nodes::Entity::delete_by_id(seeded.a.id)
+            .exec(db)
+            .await
+            .expect("A leaves the cluster");
+        assert_eq!(
+            serve_entry_state(db, on_a.id).await.as_deref(),
+            Some(tailnet_serve_entries::STATE_ACTIVE),
+            "A's entry outlives it"
+        );
+        assert!(!serves().await);
+        undo_leaves_the_entry(db, &service, run, entry.id, seeded.domain.id, seeded.b.id).await;
+    }
+
+    /// Two setups of one address on the same worker, undone oldest first.
+    /// The first attached the address and leaves it to the second, which
+    /// changed nothing about it. Undoing the second then keeps the entry the
+    /// attached address answers through; once the address is removed, undo
+    /// again takes the entry off.
+    #[tokio::test]
+    async fn undoing_two_setups_on_one_worker_oldest_first_keeps_the_address_served() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let Some((test_db, service)) =
+            reachability_service("undoing_two_setups_on_one_worker").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let (project_id, environment_id) = seed_environment(db, "undo-same-worker").await;
+        let worker = seed_worker(db, "homelab", "10.100.0.33").await;
+        let host = "myapp.example.com";
+        let domain = seed_custom_domain(db, project_id, environment_id, host).await;
+        let address_id = format!("custom:{}", domain.id);
+        let mut bound: project_custom_domains::ActiveModel = domain.clone().into();
+        bound.audience = Set(temps_entities::audience::PRIVATE.into());
+        bound.private_via = Set(Some("tailscale_serve".into()));
+        bound.private_node_id = Set(Some(worker.id));
+        bound.update(db).await.expect("on the worker");
+        let mut entry: tailnet_serve_entries::ActiveModel =
+            seed_serve_entry(db, &address_id, host).await.into();
+        entry.node_id = Set(worker.id);
+        let entry = entry.update(db).await.expect("entry");
+        let made = || serve_made_on(worker.id, entry.id, &address_id, host);
+        let mut first_serve = made();
+        first_serve.at = Utc::now() - chrono::Duration::hours(1);
+        let first = seed_run_in(
+            db,
+            project_id,
+            environment_id,
+            RunState::Succeeded,
+            &[
+                done_entry(
+                    Intent::CustomDomain {
+                        domain: host.into(),
+                        environment_id,
+                    },
+                    RunResource::CustomDomain {
+                        id: domain.id,
+                        domain: host.into(),
+                    },
+                ),
+                first_serve,
+            ],
+            None,
+        )
+        .await;
+        let second = seed_run_in(
+            db,
+            project_id,
+            environment_id,
+            RunState::Succeeded,
+            &[made()],
+            None,
+        )
+        .await;
+        seed_serve_ref(db, entry.id, first.id).await;
+        seed_serve_ref(db, entry.id, second.id).await;
+
+        let attempt = service
+            .undo(project_id, environment_id, first.id)
+            .await
+            .expect("undo the first");
+        assert_eq!(
+            attempt.run.state,
+            RunState::Undone,
+            "{:?}",
+            attempt.run.error
+        );
+        assert!(custom_domain_exists(db, domain.id).await, "the second's");
+
+        undo_leaves_the_entry(db, &service, &second, entry.id, domain.id, worker.id).await;
 
         project_custom_domains::Entity::delete_by_id(domain.id)
             .exec(db)
             .await
             .expect("remove the address");
+        service
+            .undo(project_id, environment_id, second.id)
+            .await
+            .expect("undo the second");
+        agent_removes(db, entry.id).await;
+    }
+
+    /// An address moved to another project stays bound to its worker. Undoing
+    /// the setup that made it leaves both the address and the Serve entry it
+    /// answers through, says so, and finishes.
+    #[tokio::test]
+    async fn undo_leaves_an_address_moved_to_another_project_served() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let Some((test_db, service)) = reachability_service("undo_leaves_a_moved_address").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let (project_id, environment_id) = seed_environment(db, "undo-moved-from").await;
+        let (other_project, other_environment) = seed_environment(db, "undo-moved-to").await;
+        let seeded = seed_move_to_b(db, project_id, environment_id, "myapp.example.com").await;
+        let mut moved: project_custom_domains::ActiveModel =
+            project_custom_domains::Entity::find_by_id(seeded.domain.id)
+                .one(db)
+                .await
+                .expect("read")
+                .expect("address")
+                .into();
+        moved.project_id = Set(other_project);
+        moved.environment_id = Set(other_environment);
+        moved.update(db).await.expect("moved");
+
         let attempt = service
-            .undo(project_id, environment_id, run.id)
+            .undo(project_id, environment_id, seeded.run.id)
             .await
             .expect("undo");
         assert_eq!(
@@ -7675,7 +7928,16 @@ mod tests {
             "{:?}",
             attempt.run.error
         );
-        assert!(!active().await);
+        assert_eq!(
+            serve_entry_state(db, seeded.entry.id).await.as_deref(),
+            Some(tailnet_serve_entries::STATE_ACTIVE)
+        );
+        let now = project_custom_domains::Entity::find_by_id(seeded.domain.id)
+            .one(db)
+            .await
+            .expect("read")
+            .expect("address");
+        assert_eq!(now.private_node_id, Some(seeded.b.id));
     }
 
     /// A removal that failed, then was found already settled by a retry

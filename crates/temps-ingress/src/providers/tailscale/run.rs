@@ -89,7 +89,11 @@ pub trait TailscaleOps: Send + Sync {
         node_id: i32,
         address_id: &str,
     ) -> Result<bool, String>;
-    /// Whether worker `node_id` has an active Serve entry for `hostname`.
+    /// Whether the address `address_id` names answers through worker
+    /// `node_id`'s Serve entry now, whichever project has it.
+    async fn address_on(&self, node_id: i32, address_id: &str) -> Result<bool, String>;
+    /// Whether worker `node_id` serves `hostname`: its agent applied the
+    /// entry, and it is still in the cluster and able to.
     async fn node_serves(&self, node_id: i32, hostname: &str) -> Result<bool, String>;
     /// The workers with an active Serve entry for `hostname`, on any node,
     /// that a later setup references: one made after `changed_at`, when run
@@ -1172,6 +1176,17 @@ impl ProviderRun for TailscaleRun<'_> {
                     .only_serve_reference(run_id, *node_id, address_id)
                     .await
             }
+            _ => Ok(false),
+        }
+    }
+
+    async fn serves_moved_address(&self, resource: &RunResource) -> Result<bool, String> {
+        match resource {
+            RunResource::TailscaleServe {
+                node_id,
+                address_id,
+                ..
+            } => self.ops.address_on(*node_id, address_id).await,
             _ => Ok(false),
         }
     }

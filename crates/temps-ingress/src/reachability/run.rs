@@ -485,9 +485,14 @@ pub trait ProviderRun: Send + Sync {
     async fn serves_on(&self, _node_id: i32, _hostname: &str) -> Result<Option<bool>, String> {
         Ok(None)
     }
-    /// Whether undoing `resource` takes it away for good: run `run_id` is the
-    /// only one still using it.
+    /// Whether undoing `resource` takes something that may be working away
+    /// for good: run `run_id` is the only one still using it.
     async fn last_to_use(&self, _run_id: i32, _resource: &RunResource) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// Whether the address `resource` serves still answers through it though
+    /// it left this run's environment, or took another hostname.
+    async fn serves_moved_address(&self, _resource: &RunResource) -> Result<bool, String> {
         Ok(false)
     }
     /// Whether something of this provider's serves `hostname` for a later
@@ -2847,11 +2852,7 @@ async fn restored_binding(
     before: &AddressAudience,
     after: &AddressAudience,
 ) -> Result<Binding, String> {
-    let through_worker = matches!(
-        before.private_via.as_deref(),
-        Some("tailscale_serve" | "tailscale_service")
-    );
-    let Some(earlier) = before.private_node_id.filter(|_| through_worker) else {
+    let Some(earlier) = serving_worker(before) else {
         return Ok(Binding::AsBefore);
     };
     if after.private_node_id == Some(earlier) {
@@ -2865,8 +2866,8 @@ async fn restored_binding(
             Ok(Binding::Current(EARLIER_WORKER_GONE.to_string()))
         }
         _ => Ok(Binding::Nowhere(format!(
-            "no worker serves {hostname} now: the one it was bound to before this run has no \
-             Serve entry for it any more, and binding it there would leave it answering nowhere."
+            "no worker serves {hostname} now: the one it was bound to before this run does not \
+             any more, and binding it there would leave it answering nowhere."
         ))),
     }
 }
@@ -2882,65 +2883,113 @@ async fn worker_serves(ops: &dyn RunOps, node: i32, hostname: &str) -> Result<bo
     Ok(true)
 }
 
-/// An address this run moved from one worker to another (`before` to
-/// `after`), and what tells whether another setup uses it.
-struct MovedAddress {
-    hostname: String,
-    before: AddressAudience,
-    after: AddressAudience,
-    changed_at: temps_core::DBDateTime,
-    address_ids: Vec<String>,
+/// The worker an address answers through with a Serve entry; `None` when it
+/// answers some other way.
+fn serving_worker(audience: &AddressAudience) -> Option<i32> {
+    let through_serve = matches!(
+        audience.private_via.as_deref(),
+        Some("tailscale_serve" | "tailscale_service")
+    );
+    audience.private_node_id.filter(|_| through_serve)
 }
 
-/// ADR 065 D4: why taking `serve`, the Serve entry of the address `moved`,
-/// off its worker would leave the address answering nowhere: only this run
-/// uses it, and the worker the address would go back to no longer serves it
-/// (the run that set it up there was undone first). Asked before anything is
-/// removed, because the entry cannot be put back after. `None` when the
-/// address has somewhere to go, is gone, or was moved on since.
-async fn strands_address(
+/// What this run changed about who an address is for, and so where the
+/// address goes when that is undone.
+struct ChangedAudience {
+    /// Its journal entry.
+    index: usize,
+    before: AddressAudience,
+    after: AddressAudience,
+    /// The user said to put it back whatever it holds now.
+    checked: bool,
+}
+
+/// An address a Serve entry serves, as its run's journal knows it.
+struct ServedAddress<'a> {
+    hostname: &'a str,
+    changed: Option<&'a ChangedAudience>,
+    /// The run attached the address itself, so undo removes it.
+    attached_here: bool,
+    changed_at: temps_core::DBDateTime,
+    address_ids: &'a [String],
+}
+
+/// Whether an address can lose the Serve entry it answers through.
+enum LastEntry {
+    /// Something else serves it, or it goes too: undo the entry.
+    Release,
+    /// It would answer nowhere: why.
+    Strands(String),
+    /// Who it is for changed since the run, so where it goes is for the user
+    /// to say before the entry goes: what it holds now.
+    AskFirst(String),
+    /// It is not this run's any more and still answers through the entry.
+    Moved,
+}
+
+/// ADR 065 D4: whether taking `serve` off its worker leaves an address
+/// answering nowhere. Asked before anything is removed, because the entry
+/// cannot be put back after.
+///
+/// It does when only this run uses the entry, the address answers through it
+/// now, and undoing the rest of the run leaves the address on that worker (it
+/// was there before the run, or a setup undone earlier left it) or sends it
+/// to one that does not serve it.
+async fn last_entry(
     ops: &dyn RunOps,
     provider: &dyn ProviderRun,
     run_id: i32,
     serve: &RunResource,
-    moved: &MovedAddress,
-) -> Result<Option<String>, String> {
+    address: ServedAddress<'_>,
+) -> Result<LastEntry, String> {
     let RunResource::TailscaleServe {
         node_id, node_name, ..
     } = serve
     else {
-        return Ok(None);
+        return Ok(LastEntry::Release);
     };
-    let hostname = &moved.hostname;
-    let through_worker = matches!(
-        moved.before.private_via.as_deref(),
-        Some("tailscale_serve" | "tailscale_service")
-    );
-    let Some(earlier) = moved.before.private_node_id.filter(|_| through_worker) else {
-        return Ok(None);
+    let hostname = address.hostname;
+    let Some(now) = ops.address_audience(hostname).await? else {
+        let moved = provider.serves_moved_address(serve).await?
+            && provider.last_to_use(run_id, serve).await?;
+        return Ok(if moved {
+            LastEntry::Moved
+        } else {
+            LastEntry::Release
+        });
     };
-    if earlier == *node_id || moved.after.private_node_id != Some(*node_id) {
-        return Ok(None);
+    if serving_worker(&now) != Some(*node_id) || !provider.last_to_use(run_id, serve).await? {
+        return Ok(LastEntry::Release);
     }
-    if worker_serves(ops, earlier, hostname).await?
-        || !provider.last_to_use(run_id, serve).await?
-        || provider
-            .serves_address(run_id, hostname, moved.changed_at, &moved.address_ids)
-            .await?
-            .is_some()
-    {
-        return Ok(None);
-    }
-    let still_here = ops
-        .address_audience(hostname)
+    // Undo keeps the address as it is now while a later setup serves it.
+    let stays = provider
+        .serves_address(run_id, hostname, address.changed_at, address.address_ids)
         .await?
-        .is_some_and(|now| now.private_node_id == Some(*node_id));
-    Ok(still_here.then(|| {
-        format!(
-            "{node_name} is the only worker serving {hostname}, and the one it was on before this run no longer does, so removing it would leave the address answering nowhere. The entry and everything this run did before it were left as they are. Set {hostname} up on another worker, or remove it from the project's domains, then undo again."
-        )
-    }))
+        .is_some();
+    let goes_to = match address.changed {
+        _ if stays => &now,
+        _ if address.attached_here => return Ok(LastEntry::Release),
+        Some(changed) if changed.checked || now == changed.after => &changed.before,
+        Some(changed) if now != changed.before => {
+            return Ok(LastEntry::AskFirst(now.describe()));
+        }
+        _ => &now,
+    };
+    let answers = match serving_worker(goes_to) {
+        None => true,
+        Some(worker) => worker != *node_id && worker_serves(ops, worker, hostname).await?,
+    };
+    Ok(if answers {
+        LastEntry::Release
+    } else {
+        LastEntry::Strands(format!(
+            "{hostname} answers through {node_name}'s Serve entry, and undoing the rest of this run would leave it there or send it to a worker that does not serve it, so without the entry it would answer nowhere. The entry and everything this run did before it were left as they are. Set {hostname} up on another worker, make it public, or remove it from the project's domains, then undo again."
+        ))
+    })
 }
+
+/// Why undo keeps the Serve entry of an address that moved away since.
+pub const SERVES_MOVED_ADDRESS: &str = "the address was moved or renamed since this run set it up, and still answers through this entry";
 
 /// Why undo keeps an address that moved away since the run attached it.
 pub const ADDRESS_MOVED: &str = "it was moved to another project or environment since this run attached it, so it is no longer this run's to remove";
@@ -3129,6 +3178,11 @@ fn first_changed(
     first
 }
 
+/// How undo looks an address up: one name whatever its spelling.
+fn address_key(hostname: &str) -> String {
+    hostname.trim_end_matches('.').to_ascii_lowercase()
+}
+
 /// Mark the entry at `index` in conflict with `current` and stop there.
 pub(crate) fn pause(
     entry: &mut JournalEntry,
@@ -3209,34 +3263,38 @@ pub async fn undo(
             _ => None,
         })
         .collect();
-    // Addresses it moved from another worker, by hostname: undo puts those
-    // back, so they need somewhere to go before their Serve entry goes.
-    let moved: std::collections::BTreeMap<String, MovedAddress> = journal
-        .iter()
-        .filter(|e| e.state == JournalState::Done)
-        .filter_map(|e| match &e.resource {
-            Some(RunResource::AddressAudience {
-                hostname,
-                before,
-                after,
-            }) if !attached_here.contains(hostname) => {
-                let key = hostname.trim_end_matches('.').to_ascii_lowercase();
-                let address = MovedAddress {
-                    hostname: hostname.clone(),
-                    before: before.clone(),
-                    after: after.clone(),
-                    changed_at: changed
-                        .get(&key)
-                        .copied()
-                        .or(earliest_change)
-                        .unwrap_or(now),
-                    address_ids: own_address_ids.get(&key).cloned().unwrap_or_default(),
-                };
-                Some((key, address))
-            }
-            _ => None,
-        })
-        .collect();
+    // Who it changed addresses to be for, by hostname: what each goes back
+    // to decides whether it can lose its Serve entry. Several changes of one
+    // address go back to what the first one found.
+    let mut audiences: std::collections::BTreeMap<String, ChangedAudience> =
+        std::collections::BTreeMap::new();
+    for (index, entry) in journal.iter().enumerate() {
+        if entry.state != JournalState::Done {
+            continue;
+        }
+        let Some(RunResource::AddressAudience {
+            hostname,
+            before,
+            after,
+        }) = &entry.resource
+        else {
+            continue;
+        };
+        let checked = entry.undo_decision == Some(Decision::Overwrite);
+        audiences
+            .entry(address_key(hostname))
+            .and_modify(|changed| {
+                changed.index = index;
+                changed.after = after.clone();
+                changed.checked = checked;
+            })
+            .or_insert_with(|| ChangedAudience {
+                index,
+                before: before.clone(),
+                after: after.clone(),
+                checked,
+            });
+    }
     // How detaching each attached address went, and the choices that go
     // with it until then: those are reported once the address is gone, or
     // as not undone when it could not be detached.
@@ -3309,27 +3367,51 @@ pub async fn undo(
             .into_iter()
             .find(|p| p.owns_resource(&resource));
         if let Some(provider) = &provider {
-            let moved = match &resource {
-                RunResource::TailscaleServe { hostname, .. } if !entry.deleting => {
-                    moved.get(&hostname.trim_end_matches('.').to_ascii_lowercase())
-                }
-                _ => None,
-            };
-            if let Some(moved) = moved {
-                match strands_address(ops, provider.as_ref(), run_id, &resource, moved).await {
-                    Ok(None) => {}
-                    Ok(Some(why)) => return stop_at(results, &resource, Stop::Failed(why)),
-                    Err(error) => {
-                        return stop_at(
-                            results,
-                            &resource,
-                            Stop::Failed(format!(
-                                "Temps could not tell whether {} would still answer somewhere \
-                                 without this Serve entry, so it removed nothing from there on: \
-                                 {error} Undo again to retry.",
-                                moved.hostname
-                            )),
-                        )
+            if let RunResource::TailscaleServe { hostname, .. } = &resource {
+                if !entry.deleting {
+                    let key = address_key(hostname);
+                    let address = ServedAddress {
+                        hostname,
+                        changed: audiences.get(&key),
+                        attached_here: attached_here.iter().any(|h| address_key(h) == key),
+                        changed_at: changed
+                            .get(&key)
+                            .copied()
+                            .or(earliest_change)
+                            .unwrap_or(now),
+                        address_ids: own_address_ids.get(&key).map_or(&[], Vec::as_slice),
+                    };
+                    let asked_first = address.changed.map(|c| c.index);
+                    match last_entry(ops, provider.as_ref(), run_id, &resource, address).await {
+                        Ok(LastEntry::Release) => {}
+                        Ok(LastEntry::Strands(why)) => {
+                            return stop_at(results, &resource, Stop::Failed(why))
+                        }
+                        Ok(LastEntry::AskFirst(now_is)) => {
+                            let audience = asked_first.unwrap_or(index);
+                            return stop(results, pause(&mut journal[audience], now_is, now));
+                        }
+                        Ok(LastEntry::Moved) => {
+                            entry.state = JournalState::Kept;
+                            entry.at = now;
+                            results.push(UndoResult::kept(
+                                resource.clone(),
+                                format!("Kept {}", resource.describe()),
+                                SERVES_MOVED_ADDRESS,
+                            ));
+                            continue;
+                        }
+                        Err(error) => {
+                            return stop_at(
+                                results,
+                                &resource,
+                                Stop::Failed(format!(
+                                    "Temps could not tell whether {hostname} would still answer \
+                                     somewhere without this Serve entry, so it removed nothing \
+                                     from there on: {error} Undo again to retry."
+                                )),
+                            )
+                        }
                     }
                 }
             }
@@ -4145,6 +4227,8 @@ mod tests {
         not_serving: Vec<i32>,
         /// Another setup uses the run's Serve entry too.
         serve_shared: bool,
+        /// The address left the run's environment, bound to its worker still.
+        serves_moved: bool,
         /// What detaching an address finds; `None` detaches it.
         detach: Option<DomainDetach>,
     }
@@ -4616,6 +4700,10 @@ mod tests {
         ) -> Result<bool, String> {
             self.log(format!("only_serve_reference {node_id} {address_id}"));
             Ok(!self.serve_shared)
+        }
+        async fn address_on(&self, node_id: i32, address_id: &str) -> Result<bool, String> {
+            self.log(format!("address_on {node_id} {address_id}"));
+            Ok(self.serves_moved)
         }
         async fn node_serves(&self, node_id: i32, hostname: &str) -> Result<bool, String> {
             self.log(format!("node_serves {node_id} {hostname}"));
@@ -5866,12 +5954,23 @@ mod tests {
             panic!("expected a failed stop, got {:?}", outcome.stopped);
         };
         assert!(
-            error.contains("homelab is the only worker serving myapp.example.com"),
+            error.contains("myapp.example.com answers through homelab's Serve entry"),
             "{error}"
         );
         assert!(!released(&ops), "{:?}", ops.calls());
         assert!(entries.iter().all(|e| e.state == JournalState::Done));
         assert!(outcome.results.iter().all(|r| !r.ok));
+
+        // A later setup serving it from another worker keeps the address as
+        // it is, so bound to worker 2: it still needs this entry.
+        let elsewhere = Fake {
+            serving: Mutex::new(vec!["nas".into()]),
+            not_serving: Vec::new(),
+            ..stranded(Some(on(2)))
+        };
+        let outcome = undo(&mut journal(), &elsewhere, 9, &Journaled::default()).await;
+        assert!(matches!(outcome.stopped, Some(Stop::Failed(_))));
+        assert!(!released(&elsewhere), "{:?}", elsewhere.calls());
 
         // Not being able to tell stops there too.
         let unknown = Fake {
@@ -5897,19 +5996,220 @@ mod tests {
                     ..stranded(Some(on(2)))
                 },
             ),
-            (
-                "a later setup serves it elsewhere",
-                Fake {
-                    serving: Mutex::new(vec!["nas".into()]),
-                    ..stranded(Some(on(2)))
-                },
-            ),
             ("it moved on", stranded(Some(on(3)))),
             ("it is gone", stranded(None)),
         ] {
             undo(&mut journal(), &ops, 9, &Journaled::default()).await;
             assert!(released(&ops), "{why}: {:?}", ops.calls());
         }
+    }
+
+    /// The journal entry of a Serve entry on worker 2, `homelab`.
+    fn served_on_worker_2(host: &str) -> JournalEntry {
+        done(
+            Intent::TailscaleServe {
+                node_id: 2,
+                node_name: "homelab".into(),
+                address_id: "custom:50".into(),
+                hostname: host.into(),
+                service: None,
+            },
+            RunResource::TailscaleServe {
+                node_id: 2,
+                node_name: "homelab".into(),
+                address_id: "custom:50".into(),
+                hostname: host.into(),
+                entry_id: 70,
+                created: false,
+            },
+        )
+    }
+
+    /// A second setup of an address already served by the same worker: it
+    /// found the address attached, and changed nothing about it or only whom
+    /// it admits. Once the first setup is undone this one's reference is the
+    /// last, and undoing it leaves the address bound to that worker, so the
+    /// entry stays. An address that goes back to public can lose it.
+    #[tokio::test]
+    async fn undo_never_takes_the_last_entry_off_an_address_that_stays_on_the_worker() {
+        let host = "myapp.example.com";
+        let on = |ranges: Option<&str>| AddressAudience {
+            audience: Audience::Private,
+            private_node_id: Some(2),
+            private_via: Some("tailscale_serve".into()),
+            network_range: ranges.map(str::to_string),
+            ..AddressAudience::default()
+        };
+        let audience = |before: AddressAudience| {
+            done(
+                Intent::AddressAudience {
+                    hostname: host.into(),
+                    before: before.clone(),
+                    after: on(None),
+                },
+                RunResource::AddressAudience {
+                    hostname: host.into(),
+                    before,
+                    after: on(None),
+                },
+            )
+        };
+        let released = |ops: &Fake| {
+            ops.calls()
+                .iter()
+                .any(|c| c.starts_with("release_serve_entry"))
+        };
+        for (what, mut journal, stops) in [
+            (
+                "nothing about the address changed",
+                vec![served_on_worker_2(host)],
+                true,
+            ),
+            (
+                "only whom it admits changed",
+                vec![audience(on(Some("10.0.0.0/8"))), served_on_worker_2(host)],
+                true,
+            ),
+            (
+                "it was public before",
+                vec![
+                    audience(AddressAudience::public()),
+                    served_on_worker_2(host),
+                ],
+                false,
+            ),
+        ] {
+            let ops = Fake {
+                audience: Mutex::new(Some(on(None))),
+                serve_release: Some(ServeRelease::Deleted),
+                ..Default::default()
+            };
+            let outcome = undo(&mut journal, &ops, 9, &Journaled::default()).await;
+            assert_eq!(released(&ops), !stops, "{what}: {:?}", ops.calls());
+            if stops {
+                assert!(
+                    matches!(&outcome.stopped, Some(Stop::Failed(why)) if why.contains("answer nowhere")),
+                    "{what}: {:?}",
+                    outcome.stopped
+                );
+                assert!(journal.iter().all(|e| e.state == JournalState::Done));
+            } else {
+                assert_eq!(outcome.stopped, None, "{what}: {:?}", outcome.results);
+            }
+        }
+    }
+
+    /// Who an address is for changed since the run: where it goes is the
+    /// user's to say, so undo asks before the Serve entry goes, not after.
+    /// Kept as it is, the address still needs the entry; put back to public,
+    /// it does not.
+    #[tokio::test]
+    async fn undo_asks_who_an_address_is_for_before_its_serve_entry_goes() {
+        let host = "myapp.example.com";
+        let on = |range: Option<&str>| AddressAudience {
+            audience: Audience::Private,
+            private_node_id: Some(2),
+            private_via: Some("tailscale_serve".into()),
+            network_range: range.map(str::to_string),
+            ..AddressAudience::default()
+        };
+        let mut journal = vec![
+            done(
+                Intent::AddressAudience {
+                    hostname: host.into(),
+                    before: AddressAudience::public(),
+                    after: on(None),
+                },
+                RunResource::AddressAudience {
+                    hostname: host.into(),
+                    before: AddressAudience::public(),
+                    after: on(None),
+                },
+            ),
+            served_on_worker_2(host),
+        ];
+        let fake = || Fake {
+            audience: Mutex::new(Some(on(Some("10.0.0.0/8")))),
+            serve_release: Some(ServeRelease::Deleted),
+            ..Default::default()
+        };
+        let released = |ops: &Fake| {
+            ops.calls()
+                .iter()
+                .any(|c| c.starts_with("release_serve_entry"))
+        };
+        let ops = fake();
+        let outcome = undo(&mut journal, &ops, 9, &Journaled::default()).await;
+        assert!(
+            matches!(outcome.stopped, Some(Stop::Conflict(_))),
+            "{:?}",
+            outcome.stopped
+        );
+        assert!(!released(&ops), "{:?}", ops.calls());
+        assert_eq!(journal[0].state, JournalState::Conflict);
+        assert_eq!(journal[1].state, JournalState::Done);
+        let key = journal[0].key.clone();
+
+        let mut kept = journal.clone();
+        decide(&mut kept, &key, Decision::Keep, true).expect("keep");
+        let ops = fake();
+        let outcome = undo(&mut kept, &ops, 9, &Journaled::default()).await;
+        assert!(matches!(outcome.stopped, Some(Stop::Failed(_))));
+        assert!(!released(&ops), "{:?}", ops.calls());
+
+        decide(&mut journal, &key, Decision::Overwrite, true).expect("overwrite");
+        let ops = fake();
+        let outcome = undo(&mut journal, &ops, 9, &Journaled::default()).await;
+        assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
+        assert!(released(&ops), "{:?}", ops.calls());
+        assert_eq!(
+            *ops.audience.lock().expect("lock"),
+            Some(AddressAudience::public())
+        );
+    }
+
+    /// An address moved to another project keeps the worker it is bound to,
+    /// so the entry it answers through stays with it, and the rest of the
+    /// undo carries on.
+    #[tokio::test]
+    async fn undo_keeps_the_serve_entry_of_an_address_that_moved_away() {
+        let host = "myapp.example.com";
+        let mut journal = vec![
+            done(
+                Intent::CustomDomain {
+                    domain: host.into(),
+                    environment_id: 7,
+                },
+                RunResource::CustomDomain {
+                    id: 50,
+                    domain: host.into(),
+                },
+            ),
+            served_on_worker_2(host),
+        ];
+        let ops = Fake {
+            serves_moved: true,
+            detach: Some(DomainDetach::Moved),
+            ..Default::default()
+        };
+        let outcome = undo(&mut journal, &ops, 9, &Journaled::default()).await;
+        assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
+        assert!(
+            !ops.calls()
+                .iter()
+                .any(|c| c.starts_with("release_serve_entry")),
+            "{:?}",
+            ops.calls()
+        );
+        assert_eq!(
+            outcome
+                .results
+                .iter()
+                .filter_map(|r| r.kept.as_deref())
+                .collect::<Vec<_>>(),
+            [SERVES_MOVED_ADDRESS, ADDRESS_MOVED]
+        );
+        assert!(journal.iter().all(|e| e.state == JournalState::Kept));
     }
 
     /// An undo whose read of the record failed reports it; the retry finds

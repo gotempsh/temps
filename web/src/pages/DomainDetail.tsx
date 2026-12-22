@@ -350,6 +350,7 @@ export function DomainDetail() {
     }),
     enabled:
       !!domain?.domain &&
+      !isDuplicateDomain(domain) &&
       effectiveMethod === 'http-01' &&
       (pendingOrder ||
         domain?.status === 'challenge_requested' ||
@@ -1209,9 +1210,13 @@ export function DomainDetail() {
           </Card>
         )}
       </div>
-      <div className="lg:col-span-3">
-        <RenewalAttemptsTimeline domainName={domain.domain} />
-      </div>
+      {/* History is read by name, which is the live domain's: a duplicate
+          would show another certificate's attempts as its own. */}
+      {!isDuplicate && (
+        <div className="lg:col-span-3">
+          <RenewalAttemptsTimeline domainName={domain.domain} />
+        </div>
+      )}
     </div>
   )
 
