@@ -91,9 +91,10 @@ describe('projectConnectionFlag', () => {
 
 describe('scopeChanges', () => {
   it('lets the owner share and take back', () => {
-    expect(
-      scopeChanges(connection(), { userId: 1, isAdmin: false })
-    ).toEqual({ canShare: true, canMakePersonal: false })
+    expect(scopeChanges(connection(), { userId: 1, isAdmin: false })).toEqual({
+      canShare: true,
+      canMakePersonal: false,
+    })
     expect(
       scopeChanges(connection({ scope: 'team' }), {
         userId: 1,
@@ -103,9 +104,10 @@ describe('scopeChanges', () => {
   })
 
   it('lets an admin only take someone else’s connection back', () => {
-    expect(
-      scopeChanges(connection(), { userId: 2, isAdmin: true })
-    ).toEqual({ canShare: false, canMakePersonal: false })
+    expect(scopeChanges(connection(), { userId: 2, isAdmin: true })).toEqual({
+      canShare: false,
+      canMakePersonal: false,
+    })
     expect(
       scopeChanges(connection({ scope: 'team' }), {
         userId: 2,

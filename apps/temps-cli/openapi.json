@@ -17251,6 +17251,24 @@
         ],
         "type": "object"
       },
+      "ConnectionAccessResponse": {
+        "description": "What the caller may do through a connection.",
+        "properties": {
+          "read": {
+            "description": "May read repositories through it (copy, deploy, attach to a project).",
+            "type": "boolean"
+          },
+          "write": {
+            "description": "May change repositories through it (create, commit, open pull requests).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "read",
+          "write"
+        ],
+        "type": "object"
+      },
       "ConnectionLimitSettings": {
         "description": "Per-upstream concurrent-connection limiting. Protects the proxy's own\nconnection/file-descriptor budget from a single slow or malicious\ncustomer upstream — independent of the request/idle timeouts in\n`RequestTimeoutSettings`, which bound how long a connection may stay\nopen, not how many may exist at once. See issue #646.",
         "properties": {
@@ -17331,6 +17349,10 @@
       },
       "ConnectionResponse": {
         "properties": {
+          "access": {
+            "$ref": "#/components/schemas/ConnectionAccessResponse",
+            "description": "What the caller of this request may do through the connection, worked\nout by the same check every use goes through. Show it; don't re-derive\nit."
+          },
           "account_name": {
             "type": "string"
           },
@@ -17404,9 +17426,27 @@
               "null"
             ]
           },
+          "owner_name": {
+            "description": "The person who connected it, by name; null when nobody did (an\ninstallation created without a signed-in user) or the user is gone.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "provider_id": {
             "format": "int32",
             "type": "integer"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/GitConnectionScope",
+            "description": "Who may use the connection: `personal` (only the person who\nconnected it) or `team` (everyone on this Temps, within their\npermissions)."
+          },
+          "shared_by": {
+            "description": "The person who connected it, when it is shared with the team; null\nfor a personal connection or one nobody connected.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "synced_repository_count": {
             "description": "Running count of repositories persisted by the current (or most\nrecent) sync. Resets to 0 when a new sync begins; useful for showing\nlive progress on large syncs.",
@@ -17440,6 +17480,8 @@
           "synced_repository_count",
           "health_status",
           "consecutive_health_failures",
+          "scope",
+          "access",
           "created_at",
           "updated_at"
         ],
@@ -43676,6 +43718,14 @@
           "staged"
         ],
         "type": "object"
+      },
+      "GitConnectionScope": {
+        "description": "Who may use a git connection.",
+        "enum": [
+          "personal",
+          "team"
+        ],
+        "type": "string"
       },
       "GitPushEvent": {
         "description": "Git push event information that triggered the deployment",
@@ -98535,6 +98585,23 @@
         },
         "type": "object"
       },
+      "UpdateConnectionRequest": {
+        "description": "Fields of a git connection that can be changed. Absent fields are left as\nthey are.",
+        "properties": {
+          "scope": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GitConnectionScope",
+                "description": "Who may use the connection. The person who connected it may switch it\nbetween `personal` and `team`; an administrator may only set someone\nelse's connection back to `personal`. Sharing a personal access token\nor an OAuth grant lets teammates act with that person's token."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
       "UpdateConnectorRequest": {
         "properties": {
           "auto_publish": {
@@ -145139,6 +145206,68 @@
         "tags": [
           "Git Providers"
         ]
+      },
+      "patch": {
+        "description": "Today this sets who may use the connection (`scope`). The person who\nconnected it shares it with the team or takes it back; an administrator may\nonly take someone else's connection back to personal. A connection nobody\nowns stays shared. Changing the scope is audit-logged.",
+        "operationId": "update_connection",
+        "parameters": [
+          {
+            "description": "Connection ID",
+            "in": "path",
+            "name": "connection_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateConnectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionResponse"
+                }
+              }
+            },
+            "description": "The connection after the change"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not the connection's owner, or an administrator sharing someone else's connection"
+          },
+          "404": {
+            "description": "Connection not found"
+          },
+          "409": {
+            "description": "The connection has no owner and cannot be made personal"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change a git connection's settings",
+        "tags": [
+          "Git Providers"
+        ]
       }
     },
     "/git-connections/{connection_id}/activate": {
@@ -145472,7 +145601,7 @@
         ]
       },
       "post": {
-        "description": "Uses the token of a connection you own, so the repository is created as\nyou and with exactly the access that token has. Another user's connection\nanswers 404. Pushing code into the new repository is a separate step.",
+        "description": "Uses a connection you connected, or one shared with the team, and needs\n`git_repositories:write`. The repository is created with exactly the access\nthat connection's credential has. Someone else's personal connection\nanswers 403 with `code: connection_not_shared`. Pushing code into the new\nrepository is a separate step.",
         "operationId": "create_repository",
         "parameters": [
           {
@@ -145514,10 +145643,10 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the connection is someone else's and not shared"
           },
           "404": {
-            "description": "Connection not found, or not owned by the caller"
+            "description": "Connection not found"
           },
           "409": {
             "description": "A repository with that name already exists"
@@ -145531,7 +145660,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Create an empty repository through one of your git connections",
+        "summary": "Create an empty repository through a git connection",
         "tags": [
           "Git Provider Connections"
         ]
@@ -145539,7 +145668,7 @@
     },
     "/git-connections/{connection_id}/repositories/{owner}/{repo}/commits": {
       "post": {
-        "description": "Adds a commit on top of the branch with the files given, using the token\nof a connection you own, so the push has exactly the access that token\nhas. History is never rewritten. Another user's connection answers 404.",
+        "description": "Adds a commit on top of the branch with the files given, through a\nconnection you connected or one shared with the team, so the push has\nexactly the access that connection's credential has. History is never\nrewritten. Someone else's personal connection answers 403 with\n`code: connection_not_shared`.",
         "operationId": "commit_repository_files",
         "parameters": [
           {
@@ -145599,10 +145728,10 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the connection is someone else's and not shared"
           },
           "404": {
-            "description": "Connection not found, or not owned by the caller"
+            "description": "Connection not found"
           },
           "409": {
             "description": "Nothing to commit (the files already match the branch), or the remote rejected the push (protected branch, hook, non-fast-forward)"
@@ -145619,7 +145748,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Commit files to a repository through one of your git connections",
+        "summary": "Commit files to a repository through a git connection",
         "tags": [
           "Git Provider Connections"
         ]
@@ -145627,7 +145756,7 @@
     },
     "/git-connections/{connection_id}/repositories/{owner}/{repo}/pull-requests": {
       "post": {
-        "description": "Uses the token of a connection you own. The head branch must already\nexist, for example after committing to it. Another user's connection\nanswers 404.",
+        "description": "Uses a connection you connected, or one shared with the team. The head\nbranch must already exist, for example after committing to it. Someone\nelse's personal connection answers 403 with `code: connection_not_shared`.",
         "operationId": "open_repository_pull_request",
         "parameters": [
           {
@@ -145687,10 +145816,10 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the connection is someone else's and not shared"
           },
           "404": {
-            "description": "Connection not found, or not owned by the caller"
+            "description": "Connection not found"
           },
           "502": {
             "description": "The git provider rejected or failed the request"
@@ -145701,7 +145830,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Open a pull request through one of your git connections",
+        "summary": "Open a pull request through a git connection",
         "tags": [
           "Git Provider Connections"
         ]
@@ -147647,7 +147776,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the repository's git connection is someone else's and not shared (`code: connection_not_shared`)"
           }
         },
         "security": [
@@ -167139,7 +167268,7 @@
             "description": "Connection, repository or branch not usable"
           },
           "403": {
-            "description": "Insufficient permissions, or no access to every project in the group"
+            "description": "Insufficient permissions, no access to every project in the group, or a git connection that is someone else's and not shared (`code: connection_not_shared`)"
           },
           "404": {
             "description": "Project group not found"
@@ -167434,7 +167563,7 @@
             "description": "Invalid input, including an invalid managed service or variable; nothing was created"
           },
           "403": {
-            "description": "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)"
+            "description": "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; `git_repositories:read` and a git connection you connected or one shared with the team (`code: connection_not_shared` otherwise); or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)"
           },
           "409": {
             "description": "Expected project slug, or a managed service name, is already in use"
@@ -197700,7 +197829,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden, or switching to a git connection that is someone else's and not shared (`code: connection_not_shared`)"
           },
           "404": {
             "description": "Project not found"
@@ -206547,7 +206676,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Forbidden, or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)"
+            "description": "Forbidden; switching to a git connection that is someone else's and not shared (`code: connection_not_shared`); or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)"
           },
           "404": {
             "description": "Project not found"
