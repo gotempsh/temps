@@ -32223,6 +32223,21 @@
           "domain": {
             "type": "string"
           },
+          "duplicate_of": {
+            "description": "Set when this domain duplicates another of the same name (they differ\nonly in case, from before names were stored lowercase): the name it\nduplicates, the one that is used. A duplicate is never served,\nrenewed or issued for; delete it by id. `None` for a domain in use.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "duplicate_of_id": {
+            "description": "The id of the domain this one duplicates, while it exists.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "expiration_time": {
             "format": "date-time",
             "type": [
@@ -32275,8 +32290,23 @@
               "null"
             ]
           },
+          "original_domain": {
+            "description": "The spelling this domain had before it was stored lowercase, when it\nhad another.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "status": {
             "type": "string"
+          },
+          "superseded_at": {
+            "description": "When this domain was set aside as a duplicate.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "updated_at": {
             "format": "date-time",
@@ -52936,7 +52966,8 @@
           "pending",
           "done",
           "absent",
-          "conflict"
+          "conflict",
+          "kept"
         ],
         "type": "string"
       },
@@ -79711,9 +79742,17 @@
             "type": "object"
           },
           {
+            "description": "The `domains` row the run created for `domain`. Undo deletes the row\nwith id `domain_id` and nothing else, so a row created later under\nany spelling of the name is never removed. `None` only in journals\nwritten before the id was kept; undo then keeps the row, since a name\nalone cannot prove which row the run made.",
             "properties": {
               "domain": {
                 "type": "string"
+              },
+              "domain_id": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "type": {
                 "enum": [
@@ -97423,9 +97462,16 @@
         "type": "object"
       },
       "UndoResult": {
-        "description": "What undoing one resource did.",
+        "description": "What undoing one resource did. Built only through [`UndoResult::done`],\n[`UndoResult::kept`], [`UndoResult::failed`] and [`UndoResult::of`]: a\nresource left in place on purpose always carries its reason in `kept`,\nso the run, the console and the audit never count it as removed.",
         "properties": {
           "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kept": {
+            "description": "Set when undo left the resource in place on purpose, with why and\nwhat the user can do about it; it was not removed.",
             "type": [
               "string",
               "null"
@@ -97435,6 +97481,7 @@
             "type": "string"
           },
           "ok": {
+            "description": "The resource is settled: removed, put back, or kept on purpose.",
             "type": "boolean"
           },
           "resource": {
@@ -133979,6 +134026,49 @@
         ]
       }
     },
+    "/domains/by-id/{domain_id}": {
+      "delete": {
+        "operationId": "delete_domain_by_id",
+        "parameters": [
+          {
+            "description": "Domain id",
+            "in": "path",
+            "name": "domain_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Domain deleted successfully"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Domain not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Delete a domain by id: the way to remove a duplicate set aside for\nanother domain of the same name, which no name reaches.",
+        "tags": [
+          "Domains"
+        ]
+      }
+    },
     "/domains/on-demand-certs": {
       "get": {
         "description": "Returns rows from the append-only `on_demand_cert_attempts` audit log\n(ADR-018 §5), newest first, each joined with the current authoritative cert\nstate (`status`, `expiration_time`, `backoff_until`) from the `domains` row.\nThis backs the console \"Certificates\" surface. No certificate or private-key\nmaterial is returned — only audit metadata.",
@@ -134444,6 +134534,16 @@
           "404": {
             "description": "Domain not found"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -134536,6 +134636,16 @@
           "404": {
             "description": "Domain not found"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate. Or another certificate or order was stored for the domain while this order was being placed, and kept"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -134591,7 +134701,7 @@
             "description": "Domain or order not found"
           },
           "409": {
-            "description": "The ACME challenge was invalidated and cannot be retried (start a new order with POST /domains/{domain_id}/order), or the certificate was issued but DNS cleanup requires operator action"
+            "description": "The ACME challenge was invalidated and cannot be retried (start a new order with POST /domains/{domain_id}/order), or the order was replaced or cancelled by another request, or another certificate was stored for the domain meanwhile and kept, or the certificate was issued but DNS cleanup requires operator action, or the domain is a duplicate of the live domain of its name"
           },
           "500": {
             "description": "Internal server error"
@@ -134664,7 +134774,7 @@
             "description": "Domain or DNS provider not found"
           },
           "409": {
-            "description": "Ambiguous managed DNS zone"
+            "description": "Ambiguous managed DNS zone, the order can no longer be finalized, or the domain is a duplicate of the live domain of its name"
           },
           "500": {
             "description": "Internal server error"
@@ -134704,6 +134814,16 @@
           },
           "404": {
             "description": "Domain not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Duplicates share this name; nothing was deleted. The problem lists every row (`rows`: id, domain, status, live); delete the one you mean by id"
           },
           "500": {
             "description": "Internal server error"
@@ -134962,6 +135082,16 @@
           },
           "404": {
             "description": "Domain not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The renewal's order was invalidated, or replaced or cancelled by another request, or another certificate or order for the domain was stored meanwhile and kept"
           },
           "500": {
             "description": "Internal server error"
@@ -188158,7 +188288,7 @@
     },
     "/projects/{project_id}/environments/{environment_id}/reachability/runs/{run_id}/undo": {
       "post": {
-        "description": "What the run found already there stays, and a hostname choice it changed\nis put back as it was. Refused while Temps is still recovering an\ninterrupted run. Removing a certificate needs a recent password or\npasskey confirmation.",
+        "description": "What the run found already there stays, and a hostname choice it changed\nis put back as it was. The DNS provider account and zones it added stay\ntoo, for you to remove under DNS providers. Refused while Temps is still\nrecovering an interrupted run. Removing a certificate needs a recent\npassword or passkey confirmation.",
         "operationId": "undo_reachability_run",
         "parameters": [
           {
@@ -188217,7 +188347,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Remove exactly what a run created, newest first.",
+        "summary": "Remove what a run created, newest first; its DNS account and zones stay.",
         "tags": [
           "Reachability"
         ]
