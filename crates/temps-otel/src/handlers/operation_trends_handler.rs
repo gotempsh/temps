@@ -468,24 +468,27 @@ fn page_backend_response(
         )
     } else {
         let refused = unavailable.join(" and ");
-        let why = format!(
-            "Temps Cloud serves this window and {refused} {verb} not in the project's Cloud attribute allowlist (honoured only at queryable fidelity), so the path is not sent to Cloud",
-            verb = if unavailable.len() == 1 { "is" } else { "are" },
-        );
         let reason = if looked_up.is_empty() {
+            // Only here was the path asked of Cloud by no key at all.
             format!(
-                "The backend requests for {path} could not be looked up: {why}. Add url.path (or http.target) to the allowlist in the project's telemetry settings to see them."
-            )
-        } else if configured {
-            format!(
-                "Partial: these are the requests found by {found}. Requests recorded only with {refused} were not looked up: {why}.",
-                found = looked_up.join(" and "),
+                "The backend requests for {path} could not be looked up, and the path was not sent to Temps Cloud: Cloud serves this window, and this project's telemetry settings do not currently allow url.path or http.target to be sent there (they must be in its Cloud attribute allowlist, at queryable fidelity). To look them up, set queryable fidelity and turn on \"Allow request paths in Cloud\" in the project's telemetry settings. Spans sent while request paths were not allowed don't carry them."
             )
         } else {
-            format!(
-                "No backend request of this project for {path} was found by {found} in this window, and requests recorded only with {refused} were not looked up: {why}.",
-                found = looked_up.join(" and "),
-            )
+            // The other key's query did send the path to Cloud: name only
+            // what was skipped, and claim nothing about the path.
+            let skipped = format!(
+                "{refused} {verb} in this project's Cloud attribute allowlist, so requests recorded only under {it} are not counted.",
+                verb = if unavailable.len() == 1 { "isn't" } else { "aren't" },
+                it = if unavailable.len() == 1 { "it" } else { "them" },
+            );
+            let found = looked_up.join(" and ");
+            if configured {
+                format!("Partial: these are the requests found by {found}. {skipped}")
+            } else {
+                format!(
+                    "No backend request of this project for {path} was found by {found} in this window. {skipped}"
+                )
+            }
         };
         (Some(reason), Some("settings/telemetry".to_string()))
     };
@@ -860,7 +863,8 @@ mod tests {
     #[test]
     fn a_page_tells_cloud_path_keys_outside_the_allowlist_from_zero_requests() {
         let now = Utc::now();
-        // Neither key could be asked of Cloud: not "no backend request".
+        // Neither key could be asked of Cloud: not "no backend request", and
+        // only here is the path known not to have been sent.
         let unavailable = page_backend_response(
             "/pricing".into(),
             now,
@@ -879,14 +883,26 @@ mod tests {
         assert_eq!(unavailable.vitals.page_loads, 30, "local vitals are kept");
         let reason = unavailable.reason.as_deref().unwrap_or_default();
         assert!(reason.contains("could not be looked up"), "{reason}");
-        assert!(reason.contains("allowlist"), "{reason}");
+        assert!(reason.contains("not sent to Temps Cloud"), "{reason}");
+        assert!(reason.contains("Allow request paths in Cloud"), "{reason}");
+        assert!(reason.contains("do not currently allow"), "{reason}");
+        assert!(reason.contains("set queryable fidelity"), "{reason}");
+        // The history claim is qualified: spans sent while the keys were
+        // allowed still carry them and match once they are allowed again.
+        assert!(
+            reason.contains("Spans sent while request paths were not allowed don't carry them."),
+            "{reason}"
+        );
+        assert!(!reason.contains("still cannot be matched"), "{reason}");
+        assert!(!reason.contains("recorded before"), "{reason}");
         assert!(!reason.contains("was traced in this window"), "{reason}");
         assert_eq!(
             unavailable.setup_path.as_deref(),
             Some("settings/telemetry")
         );
 
-        // One key refused, requests found by the other: partial.
+        // One key refused, requests found by the other: partial. The other
+        // key's query sent the path, so nothing may say it was not sent.
         let partial = page_backend_response(
             "/pricing".into(),
             now,
@@ -902,11 +918,17 @@ mod tests {
         let reason = partial.reason.as_deref().unwrap_or_default();
         assert!(reason.starts_with("Partial"), "{reason}");
         assert!(reason.contains("found by url.path"), "{reason}");
-        assert!(reason.contains("http.target is not in"), "{reason}");
+        assert!(
+            reason.contains(
+                "http.target isn't in this project's Cloud attribute allowlist, so requests recorded only under it are not counted."
+            ),
+            "{reason}"
+        );
+        assert!(!reason.contains("not sent"), "{reason}");
         assert_eq!(partial.setup_path.as_deref(), Some("settings/telemetry"));
 
-        // One key refused and nothing found by the other: still says the
-        // lookup was incomplete.
+        // One key refused and nothing found by the other: the same, without
+        // claiming the path stayed here.
         let empty_partial = page_backend_response(
             "/pricing".into(),
             now,
@@ -919,7 +941,11 @@ mod tests {
         assert!(!empty_partial.configured);
         let reason = empty_partial.reason.as_deref().unwrap_or_default();
         assert!(reason.contains("found by http.target"), "{reason}");
-        assert!(reason.contains("url.path were not looked up"), "{reason}");
+        assert!(
+            reason.contains("url.path isn't in this project's Cloud attribute allowlist"),
+            "{reason}"
+        );
+        assert!(!reason.contains("not sent"), "{reason}");
     }
 
     #[test]

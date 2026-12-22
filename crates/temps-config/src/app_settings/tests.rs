@@ -1515,3 +1515,37 @@ fn session_settings_survive_a_malformed_sibling_section() {
         );
     }
 }
+
+/// A proxy section saved before the bind address existed keeps binding every
+/// IPv4 interface, as it did, and a chosen address round-trips.
+#[test]
+fn an_agent_proxy_section_without_a_bind_address_binds_every_ipv4_interface() {
+    let stored = AppSettings::from_json(serde_json::json!({
+        "vault_agent_proxy": { "enabled": true, "port": 7555, "public_host": "agents.example.test" },
+    }));
+    let proxy = &stored.vault_agent_proxy;
+    assert!(proxy.enabled);
+    assert_eq!(proxy.bind_address, std::net::IpAddr::from([0, 0, 0, 0]));
+    assert_eq!(
+        proxy.listen_address(),
+        std::net::SocketAddr::from(([0, 0, 0, 0], 7555))
+    );
+
+    let mut chosen = proxy.clone();
+    chosen.bind_address = "10.0.0.5".parse().unwrap();
+    let mut document = AppSettings::default().to_json();
+    document["vault_agent_proxy"] = serde_json::to_value(&chosen).unwrap();
+    assert_eq!(document["vault_agent_proxy"]["bind_address"], "10.0.0.5");
+    assert_eq!(AppSettings::from_json(document).vault_agent_proxy, chosen);
+}
+
+/// A stored bind address that is not an IP address does not open the
+/// listener somewhere else: the section falls back to its default, off.
+#[test]
+fn an_agent_proxy_section_with_a_bad_bind_address_falls_back_to_off() {
+    let stored = AppSettings::from_json(serde_json::json!({
+        "vault_agent_proxy": { "enabled": true, "port": 7555, "bind_address": "agents.example.test" },
+    }));
+    assert_eq!(stored.vault_agent_proxy, VaultAgentProxySettings::default());
+    assert!(!stored.vault_agent_proxy.enabled);
+}

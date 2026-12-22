@@ -217,6 +217,14 @@
       ]
     },
     {
+      "reason": "Agent session lifecycle, called with an agent key (tkv_) by `temps vault run`, which starts, renews and ends the session itself; the session token must never be printed.",
+      "entries": [
+        "DELETE /vault-agent/sessions/{session_id}",
+        "POST /vault-agent/sessions",
+        "POST /vault-agent/sessions/{session_id}/renew"
+      ]
+    },
+    {
       "reason": "A signed-in person's own console sessions and single sign-on link (list and sign out their sessions, see their linked identities, allow the next sign-in to link): each answers only to the browser session it is called from and refuses an API key, which is what the CLI holds. Administrators sign a user out and reset their link with `temps users sessions revoke` and `temps users sso-link reset`.",
       "entries": [
         "DELETE /users/me/sessions/{session_id}",
