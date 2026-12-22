@@ -255,3 +255,68 @@ async fn a_refused_recipient_does_not_stop_the_next_one() {
         .unwrap();
     assert_eq!(stub.received(), ["b@example.com"]);
 }
+
+/// lettre says QUIT and waits for the answer before it returns a refusal.
+#[tokio::test]
+async fn a_refusal_followed_by_silence_is_still_a_refusal() {
+    let stub = SmtpStub::start(&[Behaviour::StallOn("QUIT")]).await;
+    let mailer = mailer(
+        &stub,
+        SmtpLimits {
+            message: SHORT,
+            ..patient()
+        },
+    );
+    let mut session = mailer.session();
+    let refused = within_test_limit(session.send(&message_to("reject@example.com"))).await;
+    assert!(
+        matches!(refused, Err(SmtpSendError::RefusedThenSilent)),
+        "the server never took this message: {refused:?}"
+    );
+    within_test_limit(session.send(&message_to("b@example.com")))
+        .await
+        .expect("the next recipient gets a new connection");
+    assert_eq!(stub.received(), ["b@example.com"]);
+}
+
+#[tokio::test]
+async fn a_host_that_does_not_exist_is_named_and_is_not_a_timeout() {
+    let stub = SmtpStub::start(&[Behaviour::Answer]).await;
+    let mailer = SmtpMailer {
+        // Refused by the resolver itself, without asking a name server.
+        host: "not a host name".to_string(),
+        ..mailer(&stub, patient())
+    };
+    let error = within_test_limit(mailer.session().send(&message_to("a@example.com")))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, SmtpSendError::Unresolved { host, .. } if host == "not a host name"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn address_families_take_turns_so_a_blocked_one_does_not_use_up_the_limit() {
+    let addresses = |list: &[&str]| -> Vec<SocketAddr> {
+        list.iter()
+            .map(|ip| SocketAddr::new(ip.parse().unwrap(), 587))
+            .collect()
+    };
+    let ordered = |list: &[&str]| alternate_families(addresses(list).into_iter());
+
+    assert_eq!(
+        ordered(&["::1", "::2", "::3", "::4", "10.0.0.1", "10.0.0.2"]),
+        addresses(&["::1", "10.0.0.1", "::2", "10.0.0.2", "::3", "::4"])
+    );
+    assert_eq!(
+        ordered(&["10.0.0.1", "10.0.0.2", "::1"]),
+        addresses(&["10.0.0.1", "::1", "10.0.0.2"])
+    );
+    assert_eq!(ordered(&["::1", "::2"]), addresses(&["::1", "::2"]));
+    assert!(ordered(&[]).is_empty());
+
+    // The second family is reached with time left to finish connecting.
+    let limits = SmtpLimits::default();
+    assert!(limits.address * 2 < limits.open);
+}

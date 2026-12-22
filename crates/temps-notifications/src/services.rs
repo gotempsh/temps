@@ -593,7 +593,11 @@ impl EmailDeliveryReport {
     fn record(&mut self, result: std::result::Result<(), SmtpSendError>) {
         match result {
             Ok(()) => self.accepted += 1,
-            Err(SmtpSendError::Refused(_)) => self.refused += 1,
+            Err(
+                SmtpSendError::Refused(_)
+                | SmtpSendError::RefusedThenSilent
+                | SmtpSendError::Unresolved { .. },
+            ) => self.refused += 1,
             Err(SmtpSendError::TimedOut(timeout)) => {
                 self.timed_out += 1;
                 let unconfirmed = timeout.may_have_been_delivered;
@@ -1778,7 +1782,9 @@ impl EmailProvider {
                     error!("Failed to send transactional email to {}: {}", addr, e);
                     let e = match e {
                         SmtpSendError::TimedOut(timeout) => timeout.into(),
-                        SmtpSendError::Refused(e) => NotificationError::SmtpSend {
+                        e @ (SmtpSendError::Refused(_)
+                        | SmtpSendError::RefusedThenSilent
+                        | SmtpSendError::Unresolved { .. }) => NotificationError::SmtpSend {
                             address: addr.clone(),
                             reason: e.to_string(),
                         },

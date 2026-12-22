@@ -20,6 +20,8 @@ use lettre::transport::smtp::{
     Error as SmtpError,
 };
 use lettre::Message;
+use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 /// How long each step of an SMTP delivery may take.
@@ -33,7 +35,8 @@ pub(crate) struct SmtpLimits {
     pub open: Duration,
     /// One message, from MAIL FROM to the answer that accepts it.
     pub message: Duration,
-    /// Commands whose answer changes nothing for a message: NOOP and QUIT.
+    /// Commands whose answer changes nothing for a message: the NOOP before
+    /// a connection is reused and the QUIT after the last recipient.
     pub courtesy: Duration,
     /// Every recipient of one delivery together.
     pub delivery: Duration,
@@ -67,6 +70,16 @@ pub(crate) enum SmtpSendError {
     /// It could not be reached or answered with an error.
     #[error(transparent)]
     Refused(#[from] SmtpError),
+    /// It answered with an error, then ignored the QUIT that lettre sends
+    /// before it returns that error. The reason is lost, the refusal is not.
+    #[error("the SMTP server refused the message and then stopped answering")]
+    RefusedThenSilent,
+    #[error("Could not resolve SMTP host {host}: {source}")]
+    Unresolved {
+        host: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error(transparent)]
     TimedOut(#[from] DeliveryTimeout),
 }
@@ -83,14 +96,21 @@ impl SmtpMailer {
     }
 
     /// Connect, encrypt and authenticate. The caller bounds it.
-    async fn connect(&self) -> Result<AsyncSmtpConnection, SmtpError> {
+    async fn connect(&self) -> Result<AsyncSmtpConnection, SmtpSendError> {
+        let addresses = tokio::net::lookup_host((self.host.as_str(), self.port))
+            .await
+            .map_err(|source| SmtpSendError::Unresolved {
+                host: self.host.clone(),
+                source,
+            })?;
+        let addresses = alternate_families(addresses);
         let hello = ClientId::default();
         let implicit_tls = match &self.tls {
             Tls::Wrapper(parameters) => Some(parameters.clone()),
             Tls::None | Tls::Opportunistic(_) | Tls::Required(_) => None,
         };
         let mut connection = AsyncSmtpConnection::connect_tokio1(
-            (self.host.as_str(), self.port),
+            addresses.as_slice(),
             Some(self.limits.address),
             &hello,
             implicit_tls,
@@ -127,6 +147,26 @@ impl SmtpMailer {
             may_have_been_delivered,
         }
     }
+}
+
+/// Order `addresses` so that IPv6 and IPv4 take turns, starting with the family
+/// the resolver put first. lettre tries them one after another, and a host can
+/// have more addresses of one family than there is time for: when a network
+/// drops one family silently, the other must still get its turn.
+fn alternate_families(addresses: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let addresses: Vec<_> = addresses.collect();
+    let ipv6_first = addresses.first().is_some_and(SocketAddr::is_ipv6);
+    let (mut next, mut other): (VecDeque<_>, VecDeque<_>) = addresses
+        .into_iter()
+        .partition(|address| address.is_ipv6() == ipv6_first);
+    let mut ordered = Vec::with_capacity(next.len() + other.len());
+    while let Some(address) = next.pop_front() {
+        ordered.push(address);
+        if !other.is_empty() {
+            std::mem::swap(&mut next, &mut other);
+        }
+    }
+    ordered
 }
 
 /// One delivery: a connection reused for every recipient while it works.
@@ -166,6 +206,9 @@ impl SmtpSession<'_> {
                 }
                 Err(error.into())
             }
+            // lettre marks the connection broken when it gives up on it after
+            // an error, before it says QUIT and waits for the answer.
+            Err(_) if connection.has_broken() => Err(SmtpSendError::RefusedThenSilent),
             Err(elapsed) => Err(self
                 .mailer
                 .timeout("sending the message to", elapsed.limit, elapsed.started)
@@ -207,8 +250,10 @@ impl SmtpSession<'_> {
             .await;
         let limit = match opened {
             Ok(Ok(connection)) => return Ok(connection),
-            Ok(Err(error)) if error.is_timeout() => self.mailer.limits.address,
-            Ok(Err(error)) => return Err(error.into()),
+            Ok(Err(SmtpSendError::Refused(error))) if error.is_timeout() => {
+                self.mailer.limits.address
+            }
+            Ok(Err(error)) => return Err(error),
             Err(elapsed) => elapsed.limit,
         };
         let timeout = self.mailer.timeout("connecting to", limit, false);
