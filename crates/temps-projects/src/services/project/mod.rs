@@ -82,6 +82,7 @@ mod webhooks;
 
 use super::{compose_security, data_purge, types};
 use delivery::{chosen_delivery_provider, delivery_provider_label};
+pub use git_connection_access::RequestedGitSource;
 use git_settings::would_desync_git_url;
 pub use live_status::EnvironmentLiveStatus;
 use naming::{slugify, validate_project_name};

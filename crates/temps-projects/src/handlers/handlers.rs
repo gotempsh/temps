@@ -34,7 +34,7 @@ use super::types::{
     UpdateDeploymentConfigRequest, UpdateGitSettingsRequest, UpdateProjectSettingsRequest,
     UpdateServiceTemplateRuntimeRequest, UpgradeServiceTemplateRequest,
 };
-use crate::services::project::{GroupFilter, ProjectOrder, ProjectVisibility};
+use crate::services::project::{GroupFilter, ProjectOrder, ProjectVisibility, RequestedGitSource};
 use crate::template_creation::{
     canonicalize_template_upgrade_environment_variables, missing_required_template_configuration,
     require_template_creation_permissions, resolve_image_template_runtime,
@@ -1202,10 +1202,14 @@ pub async fn create_project(
     // team), checked before anything is created.
     state
         .project_service
-        .authorize_git_connection_change(
+        .authorize_git_source_change(
             &temps_git::ConnectionCaller::from_auth(&auth),
             None,
-            project.git_provider_connection_id,
+            RequestedGitSource {
+                connection_id: project.git_provider_connection_id,
+                repo_owner: project.repo_owner.as_deref(),
+                repo_name: project.repo_name.as_deref(),
+            },
         )
         .await
         .map_err(Problem::from)?;
@@ -1702,6 +1706,22 @@ pub async fn update_project(
             ))
             .build());
     }
+
+    // The project keeps its connection here, so another repository would be
+    // read with it.
+    state
+        .project_service
+        .authorize_git_source_change(
+            &temps_git::ConnectionCaller::from_auth(&auth),
+            Some(id),
+            RequestedGitSource {
+                connection_id: None,
+                repo_owner: project.repo_owner.as_deref(),
+                repo_name: project.repo_name.as_deref(),
+            },
+        )
+        .await
+        .map_err(Problem::from)?;
 
     let project_req = crate::services::types::CreateProjectRequest {
         cloudflare_enabled: None,
@@ -2306,14 +2326,18 @@ pub async fn update_project_settings(
         None
     };
 
-    // Switching the project to another git connection uses that connection;
-    // keeping the current one is not checked.
+    // Pointing the project at another git connection, or its connection at
+    // another repository, uses that connection; keeping both is not checked.
     state
         .project_service
-        .authorize_git_connection_change(
+        .authorize_git_source_change(
             &temps_git::ConnectionCaller::from_auth(&auth),
             Some(project_id),
-            settings.git_provider_connection_id,
+            RequestedGitSource {
+                connection_id: settings.git_provider_connection_id,
+                repo_owner: settings.repo_owner.as_deref(),
+                repo_name: settings.repo_name.as_deref(),
+            },
         )
         .await
         .map_err(Problem::from)?;
@@ -2484,16 +2508,20 @@ pub async fn update_git_settings(
         project_id, settings.main_branch, settings.repo_owner, settings.repo_name
     );
 
-    // Switching the project to another git connection uses that connection;
-    // keeping the current one (the console sends it with every save) is not
-    // checked, so a project on someone else's personal connection stays
-    // editable.
+    // Pointing the project at another git connection, or its connection at
+    // another repository, uses that connection. Keeping both (the console
+    // sends them with every save) is not checked, so a project on someone
+    // else's personal connection stays editable.
     state
         .project_service
-        .authorize_git_connection_change(
+        .authorize_git_source_change(
             &temps_git::ConnectionCaller::from_auth(&auth),
             Some(project_id),
-            settings.git_provider_connection_id,
+            RequestedGitSource {
+                connection_id: settings.git_provider_connection_id,
+                repo_owner: Some(&settings.repo_owner),
+                repo_name: Some(&settings.repo_name),
+            },
         )
         .await
         .map_err(Problem::from)?;

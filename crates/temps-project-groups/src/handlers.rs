@@ -1833,10 +1833,12 @@ pub async fn set_group_repository(
     if let Some(connection_id) = req.git_provider_connection_id {
         state
             .repository
-            .authorize_connection_change(
+            .authorize_repository_change(
                 &temps_git::ConnectionCaller::from_auth(&auth),
                 &group.group,
                 connection_id,
+                &req.repo_owner,
+                &req.repo_name,
             )
             .await?;
     }

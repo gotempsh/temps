@@ -474,20 +474,22 @@ impl GroupRepositoryService {
     }
 
     /// The group's repository, or `None` when it has none.
-    /// Refuse pointing `group` at connection `connection_id` unless `caller`
-    /// may read through it: every follower then deploys with it. Keeping the
-    /// group's current connection is not a change and is not checked.
-    pub async fn authorize_connection_change(
+    /// Refuse reading `repo_owner`/`repo_name` for `group` through connection
+    /// `connection_id` unless `caller` may read through it: every follower
+    /// then deploys with it. Keeping the group's current connection and
+    /// repository is not a change and is not checked.
+    pub async fn authorize_repository_change(
         &self,
         caller: &temps_git::ConnectionCaller,
         group: &project_groups::Model,
         connection_id: i32,
+        repo_owner: &str,
+        repo_name: &str,
     ) -> Result<(), ProjectGroupError> {
-        let current = self
-            .repository_of(group)
-            .await?
-            .and_then(|repository| repository.git_provider_connection_id);
-        if current == Some(connection_id) {
+        let keeps_repository = group.git_provider_connection_id == Some(connection_id)
+            && group.repo_owner.as_deref() == Some(repo_owner)
+            && group.repo_name.as_deref() == Some(repo_name);
+        if keeps_repository {
             return Ok(());
         }
         self.git
@@ -1922,6 +1924,64 @@ pub(crate) mod tests {
             assert_eq!(project.main_branch, "main");
         }
         assert_eq!(following(&conn, group.id).await, vec![9401, 9402]);
+    }
+
+    #[tokio::test]
+    async fn a_group_on_someone_elses_token_keeps_its_repository_only() {
+        let Ok(db) = TestDatabase::with_migrations().await else {
+            eprintln!("Docker/TimescaleDB unavailable, skipping repository test");
+            return;
+        };
+        let conn = db.connection_arc();
+        let Some(repos) = repository_service(conn.clone()).await else {
+            return;
+        };
+        conn.execute_unprepared(
+            "INSERT INTO users (id, name, email, created_at, updated_at) VALUES \
+             (9801, 'Owner', 'owner@example.com', now(), now()), \
+             (9802, 'Teammate', 'teammate@example.com', now(), now()); \
+             INSERT INTO git_providers (id, name, provider_type, auth_method, auth_config, is_active, is_default, created_at, updated_at) \
+             VALUES (9801, 'Example', 'github', 'pat', '{}', true, false, now(), now()); \
+             INSERT INTO git_provider_connections (id, provider_id, user_id, account_name, account_type, scope, is_active, created_at, updated_at) \
+             VALUES (9801, 9801, 9801, 'acme', 'User', 'personal', true, now(), now())",
+        )
+        .await
+        .expect("a personal connection");
+        let group = followed_group(&conn, "On a token", [9811, 9812]).await;
+        let mut active: project_groups::ActiveModel = group.into();
+        active.public_provider = Set(None);
+        active.git_provider_connection_id = Set(Some(9801));
+        let group = active.update(conn.as_ref()).await.expect("use the token");
+        let reader = |user_id| {
+            temps_git::ConnectionCaller::with_checked_permission(
+                user_id,
+                temps_git::ConnectionAccess::Read,
+            )
+        };
+
+        repos
+            .authorize_repository_change(&reader(9802), &group, 9801, "acme", "shop")
+            .await
+            .expect("keeping the repository is not checked");
+        let refused = repos
+            .authorize_repository_change(&reader(9802), &group, 9801, "acme", "private")
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(ProjectGroupError::ConnectionAccess(
+                    temps_git::ConnectionAccessError::NotShared {
+                        connection_id: 9801,
+                        ..
+                    }
+                ))
+            ),
+            "{refused:?}"
+        );
+        repos
+            .authorize_repository_change(&reader(9801), &group, 9801, "acme", "private")
+            .await
+            .expect("the owner may use their token for any repository");
     }
 
     #[tokio::test]
